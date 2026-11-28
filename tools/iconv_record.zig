@@ -544,6 +544,16 @@ pub fn partOf(text: []const u8, part: usize) ?[]const u8 {
     return if (seen == part + 1) text[start..] else null;
 }
 
+/// What part `part` (one of `partOf`'s) says of its iconv's conversions: the
+/// part past its `format`, `source` and `library` lines, which name where
+/// that iconv came from. Another build of the same iconv converts as the
+/// record says when its conversions are these.
+pub fn conversionsOf(part: []const u8) []const u8 {
+    var at: usize = 0;
+    for (0..3) |_| at = (std.mem.findScalarPos(u8, part, at, '\n') orelse return "") + 1;
+    return part[at..];
+}
+
 /// One part's record of `to_measure` through `iconv`, unchecked.
 pub fn measure(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) ![]const u8 {
     var out: Io.Writer.Allocating = .init(a);
@@ -1035,6 +1045,12 @@ test "a record reads back as the iconv reads and writes, over every sequence, ch
     // Pairs: only the one that writes otherwise than its characters alone.
     try std.testing.expectEqual(1, std.mem.count(u8, text, "\np "));
     try std.testing.expect(std.mem.find(u8, text, "\np 41 301 -\n") != null);
+}
+
+test "a part's conversions are the part past its format, source and library lines" {
+    try std.testing.expectEqualStrings("table 0 plain\nr 1 41 41 41\nend\nlabel x 0\n", conversionsOf("format 1\nsource s.7z 00\nlibrary l.dll 11\ntable 0 plain\nr 1 41 41 41\nend\nlabel x 0\n"));
+    try std.testing.expectEqualStrings("", conversionsOf("format 1\nsource s.7z 00\nlibrary l.dll 11\n"));
+    try std.testing.expectEqualStrings("", conversionsOf("format 1\nsource s.7z 00\n"));
 }
 
 test "a record refuses lines it cannot read, another format, and a label named twice" {

@@ -419,7 +419,8 @@ test "each encoding is converted as the host's git log converts it where its ico
 // Git for Windows' own iconv, the held PortableGit's libiconv-2.dll, reads
 // and writes as tools/git-for-windows-iconv.txt records it, which the tables
 // were written from (designs/relic.md §14): a test for each part of the
-// record, each within a test's time on a Windows runner.
+// record, each within a test's time on a Windows runner, x86_64's or
+// arm64's.
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 1 of 6" {
     if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(0) else return error.SkipZigTest;
 }
@@ -448,6 +449,11 @@ comptime {
 /// of the record the tables were written from: where they differ, the test
 /// fails with the part measured, in its output and in the job's artifact of
 /// preflight's timings, to be committed and the tables written again.
+///
+/// The record was measured from the x86_64 build, which its parts' `source`
+/// and `library` lines name: that build is held to each part whole. The
+/// arm64 build is held to its conversions (`iconv_record.conversionsOf`):
+/// relic converts as git does on either, from one set of tables.
 fn heldIconvAsRecorded(part: u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -469,26 +475,38 @@ fn heldIconvAsRecorded(part: u8) !void {
     const dll = held.dll;
     const workflow = try Io.Dir.cwd().readFileAlloc(io, build_options.repo_root ++ "/ci/workflow.json", a, .limited(1 << 20));
     const pin = try std.json.parseFromSliceLeaky(struct {
-        git: struct { version: []const u8, windows: struct { x86_64: []const u8 } },
+        git: struct { version: []const u8, windows: struct { x86_64: []const u8, aarch64: []const u8 } },
     }, a, workflow, .{ .ignore_unknown_fields = true });
-    // The archive preflight checked against the pin, and unpacked here.
-    if (!std.mem.eql(u8, path.basename(dir), try a.print("Git-{s}-x86_64", .{pin.git.version}))) return error.NotTheHeldGit;
+    // The archive preflight checked against the pin, and unpacked here: Git
+    // for Windows' portable build for this machine, under preflight's name
+    // for it, `Git-<version>-<arch>`.
+    const arch = builtin.cpu.arch;
+    const source: [2][]const u8 = switch (arch) {
+        .x86_64 => .{ try a.print("PortableGit-{s}-64-bit.7z.exe", .{pin.git.version}), pin.git.windows.x86_64 },
+        .aarch64 => .{ try a.print("PortableGit-{s}-arm64.7z.exe", .{pin.git.version}), pin.git.windows.aarch64 },
+        else => return error.NotTheHeldGit,
+    };
+    if (!std.mem.eql(u8, path.basename(dir), try a.print("Git-{s}-{t}", .{ pin.git.version, arch }))) return error.NotTheHeldGit;
     const dll_bytes = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, dll }), a, .limited(64 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dll_bytes, &digest, .{});
     const measured = try iconv_record.measurePart(
         a,
         try iconv_record.dllIconv(a, try path.join(a, &.{ dir, dll })),
-        .{ try a.print("PortableGit-{s}-64-bit.7z.exe", .{pin.git.version}), pin.git.windows.x86_64 },
+        source,
         .{ dll, try a.print("{x}", .{&digest}) },
         try iconv_record.labels(a, xenoglyph.encoding, legacy),
         part,
     );
     const recorded = iconv_record.partOf(@embedFile("git-for-windows-iconv.txt"), part) orelse "";
-    if (std.mem.eql(u8, measured, recorded)) return;
-    var line: usize = 1;
-    var theirs = std.mem.splitScalar(u8, recorded, '\n');
-    var ours = std.mem.splitScalar(u8, measured, '\n');
+    const whole = arch == .x86_64;
+    const held_to = if (whole) recorded else iconv_record.conversionsOf(recorded);
+    const found = if (whole) measured else iconv_record.conversionsOf(measured);
+    if (std.mem.eql(u8, found, held_to)) return;
+    // Lines counted in the part: past its three where only its conversions are held.
+    var line: usize = if (whole) 1 else 4;
+    var theirs = std.mem.splitScalar(u8, held_to, '\n');
+    var ours = std.mem.splitScalar(u8, found, '\n');
     while (true) : (line += 1) {
         const x = theirs.next();
         const y = ours.next();
@@ -504,8 +522,12 @@ fn heldIconvAsRecorded(part: u8) !void {
     Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ kept, name }), .data = measured }) catch |err| {
         std.debug.print("the part measured was not kept in {s}: {t}\n", .{ kept, err });
     };
-    std.debug.print("The part measured, also {s} in this job's timings artifact: tools/git-for-windows-iconv.txt is the parts 1 to 6 in order; with this one in its place, write the tables again (bay dev encodings).\n" ++
-        "----- {s} -----\n{s}----- end -----\n", .{ name, name, measured });
+    if (whole) {
+        std.debug.print("The part measured, also {s} in this job's timings artifact: tools/git-for-windows-iconv.txt is the parts 1 to 6 in order; with this one in its place, write the tables again (bay dev encodings).\n", .{name});
+    } else {
+        std.debug.print("The part measured, also {s} in this job's timings artifact: Git for Windows' {t} build converts otherwise than the x86_64 build the record was measured from, and relic's tables are one set for both.\n", .{ name, arch });
+    }
+    std.debug.print("----- {s} -----\n{s}----- end -----\n", .{ name, measured });
     return error.GitForWindowsIconvNotAsRecorded;
 }
 
