@@ -127,16 +127,19 @@ pub fn blobs(gpa: Allocator, io: Io, sides: Sides, options: BlobOptions) Self.Bl
         if (!mergesAsText(side)) return error.BinaryBlob;
     }
     const merged = parallax.merge.mergeAlloc(gpa, ancestor, ours, theirs, .{
-        .algorithm = options.algorithm,
-        .minimal = options.minimal,
-        .compare = .{ .whitespace = options.whitespace },
-        .style = options.conflict_style,
-        .level = options.level,
-        .io = io,
-    }, .{
-        .labels = options.labels,
-        .marker_size = options.marker_size,
-        .resolve = options.resolve,
+        .merge = .{
+            .algorithm = options.algorithm,
+            .minimal = options.minimal,
+            .compare = .{ .whitespace = options.whitespace },
+            .style = options.conflict_style,
+            .level = options.level,
+            .io = io,
+        },
+        .write = .{
+            .labels = options.labels,
+            .marker_size = options.marker_size,
+            .resolve = options.resolve,
+        },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
