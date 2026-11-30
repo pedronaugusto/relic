@@ -109,7 +109,6 @@ fn oidOf(gpa: Allocator, io: Io, git: *testgit.Repo, rev: []const u8) !hash.Oid 
 }
 
 test "a patch's function lines are the ones each file's diff driver finds, as git diff writes them" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);
@@ -132,7 +131,6 @@ test "a patch's function lines are the ones each file's diff driver finds, as gi
 }
 
 test "range-diff's patches carry the function lines and the converted text git log -p gives them" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);

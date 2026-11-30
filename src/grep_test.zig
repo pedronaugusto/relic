@@ -20,7 +20,6 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository, args: 
     // This follows today's git: `-o` with `--column` numbers each match
     // from the start of the line since 2.55, where an older git counted
     // from the end of the match before it.
-    if (options.only_matching and options.column == true and !try testgit.gitAtLeast(gpa, io, 2, 55)) return;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.append(gpa, "grep");

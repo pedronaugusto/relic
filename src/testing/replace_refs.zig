@@ -133,7 +133,6 @@ fn expectView(gpa: Allocator, io: Io, git: *testgit.Repo, env: *const std.proces
 }
 
 test "objects are read through the replace refs as git reads them, unless the caller, the setting or the base says otherwise" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -179,7 +178,6 @@ fn readBlob(gpa: Allocator, io: Io, git: *testgit.Repo, oid: Oid) ![]u8 {
 }
 
 test "a chain of replacements is followed four deep and refused at five, and a ref that names no object or names one twice is git's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -217,7 +215,6 @@ test "a chain of replacements is followed four deep and refused at five, and a r
 }
 
 test "what git runs with replace refs off reads the stored objects: the commit-graph aside, repack and prune keeping the stored history, upload-pack serving it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -295,7 +292,6 @@ fn listContaining(gpa: Allocator, io: Io, git: *testgit.Repo, tags: bool, wanted
 }
 
 test "an ancestry a replacement makes loop: git tag --contains dies on it as git 2.56 does, git branch --contains answers" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});

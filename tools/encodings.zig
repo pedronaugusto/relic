@@ -4,7 +4,7 @@
 //!
 //! `encodings <glibc source> <Windows record> <tables file> <disputes file>`,
 //! on macOS. Apple's libiconv, which the Mac's git links, is run. Git for
-//! Windows' own, the libiconv-2.dll of the held PortableGit, is read from
+//! Windows' own, the libiconv-2.dll of the job's git, is read from
 //! the record of it at tools/git-for-windows-iconv.txt (`iconv_record.zig`),
 //! which a test on every Windows run holds to that DLL
 //! (src/testing/encoding.zig). musl's, which a git built with musl converts

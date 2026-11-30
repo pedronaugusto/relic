@@ -105,7 +105,6 @@ fn checkAll(gpa: Allocator, io: Io, git: *testgit.Repo, options: odb_mod.Options
 }
 
 test "a stream reads every object git wrote as its name says: loose, packed whole and as a delta, mapped or read" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -199,7 +198,6 @@ test "a loose object that cannot give its header's bytes fails a stream as it fa
 }
 
 test "a pack entry that does not inflate to its header's bytes fails a stream, mapped or read" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -235,7 +233,6 @@ test "a pack entry that does not inflate to its header's bytes fails a stream, m
 }
 
 test "a streamed object holds no more than the stream's buffers, past the length read refuses" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});

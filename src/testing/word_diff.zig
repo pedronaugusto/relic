@@ -106,7 +106,6 @@ fn expectSame(gpa: Allocator, io: Io, git: *testgit.Repo, v: Variant) !void {
 }
 
 test "a word diff is git diff's, in each style, with words cut as each driver and setting says" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});

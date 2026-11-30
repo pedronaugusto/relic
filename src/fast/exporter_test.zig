@@ -91,7 +91,7 @@ fn fixture(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
         \\{s}
         \\signed
         \\
-    , .{ tree, head, if (try testgit.gitAtLeast(gpa, io, 2, 50)) "gpgsig -----BEGIN PGP SIGNATURE-----\n\n c2lnbmF0dXJl\n -----END PGP SIGNATURE-----\n" else "" });
+    , .{ tree, head, "gpgsig -----BEGIN PGP SIGNATURE-----\n\n c2lnbmF0dXJl\n -----END PGP SIGNATURE-----\n" });
     defer gpa.free(signed);
     const signed_oid = try git.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--stdin" }, signed);
     defer gpa.free(signed_oid);
@@ -171,11 +171,7 @@ test "every ref exports as git exports it, and imports back to the same objects"
         .tag_of_filtered = .drop,
     });
     gpa.free(plain);
-    const signatures = try testgit.gitAtLeast(gpa, io, 2, 50);
-    const stream_args: []const []const u8 = if (signatures)
-        &.{ "--reencode=no", "--signed-commits=verbatim", "--mark-tags", "--fake-missing-tagger", "--all" }
-    else
-        &.{ "--reencode=no", "--mark-tags", "--fake-missing-tagger", "--all" };
+    const stream_args: []const []const u8 = &.{ "--reencode=no", "--signed-commits=verbatim", "--mark-tags", "--fake-missing-tagger", "--all" };
     const stream = try compare(gpa, io, &git, stream_args, .{
         .tips = tips,
         .reencode = .no,
@@ -271,9 +267,7 @@ test "options shape the stream as git's do" {
             .tag_of_filtered = .rewrite,
         } },
     };
-    const signatures = try testgit.gitAtLeast(gpa, io, 2, 50);
     for (cases) |case| {
-        if (!signatures and case.options.signed_commits == .verbatim) continue;
         const out = try compare(gpa, io, &git, case.args, case.options);
         gpa.free(out);
     }
@@ -281,7 +275,7 @@ test "options shape the stream as git's do" {
     // What git refuses by default is refused by name.
     var sink: Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(error.EncodedCommit, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips }));
-    if (signatures) try std.testing.expectError(error.SignedObject, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips, .reencode = .no, .signed_commits = .abort }));
+    try std.testing.expectError(error.SignedObject, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips, .reencode = .no, .signed_commits = .abort }));
 }
 
 test "marks carry an export on from where the last one stopped" {

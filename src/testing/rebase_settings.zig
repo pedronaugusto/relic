@@ -66,7 +66,6 @@ const ForkRebase = struct { args: []const []const u8, config: ?[]const u8 = null
 /// pair is several processes of git's, slow to start on macOS and Windows, so a test
 /// holds a few.
 fn expectForkPoints(comptime cases: []const ForkRebase) !void {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -145,7 +144,6 @@ fn expectSameSettings(pair: *Pair, io: Io) !void {
 }
 
 test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decide what is not given, autoSquash only for an interactive rebase" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { config: []const u8, value: []const u8 = "true", args: []const []const u8, options: rebase.Options }{
@@ -177,7 +175,6 @@ test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decid
 }
 
 test "rebase.instructionFormat writes the sheet's lines, and %h is the full name as git's sheet gives it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_][]const u8{ "%h %an: %s", "#%s [%ae]" }) |format| {
@@ -202,7 +199,6 @@ test "rebase.instructionFormat writes the sheet's lines, and %h is the full name
 }
 
 test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, until it is corrected, as git's does" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;
@@ -270,7 +266,6 @@ fn emptiedScript(io: Io, repo: *testgit.Repo) anyerror!void {
 }
 
 test "a commit a rebase drops as empty is not rewritten, so its note is not copied, as git 2.56's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -331,7 +326,6 @@ const Editor = struct {
 };
 
 test "a fixup or squash that fails and is skipped leaves the chain as git 2.56's: the message cleaned, in the editor after a squash or a fixup -c" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const chains = [_][]const [2][]const u8{

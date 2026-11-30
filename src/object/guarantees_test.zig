@@ -303,7 +303,6 @@ fn anyIdentAsGit(git: *GitIdent, case: *shakedown.Case) !void {
 }
 
 test "property: an ident's bytes are git's, for the same name and email" {
-    try testgit.requireGitVersion(testing.allocator, io, 2, 56);
     var repo = try testgit.Repo.init(testing.allocator, io, &.{});
     defer repo.deinit();
     const env = &repo.isolated.?;

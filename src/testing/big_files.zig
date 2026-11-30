@@ -28,7 +28,6 @@ fn oidOf(gpa: Allocator, io: Io, git: *testgit.Repo, rev: []const u8) !hash.Oid 
 }
 
 test "a file past core.bigFileThreshold is binary to git diff, unless its driver says text" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -145,7 +144,6 @@ fn versions(io: Io, git: *testgit.Repo, size: usize) !void {
 }
 
 test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a pack holds for one, as git's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // Past the threshold, nothing; at it, deltas.
@@ -262,7 +260,6 @@ fn bigFiles(io: Io, git: *testgit.Repo) !void {
 }
 
 test "git add streams a file past core.bigFileThreshold that nothing converts into a pack, as git's does" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var theirs = try testgit.Repo.init(gpa, io, &.{});
@@ -431,7 +428,6 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
 }
 
 test "a checkout writes a file past core.bigFileThreshold through git's stream filters, read as it is written" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const streamed = [_][]const u8{ "plain.txt", "crlf.txt", "ident.txt", "both.txt", "lf.txt", "binary.txt" };
@@ -455,7 +451,6 @@ test "a checkout writes a file past core.bigFileThreshold through git's stream f
 }
 
 test "a checkout reads a file past core.bigFileThreshold whole where its conversion needs all of it, as git's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // text=auto and core.autocrlf=true decide by the whole file: git's
@@ -502,7 +497,6 @@ fn rewriteBig(gpa: Allocator, io: Io, git: *testgit.Repo, changed: bool, secs: i
 }
 
 test "status and a working-tree comparison name a tracked file past core.bigFileThreshold as git's index_fd does, reading it in pieces" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -542,7 +536,6 @@ test "status and a working-tree comparison name a tracked file past core.bigFile
 }
 
 test "a sparse checkout compares a racy file past core.bigFileThreshold as it reads it before it removes it, as git's verify_uptodate" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_]bool{ false, true }) |changed| {
@@ -583,7 +576,6 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
 }
 
 test "stash writes a file past core.bigFileThreshold that nothing converts into a pack as it reads it, as git's stash adds it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var theirs = try testgit.Repo.init(gpa, io, &.{});

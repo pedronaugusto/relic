@@ -19,10 +19,6 @@ const Pair = history.Pair;
 const who = history.who;
 const gitMayFail = history.gitMayFail;
 
-fn requireReplay(io: Io) !void {
-    try testgit.requireGitVersion(std.testing.allocator, io, 2, 56);
-}
-
 /// `main` two commits past the base, `topic` three on the base with `mid`
 /// at its second; `main` checked out.
 fn script(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -127,7 +123,6 @@ const topic_range: replay.Inputs = .{ .include = &.{"topic"}, .exclude = &.{"mai
 const logs = [_][]const u8{ "HEAD", "refs/heads/main", "refs/heads/topic", "refs/heads/mid" };
 
 test "replay --onto moves the branches the revisions name, and prints them under replay.refAction=print" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -158,7 +153,6 @@ test "replay --onto moves the branches the revisions name, and prints them under
 }
 
 test "replay --onto --contained moves every branch on a commit replayed; --ref moves only the one named" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -181,7 +175,6 @@ test "replay --onto --contained moves every branch on a commit replayed; --ref m
 }
 
 test "replay --advance and --revert move the branch they name" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -204,7 +197,6 @@ test "replay --advance and --revert move the branch they name" {
 }
 
 test "replay moves a detached HEAD, and drops a commit left empty unless asked to keep or stop" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -235,7 +227,6 @@ test "replay moves a detached HEAD, and drops a commit left empty unless asked t
 }
 
 test "replay stops at a conflict with nothing moved, and refuses what git refuses" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -280,7 +271,6 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
 }
 
 test "replay --linearize drops the merges and lays the rest out in a line, its branch at the last commit made, as git 2.56's" {
-    try requireReplay(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;

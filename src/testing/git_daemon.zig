@@ -36,7 +36,6 @@ const Served = struct {
     server: *testremote.DaemonServer,
 
     fn init(gpa: Allocator, io: Io, options: testremote.DaemonServer.DaemonOptions) !*Served {
-        try testgit.requireGitVersion(gpa, io, 2, 56);
         const s = try gpa.create(Served);
         errdefer gpa.destroy(s);
         s.gpa = gpa;

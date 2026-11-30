@@ -306,7 +306,6 @@ test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode say
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `gpgsig <algo> <format>` is git 2.52's.
-    if (!try testgit.gitAtLeast(gpa, io, 2, 52)) return error.SkipZigTest;
     const stream =
         \\feature date-format=rfc2822
         \\commit refs/heads/main

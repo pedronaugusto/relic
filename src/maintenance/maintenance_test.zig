@@ -48,7 +48,6 @@ fn sameFile(repo: *testgit.Repo, path: []const u8, expected: []const u8) !void {
 
 test "commit graph writing agrees byte for byte with git, including overflow and Bloom versions" {
     // Generation v2 and Bloom v2 appeared after the oldest supported Git.
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     for ([_]hash.Kind{ .sha1, .sha256 }) |kind| {
         var repo = try testgit.Repo.init(gpa, io, if (kind == .sha1) &.{} else &.{"--object-format=sha256"});
         defer repo.deinit();
@@ -184,7 +183,6 @@ fn bitmapPath(repo: *testgit.Repo, prefix: []const u8) ![]u8 {
 
 test "MIDX object selection, RIDX, BTMP and its bitmap agree byte for byte with git" {
     // The MIDX bitmap and its lookup table as git writes them from 2.43 on.
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     for (0..18) |n| {
@@ -248,7 +246,7 @@ test "pack bitmap bytes, XORs, hashes, lookup table and accelerated counts agree
         try repo.dir.deleteFile(io, path);
         try ops.writePackBitmap(gpa, io, &db, .{ .pack_name = pack_name[0 .. pack_name.len - 7], .tips = &.{head} }, .{ .lookup_table = lookup });
         // git writes these bytes from 2.55 on; every git reads them.
-        if (try testgit.gitAtLeast(gpa, io, 2, 55)) try sameFile(&repo, path, expected);
+        try sameFile(&repo, path, expected);
         try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
         var store = (try bitmap_store.Store.open(gpa, io, db.objectsDirectory(), .sha1)).?;
         defer store.deinit();
@@ -370,7 +368,7 @@ test "bitmap commit selection past the dense region agrees byte for byte with gi
     try repo.dir.deleteFile(io, path);
     try ops.writePackBitmap(gpa, io, &db, .{ .pack_name = base[0 .. base.len - 7], .tips = &.{head} }, .{});
     // git writes these bytes from 2.55 on; every git reads them.
-    if (try testgit.gitAtLeast(gpa, io, 2, 55)) try sameFile(&repo, path, expected);
+    try sameFile(&repo, path, expected);
     try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
 }
 
@@ -432,7 +430,6 @@ test "accelerator files are deterministic across pack worker counts" {
 
 test "a MIDX bitmap carries the existing pack bitmap's name hash cache" {
     for ([_]hash.Kind{ .sha1, .sha256 }) |kind| {
-        try testgit.requireGitVersion(gpa, io, 2, 43);
         var repo = try testgit.Repo.init(gpa, io, if (kind == .sha1) &.{} else &.{"--object-format=sha256"});
         defer repo.deinit();
         for (0..12) |n| try linearCommit(&repo, n);
@@ -488,7 +485,6 @@ test "merged split layers are marked at the write time before an older expiry cu
 }
 
 test "an unchanged MIDX bitmap is retained even when bitmap configuration changes" {
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     for (0..5) |n| try linearCommit(&repo, n);
@@ -525,7 +521,6 @@ test "a bitmap whose pack has disappeared is refused instead of answering phanto
 }
 
 test "MIDX bitmap discovery preserves filesystem refusals for its packs" {
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     for (0..3) |n| try linearCommit(&repo, n);
@@ -624,7 +619,7 @@ test "a version 1 MIDX with its pack names out of order is refused as git refuse
     const midx_path = ".git/objects/pack/multi-pack-index";
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    if (try testgit.gitAtLeast(gpa, io, 2, 54)) {
+    {
         try repo.exec(io, &.{ "-c", "midx.version=2", "multi-pack-index", "write" });
         const written = try repo.readFile(io, midx_path);
         defer gpa.free(written);
@@ -673,7 +668,6 @@ test "a repository with replace refs is repacked; gc writes no commit graph whil
     _ = try ops.writeCommitGraph(gpa, io, native.objectDatabase(), &.{try tip(&repo, .sha1)}, .{});
     try repo.exec(io, &.{ "commit-graph", "verify" });
     // git writes these generation bytes from 2.43 on.
-    if (!try testgit.gitAtLeast(gpa, io, 2, 43)) return;
     const ours = try repo.readFile(io, ".git/objects/info/commit-graph");
     defer gpa.free(ours);
     try repo.dir.deleteFile(io, ".git/objects/info/commit-graph");

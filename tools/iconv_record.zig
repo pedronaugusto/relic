@@ -1,7 +1,7 @@
 //! An iconv measured into text, and read back: how tools/encodings.zig holds
 //! relic to a platform's git whose iconv it cannot run where the tables are
 //! written (designs/relic.md §14). Git for Windows' own libiconv-2.dll, of
-//! the held PortableGit, is measured by a test on every Windows run
+//! the job's git, is measured by a test on every Windows run
 //! (src/testing/encoding.zig) and held to the record committed at
 //! tools/git-for-windows-iconv.txt, which the Mac that writes the tables
 //! reads; a record that differs fails the test with the one measured.
@@ -20,7 +20,7 @@
 //!
 //! ```
 //! format 1
-//! source <file> <sha256>          what the iconv came from
+//! source <what> <sha256>|-        what the iconv came from: an archive and its hash, or a git's release
 //! library <file> <sha256>         the iconv itself
 //! table <n> plain|euc_jp|gb18030 [pairs] [wide]
 //! m <byte> ...                    the bytes after which marks were measured
@@ -554,6 +554,18 @@ pub fn conversionsOf(part: []const u8) []const u8 {
     return part[at..];
 }
 
+/// What part `part` (one of `partOf`'s) holds its iconv to: the part but its
+/// `source` line, which says what the record was measured from, not what the
+/// iconv is: a release whose iconv is the same library, by its `library`
+/// line's sha256, converts as recorded when the rest is the same. The caller
+/// owns what it returns.
+pub fn withoutSource(a: Allocator, part: []const u8) Allocator.Error![]u8 {
+    const first = (std.mem.findScalar(u8, part, '\n') orelse return a.dupe(u8, part)) + 1;
+    if (!std.mem.startsWith(u8, part[first..], "source ")) return a.dupe(u8, part);
+    const second = (std.mem.findScalarPos(u8, part, first, '\n') orelse return a.dupe(u8, part[0..first])) + 1;
+    return std.mem.concat(a, u8, &.{ part[0..first], part[second..] });
+}
+
 /// One part's record of `to_measure` through `iconv`, unchecked.
 pub fn measure(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) ![]const u8 {
     var out: Io.Writer.Allocating = .init(a);
@@ -1051,6 +1063,19 @@ test "a part's conversions are the part past its format, source and library line
     try std.testing.expectEqualStrings("table 0 plain\nr 1 41 41 41\nend\nlabel x 0\n", conversionsOf("format 1\nsource s.7z 00\nlibrary l.dll 11\ntable 0 plain\nr 1 41 41 41\nend\nlabel x 0\n"));
     try std.testing.expectEqualStrings("", conversionsOf("format 1\nsource s.7z 00\nlibrary l.dll 11\n"));
     try std.testing.expectEqualStrings("", conversionsOf("format 1\nsource s.7z 00\n"));
+}
+
+test "a part is held to all but its source line, which says what it was measured from" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "format 1\nsource s.7z 00\nlibrary l.dll 11\ntable 0 plain\nend\n", "format 1\nlibrary l.dll 11\ntable 0 plain\nend\n" },
+        .{ "format 1\nlibrary l.dll 11\n", "format 1\nlibrary l.dll 11\n" },
+        .{ "format 1\nsource s.7z 00", "format 1\n" },
+    }) |case| {
+        const held = try withoutSource(a, case[0]);
+        defer a.free(held);
+        try std.testing.expectEqualStrings(case[1], held);
+    }
 }
 
 test "a record refuses lines it cannot read, another format, and a label named twice" {

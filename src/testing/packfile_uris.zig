@@ -121,7 +121,6 @@ fn dropLeftKeep(arena: Allocator, gpa: Allocator, io: Io, path: []const u8) ![]u
 test "packfile URIs: a clone and a fetch take the blobs a server names by URI as git 2.56 does, a .gitmodules among them checked once it is in, and a pack not the one named refused" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var src = try testgit.Repo.init(gpa, io, &.{});
     defer src.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -233,7 +232,6 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
 test "packfile URIs in a partial clone: the packs named by URI are promisor packs, as git 2.56 marks them, in a clone, a fetch and a lazy fetch" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var src = try testgit.Repo.init(gpa, io, &.{});
     defer src.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -381,7 +379,6 @@ fn uriSection(gpa: Allocator, trace: []const u8) ![]u8 {
 test "packfile URIs from relic's upload-pack: git's clone is named the packs git's upload-pack names, loose objects alone, under sideband-all, and both die on a setting git's pack-objects dies on" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const helper = try gpa.dupe(u8, suite.path(.upload_pack_helper));
     defer gpa.free(helper);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, helper, '\\', '/');

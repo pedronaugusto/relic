@@ -82,7 +82,6 @@ fn expectSame(pair: *Pair, io: Io) !void {
 }
 
 test "rebase_merges writes git's sheet, labels and resets and merges, and makes the merges again as git does" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -126,7 +125,6 @@ test "rebase_merges writes git's sheet, labels and resets and merges, and makes 
 }
 
 test "rebase.rebaseMerges decides when nothing is given, and a mode git does not know is refused" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { value: []const u8, args: []const []const u8, given: ?rebase.RebaseMerges }{

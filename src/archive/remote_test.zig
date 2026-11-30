@@ -137,11 +137,9 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     // archive's end is read -- and relic's sends.
     const usage_cases = [_][]const []const u8{ &.{ "--bogus", "HEAD" }, &.{}, &.{ "--format=fail", "HEAD" }, &.{ "--format=fail", "-4", "HEAD" } };
     // A tree has no time of its own, and takes the time now unless
-    // `--mtime` (2.42) gives one.
+    // `--mtime` gives one.
     const timed = [_][]const []const u8{&.{ "--mtime=@1600000000", "HEAD:src", "util" }};
-    const with_mtime = try testgit.gitAtLeast(gpa, io, 2, 42);
-    for (cases ++ timed, 0..) |args, i| {
-        if (i >= cases.len and !with_mtime) break;
+    for (cases ++ timed) |args| {
         var theirs = try gitArchive(gpa, io, &git, path, null, args);
         defer theirs.deinit(gpa);
         var ours = try gitArchive(gpa, io, &git, path, helper, args);

@@ -1371,14 +1371,13 @@ test "every message id is git's" {
         listed += 1;
     }
     // The ids about refs came with later versions; this one's are all.
-    if (try testgit.gitAtLeast(gpa, io, 2, 55)) try testing.expectEqual(@as(usize, Problem.count), listed);
+    try testing.expectEqual(@as(usize, Problem.count), listed);
 }
 
 test "git refuses the same objects and names the same problem" {
     const gpa = testing.allocator;
     const io = testing.io;
     // git before 2.40 dies on some of these objects rather than name the problem.
-    try testgit.requireGitVersion(gpa, io, 2, 40);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     const Case = struct { t: object.Type, bytes: []const u8, problem: Problem };
