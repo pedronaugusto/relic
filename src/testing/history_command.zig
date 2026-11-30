@@ -23,10 +23,6 @@ const hash = @import("../hash/hash.zig");
 const Pair = history.Pair;
 const who = history.who;
 
-fn requireHistory(io: Io) !void {
-    try testgit.requireGitVersion(std.testing.allocator, io, 2, 56);
-}
-
 /// `main`: base, `two` changing `a` and `b`, `three`; `side` on `two` with
 /// `four`; `main` checked out.
 fn script(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -94,7 +90,6 @@ fn printed(gpa: Allocator, updates: []const replay.Update) ![]u8 {
 }
 
 test "history reword rewrites a message and moves the branches on and above it, or HEAD alone" {
-    try requireHistory(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -133,7 +128,6 @@ test "history reword rewrites a message and moves the branches on and above it, 
 }
 
 test "history fixup merges what is staged into a commit, and drops one it leaves empty" {
-    try requireHistory(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -183,7 +177,6 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
 }
 
 test "history split makes a commit two, the picked changes first" {
-    try requireHistory(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -219,7 +212,6 @@ test "history split makes a commit two, the picked changes first" {
 }
 
 test "history refuses a merge among what it would replay" {
-    try requireHistory(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -240,7 +232,6 @@ test "history refuses a merge among what it would replay" {
 }
 
 test "history drop takes a commit out, its descendants replayed onto its parent and the working tree following HEAD, as git 2.56's" {
-    try requireHistory(std.testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;

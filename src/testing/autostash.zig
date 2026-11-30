@@ -208,7 +208,6 @@ test "a rebase puts the changes in its way aside and brings them back where git'
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try testgit.requireGitVersion(gpa, io, 2, 50);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, script);
             defer pair.deinit();
@@ -276,7 +275,6 @@ test "a stopped rebase keeps its autostash in rebase-merge until either side con
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try testgit.requireGitVersion(gpa, io, 2, 50);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, script);
             defer pair.deinit();

@@ -1675,8 +1675,6 @@ fn bisectLikeGit(case: Case) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // The builtin bisect of git 2.40, whose messages and log are these.
-    try testgit.requireGitVersion(gpa, io, 2, 40);
-    const newest = try testgit.gitAtLeast(gpa, io, 2, 56);
     for (try testgit.refFormats(gpa, io)) |format| {
         errdefer std.log.err("in the {t} ref format", .{format});
         var t: Twin = undefined;
@@ -1710,12 +1708,10 @@ fn bisectLikeGit(case: Case) !void {
         }
         // Replay from the completed bisection, as git 2.56 does without
         // first restoring the original HEAD, then reset both twins.
-        if (newest) {
-            const recorded = try log(gpa, io, &t.repo);
-            defer gpa.free(recorded);
-            try t.git.writeFile(io, ".git/replay.log", recorded);
-            try expectReport(&t, io, &.{ "replay", ".git/replay.log" }, replay(gpa, io, &t.repo, recorded, .{ .who = test_who }));
-        }
+        const recorded = try log(gpa, io, &t.repo);
+        defer gpa.free(recorded);
+        try t.git.writeFile(io, ".git/replay.log", recorded);
+        try expectReport(&t, io, &.{ "replay", ".git/replay.log" }, replay(gpa, io, &t.repo, recorded, .{ .who = test_who }));
         try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &t.repo, null, .{ .who = test_who }));
     }
 }
@@ -1738,7 +1734,6 @@ test "bisect run tests each commit with the command, as git's does" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
             // The builtin bisect of git 2.40, whose messages and log are these.
-            try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 40);
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             var t: Twin = undefined;
@@ -1772,7 +1767,6 @@ test "bisect waits for good and bad commits, and skips a range, as git does" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
             // The builtin bisect of git 2.40, whose messages and log are these.
-            try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 40);
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             var t: Twin = undefined;
@@ -1811,7 +1805,6 @@ test "a reset when found is refused without a checkout and to nowhere" {
 }
 
 fn resetWhenFoundLikeGit(option: []const u8) !void {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for (try testgit.refFormats(gpa, io)) |format| {

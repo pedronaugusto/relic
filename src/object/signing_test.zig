@@ -296,7 +296,6 @@ test "export-subst's signature placeholders check the commit as git archive does
     const io = testing.io;
     // Git 2.41 initializes signature configuration on demand; older
     // archive commands do not load SSH's allowed signers and can crash.
-    try testgit.requireGitVersion(gpa, io, 2, 41);
     var k = try Keyed.create(gpa, io, .ssh, &.{});
     defer k.destroy(io);
     try k.makeKey(io);
@@ -658,7 +657,6 @@ test "a history refusal before writing clears an earlier diagnostic" {
 test "for-each-ref's signature atoms check each commit as git's do" {
     const gpa = testing.allocator;
     const io = testing.io;
-    if (!try testgit.gitAtLeast(gpa, io, 2, 42)) return error.SkipZigTest;
     var k = try Keyed.create(gpa, io, .ssh, &.{});
     defer k.destroy(io);
     try k.makeKey(io);

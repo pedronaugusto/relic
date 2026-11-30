@@ -1048,7 +1048,6 @@ test "first-parent walks and merge bases of many are git's" {
 test "a hidden commit marks its first parents alone under --exclude-first-parent-only, and stops at one already seen as git 2.56 does" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     // h merges q into p; w is on q. With p wanted too, h's first parent is
@@ -1325,10 +1324,7 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
         &.{ "--since-as-filter=@1700040000", "b0", "b1", "b2", "b3" },
         &.{ "--since-as-filter=@1700040000", "--min-age=1700070000", "--date-order", "b2", "b3" },
     };
-    // `--exclude-first-parent-only` as git 2.56 walks it.
-    const excluding_as_2_56 = try testgit.gitAtLeast(gpa, io, 2, 56);
     for (queries) |q| {
-        if (!excluding_as_2_56 and std.mem.eql(u8, q[0], "--exclude-first-parent-only")) continue;
         // A branch this seed has no commit on is not a query.
         var known = true;
         for (q) |arg| {

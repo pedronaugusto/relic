@@ -59,8 +59,8 @@ fn fixture(io: Io, git: *testgit.Repo) !void {
     try git.writeFile(io, "ignored/secret.txt", "do not ship\n");
     try git.writeFile(io, "notes/skip.md", "skip me\n");
     try git.writeFile(io, "crlf.txt", "one\ntwo\n");
-    // git writes `%aI` at UTC as `Z` since 2.45, and as `+00:00` before
-    const strict = if (try testgit.gitAtLeast(git.gpa, io, 2, 45)) "|%aI" else "";
+    // git writes `%aI` at UTC as `Z`.
+    const strict = "|%aI";
     var text_buf: [256]u8 = undefined;
     try git.writeFile(io, "version.txt", try std.mem.print(&text_buf, "Commit $Format:%H$ (%h) by $Format:%an <%ae>%n%ad|%ai{s}|%at$ $Format:%s%+b%-b$ $Format:%T %t %P %p %cn %ce %cd %ci%%x41$\n", .{strict}));
     try git.writeFile(io, "data.bin", repeat("\x00\x01\x02 binary ", 50));
@@ -96,11 +96,9 @@ test "a commit is archived as git archives it: tar with every kind of entry, att
     try compare(gpa, io, &git, &repo, &.{ "HEAD", "src", "bin" }, head, .{ .pathspecs = &.{ "src", "bin" } });
     try compare(gpa, io, &git, &repo, &.{ "HEAD", "*.txt" }, head, .{ .pathspecs = &.{"*.txt"} });
     // `--mtime` came in 2.42
-    if (try testgit.gitAtLeast(gpa, io, 2, 42)) {
-        try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD" }, head, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
-        const tree = try oidOf(gpa, io, &git, "HEAD^{tree}");
-        try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD^{tree}" }, tree, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
-    }
+    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD" }, head, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
+    const tree = try oidOf(gpa, io, &git, "HEAD^{tree}");
+    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD^{tree}" }, tree, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
     try git.exec(io, &.{ "config", "tar.umask", "022" });
     var again = try Repository.open(gpa, io, git.dir, .{});
     defer again.deinit(io);
@@ -118,7 +116,7 @@ test "export-subst names people by the mailmap and commits by their refs, and ta
     try git.writeFile(io, ".mailmap", "Real Name <real@example.com> <author@example.com>\n");
     try git.writeFile(io, ".gitattributes", "subst.txt export-subst\n");
     // Git 2.43 introduced the configurable decoration placeholder.
-    const decorations = if (try testgit.gitAtLeast(gpa, io, 2, 43)) "%(decorate:prefix=[,suffix=],separator=%x3b,pointer=>,tag=T:)|%(decorate)|%(decorate:bogus)|" else "";
+    const decorations = "%(decorate:prefix=[,suffix=],separator=%x3b,pointer=>,tag=T:)|%(decorate)|%(decorate:bogus)|";
     const subst = try gpa.print("$Format:%aN <%aE> %aL|%cN <%cE> %cL|%an|%d|%D|%+d|{s}%N|%G?|%GS|%GK|%GT|%C(red)%Cblue%C(auto)%h%C(always,green)%d%Creset$\n", .{decorations});
     defer gpa.free(subst);
     try git.writeFile(io, "subst.txt", subst);

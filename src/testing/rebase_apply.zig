@@ -99,7 +99,6 @@ fn main(pair: *Pair, io: Io) !hash.Oid {
 }
 
 test "the apply backend rebases as git's does: patches, renames and binaries applied, a commit upstream has left out, notes carried" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -120,7 +119,6 @@ test "the apply backend rebases as git's does: patches, renames and binaries app
 }
 
 test "an apply rebase that stops leaves git's rebase-apply, and each side continues, skips or aborts the other's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const Then = enum { proceed, skip, abort };
@@ -177,7 +175,6 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
 }
 
 test "the backend is git's choice: rebase.backend, the options only merge has, and what --apply refuses" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `rebase.backend=apply`, and a branch with nothing of its own, which

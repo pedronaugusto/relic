@@ -695,7 +695,6 @@ test "a relative url resolves against the default remote, or against the superpr
     const io = testing.io;
     // git resolves a relative url against the default remote's url from 2.51
     // on; an older one against the superproject's own path.
-    try testgit.requireGitVersion(gpa, io, 2, 51);
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "update-index", "--add", "--cacheinfo", "160000," ++ @as([40]u8, @splat('1')) ++ ",a" });
@@ -735,7 +734,6 @@ test "a relative url resolves against the default remote, or against the superpr
 test "git 2.56, sync sets the url of the submodule's remote whose url is the .gitmodules one after url.<base>.insteadOf, as git submodule sync does" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
     var ours = try Clone.init(gpa, io, &f.super, true);

@@ -1645,7 +1645,6 @@ test "a push leaves the remote and the remote-tracking refs as git push leaves t
 test "git 2.56, a push to a URL moves the remote-tracking refs of the one configured remote pushing there, as git's push moves them" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
     var work_git = try twins.root.dir.openDir(io, "work-git", .{});

@@ -106,15 +106,13 @@ test "a root ref is written, read and removed as itself, never through what it n
             defer seen.deinit(gpa);
             for (listing.entries) |entry| try seen.print(gpa, "{s}\n", .{entry.name});
             try std.testing.expectEqualStrings("AUTO_MERGE\nCHERRY_PICK_HEAD\nHEAD\n", seen.items);
-            if (try testgit.gitAtLeast(gpa, io, 2, 46)) {
-                const theirs = try r.run(io, &.{ "for-each-ref", "--include-root-refs", "--format=%(refname)", "--exclude=refs/" });
-                defer gpa.free(theirs);
-                var kept: std.ArrayList(u8) = .empty;
-                defer kept.deinit(gpa);
-                var lines = std.mem.tokenizeScalar(u8, theirs, '\n');
-                while (lines.next()) |line| if (std.mem.findScalar(u8, line, '/') == null) try kept.print(gpa, "{s}\n", .{line});
-                try std.testing.expectEqualStrings(kept.items, seen.items);
-            }
+            const theirs = try r.run(io, &.{ "for-each-ref", "--include-root-refs", "--format=%(refname)", "--exclude=refs/" });
+            defer gpa.free(theirs);
+            var kept: std.ArrayList(u8) = .empty;
+            defer kept.deinit(gpa);
+            var lines = std.mem.tokenizeScalar(u8, theirs, '\n');
+            while (lines.next()) |line| if (std.mem.findScalar(u8, line, '/') == null) try kept.print(gpa, "{s}\n", .{line});
+            try std.testing.expectEqualStrings(kept.items, seen.items);
         }
     }.inFormat);
 }

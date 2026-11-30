@@ -1307,7 +1307,6 @@ test "configured hooks run first, in the order last named, through the shell" {
     defer config_file.close(io);
     try config_file.writePositionalAll(io, text, try config_file.length(io));
     // Hooks declared in the configuration are git 2.54's.
-    testgit.requireGitVersion(gpa, io, 2, 54) catch return;
     const printed = try gitStderr(gpa, io, &repo, &.{ "-c", "core.hooksPath=.git/hooks", "merge", "-q", "--squash", "main" });
     defer gpa.free(printed);
     try testing.expectEqualStrings("first 1\nsecond 1 1\nfile 1\n", printed);

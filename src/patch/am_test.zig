@@ -246,7 +246,6 @@ test "keep, keep-non-patch, sign-off and message ids shape the commits as git's 
             };
             for (variants) |v| {
                 // git spells the header it adds `Message-ID` since 2.41
-                if (v.options.message_id == true and !try testgit.gitAtLeast(gpa, io, 2, 41)) continue;
                 var p = try Pair.init(gpa, io, format);
                 defer p.deinit();
                 try setupPair(&p, io);

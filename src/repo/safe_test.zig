@@ -91,7 +91,6 @@ fn expectSame(gpa: Allocator, io: Io, home: *const Home, dir: Io.Dir, assume_dif
 test "a repository another user owns is used only where safe.directory names it, as git's is" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    if (!try testgit.gitAtLeast(gpa, io, 2, 46)) return error.SkipZigTest;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "first" });
@@ -143,7 +142,6 @@ test "a repository another user owns is used only where safe.directory names it,
 test "safe.bareRepository=explicit refuses a bare repository found by discovery, as git does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    if (!try testgit.gitAtLeast(gpa, io, 2, 46)) return error.SkipZigTest;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "first" });

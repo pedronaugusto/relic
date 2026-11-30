@@ -82,7 +82,6 @@ test "random credentials are filled as git fills them: what the helpers and the 
     const gpa = testing.allocator;
     const io = testing.io;
     // Capabilities and state are git 2.46's.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var fx = try Fixture.init(gpa, io);
     defer fx.deinit();
     var prng: std.Random.DefaultPrng = .init(0xc4ed_0300);
@@ -121,7 +120,6 @@ test "random credentials are filled as git fills them: what the helpers and the 
 test "listed credentials are filled as git fills them" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var fx = try Fixture.init(gpa, io);
     defer fx.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

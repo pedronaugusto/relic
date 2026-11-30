@@ -10,12 +10,6 @@ const index_mod = @import("index.zig");
 const sparse = @import("../patterns.zig").sparse;
 const testgit = @import("../testing/git.zig");
 
-fn requireSparseIndexGit(gpa: Allocator, io: Io) !void {
-    // `--sparse-index` arrived in 2.32; the collapse and expansion rules
-    // compared here are the current release's.
-    try testgit.requireGitVersion(gpa, io, 2, 45);
-}
-
 fn setupTree(io: Io, repo: *testgit.Repo) anyerror!void {
     for ([_][]const u8{
         "top.txt",   "A/a.txt",   "A/B/b.txt",   "A/B/C/c.txt", "A/X/x.txt",
@@ -70,7 +64,6 @@ fn expectSameTree(gpa: Allocator, want: *index_mod.Index, got: *index_mod.Index)
 test "an index git wrote sparse is read and written back byte for byte" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireSparseIndexGit(gpa, io);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try setupTree(io, &repo);
@@ -97,7 +90,6 @@ test "an index git wrote sparse is read and written back byte for byte" {
 test "expanding is what git's ensure_full_index writes, and collapsing is what it collapses" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireSparseIndexGit(gpa, io);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try setupTree(io, &repo);
@@ -146,7 +138,6 @@ test "expanding is what git's ensure_full_index writes, and collapsing is what i
 test "patterns that are not a cone, or an unmerged entry, leave the index full" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireSparseIndexGit(gpa, io);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try setupTree(io, &repo);
@@ -224,7 +215,6 @@ fn relicStatus(gpa: Allocator, io: Io, repo: *repo_mod.Repository, index: *index
 test "status, write-tree and add on a sparse index say what they say on the full one, and git agrees" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireSparseIndexGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try setupTree(io, &git);
@@ -306,7 +296,6 @@ test "status, write-tree and add on a sparse index say what they say on the full
 test "checkout and reset on a sparse index leave what they leave on the full one" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireSparseIndexGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try setupTree(io, &git);

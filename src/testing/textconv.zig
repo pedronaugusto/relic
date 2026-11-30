@@ -103,7 +103,6 @@ fn expectSamePatches(gpa: Allocator, io: Io, pair: *Pair, repo: *repo_mod.Reposi
 }
 
 test "a driver's textconv makes the patches git diff prints: case changes gone, a binary file as text, a link left alone" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;
@@ -125,7 +124,6 @@ test "a driver's textconv makes the patches git diff prints: case changes gone, 
 }
 
 test "cachetextconv writes git's refs/notes/textconv/<driver>, and a text kept there is the one diffed" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     try testgit.eachRefFormat(struct {
         fn run(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -179,7 +177,6 @@ fn keepText(gpa: Allocator, io: Io, r: *testgit.Repo) !void {
 }
 
 test "a textconv that fails is error.TextconvFailed, where git diff dies" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;

@@ -2497,7 +2497,6 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var twins = try Twins.init(gpa, io, 4);
     defer twins.deinit(gpa);
 
@@ -2531,7 +2530,6 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
 test "git 2.56, followRemoteHEAD and fetch.followRemoteHEAD do with refs/remotes/origin/HEAD what git fetch does, and say what it says" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const Case = struct {
         /// Settings for both repositories, `name=value`.
         config: []const []const u8,
@@ -2612,7 +2610,6 @@ test "named refspecs, pruning and every tag are what git makes of them" {
     const io = testing.io;
     // Which fetches set refs/remotes/<remote>/HEAD is git 2.50's: 2.48 and
     // 2.49 set it on a fetch this one does not.
-    try testgit.requireGitVersion(gpa, io, 2, 50);
     var twins = try Twins.init(gpa, io, 3);
     defer twins.deinit(gpa);
 
@@ -2656,7 +2653,6 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var twins = try Twins.init(gpa, io, 3);
     defer twins.deinit(gpa);
     for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
@@ -2719,7 +2715,6 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var twins = try Twins.init(gpa, io, 2);
     defer twins.deinit(gpa);
     // A url git's fsck refuses, which an older git would have handed to
@@ -2773,7 +2768,6 @@ test "unshallowing a whole repository and a filtered fetch are refused by name" 
 test "a linked reftable fetch sees the main worktree branch through its backend" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 45);
     var main = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer main.deinit();
     try main.exec(io, &.{ "commit", "--allow-empty", "-qm", "base" });

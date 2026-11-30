@@ -241,7 +241,6 @@ test "with only the person's environment, relic asks the helpers git asks: gh's 
     const io = testing.io;
     // What git says to a credential helper is 2.46's: its capabilities, and
     // the authtype, credential and state a helper hands back.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var person = try Person.init(gpa, io);
     defer person.deinit();
     var root = testing.tmpDir(.{ .iterate = true });
@@ -331,7 +330,6 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
     const io = testing.io;
     // What git says to a credential helper is 2.46's: its capabilities, and
     // the authtype, credential and state a helper hands back.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var person = try Person.init(gpa, io);
     defer person.deinit();
     var root = testing.tmpDir(.{ .iterate = true });
@@ -547,7 +545,6 @@ test "a helper's bearer token is sent as git sends it, and handed back with its 
     const io = testing.io;
     // What git says to a credential helper is 2.46's: its capabilities, and
     // the authtype, credential and state a helper hands back.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var person = try Person.init(gpa, io);
     defer person.deinit();
     var root = testing.tmpDir(.{ .iterate = true });
@@ -602,7 +599,6 @@ test "a helper's bearer token is sent as git sends it, and handed back with its 
 test "a helper that says continue=1 is asked again with its state and the server's challenge, as git asks it, three requests at most" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var person = try Person.init(gpa, io);
     defer person.deinit();
     var root = testing.tmpDir(.{ .iterate = true });
@@ -663,7 +659,6 @@ test "a helper's password past its password_expiry_utc is passed over for the ne
     const io = testing.io;
     // What git says to a credential helper is 2.46's: its capabilities, and
     // the authtype, credential and state a helper hands back.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var person = try Person.init(gpa, io);
     defer person.deinit();
     var root = testing.tmpDir(.{ .iterate = true });

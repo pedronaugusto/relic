@@ -31,7 +31,6 @@ fn setup(io: Io, git: *testgit.Repo) !void {
 }
 
 test "a patch's headers take the prefixes git's settings give for what is compared" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const Setting = struct { key: []const u8, value: []const u8 };

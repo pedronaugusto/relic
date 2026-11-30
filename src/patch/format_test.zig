@@ -57,19 +57,10 @@ fn buildHistory(io: Io, git: *testgit.Repo) !void {
     try git.exec(io, &.{ "commit", "-q", "-m", "No newline at the end\n\nSigned-off-by: Fixture <fixture@example.com>\n" });
 }
 
-/// `error.SkipZigTest` on a git older than the mail this writes: git
-/// writes a mail for an empty commit and spells `Message-ID` so since 2.41,
-/// counts a quoted name's width in columns rather than bytes and puts
-/// `--rfc` before the subject prefix rather than in its place since 2.43.
-fn requireTodaysMail(gpa: Allocator, io: Io) !void {
-    try testgit.requireGitVersion(gpa, io, 2, 43);
-}
-
 /// `git format-patch --stdout <args> <range>` and `format` with
 /// `options`, compared byte for byte; message ids' times are git's
 /// clock, so they are compared as a placeholder.
 fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository, args: []const []const u8, range_text: []const u8, range: formatpatch.Range, options: formatpatch.Options) !void {
-    try requireTodaysMail(gpa, io);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ "format-patch", "--stdout" });
@@ -166,8 +157,7 @@ test "a cover letter is written as git writes one, with its shortlog, its diffst
         .who = fixture,
     });
     // `--commit-list-format` came in 2.54
-    if (try testgit.gitAtLeast(gpa, io, 2, 54))
-        try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--commit-list-format=modern" }, "base..HEAD", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .format = .modern } });
+    try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--commit-list-format=modern" }, "base..HEAD", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .format = .modern } });
     try git.exec(io, &.{ "config", "branch.main.description", "The series subject\n\nAnd what it is for." });
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--cover-from-description=subject", "main" }, "^base", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .description = "The series subject\n\nAnd what it is for.", .from_description = .subject } });
 }
@@ -305,7 +295,6 @@ test "a setting that needs the committer asks for one, and bad format.* values a
 test "the files format-patch -o writes are named as git names them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try requireTodaysMail(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try buildHistory(io, &git);

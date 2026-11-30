@@ -577,11 +577,10 @@ pub fn searchPath(gpa: Allocator) ![]u8 {
 }
 
 /// Whether a missing gpg, gpgconf or ssh-keygen fails the run rather than
-/// skipping the test: on a Linux hosted job, which installs them for every
-/// git but the oldest, or with `RELIC_REQUIRE_SIGNERS` set on a machine
+/// skipping the test: on a Linux hosted job, which installs them, or with `RELIC_REQUIRE_SIGNERS` set on a machine
 /// that has them, so a signing test cannot pass there by never running.
 pub fn signersRequired() bool {
-    if (hostedGit()) |git| if (builtin.target.os.tag == .linux and git != .old) return true;
+    if (hostedGit() != null and builtin.target.os.tag == .linux) return true;
     const value = std.testing.environ.getAlloc(std.testing.allocator, "RELIC_REQUIRE_SIGNERS") catch return false;
     defer std.testing.allocator.free(value);
     return value.len > 0 and !std.mem.eql(u8, value, "0");
@@ -850,32 +849,10 @@ pub fn requireGit(gpa: Allocator, io: Io) !void {
     }
 }
 
-/// `error.SkipZigTest` unless the `git` on the path is at least `major.minor`.
-///
-/// For a fixture whose subject is something git gained in a named release.
-/// An older git writes what it always wrote, and a comparison against that
-/// proves nothing about the thing being tested — so the test says which
-/// release it needs and stands aside on anything older, rather than
-/// asserting a shape that git was never asked to produce.
-pub fn requireGitVersion(gpa: Allocator, io: Io, major: u32, minor: u32) !void {
-    if (!try gitAtLeast(gpa, io, major, minor)) return error.SkipZigTest;
-}
-
-/// Refs for a fetch comparison. Relic follows Git 2.48's automatic remote
-/// HEAD policy; check that separately when the reference Git predates it.
-/// Every other ref still has to match. The caller frees the result.
-pub fn fetchRefs(r: *Repo, io: Io, format: []const u8, modern: bool) ![]u8 {
-    const refs = try r.run(io, &.{ "for-each-ref", format });
-    errdefer r.gpa.free(refs);
-    if (!modern or try gitAtLeast(r.gpa, io, 2, 48)) return refs;
-    const head = try r.line(io, &.{ "symbolic-ref", "refs/remotes/origin/HEAD" });
-    defer r.gpa.free(head);
-    try std.testing.expectEqualStrings("refs/remotes/origin/main", head);
-    try std.testing.expect(std.mem.startsWith(u8, refs, "refs/remotes/origin/HEAD "));
-    const end = std.mem.findScalar(u8, refs, '\n') orelse return error.TestUnexpectedResult;
-    const other = try r.gpa.dupe(u8, refs[end + 1 ..]);
-    r.gpa.free(refs);
-    return other;
+/// Refs for a fetch comparison, as `for-each-ref` prints them in `format`.
+/// The caller frees the result.
+pub fn fetchRefs(r: *Repo, io: Io, format: []const u8) ![]u8 {
+    return r.run(io, &.{ "for-each-ref", format });
 }
 
 /// The ref format a fixture's repositories are made with.
@@ -883,8 +860,8 @@ pub const RefFormat = enum {
     files,
     reftable,
 
-    /// What `git init` is told: nothing for the files format, which
-    /// every git writes and which no `--ref-format` before 2.45 names.
+    /// What `git init` is told: nothing for the files format, git's
+    /// default.
     pub fn initArgs(format: RefFormat) []const []const u8 {
         return switch (format) {
             .files => &.{},
@@ -893,11 +870,11 @@ pub const RefFormat = enum {
     }
 };
 
-/// The ref formats a comparison with git runs on: the files format, and
-/// reftable where the git found writes it (2.45 and newer), so the floor's
-/// git runs the comparison once. `error.SkipZigTest` when there is no git.
+/// The ref formats a comparison with git runs on: files and reftable, both
+/// of which git writes. `error.SkipZigTest` when there is no git.
 pub fn refFormats(gpa: Allocator, io: Io) ![]const RefFormat {
-    return if (try gitAtLeast(gpa, io, 2, 45)) &.{ .files, .reftable } else &.{.files};
+    try requireGit(gpa, io);
+    return &.{ .files, .reftable };
 }
 
 /// Run a comparison once for each ref format the git found writes
@@ -912,23 +889,10 @@ pub fn eachRefFormat(in_format: *const fn (RefFormat) anyerror!void) !void {
 }
 
 /// `eachRefFormat` for one format, for a comparison too long to run in
-/// both under one test's bound: `error.SkipZigTest` where the git found
-/// does not write it.
+/// both under one test's bound. `error.SkipZigTest` when there is no git.
 pub fn inRefFormat(format: RefFormat, in_format: *const fn (RefFormat) anyerror!void) !void {
-    for (try refFormats(std.testing.allocator, std.testing.io)) |found| {
-        if (found == format) return in_format(format);
-    }
-    return error.SkipZigTest;
-}
-
-/// Whether the `git` on the path is at least `major.minor`, for a test
-/// that compares one thing against every git and another only against the
-/// release that has it. `error.SkipZigTest` when there is no git at all.
-pub fn gitAtLeast(gpa: Allocator, io: Io, major: u32, minor: u32) !bool {
-    try requireGit(gpa, io);
-    const found = git_version.?;
-    if (found.major > major) return true;
-    return found.major == major and found.minor >= minor;
+    try requireGit(std.testing.allocator, std.testing.io);
+    return in_format(format);
 }
 
 /// Whether the libcurl the `git` on the path was built with is at least
@@ -1028,7 +992,6 @@ test "a git the harness runs reads no configuration but the harness's own" {
     // with forward slashes, whichever it was given.
     var it = repo.home.?.dir.iterate();
     try std.testing.expectEqual(@as(?Io.Dir.Entry, null), try it.next(io));
-    if (!try gitAtLeast(gpa, io, 2, 42)) return;
     const home = try repo.line(io, &.{ "var", "GIT_CONFIG_GLOBAL" });
     defer gpa.free(home);
     const scratch = try gpa.dupe(u8, repo.isolated.?.get("HOME").?);

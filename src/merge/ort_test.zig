@@ -85,19 +85,6 @@ const SubOpener = struct {
 };
 
 /// The merge of `ours` into `theirs` both ways, against git's.
-/// Whether git stopped on the assertion `expression` in `function`. Each C
-/// library words the message its own way: macOS and the BSDs "Assertion
-/// failed: (...), function f, file merge-ort.c, line n.", glibc
-/// "merge-ort.c:n: f: Assertion `...' failed.", musl "Assertion failed: ...
-/// (merge-ort.c: f: n)", and the Windows C runtime git for Windows is built
-/// on "Assertion failed: ..., file merge-ort.c, line n", which names no
-/// function; there the expression alone says which assertion it was.
-fn gitAsserted(stderr: []const u8, function: []const u8, expression: []const u8) bool {
-    if (std.mem.find(u8, stderr, "ssertion") == null) return false;
-    if (std.mem.find(u8, stderr, expression) == null) return false;
-    return builtin.target.os.tag == .windows or std.mem.find(u8, stderr, function) != null;
-}
-
 fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8, theirs: []const u8, options: ort.Options) !void {
     var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "-z", "--messages", ours, theirs });
     defer git.deinit(gpa);
@@ -111,21 +98,17 @@ fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8
     opts.labels.ours = ours;
     opts.labels.theirs = theirs;
     const merged = ort.commits(gpa, io, &db, .{ .ours = try revParse(gpa, io, repo, ours), .theirs = try revParse(gpa, io, repo, theirs), .bases = null }, opts);
-    // On a few histories git's merge stops on one of its own assertions and
-    // prints nothing. There the merge has to stop the same way, on the same
-    // checks, and nowhere else.
+    // On a few histories git's merge fails before it writes a tree, and
+    // prints none. There the merge has to stop too, on the same checks.
     if (expected.len == 0 and git.code > 1) {
-        const known = gitAsserted(git.stderr, "handle_content_merge", "(S_IFMT & a->mode) == (S_IFMT & b->mode)") or
-            gitAsserted(git.stderr, "process_entry", "ci->merged.is_null == (ci->filemask == ci->match_mask)");
         if (merged) |r| {
             var result = r;
             result.deinit();
         } else |_| {}
-        if (!known) {
-            std.debug.print("git's merge-tree of {s} and {s} failed: {s}\n", .{ ours, theirs, git.stderr });
-            return error.GitFailed;
-        }
-        try std.testing.expectError(error.DirectoryRenameLostStage, merged);
+        std.testing.expectError(error.DirectoryRenameLostStage, merged) catch |err| {
+            std.debug.print("git's merge-tree of {s} and {s} failed without a tree: {s}\n", .{ ours, theirs, git.stderr });
+            return err;
+        };
         return;
     }
     var result = try merged;
@@ -323,11 +306,11 @@ test "a rename both ways that a directory rename lands on a directory stops wher
     try repo.writeFile(io, "lib/util", "x\ny\nz\n");
     try commitAll(io, &repo, "topic");
 
-    // Merged into topic, git stops on its assertion and so does this.
+    // Merged into topic, git's merge fails without a tree, and so does this.
     var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "topic", "main" });
     defer git.deinit(gpa);
     try std.testing.expectEqualStrings("", git.stdout);
-    try std.testing.expect(gitAsserted(git.stderr, "handle_content_merge", "(S_IFMT & a->mode) == (S_IFMT & b->mode)"));
+    try std.testing.expect(git.code > 1);
     try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
     // Merged into main the file is on the other side, and both finish.
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
@@ -360,7 +343,7 @@ test "a rename a directory rename lands on a directory, whose source is also mov
     var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "main", "topic" });
     defer git.deinit(gpa);
     try std.testing.expectEqualStrings("", git.stdout);
-    try std.testing.expect(gitAsserted(git.stderr, "process_entry", "ci->merged.is_null == (ci->filemask == ci->match_mask)"));
+    try std.testing.expect(git.code > 1);
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
     try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
 }
@@ -1083,7 +1066,6 @@ test "submodules merge by fast-forward, or say which merge would join them, as g
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // The messages a submodule conflict gets here are git 2.45's.
-    try testgit.requireGitVersion(gpa, io, 2, 45);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
 
@@ -1503,7 +1485,6 @@ fn literalTree(gpa: Allocator, io: Io, repo: *testgit.Repo, entries: []const str
 }
 
 test "a tree naming a path twice is refused, as git 2.56's merge refuses it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var repo = try testgit.Repo.init(gpa, io, &.{});

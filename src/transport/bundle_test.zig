@@ -231,7 +231,6 @@ test "a bundle's repeated @filter= lines are one combine: filter, as git verifie
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `bundle verify` names the filter from 2.40.
-    if (!try testgit.gitAtLeast(gpa, io, 2, 40)) return error.SkipZigTest;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);
     defer env.deinit();
     var src = try history(gpa, io, &env);
@@ -310,13 +309,11 @@ test "git's bundles are read, verified, listed, unbundled and fetched from as gi
         defer gpa.free(heads);
         try std.testing.expectEqualStrings(heads, out.written());
         // The summary as a recent git prints it, with the hash algorithm.
-        if (try testgit.gitAtLeast(gpa, io, 2, 40)) {
-            out.clearRetainingCapacity();
-            try f.header.writeSummary(&out.writer);
-            const summary = try twins[0].run(io, &.{ "bundle", "verify", path });
-            defer gpa.free(summary);
-            try std.testing.expectEqualStrings(summary, out.written());
-        }
+        out.clearRetainingCapacity();
+        try f.header.writeSummary(&out.writer);
+        const summary = try twins[0].run(io, &.{ "bundle", "verify", path });
+        defer gpa.free(summary);
+        try std.testing.expectEqualStrings(summary, out.written());
     }
 
     // An empty repository lacks the prerequisites, as git says.

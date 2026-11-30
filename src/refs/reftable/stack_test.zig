@@ -19,11 +19,6 @@ test "a zone is git's hhmm number both ways" {
     try std.testing.expectEqual(@as(i16, 0), reftablestack_mod.minutesFromZone(0));
 }
 
-fn requireReftableGit(gpa: Allocator, io: Io) !void {
-    // `--ref-format=reftable` arrived in 2.45.
-    try testgit.requireGitVersion(gpa, io, 2, 45);
-}
-
 fn fixtureWho(when: i64) object.Signature {
     return .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = when, .offset_minutes = 90 };
 }
@@ -68,7 +63,6 @@ fn gitReflog(io: Io, repo: *testgit.Repo, name: []const u8) ![]u8 {
 test "a reftable repository git made is read through the refs API" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "a\n");
@@ -121,7 +115,6 @@ test "a reftable repository git made is read through the refs API" {
 test "what this writes into a reftable repository git reads, logs and all" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .ref_format = .reftable });
@@ -230,7 +223,6 @@ test "a table written for a transaction is the table git writes for it" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     // `update-ref --stdin`'s symref-create is git 2.46's.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     var twins: [2]testgit.Repo = undefined;
     var made: usize = 0;
     defer for (twins[0..made]) |*t| t.deinit();
@@ -367,7 +359,6 @@ test "a name and a directory of names conflict with what is already there" {
 test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other pseudorefs are in the stack, as git keeps them" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "a\n");
@@ -433,7 +424,6 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
 test "git waits on the lock a prepared transaction holds, and reads the result" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "a\n");
@@ -467,7 +457,6 @@ test "git waits on the lock a prepared transaction holds, and reads the result" 
 test "a repository's stack is kept between reads and read again only when it changes" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "a\n");
@@ -503,7 +492,6 @@ test "a repository's stack is kept between reads and read again only when it cha
 test "a log entry goes into the stack, where git looks for it, and no file is written" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "a\n");
@@ -579,12 +567,8 @@ test "a writer waits for tables.list.lock as long as reftable.lockTimeout says" 
     try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/main") != null);
 }
 
-/// `git refs verify`, where the git has it: 2.47 and later.
+/// `git refs verify`.
 fn refsVerify(io: Io, repo: *testgit.Repo, prefix: []const []const u8) !void {
-    testgit.requireGitVersion(repo.gpa, io, 2, 47) catch |err| switch (err) {
-        error.SkipZigTest => return,
-        else => |e| return e,
-    };
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(repo.gpa);
     try argv.appendSlice(repo.gpa, prefix);
@@ -597,7 +581,6 @@ test "an update goes through HEAD, a deletion takes its log, and the hook hears 
     const gpa = std.testing.allocator;
     // What the reference-transaction hook hears is git 2.54's: a
     // "preparing" state, and a symbolic ref's updates among the others.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     const hooks = @import("../../hooks.zig");
     var environ = try testgit.programEnviron(gpa);
     defer environ.deinit();
@@ -726,7 +709,6 @@ fn runWithInput(io: Io, repo: *testgit.Repo, args: []const []const u8, input: []
 test "a linked worktree keeps its own HEAD in its own stack, both ways" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireReftableGit(gpa, io);
     const worktrees = @import("../../checkout/worktrees.zig");
     var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();

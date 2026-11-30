@@ -202,7 +202,12 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     try git(gpa, io, source.dir, &env, &.{ "push", "-q", served_path, "HEAD:refs/heads/main" });
     try git(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" });
     const by_git_h2 = served.h2.load(.monotonic);
-    try testing.expect(by_git_h2 != 0);
+    // The comparison needs a git whose libcurl speaks HTTP/2: one that asked
+    // for none fails here by name, never passes by not comparing.
+    if (by_git_h2 == 0) {
+        std.debug.print("the git the tests run asked for no HTTP/2 under http.version=HTTP/2: its libcurl speaks none, and this comparison needs one that does\n", .{});
+        return error.GitCurlWithoutHttp2;
+    }
     {
         var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
         defer repo.deinit(io);

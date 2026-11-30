@@ -64,7 +64,6 @@ test "a served repository advertises its promisor remotes as git's upload-pack d
     const gpa = testing.allocator;
     const io = testing.io;
     // The fields came with 2.52.
-    try testgit.requireGitVersion(gpa, io, 2, 52);
     var server = try advertisingServer(gpa, io);
     defer server.deinit();
     const path = try testremote.absolutePath(gpa, io, server.dir);
@@ -113,7 +112,6 @@ test "a fetch takes and stores what a server advertises as git fetch does" {
     const gpa = testing.allocator;
     const io = testing.io;
     // `promisor.storeFields` came with 2.55.
-    try testgit.requireGitVersion(gpa, io, 2, 55);
     var server = try advertisingServer(gpa, io);
     defer server.deinit();
     const path = try testremote.absolutePath(gpa, io, server.dir);
@@ -161,7 +159,6 @@ test "a clone with the filter auto takes it from the promisor remotes taken, as 
     const gpa = testing.allocator;
     const io = testing.io;
     // The filter `auto` came with 2.54.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var server = try testremote.historyRepo(gpa, io, 3);
     defer server.deinit();
     const path = try testremote.absolutePath(gpa, io, server.dir);
@@ -216,7 +213,6 @@ test "a clone with the filter auto takes it from the promisor remotes taken, as 
 test "git 2.56, a request naming promisor-remote with no value ends the conversation, as git's upload-pack dies on it" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var server = try advertisingServer(gpa, io);
     defer server.deinit();
     const path = try testremote.absolutePath(gpa, io, server.dir);
@@ -256,7 +252,6 @@ test "git 2.56, a request naming promisor-remote with no value ends the conversa
 test "git 2.56, promisor.acceptFromServerUrl configures and takes the advertised remotes a pattern allows, as git fetch does" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var server = try advertisingServer(gpa, io);
     defer server.deinit();
     const path = try testremote.absolutePath(gpa, io, server.dir);

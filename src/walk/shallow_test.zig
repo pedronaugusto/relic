@@ -303,7 +303,6 @@ test "from a shallow remote a fetch leaves the refs that would move the boundary
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     try servedHistory(gpa, io, root.dir);

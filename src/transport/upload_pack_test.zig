@@ -128,7 +128,6 @@ test "git clones from relic's upload-pack what it clones from its own, in v2 and
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, shell_helper, '\\', '/');
     // git before 2.43 cannot walk what a combine: filter with object:type=
     // left.
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     const bare = try served(gpa, io, root.dir);
@@ -377,7 +376,6 @@ test "git and relic clone over HTTP from relic's upload-pack, one request at a t
 test "git 2.56, relic's upload-pack answers bundle-uri as git's under uploadpack.advertiseBundleURIs: every bundle.* setting with a value, its section and variable in lower case" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     const bare = try served(gpa, io, root.dir);
@@ -487,7 +485,6 @@ test "uploadpack.allowRefInWant and uploadpackfilter.* are held to as git's uplo
 test "git 2.56, a client's object-info says what cat-file's remote-object-info says, of a repository on this machine and over HTTP" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     const bare = try served(gpa, io, root.dir);
@@ -539,7 +536,6 @@ test "git 2.56, a client's object-info says what cat-file's remote-object-info s
 test "git 2.56, object-info answers each object's size and type as git's upload-pack does, and both name a session under transfer.advertiseSID" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const helper = try gpa.dupe(u8, suite.path(.upload_pack_helper));
     defer gpa.free(helper);
     var root = testing.tmpDir(.{ .iterate = true });
@@ -600,7 +596,6 @@ test "git 2.56, object-info answers each object's size and type as git's upload-
 test "git 2.56, uploadpack.packObjectsHook makes the pack as git's upload-pack has it made, read only where the repository cannot write it, and uploadpack.keepAlive speaks while it works" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const shell_helper = try gpa.dupe(u8, suite.path(.upload_pack_helper));
     defer gpa.free(shell_helper);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, shell_helper, '\\', '/');

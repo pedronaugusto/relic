@@ -108,7 +108,6 @@ fn deltaCount(gpa: Allocator, io: Io, git: *testgit.Repo) !usize {
 }
 
 test "a pack written with objects past core.bigFileThreshold holds none whole: a stored entry copied, a loose object deflated as read, and git reads the pack" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const io = std.testing.io;
     for ([_]u16{ 1, 4 }) |threads| {
         // The peak is counted on one thread; with four, the cap alone
@@ -140,7 +139,6 @@ test "a pack written with objects past core.bigFileThreshold holds none whole: a
 }
 
 test "index-pack names an entry past its object cap as it inflates it, keeping nothing, and git reads what it wrote" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const io = std.testing.io;
     var theirs = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer theirs.deinit();
@@ -172,7 +170,6 @@ test "index-pack names an entry past its object cap as it inflates it, keeping n
 }
 
 test "a pack received again compares each object past the threshold as it reads both, and unpacking it writes each loose without holding it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const io = std.testing.io;
     var theirs = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer theirs.deinit();
@@ -219,7 +216,6 @@ test "a pack received again compares each object past the threshold as it reads 
 }
 
 test "a pack writer adds an object from a reader, named as it is deflated, takes the last one back, and git reads the pack" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -265,7 +261,6 @@ test "a pack writer adds an object from a reader, named as it is deflated, takes
 }
 
 test "verify checks each object past the threshold as it reads it, loose and packed, and finds one cut short" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const io = std.testing.io;
     var git = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer git.deinit();
@@ -310,7 +305,6 @@ test "verify checks each object past the threshold as it reads it, loose and pac
 }
 
 test "git pushes objects past the threshold to relic's receive-pack and clones them from its upload-pack, each held by neither" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var source = try testgit.Repo.init(gpa, io, &.{});
@@ -501,7 +495,6 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     if (!large_objects) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var root = std.testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     const root_path = try testremote.absolutePath(gpa, io, root.dir);

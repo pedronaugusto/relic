@@ -3094,7 +3094,6 @@ test "reference-transaction hears from a transaction what git's hears" {
     const io = std.testing.io;
     // What the reference-transaction hook hears is git 2.54's: a
     // "preparing" state, and a symbolic ref's updates among the others.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var twin = try HookTwin.init(gpa, io, "record_stdin", logging_hook);
     defer twin.deinit();
 
@@ -3274,7 +3273,6 @@ test "an update goes through HEAD to its branch, and both logs record it, as git
     const io = std.testing.io;
     // What the reference-transaction hook hears is git 2.54's: a
     // "preparing" state, and a symbolic ref's updates among the others.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var twin = try HookTwin.init(gpa, io, "record_stdin", logging_hook);
     defer twin.deinit();
     const first_text = try twin.git.line(io, &.{ "rev-parse", "HEAD~1" });
@@ -3395,7 +3393,6 @@ test "a reference-transaction hook refusing a transaction leaves every ref as it
     const io = std.testing.io;
     // What the reference-transaction hook hears is git 2.54's: a
     // "preparing" state, and a symbolic ref's updates among the others.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     for ([_][]const u8{ "preparing", "prepared" }) |state| {
         var body_buf: [160]u8 = undefined;
         const body = try std.mem.print(&body_buf, ".git/rt.log\n{s}", .{state});
@@ -3442,7 +3439,6 @@ test "a deletion is announced as git announces it, packed or loose" {
     const io = std.testing.io;
     // What the reference-transaction hook hears is git 2.54's: a
     // "preparing" state, and a symbolic ref's updates among the others.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var twin = try HookTwin.init(gpa, io, "record_stdin", logging_hook);
     defer twin.deinit();
     const head_text = try twin.relic.line(io, &.{ "rev-parse", "HEAD" });
@@ -3744,7 +3740,6 @@ test "the watch scopes cover every ref and HEAD move, in a linked worktree too" 
     const io = std.testing.io;
     for ([_]Format{ .files, .reftable }) |format| {
         // `--ref-format=reftable` arrived in 2.45.
-        if (format == .reftable and !try testgit.gitAtLeast(gpa, io, 2, 45)) continue;
         var git = try testgit.Repo.init(gpa, io, if (format == .reftable) &.{"--ref-format=reftable"} else &.{});
         defer git.deinit();
         try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "first" });

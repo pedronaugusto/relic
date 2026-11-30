@@ -46,7 +46,6 @@ const Case = struct {
 };
 
 test "a log in each built-in format is git log --pretty's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var git = try testgit.Repo.init(gpa, io, &.{});

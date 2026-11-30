@@ -230,7 +230,6 @@ test "maintenance run --auto runs the tasks whose conditions git's would, in bot
 
 fn thresholdsInFormat(format: testgit.RefFormat) !void {
     const c: @import("../text.zig").date.Context = .{ .now = Io.Clock.real.now(io) };
-    if (!try testgit.gitAtLeast(gpa, io, 2, 56)) return error.SkipZigTest;
     // Loose objects past git 2.55's threshold for the geometric task and
     // short of git 2.56's, `gc --auto`'s; then past the one set.
     try compare(format, &.{

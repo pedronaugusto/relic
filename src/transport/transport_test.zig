@@ -67,9 +67,9 @@ fn servedRepo(gpa: Allocator, io: Io, root: *testing.TmpDir, commits: usize) !vo
 
 fn expectSameFetch(gpa: Allocator, io: Io, by_git: *testgit.Repo, by_relic: *testgit.Repo) !void {
     const format = "--format=%(refname) %(objectname) %(symref)";
-    const theirs = try testgit.fetchRefs(by_git, io, format, false);
+    const theirs = try testgit.fetchRefs(by_git, io, format);
     defer gpa.free(theirs);
-    const ours = try testgit.fetchRefs(by_relic, io, format, true);
+    const ours = try testgit.fetchRefs(by_relic, io, format);
     defer gpa.free(ours);
     try testing.expectEqualStrings(theirs, ours);
     const head_theirs = try by_git.readFile(io, ".git/FETCH_HEAD");
@@ -84,7 +84,6 @@ test "a fetch over smart HTTP leaves what git fetch leaves, in v2 and in v0" {
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var env = try testremote.environ(gpa);
     defer env.deinit();
     for ([_]bool{ true, false }) |v2| {
@@ -362,7 +361,6 @@ test "credentials come from a helper as git asks for them, are stored when they 
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var env = try testremote.environ(gpa);
     defer env.deinit();
     var root = testing.tmpDir(.{ .iterate = true });
@@ -592,7 +590,6 @@ test "a fetch over ssh leaves what git fetch leaves, in v2 and in v0" {
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var tools = testing.tmpDir(.{ .iterate = true });
     defer tools.cleanup();
     const fake = try testremote.fakeSsh(gpa, io, tools.dir);
@@ -1056,15 +1053,7 @@ test "a proxy's credentials come from its URL, or its user's from the helpers, a
         if (case.ok) try expectSameFetch(gpa, io, &by_git, &by_relic);
         // The helper was asked for the proxy's password as git asks, and
         // told to store or erase it as git tells it.
-        if (try testgit.gitAtLeast(gpa, io, 2, 46)) {
-            try testing.expectEqualStrings(logs[0], logs[1]);
-        } else {
-            // Relic announces modern capabilities; the older reference
-            // has none. All other helper fields and operations must match.
-            const ordinary = try std.mem.replaceOwned(u8, gpa, logs[1], "== get\ncapability[]=authtype\ncapability[]=state\n", "== get\n");
-            defer gpa.free(ordinary);
-            try testing.expectEqualStrings(logs[0], ordinary);
-        }
+        try testing.expectEqualStrings(logs[0], logs[1]);
     }
 }
 
@@ -1540,7 +1529,6 @@ test "the negotiation git's fetch-pack makes is made byte for byte, over a pipe 
     const gpa = testing.allocator;
     const io = testing.io;
     // git fetch sets refs/remotes/<remote>/HEAD, when it is missing, from 2.48 on.
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     try servedRepo(gpa, io, &root, 3);
@@ -1785,7 +1773,6 @@ fn socksHttpsFetch(gpa: Allocator, io: Io, root: *testing.TmpDir, proxy: *testre
 test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetch TLS to the origin inside it" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 48);
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     try servedRepo(gpa, io, &root, 2);
@@ -1913,10 +1900,8 @@ test "a fetch that prunes and a push that deletes leave no log of the gone remot
     const gpa = testing.allocator;
     const io = testing.io;
     // A reftable repository is git 2.45's to make.
-    const formats: []const []const []const u8 = if (try testgit.gitAtLeast(gpa, io, 2, 45))
-        &.{ &.{}, &.{"--ref-format=reftable"} }
-    else
-        &.{&.{}};
+    try testgit.requireGit(gpa, io);
+    const formats: []const []const []const u8 = &.{ &.{}, &.{"--ref-format=reftable"} };
     for (formats) |args| {
         var remote = try testgit.Repo.init(gpa, io, &.{"--bare"});
         defer remote.deinit();

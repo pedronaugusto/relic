@@ -1671,7 +1671,6 @@ test "the fuzzer's base table reads back whole" {
 test "a table git wrote is read record for record, and written back byte for byte" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try testgit.requireGitVersion(gpa, io, 2, 45);
     var repo = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer repo.deinit();
     try repo.writeFile(io, "a.txt", "a\n");

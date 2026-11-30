@@ -158,7 +158,6 @@ fn expectRaw(gpa: Allocator, io: Io, git: *testgit.Repo, v: Variant) !void {
 }
 
 test "a tree against the index is git diff-index --cached's and git diff --cached's, change by change" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -223,7 +222,6 @@ fn porcelain(gpa: Allocator, io: Io, git: *testgit.Repo, form: []const u8, relat
 }
 
 test "a staged change's patch, stat and counts are git diff --cached's, an unmerged path as git names it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -251,7 +249,6 @@ test "a staged change's patch, stat and counts are git diff --cached's, an unmer
 }
 
 test "a sparse directory of the index is compared as the files of its tree" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});

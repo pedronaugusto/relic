@@ -79,7 +79,6 @@ const Fixture = struct {
     /// message that ends in an incomplete line as the rest do; before it,
     /// 2.45 rewrote how they are written and 2.31 and 2.32 added options.
     fn init(gpa: Allocator, io: Io) !Fixture {
-        try testgit.requireGitVersion(gpa, io, 2, 47);
         var git = try testgit.Repo.init(gpa, io, &.{});
         errdefer git.deinit();
         var environ = try testgit.programEnviron(gpa);

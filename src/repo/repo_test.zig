@@ -555,7 +555,6 @@ test "a worktree git added with relative paths lists and removes, and remove tou
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     // `worktree.useRelativePaths` came in 2.48.
-    if (!try testgit.gitAtLeast(gpa, io, 2, 48)) return error.SkipZigTest;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.writeFile(io, "a.txt", "hello\n");

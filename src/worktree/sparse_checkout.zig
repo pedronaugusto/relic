@@ -629,16 +629,11 @@ fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
 
 const testgit = @import("../testing/git.zig");
 
-fn requireCurrentGit(gpa: Allocator, io: Io) !void {
-    try testgit.requireGitVersion(gpa, io, 2, 45);
-}
-
 const Twin = struct {
     theirs: testgit.Repo,
     ours: testgit.Repo,
 
     fn init(comptime setup: fn (Io, *testgit.Repo) anyerror!void, gpa: Allocator, io: Io, extra: []const []const u8) !Twin {
-        try requireCurrentGit(gpa, io);
         var theirs = try testgit.Repo.init(gpa, io, extra);
         errdefer theirs.deinit();
         try setup(io, &theirs);
@@ -983,7 +978,6 @@ test "a dirty file stays, and a file in the way is not written over" {
 test "cone-mode paths that are patterns or files are refused unless checks are skipped" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    try requireCurrentGit(gpa, io);
     var repo_git = try testgit.Repo.init(gpa, io, &.{});
     defer repo_git.deinit();
     try setupTree(io, &repo_git);

@@ -11,8 +11,6 @@ test "one transaction logs each ref in its own words when its edits say so, as g
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_][]const []const u8{ &.{}, &.{"--ref-format=reftable"} }) |args| {
-        // A reftable repository is git 2.45's to make.
-        if (args.len != 0 and !try testgit.gitAtLeast(gpa, io, 2, 45)) continue;
         var r = try testgit.Repo.init(gpa, io, args);
         defer r.deinit();
         try r.writeFile(io, "f", "f\n");
@@ -49,11 +47,11 @@ test "one transaction logs each ref in its own words when its edits say so, as g
 
 const fixture_who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
 
-/// The ref formats a test runs in: files always, reftable where the git on
-/// the path makes one (2.45).
+/// The ref formats a test runs in, files and reftable, where there is a git:
+/// `error.SkipZigTest` where there is none.
 fn formats(gpa: Allocator, io: Io) ![]const []const []const u8 {
-    if (try testgit.gitAtLeast(gpa, io, 2, 45)) return &.{ &.{}, &.{"--ref-format=reftable"} };
-    return &.{&.{}};
+    try testgit.requireGit(gpa, io);
+    return &.{ &.{}, &.{"--ref-format=reftable"} };
 }
 
 /// A repository with one commit, `HEAD` on `main`, made by git.

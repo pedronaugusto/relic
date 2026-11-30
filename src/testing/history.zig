@@ -87,12 +87,6 @@ pub const Pair = struct {
     }
 };
 
-/// The rebase these compare is git 2.50's, whose todo lines put "# " before
-/// a commit's subject and which logs a rebuilt merge as "rebase (merge)".
-fn requireRebase250(io: Io) !void {
-    try testgit.requireGitVersion(std.testing.allocator, io, 2, 50);
-}
-
 /// Run `git` and keep going whatever it exits with; what it left is what is
 /// compared.
 pub fn gitMayFail(io: Io, repo: *testgit.Repo, args: []const []const u8) !void {
@@ -774,7 +768,6 @@ test "a single pick and a revert sequence stop, abort and skip as git's do" {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // A revert of a revert is "Reapply" in git's message from 2.43 on.
-            try testgit.requireGitVersion(gpa, io, 2, 43);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
@@ -962,7 +955,6 @@ test "a pick that becomes empty stops, and is dropped or kept when asked, as git
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // The empty picks compared here are git 2.45's.
-            try testgit.requireGitVersion(gpa, io, 2, 45);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, trailersScript);
             defer pair.deinit();
@@ -1489,7 +1481,6 @@ test "a pick's pseudo-refs are found and removed in a reftable repository, as gi
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `--ref-format=reftable` is git 2.45's.
-    try testgit.requireGitVersion(gpa, io, 2, 45);
     var r = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
     defer r.deinit();
     try r.writeFile(io, "f", "a\n");
@@ -1558,7 +1549,6 @@ test "a rebase that stops on a conflict leaves git's state, and either side fini
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
@@ -1597,7 +1587,6 @@ test "a rebase that stops on a conflict leaves git's state, and either side fini
 test "a stopped rebase's author-script is read as git reads it: its date in any form parse_date takes, and a malformed one refused" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try requireRebase250(io);
     const Case = struct { script: []const u8, ok: bool };
     const cases = [_]Case{
         .{ .script = "GIT_AUTHOR_NAME='Some O'\\''Ne'\nGIT_AUTHOR_EMAIL='some@example.com'\nGIT_AUTHOR_DATE='Tue, 14 Nov 2023 22:13:20 +0100'\n", .ok = true },
@@ -1792,7 +1781,6 @@ test "an edit and a break stop where git's do, and each side continues the other
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // The message a stopped rebase keeps in rebase-merge/message ends in a newline from git 2.45 on.
-            try testgit.requireGitVersion(gpa, io, 2, 45);
             try testgit.requireGit(gpa, io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, sheetScript);
@@ -1897,7 +1885,6 @@ test "commits already upstream are left out by patch id, text, binary and mode a
 test "a rebase cleans picked messages as commit.cleanup says, --signoff following it, and lists conflicts as git's does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try requireRebase250(io);
     var pair: Pair = undefined;
     try Pair.init(gpa, io, &pair, .files, cleanupScript);
     defer pair.deinit();
@@ -2107,7 +2094,6 @@ test "labels, resets and merges rebuild a merge as git's does" {
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             try testgit.requireGit(gpa, io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, mergeCommitScript);
@@ -2143,7 +2129,6 @@ test "an octopus merge line merges as git's sequencer does, and an unchanged one
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             try testgit.requireGit(gpa, io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, octopusScript);
@@ -2239,7 +2224,6 @@ test "a branch named to rebase is switched to first, and a detached HEAD rebases
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, cleanScript);
             defer pair.deinit();
@@ -2374,7 +2358,6 @@ test "with renames off the same merge conflicts as git's does" {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // git before 2.50 merges this history to another tree.
-            try testgit.requireGitVersion(gpa, io, 2, 50);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, renameScript);
             defer pair.deinit();
@@ -2411,7 +2394,6 @@ test "a pick refused for an untracked file goes back on the sheet, and continues
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, goneScript);
             defer pair.deinit();
@@ -2886,7 +2868,6 @@ test "rerere records a cherry-pick's and a rebase's resolutions and replays them
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
@@ -2994,7 +2975,6 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // git before 2.50 draws some of these conflicts' hunks otherwise.
-            try testgit.requireGitVersion(gpa, io, 2, 50);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, algorithmScript);
             defer pair.deinit();
@@ -3728,7 +3708,6 @@ test "a rebase runs git rebase's hooks, stopped, continued and finished, as git'
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            try requireRebase250(io);
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
@@ -4499,7 +4478,6 @@ test "a merge line under strategy options merges as the git merge git's rebase r
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             // The message a stopped rebase keeps in rebase-merge/message ends in a newline from git 2.45 on.
-            try testgit.requireGitVersion(gpa, io, 2, 45);
             try testgit.requireGit(gpa, io);
             for ([_]*const fn (Io, *testgit.Repo) anyerror!void{ mergeCommitScript, conflictedMergeScript }) |script| {
                 var pair: Pair = undefined;

@@ -698,7 +698,6 @@ test "a random corpus of three-way merges matches git merge-file in every style 
     const io = std.testing.io;
     // `--diff-algorithm` reached merge-file in 2.44, and git before 2.54
     // splits some of these histogram merges otherwise (case 14, for one).
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
 
@@ -895,7 +894,6 @@ test "the content merge takes blob.whitespace, and reads a file 66 directories d
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `merge-tree --write-tree` with `-X` is 2.40's.
-    try testgit.requireGitVersion(gpa, io, 2, 40);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     const deep = repeat("d/", 66) ++ "f";

@@ -134,7 +134,6 @@ fn setBoth(io: Io, pair: *history.Pair, key: []const u8, value: []const u8) !voi
 }
 
 test "diff.external and a driver's command are run as git diff runs them, each side lent or written out" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: history.Pair = undefined;
@@ -153,7 +152,6 @@ test "diff.external and a driver's command are run as git diff runs them, each s
 }
 
 test "an external diff's exit status: 0 alone untrusted, 0 or 1 trusted, anything else a failure where git dies" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: history.Pair = undefined;

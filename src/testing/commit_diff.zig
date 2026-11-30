@@ -180,7 +180,6 @@ fn expectDiffTree(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case) !void 
 }
 
 test "a commit's diff by every --diff-merges format is git diff-tree's, remerge diffs and their conflicts included" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);
@@ -215,7 +214,6 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
 }
 
 test "-m shows what log.diffMerges names, as git log -m -p writes it" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);

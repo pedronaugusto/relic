@@ -136,7 +136,6 @@ test "clone --bundle-uri and fetch.bundleURI take bundles before the server as g
 test "git 2.56, a server's bundle-uri list under transfer.bundleURI as git takes it over http: from git's upload-pack and relic's, cloned by git and relic, all bundles, by creationToken, and up to a line in error" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     var src = try testgit.Repo.init(gpa, io, &.{});
     defer src.deinit();
     src.report_failures = false;

@@ -296,7 +296,7 @@ fn localeDateFullYear(gpa: Allocator, io: Io, git: *testgit.Repo) !bool {
 /// branch, nested and non-ASCII names, annotated, lightweight and nested
 /// tags, tags on a tree and a blob, a symbolic remote `HEAD`, notes, packed
 /// and loose refs, a mailmapped author and a second worktree.
-fn buildFixture(gpa: Allocator, io: Io, git: *testgit.Repo, env: *std.process.Environ.Map) !void {
+fn buildFixture(io: Io, git: *testgit.Repo, env: *std.process.Environ.Map) !void {
     git.environ = env;
     var date: i64 = testgit.fixture_date;
     const step = struct {
@@ -321,7 +321,7 @@ fn buildFixture(gpa: Allocator, io: Io, git: *testgit.Repo, env: *std.process.En
     try git.exec(io, &.{ "tag", "v1.10" });
     // git peels a tag of a tag all the way for `*` atoms and `--points-at`
     // from 2.44 on, and one step before
-    if (try testgit.gitAtLeast(gpa, io, 2, 44)) try git.exec(io, &.{ "tag", "-a", "v2.0", "-m", "A tag of a tag", "v1.0" });
+    try git.exec(io, &.{ "tag", "-a", "v2.0", "-m", "A tag of a tag", "v1.0" });
     try git.exec(io, &.{ "tag", "tree-tag", "HEAD^{tree}" });
     try git.exec(io, &.{ "tag", "-a", "blob-tag", "-m", "A tag of a blob", "HEAD:a.txt" });
     try git.exec(io, &.{ "tag", "Upper" });
@@ -349,7 +349,7 @@ fn buildFixture(gpa: Allocator, io: Io, git: *testgit.Repo, env: *std.process.En
     try git.exec(io, &.{ "update-ref", "refs/remotes/origin/feature", "feature~1" });
     try git.exec(io, &.{ "update-ref", "refs/remotes/origin/old", "feature" });
     // before 2.40, git shortened refs/remotes/<name>/HEAD to <name>/HEAD
-    if (try testgit.gitAtLeast(gpa, io, 2, 40)) try git.exec(io, &.{ "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main" });
+    try git.exec(io, &.{ "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main" });
     for ([_][2][]const u8{
         .{ "branch.main.remote", "origin" },            .{ "branch.main.merge", "refs/heads/main" },
         .{ "branch.feature.remote", "origin" },         .{ "branch.feature.merge", "refs/heads/feature" },
@@ -376,7 +376,7 @@ fn fixture(gpa: Allocator, io: Io) !struct { git: testgit.Repo, env: *std.proces
     var now_buf: [32]u8 = undefined;
     try env.put("GIT_TEST_DATE_NOW", try std.mem.print(&now_buf, "{d}", .{now}));
     try env.put("TZ", "UTC");
-    try buildFixture(gpa, io, &git, env);
+    try buildFixture(io, &git, env);
     return .{ .git = git, .env = env };
 }
 
@@ -424,19 +424,13 @@ test "every atom git offers for refs comes out as git's for-each-ref writes it" 
         try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%k %l)|%(creatordate:format-local:%k %l)"});
     }
     // a time in UTC is written with `Z` from 2.45 on
-    if (try testgit.gitAtLeast(gpa, io, 2, 45)) {
-        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(authordate:iso-strict)|%(taggerdate:iso8601-strict)|%(creatordate:iso-strict-local)"});
-    }
+    try compare(gpa, io, git, .for_each_ref, &.{"--format=%(authordate:iso-strict)|%(taggerdate:iso8601-strict)|%(creatordate:iso-strict-local)"});
     try compare(gpa, io, git, .for_each_ref, &.{"--format=%(contents:size)|%(objectsize:disk)|%(deltabase)|%(upstream:remoteref)|%(push:remoteref)"});
     try compare(gpa, io, git, .for_each_ref, &.{"--format=%(subject:sanitize)|%(authoremail:trim)|%(authoremail:localpart)|%(*authoremail:trim)|%(raw:size)|%(authordate:human)"});
     try compare(gpa, io, git, .for_each_ref, &.{ "--perl", "--format=%(raw)" });
-    if (try testgit.gitAtLeast(gpa, io, 2, 42)) {
-        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(describe)|%(describe:tags)|%(describe:abbrev=4)|%(describe:match=v1*,exclude=*rc*)|%(describe:tags=no,abbrev=0)|%(*describe)"});
-        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(signature)|%(signature:grade)|%(signature:signer)|%(signature:key)|%(signature:fingerprint)|%(signature:primarykeyfingerprint)|%(signature:trustlevel)"});
-    }
-    if (try testgit.gitAtLeast(gpa, io, 2, 43)) {
-        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(authorname:mailmap)|%(authoremail:mailmap)|%(authoremail:mailmap,trim)|%(authoremail:localpart,mailmap)|%(committername:mailmap)|%(*authorname:mailmap)"});
-    }
+    try compare(gpa, io, git, .for_each_ref, &.{"--format=%(describe)|%(describe:tags)|%(describe:abbrev=4)|%(describe:match=v1*,exclude=*rc*)|%(describe:tags=no,abbrev=0)|%(*describe)"});
+    try compare(gpa, io, git, .for_each_ref, &.{"--format=%(signature)|%(signature:grade)|%(signature:signer)|%(signature:key)|%(signature:fingerprint)|%(signature:primarykeyfingerprint)|%(signature:trustlevel)"});
+    try compare(gpa, io, git, .for_each_ref, &.{"--format=%(authorname:mailmap)|%(authoremail:mailmap)|%(authoremail:mailmap,trim)|%(authoremail:localpart,mailmap)|%(committername:mailmap)|%(*authorname:mailmap)"});
     // git pack-objects makes a delta and the sizes on disk change
     try git.exec(io, &.{ "repack", "-adq" });
     try compare(gpa, io, git, .for_each_ref, &.{"--format=%(objectsize:disk)|%(deltabase)|%(*objectsize:disk)|%(*deltabase)"});
@@ -460,9 +454,7 @@ test "blocks, quoting and literals are written as git writes them" {
         try compare(gpa, io, git, .for_each_ref, &.{ quote, "--format=ref=%(refname) subject=%(subject) body=%(contents) " ++ blocks });
     }
     try compare(gpa, io, git, .for_each_ref, &.{ "--shell", "--format=%(refname)!%(contents:body)'" });
-    if (try testgit.gitAtLeast(gpa, io, 2, 41)) {
-        try compare(gpa, io, git, .for_each_ref, &.{ "--omit-empty", "--format=%(if)%(upstream)%(then)%(refname)%(end)" });
-    }
+    try compare(gpa, io, git, .for_each_ref, &.{ "--omit-empty", "--format=%(if)%(upstream)%(then)%(refname)%(end)" });
     try compare(gpa, io, git, .for_each_ref, &.{ "--count=3", "--format=%(refname)" });
 }
 
@@ -491,10 +483,8 @@ test "sort keys, version sort and versionsort.suffix order refs as git orders th
         &.{"--sort=HEAD"},
         &.{ "--sort=refname", "--ignore-case" },
     }) |args| try compareWith(gpa, io, git, .for_each_ref, args, format);
-    if (try testgit.gitAtLeast(gpa, io, 2, 43)) {
-        try compare(gpa, io, git, .for_each_ref, &.{ "--sort=contents:size", format });
-    }
-    if (try testgit.gitAtLeast(gpa, io, 2, 44)) try compare(gpa, io, git, .for_each_ref, &.{ "--no-sort", format });
+    try compare(gpa, io, git, .for_each_ref, &.{ "--sort=contents:size", format });
+    try compare(gpa, io, git, .for_each_ref, &.{ "--no-sort", format });
     try git.exec(io, &.{ "config", "versionsort.suffix", "-rc" });
     try compare(gpa, io, git, .tag, &.{"--sort=version:refname"});
     try compare(gpa, io, git, .tag, &.{"--sort=-version:refname"});
@@ -545,17 +535,11 @@ test "patterns, exclusions and reachability choose refs as git chooses them" {
         &.{"--no-merged=main"},
         &.{ "--merged=feature", "--no-merged=main~2" },
     }) |args| try compareWith(gpa, io, git, .for_each_ref, args, format);
-    if (try testgit.gitAtLeast(gpa, io, 2, 42)) {
-        try compare(gpa, io, git, .for_each_ref, &.{ "--exclude=refs/tags", "--exclude=refs/remotes/origin/old", format });
-    }
-    if (try testgit.gitAtLeast(gpa, io, 2, 45)) {
-        try git.exec(io, &.{ "update-ref", "ORIG_HEAD", "main~1" });
-        try compare(gpa, io, git, .for_each_ref, &.{ "--include-root-refs", format ++ " %(objectname)" });
-    }
-    if (try testgit.gitAtLeast(gpa, io, 2, 51)) {
-        try compare(gpa, io, git, .for_each_ref, &.{ "--start-after=refs/heads/main", format });
-        try compare(gpa, io, git, .for_each_ref, &.{ "--start-after=refs/heads/f", format });
-    }
+    try compare(gpa, io, git, .for_each_ref, &.{ "--exclude=refs/tags", "--exclude=refs/remotes/origin/old", format });
+    try git.exec(io, &.{ "update-ref", "ORIG_HEAD", "main~1" });
+    try compare(gpa, io, git, .for_each_ref, &.{ "--include-root-refs", format ++ " %(objectname)" });
+    try compare(gpa, io, git, .for_each_ref, &.{ "--start-after=refs/heads/main", format });
+    try compare(gpa, io, git, .for_each_ref, &.{ "--start-after=refs/heads/f", format });
 }
 
 test "branch and tag listings read as git branch and git tag print them" {
@@ -665,15 +649,12 @@ test "colour comes out as git's for-each-ref, branch and tag write it: %(color:.
 test "ahead-behind and is-base answer as git's do" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    if (!try testgit.gitAtLeast(gpa, io, 2, 41)) return error.SkipZigTest;
     var f = try fixture(gpa, io);
     defer release(gpa, &f);
     const git = &f.git;
     try compare(gpa, io, git, .for_each_ref, &.{"--format=%(refname) %(ahead-behind:main) %(ahead-behind:feature) %(ahead-behind:old)"});
     try compare(gpa, io, git, .for_each_ref, &.{ "--sort=-ahead-behind:main", "--format=%(refname) %(ahead-behind:main)" });
-    if (try testgit.gitAtLeast(gpa, io, 2, 47)) {
-        try compare(gpa, io, git, .for_each_ref, &.{ "refs/heads", "--format=%(refname)%(is-base:feature)%(is-base:main) %(is-base:old)" });
-    }
+    try compare(gpa, io, git, .for_each_ref, &.{ "refs/heads", "--format=%(refname)%(is-base:feature)%(is-base:main) %(is-base:old)" });
 }
 
 test "a format git refuses is refused by name" {
@@ -732,9 +713,7 @@ test "for-each-ref from a linked worktree lists what git's lists, in both ref fo
                 try compare(gpa, io, r, .for_each_ref, &.{});
                 try compare(gpa, io, r, .for_each_ref, &.{"--format=%(refname) %(objectname) %(HEAD) %(worktreepath) %(*objectname)"});
                 try compare(gpa, io, r, .for_each_ref, &.{ "--format=%(refname)", "refs/bisect/", "refs/worktree/" });
-                if (try testgit.gitAtLeast(gpa, io, 2, 46)) {
-                    try compare(gpa, io, r, .for_each_ref, &.{ "--include-root-refs", "--format=%(refname) %(objectname) %(symref)" });
-                }
+                try compare(gpa, io, r, .for_each_ref, &.{ "--include-root-refs", "--format=%(refname) %(objectname) %(symref)" });
             }
         }
     }.inFormat);
@@ -743,7 +722,6 @@ test "for-each-ref from a linked worktree lists what git's lists, in both ref fo
 test "--forked lists the branches git 2.56's does: an upstream named whole, by a glob, by a remote's HEAD, with patterns and --no-merged" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     // t3200's setup: `origin` with `one` and `two`, `other` with
     // `foreign`, and local branches tracking each and a local one.
     var git = try testgit.Repo.init(gpa, io, &.{});

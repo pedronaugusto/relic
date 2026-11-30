@@ -1136,7 +1136,6 @@ fn relicSays(gpa: Allocator, io: Io, repo: *Repository, rev: []const u8, options
 
 test "describe names every commit as git describe does, under every option" {
     // git 2.48 stops the search earlier than older gits; this is its search.
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 48);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var f: Fixture = undefined;
@@ -1230,7 +1229,6 @@ test "describe's --match and --exclude cross a slash, as git's wildmatch without
 
 test "describe names a blob after the first commit that holds it, and a dirty HEAD as git does" {
     // git 2.52 reworked describing a blob; this is its answer.
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 52);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var f: Fixture = undefined;

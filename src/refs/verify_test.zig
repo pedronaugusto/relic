@@ -73,7 +73,6 @@ fn oneCommit(gpa: Allocator, io: Io, args: []const []const u8) !testgit.Repo {
 test "loose refs and root refs are verified as git verifies them, line for line" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 47);
     var git = try oneCommit(gpa, io, &.{});
     defer git.deinit();
     const head = try git.line(io, &.{ "rev-parse", "HEAD" });
@@ -124,7 +123,6 @@ test "loose refs and root refs are verified as git verifies them, line for line"
 test "a packed-refs file is verified as git verifies it, line for line" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 47);
     var git = try oneCommit(gpa, io, &.{});
     defer git.deinit();
     const head = try git.line(io, &.{ "rev-parse", "HEAD" });
@@ -153,7 +151,6 @@ test "a packed-refs file is verified as git verifies it, line for line" {
 test "a reftable stack's refs are verified as git verifies them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 47);
     var git = try oneCommit(gpa, io, &.{"--ref-format=reftable"});
     defer git.deinit();
     try git.exec(io, &.{ "symbolic-ref", "refs/heads/elsewhere", "refs/tags/v1" });
@@ -166,7 +163,6 @@ test "a reftable stack's refs are verified as git verifies them" {
 test "a linked worktree's refs are named under worktrees/<id>/, as git names them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 47);
     var git = try oneCommit(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "worktree", "add", "-q", "--detach", "wt" });

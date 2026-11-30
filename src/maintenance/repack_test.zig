@@ -994,7 +994,6 @@ fn promisorBlob(repo: *testgit.Repo, size: usize, seed: u64) ![]u8 {
 }
 
 test "repack --drop-filtered drops the promisor blobs git 2.56's does, and lists them as its --dry-run does" {
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const now = std.Io.Clock.real.now(io).toSeconds();
     var theirs = try dropFixture(now);
     defer theirs.repo.deinit();
@@ -1044,7 +1043,6 @@ test "repack --drop-filtered drops the promisor blobs git 2.56's does, and lists
 }
 
 test "repack --drop-filtered refuses what git 2.56's refuses: no blob:limit filter, no -a, -b, no promisor remote, an operation under way, a blob the index names" {
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const now = std.Io.Clock.real.now(io).toSeconds();
     var f = try dropFixture(now);
     defer f.repo.deinit();
