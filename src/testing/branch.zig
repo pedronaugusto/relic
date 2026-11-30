@@ -68,7 +68,6 @@ const Case = struct {
 };
 
 test "a new branch tracks what git's tracks under each branch.autoSetupMerge and branch.autoSetupRebase" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -128,7 +127,6 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
 }
 
 test "--set-upstream-to sets an existing branch's upstream as git's does, and refuses a start that is no branch" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;
@@ -177,7 +175,6 @@ fn expectSameMerge(pair: *Pair, io: Io) !void {
 }
 
 test "branch.<name>.mergeOptions are git merge's options under the caller's, as git reads them" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { setting: []const u8, args: []const []const u8 = &.{ "merge", "topic" }, options: merging.Options, err: ?anyerror = null }{
@@ -381,7 +378,6 @@ fn sortedLines(gpa: std.mem.Allocator, lines: [][]const u8) ![]const u8 {
 /// own. A pair and each run are several processes of git's, slow to start on macOS and
 /// Windows, so a test holds a few.
 fn expectDeletedMerged(comptime cases: []const MergedCase) !void {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -541,7 +537,6 @@ test "delete-merged deletes the branches git 2.56's does, with what it says, and
 }
 
 test "delete-merged refuses a pattern that names no branch, as git 2.56's does" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;

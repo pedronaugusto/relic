@@ -240,7 +240,6 @@ test "the whitespace strategy options merge as git's do" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // git before 2.54 merges some of these under -X ignore-space-change otherwise.
-    try testgit.requireGitVersion(gpa, io, 2, 54);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -361,7 +360,6 @@ test "the subtree strategy options line the trees up as git's do" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // `merge-tree -X` is git 2.43's.
-    try testgit.requireGitVersion(gpa, io, 2, 43);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

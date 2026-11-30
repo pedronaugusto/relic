@@ -250,7 +250,6 @@ fn expectCase(gpa: Allocator, io: Io, git: *testgit.Repo, env: *const std.proces
 }
 
 test "a merge's combined diff is git diff-tree's, -c and --cc, over two parents and three" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);
@@ -269,7 +268,6 @@ test "a merge's combined diff is git diff-tree's, -c and --cc, over two parents 
 }
 
 test "renames, every parent's path, overlooked whitespace, an order file and colour in a combined diff are git's" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);

@@ -56,7 +56,6 @@ fn setup(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
 }
 
 test "a diffstat is git diff --stat's at each width the options and diff.statNameWidth and diff.statGraphWidth give" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 55);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});

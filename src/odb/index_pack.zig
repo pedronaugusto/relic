@@ -2164,7 +2164,6 @@ test "a pack is refused where git's index-pack --fsck-objects refuses it, at the
     const gpa = testing.allocator;
     const io = testing.io;
     // `.gitattributes` is checked from 2.40 on.
-    try testgit.requireGitVersion(gpa, io, 2, 40);
     var git = try testgit.Repo.init(gpa, io, &.{"--bare"});
     defer git.deinit();
 

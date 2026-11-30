@@ -1625,7 +1625,6 @@ test "a clone from a local repository is the clone git makes, checked out, bare,
     };
     for (cases) |case| {
         // A reftable repository is git 2.45's to make.
-        if (case.options.ref_format == .reftable and !try testgit.gitAtLeast(gpa, io, 2, 45)) continue;
         var by_git = try Twin.init(gpa, io);
         defer by_git.deinit(gpa, io);
         var by_relic = try Twin.init(gpa, io);
@@ -2124,7 +2123,6 @@ test "a clone takes init.defaultBranch for an empty remote that names no branch,
     const gpa = testing.allocator;
     const io = testing.io;
     // A reftable repository is git 2.45's to make.
-    if (!try testgit.gitAtLeast(gpa, io, 2, 45)) return error.SkipZigTest;
     var env = try testremote.environ(gpa);
     defer env.deinit();
     var root = testing.tmpDir(.{ .iterate = true });

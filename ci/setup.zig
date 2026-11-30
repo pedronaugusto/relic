@@ -3,24 +3,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const git_release = @import("git_release");
 
-/// The oldest Git the compatibility job builds, and the LFS release every
-/// job installs; the release every other job runs is `git_release.held`.
-const floor_version = "2.39.5";
-const floor_sha256 = "c58da92c378df4a986ca33266897a7397e86c22ee266a284d8c2432c39066b59";
+/// The LFS release every job installs.
 const lfs_version = "3.8.0";
-const make_flags = [_][]const u8{ "NO_TCLTK=1", "NO_GETTEXT=1", "NO_RUST=1" };
 
-/// The suite's fixtures need Git 2.47 or later: git's development branch,
-/// which the master job runs.
-fn recent(text: []const u8) bool {
+/// Whether `git --version` said git's latest release or a newer git, the
+/// gits relic compares against (`git_release.latest`).
+fn current(text: []const u8) bool {
     const found = git_release.parse(text) orelse return false;
-    return found.major > 2 or (found.major == 2 and found.minor >= 47);
-}
-
-/// Whether `git --version` said the release the comparisons are held to.
-fn held(text: []const u8) bool {
-    const found = git_release.parse(text) orelse return false;
-    return found.eql(git_release.held);
+    return found.atLeast(git_release.latest);
 }
 const Context = struct {
     a: std.mem.Allocator,
@@ -65,43 +55,19 @@ const Context = struct {
     }
 };
 
-/// The gits the compatibility jobs (.github/workflows/git.yml) build
-/// themselves; every other job runs preflight's held git.
-const Git = enum { master, floor };
-
-fn buildGit(c: Context, root: []const u8, kind: Git) !void {
-    const master = kind == .master;
-    const name = switch (kind) {
-        .master => "master",
-        .floor => "old-git",
-    };
-    const prefix = try std.Io.Dir.path.join(c.a, &.{ root, name });
-    // A cached build is kept only while it is the release asked for.
-    const built = try std.Io.Dir.path.join(c.a, &.{ prefix, "bin", "git" });
-    if (!master and c.exists(built)) {
-        const version = try c.capture(&.{ built, "--version" });
-        if (std.mem.eql(u8, std.mem.trimEnd(u8, version, "\r\n"), "git version " ++ floor_version)) return;
-        try std.Io.Dir.cwd().deleteTree(c.io, prefix);
-    }
+/// git's development branch, built for the git master job
+/// (.github/workflows/git.yml).
+fn buildMaster(c: Context, root: []const u8) !void {
+    const prefix = try std.Io.Dir.path.join(c.a, &.{ root, "master" });
     try c.command(&.{ "sudo", "apt-get", "update" });
     try c.command(&.{ "sudo", "apt-get", "install", "-y", "--no-install-recommends", "build-essential", "gettext", "libcurl4-openssl-dev", "libexpat1-dev", "libssl-dev", "zlib1g-dev", "gnupg", "openssh-client" });
-    const source = try std.Io.Dir.path.join(c.a, &.{ root, try c.a.print("{s}-source", .{name}) });
-    if (master) {
-        if (c.exists(source)) {
-            try c.command(&.{ "git", "-C", source, "fetch", "--depth", "1", "origin", "master" });
-            try c.command(&.{ "git", "-C", source, "checkout", "--detach", "FETCH_HEAD" });
-        } else try c.command(&.{ "git", "clone", "--depth", "1", "https://github.com/git/git.git", source });
-    } else {
-        const archive = try std.Io.Dir.path.join(c.a, &.{ root, try c.a.print("{s}.tar.xz", .{name}) });
-        try c.fetch("https://mirrors.edge.kernel.org/pub/software/scm/git/git-" ++ floor_version ++ ".tar.xz", archive, floor_sha256);
-        // A cached tree of another release must not underlie this one.
-        try std.Io.Dir.cwd().deleteTree(c.io, source);
-        try std.Io.Dir.cwd().createDirPath(c.io, source);
-        try c.command(&.{ "tar", "-xJf", archive, "-C", source, "--strip-components=1" });
-    }
+    const source = try std.Io.Dir.path.join(c.a, &.{ root, "master-source" });
+    if (c.exists(source)) {
+        try c.command(&.{ "git", "-C", source, "fetch", "--depth", "1", "origin", "master" });
+        try c.command(&.{ "git", "-C", source, "checkout", "--detach", "FETCH_HEAD" });
+    } else try c.command(&.{ "git", "clone", "--depth", "1", "https://github.com/git/git.git", source });
     var args: std.ArrayList([]const u8) = .empty;
-    try args.appendSlice(c.a, &.{ "make", "-C", source, try c.a.print("-j{d}", .{try std.Thread.getCpuCount()}) });
-    try args.appendSlice(c.a, if (master) &.{ "NO_TCLTK=1", "NO_GETTEXT=1" } else &make_flags);
+    try args.appendSlice(c.a, &.{ "make", "-C", source, try c.a.print("-j{d}", .{try std.Thread.getCpuCount()}), "NO_TCLTK=1", "NO_GETTEXT=1" });
     try args.append(c.a, try c.a.print("prefix={s}", .{prefix}));
     try args.append(c.a, "all");
     try c.command(args.items);
@@ -150,19 +116,6 @@ fn lfs(c: Context, root: []const u8) !void {
         return;
     }
     return error.MissingLfsExecutable;
-}
-
-fn old(c: Context, root: []const u8) !void {
-    try buildGit(c, root, .floor);
-    const bin = try std.Io.Dir.path.join(c.a, &.{ root, "old-git", "bin" });
-    const git = try std.Io.Dir.path.join(c.a, &.{ bin, "git" });
-    const version = try c.capture(&.{ git, "--version" });
-    if (!std.mem.eql(u8, std.mem.trimEnd(u8, version, "\r\n"), "git version " ++ floor_version)) return error.WrongOldestGit;
-    try lfs(c, root);
-    try selectLfs(c, root, git);
-    // The next hosted step must choose this Git before the runner's own.
-    try addToPath(c, &.{ bin, try std.Io.Dir.path.join(c.a, &.{ root, "lfs", "bin" }) });
-    try report("{s}", c.io, .{version});
 }
 
 /// `dirs` on the path of the hosted steps after this one (`GITHUB_PATH`),
@@ -225,18 +178,17 @@ pub fn main(init: std.process.Init) !void {
     const a = arena.allocator();
     // A gate run here, outside GitHub Actions, installs nothing: the
     // machine's own git and git-lfs are what its tests run with, and the
-    // tests stop at a git other than the release they are held to
+    // tests stop at a git older than git's latest release
     // (`relic-held-git`).
     if (!std.mem.eql(u8, init.environ_map.get("GITHUB_ACTIONS") orelse "", "true")) return;
     const c: Context = .{ .a = a, .io = init.io, .env = init.environ_map };
     const args = try init.minimal.args.toSlice(a);
     const root = try std.Io.Dir.path.join(a, &.{ init.environ_map.get("RUNNER_TEMP") orelse return error.HostedSetupOnly, "preflight-tools" });
     try std.Io.Dir.cwd().createDirPath(c.io, root);
-    if (args.len > 1 and std.mem.eql(u8, args[1], "old")) return old(c, root);
     if (args.len > 1 and std.mem.eql(u8, args[1], "master")) return gitMaster(c, root);
-    // Every other job runs preflight's held git, which a step before this
-    // one built or installed and put first on the path, its program in
-    // `PREFLIGHT_GIT`. What is left here is git-lfs, and on Linux the
+    // Every other job runs the job's git, which a step before this one
+    // found (the runner's own, git's latest release or newer) or built and
+    // put first on the path, its program in `PREFLIGHT_GIT`. What is left here is git-lfs, and on Linux the
     // signers the signing tests need (`testing/git.zig`'s `signersRequired`).
     if (builtin.target.os.tag == .linux) {
         try c.command(&.{ "sudo", "apt-get", "update" });
@@ -247,24 +199,24 @@ pub fn main(init: std.process.Init) !void {
     try selectLfs(c, root, git);
     try addToPath(c, &.{try std.Io.Dir.path.join(a, &.{ root, "lfs", "bin" })});
     const version = c.capture(&.{ git, "--version" }) catch |err| {
-        try report("relic's comparisons are held to git {f} (src/testing/git_release.zig), and this job has no git that runs ({s}): preflight's held git (ci/workflow.json `git`) puts it first on the path and in PREFLIGHT_GIT\n", c.io, .{ git_release.held, git });
+        try report("relic compares against git {f} or newer (src/testing/git_release.zig `latest`), and this job has no git that runs ({s}): preflight's held git (ci/workflow.json `git`) names the job's in PREFLIGHT_GIT\n", c.io, .{ git_release.latest, git });
         return err;
     };
-    if (!held(version)) {
-        try report("relic's comparisons are held to git {f} (src/testing/git_release.zig); this runner has {s}", c.io, .{ git_release.held, version });
-        return error.NotTheHeldGit;
+    if (!current(version)) {
+        try report("relic compares against git {f} or newer (src/testing/git_release.zig `latest`); this job's git is older: {s}", c.io, .{ git_release.latest, version });
+        return error.GitOlderThanLatest;
     }
     try report("{s}", c.io, .{version});
 }
 
-/// git's development branch, built for the compatibility job that runs it
+/// git's development branch, built for the git master job that runs it
 /// (`RELIC_GIT=master`), first on the path of the steps after this one.
 fn gitMaster(c: Context, root: []const u8) !void {
     if (builtin.target.os.tag != .linux) return error.UnsupportedHost;
-    try buildGit(c, root, .master);
+    try buildMaster(c, root);
     const bin = try std.Io.Dir.path.join(c.a, &.{ root, "master", "bin" });
     const version = try c.capture(&.{ try std.Io.Dir.path.join(c.a, &.{ bin, "git" }), "--version" });
-    if (!recent(version)) return error.GitTooOld;
+    if (!current(version)) return error.GitOlderThanLatest;
     try addToPath(c, &.{bin});
     try report("{s}", c.io, .{version});
 }
@@ -285,17 +237,13 @@ test "the path file gets the directories after what it held, the first last, so 
     try std.testing.expectEqualStrings("D:\\runner\\bin\ntools\\lfs\ntools\\git\n", written);
 }
 
-test "Git fixtures require 2.47 including Windows version suffixes" {
-    try std.testing.expect(!recent("git version 2.46.3"));
-    try std.testing.expect(recent("git version 2.47.0.windows.1"));
-    try std.testing.expect(recent("git version 3.0.0"));
-    try std.testing.expect(!recent("unexpected version"));
-}
-
-test "a runner's git is the held release, Windows' suffix and all, and no other" {
+test "the job's git is git's latest release or newer, Windows' suffix and all" {
     var buf: [64]u8 = undefined;
-    try std.testing.expect(held(try std.mem.print(&buf, "git version {f}.windows.1\n", .{git_release.held})));
-    try std.testing.expect(held(try std.mem.print(&buf, "git version {f}\n", .{git_release.held})));
-    try std.testing.expect(!held("git version 2.39.5\n"));
-    try std.testing.expect(!held("unexpected version"));
+    try std.testing.expect(current(try std.mem.print(&buf, "git version {f}.windows.1\n", .{git_release.latest})));
+    try std.testing.expect(current(try std.mem.print(&buf, "git version {f}\n", .{git_release.latest})));
+    try std.testing.expect(current("git version 2.57.0.rc0.12.gabcdef\n"));
+    try std.testing.expect(current("git version 3.0.0\n"));
+    try std.testing.expect(!current("git version 2.56.0\n"));
+    try std.testing.expect(!current("git version 2.39.5\n"));
+    try std.testing.expect(!current("unexpected version"));
 }

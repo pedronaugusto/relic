@@ -398,7 +398,6 @@ test "an index written with index.skipHash round trips" {
     // one to read. What this fixture adds over `index.zig`'s own
     // zero-trailer test is that git and relic agree on the bytes, and that
     // is only a question where git can write them.
-    try testgit.requireGitVersion(gpa, io, 2, 40);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try repo.exec(io, &.{ "config", "index.skipHash", "true" });

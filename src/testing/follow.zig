@@ -121,7 +121,6 @@ fn actual(gpa: Allocator, result: follow.Result) ![]u8 {
 }
 
 test "follow shows the commits git log --follow shows, through renames, a directory, a branch and copies" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;
@@ -151,7 +150,6 @@ test "follow shows the commits git log --follow shows, through renames, a direct
 }
 
 test "follow takes each line of history down the name it gave the file, as git 2.56's does" {
-    try testgit.requireGitVersion(std.testing.allocator, std.testing.io, 2, 56);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;

@@ -255,16 +255,11 @@ fn run(gpa: Allocator, io: Io, server: *Server, format: testgit.RefFormat, case:
     };
 }
 
-fn requireBackfill(io: Io) !void {
-    try testgit.requireGitVersion(testing.allocator, io, 2, 55);
-}
-
 /// `cases` against git in each ref format git writes, each format from a
 /// server of its own. A test is a few comparisons: each one runs git's
 /// backfill, two clones and a listing of every pack, and those processes
 /// are slow to start on macOS and Windows.
 fn eachFormat(comptime cases: []const Case) !void {
-    try requireBackfill(testing.io);
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = testing.allocator;
@@ -307,7 +302,6 @@ test "backfill limited by date fetches what git's does: --since, --until and --s
 }
 
 test "backfill under a pathspec walks the commits and the paths git's does, plain paths compared as git compares them" {
-    try requireBackfill(testing.io);
     const gpa = testing.allocator;
     const io = testing.io;
     var server = try served(gpa, io);
@@ -326,7 +320,6 @@ test "backfill under a pathspec walks the commits and the paths git's does, plai
 }
 
 test "backfill within the sparse checkout, in cone mode and not, or a sparse:oid filter's cone" {
-    try requireBackfill(testing.io);
     const gpa = testing.allocator;
     const io = testing.io;
     var server = try served(gpa, io);
@@ -346,7 +339,6 @@ test "backfill within the sparse checkout, in cone mode and not, or a sparse:oid
 }
 
 test "backfill refuses what git refuses: a blob size limit, a filter the path walk lacks, sparse checkout with no patterns, two sets of sparse patterns" {
-    try requireBackfill(testing.io);
     const gpa = testing.allocator;
     const io = testing.io;
     var server = try served(gpa, io);

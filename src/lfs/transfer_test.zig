@@ -1635,7 +1635,6 @@ test "a refused credential is described as git-lfs's helpers hear it, with the s
     const gpa = testing.allocator;
     const io = testing.io;
     // Git's helper protocol gained authtype and state capabilities in 2.46.
-    try testgit.requireGitVersion(gpa, io, 2, 46);
     const fx = try Fixture.init(gpa, io, .{ .users = &.{.{ .name = "ada", .password = "secret" }} });
     defer fx.deinit();
     const content = "behind a password\n";

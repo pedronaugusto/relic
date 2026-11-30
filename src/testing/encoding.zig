@@ -283,19 +283,17 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             };
         }
         // git format-patch, with a cover letter
-        if (try testgit.gitAtLeast(gpa, io, 2, 43)) {
-            const theirs = try r.run(io, &.{ "format-patch", "--stdout", "--no-signature", "--cover-letter", "main..topic" });
-            defer gpa.free(theirs);
-            const sender: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
-            var series = try formatpatch.format(gpa, io, &repo, .{ .upstream = main_oid, .tip = topic }, .{ .cover_letter = .on, .cover = .{ .sender = sender } });
-            defer series.deinit();
-            var w: Io.Writer.Allocating = .init(a);
-            try series.writeMbox(&w.writer);
-            testing.expectEqualStrings(theirs, w.written()) catch |err| {
-                std.debug.print("git format-patch in {?s}\n", .{e});
-                return err;
-            };
-        }
+        const theirs = try r.run(io, &.{ "format-patch", "--stdout", "--no-signature", "--cover-letter", "main..topic" });
+        defer gpa.free(theirs);
+        const sender: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
+        var series = try formatpatch.format(gpa, io, &repo, .{ .upstream = main_oid, .tip = topic }, .{ .cover_letter = .on, .cover = .{ .sender = sender } });
+        defer series.deinit();
+        var w: Io.Writer.Allocating = .init(a);
+        try series.writeMbox(&w.writer);
+        testing.expectEqualStrings(theirs, w.written()) catch |err| {
+            std.debug.print("git format-patch in {?s}\n", .{e});
+            return err;
+        };
     }
 }
 
@@ -416,8 +414,8 @@ test "each encoding is converted as the host's git log converts it where its ico
     }
 }
 
-// Git for Windows' own iconv, the held PortableGit's libiconv-2.dll, reads
-// and writes as tools/git-for-windows-iconv.txt records it, which the tables
+// Git for Windows' own iconv, the job's git's libiconv-2.dll, reads and
+// writes as tools/git-for-windows-iconv.txt records it, which the tables
 // were written from (designs/relic.md §14): a test for each part of the
 // record, each within a test's time on a Windows runner, x86_64's or
 // arm64's.
@@ -444,49 +442,46 @@ comptime {
     std.debug.assert(iconv_record.part_count == 6);
 }
 
-/// The libiconv-2.dll of the held git (the git the tests run, in its
+/// The libiconv-2.dll of the job's git (the git the tests run, in its
 /// prefix's `bin`: `heldIconv`) measured over the labels of the record's part `part`, against that part
 /// of the record the tables were written from: where they differ, the test
 /// fails with the part measured, in its output and in the job's artifact of
 /// preflight's timings, to be committed and the tables written again.
 ///
-/// The record was measured from the x86_64 build, which its parts' `source`
-/// and `library` lines name: that build is held to each part whole. The
-/// arm64 build is held to its conversions (`iconv_record.conversionsOf`):
-/// relic converts as git does on either, from one set of tables.
+/// The record was measured from an x86_64 build, which its parts' `source`
+/// and `library` lines name: that build is held to the dll's bytes, by the
+/// `library` line's sha256, and to its conversions, each part but its
+/// `source` line (`iconv_record.withoutSource`), which says what the record
+/// was measured from. Whichever release the job's git is, one whose dll is
+/// the same holds without a new record. The arm64 build is held to its
+/// conversions (`iconv_record.conversionsOf`): relic converts as git does on
+/// either, from one set of tables.
 fn heldIconvAsRecorded(part: u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
     const path = std.fs.path;
-    // The git the tests run, preflight's held git on a hosted job, first on
-    // the path: preflight's test runner keeps its PREFLIGHT_ variables,
-    // PREFLIGHT_GIT among them, from the tests (push run 44966563412 found
-    // none). It names its own tree by its exec path, the tree's
-    // ucrt64/libexec/git-core (2.56.0's). A Windows machine with no git, not a hosted
-    // one, skips; the tree's name below holds any other git to the pin.
+    // The git the tests run, the job's on a hosted job, named by
+    // PREFLIGHT_GIT or first on the path: preflight's test runner keeps its
+    // PREFLIGHT_ variables from the tests (push run 44966563412 found none).
+    // It names its own tree by its exec path, the tree's
+    // <prefix>/libexec/git-core. A Windows machine with no git, not a hosted
+    // one, skips.
     var env = try testgit.programEnviron(a);
     const asked = testgit.run(a, io, .{ .argv = &.{ testgit.program(), "--exec-path" }, .environ_map = &env }) catch
-        return if (testgit.hostedJob()) error.NoHeldGit else error.SkipZigTest;
-    if (asked.term != .exited or asked.term.exited != 0) return error.NoHeldGit;
+        return if (testgit.hostedJob()) error.NoGitOnHostedJob else error.SkipZigTest;
+    if (asked.term != .exited or asked.term.exited != 0) return error.NoGitOnHostedJob;
     const held = try heldIconv(a, std.mem.trimEnd(u8, asked.stdout, "\r\n"));
     const dir = held.tree;
     const dll = held.dll;
-    const workflow = try Io.Dir.cwd().readFileAlloc(io, build_options.repo_root ++ "/ci/workflow.json", a, .limited(1 << 20));
-    const pin = try std.json.parseFromSliceLeaky(struct {
-        git: struct { version: []const u8, windows: struct { x86_64: []const u8, aarch64: []const u8 } },
-    }, a, workflow, .{ .ignore_unknown_fields = true });
-    // The archive preflight checked against the pin, and unpacked here: Git
-    // for Windows' portable build for this machine, under preflight's name
-    // for it, `Git-<version>-<arch>`.
+    // What the part is measured from, for a record made again: the git's
+    // release as it names it (`2.56.1.windows.1`); it has no archive hash.
+    const said = try testgit.run(a, io, .{ .argv = &.{ testgit.program(), "--version" }, .environ_map = &env });
+    const version_line = std.mem.trimEnd(u8, said.stdout, "\r\n");
+    const release = if (std.mem.startsWith(u8, version_line, "git version ")) version_line["git version ".len..] else version_line;
+    const source: [2][]const u8 = .{ try a.print("git-{s}", .{release}), "-" };
     const arch = builtin.cpu.arch;
-    const source: [2][]const u8 = switch (arch) {
-        .x86_64 => .{ try a.print("PortableGit-{s}-64-bit.7z.exe", .{pin.git.version}), pin.git.windows.x86_64 },
-        .aarch64 => .{ try a.print("PortableGit-{s}-arm64.7z.exe", .{pin.git.version}), pin.git.windows.aarch64 },
-        else => return error.NotTheHeldGit,
-    };
-    if (!std.mem.eql(u8, path.basename(dir), try a.print("Git-{s}-{t}", .{ pin.git.version, arch }))) return error.NotTheHeldGit;
     const dll_bytes = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, dll }), a, .limited(64 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dll_bytes, &digest, .{});
@@ -500,18 +495,20 @@ fn heldIconvAsRecorded(part: u8) !void {
     );
     const recorded = iconv_record.partOf(@embedFile("git-for-windows-iconv.txt"), part) orelse "";
     const whole = arch == .x86_64;
-    const held_to = if (whole) recorded else iconv_record.conversionsOf(recorded);
-    const found = if (whole) measured else iconv_record.conversionsOf(measured);
+    const held_to = if (whole) try iconv_record.withoutSource(a, recorded) else iconv_record.conversionsOf(recorded);
+    const found = if (whole) try iconv_record.withoutSource(a, measured) else iconv_record.conversionsOf(measured);
     if (std.mem.eql(u8, found, held_to)) return;
-    // Lines counted in the part: past its three where only its conversions are held.
-    var line: usize = if (whole) 1 else 4;
+    // Lines counted in what is held: the part's own line is past its source line (its second),
+    // or past its three where only its conversions are held.
+    var line: usize = 1;
     var theirs = std.mem.splitScalar(u8, held_to, '\n');
     var ours = std.mem.splitScalar(u8, found, '\n');
     while (true) : (line += 1) {
         const x = theirs.next();
         const y = ours.next();
         if (x == null or y == null or !std.mem.eql(u8, x.?, y.?)) {
-            std.debug.print("Git for Windows' iconv differs from tools/git-for-windows-iconv.txt's part {d} at its line {d}: recorded \"{s}\", measured \"{s}\"\n", .{ part + 1, line, x orelse "(its end)", y orelse "(its end)" });
+            const in_part = if (!whole) line + 3 else if (line == 1) line else line + 1;
+            std.debug.print("Git for Windows' iconv differs from tools/git-for-windows-iconv.txt's part {d} at its line {d}: recorded \"{s}\", measured \"{s}\"\n", .{ part + 1, in_part, x orelse "(its end)", y orelse "(its end)" });
             break;
         }
     }
@@ -535,14 +532,14 @@ fn heldIconvAsRecorded(part: u8) !void {
 /// from that git's exec path, `<tree>/<prefix>/libexec/git-core`: the tree,
 /// and the `libiconv-2.dll` in its prefix's `bin`, beside the git.exe there,
 /// as a path within the tree. The prefix is the git's own, not a name
-/// assumed: the held 2.56.0's is `ucrt64`, where older trees had `mingw64`.
+/// assumed: `ucrt64` or `mingw64`, whichever the build has.
 fn heldIconv(a: std.mem.Allocator, exec_path: []const u8) !struct { tree: []const u8, dll: []const u8 } {
     const path = std.fs.path;
-    const libexec = path.dirname(exec_path) orelse return error.NotTheHeldGit;
-    const prefix = path.dirname(libexec) orelse return error.NotTheHeldGit;
-    if (!std.mem.eql(u8, path.basename(exec_path), "git-core") or !std.mem.eql(u8, path.basename(libexec), "libexec")) return error.NotTheHeldGit;
+    const libexec = path.dirname(exec_path) orelse return error.NotAGitExecPath;
+    const prefix = path.dirname(libexec) orelse return error.NotAGitExecPath;
+    if (!std.mem.eql(u8, path.basename(exec_path), "git-core") or !std.mem.eql(u8, path.basename(libexec), "libexec")) return error.NotAGitExecPath;
     return .{
-        .tree = path.dirname(prefix) orelse return error.NotTheHeldGit,
+        .tree = path.dirname(prefix) orelse return error.NotAGitExecPath,
         .dll = try a.print("{s}/bin/libiconv-2.dll", .{path.basename(prefix)}),
     };
 }
@@ -551,14 +548,14 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const ucrt = try heldIconv(a, "D:/a/_temp/preflight-git/Git-2.56.0-x86_64/ucrt64/libexec/git-core");
-    try testing.expectEqualStrings("D:/a/_temp/preflight-git/Git-2.56.0-x86_64", ucrt.tree);
+    const ucrt = try heldIconv(a, "D:/a/_temp/preflight-git/Git-2.56.1-x86_64/ucrt64/libexec/git-core");
+    try testing.expectEqualStrings("D:/a/_temp/preflight-git/Git-2.56.1-x86_64", ucrt.tree);
     try testing.expectEqualStrings("ucrt64/bin/libiconv-2.dll", ucrt.dll);
     const mingw = try heldIconv(a, "C:/Program Files/Git/mingw64/libexec/git-core");
     try testing.expectEqualStrings("C:/Program Files/Git", mingw.tree);
     try testing.expectEqualStrings("mingw64/bin/libiconv-2.dll", mingw.dll);
-    try testing.expectError(error.NotTheHeldGit, heldIconv(a, "/usr/lib/git"));
-    try testing.expectError(error.NotTheHeldGit, heldIconv(a, "D:/Git/ucrt64/bin"));
+    try testing.expectError(error.NotAGitExecPath, heldIconv(a, "/usr/lib/git"));
+    try testing.expectError(error.NotAGitExecPath, heldIconv(a, "D:/Git/ucrt64/bin"));
 }
 
 /// The iconv the host's git converts through: Apple's on macOS, glibc's on

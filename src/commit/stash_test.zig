@@ -27,15 +27,15 @@ const who: object.Signature = .{
     .offset_minutes = 0,
 };
 
-/// Where the twins keep their refs: every test runs in both formats, the
-/// reftable one where the git on the path makes it (2.45).
+/// Where the twins keep their refs: every test runs in both formats.
 const Format = enum {
     files,
     reftable,
 
+    /// Both, where there is a git: `error.SkipZigTest` where there is none.
     fn all(gpa: Allocator, io: Io) ![]const Format {
-        if (try testgit.gitAtLeast(gpa, io, 2, 45)) return &.{ .files, .reftable };
-        return &.{.files};
+        try testgit.requireGit(gpa, io);
+        return &.{ .files, .reftable };
     }
 
     fn initArgs(f: Format) []const []const u8 {

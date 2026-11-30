@@ -103,7 +103,6 @@ test "every expression reads as git rev-parse reads it" {
 test "git 2.56, @{push} is what git rev-parse makes of it: push.default, push refspecs, a mirror, and a push remote given as a URL" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 56);
     const a = "https://example.invalid/a.git";
     const b = "https://example.invalid/b.git";
     const Case = struct { config: []const []const u8 };

@@ -116,7 +116,6 @@ fn compareAll(gpa: Allocator, io: Io, repo: *testgit.Repo) !void {
 test "last_modified names the commit git last-modified names for every path, in its order" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 55);
     var repo = try history(gpa, io, false);
     defer repo.deinit();
     try compareAll(gpa, io, &repo);
@@ -128,7 +127,6 @@ test "last_modified names the commit git last-modified names for every path, in 
 test "last_modified walks by generation, and places every path where the clock alone would lose some" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 55);
     var repo = try history(gpa, io, true);
     defer repo.deinit();
     // By date, git walks `4` before `5` and stops on its own bug.
@@ -159,7 +157,6 @@ test "last_modified walks by generation, and places every path where the clock a
 test "last_modified refuses a wildcard pathspec with a depth, as git does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 55);
     var repo = try history(gpa, io, false);
     defer repo.deinit();
     repo.report_failures = false;
@@ -174,7 +171,6 @@ test "last_modified refuses a wildcard pathspec with a depth, as git does" {
 test "diff.tree lists what git diff-tree lists at each depth, with subtrees and under a pathspec" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try testgit.requireGitVersion(gpa, io, 2, 55);
     var repo = try history(gpa, io, false);
     defer repo.deinit();
     var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
