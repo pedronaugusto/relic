@@ -2,6 +2,9 @@ const std = @import("std");
 /// airlock's build, for its test seam and the aegis it is built on.
 const airlock_build = @import("airlock");
 
+/// The ref formats the tests' comparisons with git run in (`-Dref-formats`).
+const RefFormats = enum { files, reftable, both };
+
 /// What a project that depends on relic builds: the `relic` module, on aegis,
 /// conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and ladar;
 /// `relic_lfs`, Git LFS, over strand; and `relic_net`, the network relic
@@ -326,6 +329,14 @@ pub fn dev(b: *std.Build, tools: type) void {
         "Run the test of a blob past 4 GiB, which takes minutes and gigabytes of disk",
     ) orelse false;
     build_options.addOption(bool, "large_objects", large_objects);
+    // The ref formats the comparisons with git run in: both by default, and
+    // a tier that leaves one to another tier says which it runs.
+    const ref_formats = b.option(
+        RefFormats,
+        "ref-formats",
+        "The ref formats the comparisons with git run in: files, reftable or both (the default)",
+    ) orelse .both;
+    build_options.addOption(RefFormats, "ref_formats", ref_formats);
     // Where a test leaves what a hosted job uploads with preflight's
     // timings (.zig-cache/preflight-timings, the job's artifact).
     build_options.addOptionPathUntracked("repo_root", p.path("."));

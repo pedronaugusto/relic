@@ -915,10 +915,15 @@ pub const RefFormat = enum {
 };
 
 /// The ref formats a comparison with git runs on: files and reftable, both
-/// of which git writes. `error.SkipZigTest` when there is no git.
+/// of which git writes, or the one the build's `-Dref-formats` names.
+/// `error.SkipZigTest` when there is no git.
 pub fn refFormats(gpa: Allocator, io: Io) ![]const RefFormat {
     try requireGit(gpa, io);
-    return &.{ .files, .reftable };
+    return switch (build_options.ref_formats) {
+        .both => &.{ .files, .reftable },
+        .files => &.{.files},
+        .reftable => &.{.reftable},
+    };
 }
 
 /// Run a comparison once for each ref format the git found writes
@@ -933,10 +938,13 @@ pub fn eachRefFormat(in_format: *const fn (RefFormat) anyerror!void) !void {
 }
 
 /// `eachRefFormat` for one format, for a comparison too long to run in
-/// both under one test's bound. `error.SkipZigTest` when there is no git.
+/// both under one test's bound. `error.SkipZigTest` when there is no git,
+/// or when the build's `-Dref-formats` leaves the format out.
 pub fn inRefFormat(format: RefFormat, in_format: *const fn (RefFormat) anyerror!void) !void {
-    try requireGit(std.testing.allocator, std.testing.io);
-    return in_format(format);
+    for (try refFormats(std.testing.allocator, std.testing.io)) |found| {
+        if (found == format) return in_format(format);
+    }
+    return error.SkipZigTest;
 }
 
 /// Whether the libcurl the `git` on the path was built with is at least
