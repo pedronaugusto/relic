@@ -109,10 +109,13 @@ const pack_cases = [_]PackCase{
 };
 
 fn packInFormat(format: testgit.RefFormat) !void {
+    // Built once, and each side of each case a copy.
+    var built = try refsFixture(format);
+    defer built.deinit();
     for (pack_cases, 0..) |case, n| {
-        var theirs = try refsFixture(format);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try refsFixture(format);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         // A ref naming an object that is not there stays loose.
         if (format == .files) for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
@@ -276,10 +279,13 @@ fn expireInFormat(format: testgit.RefFormat) !void {
         .{ .config = &.{&both}, .args = &.{ "--expire-unreachable=now", "--rewrite", "--updateref", "refs/heads/main", "HEAD" }, .options = .{ .clock = clock, .refs = &.{ "refs/heads/main", "HEAD" }, .expire_unreachable = date.expire_all, .rewrite = true, .update_ref = true } },
         .{ .config = &.{&both}, .args = &.{ "--expire=40.days.ago", "--all" }, .options = .{ .clock = clock, .expire = .fromRaw(now - 40 * day) } },
     };
+    // Built once, and each side of each case a copy.
+    var built = try logsFixture(format, now);
+    defer built.deinit();
     for (cases, 0..) |case, n| {
-        var theirs = try logsFixture(format, now);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try logsFixture(format, now);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
             for (case.config) |group| for (group) |pair| try r.exec(io, &.{ "config", pair[0], pair[1] });

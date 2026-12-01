@@ -101,10 +101,13 @@ const Case = struct {
 
 fn compare(format: testgit.RefFormat, cases: []const Case, configure: ?*const fn (*testgit.Repo, i64) anyerror!void) !void {
     const now = Io.Clock.real.now(io).toSeconds();
+    // Built once, and each side of each case a copy.
+    var built = try shared.fixture(format, now);
+    defer built.deinit();
     for (cases, 0..) |case, n| {
-        var theirs = try shared.fixture(format, now);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try shared.fixture(format, now);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
             // Both sides' dates the same second, however long apart they run.
@@ -267,7 +270,7 @@ test "gc prunes the worktrees gone longer than gc.worktreePruneExpire and the pa
     const now = Io.Clock.real.now(io).toSeconds();
     var theirs = try shared.fixture(.files, now);
     defer theirs.deinit();
-    var ours = try shared.fixture(.files, now);
+    var ours = try testgit.Repo.copyOfDated(gpa, io, &theirs);
     defer ours.deinit();
     try leftovers(&theirs, now);
     try leftovers(&ours, now);

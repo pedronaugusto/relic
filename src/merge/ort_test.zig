@@ -12,6 +12,7 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const ort = @import("ort.zig");
 const testgit = @import("../testing/git.zig");
+const history = @import("../testing/history.zig");
 
 const Oid = hash.Oid;
 
@@ -46,10 +47,15 @@ fn visible(gpa: Allocator, bytes: []const u8) ![]u8 {
     return out;
 }
 
-fn revParse(gpa: Allocator, io: Io, repo: *testgit.Repo, rev: []const u8) !Oid {
-    const text = try repo.line(io, &.{ "rev-parse", rev });
+/// `a` and `b` as git's `rev-parse` names them, from one process of git's.
+fn revParsePair(gpa: Allocator, io: Io, repo: *testgit.Repo, a: []const u8, b: []const u8) ![2]Oid {
+    const text = try repo.run(io, &.{ "rev-parse", a, b });
     defer gpa.free(text);
-    return Oid.parse(.sha1, text);
+    var names = std.mem.tokenizeScalar(u8, text, '\n');
+    var oids: [2]Oid = undefined;
+    for (&oids) |*oid| oid.* = try Oid.parse(.sha1, names.next() orelse return error.TestUnexpectedResult);
+    if (names.next() != null) return error.TestUnexpectedResult;
+    return oids;
 }
 
 /// The submodule at `sub/`, opened the way a caller would open it.
@@ -97,7 +103,8 @@ fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8
     var opts = options;
     opts.labels.ours = ours;
     opts.labels.theirs = theirs;
-    const merged = ort.commits(gpa, io, &db, .{ .ours = try revParse(gpa, io, repo, ours), .theirs = try revParse(gpa, io, repo, theirs), .bases = null }, opts);
+    const tips = try revParsePair(gpa, io, repo, ours, theirs);
+    const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, opts);
     // On a few histories git's merge fails before it writes a tree, and
     // prints none. There the merge has to stop too, on the same checks.
     if (expected.len == 0 and git.code > 1) {
@@ -199,7 +206,8 @@ test "a directory rename split is unclean with no path conflicted, as git's merg
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    var result = try ort.commits(gpa, io, &db, .{ .ours = try revParse(gpa, io, &repo, "main"), .theirs = try revParse(gpa, io, &repo, "topic"), .bases = null }, .{});
+    const tips = try revParsePair(gpa, io, &repo, "main", "topic");
+    var result = try ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
     defer result.deinit();
     try std.testing.expectEqual(0, result.conflicted.len);
     try std.testing.expect(!result.isClean());
@@ -240,7 +248,8 @@ test "trees nested to git's depth limit merge, and deeper ones are refused by na
         defer git_dir.close(io);
         var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
         defer db.deinit(io);
-        const merged = ort.commits(gpa, io, &db, .{ .ours = try revParse(gpa, io, &repo, "main"), .theirs = try revParse(gpa, io, &repo, "topic"), .bases = null }, .{});
+        const tips = try revParsePair(gpa, io, &repo, "main", "topic");
+        const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
         if (depth > ort.max_tree_depth) {
             try std.testing.expectError(error.TreeTooDeep, merged);
         } else {
@@ -553,7 +562,7 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
         }
         return err;
     };
-    try repo.exec(io, &.{ "config", "merge.directoryRenames", "true" });
+    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
     expectSameMerge(gpa, io, &repo, "main", "topic", .{ .directory_renames = .on }) catch |err| {
         std.debug.print("seed {d}, directory renames on\n", .{seed});
         return err;
@@ -1152,9 +1161,9 @@ test "a rename search too big for merge.renameLimit is skipped as git skips it" 
     }
     try commitAll(io, &repo, "topic renames");
 
-    try repo.exec(io, &.{ "config", "merge.renameLimit", "2" });
+    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "2" } }});
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{ .rename_limit = 2 });
-    try repo.exec(io, &.{ "config", "merge.renameLimit", "4" });
+    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "4" } }});
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{ .rename_limit = 4 });
 }
 
@@ -1186,9 +1195,8 @@ fn expectSameDiff(gpa: Allocator, io: Io, repo: *testgit.Repo, flags: []const []
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    const old_tree = try revParse(gpa, io, repo, "main~1^{tree}");
-    const new_tree = try revParse(gpa, io, repo, "main^{tree}");
-    var changes = try diff.tree(gpa, io, &db, .{ .old = old_tree, .new = new_tree }, .{ .renames = options });
+    const trees = try revParsePair(gpa, io, repo, "main~1^{tree}", "main^{tree}");
+    var changes = try diff.tree(gpa, io, &db, .{ .old = trees[0], .new = trees[1] }, .{ .renames = options });
     defer changes.deinit();
     const got = try renderNameStatus(gpa, &changes);
     defer gpa.free(got);

@@ -233,10 +233,13 @@ const Case = struct { args: []const []const u8, options: repack_mod.Options };
 
 fn compare(format: testgit.RefFormat, cases: []const Case, configure: ?*const fn (*testgit.Repo, i64) anyerror!void) !void {
     const now = std.Io.Clock.real.now(io).toSeconds();
+    // Built once, and each side of each case a copy.
+    var built = try fixture(format, now);
+    defer built.deinit();
     for (cases, 0..) |case, n| {
-        var theirs = try fixture(format, now);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try fixture(format, now);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         if (configure) |c| {
             try c(&theirs, now);

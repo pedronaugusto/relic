@@ -2374,54 +2374,82 @@ test "several remotes are fetched as git fetches them: fetch.all and skipFetchAl
 /// and `super`, holding `lib` and, at `vendor/inner`, `inner` again; each
 /// made in `work/<name>` and pushed to the bare one the server serves,
 /// which hands out any commit asked for by name.
+///
+/// Git builds the first world of a run (`builtWorld`), and every world is a
+/// copy of it with a server of its own: building one is three `git
+/// submodule add`s, a shell script that clones over HTTP, and some thirty
+/// other processes of git's.
 const SubmoduleWorld = struct {
     root: testing.TmpDir,
-    work: testgit.Repo,
+    work: testing.TmpDir,
     server: *testremote.HttpServer,
     root_path: []u8,
 
     fn init(gpa: Allocator, io: Io) !SubmoduleWorld {
+        const built = try builtWorld(io);
         var root = testing.tmpDir(.{ .iterate = true });
         errdefer root.cleanup();
+        try testgit.copyTree(gpa, io, built.root.dir, root.dir);
+        var work = testing.tmpDir(.{ .iterate = true });
+        errdefer work.cleanup();
+        try testgit.copyTree(gpa, io, built.work.dir, work.dir);
         const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
         errdefer server.stop();
         const root_path = try testremote.absolutePath(gpa, io, root.dir);
         errdefer gpa.free(root_path);
-        var work = try testgit.Repo.init(gpa, io, &.{});
-        errdefer work.deinit();
         var world: SubmoduleWorld = .{ .root = root, .work = work, .server = server, .root_path = root_path };
-        for ([_][]const u8{ "inner", "lib", "super" }) |name| {
-            const bare = try gpa.print("{s}/{s}.git", .{ root_path, name });
-            defer gpa.free(bare);
-            try world.git(gpa, io, ".", &.{ "init", "-q", "--bare", "-b", "main", bare });
-            try world.git(gpa, io, ".", &.{ "--git-dir", bare, "config", "uploadpack.allowAnySHA1InWant", "true" });
-            try world.git(gpa, io, ".", &.{ "--git-dir", bare, "config", "uploadpack.allowFilter", "true" });
-            try world.git(gpa, io, ".", &.{ "init", "-q", "-b", "main", name });
-            const served = try world.url(gpa, name);
-            defer gpa.free(served);
-            try world.git(gpa, io, name, &.{ "remote", "add", "origin", served });
-            // The server takes no pushes; each goes to the bare repository.
-            try world.git(gpa, io, name, &.{ "remote", "set-url", "--push", "origin", bare });
-            var dir = try world.work.dir.openDir(io, name, .{});
-            defer dir.close(io);
-            try dir.writeFile(io, .{ .sub_path = "README", .data = name });
-            try world.git(gpa, io, name, &.{ "add", "README" });
-            if (std.mem.eql(u8, name, "lib")) try world.git(gpa, io, name, &.{ "submodule", "add", "-q", "../inner.git", "inner" });
-            if (std.mem.eql(u8, name, "super")) {
-                try world.git(gpa, io, name, &.{ "submodule", "add", "-q", "../lib.git", "lib" });
-                try world.git(gpa, io, name, &.{ "submodule", "add", "-q", "../inner.git", "vendor/inner" });
-            }
-            try world.git(gpa, io, name, &.{ "commit", "-q", "-m", name });
-            try world.git(gpa, io, name, &.{ "push", "-q", "origin", "main" });
-        }
+        try world.moveFrom(gpa, io, built);
         return world;
     }
 
     fn deinit(w: *SubmoduleWorld, gpa: Allocator) void {
-        w.work.deinit();
+        w.work.cleanup();
         w.server.stop();
         gpa.free(w.root_path);
         w.root.cleanup();
+    }
+
+    /// What in the copied repositories names the built world's server or
+    /// directory, each remote's URL and push URL and the submodules' clone
+    /// entries in their reflogs, made to name this world's, as git would
+    /// have written them building it here. Objects name neither. A file
+    /// that names the built world's in a form not moved is refused, rather
+    /// than left pushing to the built world's bare repositories.
+    fn moveFrom(w: *SubmoduleWorld, gpa: Allocator, io: Io, built: *const BuiltWorld) !void {
+        const served = try w.server.url(gpa, "");
+        defer gpa.free(served);
+        // A config value holds a backslash, Windows' separator, doubled.
+        const escaped = try std.mem.replaceOwned(u8, gpa, w.root_path, "\\", "\\\\");
+        defer gpa.free(escaped);
+        const moves = [_][2][]const u8{
+            .{ built.url, served },
+            .{ built.root_escaped, escaped },
+            .{ built.root_path, w.root_path },
+        };
+        var walker = try w.work.dir.walk(gpa);
+        defer walker.deinit();
+        entries: while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            var parts = std.mem.tokenizeAny(u8, entry.path, "/\\");
+            while (parts.next()) |part| if (std.mem.eql(u8, part, "objects")) continue :entries;
+            var text = try w.work.dir.readFileAlloc(io, entry.path, gpa, .unlimited);
+            defer gpa.free(text);
+            var moved = false;
+            for (moves) |move| {
+                if (std.mem.indexOf(u8, text, move[0]) == null) continue;
+                const next = try std.mem.replaceOwned(u8, gpa, text, move[0], move[1]);
+                gpa.free(text);
+                text = next;
+                moved = true;
+            }
+            for ([_][]const u8{ &built.root.sub_path, built.host }) |left| {
+                if (std.mem.indexOf(u8, text, left) != null) {
+                    std.debug.print("{s} still names the built world's {s}\n", .{ entry.path, left });
+                    return error.WorldNotMoved;
+                }
+            }
+            if (moved) try w.work.dir.writeFile(io, .{ .sub_path = entry.path, .data = text });
+        }
     }
 
     fn url(w: *SubmoduleWorld, gpa: Allocator, name: []const u8) ![]u8 {
@@ -2431,10 +2459,7 @@ const SubmoduleWorld = struct {
     }
 
     fn git(w: *SubmoduleWorld, gpa: Allocator, io: Io, at: []const u8, args: []const []const u8) !void {
-        var dir = try w.work.dir.openDir(io, at, .{});
-        defer dir.close(io);
-        const out = try testremote.gitInput(gpa, io, dir, args, "");
-        gpa.free(out);
+        try gitIn(gpa, io, w.work.dir, at, args);
     }
 
     /// A clone of `super` with every submodule checked out, by git.
@@ -2478,6 +2503,80 @@ const SubmoduleWorld = struct {
         try w.git(gpa, io, "super", &.{ "push", "-q", "origin", "main" });
     }
 };
+
+/// `args` run by git at `at` under `work`.
+fn gitIn(gpa: Allocator, io: Io, work: Io.Dir, at: []const u8, args: []const []const u8) !void {
+    var dir = try work.openDir(io, at, .{});
+    defer dir.close(io);
+    const out = try testremote.gitInput(gpa, io, dir, args, "");
+    gpa.free(out);
+}
+
+/// The world git built, kept for the run's copies: its directories, and the
+/// server's URL and the directory's path it was built at.
+const BuiltWorld = struct {
+    root: testing.TmpDir,
+    work: testgit.Repo,
+    /// `http://127.0.0.1:<port>/`.
+    url: []u8,
+    /// `127.0.0.1:<port>/`, `url` but its scheme, which another port's
+    /// URL does not hold.
+    host: []const u8,
+    root_path: []u8,
+    /// `root_path` as a config value holds it.
+    root_escaped: []u8,
+};
+
+var built_world: ?BuiltWorld = null;
+
+/// The world, built by git the first time a test asks for one, as each test
+/// built its own before.
+fn builtWorld(io: Io) !*const BuiltWorld {
+    if (built_world) |*built| return built;
+    // Kept to the run's end, past every test's leak check.
+    const gpa = std.heap.page_allocator;
+    var root = testing.tmpDir(.{ .iterate = true });
+    errdefer root.cleanup();
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer server.stop();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    errdefer gpa.free(root_path);
+    const root_escaped = try std.mem.replaceOwned(u8, gpa, root_path, "\\", "\\\\");
+    errdefer gpa.free(root_escaped);
+    const served = try server.url(gpa, "");
+    errdefer gpa.free(served);
+    var work = try testgit.Repo.init(gpa, io, &.{});
+    errdefer work.deinit();
+    for ([_][]const u8{ "inner", "lib", "super" }) |name| {
+        const bare = try gpa.print("{s}/{s}.git", .{ root_path, name });
+        defer gpa.free(bare);
+        try gitIn(gpa, io, work.dir, ".", &.{ "init", "-q", "--bare", "-b", "main", bare });
+        try gitIn(gpa, io, work.dir, ".", &.{ "--git-dir", bare, "config", "uploadpack.allowAnySHA1InWant", "true" });
+        try gitIn(gpa, io, work.dir, ".", &.{ "--git-dir", bare, "config", "uploadpack.allowFilter", "true" });
+        try gitIn(gpa, io, work.dir, ".", &.{ "init", "-q", "-b", "main", name });
+        const file = try gpa.print("{s}.git", .{name});
+        defer gpa.free(file);
+        const name_url = try server.url(gpa, file);
+        defer gpa.free(name_url);
+        try gitIn(gpa, io, work.dir, name, &.{ "remote", "add", "origin", name_url });
+        // The server takes no pushes; each goes to the bare repository.
+        try gitIn(gpa, io, work.dir, name, &.{ "remote", "set-url", "--push", "origin", bare });
+        var dir = try work.dir.openDir(io, name, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "README", .data = name });
+        try gitIn(gpa, io, work.dir, name, &.{ "add", "README" });
+        if (std.mem.eql(u8, name, "lib")) try gitIn(gpa, io, work.dir, name, &.{ "submodule", "add", "-q", "../inner.git", "inner" });
+        if (std.mem.eql(u8, name, "super")) {
+            try gitIn(gpa, io, work.dir, name, &.{ "submodule", "add", "-q", "../lib.git", "lib" });
+            try gitIn(gpa, io, work.dir, name, &.{ "submodule", "add", "-q", "../inner.git", "vendor/inner" });
+        }
+        try gitIn(gpa, io, work.dir, name, &.{ "commit", "-q", "-m", name });
+        try gitIn(gpa, io, work.dir, name, &.{ "push", "-q", "origin", "main" });
+    }
+    const host = served["http://".len..];
+    built_world = .{ .root = root, .work = work, .url = served, .host = host, .root_path = root_path, .root_escaped = root_escaped };
+    return &built_world.?;
+}
 
 /// Each git directory of two clones the same: refs and `FETCH_HEAD`.
 fn expectSameSubmoduleFetch(gpa: Allocator, io: Io, world: *SubmoduleWorld) !void {

@@ -105,10 +105,13 @@ fn recordConflicts(r: *testgit.Repo, ages: []const i64, now: i64) !void {
 
 fn compare(format: testgit.RefFormat, cases: []const Case) !void {
     const now = Io.Clock.real.now(io).toSeconds();
+    // Built once, and each side of each case a copy.
+    var built = try shared.fixture(format, now);
+    defer built.deinit();
     for (cases, 0..) |case, n| {
-        var theirs = try shared.fixture(format, now);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try shared.fixture(format, now);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
             var expire: [32]u8 = undefined;
