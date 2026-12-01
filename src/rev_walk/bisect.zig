@@ -1453,9 +1453,11 @@ const Twin = struct {
         errdefer t.env.deinit();
         t.git = try testgit.Repo.init(gpa, io, format.initArgs());
         errdefer t.git.deinit();
-        t.ours = try testgit.Repo.init(gpa, io, format.initArgs());
-        errdefer t.ours.deinit();
-        for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        // The history built once, in git's copy; this package's copy is a
+        // twin of it, the same objects, refs and logs, for an index refresh
+        // where building it again starts every git command once more.
+        {
+            const r = &t.git;
             r.environ = &t.env;
             var when: i64 = 1_700_000_000;
             var n: usize = 0;
@@ -1502,6 +1504,9 @@ const Twin = struct {
             }
             for (0..10) |_| try commit(io, r, &t.env, &when, &n, "");
         }
+        t.ours = try testgit.Repo.copyOf(gpa, io, &t.git);
+        errdefer t.ours.deinit();
+        t.ours.environ = &t.env;
         t.repo = try Repository.open(gpa, io, t.ours.dir, .{});
     }
 

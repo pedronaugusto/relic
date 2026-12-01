@@ -162,10 +162,13 @@ fn pruneInFormat(format: testgit.RefFormat) !void {
         .{ .args = &.{"--expire=never"}, .options = .{ .expire = .fromRaw(0) } },
         .{ .args = &.{"--expire=200.days.ago"}, .options = .{ .expire = .fromRaw(now - 200 * day) } },
     };
+    // Built once, and each side of each case a copy.
+    var built = try fixture(format, now);
+    defer built.deinit();
     for (cases, 0..) |case, n| {
-        var theirs = try fixture(format, now);
+        var theirs = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer theirs.deinit();
-        var ours = try fixture(format, now);
+        var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
