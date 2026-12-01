@@ -30,6 +30,7 @@ const build_options = @import("build_options");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
+const fs = @import("../fs/fs.zig");
 const conduit = @import("conduit");
 const shakedown = @import("shakedown");
 
@@ -118,7 +119,8 @@ pub const Repo = struct {
     /// process start. What names `source`'s directory by an absolute path —
     /// a submodule's URL — still names it, so `source` outlives the twin.
     /// The copied files are new to the file system, so every index, the
-    /// submodules' too, is refreshed, as clean as git left `source`'s.
+    /// submodules' too, is refreshed, as clean as git left `source`'s, its
+    /// conflict stages kept: a refresh that meets one goes on past it.
     ///
     /// The submodules' only where the copy has one checked out, a `.git`
     /// below its top: `git submodule` is still a shell script, which costs
@@ -136,8 +138,34 @@ pub const Repo = struct {
         errdefer isolated.deinit();
         const nested = try copyTreeCounting(gpa, io, source.dir, tmp.dir);
         var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
-        try repo.exec(io, &.{ "update-index", "-q", "--refresh" });
-        if (nested != 0) try repo.exec(io, &.{ "submodule", "foreach", "--quiet", "--recursive", "git update-index -q --refresh" });
+        try repo.exec(io, &.{ "update-index", "-q", "--unmerged", "--refresh" });
+        if (nested != 0) try repo.exec(io, &.{ "submodule", "foreach", "--quiet", "--recursive", "git update-index -q --unmerged --refresh" });
+        return repo;
+    }
+
+    /// `copyOf`, with what reads a file's age reading the copy's as
+    /// `source`'s: each file's time under `.git` but the index, which the
+    /// refresh writes, as an object's or a pack's that a repack, a prune or
+    /// a gc goes by; and the commit dates `source`'s environment fixes. A
+    /// fixture built once and copied this way for each side of a comparison
+    /// is the fixture built twice, for one process of git's a copy.
+    pub fn copyOfDated(gpa: Allocator, io: Io, source: *const Repo) !Repo {
+        var repo = try copyOf(gpa, io, source);
+        errdefer repo.deinit();
+        var from = try source.dir.openDir(io, ".git", .{ .iterate = true });
+        defer from.close(io);
+        var to = try repo.dir.openDir(io, ".git", .{});
+        defer to.close(io);
+        var walker = try from.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or std.mem.eql(u8, entry.path, "index")) continue;
+            const stat = try from.statFile(io, entry.path, .{});
+            try fs.setTimestamps(io, to, entry.path, .{ .modify_timestamp = .{ .new = stat.mtime } });
+        }
+        if (source.isolated) |map| for ([_][]const u8{ "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE" }) |name| {
+            if (map.get(name)) |value| try repo.isolated.?.put(name, value);
+        };
         return repo;
     }
 
@@ -814,6 +842,22 @@ pub fn corpusCases(full: usize) usize {
 /// link, is refused.
 pub fn copyTree(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir) !void {
     _ = try copyTreeCounting(gpa, io, from, to);
+}
+
+/// Whether `copyTree` copies the repository at `dir` whole, as git left it:
+/// nothing but directories and files in it, and no linked worktree, whose
+/// files name the repository's directory by its absolute path.
+pub fn copiesWhole(gpa: Allocator, io: Io, dir: Io.Dir) !bool {
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => if (std.mem.eql(u8, entry.path, ".git" ++ std.fs.path.sep_str ++ "worktrees")) return false,
+            .file => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// `copyTree`, and how many `.git`s, a checked-out submodule's file or
