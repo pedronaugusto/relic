@@ -170,6 +170,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `zig build test -Dref-formats=files|reftable|both` (default `both`) runs the comparisons with git in the ref formats it names: a tier that leaves the reftable format to another says so in its own arguments.
 - Types a public declaration already named are public, so a caller can name what it is handed: `odb.pack.Cache.Entry` and `Cache.Key`, `odb.pack.Writer.Sink` and `Writer.Mark`, `odb.Odb.Stream.Backing` and `Odb.LooseInflate`, `odb.delta.Index`, `hash.Hasher.State`, `commit.notes`' `Leaf`, `IntNode`, `Ptr` and `Notes.Writing`, `config.Config.Plan`, `pretty.refs`' `ObjectData` and `Format.Part`, `diff.driver.Rule.Reg`, `rev_walk.path_walk.List`, `submodule.WalkFrame` and `process.program.CommandLine` and `worktree.filter.StreamFilter.IdentState`.
 - `process.program.Running.kill_failure`: a `killWait` that failed while a program was killed, kept where it was dropped.
 - `wire.connection.Connection.cause_target` and `Connection.CauseTarget`: where a connection's failure is recorded.
