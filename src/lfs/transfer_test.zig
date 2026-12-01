@@ -11,7 +11,6 @@
 const core = @import("relic_core");
 const fs = core.fs.engine;
 const progress_mod = core.report.progress;
-const testgit = @import("../testing/git.zig");
 const std = @import("std");
 const gitdate = core.text.date;
 const filter_mod = @import("filter.zig");
