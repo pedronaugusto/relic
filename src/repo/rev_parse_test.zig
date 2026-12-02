@@ -50,7 +50,7 @@ test "every expression reads as git rev-parse reads it" {
     try r.exec(io, &.{ "merge", "-q", "--no-edit", "side" });
     try r.exec(io, &.{ "checkout", "-q", "side" });
     try r.exec(io, &.{ "checkout", "-q", "main" });
-    try r.exec(io, &.{ "remote", "add", "origin", "https://example.invalid/r.git" });
+    try r.addRemote(io, "origin", "https://example.invalid/r.git");
     try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
     try r.exec(io, &.{ "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main" });
     try r.setConfig(io, "branch.main.remote", "origin");
@@ -129,8 +129,8 @@ test "git 2.56, @{push} is what git rev-parse makes of it: push.default, push re
         var r = try testgit.Repo.init(gpa, io, &.{});
         defer r.deinit();
         for ([_][]const u8{ "one", "two", "three" }) |message| try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
-        try r.exec(io, &.{ "remote", "add", "origin", a });
-        try r.exec(io, &.{ "remote", "add", "other", b });
+        try r.addRemote(io, "origin", a);
+        try r.addRemote(io, "other", b);
         try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
         try r.exec(io, &.{ "update-ref", "refs/remotes/other/main", "HEAD~2" });
         try r.exec(io, &.{ "update-ref", "refs/remotes/other/feature", "HEAD" });

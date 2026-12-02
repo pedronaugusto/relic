@@ -428,8 +428,8 @@ test "the prefetch task fetches each remote into refs/prefetch/ as git's" {
     var repos: [2]testgit.Repo = undefined;
     for (&repos) |*r| {
         r.* = try testgit.Repo.init(gpa, io, &.{});
-        try r.exec(io, &.{ "remote", "add", "origin", source_path });
-        try r.exec(io, &.{ "remote", "add", "skipped", source_path });
+        try r.addRemote(io, "origin", source_path);
+        try r.addRemote(io, "skipped", source_path);
         try r.setConfig(io, "remote.skipped.skipDefaultUpdate", "true");
         try r.exec(io, &.{ "fetch", "-q", "origin" });
     }
@@ -573,7 +573,7 @@ test "a cancel that lands in the prefetch comes back through maintenance.Prefetc
     const source_path = source_buf[0..try source.dir.realPath(io, &source_buf)];
     var ours = try testgit.Repo.init(gpa, io, &.{});
     defer ours.deinit();
-    try ours.exec(io, &.{ "remote", "add", "origin", source_path });
+    try ours.addRemote(io, "origin", source_path);
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
     const Prefetch = struct {

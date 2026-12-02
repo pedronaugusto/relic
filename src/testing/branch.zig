@@ -26,7 +26,7 @@ fn script(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.exec(io, &.{ "commit", "-q", "-am", "two" });
     try repo.exec(io, &.{ "branch", "topic" });
     try repo.exec(io, &.{ "clone", "-q", "--bare", ".", ".git/origin.git" });
-    try repo.exec(io, &.{ "remote", "add", "origin", ".git/origin.git" });
+    try repo.addRemote(io, "origin", ".git/origin.git");
     try repo.exec(io, &.{ "fetch", "-q", "origin" });
 }
 
@@ -232,8 +232,8 @@ test "a branch no local ref has is guessed from the one remote that has it, or c
         try repo.writeFile(io, "a", "a\n");
         try repo.exec(io, &.{ "add", "a" });
         try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
-        try repo.exec(io, &.{ "remote", "add", "origin", "../origin" });
-        try repo.exec(io, &.{ "remote", "add", "upstream", "../upstream" });
+        try repo.addRemote(io, "origin", "../origin");
+        try repo.addRemote(io, "upstream", "../upstream");
         try repo.setConfig(io, "remote.upstream.fetch", "+refs/heads/*:refs/remotes/up/*");
         for ([_][]const u8{ "refs/remotes/origin/only-origin", "refs/remotes/origin/both", "refs/remotes/up/both", "refs/remotes/up/only-upstream" }) |ref| try repo.exec(io, &.{ "update-ref", ref, "HEAD" });
         if (case.default_remote) |r| try repo.setConfig(io, "checkout.defaultRemote", r);
