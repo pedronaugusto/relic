@@ -101,8 +101,22 @@ pub fn absolutePath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
 
 /// A history in a real repository, for a remote to be fetched from: files
 /// that change a little each commit, a directory, a branch, a lightweight
-/// tag and annotated tags, one of them on a commit below a tip.
+/// tag and annotated tags, one of them on a commit below a tip. A copy of
+/// the one git built for the first caller asking for as many commits: the
+/// isolated environment fixes every date, so building it again makes the
+/// same repository, a process of git's for each step.
 pub fn historyRepo(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {
+    return testgit.Repo.copyOf(gpa, io, try builtHistory(io, commits));
+}
+
+/// The histories `historyRepo` built, by their count of commits, kept for
+/// the test process on the page allocator, past every test's leak check.
+/// Tests run one at a time in it.
+var built_histories: std.ArrayList(struct { commits: usize, repo: testgit.Repo }) = .empty;
+
+fn builtHistory(io: Io, commits: usize) !*const testgit.Repo {
+    for (built_histories.items) |*built| if (built.commits == commits) return &built.repo;
+    const gpa = std.heap.page_allocator;
     var repo = try testgit.Repo.init(gpa, io, &.{});
     errdefer repo.deinit();
     try addCommits(gpa, io, &repo, 0, commits);
@@ -112,8 +126,24 @@ pub fn historyRepo(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {
         try repo.exec(io, &.{ "tag", "-a", "old", "-m", "an old one", "HEAD~1" });
         try repo.exec(io, &.{ "branch", "side", "HEAD~1" });
     }
-    return repo;
+    try built_histories.append(gpa, .{ .commits = commits, .repo = repo });
+    return &built_histories.items[built_histories.items.len - 1].repo;
 }
+
+/// A new repository holding `count` commits of `addCommits`, numbered from
+/// `first`: a copy of the one git built for the first caller asking for
+/// the same, as `historyRepo` is.
+pub fn commitsRepo(gpa: Allocator, io: Io, first: usize, count: usize) !testgit.Repo {
+    for (built_commits.items) |*built| if (built.first == first and built.count == count) return testgit.Repo.copyOf(gpa, io, &built.repo);
+    const page = std.heap.page_allocator;
+    var repo = try testgit.Repo.init(page, io, &.{});
+    errdefer repo.deinit();
+    try addCommits(page, io, &repo, first, count);
+    try built_commits.append(page, .{ .first = first, .count = count, .repo = repo });
+    return testgit.Repo.copyOf(gpa, io, &built_commits.items[built_commits.items.len - 1].repo);
+}
+
+var built_commits: std.ArrayList(struct { first: usize, count: usize, repo: testgit.Repo }) = .empty;
 
 /// Add `count` commits to `repo`'s current branch, numbered from `first`.
 pub fn addCommits(gpa: Allocator, io: Io, repo: *testgit.Repo, first: usize, count: usize) !void {
