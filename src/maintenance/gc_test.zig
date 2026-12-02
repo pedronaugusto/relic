@@ -232,18 +232,27 @@ fn logsFixture(format: testgit.RefFormat, now: i64) !testgit.Repo {
 }
 
 /// Every log's entries as `reflog show` gives them, and in the files
-/// format the log files' bytes.
+/// format the log files' bytes. Every log's entries come from one `reflog
+/// show`, each named by its log and its place in it (`%gD`).
 fn logsState(repo: *testgit.Repo, format: testgit.RefFormat) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const names = try repo.run(io, &.{ "reflog", "list" });
     defer gpa.free(names);
     try out.appendSlice(gpa, names);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ "reflog", "show", "--format=%gD %H %gs %ct" });
     var lines = std.mem.tokenizeScalar(u8, names, '\n');
-    while (lines.next()) |name| {
-        const shown = try repo.run(io, &.{ "reflog", "show", "--format=%H %gs %ct", name });
+    while (lines.next()) |name| try argv.append(gpa, name);
+    if (argv.items.len > 3) {
+        try argv.append(gpa, "--");
+        const shown = try repo.run(io, argv.items);
         defer gpa.free(shown);
-        try out.print(gpa, "{s}:\n{s}", .{ name, shown });
+        try out.appendSlice(gpa, shown);
+    }
+    lines.reset();
+    while (lines.next()) |name| {
         if (format == .files) {
             const path = try gpa.print(".git/logs/{s}", .{name});
             defer gpa.free(path);
