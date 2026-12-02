@@ -196,17 +196,11 @@ const Twins = struct {
     }
 };
 
-fn sortedLines(gpa: Allocator, text: []const u8, column: ?usize) ![]u8 {
+fn sortedLines(gpa: Allocator, text: []const u8) ![]u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(gpa);
     var it = std.mem.tokenizeScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        if (column) |c| {
-            var words = std.mem.tokenizeScalar(u8, line, ' ');
-            for (0..c) |_| _ = words.next();
-            try lines.append(gpa, words.next().?);
-        } else try lines.append(gpa, line);
-    }
+    while (it.next()) |line| try lines.append(gpa, line);
     std.mem.sort([]const u8, lines.items, {}, lessThan);
     return std.mem.join(gpa, "\n", lines.items);
 }
@@ -215,8 +209,29 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+/// The object names a version 2 pack index lists, a line each, as the
+/// second column of `git show-index` says them, read here rather than by a
+/// process of git's a pack: git reads every pack whole in `expectSame`'s
+/// `rev-list --objects`. An index that is not one is refused.
+fn indexedObjects(gpa: Allocator, idx: []const u8) ![]u8 {
+    const header = 8 + 256 * 4;
+    if (idx.len < header or !std.mem.eql(u8, idx[0..8], "\xfftOc\x00\x00\x00\x02")) return error.NotAPackIndex;
+    var previous: u32 = 0;
+    for (0..256) |i| {
+        const count = std.mem.readInt(u32, idx[8 + 4 * i ..][0..4], .big);
+        if (count < previous) return error.NotAPackIndex;
+        previous = count;
+    }
+    const names = idx[header..];
+    if (names.len < @as(usize, previous) * 20) return error.NotAPackIndex;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..previous) |i| try out.print(gpa, "{x}\n", .{names[20 * i ..][0..20]});
+    return out.toOwnedSlice(gpa);
+}
+
 /// Each pack's objects, a pack to a paragraph, the packs sorted.
-fn packs(gpa: Allocator, io: Io, server: *Server, dir: Io.Dir) ![]u8 {
+fn packs(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
     var pack_dir = try dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
     defer pack_dir.close(io);
     var each: std.ArrayList([]u8) = .empty;
@@ -229,9 +244,9 @@ fn packs(gpa: Allocator, io: Io, server: *Server, dir: Io.Dir) ![]u8 {
         if (!std.mem.endsWith(u8, entry.name, ".idx")) continue;
         const idx = try pack_dir.readFileAlloc(io, entry.name, gpa, .unlimited);
         defer gpa.free(idx);
-        const listed = try testremote.gitInputEnv(gpa, io, dir, &server.env, &.{"show-index"}, idx, true);
+        const listed = try indexedObjects(gpa, idx);
         defer gpa.free(listed);
-        try each.append(gpa, try sortedLines(gpa, listed, 1));
+        try each.append(gpa, try sortedLines(gpa, listed));
     }
     std.mem.sort([]u8, each.items, {}, struct {
         fn f(_: void, a: []u8, b: []u8) bool {
@@ -246,8 +261,8 @@ fn expectSame(gpa: Allocator, io: Io, server: *Server, twins: *Twins) !void {
     for ([_]Io.Dir{ twins.by_git, twins.by_relic }, 0..) |dir, i| {
         const listed = try testremote.gitInputEnv(gpa, io, dir, &server.env, &.{ "rev-list", "--objects", "--missing=print", "--all" }, "", true);
         defer gpa.free(listed);
-        outputs[i][0] = try sortedLines(gpa, listed, null);
-        outputs[i][1] = try packs(gpa, io, server, dir);
+        outputs[i][0] = try sortedLines(gpa, listed);
+        outputs[i][1] = try packs(gpa, io, dir);
     }
     defer for (outputs) |pair| for (pair) |o| gpa.free(o);
     try testing.expectEqualStrings(outputs[0][0], outputs[1][0]);
