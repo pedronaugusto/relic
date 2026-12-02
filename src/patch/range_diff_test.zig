@@ -43,6 +43,39 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, args: []const []const u8,
     };
 }
 
+/// Linear series for one `git fast-import`: each commit writes one file
+/// over its parent's tree, as the fixture's identity at the fixture's date,
+/// its message as `git commit -m` stores it. The commits `commitAll` would
+/// make, a process of git's for all of them rather than two each.
+const Series = struct {
+    gpa: Allocator,
+    stream: std.ArrayList(u8) = .empty,
+
+    fn deinit(s: *Series) void {
+        s.stream.deinit(s.gpa);
+    }
+
+    /// A commit on `ref`, from `from` when the branch starts there, writing
+    /// `content` to `path`.
+    fn commit(s: *Series, ref: []const u8, from: ?[]const u8, path: []const u8, content: []const u8, message: []const u8) !void {
+        const who = "Fixture <fixture@example.com> 1700000000 +0000";
+        try s.stream.print(s.gpa, "commit refs/heads/{s}\nauthor {s}\ncommitter {s}\ndata {d}\n{s}\n\n", .{ ref, who, who, message.len + 1, message });
+        if (from) |base| try s.stream.print(s.gpa, "from {s}\n", .{base});
+        try s.stream.print(s.gpa, "M 100644 inline {s}\ndata {d}\n{s}\n", .{ path, content.len, content });
+    }
+
+    /// A lightweight tag, as `git tag <name>` makes one, on `ref`'s tip.
+    fn tag(s: *Series, name: []const u8, ref: []const u8) !void {
+        try s.stream.print(s.gpa, "reset refs/tags/{s}\nfrom refs/heads/{s}\n\n", .{ name, ref });
+    }
+
+    fn import(s: *Series, io: Io, git: *testgit.Repo) !void {
+        try s.stream.appendSlice(s.gpa, "done\n");
+        const said = try git.runInput(io, &.{ "fast-import", "--quiet", "--done" }, s.stream.items);
+        git.gpa.free(said);
+    }
+};
+
 fn commitAll(io: Io, git: *testgit.Repo, message: []const u8) !void {
     try git.exec(io, &.{ "add", "-A" });
     try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
@@ -130,40 +163,31 @@ test "patches alike are paired as git's hash map pairs them, and a large series 
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
-    try git.writeFile(io, "f.txt", "one\n");
-    try commitAll(io, &git, "base");
-    try git.exec(io, &.{ "tag", "base" });
+    var series: Series = .{ .gpa = gpa };
+    defer series.deinit();
+    try series.commit("main", null, "f.txt", "one\n", "base");
+    try series.tag("base", "main");
     // the same diff three times on each side, with different messages
     for ([_][]const u8{ "old", "new" }) |side| {
-        try git.exec(io, &.{ "checkout", "-q", "-b", side, "base" });
         for (0..3) |k| {
-            try git.writeFile(io, "f.txt", "one\ntwo\n");
             const add = try gpa.print("{s}: add {d}", .{ side, k });
             defer gpa.free(add);
-            try commitAll(io, &git, add);
-            try git.writeFile(io, "f.txt", "one\n");
+            try series.commit(side, if (k == 0) "refs/tags/base" else null, "f.txt", "one\ntwo\n", add);
             const remove = try gpa.print("{s}: remove {d}", .{ side, k });
             defer gpa.free(remove);
-            try commitAll(io, &git, remove);
+            try series.commit(side, null, "f.txt", "one\n", remove);
         }
     }
-    try compare(gpa, io, &git, &.{ "base", "old", "new" }, try range(gpa, io, &git, "base", "old"), try range(gpa, io, &git, "base", "new"), .{});
-
     // past the hash map's first size, and through its resizes back down
-    try git.exec(io, &.{ "checkout", "-q", "-b", "long", "base" });
-    for (0..60) |k| {
-        try git.writeFile(io, "f.txt", if (k % 2 == 0) "one\ntwo\n" else "one\n");
-        const message = try gpa.print("long {d}", .{k});
-        defer gpa.free(message);
-        try commitAll(io, &git, message);
+    for ([_]struct { []const u8, usize }{ .{ "long", 60 }, .{ "long2", 58 } }) |branch| {
+        for (0..branch[1]) |k| {
+            const message = try gpa.print("{s} {d}", .{ branch[0], k });
+            defer gpa.free(message);
+            try series.commit(branch[0], if (k == 0) "refs/tags/base" else null, "f.txt", if (k % 2 == 0) "one\ntwo\n" else "one\n", message);
+        }
     }
-    try git.exec(io, &.{ "checkout", "-q", "-b", "long2", "base" });
-    for (0..58) |k| {
-        try git.writeFile(io, "f.txt", if (k % 2 == 0) "one\ntwo\n" else "one\n");
-        const message = try gpa.print("long2 {d}", .{k});
-        defer gpa.free(message);
-        try commitAll(io, &git, message);
-    }
+    try series.import(io, &git);
+    try compare(gpa, io, &git, &.{ "base", "old", "new" }, try range(gpa, io, &git, "base", "old"), try range(gpa, io, &git, "base", "new"), .{});
     try compare(gpa, io, &git, &.{ "-s", "base", "long", "long2" }, try range(gpa, io, &git, "base", "long"), try range(gpa, io, &git, "base", "long2"), .{ .patch = false });
 }
 
@@ -171,9 +195,10 @@ test "patches alike are paired as git's hash map pairs them, and a large series 
 /// file of its own, and the new one keeps it, changes a line of it or of
 /// its message, drops it, or moves it, with commits of its own between.
 fn randomSeries(gpa: Allocator, io: Io, git: *testgit.Repo, random: std.Random) !void {
-    try git.writeFile(io, "base.txt", "base\n");
-    try commitAll(io, git, "base");
-    try git.exec(io, &.{ "tag", "base" });
+    var series: Series = .{ .gpa = gpa };
+    defer series.deinit();
+    try series.commit("main", null, "base.txt", "base\n", "base");
+    try series.tag("base", "main");
     const count = 3 + random.uintLessThan(usize, 10);
     const Plan = struct { file: usize, lines: [12]u8, edit: u8, keep: bool };
     var plans: std.ArrayList(Plan) = .empty;
@@ -183,26 +208,33 @@ fn randomSeries(gpa: Allocator, io: Io, git: *testgit.Repo, random: std.Random) 
         for (&p.lines) |*l| l.* = 'a' + random.uintLessThan(u8, 26);
         try plans.append(gpa, p);
     }
-    try git.exec(io, &.{ "checkout", "-q", "-b", "old", "base" });
-    for (plans.items) |p| try writePlanned(gpa, io, git, p.file, &p.lines, null, "change");
-    try git.exec(io, &.{ "checkout", "-q", "-b", "new", "base" });
+    for (plans.items, 0..) |p, k| try writePlanned(gpa, &series, "old", k == 0, p.file, &p.lines, null, "change");
     random.shuffle(Plan, plans.items[0 .. plans.items.len / 2]);
+    var started = false;
     for (plans.items, 0..) |p, k| {
         if (random.uintLessThan(u8, 4) == 0) {
             var lines: [12]u8 = undefined;
             for (&lines) |*l| l.* = 'a' + random.uintLessThan(u8, 26);
-            try writePlanned(gpa, io, git, 100 + k, &lines, null, "inserted");
+            try writePlanned(gpa, &series, "new", !started, 100 + k, &lines, null, "inserted");
+            started = true;
         }
         if (!p.keep) continue;
         switch (p.edit) {
-            0 => try writePlanned(gpa, io, git, p.file, &p.lines, random.uintLessThan(usize, 12), "change"),
-            1 => try writePlanned(gpa, io, git, p.file, &p.lines, null, "reworded"),
-            else => try writePlanned(gpa, io, git, p.file, &p.lines, null, "change"),
+            0 => try writePlanned(gpa, &series, "new", !started, p.file, &p.lines, random.uintLessThan(usize, 12), "change"),
+            1 => try writePlanned(gpa, &series, "new", !started, p.file, &p.lines, null, "reworded"),
+            else => try writePlanned(gpa, &series, "new", !started, p.file, &p.lines, null, "change"),
         }
+        started = true;
     }
+    // A series that kept nothing is its base, as the branch `checkout -b`
+    // made there was.
+    if (!started) try series.stream.appendSlice(gpa, "reset refs/heads/new\nfrom refs/tags/base\n\n");
+    try series.import(io, git);
 }
 
-fn writePlanned(gpa: Allocator, io: Io, git: *testgit.Repo, file: usize, lines: []const u8, changed: ?usize, word: []const u8) !void {
+/// The commit of a series' file `file` on `ref`, from the base when it is
+/// the branch's first.
+fn writePlanned(gpa: Allocator, series: *Series, ref: []const u8, first: bool, file: usize, lines: []const u8, changed: ?usize, word: []const u8) !void {
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(gpa);
     for (lines, 0..) |l, k| {
@@ -212,10 +244,9 @@ fn writePlanned(gpa: Allocator, io: Io, git: *testgit.Repo, file: usize, lines: 
     }
     const name = try gpa.print("f{d}.txt", .{file});
     defer gpa.free(name);
-    try git.writeFile(io, name, content.items);
     const message = try gpa.print("{s} {d}", .{ word, file });
     defer gpa.free(message);
-    try commitAll(io, git, message);
+    try series.commit(ref, if (first) "refs/tags/base" else null, name, content.items, message);
 }
 
 const random_seeds = testgit.corpusCases(12);
