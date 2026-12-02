@@ -104,13 +104,22 @@ pub const Repo = struct {
         errdefer isolated.deinit();
 
         var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
-        var argv: std.ArrayList([]const u8) = .empty;
-        defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "init", "-q", "-b", "main" });
-        try argv.appendSlice(gpa, extra_args);
-        try argv.append(gpa, ".");
-        try repo.exec(io, argv.items);
+        if (try freshRepository(io, extra_args)) |fresh| {
+            try copyTree(gpa, io, fresh.dir, repo.dir);
+            return repo;
+        }
+        try repo.gitInit(io, extra_args);
         return repo;
+    }
+
+    /// `git init -q -b main` with `extra_args`, here.
+    fn gitInit(r: *Repo, io: Io, extra_args: []const []const u8) !void {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(r.gpa);
+        try argv.appendSlice(r.gpa, &.{ "init", "-q", "-b", "main" });
+        try argv.appendSlice(r.gpa, extra_args);
+        try argv.append(r.gpa, ".");
+        try r.exec(io, argv.items);
     }
 
     /// A twin of `source`: its working tree and `.git` copied to the byte
@@ -315,6 +324,43 @@ pub const Repo = struct {
         };
     }
 };
+
+/// A repository `git init` made with some arguments, kept for the test
+/// process: each `Repo.init` with the same arguments copies it rather than
+/// starting git. What init writes depends on its arguments and the file
+/// system it probes, the same for every scratch directory, and on nothing
+/// in the environment: `init` runs in the isolated one. Built on the page
+/// allocator, past every test's leak check. Tests run one at a time in the
+/// process.
+const Fresh = struct {
+    args: []const []const u8,
+    repo: Repo,
+};
+
+var fresh_repositories: std.ArrayList(Fresh) = .empty;
+
+/// The repository `git init` makes with `extra_args`, made on first use;
+/// null where an argument may name a path, which a copy would name too.
+fn freshRepository(io: Io, extra_args: []const []const u8) !?*const Repo {
+    for (extra_args) |arg| {
+        if (!std.mem.startsWith(u8, arg, "--")) return null;
+        if (std.mem.findAny(u8, arg, "/\\") != null) return null;
+    }
+    found: for (fresh_repositories.items) |*fresh| {
+        if (fresh.args.len != extra_args.len) continue;
+        for (fresh.args, extra_args) |a, b| if (!std.mem.eql(u8, a, b)) continue :found;
+        return &fresh.repo;
+    }
+    const gpa = std.heap.page_allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    errdefer tmp.cleanup();
+    var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir };
+    try repo.gitInit(io, extra_args);
+    const args = try gpa.alloc([]const u8, extra_args.len);
+    for (args, extra_args) |*to, from| to.* = try gpa.dupe(u8, from);
+    try fresh_repositories.append(gpa, .{ .args = args, .repo = repo });
+    return &fresh_repositories.items[fresh_repositories.items.len - 1].repo;
+}
 
 /// `default_settings` without `core.autocrlf=false`, for a test that sets
 /// it in the repository's own config, where the library reads it.
