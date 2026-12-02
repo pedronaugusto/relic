@@ -266,8 +266,15 @@ pub const HttpServer = struct {
         files: bool = false,
         /// Answer as a static file host does, git's dumb protocol: the query
         /// string is dropped, so git's backend answers `info/refs` with the
-        /// plain listing and every other file as itself.
+        /// plain listing and `objects/info/packs` with the packs it finds,
+        /// and the files a host serves as they are on its disk (HEAD, loose
+        /// objects, packs and their indexes, the alternates) are read here,
+        /// as such a host reads them, for no process start.
         static: bool = false,
+        /// Under `static`, every file from git's backend too, a process a
+        /// request, so requests overlap as long as they do on a slow host:
+        /// for a test of how many a client makes at once.
+        static_backend: bool = false,
         /// Answer a `GET` under a repository's `objects/` with a redirect
         /// to the same file under `/files/`, as a host that moved its
         /// objects does: every request after the first is redirected.
@@ -442,6 +449,23 @@ pub const HttpServer = struct {
     }
 
     /// The file `sub_path` under the root, or 404.
+    /// Whether a static host serves `path` as the file it names, as git's
+    /// backend does for a dumb client (its `send_local_file`): `HEAD`, a
+    /// loose object, a pack or its index, and the alternates files. git's
+    /// backend makes `info/refs` and `objects/info/packs` up, and answers
+    /// them still.
+    fn hostedAsIs(path: []const u8) bool {
+        if (std.mem.endsWith(u8, path, "/HEAD")) return true;
+        if (std.mem.endsWith(u8, path, "/objects/info/alternates") or std.mem.endsWith(u8, path, "/objects/info/http-alternates")) return true;
+        const objects = std.mem.find(u8, path, "/objects/") orelse return false;
+        const rest = path[objects + "/objects/".len ..];
+        if (std.mem.startsWith(u8, rest, "pack/pack-")) return std.mem.endsWith(u8, rest, ".pack") or std.mem.endsWith(u8, rest, ".idx");
+        if (rest.len != 2 + 1 + 38 or rest[2] != '/') return false;
+        for (rest[0..2]) |c| if (!std.ascii.isHex(c)) return false;
+        for (rest[3..]) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+
     fn serveFile(s: *HttpServer, arena: Allocator, request: *std.http.Server.Request, sub_path: []const u8) !void {
         const full = try std.Io.Dir.path.join(arena, &.{ s.root, sub_path });
         const data = Io.Dir.cwd().readFileAlloc(s.io, full, arena, .limited(1 << 30)) catch
@@ -535,6 +559,7 @@ pub const HttpServer = struct {
             return request.respond("", .{ .status = .found, .keep_alive = s.options.keep_alive, .extra_headers = &.{.{ .name = "Location", .value = location }} });
         };
         if (s.options.files and method == .GET and std.mem.startsWith(u8, path, "/files/")) return s.serveFile(arena, request, path["/files/".len..]);
+        if (s.options.static and !s.options.static_backend and method == .GET and hostedAsIs(path)) return s.serveFile(arena, request, path[1..]);
 
         var remote_user: ?[]const u8 = null;
         if (s.options.basic_auth) |auth| {
