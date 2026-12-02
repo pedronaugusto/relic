@@ -12,12 +12,12 @@
   "setup_step": "ci-setup",
   "hardened": true,
   "shards": {
-    "linux": 2,
-    "macos": 3,
-    "windows": 6,
+    "linux": 1,
+    "macos": 1,
+    "windows": 1,
     "linux_arm": 2,
-    "windows_arm": 8,
-    "tsan": 8
+    "windows_arm": 4,
+    "tsan": 4
   },
   "git": {
     "version": "2.56.1",
