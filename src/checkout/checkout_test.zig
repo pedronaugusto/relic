@@ -728,7 +728,14 @@ test "a tree naming .git is refused rather than written" {
     const outer_tree = try h.db.write(io, .tree, outer_bytes);
 
     try std.testing.expectError(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = outer_tree }, .{ .rules = h.worktreeRules() }));
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "git~1/config", .{}));
+    // Nothing of the tree was written. On a volume that makes 8.3 names (windows-11-arm's
+    // runners) `git~1` reaches `.git`, whose own config is there, so the check is that no
+    // entry of that name was made and that `.git/config` is not the tree's.
+    var entries = h.repo.dir.iterate();
+    while (try entries.next(io)) |entry| try std.testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "git~1"));
+    const config = try h.git_dir.readFileAlloc(io, "config", gpa, .limited(1 << 20));
+    defer gpa.free(config);
+    try std.testing.expect(!std.mem.eql(u8, config, "payload\n"));
 }
 
 test "resetIndex puts the index back and leaves the files alone" {
