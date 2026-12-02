@@ -2396,7 +2396,7 @@ const Twins = struct {
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         errdefer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-            try twin.exec(io, &.{ "remote", "add", "origin", source_path });
+            try twin.addRemote(io, "origin", source_path);
             try twin.setConfig(io, "branch.main.remote", "origin");
             try twin.setConfig(io, "branch.main.merge", "refs/heads/main");
         }

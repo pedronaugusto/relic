@@ -109,7 +109,7 @@ test "a hidden ref's tip is a v0 want only where git's upload-pack allows a tip"
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-        try twin.exec(io, &.{ "remote", "add", "origin", source_path });
+        try twin.addRemote(io, "origin", source_path);
         try twin.setConfig(io, "protocol.version", "0");
     }
     const spec = try gpa.print("{s}:refs/heads/got", .{hidden_tip});
@@ -141,7 +141,7 @@ test "a push to a hidden ref is refused as git's receive-pack refuses it" {
 
     var here = try testgit.Repo.init(gpa, io, &.{});
     defer here.deinit();
-    try here.exec(io, &.{ "remote", "add", "origin", source_path });
+    try here.addRemote(io, "origin", source_path);
     try here.exec(io, &.{ "fetch", "-q", "origin" });
     try here.exec(io, &.{ "checkout", "-q", "-b", "work", "origin/main" });
 

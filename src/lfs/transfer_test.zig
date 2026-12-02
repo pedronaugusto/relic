@@ -140,7 +140,9 @@ pub const Fixture = struct {
         defer fx.gpa.free(u);
         try fx.gitIn(d, &.{ "init", "-q", "-b", "main" });
         try fx.lfsFilters(d);
-        try fx.gitIn(d, &.{ "remote", "add", "origin", u });
+        // `git remote add origin <url>`'s settings.
+        try fx.config(d, "remote.origin.url", u);
+        try fx.config(d, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
         try fx.config(d, "credential.helper", helper);
         try fx.config(d, "lfs.transfer.maxretrydelay", "0");
         return d;

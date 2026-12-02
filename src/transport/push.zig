@@ -2317,7 +2317,7 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
 
     var here = try testgit.Repo.init(gpa, io, &.{});
     defer here.deinit();
-    try here.exec(io, &.{ "remote", "add", "origin", target_path });
+    try here.addRemote(io, "origin", target_path);
     try here.exec(io, &.{ "fetch", "-q", "origin" });
     try here.exec(io, &.{ "checkout", "-q", "-b", "main", "origin/main" });
     try here.writeFile(io, "mine.txt", "mine\n");
@@ -2350,7 +2350,7 @@ test "a repository on this machine refuses a ref of one level under refs/ as rec
 
     var here = try testgit.Repo.init(gpa, io, &.{});
     defer here.deinit();
-    try here.exec(io, &.{ "remote", "add", "origin", target_path });
+    try here.addRemote(io, "origin", target_path);
     try here.exec(io, &.{ "fetch", "-q", "origin" });
     try here.exec(io, &.{ "checkout", "-q", "-b", "main", "origin/main" });
 

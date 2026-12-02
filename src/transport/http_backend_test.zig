@@ -192,7 +192,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     try git(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" });
     try testing.expectEqual(@as(u32, 0), served.h2.load(.monotonic));
     // `HTTP/2`: the first request asks to upgrade, the server switches, and

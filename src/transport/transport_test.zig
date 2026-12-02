@@ -99,7 +99,7 @@ test "a fetch over smart HTTP leaves what git fetch leaves, in v2 and in v0" {
         defer by_git.deinit();
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
-        for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| try twin.exec(io, &.{ "remote", "add", "origin", url });
+        for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| try twin.addRemote(io, "origin", url);
         try by_git.exec(io, &.{ "fetch", "origin" });
         var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
         defer repo.deinit(io);
@@ -385,8 +385,8 @@ test "credentials come from a helper as git asks for them, are stored when they 
         defer by_git.deinit();
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
-        try by_git.exec(io, &.{ "remote", "add", "origin", url });
-        try by_relic.exec(io, &.{ "remote", "add", "origin", url });
+        try by_git.addRemote(io, "origin", url);
+        try by_relic.addRemote(io, "origin", url);
         try by_git.setConfig(io, "credential.helper", helper_git);
         try by_relic.setConfig(io, "credential.helper", helper_relic);
 
@@ -611,7 +611,7 @@ test "a fetch over ssh leaves what git fetch leaves, in v2 and in v0" {
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-            try twin.exec(io, &.{ "remote", "add", "origin", url });
+            try twin.addRemote(io, "origin", url);
             try twin.setConfig(io, "core.sshCommand", fake);
             try twin.setConfig(io, "ssh.variant", variant);
         }
@@ -692,7 +692,7 @@ test "a server's own authority, in http.sslCAInfo or http.sslCAPath, is trusted 
     {
         var by_git = try testgit.Repo.init(gpa, io, &.{});
         defer by_git.deinit();
-        try by_git.exec(io, &.{ "remote", "add", "origin", url });
+        try by_git.addRemote(io, "origin", url);
         by_git.report_failures = false;
         try testing.expectError(error.GitFailed, by_git.run(io, &.{ "fetch", "-q", "origin" }));
         try testing.expect(std.meta.isError(relicFetch(gpa, io, by_git.dir, &env)));
@@ -714,7 +714,7 @@ test "a server's own authority, in http.sslCAInfo or http.sslCAPath, is trusted 
         var case_env = try env.clone(gpa);
         defer case_env.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.addRemote(io, "origin", url);
             try testremote.alreadyHas(gpa, io, root.dir, r);
             if (case.key) |key| try r.setConfig(io, key, case.value);
         }
@@ -789,7 +789,7 @@ test "a proxy is gone through as git goes through it: the whole URL for http, CO
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-            try r.exec(io, &.{ "remote", "add", "origin", case.url });
+            try r.addRemote(io, "origin", case.url);
             try r.setConfig(io, "http.sslCAInfo", front.cert_path);
             if (case.url.ptr == secure.ptr) try testremote.alreadyHas(gpa, io, root.dir, r);
             for (case.config) |pair| try r.setConfig(io, pair[0], pair[1]);
@@ -850,7 +850,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
 
     var r = try testgit.Repo.init(gpa, io, &.{});
     defer r.deinit();
-    try r.exec(io, &.{ "remote", "add", "origin", plain });
+    try r.addRemote(io, "origin", plain);
     try r.setConfig(io, "http.proxy", proxy_url);
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
@@ -936,7 +936,7 @@ test "a proxy that asks is answered as curl answers for git: nothing first with 
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }, 0..) |r, who| {
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.addRemote(io, "origin", url);
             try r.setConfig(io, "http.sslCAInfo", front.cert_path);
             if (url.ptr == secure.ptr) try testremote.alreadyHas(gpa, io, root.dir, r);
             if (case.method) |m| try r.setConfig(io, "http.proxyAuthMethod", m);
@@ -1023,7 +1023,7 @@ test "a proxy's credentials come from its URL, or its user's from the helpers, a
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }, 0..) |r, who| {
-            try r.exec(io, &.{ "remote", "add", "origin", case.url });
+            try r.addRemote(io, "origin", case.url);
             try r.setConfig(io, "http.sslCAInfo", front.cert_path);
             if (case.url.ptr == secure.ptr) try testremote.alreadyHas(gpa, io, root.dir, r);
             if (case.helper_password) |password| {
@@ -1078,7 +1078,7 @@ test "an https server is fetched from unchecked when http.sslVerify says so, and
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.addRemote(io, "origin", url);
             try testremote.alreadyHas(gpa, io, root.dir, r);
             if (!through_env) try r.setConfig(io, "http.sslVerify", "false");
         }
@@ -1134,7 +1134,7 @@ test "http.cookieFile's cookies are sent, its Set-Cookie lines among them, and h
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-        try r.exec(io, &.{ "remote", "add", "origin", url });
+        try r.addRemote(io, "origin", url);
         // A header line with no domain goes to an address, as curl's table
         // keeps it; one for another domain goes nowhere here.
         try r.writeFile(io, "cookies.txt", "127.0.0.1\tFALSE\t/\tFALSE\t0\tothername\tothervalue\nSet-Cookie: plain=1\nSet-Cookie: scoped=2; Domain=example.com\n");
@@ -1182,7 +1182,7 @@ test "http.saveCookies to a file that cannot be written leaves it as curl leaves
     defer env.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    try by_relic.exec(io, &.{ "remote", "add", "origin", url });
+    try by_relic.addRemote(io, "origin", url);
     // A jar in a directory that is not there: curl reads no cookies from
     // it and writes none back, and git goes on.
     try by_relic.setConfig(io, "http.cookieFile", "absent/cookies.txt");
@@ -1296,7 +1296,7 @@ test "a transfer slower than http.lowSpeedLimit for http.lowSpeedTime is given u
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     var outcome = try program.run(gpa, io, .{ .environ = &env }, .{
         .argv = &[_][]const u8{"git"} ++ testgit.default_settings ++ [_][]const u8{ "fetch", "-q", "origin" },
         .cwd = .{ .dir = .of(by_git.dir) },
@@ -1418,7 +1418,7 @@ test "http.sslVersion=tlsv1.3 and http.pinnedPubkey hold the server as curl hold
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.addRemote(io, "origin", url);
             try testremote.alreadyHas(gpa, io, root.dir, r);
             if (case.unverified) try r.setConfig(io, "http.sslVerify", "false") else try r.setConfig(io, "http.sslCAInfo", case.front.cert_path);
             try r.setConfig(io, case.key, case.value);
@@ -1752,7 +1752,7 @@ fn socksHttpsFetch(gpa: Allocator, io: Io, root: *testing.TmpDir, proxy: *testre
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
-        try r.exec(io, &.{ "remote", "add", "origin", url });
+        try r.addRemote(io, "origin", url);
         try testremote.alreadyHas(gpa, io, root.dir, r);
         try r.setConfig(io, "http.proxy", proxy_url);
         // What is trusted is proved elsewhere; this proves TLS on the wire.
@@ -1914,7 +1914,7 @@ test "a fetch that prunes and a push that deletes leave no log of the gone remot
         try work.writeFile(io, "f", "f\n");
         try work.exec(io, &.{ "add", "f" });
         try work.exec(io, &.{ "commit", "-q", "-m", "one" });
-        try work.exec(io, &.{ "remote", "add", "origin", remote_path });
+        try work.addRemote(io, "origin", remote_path);
         try work.exec(io, &.{ "push", "-q", "origin", "main", "main:refs/heads/gone", "main:refs/heads/feature" });
         try work.exec(io, &.{ "fetch", "-q", "origin" });
         try testing.expect(try gitHasLog(io, &work, "refs/remotes/origin/gone"));
@@ -1958,7 +1958,7 @@ test "a remote's keywords come in colour as git push shows them, under color.rem
 
     var client = try testgit.Repo.init(gpa, io, &.{});
     defer client.deinit();
-    try client.exec(io, &.{ "remote", "add", "origin", url });
+    try client.addRemote(io, "origin", url);
     try client.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "pushed" });
     var repo = try repo_mod.Repository.open(gpa, io, client.dir, .{});
     defer repo.deinit(io);
@@ -2063,7 +2063,7 @@ test "a fetch stores fewer objects than fetch.unpackLimit loose and the rest in 
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-            try twin.exec(io, &.{ "remote", "add", "origin", url });
+            try twin.addRemote(io, "origin", url);
             for (case.settings) |kv| try twin.setConfig(io, kv[0], kv[1]);
         }
         if (case.keep) try by_git.exec(io, &.{ "fetch", "--keep", "origin" }) else try by_git.exec(io, &.{ "fetch", "origin" });
@@ -2142,7 +2142,7 @@ test "server options go with each v2 request as git sends them, from the remote'
         for (0..2) |i| {
             var twin = try testgit.Repo.init(gpa, io, &.{});
             defer twin.deinit();
-            try twin.exec(io, &.{ "remote", "add", "origin", url });
+            try twin.addRemote(io, "origin", url);
             try twin.setConfig(io, "core.sshCommand", fake);
             for (case.settings) |kv| try twin.exec(io, &.{ "config", "--add", kv[0], kv[1] });
             const trace = try gpa.print("{s}/trace-{d}-{d}", .{ tools_path, n, i });
@@ -2174,7 +2174,7 @@ test "server options go with each v2 request as git sends them, from the remote'
     // A v0 server takes none: git refuses, and so does relic.
     var twin = try testgit.Repo.init(gpa, io, &.{});
     defer twin.deinit();
-    try twin.exec(io, &.{ "remote", "add", "origin", url });
+    try twin.addRemote(io, "origin", url);
     try twin.setConfig(io, "core.sshCommand", fake);
     try twin.setConfig(io, "protocol.version", "0");
     var env = try testremote.environ(gpa);
@@ -2350,7 +2350,7 @@ test "several remotes are fetched as git fetches them: fetch.all and skipFetchAl
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-            for ([_][]const u8{ "a", "b", "c" }, urls) |name, url| try twin.exec(io, &.{ "remote", "add", name, url });
+            for ([_][]const u8{ "a", "b", "c" }, urls) |name, url| try twin.addRemote(io, name, url);
             try twin.setConfig(io, "remote.c.skipFetchAll", "true");
             try twin.setConfig(io, "remotes.two", "a b");
             for (case.settings) |kv| try twin.setConfig(io, kv[0], kv[1]);
@@ -3577,7 +3577,7 @@ test "a cancel that lands in one of several remotes' fetches is returned, and th
     for ([_][]const u8{ "a", "b" }, paths) |name, path| {
         const url = try gpa.print("file://{s}", .{path});
         defer gpa.free(url);
-        try into.exec(io, &.{ "remote", "add", name, url });
+        try into.addRemote(io, name, url);
     }
     var repo = try repo_mod.Repository.open(gpa, io, into.dir, .{});
     defer repo.deinit(io);

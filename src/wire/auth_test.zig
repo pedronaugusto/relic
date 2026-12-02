@@ -273,7 +273,7 @@ test "with only the person's environment, relic asks the helpers git asks: gh's 
         defer by_git.deinit();
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
-        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
 
         try person.clearLogs(io, &names);
         var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
@@ -349,7 +349,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
         defer by_git.deinit();
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
-        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
         try person.clearLogs(io, &.{"manager"});
         var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
         defer theirs_outcome.deinit(gpa);
@@ -384,7 +384,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
             try person.writeSystem(io, store);
             var r = try testgit.Repo.init(gpa, io, &.{});
             defer r.deinit();
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.addRemote(io, "origin", url);
             if (who == 0) {
                 var o = try person.git(io, r.dir, &.{ "fetch", "-q", "origin" });
                 defer o.deinit(gpa);
@@ -430,7 +430,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
         }
         var r = try testgit.Repo.init(gpa, io, &.{});
         defer r.deinit();
-        try r.exec(io, &.{ "remote", "add", "origin", url });
+        try r.addRemote(io, "origin", url);
         var locations: user_config.Locations = undefined;
         var repo = try person.open(io, r.dir, &locations);
         defer repo.deinit(io);
@@ -487,7 +487,7 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
         try person.writeGlobal(io, global);
         var r = try testgit.Repo.init(gpa, io, &.{});
         defer r.deinit();
-        try r.exec(io, &.{ "remote", "add", "origin", url });
+        try r.addRemote(io, "origin", url);
 
         var theirs = try person.git(io, r.dir, &.{ "fetch", "-q", "origin" });
         defer theirs.deinit(gpa);
@@ -528,7 +528,7 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
     // anything is sent.
     var r = try testgit.Repo.init(gpa, io, &.{});
     defer r.deinit();
-    try r.exec(io, &.{ "remote", "add", "origin", url });
+    try r.addRemote(io, "origin", url);
     var locations: user_config.Locations = undefined;
     var repo = try person.open(io, r.dir, &locations);
     defer repo.deinit(io);
@@ -576,7 +576,7 @@ test "a helper's bearer token is sent as git sends it, and handed back with its 
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     try person.clearLogs(io, &.{"helper"});
     var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
     defer theirs_outcome.deinit(gpa);
@@ -630,7 +630,7 @@ test "a helper that says continue=1 is asked again with its state and the server
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     try person.clearLogs(io, &.{"helper"});
     var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
     defer theirs_outcome.deinit(gpa);
@@ -681,7 +681,7 @@ test "a helper's password past its password_expiry_utc is passed over for the ne
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     const names: []const []const u8 = &.{ "stale", "fresh" };
     try person.clearLogs(io, names);
     var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
@@ -731,7 +731,7 @@ test "what ssh says on a conversation that succeeds is handed back as a warning,
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", url });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     var theirs = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
     defer theirs.deinit(gpa);
     try testing.expect(theirs.succeeded());
@@ -807,7 +807,7 @@ test "ssh's refusal is named once ssh has ended, while something it started stil
     try person.env.put("GIT_SSH_COMMAND", ssh);
     var r = try testgit.Repo.init(gpa, io, &.{});
     defer r.deinit();
-    try r.exec(io, &.{ "remote", "add", "origin", "git@work-github:org/repo.git" });
+    try r.addRemote(io, "origin", "git@work-github:org/repo.git");
     var locations: user_config.Locations = undefined;
     var repo = try person.open(io, r.dir, &locations);
     defer repo.deinit(io);
@@ -887,7 +887,7 @@ test "ssh gets the person's host alias, agent and command line untouched, as git
         defer by_git.deinit();
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
-        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "remote", "add", "origin", case.url });
+        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", case.url);
 
         person.tools.dir.deleteFile(io, "ssh.log") catch |err| if (err != error.FileNotFound) return err;
         var theirs_outcome = try person.git(io, by_git.dir, &.{ "fetch", "-q", "origin" });
@@ -928,7 +928,7 @@ test "ssh's refusal of a key or a host is named, with what ssh said" {
         try person.env.put("GIT_SSH_COMMAND", ssh);
         var r = try testgit.Repo.init(gpa, io, &.{});
         defer r.deinit();
-        try r.exec(io, &.{ "remote", "add", "origin", "git@work-github:org/repo.git" });
+        try r.addRemote(io, "origin", "git@work-github:org/repo.git");
 
         var theirs = try person.git(io, r.dir, &.{ "fetch", "-q", "origin" });
         defer theirs.deinit(gpa);

@@ -319,6 +319,20 @@ pub const Repo = struct {
         try r.configure(io, &.{.{ .set = .{ .name = name, .value = value } }});
     }
 
+    /// `git remote add <name> <url>`, by `configure`: the remote's URL and
+    /// the refspec git gives it, written as git writes them.
+    pub fn addRemote(r: *Repo, io: Io, name: []const u8, url: []const u8) !void {
+        var key_buf: [256]u8 = undefined;
+        var refspec_buf: [512]u8 = undefined;
+        const fetch_key = try std.fmt.bufPrint(&key_buf, "remote.{s}.fetch", .{name});
+        const url_key = try std.fmt.bufPrint(key_buf[fetch_key.len..], "remote.{s}.url", .{name});
+        const refspec = try std.fmt.bufPrint(&refspec_buf, "+refs/heads/*:refs/remotes/{s}/*", .{name});
+        try r.configure(io, &.{
+            .{ .set = .{ .name = url_key, .value = url } },
+            .{ .set = .{ .name = fetch_key, .value = refspec } },
+        });
+    }
+
     /// Run `git` and discard its output.
     pub fn exec(r: *Repo, io: Io, args: []const []const u8) !void {
         const out = try r.run(io, args);
