@@ -413,7 +413,15 @@ test "every atom git offers for refs comes out as git's for-each-ref writes it" 
     }
     // the C99 and POSIX conversions, where the C library has them
     if (builtin.target.os.tag != .windows) {
-        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%F %T %D %e %R %r %u %V %G %g %C %y %U %W %w %I %p %n %t)|%(creatordate:format-local:%c %x %X %h %k %l)"});
+        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%F %T %D %e %R %r %u %V %G %g %C %y %U %W %w %I %p %n %t)|%(creatordate:format-local:%c %x %X %h)"});
+    }
+    // GNU's hours padded with a space, which glibc and Apple's C library have
+    // and musl's has not: its strftime writes nothing for a conversion it
+    // lacks, and git's for-each-ref, which takes nothing written as a buffer
+    // too small, grows it until it runs out of memory (Alpine's git, and
+    // the held git on riscv64, built with musl)
+    if (builtin.target.os.tag != .windows and !builtin.target.abi.isMusl()) {
+        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%k %l)|%(creatordate:format-local:%k %l)"});
     }
     // a time in UTC is written with `Z` from 2.45 on
     if (try testgit.gitAtLeast(gpa, io, 2, 45)) {

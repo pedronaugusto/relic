@@ -524,8 +524,10 @@ pub fn dev(b: *std.Build, tools: type) void {
         // The comparisons with git run on the riscv64 machine too, with
         // preflight's held git (ci/workflow.json `git`), already on the
         // machine; Alpine's git-lfs is the LFS comparisons' (the git it
-        // pulls in stays behind the held one on the path).
-        .vm_packages = &.{"git-lfs"},
+        // pulls in stays behind the held one on the path), and its
+        // ssh-keygen and gpg the signing tests', which a hosted Linux job
+        // requires (`testing/git.zig`'s `signersRequired`).
+        .vm_packages = &.{ "git-lfs", "openssh-keygen", "gnupg" },
         .test_timeout = if (large_objects) .{ .bound = .{
             .limit = .fromSeconds(40 * 60),
             .reason = "the blob past 4 GiB goes through relic and git several times over: tens of minutes, within the nightly job's 45",

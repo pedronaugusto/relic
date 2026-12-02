@@ -227,10 +227,16 @@ const Fixture = struct {
         var input: std.ArrayList(u8) = .empty;
         try input.print(arena, "url={s}\ncapability[]=authtype\ncapability[]=state\n", .{case.url});
         for (case.challenges) |c| try input.print(arena, "wwwauth[]={s}\n", .{c});
+        // The case, should git's run itself fail: on the riscv64 machine (musl's git) one
+        // wrote past what the test could hold (nightly 141028695644), which the comparison
+        // below never reached to print.
+        errdefer std.debug.print("url: {s}\nconfig:\n{s}replies:\n{s}--\n{s}--\nchallenges: {d}\n", .{ case.url, case.config, case.replies[0], case.replies[1], case.challenges.len });
+        // Kept to a mebibyte, where fill prints a few lines: a git that writes on without end
+        // is told by name (OutputTooLong) before it runs the machine out of memory.
         var git = try program.run(fx.gpa, io, .{ .environ = &fx.env }, .{
             .argv = &.{ testgit.program(), "credential", "fill" },
             .cwd = .{ .dir = .of(fx.tmp.dir) },
-        }, .{ .input = input.items });
+        }, .{ .input = input.items, .output = .limited(1 << 20) });
         defer git.deinit(fx.gpa);
         const git_logs = try fx.takeLogs(arena, io);
 
@@ -248,8 +254,8 @@ const Fixture = struct {
         const relic_logs = try fx.takeLogs(arena, io);
 
         errdefer std.debug.print(
-            "url: {s}\nconfig:\n{s}replies:\n{s}--\n{s}--\ngit said:\n{s}{s}\nrelic: {any}\ngit's helpers:\n{s}\n{s}\n{s}\nrelic's helpers:\n{s}\n{s}\n{s}\n",
-            .{ case.url, case.config, case.replies[0], case.replies[1], git.stdout, git.stderr, filled, git_logs[0], git_logs[1], git_logs[2], relic_logs[0], relic_logs[1], relic_logs[2] },
+            "git said:\n{s}{s}\nrelic: {any}\ngit's helpers:\n{s}\n{s}\n{s}\nrelic's helpers:\n{s}\n{s}\n{s}\n",
+            .{ git.stdout, git.stderr, filled, git_logs[0], git_logs[1], git_logs[2], relic_logs[0], relic_logs[1], relic_logs[2] },
         );
         for (git_logs, relic_logs) |theirs, ours| {
             // git writes to a helper a line at a time and dies at the
