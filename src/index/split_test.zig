@@ -23,7 +23,7 @@ fn fixture(settings: []const []const u8) !testgit.Repo {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     errdefer repo.deinit();
     var at: usize = 0;
-    while (at < settings.len) : (at += 2) try repo.exec(io, &.{ "config", settings[at], settings[at + 1] });
+    while (at < settings.len) : (at += 2) try repo.setConfig(io, settings[at], settings[at + 1]);
     for (files) |path| try repo.writeFile(io, path, path);
     try age(&repo, &files);
     try repo.exec(io, &.{ "add", "." });

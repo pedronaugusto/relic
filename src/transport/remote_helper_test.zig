@@ -225,7 +225,7 @@ test "clone and push through a helper's fetch and push, and a connect helper's c
     var remote = try testgit.Repo.init(gpa, io, &.{});
     defer remote.deinit();
     try remoteFixture(gpa, io, &remote);
-    try remote.exec(io, &.{ "config", "receive.denyCurrentBranch", "ignore" });
+    try remote.setConfig(io, "receive.denyCurrentBranch", "ignore");
     var scratch = try testgit.Repo.init(gpa, io, &.{});
     defer scratch.deinit();
     var helpers = try Helpers.init(gpa, io, &scratch);

@@ -448,8 +448,8 @@ test "mailmap.blob and mailmap.file override the working tree's .mailmap in git'
     try r.exec(io, &.{ "commit", "-q", "-m", "mailmap" });
     try r.writeFile(io, ".mailmap", "From Tree <a@x>\nTree Only <c@x>\nTree <d@x>\n");
     try r.writeFile(io, "elsewhere", "From File <d@x>\n");
-    try r.exec(io, &.{ "config", "mailmap.blob", "HEAD:committed" });
-    try r.exec(io, &.{ "config", "mailmap.file", "elsewhere" });
+    try r.setConfig(io, "mailmap.blob", "HEAD:committed");
+    try r.setConfig(io, "mailmap.file", "elsewhere");
     const contacts = [_][]const u8{ "n <a@x>", "n <b@x>", "n <c@x>", "n <d@x>", "n <e@x>" };
     const expected = try r.run(io, &(.{"check-mailmap"} ++ contacts));
     defer gpa.free(expected);

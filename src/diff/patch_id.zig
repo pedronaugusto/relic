@@ -298,7 +298,7 @@ test "a file the attributes call binary, or past core.bigFileThreshold, is hashe
         try repo.exec(io, &.{ "commit", "-q", "-am", "t1" });
 
         // The file is 150 bytes.
-        if (kind == .big) try repo.exec(io, &.{ "config", "core.bigFileThreshold", "100" });
+        if (kind == .big) try repo.setConfig(io, "core.bigFileThreshold", "100");
         const cherry = try repo.run(io, &.{ "cherry", "main", "topic" });
         defer gpa.free(cherry);
         const git_equal = cherry[0] == '-';

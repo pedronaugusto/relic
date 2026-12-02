@@ -47,9 +47,9 @@ test "a received pack, its indexes and a ref update are synced as core.fsync say
     }) |case| {
         var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
         defer target.deinit();
-        if (case.fsync) |value| try target.exec(io, &.{ "config", "core.fsync", value });
-        if (case.method) |value| try target.exec(io, &.{ "config", "core.fsyncMethod", value });
-        if (case.object_files) try target.exec(io, &.{ "config", "core.fsyncObjectFiles", "true" });
+        if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
+        if (case.method) |value| try target.setConfig(io, "core.fsyncMethod", value);
+        if (case.object_files) try target.setConfig(io, "core.fsyncObjectFiles", "true");
 
         const h = try seam.Seam.create(gpa, io, .{});
         defer h.destroy();
@@ -88,7 +88,7 @@ test "a repack syncs the directory its pack lands in before the loose objects go
         try target.writeFile(io, "a", "loose\n");
         try target.exec(io, &.{ "add", "a" });
         try target.exec(io, &.{ "commit", "-qm", "loose" });
-        if (case.fsync) |value| try target.exec(io, &.{ "config", "core.fsync", value });
+        if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
 
         const h = try seam.Seam.create(gpa, io, .{});
         defer h.destroy();
@@ -118,8 +118,8 @@ test "a refreshed configuration changes what is synced" {
     defer repo.deinit(io);
     try testing.expectEqual(fs.Sync.per_file, repo.indexLock().sync);
     try testing.expectEqual(fs.Sync.per_file, repo.refStore().referenceSync());
-    try target.exec(io, &.{ "config", "core.fsync", "loose-object" });
-    try target.exec(io, &.{ "config", "core.fsyncMethod", "batch" });
+    try target.setConfig(io, "core.fsync", "loose-object");
+    try target.setConfig(io, "core.fsyncMethod", "batch");
     _ = try repo.refreshConfig(io, .{});
     try testing.expectEqual(fs.Sync.none, repo.indexLock().sync);
     try testing.expectEqual(fs.Sync.none, repo.refStore().referenceSync());
@@ -132,7 +132,7 @@ test "core.fsyncObjectFiles syncs loose objects by the method, batched only wher
     const io = testing.io;
     var target = try testgit.Repo.init(gpa, io, &.{});
     defer target.deinit();
-    try target.exec(io, &.{ "config", "core.fsyncObjectFiles", "true" });
+    try target.setConfig(io, "core.fsyncObjectFiles", "true");
     var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
     defer repo.deinit(io);
     for ([_]struct { []const u8, ?[]const u8, fs.Sync }{
@@ -143,8 +143,8 @@ test "core.fsyncObjectFiles syncs loose objects by the method, batched only wher
         .{ "batch", "loose-object", .batch },
     }) |case| {
         const method, const components, const want = case;
-        try target.exec(io, &.{ "config", "core.fsyncMethod", method });
-        if (components) |value| try target.exec(io, &.{ "config", "core.fsync", value });
+        try target.setConfig(io, "core.fsyncMethod", method);
+        if (components) |value| try target.setConfig(io, "core.fsync", value);
         _ = try repo.refreshConfig(io, .{});
         try testing.expectEqual(want, repo.objectDatabase().settings().fsync.sync(.loose_object));
     }
@@ -158,7 +158,7 @@ test "a refreshed core.sharedRepository reaches every writer" {
     var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
     defer repo.deinit(io);
     try testing.expectEqual(fs.Shared.umask, repo.sharedPermissions());
-    try target.exec(io, &.{ "config", "core.sharedRepository", "group" });
+    try target.setConfig(io, "core.sharedRepository", "group");
     _ = try repo.refreshConfig(io, .{});
     try testing.expectEqual(fs.Shared.group, repo.sharedPermissions());
     try testing.expectEqual(fs.Shared.group, repo.refStore().sharedPermissions());

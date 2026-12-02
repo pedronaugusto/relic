@@ -121,7 +121,7 @@ test "two series are paired and their differences written as git range-diff writ
     try compare(gpa, io, &git, &.{ "--no-notes", "base", "old", "new" }, old, new, .{ .notes = false });
 
     // diff.context reaches both the patches and their diff
-    try git.exec(io, &.{ "config", "diff.context", "1" });
+    try git.setConfig(io, "diff.context", "1");
     try compare(gpa, io, &git, &.{ "base", "old", "new" }, old, new, .{});
 }
 
@@ -260,7 +260,7 @@ test "a malformed log.showroot or log.mailmap is refused, as git dies on it, whe
     const old = try range(gpa, io, &git, "base", "old");
     const new = try range(gpa, io, &git, "base", "new");
     for ([_][]const u8{ "log.showroot", "log.mailmap" }) |key| {
-        try git.exec(io, &.{ "config", key, "maybe" });
+        try git.setConfig(io, key, "maybe");
         var c = try git.capture(io, &.{ "range-diff", "--no-color", "base..old", "base..new" });
         defer c.deinit(gpa);
         try std.testing.expect(c.code != 0);
@@ -301,7 +301,7 @@ test "a range-diff in colour is git's, in dual colour and without, under color.d
     for (settings) |set| {
         for (set) |text| {
             const eq = std.mem.findScalar(u8, text, '=').?;
-            try git.exec(io, &.{ "config", text[0..eq], text[eq + 1 ..] });
+            try git.setConfig(io, text[0..eq], text[eq + 1 ..]);
         }
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);

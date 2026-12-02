@@ -198,7 +198,7 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
     for ([_][]const u8{ "f", "g", "d" }) |path| {
         try expectDiffTree(gpa, io, &git, .{ .rev = "merged", .merges = .remerge, .path = path });
     }
-    try git.exec(io, &.{ "config", "merge.conflictStyle", "diff3" });
+    try git.setConfig(io, "merge.conflictStyle", "diff3");
     try expectDiffTree(gpa, io, &git, .{ .rev = "merged", .merges = .remerge });
     try expectDiffTree(gpa, io, &git, .{ .rev = "merged", .merges = .remerge, .renames = true });
 

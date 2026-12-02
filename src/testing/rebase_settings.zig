@@ -28,8 +28,8 @@ fn forkScript(io: Io, repo: *testgit.Repo) anyerror!void {
     try commitFile(io, repo, "u1", "upstream one");
     try commitFile(io, repo, "u2", "upstream two");
     try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
-    try repo.exec(io, &.{ "config", "branch.side.remote", "." });
-    try repo.exec(io, &.{ "config", "branch.side.merge", "refs/heads/upstream" });
+    try repo.setConfig(io, "branch.side.remote", ".");
+    try repo.setConfig(io, "branch.side.merge", "refs/heads/upstream");
     try commitFile(io, repo, "s1", "side one");
     try commitFile(io, repo, "s2", "side two");
     try repo.exec(io, &.{ "checkout", "-q", "upstream" });
@@ -74,7 +74,7 @@ fn expectForkPoints(comptime cases: []const ForkRebase) !void {
                 var pair: Pair = undefined;
                 try Pair.init(gpa, io, &pair, format, case.script);
                 defer pair.deinit();
-                if (case.config) |value| for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "rebase.forkPoint", value });
+                if (case.config) |value| for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.forkPoint", value);
                 try pair.git.exec(io, case.args);
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
@@ -159,7 +159,7 @@ test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decid
         var pair: Pair = undefined;
         try Pair.init(gpa, io, &pair, .files, settingsScript);
         defer pair.deinit();
-        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", case.config, case.value });
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config, case.value);
         try history.gitMayFail(io, &pair.git, case.args);
         var repo = try pair.open(io);
         defer repo.deinit(io);
@@ -181,7 +181,7 @@ test "rebase.instructionFormat writes the sheet's lines, and %h is the full name
         var pair: Pair = undefined;
         try Pair.init(gpa, io, &pair, .files, settingsScript);
         defer pair.deinit();
-        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "rebase.instructionFormat", format });
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.instructionFormat", format);
         const editor = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "keep-copy .git/relic-sheet");
         defer gpa.free(editor);
         try pair.env.put("GIT_SEQUENCE_EDITOR", editor);
@@ -204,7 +204,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
     var pair: Pair = undefined;
     try Pair.init(gpa, io, &pair, .files, settingsScript);
     defer pair.deinit();
-    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "rebase.missingCommitsCheck", "error" });
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.missingCommitsCheck", "error");
     const first = try history.oidOf(gpa, io, &pair.ours, "side~2");
     const second = try history.oidOf(gpa, io, &pair.ours, "side~1");
     const fixup = try history.oidOf(gpa, io, &pair.ours, "side");
@@ -254,7 +254,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
 /// Then one more commit.
 fn emptiedScript(io: Io, repo: *testgit.Repo) anyerror!void {
     try commitFile(io, repo, "x", "old\n");
-    try repo.exec(io, &.{ "config", "notes.rewriteRef", "refs/notes/commits" });
+    try repo.setConfig(io, "notes.rewriteRef", "refs/notes/commits");
     try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
     try commitFile(io, repo, "x", "new\n");
     try repo.exec(io, &.{ "notes", "add", "-m", "a note on the change main has too" });

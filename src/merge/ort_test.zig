@@ -12,7 +12,6 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const ort = @import("ort.zig");
 const testgit = @import("../testing/git.zig");
-const history = @import("../testing/history.zig");
 
 const Oid = hash.Oid;
 
@@ -589,7 +588,7 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
         }
         return err;
     };
-    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
+    try repo.configure(io, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
     expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{ .directory_renames = .on }) catch |err| {
         std.debug.print("seed {d}, directory renames on\n", .{seed});
         return err;
@@ -1189,9 +1188,9 @@ test "a rename search too big for merge.renameLimit is skipped as git skips it" 
     }
     try commitAll(io, &repo, "topic renames");
 
-    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "2" } }});
+    try repo.configure(io, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "2" } }});
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{ .rename_limit = 2 });
-    try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "4" } }});
+    try repo.configure(io, &.{.{ .set = .{ .name = "merge.renameLimit", .value = "4" } }});
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{ .rename_limit = 4 });
 }
 

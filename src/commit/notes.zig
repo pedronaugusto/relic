@@ -2218,7 +2218,7 @@ test "display notes are the trees git's load_display_notes shows, in its order" 
     };
     for (cases) |case| {
         var i: usize = 0;
-        while (i < case.config.len) : (i += 2) try git.exec(io, &.{ "config", case.config[i], case.config[i + 1] });
+        while (i < case.config.len) : (i += 2) try git.setConfig(io, case.config[i], case.config[i + 1]);
         {
             var repo = try Repository.open(gpa, io, git.dir, .{});
             defer repo.deinit(io);

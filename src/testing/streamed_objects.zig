@@ -80,7 +80,7 @@ fn bigHistory(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
     try git.writeFile(io, "small.txt", "small\n");
     try git.exec(io, &.{ "add", "other.txt", "small.txt" });
     try git.exec(io, &.{ "commit", "-q", "-m", "loose" });
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "1k" });
+    try git.setConfig(io, "core.bigFileThreshold", "1k");
 }
 
 /// How many objects `git verify-pack -v` lists as deltas, over every pack.
@@ -150,7 +150,7 @@ test "index-pack names an entry past its object cap as it inflates it, keeping n
 
     var ours = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer ours.deinit();
-    try ours.exec(io, &.{ "config", "core.bigFileThreshold", "1k" });
+    try ours.setConfig(io, "core.bigFileThreshold", "1k");
     var counting: Counting = .init(std.testing.allocator);
     const gpa = counting.allocator();
     var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
@@ -179,7 +179,7 @@ test "a pack received again compares each object past the threshold as it reads 
 
     var ours = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer ours.deinit();
-    try ours.exec(io, &.{ "config", "core.bigFileThreshold", "1k" });
+    try ours.setConfig(io, "core.bigFileThreshold", "1k");
     var counting: Counting = .init(std.testing.allocator);
     const gpa = counting.allocator();
     var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{ .odb = .{ .max_object_bytes = .fromRaw(cap) } });
@@ -264,7 +264,7 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     const io = std.testing.io;
     var git = try testgit.Repo.init(std.testing.allocator, io, &.{});
     defer git.deinit();
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "1k" });
+    try git.setConfig(io, "core.bigFileThreshold", "1k");
     // Larger than the readers verify gives each task, however many.
     const verified_len = 16 << 20;
     const packed_text = try bigText(std.testing.allocator, 5, false, verified_len);
@@ -518,8 +518,8 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     defer gpa.free(target_url);
     var ours = try testgit.Repo.init(gpa, io, &.{});
     defer ours.deinit();
-    try ours.exec(io, &.{ "config", "remote.origin.url", target_url });
-    try ours.exec(io, &.{ "config", "core.sshCommand", fake });
+    try ours.setConfig(io, "remote.origin.url", target_url);
+    try ours.setConfig(io, "core.sshCommand", fake);
     try writeMade(io, ours.dir, "big.txt");
     const blob = try ours.line(io, &.{ "hash-object", "big.txt" });
     defer gpa.free(blob);

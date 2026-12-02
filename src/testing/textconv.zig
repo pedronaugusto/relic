@@ -29,7 +29,7 @@ fn commitAll(io: Io, repo: *testgit.Repo, subject: []const u8) !void {
 fn script(io: Io, repo: *testgit.Repo) anyerror!void {
     const command = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "upper-file");
     defer repo.gpa.free(command);
-    try repo.exec(io, &.{ "config", "diff.up.textconv", command });
+    try repo.setConfig(io, "diff.up.textconv", command);
     try repo.writeFile(io, ".gitattributes", "*.txt diff=up\n*.bin diff=up\n");
     try repo.writeFile(io, "case.txt", "hello\nworld\n");
     try repo.writeFile(io, "data.bin", "a\x00b\n");
@@ -131,7 +131,7 @@ test "cachetextconv writes git's refs/notes/textconv/<driver>, and a text kept t
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, script);
             defer pair.deinit();
-            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "diff.up.cachetextconv", "true" });
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "diff.up.cachetextconv", "true");
             var repo = try pair.open(io);
             defer repo.deinit(io);
             var attrs = try attributes.Attrs.init(gpa, .{});
@@ -182,7 +182,7 @@ test "a textconv that fails is error.TextconvFailed, where git diff dies" {
     var pair: Pair = undefined;
     try Pair.init(gpa, io, &pair, .files, script);
     defer pair.deinit();
-    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "diff.up.textconv", "false" });
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "diff.up.textconv", "false");
     pair.git.report_failures = false;
     try std.testing.expectError(error.GitFailed, pair.git.run(io, &.{ "diff", "HEAD~3", "HEAD~2" }));
     var repo = try pair.open(io);

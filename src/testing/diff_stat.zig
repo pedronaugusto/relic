@@ -87,10 +87,10 @@ test "a diffstat is git diff --stat's at each width the options and diff.statNam
         // The first variant runs with neither set; after it, 0 is git's
         // own default, no limit.
         if (v.name != null or v.graph != null or i > 0) {
-            try git.exec(io, &.{ "config", "diff.statNameWidth", v.name orelse "0" });
-            try git.exec(io, &.{ "config", "diff.statGraphWidth", v.graph orelse "0" });
+            try git.setConfig(io, "diff.statNameWidth", v.name orelse "0");
+            try git.setConfig(io, "diff.statGraphWidth", v.graph orelse "0");
         }
-        try git.exec(io, &.{ "config", "core.quotePath", if (v.quote_path) "true" else "false" });
+        try git.setConfig(io, "core.quotePath", if (v.quote_path) "true" else "false");
 
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);

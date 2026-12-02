@@ -117,7 +117,7 @@ test "status finds the staged renames and copies git status finds, under each st
     try git.writeFile(io, "z-moved.txt", long ++ "eleven\n");
 
     for ([_]?[]const u8{ null, "true", "false", "copies", "copy" }) |setting| {
-        if (setting) |value| try git.exec(io, &.{ "config", "status.renames", value });
+        if (setting) |value| try git.setConfig(io, "status.renames", value);
         const want = try theirs(gpa, io, &git);
         defer gpa.free(want);
         const got = try ours(gpa, io, &git);
@@ -130,7 +130,7 @@ test "status finds the staged renames and copies git status finds, under each st
     // diff.renames is read under status.renames, and the limit.
     try git.exec(io, &.{ "config", "--unset", "status.renames" });
     for ([_][2][]const u8{ .{ "diff.renames", "false" }, .{ "diff.renames", "copies" }, .{ "status.renameLimit", "1" } }) |setting| {
-        try git.exec(io, &.{ "config", setting[0], setting[1] });
+        try git.setConfig(io, setting[0], setting[1]);
         const want = try theirs(gpa, io, &git);
         defer gpa.free(want);
         const got = try ours(gpa, io, &git);
@@ -199,7 +199,7 @@ test "status finds the working tree's renames and copies git status finds: delet
     try git.dir.deleteFile(io, "vanished.txt");
 
     for ([_]?[]const u8{ null, "true", "false", "copies" }) |setting| {
-        if (setting) |value| try git.exec(io, &.{ "config", "status.renames", value });
+        if (setting) |value| try git.setConfig(io, "status.renames", value);
         const want = try theirs(gpa, io, &git);
         defer gpa.free(want);
         const got = try ours(gpa, io, &git);
@@ -209,8 +209,8 @@ test "status finds the working tree's renames and copies git status finds: delet
             return err;
         };
     }
-    try git.exec(io, &.{ "config", "status.renames", "true" });
-    try git.exec(io, &.{ "config", "status.renameLimit", "1" });
+    try git.setConfig(io, "status.renames", "true");
+    try git.setConfig(io, "status.renameLimit", "1");
     const want = try theirs(gpa, io, &git);
     defer gpa.free(want);
     const got = try ours(gpa, io, &git);

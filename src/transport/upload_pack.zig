@@ -1782,7 +1782,7 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
         "transfer.advertiseobjectinfo",        "transfer.advertisesid",     "uploadpack.keepalive",
     };
     for (keys) |key| {
-        try git.exec(io, &.{ "config", key, "maybe" });
+        try git.setConfig(io, key, "maybe");
         var remote = try local.Remote.open(gpa, io, path, .{});
         defer remote.deinit(io);
         const refused = Server.init(gpa, io, &remote, .v2, .{});
@@ -1793,7 +1793,7 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
         try git.exec(io, &.{ "config", "--unset", key });
     }
     // `promisor.advertise`, read as the capabilities are written.
-    try git.exec(io, &.{ "config", "promisor.advertise", "maybe" });
+    try git.setConfig(io, "promisor.advertise", "maybe");
     var remote = try local.Remote.open(gpa, io, path, .{});
     defer remote.deinit(io);
     var server: Server = try .init(gpa, io, &remote, .v2, .{});

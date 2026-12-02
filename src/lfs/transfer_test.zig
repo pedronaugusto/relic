@@ -104,6 +104,16 @@ pub const Fixture = struct {
         return fx.gpa.print("{s}/{s}", .{ fx.root, name });
     }
 
+    /// `git config <name> <value>` in the repository at `d`, written by
+    /// relic's writer as git writes it: a setting the transfer under test
+    /// reads, git and git-lfs reading the file as one git wrote, for no
+    /// process start.
+    pub fn config(fx: *Fixture, d: Io.Dir, name: []const u8, value: []const u8) !void {
+        var repo = try repo_mod.Repository.open(fx.gpa, fx.io, d, .{ .discover = false });
+        defer repo.deinit(fx.io);
+        _ = try repo.writeConfig(fx.io, .local, &.{.{ .set = .{ .name = name, .value = value } }}, .{});
+    }
+
     pub fn gitIn(fx: *Fixture, d: Io.Dir, args: []const []const u8) !void {
         const out = try testlfs.git(fx.gpa, fx.io, d, &fx.env, args, true);
         fx.gpa.free(out);
@@ -131,8 +141,8 @@ pub const Fixture = struct {
         try fx.gitIn(d, &.{ "init", "-q", "-b", "main" });
         try fx.lfsFilters(d);
         try fx.gitIn(d, &.{ "remote", "add", "origin", u });
-        try fx.gitIn(d, &.{ "config", "credential.helper", helper });
-        try fx.gitIn(d, &.{ "config", "lfs.transfer.maxretrydelay", "0" });
+        try fx.config(d, "credential.helper", helper);
+        try fx.config(d, "lfs.transfer.maxretrydelay", "0");
         return d;
     }
 
@@ -145,18 +155,18 @@ pub const Fixture = struct {
         try fx.gitWith(fx.tmp.dir, &.{.{ "GIT_LFS_SKIP_SMUDGE", "1" }}, &.{ "clone", "-q", u, dest });
         const d = try fx.tmp.dir.openDir(fx.io, name, .{ .iterate = true });
         try fx.lfsFilters(d);
-        try fx.gitIn(d, &.{ "config", "credential.helper", helper });
-        try fx.gitIn(d, &.{ "config", "lfs.transfer.maxretrydelay", "0" });
+        try fx.config(d, "credential.helper", helper);
+        try fx.config(d, "lfs.transfer.maxretrydelay", "0");
         return d;
     }
 
     /// The filters `git lfs install` writes, in the repository's own
     /// configuration.
     pub fn lfsFilters(fx: *Fixture, d: Io.Dir) !void {
-        try fx.gitIn(d, &.{ "config", "filter.lfs.clean", "git-lfs clean -- %f" });
-        try fx.gitIn(d, &.{ "config", "filter.lfs.smudge", "git-lfs smudge -- %f" });
-        try fx.gitIn(d, &.{ "config", "filter.lfs.process", "git-lfs filter-process" });
-        try fx.gitIn(d, &.{ "config", "filter.lfs.required", "true" });
+        try fx.config(d, "filter.lfs.clean", "git-lfs clean -- %f");
+        try fx.config(d, "filter.lfs.smudge", "git-lfs smudge -- %f");
+        try fx.config(d, "filter.lfs.process", "git-lfs filter-process");
+        try fx.config(d, "filter.lfs.required", "true");
     }
 
     pub fn programs(fx: *Fixture) program.Programs {
@@ -329,8 +339,8 @@ test "ssh is started for git-lfs-authenticate as git-lfs starts it, and its toke
     defer ours.close(io);
     const ssh_url = "ssh://git@example.invalid:2222/org/repo.git";
     try fx.gitIn(ours, &.{ "remote", "set-url", "origin", ssh_url });
-    try fx.gitIn(ours, &.{ "config", "core.sshCommand", fake_ssh });
-    try fx.gitIn(ours, &.{ "config", "lfs.sshtransfer", "never" });
+    try fx.config(ours, "core.sshCommand", fake_ssh);
+    try fx.config(ours, "lfs.sshtransfer", "never");
 
     {
         var outcome = try relicUploadHead(fx, ours, .{});
@@ -353,8 +363,8 @@ test "ssh is started for git-lfs-authenticate as git-lfs starts it, and its toke
         defer d.close(io);
         try fx.lfsFilters(d);
         try fx.gitIn(d, &.{ "remote", "set-url", "origin", ssh_url });
-        try fx.gitIn(d, &.{ "config", "core.sshCommand", fake_ssh });
-        try fx.gitIn(d, &.{ "config", "lfs.sshtransfer", "never" });
+        try fx.config(d, "core.sshCommand", fake_ssh);
+        try fx.config(d, "lfs.sshtransfer", "never");
         fx.tools.deleteFile(io, "fake-ssh.log") catch |err| if (err != error.FileNotFound) return err;
         if (i == 0) {
             try fx.gitIn(d, &.{ "lfs", "pull" });
@@ -391,7 +401,7 @@ test "a failed transfer is retried with a fresh batch, a 429 is waited out, and 
     defer gpa.free(two);
     var ours = try committed(fx, "ours", nobody, &.{ .{ "one.bin", one }, .{ "two.bin", two } });
     defer ours.close(io);
-    try fx.gitIn(ours, &.{ "config", "lfs.transfer.maxretries", "2" });
+    try fx.config(ours, "lfs.transfer.maxretries", "2");
 
     try fx.server.fail(.{ .route = .batch, .status = 429, .retry_after = "0" });
     try fx.server.fail(.{ .route = .upload, .status = 500 });
@@ -594,7 +604,7 @@ test "the endpoint and its access are the ones git lfs env names" {
         defer d.close(io);
         try fx.gitIn(d, &.{ "init", "-q", "-b", "main" });
         var i: usize = 0;
-        while (i < case.config.len) : (i += 2) try fx.gitIn(d, &.{ "config", case.config[i], case.config[i + 1] });
+        while (i < case.config.len) : (i += 2) try fx.config(d, case.config[i], case.config[i + 1]);
         if (case.lfsconfig) |text| try d.writeFile(io, .{ .sub_path = ".lfsconfig", .data = text });
         const env = try fx.gitOut(d, &.{ "lfs", "env" });
         defer gpa.free(env);
@@ -681,11 +691,11 @@ test "an action's URL is rewritten by insteadOf when git-lfs's setting asks, and
     defer gpa.free(real);
     const key = try gpa.print("url.{s}.insteadOf", .{real[0 .. real.len - 1]});
     defer gpa.free(key);
-    try fx.gitIn(ours, &.{ "config", key, "http://objects.invalid" });
-    try fx.gitIn(ours, &.{ "config", "lfs.transfer.maxretries", "1" });
+    try fx.config(ours, key, "http://objects.invalid");
+    try fx.config(ours, "lfs.transfer.maxretries", "1");
 
     for ([_]bool{ false, true }) |rewrite| {
-        try fx.gitIn(ours, &.{ "config", "lfs.transfer.enablehrefrewrite", if (rewrite) "true" else "false" });
+        try fx.config(ours, "lfs.transfer.enablehrefrewrite", if (rewrite) "true" else "false");
         var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
         defer repo.deinit(io);
         const server = try openServer(fx, &repo);
@@ -712,7 +722,7 @@ test "an .lfsconfig missing from the working tree is read from the index, then f
     var d = try fx.dir("r");
     defer d.close(io);
     try fx.gitIn(d, &.{ "init", "-q", "-b", "main" });
-    try fx.gitIn(d, &.{ "config", "remote.origin.url", "https://git.example.com/r.git" });
+    try fx.config(d, "remote.origin.url", "https://git.example.com/r.git");
     try d.writeFile(io, .{ .sub_path = ".lfsconfig", .data = "[lfs]\n\turl = https://from-head.example.com/lfs\n" });
     try fx.gitIn(d, &.{ "add", ".lfsconfig" });
     try fx.gitIn(d, &.{ "commit", "-q", "-m", "lfsconfig" });
@@ -1023,7 +1033,7 @@ test "a recent fetch brings what git lfs fetch --recent brings, counted from the
     for ([_][]const u8{ "by-git", "by-relic" }, 0..) |name, i| {
         var d = try fx.cloneRepo(name, nobody);
         defer d.close(io);
-        try fx.gitIn(d, &.{ "config", "lfs.fetchrecentcommitsdays", "5" });
+        try fx.config(d, "lfs.fetchrecentcommitsdays", "5");
         if (i == 0) {
             try fx.gitIn(d, &.{ "lfs", "fetch", "--recent" });
         } else {
@@ -1080,7 +1090,7 @@ test "a clone made with --shared takes its objects from the other repository's s
         defer d.close(io);
         try fx.lfsFilters(d);
         try fx.gitIn(d, &.{ "remote", "set-url", "origin", u });
-        try fx.gitIn(d, &.{ "config", "credential.helper", nobody });
+        try fx.config(d, "credential.helper", nobody);
         fx.server.clearLog();
         if (i == 0) {
             try fx.gitIn(d, &.{ "lfs", "fetch" });
@@ -1131,7 +1141,7 @@ test "an upload is sent as the type its first bytes name, as git-lfs sends it, u
             defer gpa.free(nobody);
             var d = try committed(fx, "work", nobody, &files);
             defer d.close(io);
-            if (setting) |v| try fx.gitIn(d, &.{ "config", "lfs.contenttype", v });
+            if (setting) |v| try fx.config(d, "lfs.contenttype", v);
             if (i == 0) {
                 try fx.gitIn(d, &.{ "lfs", "push", "origin", "main" });
             } else {
@@ -1173,7 +1183,7 @@ test "a download asks for gzip, or for zstd when lfs.transfer.httpDownloadEncodi
             var d = try committed(fx, name, nobody, &.{.{ "a.bin", content }});
             defer d.close(io);
             try emptyStore(fx, d);
-            if (setting) |v| try fx.gitIn(d, &.{ "config", "lfs.transfer.httpDownloadEncoding", v });
+            if (setting) |v| try fx.config(d, "lfs.transfer.httpDownloadEncoding", v);
             fx.server.clearLog();
             const refused = setting != null and std.mem.eql(u8, setting.?, "brotli");
             if (i == 0) {
@@ -1225,7 +1235,7 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
             try emptyStore(fx, d);
             try d.deleteFile(io, "a.bin");
             try d.deleteFile(io, "b.bin");
-            if (skip) try fx.gitIn(d, &.{ "config", "lfs.skipdownloaderrors", "true" });
+            if (skip) try fx.config(d, "lfs.skipdownloaderrors", "true");
             if (i == 0) {
                 const run = testlfs.git(gpa, io, d, &fx.env, &.{ "checkout", "--", "." }, false);
                 if (skip) gpa.free(try run) else try testing.expectError(error.GitFailed, run);
@@ -1362,7 +1372,7 @@ test "a proxy is chosen by git-lfs's rules, HTTP_PROXY included, and never for a
         var d = try committed(fx, name, nobody, &.{.{ "a.bin", content }});
         defer d.close(io);
         try emptyStore(fx, d);
-        try fx.gitIn(d, &.{ "config", "lfs.url", "http://lfs.example.invalid/repo.git/info/lfs" });
+        try fx.config(d, "lfs.url", "http://lfs.example.invalid/repo.git/info/lfs");
         fx.server.clearLog();
         if (i == 0) {
             try fx.gitWith(d, &.{.{ "HTTP_PROXY", proxy }}, &.{ "lfs", "fetch" });
@@ -1395,16 +1405,16 @@ test "an unreadable client certificate, unreadable authorities and an unsupporte
     var d = try committed(fx, "r", nobody, &.{.{ "a.bin", "never sent\n" }});
     defer d.close(io);
     try emptyStore(fx, d);
-    try fx.gitIn(d, &.{ "config", "lfs.url", "https://lfs.example.invalid/repo.git/info/lfs" });
+    try fx.config(d, "lfs.url", "https://lfs.example.invalid/repo.git/info/lfs");
     const Case = struct { config: ?[2][]const u8 = null, also: ?[2][]const u8 = null, env: ?[2][]const u8 = null, want: anyerror };
     for ([_]Case{
         .{ .config = .{ "http.sslCert", "/nowhere/cert.pem" }, .also = .{ "http.sslKey", "/nowhere/key.pem" }, .want = error.SslClientCertificateUnreadable },
         .{ .config = .{ "http.sslCAInfo", "/nowhere/ca.pem" }, .want = error.SslCertificateUnreadable },
         .{ .config = .{ "http.proxy", "unsupported://127.0.0.1:9" }, .want = error.InvalidProxy },
     }) |case| {
-        if (case.config) |kv| try fx.gitIn(d, &.{ "config", kv[0], kv[1] });
+        if (case.config) |kv| try fx.config(d, kv[0], kv[1]);
         defer if (case.config) |kv| fx.gitIn(d, &.{ "config", "--unset", kv[0] }) catch {};
-        if (case.also) |kv| try fx.gitIn(d, &.{ "config", kv[0], kv[1] });
+        if (case.also) |kv| try fx.config(d, kv[0], kv[1]);
         defer if (case.also) |kv| fx.gitIn(d, &.{ "config", "--unset", kv[0] }) catch {};
         var env = try fx.env.clone(gpa);
         defer env.deinit();
@@ -1416,8 +1426,8 @@ test "an unreadable client certificate, unreadable authorities and an unsupporte
         try testing.expectError(case.want, lfstransfer.fetch(io, server, &repo, .{}));
     }
     // A plain http URL through a proxy with an unsupported scheme.
-    try fx.gitIn(d, &.{ "config", "lfs.url", "http://lfs.example.invalid/repo.git/info/lfs" });
-    try fx.gitIn(d, &.{ "config", "http.proxy", "unsupported://127.0.0.1:9" });
+    try fx.config(d, "lfs.url", "http://lfs.example.invalid/repo.git/info/lfs");
+    try fx.config(d, "http.proxy", "unsupported://127.0.0.1:9");
     var repo = try repo_mod.Repository.open(gpa, io, d, .{});
     defer repo.deinit(io);
     const server = try openServer(fx, &repo);
@@ -1481,8 +1491,8 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             var d = try committed(fx, name, nobody, &.{.{ "a.bin", content }});
             defer d.close(io);
             try emptyStore(fx, d);
-            try fx.gitIn(d, &.{ "config", "lfs.url", lfs_url });
-            for (case.config) |kv| try fx.gitIn(d, &.{ "config", kv[0], kv[1] });
+            try fx.config(d, "lfs.url", lfs_url);
+            for (case.config) |kv| try fx.config(d, kv[0], kv[1]);
             fx.server.clearLog();
             if (i == 0) {
                 try fx.gitWith(d, case.env, &.{ "lfs", "fetch" });
@@ -1565,18 +1575,18 @@ test "a client certificate is presented as git-lfs presents it, an encrypted key
             var d = try committed(fx, name, helper, &.{.{ "a.bin", content }});
             defer d.close(io);
             try emptyStore(fx, d);
-            try fx.gitIn(d, &.{ "config", "lfs.url", lfs_url });
+            try fx.config(d, "lfs.url", lfs_url);
             // A refused download is tried again, once here, quickly.
-            try fx.gitIn(d, &.{ "config", "lfs.transfer.maxretries", "1" });
-            try fx.gitIn(d, &.{ "config", "lfs.transfer.maxretrydelay", "0" });
-            try fx.gitIn(d, &.{ "config", "http.sslCAInfo", front.cert_path });
+            try fx.config(d, "lfs.transfer.maxretries", "1");
+            try fx.config(d, "lfs.transfer.maxretrydelay", "0");
+            try fx.config(d, "http.sslCAInfo", front.cert_path);
             const cert = try pki.path(case.cert);
             defer gpa.free(cert);
-            try fx.gitIn(d, &.{ "config", "http.sslCert", cert });
+            try fx.config(d, "http.sslCert", cert);
             if (case.key) |k| {
                 const key = try pki.path(k);
                 defer gpa.free(key);
-                try fx.gitIn(d, &.{ "config", "http.sslKey", key });
+                try fx.config(d, "http.sslKey", key);
             }
             fx.server.clearLog();
             if (i == 0) {
@@ -1713,8 +1723,8 @@ test "a zstd body is decoded with the window its frame asks for, up to git-lfs's
             var d = try committed(fx, name, nobody, &.{.{ "a.bin", case.content }});
             defer d.close(io);
             try emptyStore(fx, d);
-            try fx.gitIn(d, &.{ "config", "lfs.transfer.httpDownloadEncoding", "zstd" });
-            try fx.gitIn(d, &.{ "config", "lfs.transfer.maxretries", "1" });
+            try fx.config(d, "lfs.transfer.httpDownloadEncoding", "zstd");
+            try fx.config(d, "lfs.transfer.maxretries", "1");
             if (i == 0) {
                 const run = testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false);
                 if (case.ok) gpa.free(try run) else try testing.expectError(error.GitFailed, run);
@@ -1811,11 +1821,11 @@ test "a git-lfs-authenticate token is asked for again when it expires, lfs.defau
             defer d.close(io);
             try emptyStore(fx, d);
             try fx.gitIn(d, &.{ "remote", "set-url", "origin", "ssh://git@example.invalid:2222/org/repo.git" });
-            try fx.gitIn(d, &.{ "config", "core.sshCommand", fake_ssh });
-            try fx.gitIn(d, &.{ "config", "lfs.sshtransfer", "never" });
-            try fx.gitIn(d, &.{ "config", "lfs.transfer.batchSize", "1" });
-            try fx.gitIn(d, &.{ "config", "lfs.concurrenttransfers", "1" });
-            if (case.ttl) |ttl| try fx.gitIn(d, &.{ "config", "lfs.defaulttokenttl", ttl });
+            try fx.config(d, "core.sshCommand", fake_ssh);
+            try fx.config(d, "lfs.sshtransfer", "never");
+            try fx.config(d, "lfs.transfer.batchSize", "1");
+            try fx.config(d, "lfs.concurrenttransfers", "1");
+            if (case.ttl) |ttl| try fx.config(d, "lfs.defaulttokenttl", ttl);
             fx.tools.deleteFile(io, "git-lfs-authenticate.log") catch |err| if (err != error.FileNotFound) return err;
             if (i == 0) {
                 try fx.gitIn(d, &.{ "lfs", "fetch" });
@@ -1989,10 +1999,10 @@ test "LFS uploads and downloads through each SOCKS scheme, and downloads with TL
             defer d.close(io);
             const proxy_url = try proxy.url(gpa, scheme, "ada:secret@");
             defer gpa.free(proxy_url);
-            try fx.gitIn(d, &.{ "config", "lfs.url", endpoint });
-            try fx.gitIn(d, &.{ "config", "http.proxy", "http://127.0.0.1:9" });
-            try fx.gitIn(d, &.{ "config", "remote.origin.proxy", proxy_url });
-            try fx.gitIn(d, &.{ "config", "http.sslVerify", "false" });
+            try fx.config(d, "lfs.url", endpoint);
+            try fx.config(d, "http.proxy", "http://127.0.0.1:9");
+            try fx.config(d, "remote.origin.proxy", proxy_url);
+            try fx.config(d, "http.sslVerify", "false");
             const object: lfstransfer.Object = .{ .oid = testlfs.sha256Hex(content), .size = content.len, .name = "a.bin" };
             if (secure) {
                 try fx.server.putObject(&object.oid, content);
@@ -2090,9 +2100,9 @@ test "a custom adapter the batch answer names moves the objects, handed the acti
         defer gpa.free(log_dir);
         const args = try gpa.print("'{s}' '{s}'", .{ objects, log_dir });
         defer gpa.free(args);
-        try fx.gitIn(dirs[i], &.{ "config", "lfs.customtransfer.agent.path", suite.path(.lfs_agent) });
-        try fx.gitIn(dirs[i], &.{ "config", "lfs.customtransfer.agent.args", args });
-        try fx.gitIn(dirs[i], &.{ "config", "lfs.concurrenttransfers", "1" });
+        try fx.config(dirs[i], "lfs.customtransfer.agent.path", suite.path(.lfs_agent));
+        try fx.config(dirs[i], "lfs.customtransfer.agent.args", args);
+        try fx.config(dirs[i], "lfs.concurrenttransfers", "1");
     }
     defer for (dirs) |d| d.close(io);
 
@@ -2228,7 +2238,7 @@ test "an upload goes through while another connection holds the test server with
     const ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", content }});
     defer ours.close(io);
     // A server that stops would fail this in seconds, not minutes.
-    try fx.gitIn(ours, &.{ "config", "lfs.activitytimeout", "2" });
+    try fx.config(ours, "lfs.activitytimeout", "2");
     const address = try Io.net.IpAddress.parse("127.0.0.1", fx.server.port);
     const held = try address.connect(io, .{ .mode = .stream });
     defer held.close(io);

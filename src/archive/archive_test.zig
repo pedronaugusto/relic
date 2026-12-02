@@ -99,7 +99,7 @@ test "a commit is archived as git archives it: tar with every kind of entry, att
     try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD" }, head, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
     const tree = try oidOf(gpa, io, &git, "HEAD^{tree}");
     try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD^{tree}" }, tree, .{ .mtime = @import("../text.zig").date.timestamp(1600000000) });
-    try git.exec(io, &.{ "config", "tar.umask", "022" });
+    try git.setConfig(io, "tar.umask", "022");
     var again = try Repository.open(gpa, io, git.dir, .{});
     defer again.deinit(io);
     try compare(gpa, io, &git, &again, &.{"HEAD"}, head, .{});
@@ -144,11 +144,11 @@ test "export-subst names people by the mailmap and commits by their refs, and ta
     defer detached.deinit(io);
     try compare(gpa, io, &git, &detached, &.{"HEAD"}, head, .{});
 
-    try git.exec(io, &.{ "config", "tar.umask", "user" });
+    try git.setConfig(io, "tar.umask", "user");
     var user = try Repository.open(gpa, io, git.dir, .{});
     defer user.deinit(io);
     try compare(gpa, io, &git, &user, &.{"HEAD"}, head, .{});
-    try git.exec(io, &.{ "config", "tar.umask", "nonsense" });
+    try git.setConfig(io, "tar.umask", "nonsense");
     var bad = try Repository.open(gpa, io, git.dir, .{});
     defer bad.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
@@ -358,9 +358,9 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     try git.writeFile(io, "builtin.c", "int x;\n");
     try git.writeFile(io, "plain.txt", "no attribute\n");
     try git.writeFile(io, ".gitattributes", "set.txt diff\nunset.txt -diff\nnamed-text.bin diff=astext\nnamed-binary.txt diff=asbinary\nnamed-unset.bin diff=nobinary\nunknown.bin diff=nosuchdriver\nbuiltin.c diff=cpp\nlink -diff\n");
-    try git.exec(io, &.{ "config", "diff.astext.binary", "false" });
-    try git.exec(io, &.{ "config", "diff.asbinary.binary", "true" });
-    try git.exec(io, &.{ "config", "diff.nobinary.textconv", "cat" });
+    try git.setConfig(io, "diff.astext.binary", "false");
+    try git.setConfig(io, "diff.asbinary.binary", "true");
+    try git.setConfig(io, "diff.nobinary.textconv", "cat");
     if (builtin.target.os.tag != .windows) try git.dir.symLink(io, "plain.txt", "link", .{});
     try git.exec(io, &.{ "add", "-A" });
     try git.exec(io, &.{ "commit", "-q", "-m", "drivers" });
@@ -371,7 +371,7 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
         try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0 });
     }
     // the driver named `default` is the one a path with no driver gets
-    try git.exec(io, &.{ "config", "diff.default.binary", "true" });
+    try git.setConfig(io, "diff.default.binary", "true");
     {
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
@@ -387,7 +387,7 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     }
     // a value that is neither is refused, a good one after it or not, as
     // git dies on it
-    try git.exec(io, &.{ "config", "diff.asbinary.binary", "maybe" });
+    try git.setConfig(io, "diff.asbinary.binary", "maybe");
     try git.exec(io, &.{ "config", "--add", "diff.asbinary.binary", "true" });
     git.report_failures = false;
     var theirs = try git.capture(io, &.{ "archive", "--format=zip", "-0", "HEAD" });
@@ -404,7 +404,7 @@ test "a file past core.bigFileThreshold is archived as git streams it: its blob 
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.isolated.?.put("TZ", "UTC");
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "100" });
+    try git.setConfig(io, "core.bigFileThreshold", "100");
     // Streamed: unconverted, though `eol=crlf` asks; not streamed: the
     // small file, converted, and the large one `export-subst` formats.
     try git.writeFile(io, ".gitattributes", "*.txt eol=crlf\nsubst.txt export-subst\n");

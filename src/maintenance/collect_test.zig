@@ -113,7 +113,7 @@ fn compare(format: testgit.RefFormat, cases: []const Case, configure: ?*const fn
             // Both sides' dates the same second, however long apart they run.
             var expire: [32]u8 = undefined;
             try r.exec(io, &.{ "config", "gc.pruneExpire", try std.mem.print(&expire, "@{d}", .{now - 14 * day}) });
-            for (case.config) |kv| try r.exec(io, &.{ "config", kv[0], kv[1] });
+            for (case.config) |kv| try r.setConfig(io, kv[0], kv[1]);
             if (configure) |c| try c(r, now);
         }
         var args: std.ArrayList([]const u8) = .empty;
@@ -312,8 +312,8 @@ test "gc.pid stops a gc while its holder runs, as git's: here or on another host
         var git = try testgit.Repo.init(gpa, io, &.{});
         defer git.deinit();
         try shared.commitAt(&git, testgit.fixture_date, "one");
-        try git.exec(io, &.{ "config", "gc.autoPackLimit", "0" });
-        try git.exec(io, &.{ "config", "gc.auto", "1" });
+        try git.setConfig(io, "gc.autoPackLimit", "0");
+        try git.setConfig(io, "gc.auto", "1");
         try writePid(&git, lock.pid, lock.host, lock.age);
         // git refuses as relic does.
         git.defaults = &gc_settings;
@@ -353,7 +353,7 @@ test "gc --auto under a held gc.pid says who holds it" {
     try git.exec(io, &.{ "repack", "-q" });
     try shared.commitAt(&git, testgit.fixture_date + 1, "two");
     try git.exec(io, &.{ "repack", "-q" });
-    try git.exec(io, &.{ "config", "gc.autoPackLimit", "1" });
+    try git.setConfig(io, "gc.autoPackLimit", "1");
     try writePid(&git, fs.currentPid(), host, 60);
     var native = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer native.deinit(io);
@@ -371,7 +371,7 @@ test "a detached gc stops at a recent gc.log and records its warning there, and 
     defer git.deinit();
     try shared.commitAt(&git, testgit.fixture_date, "one");
     try seventeen(&git, 0);
-    try git.exec(io, &.{ "config", "gc.auto", "1" });
+    try git.setConfig(io, "gc.auto", "1");
     try git.writeFile(io, ".git/gc.log", "error: an earlier run failed\n");
     var native = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer native.deinit(io);
@@ -407,8 +407,8 @@ test "a failing pre-auto-gc hook stops gc --auto, as git's" {
     for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
         try shared.commitAt(r, testgit.fixture_date, "one");
         try seventeen(r, 0);
-        try r.exec(io, &.{ "config", "gc.auto", "1" });
-        try r.exec(io, &.{ "config", "gc.autoDetach", "false" });
+        try r.setConfig(io, "gc.auto", "1");
+        try r.setConfig(io, "gc.autoDetach", "false");
         try testgit.fixtureHook(gpa, io, r.dir, ".git/hooks/pre-auto-gc", "status", "1");
         // Both sides' objects the same age, however far apart they were made.
         try shared.ageAll(r, testgit.fixture_date);

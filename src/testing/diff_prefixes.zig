@@ -46,7 +46,7 @@ test "a patch's headers take the prefixes git's settings give for what is compar
         var git = try testgit.Repo.init(gpa, io, &.{});
         defer git.deinit();
         try setup(io, &git);
-        for (settings) |s| try git.exec(io, &.{ "config", s.key, s.value });
+        for (settings) |s| try git.setConfig(io, s.key, s.value);
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         const db = repo.objectDatabase();

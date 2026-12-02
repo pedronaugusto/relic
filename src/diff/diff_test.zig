@@ -831,7 +831,7 @@ test "diff.algorithm picks the algorithm git picks when none is asked for" {
 
     const config_mod = @import("../config/config.zig");
     for ([_][]const u8{ "patience", "Minimal", "Myers", "default" }) |value| {
-        try pair.repo.exec(io, &.{ "config", "diff.algorithm", value });
+        try pair.repo.setConfig(io, "diff.algorithm", value);
         var git_dir = try pair.repo.gitDir(io);
         defer git_dir.close(io);
         var config = try config_mod.Config.openFile(gpa, io, .{ .dir = .of(git_dir), .sub_path = "config" }, .local, .{});

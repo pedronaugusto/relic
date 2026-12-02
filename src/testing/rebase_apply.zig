@@ -61,7 +61,7 @@ fn script(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.exec(io, &.{ "checkout", "-q", "main" });
     try commitFile(io, repo, "dup", "same\n", "main has it too");
     try commitFile(io, repo, "m", "m\n", "main moves");
-    try repo.exec(io, &.{ "config", "notes.rewriteRef", "refs/notes/commits" });
+    try repo.setConfig(io, "notes.rewriteRef", "refs/notes/commits");
     try repo.exec(io, &.{ "checkout", "-q", "side" });
 }
 
@@ -184,7 +184,7 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
         try Pair.init(gpa, io, &pair, .files, script);
         defer pair.deinit();
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            try r.exec(io, &.{ "config", "rebase.backend", "apply" });
+            try r.setConfig(io, "rebase.backend", "apply");
             try r.exec(io, &.{ "checkout", "-q", "-B", "side", start_at });
         }
         try pair.git.exec(io, &.{ "rebase", "main" });
@@ -206,7 +206,7 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
         .{ .config = &.{ "rebase.backend", "patch" }, .args = &.{ "rebase", "main" }, .options = .{ .who = who }, .err = error.UnknownRebaseBackend },
     };
     for (refusals) |case| {
-        if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", case.config[0], case.config[1] });
+        if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config[0], case.config[1]);
         try std.testing.expectError(error.GitFailed, pair.git.exec(io, case.args));
         var repo = try pair.open(io);
         defer repo.deinit(io);

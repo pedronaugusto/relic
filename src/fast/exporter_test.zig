@@ -34,7 +34,7 @@ fn commitAt(io: Io, git: *testgit.Repo, secs: i64, message: []const u8) !void {
 /// annotated, lightweight and nested tags, a tag of a blob, one with no
 /// tagger, and notes.
 fn fixture(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
-    try git.exec(io, &.{ "config", "core.ignorecase", "false" });
+    try git.setConfig(io, "core.ignorecase", "false");
     try git.writeFile(io, "README", "readme\n");
     try git.writeFile(io, "src/main.c", "int main(void) { return 0; }\n");
     try git.writeFile(io, "src/util.c", "/* a long enough file to be found again after a rename */\nint util(void) { return 1; }\nint other(void) { return 2; }\n");

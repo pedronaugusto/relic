@@ -209,8 +209,8 @@ test "a stream of every command imports to the objects and refs git makes, and a
     const io = std.testing.io;
     var pair: Pair = try .init(gpa, io);
     defer pair.deinit();
-    try pair.mine.exec(io, &.{ "config", "core.ignorecase", "false" });
-    try pair.theirs.exec(io, &.{ "config", "core.ignorecase", "false" });
+    try pair.mine.setConfig(io, "core.ignorecase", "false");
+    try pair.theirs.setConfig(io, "core.ignorecase", "false");
     var report = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .who = who, .export_marks = "marks" });
     defer report.deinit();
     try std.testing.expectEqual(@as(usize, 0), report.rejected.len);
@@ -475,7 +475,7 @@ test "a pack of no more objects than fastimport.unpackLimit, else transfer.unpac
         var pair: Pair = try .init(gpa, io);
         defer pair.deinit();
         var at: usize = 0;
-        while (at < settings.len) : (at += 2) for ([_]*testgit.Repo{ &pair.theirs, &pair.mine }) |repo| try repo.exec(io, &.{ "config", settings[at], settings[at + 1] });
+        while (at < settings.len) : (at += 2) for ([_]*testgit.Repo{ &pair.theirs, &pair.mine }) |repo| try repo.setConfig(io, settings[at], settings[at + 1]);
         var report = try pair.import(gpa, io, stream, &.{}, .{ .who = who });
         defer report.deinit();
         const want = try objectCounts(gpa, io, &pair.theirs);

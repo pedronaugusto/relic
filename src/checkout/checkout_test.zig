@@ -637,8 +637,8 @@ test "core.autocrlf with text=auto stores the blob git stores" {
     // The repository's own config decides, so the fixed settings must not
     // override it.
     repo.defaults = &.{ "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false" };
-    try repo.exec(io, &.{ "config", "core.autocrlf", "true" });
-    try repo.exec(io, &.{ "config", "core.safecrlf", "false" });
+    try repo.setConfig(io, "core.autocrlf", "true");
+    try repo.setConfig(io, "core.safecrlf", "false");
 
     try repo.writeFile(io, ".gitattributes", "* text=auto\n");
     try repo.writeFile(io, "crlf.txt", "one\r\ntwo\r\nthree\r\n");
@@ -1390,7 +1390,7 @@ test "a wider sparse pattern brings a link back as a link and a submodule back a
 
     // git calls the result clean.
     try h.index.write(io, h.git_dir, "index", .{});
-    try h.repo.exec(io, &.{ "config", "core.sparseCheckout", "true" });
+    try h.repo.setConfig(io, "core.sparseCheckout", "true");
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
     try std.testing.expectEqualStrings("", status);
@@ -1651,7 +1651,7 @@ test "without core.symlinks a link written as a file stays a link to status and 
 
     // git, told the same, calls it clean.
     try h.index.write(io, h.git_dir, "index", .{});
-    try h.repo.exec(io, &.{ "config", "core.symlinks", "false" });
+    try h.repo.setConfig(io, "core.symlinks", "false");
     var hex: [hash.max_hex_len]u8 = undefined;
     const commit = try h.repo.line(io, &.{ "commit-tree", tree.hex(&hex), "-m", "links" });
     defer gpa.free(commit);
@@ -1673,7 +1673,7 @@ test "status.showUntrackedFiles lists untracked files as git status lists them u
     try git.writeFile(io, "dir/a", "a\n");
     try git.writeFile(io, "dir/deeper/b", "b\n");
     for ([_]?[]const u8{ null, "no", "normal", "all", "false", "true", "off", "1" }) |mode| {
-        if (mode) |m| try git.exec(io, &.{ "config", "status.showUntrackedFiles", m });
+        if (mode) |m| try git.setConfig(io, "status.showUntrackedFiles", m);
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         const theirs = try git.run(io, &.{ "status", "--porcelain" });
@@ -1694,7 +1694,7 @@ test "status.showUntrackedFiles lists untracked files as git status lists them u
             return err;
         };
     }
-    try git.exec(io, &.{ "config", "status.showUntrackedFiles", "some" });
+    try git.setConfig(io, "status.showUntrackedFiles", "some");
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     try std.testing.expectError(error.InvalidUntrackedMode, worktree.StatusOptions.Untracked.configured(repo.configuration()));
@@ -1725,7 +1725,7 @@ test "attr.tree reads the attributes from a tree in place of the working tree's,
     defer gpa.free(short);
     const named = [_]?[]const u8{ null, "one", "HEAD", "two-annotated", "refs/tags/one", "nonexistent", "HEAD~1", "main^", "one^{tree}", "two-annotated^{}", "HEAD:sub", "HEAD:a.txt", "main@{1}", ":/one", "HEAD~9", short };
     for (named) |tree| {
-        if (tree) |t| try git.exec(io, &.{ "config", "attr.tree", t });
+        if (tree) |t| try git.setConfig(io, "attr.tree", t);
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "check-attr", "text", "eol", "diff", "foo", "binary", "--" });
@@ -1778,7 +1778,7 @@ test "attr.tree=HEAD gives a bare repository the attributes of its head, as git 
 
     const paths = [_][]const u8{ "a.txt", "sub/b" };
     for ([_]?[]const u8{ null, "HEAD" }) |source| {
-        if (source) |s| try git.exec(io, &.{ "config", "attr.tree", s });
+        if (source) |s| try git.setConfig(io, "attr.tree", s);
         const theirs = try git.run(io, &.{ "check-attr", "diff", "text", "--", "a.txt", "sub/b" });
         defer gpa.free(theirs);
 
@@ -1830,7 +1830,7 @@ test "diff.autoRefreshIndex: a file whose stat alone changed is refreshed into t
     try std.testing.expectEqualStrings("changed\ntouched\n", dirty);
 
     for ([_][]const u8{ "false", "true" }) |setting| {
-        try git.exec(io, &.{ "config", "diff.autoRefreshIndex", setting });
+        try git.setConfig(io, "diff.autoRefreshIndex", setting);
         const theirs = try git.run(io, &.{ "-c", "diff.autoRefreshIndex=false", "diff", "--name-status" });
         defer gpa.free(theirs);
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});

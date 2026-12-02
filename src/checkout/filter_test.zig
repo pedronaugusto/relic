@@ -215,7 +215,7 @@ fn processFilterAdd(racy: bool) !void {
         .{ "c.r", "" },
     });
     defer twin.deinit();
-    try twin.ours.exec(io, &.{ "config", "filter.rot.process", relic_command });
+    try twin.ours.setConfig(io, "filter.rot.process", relic_command);
 
     if (racy) {
         // Only a.r is newer than the index, so write-tree rechecks just it
@@ -363,7 +363,7 @@ test "a failing required filter stops the add by name, as it stops git" {
 
     // A required driver with nothing to run for the direction fails too.
     try twin.ours.exec(io, &.{ "config", "--unset", "filter.must.clean" });
-    try twin.ours.exec(io, &.{ "config", "filter.must.smudge", copy });
+    try twin.ours.setConfig(io, "filter.must.smudge", copy);
     try testing.expectError(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
 }
 
@@ -420,7 +420,7 @@ test "a process filter's error passes one file over and its abort stops the comm
     const aborting = try helperCommand(gpa, "--abort");
     defer gpa.free(aborting);
     for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| {
-        try r.exec(io, &.{ "config", "filter.rot.process", aborting });
+        try r.setConfig(io, "filter.rot.process", aborting);
         try r.writeFile(io, "a.r", "changed\n");
         try r.writeFile(io, "b.r", "changed too\n");
     }
@@ -449,7 +449,7 @@ test "a process filter that does not speak pkt-line is a named error, as it is f
     // when the greeting never comes.
     const silent = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "silent");
     defer gpa.free(silent);
-    try twin.ours.exec(io, &.{ "config", "filter.rot.process", silent });
+    try twin.ours.setConfig(io, "filter.rot.process", silent);
     var report: filter.Report = .init(gpa);
     defer report.deinit();
     _ = try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env }, .report = &report });

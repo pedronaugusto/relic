@@ -197,7 +197,7 @@ test "every trailer.* rule is applied as git applies it" {
     const some_inputs = [_][]const u8{ inputs[1], inputs[4], inputs[5], inputs[7], inputs[8], inputs[9], inputs[12] };
     const some_arguments = [_][]const []const u8{ argument_sets[0], argument_sets[2], argument_sets[3], argument_sets[6], argument_sets[11], argument_sets[16], argument_sets[20], argument_sets[23] };
     for (configs) |config| {
-        for (config) |pair| try f.git.exec(io, &.{ "config", pair[0], pair[1] });
+        for (config) |pair| try f.git.setConfig(io, pair[0], pair[1]);
         for (some_inputs) |input| for (some_arguments) |args| try f.compare(gpa, io, input, args);
         for (config) |pair| try f.git.exec(io, &.{ "config", "--unset-all", pair[0] });
     }
@@ -329,8 +329,8 @@ test "a shortlog by trailer reads them as the repository's trailer rules say" {
     defer f.deinit();
     try trailerHistory(io, &f.git);
     try f.git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "configured\n\nsob: Dee <dee@example.com>\nHelped #Eve <eve@example.com>\n" });
-    try f.git.exec(io, &.{ "config", "trailer.sob.key", "Signed-off-by" });
-    try f.git.exec(io, &.{ "config", "trailer.separators", ":#" });
+    try f.git.setConfig(io, "trailer.sob.key", "Signed-off-by");
+    try f.git.setConfig(io, "trailer.separators", ":#");
     for ([_][]const u8{ "signed-off-by", "helped", "acked-by" }) |key| {
         const group = try gpa.print("--group=trailer:{s}", .{key});
         defer gpa.free(group);
@@ -363,8 +363,8 @@ test "commit --trailer adds trailers as git commit does" {
     var b = try Fixture.init(gpa, io);
     defer b.deinit();
     for ([_]*Fixture{ &a, &b }) |f| {
-        try f.git.exec(io, &.{ "config", "trailer.sign.key", "Signed-off-by: " });
-        try f.git.exec(io, &.{ "config", "trailer.fix.cmd", echo_cmd });
+        try f.git.setConfig(io, "trailer.sign.key", "Signed-off-by: ");
+        try f.git.setConfig(io, "trailer.fix.cmd", echo_cmd);
         try f.git.writeFile(io, "a.txt", "a\n");
         try f.git.exec(io, &.{ "add", "a.txt" });
     }

@@ -251,7 +251,7 @@ test "an object the store lacks is left as its pointer and named, and a fetcher 
     {
         // Excluded from fetching: not asked for, and named as declined.
         try r.dir.deleteFile(io, objectPath(&path_buf, "lfs", &oid));
-        try r.exec(io, &.{ "config", "lfs.fetchexclude", "big*" });
+        try r.setConfig(io, "lfs.fetchexclude", "big*");
         try ft.emptyWorktree(io, r.dir);
         var memory: MemoryFetcher = .{ .content = big };
         var report: filter.Report = .init(gpa);
@@ -371,7 +371,7 @@ test "an LFS extension is refused by name rather than skipped" {
 
     // A configured extension would change the pointer git-lfs writes, so
     // a clean is refused too.
-    try r.exec(io, &.{ "config", "lfs.extension.foo.clean", "foo clean %f" });
+    try r.setConfig(io, "lfs.extension.foo.clean", "foo clean %f");
     try r.writeFile(io, "y.bin", "large\n");
     try testing.expectError(error.NativeFilterExtensionUnsupported, ft.relicAdd(gpa, io, r.dir, with_lfs));
 }

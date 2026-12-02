@@ -32,7 +32,7 @@ test "a file past core.bigFileThreshold is binary to git diff, unless its driver
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "100" });
+    try git.setConfig(io, "core.bigFileThreshold", "100");
     try git.writeFile(io, ".gitattributes", "forced.txt diff\n");
     // Exactly the threshold is not past it.
     try git.writeFile(io, "edge.txt", repeat("012345678\n", 10));
@@ -154,7 +154,7 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
             try versions(io, r, 200);
-            try r.exec(io, &.{ "config", "core.bigFileThreshold", case[0] });
+            try r.setConfig(io, "core.bigFileThreshold", case[0]);
         }
         try theirs.exec(io, &.{ "repack", "-q", "-a", "-d", "-f" });
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
@@ -177,7 +177,7 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
     for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
         try versions(io, r, 200);
         try r.exec(io, &.{ "repack", "-q", "-a", "-d", "-f" });
-        try r.exec(io, &.{ "config", "core.bigFileThreshold", "100" });
+        try r.setConfig(io, "core.bigFileThreshold", "100");
     }
     const before = try deltaCount(gpa, io, &theirs);
     try std.testing.expect(before != 0);
@@ -247,7 +247,7 @@ fn objectLayout(gpa: Allocator, io: Io, git: *testgit.Repo) ![]u8 {
 }
 
 fn bigFiles(io: Io, git: *testgit.Repo) !void {
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "100" });
+    try git.setConfig(io, "core.bigFileThreshold", "100");
     try git.writeFile(io, ".gitattributes", "conv.txt text\n");
     try git.writeFile(io, "big.bin", repeat("\x00\x01\x02 binary ", 20));
     // The same big blob twice in one add: written once, the second copy
@@ -310,7 +310,7 @@ test "git add holds no more of a file past core.bigFileThreshold than the pieces
     const io = std.testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "1024" });
+    try git.setConfig(io, "core.bigFileThreshold", "1024");
     const big = try gpa.alloc(u8, 3 * 1024 * 1024);
     defer gpa.free(big);
     var x: u64 = 7;
@@ -372,10 +372,10 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
     defer git.deinit();
     // `core.autocrlf` as the repository sets it, where relic reads it.
     git.defaults = &testgit.settings_without_autocrlf;
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "64" });
+    try git.setConfig(io, "core.bigFileThreshold", "64");
     for (case.config) |setting| {
         const eq = std.mem.findScalar(u8, setting, '=').?;
-        try git.exec(io, &.{ "config", setting[0..eq], setting[eq + 1 ..] });
+        try git.setConfig(io, setting[0..eq], setting[eq + 1 ..]);
     }
     // The files stored as written, before any attribute converts them on
     // the way in: their CRLFs and expanded `$Id`s are the blobs'.
@@ -478,7 +478,7 @@ fn trackedText(gpa: Allocator, changed: bool) ![]u8 {
 
 /// `big.txt` committed past a 1 KiB `core.bigFileThreshold`.
 fn trackedBig(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
-    try git.exec(io, &.{ "config", "core.bigFileThreshold", "1k" });
+    try git.setConfig(io, "core.bigFileThreshold", "1k");
     const text = try trackedText(gpa, false);
     defer gpa.free(text);
     try git.writeFile(io, "big.txt", text);
@@ -544,8 +544,8 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
         try trackedBig(gpa, io, &git);
         // The stat compared by its size and whole-second time alone, so a
         // file changed in place keeps a stat that matches.
-        try git.exec(io, &.{ "config", "core.checkStat", "minimal" });
-        try git.exec(io, &.{ "config", "core.trustCtime", "false" });
+        try git.setConfig(io, "core.checkStat", "minimal");
+        try git.setConfig(io, "core.trustCtime", "false");
 
         var single: Io.Threaded = .init_single_threaded;
         const one = single.io();

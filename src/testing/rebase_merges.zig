@@ -95,7 +95,7 @@ test "rebase_merges writes git's sheet, labels and resets and merges, and makes 
                 var pair: Pair = undefined;
                 try Pair.init(gpa, io, &pair, format, script);
                 defer pair.deinit();
-                if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", case.config[0], case.config[1] });
+                if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config[0], case.config[1]);
 
                 const editor = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "keep-copy .git/relic-sheet");
                 defer gpa.free(editor);
@@ -136,7 +136,7 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
         var pair: Pair = undefined;
         try Pair.init(gpa, io, &pair, .files, script);
         defer pair.deinit();
-        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "rebase.rebaseMerges", case.value });
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.rebaseMerges", case.value);
         try pair.git.exec(io, case.args);
         var repo = try pair.open(io);
         defer repo.deinit(io);
@@ -149,7 +149,7 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
     var pair: Pair = undefined;
     try Pair.init(gpa, io, &pair, .files, script);
     defer pair.deinit();
-    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "rebase.rebaseMerges", "cousins" });
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.rebaseMerges", "cousins");
     pair.git.report_failures = false;
     try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "rebase", "--rebase-merges", "main" }));
     var repo = try pair.open(io);

@@ -486,7 +486,7 @@ test "a malformed http.uploadpack or http.receivepack is refused, as git's http_
     const path = try git.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(path);
     for ([_]struct { []const u8, Service }{ .{ "http.uploadpack", .upload_pack }, .{ "http.receivepack", .receive_pack } }) |case| {
-        try git.exec(io, &.{ "config", case[0], "maybe" });
+        try git.setConfig(io, case[0], "maybe");
         var remote = try local.Remote.open(gpa, io, path, .{});
         defer remote.deinit(io);
         try std.testing.expectError(error.NotABoolean, case[1].enabled(&remote, "someone"));

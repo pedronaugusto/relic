@@ -339,7 +339,7 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     try std.testing.expectEqual(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .fetch));
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     try repo.exec(io, &.{ "commit-graph", "verify" });
-    try repo.exec(io, &.{ "config", "fetch.writeCommitGraph", "true" });
+    try repo.setConfig(io, "fetch.writeCommitGraph", "true");
     _ = try native.refreshConfig(io, .{});
     try linearCommit(&repo, 6);
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .fetch);

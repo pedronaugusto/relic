@@ -126,7 +126,7 @@ const Keyed = struct {
     }
 
     fn config(k: *Keyed, io: Io, name: []const u8, value: []const u8) !void {
-        try k.repo.exec(io, &.{ "config", name, value });
+        try k.repo.setConfig(io, name, value);
     }
 
     /// Make a key and point the repository at it.
@@ -356,8 +356,8 @@ test "signing configured with no programs is refused by name, never written unsi
     const io = testing.io;
     var fixture = try testgit.Repo.init(gpa, io, &.{});
     defer fixture.deinit();
-    try fixture.exec(io, &.{ "config", "commit.gpgSign", "true" });
-    try fixture.exec(io, &.{ "config", "tag.forceSignAnnotated", "true" });
+    try fixture.setConfig(io, "commit.gpgSign", "true");
+    try fixture.setConfig(io, "tag.forceSignAnnotated", "true");
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     var diagnostic = repo_mod.Diagnostic.init(gpa);

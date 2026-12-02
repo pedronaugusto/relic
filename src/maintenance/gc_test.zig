@@ -287,9 +287,12 @@ fn expireInFormat(format: testgit.RefFormat) !void {
         defer theirs.deinit();
         var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
-        for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
-            for (case.config) |group| for (group) |pair| try r.exec(io, &.{ "config", pair[0], pair[1] });
-        }
+        // The settings, as `git config` writes them, by this package's
+        // writer: the expiry is what is compared.
+        var edits: std.ArrayList(repo_mod.Repository.ConfigEdit) = .empty;
+        defer edits.deinit(gpa);
+        for (case.config) |group| for (group) |pair| try edits.append(gpa, .{ .set = .{ .name = pair[0], .value = pair[1] } });
+        if (edits.items.len != 0) for ([_]*testgit.Repo{ &theirs, &ours }) |r| try r.configure(io, edits.items);
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "reflog", "expire" });
@@ -317,7 +320,7 @@ test "an expiry git dies on is refused" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try commitAt(&repo, 1_700_000_000, "one");
-    try repo.exec(io, &.{ "config", "gc.reflogExpire", "not a date at all" });
+    try repo.setConfig(io, "gc.reflogExpire", "not a date at all");
     repo.report_failures = false;
     try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "reflog", "expire", "--all" }));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});

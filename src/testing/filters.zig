@@ -153,7 +153,7 @@ pub const Twin = struct {
         var theirs = try testgit.Repo.init(gpa, io, &.{});
         errdefer theirs.deinit();
         for ([_]*testgit.Repo{ &ours, &theirs }) |r| {
-            for (config) |pair| try r.exec(io, &.{ "config", pair[0], pair[1] });
+            for (config) |pair| try r.setConfig(io, pair[0], pair[1]);
             for (files) |pair| try r.writeFile(io, pair[0], pair[1]);
         }
         return .{ .ours = ours, .theirs = theirs };

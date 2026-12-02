@@ -485,7 +485,7 @@ test "a bare repository's -a carries a bitmap, as git's" {
         var message: [16]u8 = undefined;
         try commitAt(&repo, testgit.fixture_date + @as(i64, @intCast(n)), try std.mem.print(&message, "c{d}", .{n}));
     }
-    try repo.exec(io, &.{ "config", "core.bare", "true" });
+    try repo.setConfig(io, "core.bare", "true");
     var native = try repo_mod.Repository.open(gpa, io, try repo.gitDir(io), .{});
     defer native.deinit(io);
     _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 } });
@@ -645,7 +645,7 @@ test "pack.window, pack.depth, pack.compression and pack.indexVersion shape the 
                 var text: [64]u8 = undefined;
                 try commitAt(r, now - 50 * day + @as(i64, @intCast(i)), try std.mem.print(&text, "line\nline {d}\nline\nline\nline\nline\n", .{i}));
             }
-            for (setting.config) |kv| try r.exec(io, &.{ "config", kv[0], kv[1] });
+            for (setting.config) |kv| try r.setConfig(io, kv[0], kv[1]);
         }
         // `-F`: every object deflated again, at the setting, none copied.
         try theirs.exec(io, &.{ "repack", "-q", "-a", "-d", "-F" });
@@ -682,7 +682,7 @@ test "core.looseCompression and core.compression set a loose object's level as g
     for ([_]struct { []const u8, []const u8, u8 }{ .{ "core.looseCompression", "9", 0xDA }, .{ "core.compression", "0", 0x01 }, .{ "core.compression", "-1", 0x9C } }) |case| {
         var git = try testgit.Repo.init(gpa, io, &.{});
         defer git.deinit();
-        try git.exec(io, &.{ "config", case[0], case[1] });
+        try git.setConfig(io, case[0], case[1]);
         var native = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer native.deinit(io);
         const oid = try native.objectDatabase().write(io, .blob, "a blob of its own level\n");
@@ -706,13 +706,13 @@ test "core.multiPackIndex=false leaves the multi-pack index unread, as git's" {
     defer git.deinit();
     try commitAt(&git, testgit.fixture_date, "one");
     try git.exec(io, &.{ "repack", "-q", "-d", "--write-midx" });
-    try git.exec(io, &.{ "config", "core.multiPackIndex", "false" });
+    try git.setConfig(io, "core.multiPackIndex", "false");
     var native = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer native.deinit(io);
     var listed = try native.objectDatabase().listPacks(gpa, io, .own);
     defer gpa.free(listed);
     for (listed) |p| try std.testing.expect(!p.in_midx);
-    try git.exec(io, &.{ "config", "core.multiPackIndex", "true" });
+    try git.setConfig(io, "core.multiPackIndex", "true");
     _ = try native.refreshConfig(io, .{});
     try native.objectDatabase().refresh(io);
     gpa.free(listed);
@@ -740,7 +740,7 @@ fn islandFixture(repo: *testgit.Repo) !void {
         try repo.exec(io, &.{ "update-ref", try std.mem.print(&ref, "refs/virtual/{s}/heads/main", .{island}), "HEAD" });
         try repo.exec(io, &.{ "checkout", "-q", "main" });
     }
-    try repo.exec(io, &.{ "config", "pack.island", "refs/virtual/([0-9]+)/" });
+    try repo.setConfig(io, "pack.island", "refs/virtual/([0-9]+)/");
 }
 
 /// The deltas of the repository's packs whose base is in fewer of the
@@ -953,7 +953,7 @@ fn dropFixture(now: i64) !struct { repo: testgit.Repo, big: [64]u8, small: [64]u
         .{ "extensions.partialclone", "origin" },
         .{ "remote.origin.promisor", "true" },
         .{ "remote.origin.url", "." },
-    }) |kv| try repo.exec(io, &.{ "config", kv[0], kv[1] });
+    }) |kv| try repo.setConfig(io, kv[0], kv[1]);
     var big: [64]u8 = undefined;
     var small: [64]u8 = undefined;
     var len: usize = 0;

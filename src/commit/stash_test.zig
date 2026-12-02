@@ -539,9 +539,9 @@ test "a stash goes through the clean and smudge filters as git's does" {
         var twin = try Twin.create(gpa, io, format);
         defer twin.destroy(gpa);
         inline for (.{ &twin.git, &twin.relic }) |r| {
-            try r.exec(io, &.{ "config", "filter.up.clean", clean });
-            try r.exec(io, &.{ "config", "filter.up.smudge", smudge });
-            try r.exec(io, &.{ "config", "filter.up.required", "true" });
+            try r.setConfig(io, "filter.up.clean", clean);
+            try r.setConfig(io, "filter.up.smudge", smudge);
+            try r.setConfig(io, "filter.up.required", "true");
         }
         try twin.write(io, ".gitattributes", "*.up filter=up\n");
         try twin.write(io, "a.up", "hello\n");

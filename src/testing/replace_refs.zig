@@ -148,7 +148,7 @@ test "objects are read through the replace refs as git reads them, unless the ca
     try std.testing.expect(std.mem.find(u8, plain, "TWO\n") != null);
     try expectView(gpa, io, &git, &env, &.{"--no-replace-objects"}, .{ .replace_objects = false }, h);
 
-    try git.exec(io, &.{ "config", "core.useReplaceRefs", "false" });
+    try git.setConfig(io, "core.useReplaceRefs", "false");
     try expectView(gpa, io, &git, &env, &.{}, .{}, h);
     try git.exec(io, &.{ "config", "--unset", "core.useReplaceRefs" });
 
