@@ -1446,65 +1446,20 @@ const Twin = struct {
 
     /// `shape` 0 is a line of commits; 1 has merges; 2 is a line in which
     /// every third commit also changes `p/x`. Both keep their refs in
-    /// `format`.
+    /// `format`. Both twins are copies of the history git built for the
+    /// first twin of that shape and format, the same objects, refs and
+    /// logs, for an index refresh each where building it again starts
+    /// every git command once more; each runs at the date git's build
+    /// ended at, as the twin it built did.
     fn init(gpa: Allocator, io: Io, t: *Twin, format: testgit.RefFormat, shape: u8) !void {
         t.format = format;
-        t.env = try testgit.datedEnv(gpa, 1_700_000_000);
+        const history = try builtHistory(io, format, shape);
+        t.env = try testgit.datedEnv(gpa, history.ended);
         errdefer t.env.deinit();
-        t.git = try testgit.Repo.init(gpa, io, format.initArgs());
+        t.git = try testgit.Repo.copyOf(gpa, io, &history.repo);
         errdefer t.git.deinit();
-        // The history built once, in git's copy; this package's copy is a
-        // twin of it, the same objects, refs and logs, for an index refresh
-        // where building it again starts every git command once more.
-        {
-            const r = &t.git;
-            r.environ = &t.env;
-            var when: i64 = 1_700_000_000;
-            var n: usize = 0;
-            const commit = struct {
-                fn f(i: Io, rr: *testgit.Repo, env: *std.process.Environ.Map, w: *i64, k: *usize, extra: []const u8) !void {
-                    w.* += 60;
-                    k.* += 1;
-                    try testgit.setDate(env, w.*);
-                    var buf: [32]u8 = undefined;
-                    try rr.writeFile(i, "n", try std.mem.print(&buf, "{d}\n", .{k.*}));
-                    if (extra.len != 0) try rr.writeFile(i, extra, extra);
-                    try rr.exec(i, &.{ "add", "-A" });
-                    var msg: [32]u8 = undefined;
-                    try rr.exec(i, &.{ "commit", "-q", "-m", try std.mem.print(&msg, "commit {d}", .{k.*}) });
-                }
-            }.f;
-            for (0..6) |_| try commit(io, r, &t.env, &when, &n, "");
-            if (shape == 2) {
-                for (0..12) |k| {
-                    if (k % 3 == 0) {
-                        var buf: [16]u8 = undefined;
-                        try r.writeFile(io, "p/x", try std.mem.print(&buf, "{d}\n", .{k}));
-                    }
-                    try commit(io, r, &t.env, &when, &n, "");
-                }
-            }
-            if (shape == 1) {
-                // The side branch leaves `n` as it found it, so the merge
-                // is clean and each commit there tests as its fork point.
-                try r.exec(io, &.{ "checkout", "-q", "-b", "side", "HEAD~3" });
-                for (0..4) |k| {
-                    when += 60;
-                    try testgit.setDate(&t.env, when);
-                    var buf: [32]u8 = undefined;
-                    try r.writeFile(io, "side", try std.mem.print(&buf, "{d}\n", .{k}));
-                    try r.exec(io, &.{ "add", "side" });
-                    try r.exec(io, &.{ "commit", "-q", "-m", try std.mem.print(&buf, "side {d}", .{k}) });
-                }
-                try r.exec(io, &.{ "checkout", "-q", "main" });
-                for (0..3) |_| try commit(io, r, &t.env, &when, &n, "");
-                when += 60;
-                try testgit.setDate(&t.env, when);
-                try r.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "merge side", "side" });
-            }
-            for (0..10) |_| try commit(io, r, &t.env, &when, &n, "");
-        }
-        t.ours = try testgit.Repo.copyOf(gpa, io, &t.git);
+        t.git.environ = &t.env;
+        t.ours = try testgit.Repo.copyOf(gpa, io, &history.repo);
         errdefer t.ours.deinit();
         t.ours.environ = &t.env;
         t.repo = try Repository.open(gpa, io, t.ours.dir, .{});
@@ -1542,18 +1497,17 @@ const Twin = struct {
 
     fn expectSameState(t: *Twin, io: Io) !void {
         const gpa = t.git.gpa;
+        // The refs under `refs/bisect/`, and in a reftable the root refs,
+        // records there, whose names and values git reads back are what
+        // both must agree on: one `for-each-ref` a side.
+        var refs_args: std.ArrayList([]const u8) = .empty;
+        defer refs_args.deinit(gpa);
+        try refs_args.append(gpa, "for-each-ref");
+        if (t.format == .reftable) try refs_args.append(gpa, "--include-root-refs");
+        try refs_args.appendSlice(gpa, &.{ "--format=%(refname) %(objectname)", "refs/bisect/" });
         for ([_][]const u8{ "BISECT_START", "BISECT_TERMS", "BISECT_NAMES", "BISECT_LOG", "BISECT_ANCESTORS_OK", "BISECT_FIRST_PARENT", ref_names.Root.bisect_expected_rev.name(), ref_names.Root.bisect_head.name(), "BISECT_RUN" }) |name| {
-            // A root ref is a record in a reftable, and what git reads of
-            // it is what both must agree on.
             if (t.format == .reftable and ref_names.isRootRef(name)) {
-                const a = try gitOrFailed(io, &t.git, &.{ "rev-parse", "--verify", "-q", name });
-                defer gpa.free(a);
-                const b = try gitOrFailed(io, &t.ours, &.{ "rev-parse", "--verify", "-q", name });
-                defer gpa.free(b);
-                std.testing.expectEqualStrings(a, b) catch |err| {
-                    std.log.err("{s} differs", .{name});
-                    return err;
-                };
+                try refs_args.append(gpa, name);
                 continue;
             }
             const path = try gpa.print(".git/{s}", .{name});
@@ -1579,12 +1533,13 @@ const Twin = struct {
                 return err;
             };
         }
+        // `status --branch` says HEAD's commit (`branch.oid`, `rev-parse
+        // HEAD`) and what HEAD names (`branch.head`, `symbolic-ref -q
+        // HEAD`) in the status's own process.
         for ([_][]const []const u8{
-            &.{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/bisect/" },
-            &.{ "rev-parse", "HEAD" },
-            &.{ "symbolic-ref", "-q", "HEAD" },
+            refs_args.items,
+            &.{ "status", "--porcelain=v2", "--branch" },
             &.{ "reflog", "show", "--format=%H %gs", "HEAD" },
-            &.{ "status", "--porcelain" },
             &.{ "ls-files", "-s" },
         }) |args| {
             const a = try gitOrFailed(io, &t.git, args);
@@ -1615,6 +1570,77 @@ const Twin = struct {
         return if (n >= first_bad) "bad" else "good";
     }
 };
+
+/// A history git built for the twins of one shape and ref format, kept for
+/// the test process, and the date its last commit was made at. Built on
+/// the page allocator: it outlives the test that first asked for it, whose
+/// allocator checks for leaks. Tests run one at a time in the process.
+const BuiltHistory = struct {
+    format: testgit.RefFormat,
+    shape: u8,
+    repo: testgit.Repo,
+    ended: i64,
+};
+
+var built_histories: std.ArrayList(BuiltHistory) = .empty;
+
+/// The history of `shape` in `format` (`Twin.init`), built by git on first use.
+fn builtHistory(io: Io, format: testgit.RefFormat, shape: u8) !*const BuiltHistory {
+    for (built_histories.items) |*built| if (built.format == format and built.shape == shape) return built;
+    const gpa = std.heap.page_allocator;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var r = try testgit.Repo.init(gpa, io, format.initArgs());
+    errdefer r.deinit();
+    r.environ = &env;
+    var when: i64 = 1_700_000_000;
+    var n: usize = 0;
+    const commit = struct {
+        fn f(i: Io, rr: *testgit.Repo, e: *std.process.Environ.Map, w: *i64, k: *usize, extra: []const u8) !void {
+            w.* += 60;
+            k.* += 1;
+            try testgit.setDate(e, w.*);
+            var buf: [32]u8 = undefined;
+            try rr.writeFile(i, "n", try std.mem.print(&buf, "{d}\n", .{k.*}));
+            if (extra.len != 0) try rr.writeFile(i, extra, extra);
+            try rr.exec(i, &.{ "add", "-A" });
+            var msg: [32]u8 = undefined;
+            try rr.exec(i, &.{ "commit", "-q", "-m", try std.mem.print(&msg, "commit {d}", .{k.*}) });
+        }
+    }.f;
+    for (0..6) |_| try commit(io, &r, &env, &when, &n, "");
+    if (shape == 2) {
+        for (0..12) |k| {
+            if (k % 3 == 0) {
+                var buf: [16]u8 = undefined;
+                try r.writeFile(io, "p/x", try std.mem.print(&buf, "{d}\n", .{k}));
+            }
+            try commit(io, &r, &env, &when, &n, "");
+        }
+    }
+    if (shape == 1) {
+        // The side branch leaves `n` as it found it, so the merge
+        // is clean and each commit there tests as its fork point.
+        try r.exec(io, &.{ "checkout", "-q", "-b", "side", "HEAD~3" });
+        for (0..4) |k| {
+            when += 60;
+            try testgit.setDate(&env, when);
+            var buf: [32]u8 = undefined;
+            try r.writeFile(io, "side", try std.mem.print(&buf, "{d}\n", .{k}));
+            try r.exec(io, &.{ "add", "side" });
+            try r.exec(io, &.{ "commit", "-q", "-m", try std.mem.print(&buf, "side {d}", .{k}) });
+        }
+        try r.exec(io, &.{ "checkout", "-q", "main" });
+        for (0..3) |_| try commit(io, &r, &env, &when, &n, "");
+        when += 60;
+        try testgit.setDate(&env, when);
+        try r.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "merge side", "side" });
+    }
+    for (0..10) |_| try commit(io, &r, &env, &when, &n, "");
+    r.environ = null;
+    try built_histories.append(gpa, .{ .format = format, .shape = shape, .repo = r, .ended = when });
+    return &built_histories.items[built_histories.items.len - 1];
+}
 
 fn gitOrFailed(io: Io, r: *testgit.Repo, args: []const []const u8) ![]u8 {
     r.report_failures = false;
@@ -1674,6 +1700,10 @@ test "a bisection from two good commits steps as git's does" {
     try bisectLikeGit(.{ .shape = 1, .first_bad = 8, .start = &.{ "HEAD", "side", "HEAD~14" } });
 }
 
+fn isHeadRelative(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "HEAD") or std.mem.startsWith(u8, arg, "HEAD~");
+}
+
 /// One bisection, run by git in one twin and by this in the other, every
 /// step compared, then its log replayed and the whole reset.
 fn bisectLikeGit(case: Case) !void {
@@ -1690,11 +1720,18 @@ fn bisectLikeGit(case: Case) !void {
         var revisions: std.heap.ArenaAllocator = .init(gpa);
         defer revisions.deinit();
         try start_args.append(gpa, "start");
+        // HEAD moves while bisect runs; the replay log needs stable names,
+        // each HEAD-relative one's from one rev-parse.
+        var relative: std.ArrayList([]const u8) = .empty;
+        defer relative.deinit(gpa);
+        try relative.append(gpa, "rev-parse");
+        for (case.start) |arg| if (isHeadRelative(arg)) try relative.append(gpa, arg);
+        const named = try t.git.run(io, relative.items);
+        defer gpa.free(named);
+        var oids = std.mem.tokenizeScalar(u8, named, '\n');
         for (case.start) |arg| {
-            // HEAD moves while bisect runs; the replay log needs stable names.
-            if (std.mem.eql(u8, arg, "HEAD") or std.mem.startsWith(u8, arg, "HEAD~")) {
-                const oid = try t.git.line(io, &.{ "rev-parse", arg });
-                defer gpa.free(oid);
+            if (isHeadRelative(arg)) {
+                const oid = oids.next() orelse return error.TestUnexpectedResult;
                 try start_args.append(gpa, try revisions.allocator().dupe(u8, oid));
             } else try start_args.append(gpa, arg);
         }
