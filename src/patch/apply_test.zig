@@ -46,21 +46,26 @@ const Pair = struct {
 };
 
 /// What a repository holds: every file the index or the working tree has,
-/// with its type, executable bit and bytes, and the index's entries.
+/// with its type, executable bit and bytes, and the index's entries. One
+/// `ls-files` lists both, each record tagged (`?` a file the index does
+/// not have, `H`, `M` or `S` an index entry with its stage).
 fn snapshot(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    const staged = try r.run(io, &.{ "ls-files", "-s" });
-    defer gpa.free(staged);
-    try out.appendSlice(gpa, "index:\n");
-    try out.appendSlice(gpa, staged);
-    const listed = try r.run(io, &.{ "ls-files", "-z", "--cached", "--others" });
+    const listed = try r.run(io, &.{ "ls-files", "-t", "-s", "--cached", "--others", "-z" });
     defer gpa.free(listed);
+    try out.appendSlice(gpa, "index:\n");
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(gpa);
     var it = std.mem.splitScalar(u8, listed, 0);
-    while (it.next()) |name| {
-        if (name.len == 0) continue;
+    while (it.next()) |record| {
+        if (record.len == 0) continue;
+        // An index entry's record names its path after a tab.
+        const name = if (std.mem.startsWith(u8, record, "? ")) record[2..] else name: {
+            try out.print(gpa, "{s}\n", .{record});
+            const tab = std.mem.findScalar(u8, record, '\t') orelse return error.TestUnexpectedResult;
+            break :name record[tab + 1 ..];
+        };
         if (names.items.len > 0 and std.mem.eql(u8, names.items[names.items.len - 1], name)) continue;
         try names.append(gpa, name);
     }
