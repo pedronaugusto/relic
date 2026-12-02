@@ -82,7 +82,27 @@ pub fn dangling(repo: *testgit.Repo, contents: []const u8, parent: ?[]const u8, 
 /// branches and an annotated tag, a reflog-only commit, an index-only
 /// blob, objects nothing reaches -- old and recent, loose and packed, one
 /// recent commit reaching old ones -- and a kept pack.
+///
+/// A copy of the one git built for the first caller in `format`, at that
+/// caller's `now`: every age in it is days from every limit the tests set,
+/// so a later caller's own `now`, minutes on, reads it alike, and both
+/// sides of a comparison copy the same objects with the same times.
 pub fn fixture(format: testgit.RefFormat, now: i64) !testgit.Repo {
+    const slot = built_fixtures.getPtr(format);
+    if (slot.* == null) {
+        var built = try buildFixture(format, now);
+        defer built.deinit();
+        slot.* = try testgit.Repo.copyOfDated(std.heap.page_allocator, io, &built);
+    }
+    return testgit.Repo.copyOfDated(gpa, io, &slot.*.?);
+}
+
+/// The fixtures `fixture` built, by ref format, kept for the test process
+/// on the page allocator, past every test's leak check. Tests run one at a
+/// time in it.
+var built_fixtures: std.EnumArray(testgit.RefFormat, ?testgit.Repo) = .initFill(null);
+
+fn buildFixture(format: testgit.RefFormat, now: i64) !testgit.Repo {
     var repo = try testgit.Repo.init(gpa, io, format.initArgs());
     errdefer repo.deinit();
     try commitAt(&repo, now - 100 * day, "one");
