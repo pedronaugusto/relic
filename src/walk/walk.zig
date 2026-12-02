@@ -1098,7 +1098,9 @@ test "a hidden commit marks its first parents alone under --exclude-first-parent
         &.{ "--exclude-first-parent-only", "--topo-order", "w", "p", "^h" },
         &.{ "w", "p", "^h" },
     };
-    for (queries) |q| try expectWalkLikeRevList(gpa, io, &repo, &db, q);
+    var branches = try Branches.read(gpa, io, &repo);
+    defer branches.deinit(gpa);
+    for (queries) |q| try expectWalkLikeRevList(gpa, io, &repo, &db, &branches, q);
 }
 
 test "merge bases are git's, in git's order, through a criss-cross" {
@@ -1183,7 +1185,31 @@ fn randomHistory(gpa: Allocator, random: std.Random, commits: usize, branches: u
     return out.toOwnedSlice(gpa);
 }
 
-fn expectWalkLikeRevList(gpa: Allocator, io: Io, repo: *testgit.Repo, db: *odb_mod.Odb, args: []const []const u8) !void {
+/// The branches of a test's repository by their short names, as git's
+/// `for-each-ref` lists them: what `rev-parse <name>` resolves each to, where
+/// no other ref has the name, from one process of git's.
+const Branches = struct {
+    names: std.array_hash_map.String(Oid) = .empty,
+    listing: []u8,
+
+    fn read(gpa: Allocator, io: Io, repo: *testgit.Repo) !Branches {
+        var branches: Branches = .{ .listing = try repo.run(io, &.{ "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads/" }) };
+        errdefer branches.deinit(gpa);
+        var lines = std.mem.tokenizeScalar(u8, branches.listing, '\n');
+        while (lines.next()) |line| {
+            const space = std.mem.findScalar(u8, line, ' ') orelse return error.TestUnexpectedResult;
+            try branches.names.put(gpa, line[0..space], try Oid.parse(.sha1, line[space + 1 ..]));
+        }
+        return branches;
+    }
+
+    fn deinit(b: *Branches, gpa: Allocator) void {
+        b.names.deinit(gpa);
+        gpa.free(b.listing);
+    }
+};
+
+fn expectWalkLikeRevList(gpa: Allocator, io: Io, repo: *testgit.Repo, db: *odb_mod.Odb, branches: *const Branches, args: []const []const u8) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.append(gpa, "rev-list");
@@ -1228,9 +1254,7 @@ fn expectWalkLikeRevList(gpa: Allocator, io: Io, repo: *testgit.Repo, db: *odb_m
         }
         const hidden = arg[0] == '^';
         const name = if (hidden) arg[1..] else arg;
-        const text = try repo.line(io, &.{ "rev-parse", name });
-        defer gpa.free(text);
-        const oid = try Oid.parse(.sha1, text);
+        const oid = branches.names.get(name) orelse return error.TestUnexpectedResult;
         if (hidden) try walk.hide(oid) else try walk.push(oid);
     }
     var got: std.ArrayList(u8) = .empty;
@@ -1324,19 +1348,17 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
         &.{ "--since-as-filter=@1700040000", "b0", "b1", "b2", "b3" },
         &.{ "--since-as-filter=@1700040000", "--min-age=1700070000", "--date-order", "b2", "b3" },
     };
+    var branches = try Branches.read(gpa, io, &repo);
+    defer branches.deinit(gpa);
     for (queries) |q| {
         // A branch this seed has no commit on is not a query.
         var known = true;
         for (q) |arg| {
             if (arg[0] == '-') continue;
             const name = if (arg[0] == '^') arg[1..] else arg;
-            repo.report_failures = false;
-            defer repo.report_failures = true;
-            repo.exec(io, &.{ "rev-parse", "--verify", "-q", name }) catch {
-                known = false;
-            };
+            if (!branches.names.contains(name)) known = false;
         }
-        if (known) try expectWalkLikeRevList(gpa, io, &repo, &db, q);
+        if (known) try expectWalkLikeRevList(gpa, io, &repo, &db, &branches, q);
     }
 
     // Merge bases and ancestry, read from the objects and from a
@@ -1351,22 +1373,14 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
         for (names) |y| {
             repo.report_failures = false;
             defer repo.report_failures = true;
-            const x_text = repo.line(io, &.{ "rev-parse", "--verify", "-q", x }) catch |err| switch (err) {
-                // A history the seed made without this branch.
-                error.GitFailed => continue,
-                else => |e| return e,
-            };
-            defer gpa.free(x_text);
-            const y_text = repo.line(io, &.{ "rev-parse", "--verify", "-q", y }) catch |err| switch (err) {
-                // A history the seed made without this branch.
-                error.GitFailed => continue,
-                else => |e| return e,
-            };
-            defer gpa.free(y_text);
-            const xo = try Oid.parse(.sha1, x_text);
-            const yo = try Oid.parse(.sha1, y_text);
+            // A history the seed made without either branch has no pair.
+            const xo = branches.names.get(x) orelse continue;
+            const yo = branches.names.get(y) orelse continue;
             const expected = try repo.runInput(io, &.{ "merge-base", "--all", x, y }, "");
             defer gpa.free(expected);
+            // git's answer, the same whichever way this package reads the
+            // history.
+            const ancestor = if (repo.exec(io, &.{ "merge-base", "--is-ancestor", x, y })) |_| true else |_| false;
             for ([_]?*const commit_graph.Graph{ null, &graph }) |g| {
                 const bases = try mergeBases(gpa, io, &db, .{ .a = xo, .b = yo }, .{ .graph = g });
                 defer gpa.free(bases);
@@ -1378,7 +1392,6 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
                     try got.append(gpa, '\n');
                 }
                 try std.testing.expectEqualStrings(expected, got.items);
-                const ancestor = if (repo.exec(io, &.{ "merge-base", "--is-ancestor", x, y })) |_| true else |_| false;
                 try std.testing.expectEqual(ancestor, try isAncestor(gpa, io, &db, .{ .ancestor = xo, .descendant = yo }, .{ .graph = g }));
             }
         }
