@@ -512,7 +512,7 @@ test "git 2.56, a client's object-info says what cat-file's remote-object-info s
         // git's: cat-file --batch-command in a repository with the remote.
         var client = try testgit.Repo.init(gpa, io, &.{});
         defer client.deinit();
-        try client.exec(io, &.{ "remote", "add", "origin", url });
+        try client.addRemote(io, "origin", url);
         var input: std.ArrayList(u8) = .empty;
         try input.appendSlice(arena, "remote-object-info origin");
         for (oids.items) |oid| try input.print(arena, " {f}", .{oid});

@@ -282,7 +282,7 @@ test "git 2.56, promisor.acceptFromServerUrl configures and takes the advertised
         var by_relic = try testgit.Repo.init(gpa, io, &.{});
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
-            try twin.exec(io, &.{ "remote", "add", "origin", path });
+            try twin.addRemote(io, "origin", path);
             try twin.setConfig(io, "protocol.version", "2");
             for (case.settings) |setting| {
                 const eq = std.mem.findScalar(u8, setting, '=').?;

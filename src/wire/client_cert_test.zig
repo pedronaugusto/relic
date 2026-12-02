@@ -270,7 +270,7 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }, [_]Io.Dir{ tools_git.dir, tools_relic.dir }) |r, tools| {
-        try r.exec(io, &.{ "remote", "add", "origin", url });
+        try r.addRemote(io, "origin", url);
         try testremote.alreadyHas(gpa, io, root, r);
         try r.setConfig(io, "http.sslCAInfo", front.cert_path);
         // curl's OpenSSL backend reads certificates from files; a
@@ -326,7 +326,7 @@ fn sideBySideWithout(gpa: Allocator, io: Io, front: *testremote.TlsFront, url: [
     defer env.deinit();
     var by_git = try testgit.Repo.init(gpa, io, &.{});
     defer by_git.deinit();
-    try by_git.exec(io, &.{ "remote", "add", "origin", url });
+    try by_git.addRemote(io, "origin", url);
     try by_git.setConfig(io, "http.sslCAInfo", front.cert_path);
     try by_git.setConfig(io, "http.sslBackend", "openssl");
     try testing.expectError(error.ClientCertificateRejected, relicFetch(gpa, io, by_git.dir, &env));
