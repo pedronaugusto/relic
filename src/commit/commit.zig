@@ -671,7 +671,7 @@ test "a message that is commit.template unedited is refused, as git commit refus
     const template_text = "Subject line\n\n# say what changed\nBody of the template.\n";
     for ([_]*testgit.Repo{ &twin.git, &twin.relic }) |r| {
         try r.writeFile(io, "template.txt", template_text);
-        try r.exec(io, &.{ "config", "commit.template", "template.txt" });
+        try r.setConfig(io, "commit.template", "template.txt");
         try r.writeFile(io, "a.txt", "a\n");
         try r.exec(io, &.{ "add", "a.txt" });
     }
@@ -694,7 +694,7 @@ test "a message that is commit.template unedited is refused, as git commit refus
             try testing.expect(theirs.code != 0);
             try testing.expect(std.mem.find(u8, theirs.stderr, "you did not edit the message") != null);
             const edited_message = if (signoff) template_text ++ "\nSigned-off-by: Fixture <fixture@example.com>\n" else template_text;
-            try twin.relic.exec(io, &.{ "config", "commit.cleanup", cleanup });
+            try twin.relic.setConfig(io, "commit.cleanup", cleanup);
             _ = try repo.refreshConfig(io, .{});
             try testing.expectError(error.TemplateUntouched, commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = edited_message }, .{ .template = text }));
         }

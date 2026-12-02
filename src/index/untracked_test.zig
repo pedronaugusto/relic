@@ -93,7 +93,7 @@ test "an untracked cache git filled is read and written back byte for byte" {
 test "core.untrackedCache=true gives the index git's new cache, and false takes it away" {
     var repo = try fixture();
     defer repo.deinit();
-    try repo.exec(io, &.{ "config", "core.untrackedCache", "true" });
+    try repo.setConfig(io, "core.untrackedCache", "true");
     try repo.writeFile(io, "staged.txt", "s\n");
     try repo.exec(io, &.{ "add", "staged.txt" });
     const theirs = try indexBytes(&repo);
@@ -115,7 +115,7 @@ test "core.untrackedCache=true gives the index git's new cache, and false takes 
 
     // git fills it; `false` drops what git filled.
     try repo.exec(io, &.{ "status", "--porcelain" });
-    try repo.exec(io, &.{ "config", "core.untrackedCache", "false" });
+    try repo.setConfig(io, "core.untrackedCache", "false");
     {
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
@@ -145,7 +145,7 @@ test "a path that joins or leaves the index invalidates git's directories, and g
         var ours = try fixture();
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
-            try repo.exec(io, &.{ "config", "status.showUntrackedFiles", mode });
+            try repo.setConfig(io, "status.showUntrackedFiles", mode);
             try repo.exec(io, &.{ "-c", "core.untrackedCache=true", "status", "--porcelain" });
         }
         for (change.add) |path| try theirs.exec(io, &.{ "add", path });

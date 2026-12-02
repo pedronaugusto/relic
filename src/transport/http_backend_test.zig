@@ -197,7 +197,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     try testing.expectEqual(@as(u32, 0), served.h2.load(.monotonic));
     // `HTTP/2`: the first request asks to upgrade, the server switches, and
     // the conversation goes on in HTTP/2, for git as for relic.
-    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.exec(io, &.{ "config", "http.version", "HTTP/2" });
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.setConfig(io, "http.version", "HTTP/2");
     try git(gpa, io, source.dir, &env, &.{ "commit", "-q", "--allow-empty", "-m", "more" });
     try git(gpa, io, source.dir, &env, &.{ "push", "-q", served_path, "HEAD:refs/heads/main" });
     try git(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" });

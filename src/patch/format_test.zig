@@ -158,7 +158,7 @@ test "a cover letter is written as git writes one, with its shortlog, its diffst
     });
     // `--commit-list-format` came in 2.54
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--commit-list-format=modern" }, "base..HEAD", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .format = .modern } });
-    try git.exec(io, &.{ "config", "branch.main.description", "The series subject\n\nAnd what it is for." });
+    try git.setConfig(io, "branch.main.description", "The series subject\n\nAnd what it is for.");
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--cover-from-description=subject", "main" }, "^base", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .description = "The series subject\n\nAnd what it is for.", .from_description = .subject } });
 }
 
@@ -240,7 +240,7 @@ test "format.signatureFile, format.useAutoBase and format.outputDirectory are re
     try compareSet(gpa, io, &git, &.{.{ "format.useAutoBase", "true" }}, &.{"--no-signature"}, "base..HEAD", range, .{ .who = fixture, .signature = .off });
     try compareSet(gpa, io, &git, &.{.{ "format.useAutoBase", "true" }}, &.{ "--no-signature", "--no-base" }, "base..HEAD", range, .{ .who = fixture, .signature = .off, .base = .off });
 
-    try git.exec(io, &.{ "config", "format.outputDirectory", "patches" });
+    try git.setConfig(io, "format.outputDirectory", "patches");
     defer git.exec(io, &.{ "config", "--unset", "format.outputDirectory" }) catch {};
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
@@ -269,7 +269,7 @@ test "a setting that needs the committer asks for one, and bad format.* values a
     for ([_][2][]const u8{
         .{ "format.signOff", "true" }, .{ "format.thread", "true" }, .{ "format.coverLetter", "true" }, .{ "format.from", "yes" },
     }) |kv| {
-        try git.exec(io, &.{ "config", kv[0], kv[1] });
+        try git.setConfig(io, kv[0], kv[1]);
         defer git.exec(io, &.{ "config", "--unset", kv[0] }) catch {};
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
@@ -280,7 +280,7 @@ test "a setting that needs the committer asks for one, and bad format.* values a
         .{ "format.filenameMaxLength", "long" }, .{ "format.coverFromDescription", "all" },
         .{ "format.from", "Nobody" },            .{ "format.useAutoBase", "sometimes" },
     }) |kv| {
-        try git.exec(io, &.{ "config", kv[0], kv[1] });
+        try git.setConfig(io, kv[0], kv[1]);
         defer git.exec(io, &.{ "config", "--unset", kv[0] }) catch {};
         // git dies on each
         git.report_failures = false;
@@ -417,9 +417,9 @@ test "odd paths, binary files, type changes, wide diffstats and odd authors come
     const range: formatpatch.Range = .{ .upstream = base, .tip = head };
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--no-binary" }, "base..HEAD", range, .{ .binary = false });
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--no-binary", "--pretty=mboxrd" }, "base..HEAD", range, .{ .binary = false, .mboxrd = true });
-    try git.exec(io, &.{ "config", "core.quotePath", "false" });
-    try git.exec(io, &.{ "config", "diff.context", "1" });
-    try git.exec(io, &.{ "config", "diff.algorithm", "histogram" });
+    try git.setConfig(io, "core.quotePath", "false");
+    try git.setConfig(io, "diff.context", "1");
+    try git.setConfig(io, "diff.algorithm", "histogram");
     var again = try Repository.open(gpa, io, git.dir, .{});
     defer again.deinit(io);
     try compare(gpa, io, &git, &again, &.{ "--no-signature", "--no-binary" }, "base..HEAD", range, .{ .binary = false });
@@ -444,7 +444,7 @@ test "a commit already upstream is left out, and copies are found when diff.rena
     try git.exec(io, &.{ "checkout", "-q", "upstream" });
     try git.exec(io, &.{ "cherry-pick", "main~1" });
     try git.exec(io, &.{ "checkout", "-q", "main" });
-    try git.exec(io, &.{ "config", "diff.renames", "copies" });
+    try git.setConfig(io, "diff.renames", "copies");
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     const range: formatpatch.Range = .{ .upstream = try oidOf(gpa, io, &git, "upstream"), .tip = try oidOf(gpa, io, &git, "main") };
@@ -477,8 +477,8 @@ test "format-patch takes an order file and --relative, given or from diff.orderF
         try compare(gpa, io, &git, &repo, &.{ "--no-signature", "-Oorder" }, "base..HEAD", range, .{ .order = order });
         try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--relative=dir/" }, "base..HEAD", range, .{ .directory = "dir/", .relative = true });
     }
-    try git.exec(io, &.{ "config", "diff.orderFile", "order" });
-    try git.exec(io, &.{ "config", "diff.relative", "true" });
+    try git.setConfig(io, "diff.orderFile", "order");
+    try git.setConfig(io, "diff.relative", "true");
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     // git's `--relative=dir/` from the top is `diff.relative` from `dir`.
@@ -499,7 +499,7 @@ test "format-patch takes diff.srcPrefix, diff.dstPrefix and diff.mnemonicPrefix,
         var git = try testgit.Repo.init(gpa, io, &.{});
         defer git.deinit();
         try buildHistory(io, &git);
-        for (settings) |s| try git.exec(io, &.{ "config", s.key, s.value });
+        for (settings) |s| try git.setConfig(io, s.key, s.value);
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         const range: formatpatch.Range = .{ .upstream = try oidOf(gpa, io, &git, "base"), .tip = try oidOf(gpa, io, &git, "HEAD") };

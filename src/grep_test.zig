@@ -246,7 +246,7 @@ test "-p and -W show the function lines git's diff drivers find" {
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.writeFile(io, ".gitattributes", "*.py diff=python\n*.cfg diff=sections\n*.txt diff=nosuchdriver\n");
-    try git.exec(io, &.{ "config", "diff.sections.xfuncname", "!skip\n^SECTION .*" });
+    try git.setConfig(io, "diff.sections.xfuncname", "!skip\n^SECTION .*");
     try git.writeFile(io, "a.c", functions_c);
     try git.writeFile(io, "b.py", functions_py);
     try git.writeFile(io, "c.cfg", functions_custom);
@@ -277,7 +277,7 @@ test "--textconv searches the text a driver's program writes, in the working tre
     defer git.deinit();
     const command = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper-file");
     defer gpa.free(command);
-    try git.exec(io, &.{ "config", "diff.up.textconv", command });
+    try git.setConfig(io, "diff.up.textconv", command);
     try git.writeFile(io, ".gitattributes", "*.txt diff=up\n*.bin diff=up\n");
     try git.writeFile(io, "words.txt", "hello there\nnothing\n");
     try git.writeFile(io, "data.bin", "raw\x00hello inside\n");
@@ -473,7 +473,7 @@ test "git grep --color=always comes out byte for byte, under color.grep.<slot> a
     for (settings) |set| {
         for (set) |s| {
             const eq = std.mem.findScalar(u8, s, '=').?;
-            try git.exec(io, &.{ "config", s[0..eq], s[eq + 1 ..] });
+            try git.setConfig(io, s[0..eq], s[eq + 1 ..]);
         }
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
@@ -525,14 +525,14 @@ test "grep --recurse-submodules searches submodules as git's does" {
     try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-l", "1", "--", "sub/s", "top" }, .{ .patterns = &.{"1"}, .recurse_submodules = true, .show = .files_with_matches, .pathspecs = &.{ "sub/s", "top" } });
     try compare(gpa, io, &git, &repo, &.{ "-e", "1" }, .{ .patterns = &.{"1"} });
 
-    try git.exec(io, &.{ "config", "submodule.recurse", "true" });
+    try git.setConfig(io, "submodule.recurse", "true");
     _ = try repo.refreshConfig(io, .{});
     try compare(gpa, io, &git, &repo, &.{ "-c", "1" }, .{ .patterns = &.{"1"}, .show = .count });
-    try git.exec(io, &.{ "config", "submodule.inner.active", "false" });
+    try git.setConfig(io, "submodule.inner.active", "false");
     try git.exec(io, &.{ "-C", "sub", "config", "submodule.inner.active", "false" });
     _ = try repo.refreshConfig(io, .{});
     try compare(gpa, io, &git, &repo, &.{"1"}, .{ .patterns = &.{"1"} });
-    try git.exec(io, &.{ "config", "submodule.sub.active", "false" });
+    try git.setConfig(io, "submodule.sub.active", "false");
     _ = try repo.refreshConfig(io, .{});
     try compare(gpa, io, &git, &repo, &.{"1"}, .{ .patterns = &.{"1"} });
 }

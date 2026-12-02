@@ -132,7 +132,7 @@ test "replay --onto moves the branches the revisions name, and prints them under
             defer pair.deinit();
 
             // Printed first: nothing moves.
-            try pair.ours.exec(io, &.{ "config", "replay.refAction", "print" });
+            try pair.ours.setConfig(io, "replay.refAction", "print");
             const want = try pair.git.run(io, &.{ "replay", "--ref-action=print", "--onto", "main", "main..topic" });
             defer gpa.free(want);
             var shown = try run(&pair, io, topic_range, .{ .who = who });
@@ -217,7 +217,7 @@ test "replay moves a detached HEAD, and drops a commit left empty unless asked t
             try std.testing.expectEqual(replay.Stop.Why.became_empty, stopped.stopped.?.why);
             try std.testing.expectEqual(@as(usize, 0), stopped.updates.len);
 
-            try pair.ours.exec(io, &.{ "config", "replay.refAction", "print" });
+            try pair.ours.setConfig(io, "replay.refAction", "print");
             var kept = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .keep });
             defer kept.deinit();
             try std.testing.expect(kept.stopped == null and !kept.updated);
@@ -255,7 +255,7 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
             try std.testing.expectError(error.RefWithContained, run(&pair, io, .{ .include = &.{"topic"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .ref = "refs/heads/x" }));
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "mid" });
             try std.testing.expectError(error.MergeCommit, run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~1"}, .target = .{ .onto = .{ .revision = "main~1" } } }, .{ .who = who }));
-            try pair.ours.exec(io, &.{ "config", "replay.refAction", "move" });
+            try pair.ours.setConfig(io, "replay.refAction", "move");
             try std.testing.expectError(error.InvalidRefAction, run(&pair, io, topic_range, .{ .who = who }));
             // git refuses each of these too.
             pair.git.report_failures = false;

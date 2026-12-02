@@ -2344,7 +2344,7 @@ test "a repository on this machine refuses a ref of one level under refs/ as rec
     const io = testing.io;
     var target = try testremote.historyRepo(gpa, io, 2);
     defer target.deinit();
-    try target.exec(io, &.{ "config", "receive.denyCurrentBranch", "ignore" });
+    try target.setConfig(io, "receive.denyCurrentBranch", "ignore");
     const target_path = try testremote.absolutePath(gpa, io, target.dir);
     defer gpa.free(target_path);
 

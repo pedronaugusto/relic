@@ -79,7 +79,7 @@ fn change(repo: *testgit.Repo, what: Change) !void {
             try repo.exec(io, &.{ "-C", "sub", "add", "t" });
         },
         .untracked => try repo.writeFile(io, "sub/u", "untracked\n"),
-        .inactive => try repo.exec(io, &.{ "config", "submodule.sub.active", "false" }),
+        .inactive => try repo.setConfig(io, "submodule.sub.active", "false"),
     }
 }
 

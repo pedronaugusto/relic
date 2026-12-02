@@ -283,7 +283,7 @@ test "git 2.56, promisor.acceptFromServerUrl configures and takes the advertised
         defer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
             try twin.exec(io, &.{ "remote", "add", "origin", path });
-            try twin.exec(io, &.{ "config", "protocol.version", "2" });
+            try twin.setConfig(io, "protocol.version", "2");
             for (case.settings) |setting| {
                 const eq = std.mem.findScalar(u8, setting, '=').?;
                 try twin.exec(io, &.{ "config", "--add", setting[0..eq], setting[eq + 1 ..] });

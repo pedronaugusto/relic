@@ -197,7 +197,7 @@ test "clean refuses without force as git does, and names a bare repository" {
     defer repo.deinit(io);
     try std.testing.expectError(error.ForceRequired, clean_mod.clean(gpa, io, &repo, .{}));
 
-    try git.exec(io, &.{ "config", "clean.requireForce", "false" });
+    try git.setConfig(io, "clean.requireForce", "false");
     var again = try Repository.open(gpa, io, git.dir, .{});
     defer again.deinit(io);
     var outcome = try clean_mod.clean(gpa, io, &again, .{});

@@ -319,7 +319,7 @@ test "an ignored commit's changed lines go where git's guess sends them, marked 
     try git.writeFile(io, "ignore-a", listed);
     try git.writeFile(io, "ignore-b", try a.print("{s}\n", .{root.hex(&hex[2])}));
     try git.writeFile(io, "bad", "not-an-object-name\n");
-    try git.exec(io, &.{ "config", "blame.ignoreRevsFile", "ignore-b" });
+    try git.setConfig(io, "blame.ignoreRevsFile", "ignore-b");
     try git.exec(io, &.{ "config", "--add", "blame.ignoreRevsFile", "ignore-a" });
     var config_repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer config_repo.deinit(io);
@@ -403,7 +403,7 @@ test "with a driver's textconv each line goes where git blame sends it, by the t
     defer git.deinit();
     const command = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper-file");
     defer gpa.free(command);
-    try git.exec(io, &.{ "config", "diff.up.textconv", command });
+    try git.setConfig(io, "diff.up.textconv", command);
     try git.writeFile(io, ".gitattributes", "*.txt diff=up\n");
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);

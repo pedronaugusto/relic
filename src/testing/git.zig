@@ -32,6 +32,7 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const fs = @import("../fs/fs.zig");
 const conduit = @import("conduit");
+const repo_mod = @import("../repo/repo.zig");
 const shakedown = @import("shakedown");
 
 /// The child `spawn` starts.
@@ -300,6 +301,22 @@ pub const Repo = struct {
             else => 255,
         };
         return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
+    }
+
+    /// Writes `edits` into the repository's own configuration with relic's
+    /// writer, as `git config` writes them: a setting what is under test
+    /// reads, for no process start. git reads the file it acts on as it
+    /// reads one it wrote itself. Not for a test whose subject is how a
+    /// setting is written.
+    pub fn configure(r: *Repo, io: Io, edits: []const repo_mod.Repository.ConfigEdit) !void {
+        var opened = try repo_mod.Repository.open(r.gpa, io, r.dir, .{ .discover = false });
+        defer opened.deinit(io);
+        _ = try opened.writeConfig(io, .local, edits, .{});
+    }
+
+    /// `git config <name> <value>`, by `configure`.
+    pub fn setConfig(r: *Repo, io: Io, name: []const u8, value: []const u8) !void {
+        try r.configure(io, &.{.{ .set = .{ .name = name, .value = value } }});
     }
 
     /// Run `git` and discard its output.

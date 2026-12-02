@@ -1239,7 +1239,7 @@ test "a rerere run holds MERGE_RR.lock from its read to its write, and is refuse
     const io = std.testing.io;
     var g = try testgit.Repo.init(gpa, io, &.{});
     defer g.deinit();
-    try g.exec(io, &.{ "config", "rerere.enabled", "true" });
+    try g.setConfig(io, "rerere.enabled", "true");
     try g.writeFile(io, "f", "base\n");
     try g.exec(io, &.{ "add", "f" });
     try g.exec(io, &.{ "commit", "-q", "-m", "base" });

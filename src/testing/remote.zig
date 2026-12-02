@@ -938,7 +938,7 @@ pub fn alreadyHas(gpa: Allocator, io: Io, root: Io.Dir, r: *testgit.Repo) !void 
     const objects = try gpa.print("{s}/repo.git/objects\n", .{root_path});
     defer gpa.free(objects);
     try r.writeFile(io, ".git/objects/info/alternates", objects);
-    try r.exec(io, &.{ "config", "protocol.version", "0" });
+    try r.setConfig(io, "protocol.version", "0");
 }
 
 /// `environ`, with OpenSSL 3's own directory first on `PATH` where a

@@ -110,13 +110,13 @@ test "a hidden ref's tip is a v0 want only where git's upload-pack allows a tip"
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
         try twin.exec(io, &.{ "remote", "add", "origin", source_path });
-        try twin.exec(io, &.{ "config", "protocol.version", "0" });
+        try twin.setConfig(io, "protocol.version", "0");
     }
     const spec = try gpa.print("{s}:refs/heads/got", .{hidden_tip});
     defer gpa.free(spec);
 
     for ([_]bool{ false, true }) |allow_tip| {
-        if (allow_tip) try source.exec(io, &.{ "config", "uploadpack.allowTipSHA1InWant", "true" });
+        if (allow_tip) try source.setConfig(io, "uploadpack.allowTipSHA1InWant", "true");
         by_git.report_failures = false;
         const git_ok = if (by_git.exec(io, &.{ "fetch", "-q", "origin", spec })) true else |_| false;
         var repo = try Repository.open(gpa, io, by_relic.dir, .{});

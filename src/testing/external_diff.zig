@@ -130,7 +130,7 @@ fn expectSame(gpa: Allocator, io: Io, pair: *history.Pair) !void {
 }
 
 fn setBoth(io: Io, pair: *history.Pair, key: []const u8, value: []const u8) !void {
-    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", key, value });
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, key, value);
 }
 
 test "diff.external and a driver's command are run as git diff runs them, each side lent or written out" {

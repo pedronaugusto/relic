@@ -19,7 +19,7 @@ test "snapshot keeps native LFS writes inside the private store" {
     defer gpa.free(source_path);
     const external = try std.Io.Dir.path.join(gpa, &.{ source_path, "external-lfs" });
     defer gpa.free(external);
-    try source.exec(io, &.{ "config", "lfs.storage", external });
+    try source.setConfig(io, "lfs.storage", external);
     try source.writeFile(io, ".gitattributes", "*.bin filter=lfs\n");
     try source.writeFile(io, "large.bin", "the LFS content\n");
     var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
