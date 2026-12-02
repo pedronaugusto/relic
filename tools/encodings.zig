@@ -7,7 +7,13 @@
 //! Windows' own, the libiconv-2.dll of the held PortableGit, is read from
 //! the record of it at tools/git-for-windows-iconv.txt (`iconv_record.zig`),
 //! which a test on every Windows run holds to that DLL
-//! (src/testing/encoding.zig). glibc's iconv is read from its source,
+//! (src/testing/encoding.zig). musl's, which a git built with musl converts
+//! through (Alpine's, and the held git on riscv64), is run too, musl's own
+//! sources as the Zig building the tool ships them (tools/musl_iconv.c), and
+//! only recorded: it takes no part in relic's meaning, a narrow iconv that
+//! would veto the others' common reading (designs/relic.md §14), and the
+//! disputes name where it reads or writes otherwise than that meaning.
+//! glibc's iconv is read from its source,
 //! as its own `iconvdata/tst-tables.sh` states each module: a name is
 //! stripped and upper-cased as `iconv/gconv_charset.c` does and followed
 //! through the aliases of `iconvdata/gconv-modules*` and
@@ -48,6 +54,14 @@ fn appleIconv() iconv_record.Iconv {
     return if (comptime builtin.os.tag == .macos) .{ .open = &iconv_open, .convert = &iconv } else @panic("Apple's libiconv is the Mac's");
 }
 
+extern "c" fn relic_musl_iconv_open(to: [*:0]const u8, from: [*:0]const u8) ?*anyopaque;
+extern "c" fn relic_musl_iconv(cd: *anyopaque, inbuf: *?[*]u8, inleft: *usize, outbuf: *?[*]u8, outleft: *usize) usize;
+
+/// musl's iconv, compiled into the tool from the sources this Zig ships.
+fn muslIconv() iconv_record.Iconv {
+    return .{ .open = &relic_musl_iconv_open, .convert = &relic_musl_iconv };
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
@@ -67,11 +81,11 @@ pub fn main(init: std.process.Init) !void {
     const macos = try macosVersion(a, io);
     const sources = try a.print(
         \\//! Written by tools/encodings.zig from glibc {s}'s source, Apple's libiconv
-        \\//! on macOS {s}, and Git for Windows' {s} (sha256 {s}) of
+        \\//! on macOS {s}, musl's iconv as Zig {s} ships it, and Git for Windows' {s} (sha256 {s}) of
         \\//! {s} (sha256 {s}), as recorded on Windows
         \\//! (designs/relic.md §14). Not to be edited.
         \\
-    , .{ glibc.version, macos, windows.library[0], windows.library[1], windows.source[0], windows.source[1] });
+    , .{ glibc.version, macos, builtin.zig_version_string, windows.library[0], windows.library[1], windows.source[0], windows.source[1] });
     try w.writeAll(sources);
     try w.writeAll(
         \\const legacy = @import("../legacy.zig");
@@ -100,6 +114,8 @@ pub fn main(init: std.process.Init) !void {
         // A name Apple's iconv does not take: the Mac's git keeps every
         // text in it, glibc's converts, so the standard decides.
         const apple = Converter.open(appleIconv(), label);
+        // musl's, recorded against relic's meaning and no part of it.
+        const musl = Converter.open(muslIconv(), label);
         // Git for Windows' likewise; the record has every label the standard has.
         const windows_table = windows.labels.get(label) orelse {
             std.debug.print("{s}: not in the Windows record\n", .{label});
@@ -113,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
         // None takes it: git keeps every text in it on each platform.
         if (resolved == null and apple == null and windows_table == null) continue;
         const module = resolved orelse try std.ascii.allocUpperString(a, xg.name(encoding));
-        const meaning = try measure(a, encoding, map, apple, windows_table, module);
+        const meaning = try measure(a, encoding, map, apple, musl, windows_table, module);
         const index = for (meanings.items, 0..) |m, i| {
             if (std.mem.eql(u8, m.module, meaning.module) and std.mem.eql(u8, m.text, meaning.text)) break i;
         } else blk: {
@@ -158,13 +174,16 @@ pub fn main(init: std.process.Init) !void {
         \\//! Where the three iconvs differ, relic reads and writes as the standard
         \\//! does: these are those sequences and characters, each range with which
         \\//! iconv reads or writes it otherwise than relic. A test holds relic to
-        \\//! a host's git everywhere else, and to the standard here.
+        \\//! a host's git everywhere else, and to the standard here. musl's iconv,
+        \\//! no part of relic's meaning, is recorded where it reads or writes
+        \\//! otherwise than relic (`.musl`), the three agreeing there or not: a
+        \\//! test on a musl host holds relic to its meaning there.
         \\const tables = @import("../text/legacy/tables.zig");
         \\const Legacy = @import("../text/legacy.zig").Legacy;
         \\
         \\/// Sequences of `len` bytes, `first` to `last` read as big-endian
         \\/// numbers, or characters `first` to `last` (`len` 0).
-        \\pub const Range = struct { len: u8 = 0, first: u32, last: u32, apple: bool, glibc: bool, windows: bool };
+        \\pub const Range = struct { len: u8 = 0, first: u32, last: u32, apple: bool, glibc: bool, musl: bool, windows: bool };
         \\
         \\pub const Disputes = struct { reads: []const Range = &.{}, writes: []const Range = &.{} };
         \\
@@ -610,8 +629,8 @@ const Compose = struct {
 //=========================================================================
 
 /// The common meaning of one name, and its delta.
-fn measure(a: Allocator, encoding: xg.Encoding, map: *const Map, apple: ?Converter, windows: ?*const iconv_record.Table, module: []const u8) !Meaning {
-    var cx: Context = .{ .a = a, .map = map, .apple = apple, .windows = windows, .l = .{ .encoding = encoding }, .standard = .{ .encoding = encoding } };
+fn measure(a: Allocator, encoding: xg.Encoding, map: *const Map, apple: ?Converter, musl: ?Converter, windows: ?*const iconv_record.Table, module: []const u8) !Meaning {
+    var cx: Context = .{ .a = a, .map = map, .apple = apple, .musl = musl, .windows = windows, .l = .{ .encoding = encoding }, .standard = .{ .encoding = encoding } };
     const keys = try cx.decodeKeys(encoding);
     try cx.buildDecode(keys);
     const chars = try cx.encodeKeys(encoding);
@@ -654,6 +673,9 @@ const Context = struct {
     map: *const Map,
     /// Null for a name Apple's iconv does not take.
     apple: ?Converter,
+    /// Null for a name musl's iconv does not take. Recorded against relic's
+    /// meaning, and no part of it.
+    musl: ?Converter,
     /// Git for Windows', recorded; null for a name it does not take.
     windows: ?*const iconv_record.Table,
     l: legacy.Legacy,
@@ -680,17 +702,19 @@ const Context = struct {
     fn commonRead(cx: *Context, bytes: []const u8) !?[]const u8 {
         var buf: [64]u8 = undefined;
         var wbuf: [64]u8 = undefined;
+        var mbuf: [64]u8 = undefined;
         const theirs: ?[]const u8 = if (cx.apple) |apple| apple.read(bytes, &buf) else null;
         const mine: ?[]const u8 = if (try cx.map.read(bytes, &cx.scratch, cx.a)) cx.scratch.items else null;
+        const musl: ?[]const u8 = if (cx.musl) |m| m.read(bytes, &mbuf) else null;
         const windows: ?[]const u8 = if (cx.windows) |t| try t.read(bytes, &wbuf) else null;
         const key = keyValue(bytes);
         if (same(theirs, mine) and same(theirs, windows)) {
-            try cx.disputed_reads.append(cx.a, .{ .len = @intCast(bytes.len), .first = key, .last = key, .apple = false, .glibc = false, .windows = false });
+            try cx.disputed_reads.append(cx.a, .{ .len = @intCast(bytes.len), .first = key, .last = key, .apple = false, .glibc = false, .musl = !same(musl, theirs), .windows = false });
             return if (theirs) |t| try cx.a.dupe(u8, t) else null;
         }
         var out: std.ArrayList(u8) = .empty;
         const standard: ?[]const u8 = if (try readWith(cx.a, &cx.standard, bytes, &out)) out.items else null;
-        try cx.disputed_reads.append(cx.a, .{ .len = @intCast(bytes.len), .first = key, .last = key, .apple = !same(theirs, standard), .glibc = !same(mine, standard), .windows = !same(windows, standard) });
+        try cx.disputed_reads.append(cx.a, .{ .len = @intCast(bytes.len), .first = key, .last = key, .apple = !same(theirs, standard), .glibc = !same(mine, standard), .musl = !same(musl, standard), .windows = !same(windows, standard) });
         return standard;
     }
 
@@ -700,17 +724,19 @@ const Context = struct {
         var buf: [64]u8 = undefined;
         var wbuf: [64]u8 = undefined;
         var in: [8]u8 = undefined;
+        var mbuf: [64]u8 = undefined;
         const theirs: ?[]const u8 = if (cx.apple) |apple| apple.write(utf8Into(&in, cps), &buf) else null;
         const mine: ?[]const u8 = if (try cx.map.write(cps, &cx.scratch, cx.a)) cx.scratch.items else null;
+        const musl: ?[]const u8 = if (cx.musl) |m| m.write(utf8Into(&in, cps), &mbuf) else null;
         const windows: ?[]const u8 = if (cx.windows) |t| try t.write(cps, &wbuf) else null;
         if (same(theirs, mine) and same(theirs, windows)) {
             // A character alone: the tests write characters one at a time.
-            if (cps.len == 1) try cx.disputed_writes.append(cx.a, .{ .first = cps[0], .last = cps[0], .apple = false, .glibc = false, .windows = false });
+            if (cps.len == 1) try cx.disputed_writes.append(cx.a, .{ .first = cps[0], .last = cps[0], .apple = false, .glibc = false, .musl = !same(musl, theirs), .windows = false });
             return if (theirs) |t| try cx.a.dupe(u8, t) else null;
         }
         var out: std.ArrayList(u8) = .empty;
         const standard: ?[]const u8 = if (try writeWith(cx.a, &cx.standard, cps, &out)) out.items else null;
-        if (cps.len == 1) try cx.disputed_writes.append(cx.a, .{ .first = cps[0], .last = cps[0], .apple = !same(theirs, standard), .glibc = !same(mine, standard), .windows = !same(windows, standard) });
+        if (cps.len == 1) try cx.disputed_writes.append(cx.a, .{ .first = cps[0], .last = cps[0], .apple = !same(theirs, standard), .glibc = !same(mine, standard), .musl = !same(musl, standard), .windows = !same(windows, standard) });
         return standard;
     }
 
@@ -1045,7 +1071,7 @@ fn writeWith(a: Allocator, l: *const legacy.Legacy, cps: []const u21, out: *std.
 }
 
 /// A disputed sequence or character range (`legacy_disputes.zig`'s).
-const Range = struct { len: u8 = 0, first: u32, last: u32, apple: bool, glibc: bool, windows: bool };
+const Range = struct { len: u8 = 0, first: u32, last: u32, apple: bool, glibc: bool, musl: bool, windows: bool };
 
 /// The disputed among `ranges`, every key measured: sorted, and a run of
 /// keys of one length and one verdict as one range, whatever values lie
@@ -1061,7 +1087,7 @@ fn mergedRanges(a: Allocator, ranges: []Range) ![]const Range {
     for (ranges) |r| {
         if (out.items.len > 0) {
             const prev = &out.items[out.items.len - 1];
-            if (prev.len == r.len and prev.apple == r.apple and prev.glibc == r.glibc and prev.windows == r.windows) {
+            if (prev.len == r.len and prev.apple == r.apple and prev.glibc == r.glibc and prev.musl == r.musl and prev.windows == r.windows) {
                 prev.last = r.last;
                 continue;
             }
@@ -1069,7 +1095,7 @@ fn mergedRanges(a: Allocator, ranges: []Range) ![]const Range {
         try out.append(a, r);
     }
     var disputed: std.ArrayList(Range) = .empty;
-    for (out.items) |r| if (r.apple or r.glibc or r.windows) try disputed.append(a, r);
+    for (out.items) |r| if (r.apple or r.glibc or r.musl or r.windows) try disputed.append(a, r);
     return disputed.items;
 }
 
@@ -1079,7 +1105,7 @@ fn writeRanges(w: *Io.Writer, field: []const u8, ranges: []const Range) !void {
     for (ranges) |r| {
         try w.writeAll("            .{");
         if (r.len > 0) try w.print(" .len = {d},", .{r.len});
-        try w.print(" .first = 0x{x}, .last = 0x{x}, .apple = {}, .glibc = {}, .windows = {} }},\n", .{ r.first, r.last, r.apple, r.glibc, r.windows });
+        try w.print(" .first = 0x{x}, .last = 0x{x}, .apple = {}, .glibc = {}, .musl = {}, .windows = {} }},\n", .{ r.first, r.last, r.apple, r.glibc, r.musl, r.windows });
     }
     try w.writeAll("        },\n");
 }

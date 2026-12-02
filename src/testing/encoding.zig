@@ -123,7 +123,21 @@ test "UTF-16 and UTF-32 files are stored as UTF-8 and checked out as git checks 
     try twin.theirs.exec(io, &.{ "checkout", "--", "." });
     try ft.emptyWorktree(io, twin.ours.dir);
     _ = try ft.relicCheckout(gpa, io, twin.ours.dir, ours_tree, .{});
-    for (files) |file| try ft.expectSameFile(gpa, io, &twin.ours, &twin.theirs, file[0]);
+    for (files) |file| {
+        // musl's iconv writes UTF-16 and UTF-32 big-endian with no mark, which
+        // git then refuses to read back: on a musl host relic is held to its
+        // meaning, the mark and the order of the Linux git it is on.
+        const plain: ?encoding.Encoding = if (std.mem.endsWith(u8, file[0], ".u16")) .utf16 else if (std.mem.endsWith(u8, file[0], ".u32")) .utf32 else null;
+        if (host == .musl and file[1].len > 0) if (plain) |e| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const ours = try twin.ours.dir.readFileAlloc(io, file[0], arena.allocator(), .limited(1 << 20));
+            try testing.expectEqualSlices(u8, try encoding.fromUtf8(arena.allocator(), e, text), ours);
+            try testing.expect(std.mem.startsWith(u8, ours, "\xff\xfe"));
+            continue;
+        };
+        try ft.expectSameFile(gpa, io, &twin.ours, &twin.theirs, file[0]);
+    }
 }
 
 test "a file that breaks git's byte order mark rules is refused when it is stored, as git refuses it" {
@@ -261,6 +275,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
                 var ours: std.ArrayList(u8) = .empty;
                 try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = format }, &ours, .{ .output_encoding = try message.logOutputEncoding(repo.configuration()) });
                 try ours.append(a, '\n');
+                if (keptWhereMuslSubstitutes(e, ours.items)) continue;
                 testing.expectEqualStrings(theirs, ours.items) catch |err| {
                     std.debug.print("git log --format={s} {s} in {?s}\n", .{ format, hex, e });
                     return err;
@@ -277,6 +292,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             while (lines.next()) |hex| try s.add(io, repo.objectDatabase(), try hash.Oid.parse(.sha1, hex));
             var w: Io.Writer.Allocating = .init(a);
             try s.write(&w.writer);
+            if (keptWhereMuslSubstitutes(e, w.written())) continue;
             testing.expectEqualStrings(theirs, w.written()) catch |err| {
                 std.debug.print("git shortlog in {?s}\n", .{e});
                 return err;
@@ -291,12 +307,29 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             defer series.deinit();
             var w: Io.Writer.Allocating = .init(a);
             try series.writeMbox(&w.writer);
+            if (keptWhereMuslSubstitutes(e, w.written())) continue;
             testing.expectEqualStrings(theirs, w.written()) catch |err| {
                 std.debug.print("git format-patch in {?s}\n", .{e});
                 return err;
             };
         }
     }
+}
+
+/// Whether git's output is not asked for `ours`: on a musl host, a text relic
+/// kept as it was because the log encoding lacks one of its characters (the
+/// euro, in Latin-1), which musl's iconv writes as `*` where Apple's, glibc's
+/// and Git for Windows' refuse it and git keeps the text. relic is held to
+/// its meaning there (designs/relic.md §14): the euro kept, in UTF-8.
+fn keptWhereMuslSubstitutes(e: ?[]const u8, ours: []const u8) bool {
+    return substitutedOn(host, e, ours);
+}
+
+fn substitutedOn(on: Host, e: ?[]const u8, ours: []const u8) bool {
+    if (on != .musl) return false;
+    const name = e orelse return false;
+    if (!std.ascii.eqlIgnoreCase(name, "ISO-8859-1") and !std.ascii.eqlIgnoreCase(name, "latin1")) return false;
+    return std.mem.find(u8, ours, "\xe2\x82\xac") != null;
 }
 
 /// A commit of `body` under `header_encoding` (none when null) on an empty tree.
@@ -398,7 +431,7 @@ test "each encoding is converted as the host's git log converts it where its ico
             var cps: [2]u21 = undefined;
             // A byte the host's iconv reads otherwise than relic: its git
             // converts what relic keeps.
-            if (hostDisputes(disputesOf(l).reads, 1, byte)) continue;
+            if (hostDisputes(disputesOf(l).reads, 1, byte) != .agrees) continue;
             if (legacy.decodeAt(l, &.{ byte, 0x20 }, &i, &cps) == null) {
                 refused = byte;
                 break;
@@ -412,6 +445,9 @@ test "each encoding is converted as the host's git log converts it where its ico
         var emoji: [4]u8 = undefined;
         const emoji_len = legacy.encodeAt(l, &.{0x1f600}, &at, &emoji);
         if (emoji_len) |n| if (try heldToStandardWrite(l, 0x1f600, emoji[0..n])) continue;
+        // musl's iconv writes `*` for it where relic and the other three keep
+        // the message: relic is held to its meaning, and the host's git is not asked.
+        if (emoji_len == null and hostDisputes(disputesOf(l).writes, 0, 0x1f600) == .meaning) continue;
         try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, null, "unmappable \xf0\x9f\x98\x80\n"), name, name);
     }
 }
@@ -562,37 +598,111 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
 }
 
 /// The iconv the host's git converts through: Apple's on macOS, glibc's on
-/// a GNU Linux, Git for Windows' own on Windows (its record,
-/// tools/git-for-windows-iconv.txt). Elsewhere (musl, a BSD) it is none
-/// relic's meaning was measured against, so every disputed sequence is the
+/// a GNU Linux, musl's on a musl Linux (Alpine's git, and the held git on
+/// riscv64), Git for Windows' own on Windows (its record,
+/// tools/git-for-windows-iconv.txt). Elsewhere (a BSD) it is none relic's
+/// meaning was measured against, so every disputed sequence is the
 /// standard's alone.
-const host: enum { apple, glibc, windows, other } = switch (builtin.os.tag) {
-    .macos => .apple,
-    .linux => if (builtin.abi.isGnu()) .glibc else .other,
-    .windows => .windows,
-    else => .other,
-};
+const host = hostOf(builtin.os.tag, builtin.abi);
+
+const Host = enum { apple, glibc, musl, windows, other };
+
+fn hostOf(os: std.Target.Os.Tag, abi: std.Target.Abi) Host {
+    return switch (os) {
+        .macos => .apple,
+        .linux => if (abi.isGnu()) .glibc else if (abi.isMusl()) .musl else .other,
+        .windows => .windows,
+        else => .other,
+    };
+}
 
 fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
     for (legacy_disputes.all) |entry| if (entry[0] == l) return entry[1];
     return .{};
 }
 
-/// Whether the host's iconv reads or writes the key otherwise than relic.
-fn hostDisputes(ranges: []const legacy_disputes.Range, len: usize, key: u32) bool {
-    for (ranges) |r| if (r.len == len and key >= r.first and key <= r.last) return switch (host) {
-        .apple => r.apple,
-        .glibc => r.glibc,
-        .windows => r.windows,
-        .other => true,
+/// How the host's iconv reads or writes the key: as relic does, otherwise
+/// where the three iconvs of relic's meaning differ and relic is the
+/// standard's, or (musl's, which takes no part in the meaning) otherwise
+/// where they agree and relic is their common reading.
+const Verdict = enum { agrees, standard, meaning };
+
+fn hostDisputes(ranges: []const legacy_disputes.Range, len: usize, key: u32) Verdict {
+    return verdictOn(host, ranges, len, key);
+}
+
+fn verdictOn(on: Host, ranges: []const legacy_disputes.Range, len: usize, key: u32) Verdict {
+    for (ranges) |r| if (r.len == len and key >= r.first and key <= r.last) {
+        const three = r.apple or r.glibc or r.windows;
+        const differs = switch (on) {
+            .apple => r.apple,
+            .glibc => r.glibc,
+            .musl => r.musl,
+            .windows => r.windows,
+            // A BSD's iconv, unmeasured, is taken to differ wherever the
+            // three do, and to agree where only musl's differs.
+            .other => three,
+        };
+        if (!differs) return .agrees;
+        return if (three) .standard else .meaning;
     };
-    return false;
+    return .agrees;
+}
+
+test "a host's git is the judge where its iconv agrees with relic's meaning, the standard where the three iconvs of the meaning differ, and the meaning where only musl's differs" {
+    const ranges = [_]legacy_disputes.Range{
+        .{ .len = 1, .first = 0x80, .last = 0x8f, .apple = false, .glibc = false, .musl = true, .windows = false },
+        .{ .len = 1, .first = 0x90, .last = 0x90, .apple = true, .glibc = false, .musl = true, .windows = false },
+        .{ .len = 1, .first = 0x91, .last = 0x91, .apple = false, .glibc = true, .musl = false, .windows = false },
+    };
+    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x80));
+    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x8f));
+    for ([_]Host{ .apple, .glibc, .windows, .other }) |on| try testing.expectEqual(Verdict.agrees, verdictOn(on, &ranges, 1, 0x85));
+    try testing.expectEqual(Verdict.standard, verdictOn(.musl, &ranges, 1, 0x90));
+    try testing.expectEqual(Verdict.standard, verdictOn(.apple, &ranges, 1, 0x90));
+    try testing.expectEqual(Verdict.standard, verdictOn(.other, &ranges, 1, 0x90));
+    try testing.expectEqual(Verdict.agrees, verdictOn(.glibc, &ranges, 1, 0x90));
+    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x91));
+    try testing.expectEqual(Verdict.standard, verdictOn(.glibc, &ranges, 1, 0x91));
+    // Another length, or a key past every range, is no range's.
+    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 2, 0x80));
+    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x92));
+
+    try testing.expectEqual(Host.musl, hostOf(.linux, .musl));
+    try testing.expectEqual(Host.musl, hostOf(.linux, .musleabihf));
+    try testing.expectEqual(Host.glibc, hostOf(.linux, .gnu));
+    try testing.expectEqual(Host.apple, hostOf(.macos, .none));
+    try testing.expectEqual(Host.windows, hostOf(.windows, .gnu));
+    try testing.expectEqual(Host.other, hostOf(.freebsd, .none));
+
+    // The record names musl's own: musl's iconv takes no "866", the name
+    // relic's IBM866 is first listed under, so a musl git keeps every byte
+    // in it where the three convert, and relic is held to the three.
+    const ibm866 = disputesOf(&legacy_tables.ibm866);
+    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, ibm866.reads, 1, 0x80));
+    try testing.expectEqual(Verdict.agrees, verdictOn(.apple, ibm866.reads, 1, 0x80));
+    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, ibm866.writes, 0, 0x410));
+
+    // musl's iconv writes a euro Latin-1 lacks as `*`, where the three
+    // refuse it and git keeps the text: relic is held to keeping it.
+    try testing.expect(substitutedOn(.musl, "ISO-8859-1", "price \xe2\x82\xac"));
+    try testing.expect(substitutedOn(.musl, "latin1", "\xe2\x82\xac"));
+    try testing.expect(!substitutedOn(.glibc, "ISO-8859-1", "\xe2\x82\xac"));
+    try testing.expect(!substitutedOn(.musl, "ISO-8859-1", "price"));
+    try testing.expect(!substitutedOn(.musl, "ISO-8859-15", "\xe2\x82\xac"));
+    try testing.expect(!substitutedOn(.musl, null, "\xe2\x82\xac"));
 }
 
 /// For a sequence the host's iconv reads otherwise than relic: that relic
 /// reads it as the standard does, and true; false for any other.
 fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21) !bool {
-    if (!hostDisputes(disputesOf(l).reads, seq.len, std.mem.readVarInt(u32, seq, .big))) return false;
+    switch (hostDisputes(disputesOf(l).reads, seq.len, std.mem.readVarInt(u32, seq, .big))) {
+        .agrees => return false,
+        // musl's alone: relic reads it as the three iconvs of its meaning do,
+        // which the tables are, and the host's git is not asked.
+        .meaning => return true,
+        .standard => {},
+    }
     const standard: legacy.Legacy = .{ .encoding = l.encoding };
     var i: usize = 0;
     var want: [2]u21 = undefined;
@@ -607,7 +717,11 @@ fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21
 /// For a character the host's iconv writes otherwise than relic: that relic
 /// writes the standard's bytes, and true; false for any other.
 fn heldToStandardWrite(l: *const legacy.Legacy, cp: u21, bytes: []const u8) !bool {
-    if (!hostDisputes(disputesOf(l).writes, 0, cp)) return false;
+    switch (hostDisputes(disputesOf(l).writes, 0, cp)) {
+        .agrees => return false,
+        .meaning => return true,
+        .standard => {},
+    }
     const standard: legacy.Legacy = .{ .encoding = l.encoding };
     var i: usize = 0;
     var want: [4]u8 = undefined;
@@ -676,7 +790,9 @@ test "a picked commit and a new one are in i18n.commitEncoding, as git's are" {
         defer gpa.free(theirs);
         const ours = try pair.ours.run(io, &.{ "log", "--format=%H%n%B", "main" });
         defer gpa.free(ours);
-        testing.expectEqualStrings(theirs, ours) catch |err| {
+        // The commit holding the euro, which Latin-1 lacks: musl's git picks it
+        // with `*` in its place, the other three keep it in UTF-8, as relic does.
+        if (e != null and keptWhereMuslSubstitutes(e, ours)) {} else testing.expectEqualStrings(theirs, ours) catch |err| {
             std.debug.print("cherry-pick under i18n.commitEncoding={?s}\n", .{e});
             return err;
         };
@@ -709,17 +825,21 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
     defer gpa.free(be_bom);
     const le = try encoded(gpa, .utf16le, .order);
     defer gpa.free(le);
-    const Case = struct { list: ?[]const u8, file: [2][]const u8 };
+    // `linux`: whether a Linux git stores it, which writes UTF-16 with a mark,
+    // little-endian: relic's meaning on any Linux. On musl's, whose iconv writes
+    // it big-endian with no mark, git's round trip refuses every UTF-16 file,
+    // and relic is held to its meaning instead.
+    const Case = struct { list: ?[]const u8, file: [2][]const u8, linux: bool };
     const cases = [_]Case{
-        .{ .list = null, .file = .{ "little.u16", le_bom } },
-        .{ .list = "UTF-16", .file = .{ "little.u16", le_bom } },
-        .{ .list = "UTF-16", .file = .{ "big.u16", be_bom } },
-        .{ .list = "utf-32, utf-16", .file = .{ "little.u16", le_bom } },
-        .{ .list = "UTF-32,UTF-16", .file = .{ "big.u16", be_bom } },
+        .{ .list = null, .file = .{ "little.u16", le_bom }, .linux = true },
+        .{ .list = "UTF-16", .file = .{ "little.u16", le_bom }, .linux = true },
+        .{ .list = "UTF-16", .file = .{ "big.u16", be_bom }, .linux = false },
+        .{ .list = "utf-32, utf-16", .file = .{ "little.u16", le_bom }, .linux = true },
+        .{ .list = "UTF-32,UTF-16", .file = .{ "big.u16", be_bom }, .linux = false },
         // only the first occurrence counts, and this one is UTF-16LE's
-        .{ .list = "UTF-16LE UTF-16", .file = .{ "little.u16", le_bom } },
-        .{ .list = "UTF-16LE", .file = .{ "a.u16le", le } },
-        .{ .list = "UTF-16", .file = .{ "a.u16le", le } },
+        .{ .list = "UTF-16LE UTF-16", .file = .{ "little.u16", le_bom }, .linux = true },
+        .{ .list = "UTF-16LE", .file = .{ "a.u16le", le }, .linux = true },
+        .{ .list = "UTF-16", .file = .{ "a.u16le", le }, .linux = true },
     };
     for (cases) |case| {
         var twin = try ft.Twin.init(gpa, io, &.{}, &.{ .{ ".gitattributes", attributes }, case.file });
@@ -740,6 +860,8 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
             error.WorkingTreeEncodingRoundtrip => null,
             else => |e| return e,
         };
+        if (builtin.os.tag == .linux) try testing.expectEqual(case.linux, ours_tree != null);
+        if (host == .musl and theirs_ok != case.linux) continue;
         testing.expectEqual(theirs_ok, ours_tree != null) catch |err| {
             std.debug.print("{?s} with {s}: git {s} it\n", .{ case.list, case.file[0], if (theirs_ok) "stored" else "refused" });
             return err;

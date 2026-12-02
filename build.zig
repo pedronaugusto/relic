@@ -596,6 +596,15 @@ pub fn dev(b: *std.Build, tools: type) void {
     const encodings = encodingsTool(b, p, b.graph.host);
     if (b.graph.host.result.os.tag == .macos) {
         encodings.root_module.linkSystemLibrary("iconv", .{});
+        // musl's iconv, which a git built with musl converts through
+        // (Alpine's, and the held git on riscv64): musl's own sources as
+        // this Zig ships them, under names of their own (tools/musl_iconv.c),
+        // compiled as Zig compiles musl's C library: without the undefined
+        // behaviour traps its C gets by default, which musl's code is not
+        // written to.
+        encodings.root_module.addIncludePath(p.path("tools/musl"));
+        encodings.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, "libc/musl/src"));
+        encodings.root_module.addCSourceFile(.{ .file = p.path("tools/musl_iconv.c"), .flags = &.{ "-w", "-fno-sanitize=undefined" } });
         check_step.dependOn(&encodings.step);
     }
     const measure = b.addRunArtifact(encodings);
@@ -605,7 +614,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     measure.addArg("src/text/legacy/tables.zig");
     measure.addArg("src/testing/legacy_disputes.zig");
     measure.has_side_effects = true;
-    b.step("encodings", "Write src/text/legacy/tables.zig and the tests' src/testing/legacy_disputes.zig from Apple's libiconv, glibc's source (-Dglibc-source) and Git for Windows' record (-Dwindows-iconv)").dependOn(&measure.step);
+    b.step("encodings", "Write src/text/legacy/tables.zig and the tests' src/testing/legacy_disputes.zig from Apple's libiconv, glibc's source (-Dglibc-source), musl's iconv as Zig ships it and Git for Windows' record (-Dwindows-iconv)").dependOn(&measure.step);
     // Apple's iconv recorded as the Windows test records Git for Windows'
     // (`-- apple <record file>`, on macOS): the record's own check.
     const record_iconv = b.addRunArtifact(encodings);

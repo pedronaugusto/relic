@@ -1,5 +1,5 @@
 //! Written by tools/encodings.zig from glibc 2.44's source, Apple's libiconv
-//! on macOS 27.2, and Git for Windows' ucrt64/bin/libiconv-2.dll (sha256 94ec68fb8d342b6c91b6b48a8d95092819cdcd006a7166e0b68062f946afd08a) of
+//! on macOS 27.2.1, musl's iconv as Zig 0.17.0 ships it, and Git for Windows' ucrt64/bin/libiconv-2.dll (sha256 94ec68fb8d342b6c91b6b48a8d95092819cdcd006a7166e0b68062f946afd08a) of
 //! PortableGit-2.56.0-64-bit.7z.exe (sha256 eceb5e061aa90df2f69ddd3e90f0030e1b8037a7829934bc40e4be1caa1accc1), as recorded on Windows
 //! (designs/relic.md §14). Not to be edited.
 const legacy = @import("../legacy.zig");
