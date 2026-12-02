@@ -331,7 +331,7 @@ test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, 
 test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as git's dumb client asks for them" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const s = try Served.init(gpa, io, .{ .keep_alive = true });
+    const s = try Served.init(gpa, io, .{ .keep_alive = true, .static_backend = true });
     defer s.deinit();
     var source = try testremote.historyRepo(gpa, io, 8);
     defer source.deinit();
