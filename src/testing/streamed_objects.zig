@@ -30,6 +30,12 @@ const clone_mod = @import("../transport/clone.zig");
 const archive_mod = @import("../archive/archive.zig");
 const build_options = @import("build_options");
 
+/// Whether this build runs the blob past 4 GiB (`-Dlarge-objects`, the nightly's own job), read
+/// at run time: every build compiles that test, and only the nightly's runs it. Compiled in
+/// that job alone, it stopped compiling and no other build saw it (push and clone took
+/// `.programs` after both moved it into `.means`).
+var large_objects = build_options.large_objects;
+
 /// How large each big object is: past the threshold and the cap below,
 /// and past what the allocator may hold at once.
 const big_len = 1 << 20;
@@ -492,7 +498,7 @@ fn gitNames(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, dir: Io
 }
 
 test "a blob past 4 GiB, made from a reader and never held, goes through add, commit, push, clone, checkout, archive and fsck in relic and in git" {
-    if (!build_options.large_objects) return error.SkipZigTest;
+    if (!large_objects) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     try testgit.requireGitVersion(gpa, io, 2, 56);
@@ -554,7 +560,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     // relic pushes it to git's receive-pack; git checks it, clones it and
     // checks it out, and archives it as relic does.
     gpa.free(try testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "init", "-q", "--bare", "-b", "main", target }, "", true));
-    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .programs = .{ .environ = &env }, .refspecs = &.{"main"} });
+    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .refspecs = &.{"main"} });
     pushed.deinit();
     var target_dir = try Io.Dir.cwd().openDir(io, target, .{});
     defer target_dir.close(io);
@@ -584,7 +590,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try root.dir.createDirPath(io, "by-relic");
     var by_relic = try root.dir.openDir(io, "by-relic", .{});
     defer by_relic.close(io);
-    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .who = who, .programs = .{ .environ = &env }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options });
+    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options });
     defer cloned.deinit(io);
     const named = try gitNames(gpa, io, &env, by_relic, "big.txt");
     defer gpa.free(named);
