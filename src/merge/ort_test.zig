@@ -92,6 +92,12 @@ const SubOpener = struct {
 
 /// The merge of `ours` into `theirs` both ways, against git's.
 fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8, theirs: []const u8, options: ort.Options) !void {
+    try expectSameMergeOf(gpa, io, repo, ours, theirs, try revParsePair(gpa, io, repo, ours, theirs), options);
+}
+
+/// `expectSameMerge`, with the commits `ours` and `theirs` name already
+/// read from git: a history merged several ways asks once.
+fn expectSameMergeOf(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8, theirs: []const u8, tips: [2]Oid, options: ort.Options) !void {
     var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "-z", "--messages", ours, theirs });
     defer git.deinit(gpa);
     const expected = git.stdout;
@@ -103,7 +109,6 @@ fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8
     var opts = options;
     opts.labels.ours = ours;
     opts.labels.theirs = theirs;
-    const tips = try revParsePair(gpa, io, repo, ours, theirs);
     const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, opts);
     // On a few histories git's merge fails before it writes a tree, and
     // prints none. There the merge has to stop too, on the same checks.
@@ -399,16 +404,34 @@ const Scenario = struct {
         return a.print("{s}/{s}", .{ dir, name });
     }
 
+    /// The files a step picks from: what `git add -A` and `git ls-files`
+    /// list, read from the working tree, every file and symbolic link
+    /// outside `.git` in the index's order (bytewise), for no process
+    /// start. No ignore rule hides one: none is written, and
+    /// `core.excludesFile` is empty. git stages the tree where a step
+    /// reads the index (the mode change) and before each commit.
     fn refresh(s: *Scenario) !void {
         s.files.clearRetainingCapacity();
-        try s.repo.exec(s.io, &.{ "add", "-A" });
-        const listing = try s.repo.run(s.io, &.{ "ls-files", "-z" });
-        defer s.gpa.free(listing);
-        var it = std.mem.splitScalar(u8, listing, 0);
-        while (it.next()) |p| {
-            if (p.len == 0) continue;
-            try s.files.put(s.arena.allocator(), try s.arena.allocator().dupe(u8, p), {});
-        }
+        const a = s.arena.allocator();
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(s.gpa);
+        var walker = try s.repo.dir.walkSelectively(s.gpa);
+        defer walker.deinit();
+        while (try walker.next(s.io)) |entry| switch (entry.kind) {
+            .directory => if (!std.mem.eql(u8, entry.path, ".git")) try walker.enter(s.io, entry),
+            .file, .sym_link => {
+                const path = try a.dupe(u8, entry.path);
+                std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
+                try paths.append(s.gpa, path);
+            },
+            else => {},
+        };
+        std.mem.sort([]const u8, paths.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        for (paths.items) |path| try s.files.put(a, path, {});
     }
 
     fn pick(s: *Scenario) ?[]const u8 {
@@ -490,6 +513,8 @@ const Scenario = struct {
                 6, 7 => try s.write(try s.pathIn(dirs[s.random.uintLessThan(usize, dirs.len)]), try s.text(4 + s.random.uintLessThan(usize, 8))),
                 8 => {
                     if (builtin.target.os.tag == .windows) continue;
+                    // The index this step starts from: the tree staged.
+                    try s.repo.exec(s.io, &.{ "add", "-A" });
                     // A symlink has no executable bit to set.
                     s.repo.report_failures = false;
                     defer s.repo.report_failures = true;
@@ -536,7 +561,9 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
     try s.operate(1 + s.random.uintLessThan(usize, 5));
     try commitAll(io, &repo, "topic");
 
-    expectSameMerge(gpa, io, &repo, "main", "topic", .{}) catch |err| {
+    const tips = try revParsePair(gpa, io, &repo, "main", "topic");
+    const reversed: [2]Oid = .{ tips[1], tips[0] };
+    expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{}) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         {
             const human = try repo.runInput(io, &.{ "merge-tree", "--write-tree", "--messages", "main", "topic" }, "");
@@ -553,7 +580,7 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
         }
         return err;
     };
-    expectSameMerge(gpa, io, &repo, "topic", "main", .{}) catch |err| {
+    expectSameMergeOf(gpa, io, &repo, "topic", "main", reversed, .{}) catch |err| {
         std.debug.print("seed {d} reversed\n", .{seed});
         for ([_][]const u8{ "main~1", "main", "topic" }) |rev| {
             const t = try repo.run(io, &.{ "ls-tree", "-r", rev });
@@ -563,7 +590,7 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
         return err;
     };
     try history.configure(io, &repo, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
-    expectSameMerge(gpa, io, &repo, "main", "topic", .{ .directory_renames = .on }) catch |err| {
+    expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{ .directory_renames = .on }) catch |err| {
         std.debug.print("seed {d}, directory renames on\n", .{seed});
         return err;
     };
@@ -926,17 +953,18 @@ fn runCrissCross(gpa: Allocator, io: Io, seed: u64) !void {
     try s.operate(1 + s.random.uintLessThan(usize, 3));
     try commitAll(io, &repo, "main two");
 
-    expectSameMerge(gpa, io, &repo, "main", "topic", .{}) catch |err| {
+    const tips = try revParsePair(gpa, io, &repo, "main", "topic");
+    expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{}) catch |err| {
         std.debug.print("criss-cross seed {d}\n", .{seed});
         return err;
     };
-    expectSameMerge(gpa, io, &repo, "topic", "main", .{}) catch |err| {
+    expectSameMergeOf(gpa, io, &repo, "topic", "main", .{ tips[1], tips[0] }, .{}) catch |err| {
         std.debug.print("criss-cross seed {d} reversed\n", .{seed});
         return err;
     };
     // At verbosity 5 git keeps the inner merges' messages too.
     try repo.isolated.?.put("GIT_MERGE_VERBOSITY", "5");
-    expectSameMerge(gpa, io, &repo, "main", "topic", .{ .inner_messages = true }) catch |err| {
+    expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{ .inner_messages = true }) catch |err| {
         std.debug.print("criss-cross seed {d} with the inner merges' messages\n", .{seed});
         return err;
     };
@@ -1182,7 +1210,9 @@ fn renderNameStatus(gpa: Allocator, changes: *const diff.Changes) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn expectSameDiff(gpa: Allocator, io: Io, repo: *testgit.Repo, flags: []const []const u8, options: diff.RenameOptions) !void {
+/// `main~1` and `main` diffed by git with `flags` and by this package with
+/// `options`, `trees` theirs as git names them.
+fn expectSameDiff(gpa: Allocator, io: Io, repo: *testgit.Repo, trees: [2]Oid, flags: []const []const u8, options: diff.RenameOptions) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ "diff-tree", "-r", "-z", "--name-status" });
@@ -1195,7 +1225,6 @@ fn expectSameDiff(gpa: Allocator, io: Io, repo: *testgit.Repo, flags: []const []
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    const trees = try revParsePair(gpa, io, repo, "main~1^{tree}", "main^{tree}");
     var changes = try diff.tree(gpa, io, &db, .{ .old = trees[0], .new = trees[1] }, .{ .renames = options });
     defer changes.deinit();
     const got = try renderNameStatus(gpa, &changes);
@@ -1222,10 +1251,11 @@ fn runDiffScenario(gpa: Allocator, io: Io, seed: u64) !void {
     try commitAll(io, &repo, "changes");
 
     errdefer std.debug.print("diff seed {d}\n", .{seed});
-    try expectSameDiff(gpa, io, &repo, &.{"-M"}, .{});
-    try expectSameDiff(gpa, io, &repo, &.{"-M30%"}, .{ .threshold = 30 });
-    try expectSameDiff(gpa, io, &repo, &.{"-C"}, .{ .detect_copies = true });
-    try expectSameDiff(gpa, io, &repo, &.{ "-C", "--find-copies-harder" }, .{ .detect_copies = true, .find_copies_harder = true });
+    const trees = try revParsePair(gpa, io, &repo, "main~1^{tree}", "main^{tree}");
+    try expectSameDiff(gpa, io, &repo, trees, &.{"-M"}, .{});
+    try expectSameDiff(gpa, io, &repo, trees, &.{"-M30%"}, .{ .threshold = 30 });
+    try expectSameDiff(gpa, io, &repo, trees, &.{"-C"}, .{ .detect_copies = true });
+    try expectSameDiff(gpa, io, &repo, trees, &.{ "-C", "--find-copies-harder" }, .{ .detect_copies = true, .find_copies_harder = true });
 }
 
 fn checkDiffScenario(seed: u64) !void {
