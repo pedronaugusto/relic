@@ -137,6 +137,26 @@ pub const Repo = struct {
     /// Windows, and the sweeps that copy a repository with none for each of
     /// their runs ran past the 120 s bound there (push run 44642088256).
     pub fn copyOf(gpa: Allocator, io: Io, source: *const Repo) !Repo {
+        var nested: usize = 0;
+        var repo = try copied(gpa, io, source, &nested);
+        errdefer repo.deinit();
+        try repo.exec(io, &.{ "update-index", "-q", "--unmerged", "--refresh" });
+        if (nested != 0) try repo.exec(io, &.{ "submodule", "foreach", "--quiet", "--recursive", "git update-index -q --unmerged --refresh" });
+        return repo;
+    }
+
+    /// `copyOf` without the refresh: every index's stat data still
+    /// `source`'s files', none of which the copy's match, so git and this
+    /// package alike read each tracked file again. For a caller that sets
+    /// the files' times itself, after which no refresh would hold either.
+    pub fn copyOfUnrefreshed(gpa: Allocator, io: Io, source: *const Repo) !Repo {
+        var nested: usize = 0;
+        return copied(gpa, io, source, &nested);
+    }
+
+    /// `source` copied to the byte with an isolated environment of its
+    /// own, and how many `.git`s below the top it copied.
+    fn copied(gpa: Allocator, io: Io, source: *const Repo, nested: *usize) !Repo {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
         var home = std.testing.tmpDir(.{ .iterate = true });
@@ -145,11 +165,8 @@ pub const Repo = struct {
         defer gpa.free(home_path);
         var isolated = try isolatedEnviron(gpa, home_path);
         errdefer isolated.deinit();
-        const nested = try copyTreeCounting(gpa, io, source.dir, tmp.dir);
-        var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
-        try repo.exec(io, &.{ "update-index", "-q", "--unmerged", "--refresh" });
-        if (nested != 0) try repo.exec(io, &.{ "submodule", "foreach", "--quiet", "--recursive", "git update-index -q --unmerged --refresh" });
-        return repo;
+        nested.* = try copyTreeCounting(gpa, io, source.dir, tmp.dir);
+        return .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
     }
 
     /// `copyOf`, with what reads a file's age reading the copy's as
