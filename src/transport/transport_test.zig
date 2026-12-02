@@ -1494,10 +1494,12 @@ test "requests share one connection and a large upload-pack request is gzipped, 
         for (0..2) |who| {
             // A repository with history of its own, so the negotiation
             // offers enough to pass a kilobyte.
-            var r = try testgit.Repo.init(gpa, io, &.{});
+            var r = try testremote.commitsRepo(gpa, io, 100, 40);
             defer r.deinit();
-            try testremote.addCommits(gpa, io, &r, 100, 40);
-            try r.exec(io, &.{ "remote", "add", "origin", url });
+            try r.configure(io, &.{
+                .{ .set = .{ .name = "remote.origin.url", .value = url } },
+                .{ .set = .{ .name = "remote.origin.fetch", .value = "+refs/heads/*:refs/remotes/origin/*" } },
+            });
             const before = server.connectionCount();
             const log_before = try server.requests(gpa);
             defer gpa.free(log_before);
@@ -2204,6 +2206,26 @@ fn havesHeard(gpa: Allocator, io: Io, trace_path: []const u8) ![]u8 {
 /// A fetch's protocol version and the settings that choose what it offers.
 const Negotiation = struct { version: []const u8, settings: []const [2][]const u8 = &.{} };
 
+/// The history each side of a negotiation starts from: the remote's first
+/// five commits and thirty of its own, `other` twelve below `main`'s tip.
+/// Built by git once for the test process (dates are fixed), copied for each
+/// side of each case.
+var negotiation_history: ?testgit.Repo = null;
+
+fn negotiationHistory(io: Io) !*const testgit.Repo {
+    if (negotiation_history) |*built| return built;
+    // Kept to the run's end, past every test's leak check.
+    const gpa = std.heap.page_allocator;
+    var twin = try testgit.Repo.init(gpa, io, &.{});
+    errdefer twin.deinit();
+    try testremote.addCommits(gpa, io, &twin, 0, 5);
+    try testremote.addCommits(gpa, io, &twin, 100, 20);
+    try twin.exec(io, &.{ "branch", "other", "HEAD~12" });
+    try testremote.addCommits(gpa, io, &twin, 200, 10);
+    negotiation_history = twin;
+    return &negotiation_history.?;
+}
+
 /// Each of `cases` fetched by git and by relic from one remote over ssh, the haves
 /// each offered compared. A fetch is several processes of git's, slow to start on
 /// macOS and Windows, so a test holds a few.
@@ -2230,16 +2252,22 @@ fn expectHavesOffered(cases: []const Negotiation) !void {
         for (0..2) |i| {
             // The same history here in each: the remote's first five
             // commits and thirty of its own, on two branches.
-            var twin = try testgit.Repo.init(gpa, io, &.{});
+            var twin = try testgit.Repo.copyOf(gpa, io, try negotiationHistory(io));
             defer twin.deinit();
-            try testremote.addCommits(gpa, io, &twin, 0, 5);
-            try testremote.addCommits(gpa, io, &twin, 100, 20);
-            try twin.exec(io, &.{ "branch", "other", "HEAD~12" });
-            try testremote.addCommits(gpa, io, &twin, 200, 10);
-            try twin.exec(io, &.{ "remote", "add", "origin", url });
-            try twin.setConfig(io, "core.sshCommand", fake);
-            try twin.setConfig(io, "protocol.version", case.version);
-            for (case.settings) |kv| try twin.setConfig(io, kv[0], kv[1]);
+            // The remote and the settings, as `git remote add` and `git
+            // config` write them, written by this package's writer: the
+            // negotiation is what is compared, and git reads the file as
+            // one it wrote.
+            var edits: std.ArrayList(repo_mod.Repository.ConfigEdit) = .empty;
+            defer edits.deinit(gpa);
+            try edits.appendSlice(gpa, &.{
+                .{ .set = .{ .name = "remote.origin.url", .value = url } },
+                .{ .set = .{ .name = "remote.origin.fetch", .value = "+refs/heads/*:refs/remotes/origin/*" } },
+                .{ .set = .{ .name = "core.sshCommand", .value = fake } },
+                .{ .set = .{ .name = "protocol.version", .value = case.version } },
+            });
+            for (case.settings) |kv| try edits.append(gpa, .{ .set = .{ .name = kv[0], .value = kv[1] } });
+            try twin.configure(io, edits.items);
             const trace = try gpa.print("{s}/haves-{d}-{d}", .{ tools_path, n, i });
             defer gpa.free(trace);
             var env = try testremote.environ(gpa);
