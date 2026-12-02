@@ -232,16 +232,19 @@ pub fn expectSameState(
     // (`branch.head`), git's `rev-parse HEAD` and `symbolic-ref -q HEAD`, in
     // the same process as the status.
     try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "status", "--porcelain=v2", "--branch", "--untracked-files=all" });
-    const stage = try sameOutput(gpa, io, &pair.git, &pair.ours, &.{ "ls-files", "--stage", "-z" });
-    defer gpa.free(stage);
-    try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "ls-files", "--resolve-undo" });
+    // The stages and the resolve-undo records in one process, each record
+    // tagged with what it is (`H`, `M` or `S` a stage's, `U` a resolve-undo
+    // record's), so that neither list can stand for the other.
+    const index = try sameOutput(gpa, io, &pair.git, &pair.ours, &.{ "ls-files", "-t", "--stage", "--resolve-undo", "-z" });
+    defer gpa.free(index);
     try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "log", "--format=%H %P%n%an <%ae> %ad%n%cn <%ce> %cd%n%B", "--date=raw", "-5" });
 
-    // Each path the index names, from the stage both sides agree on: a
+    // Each path the index names, from the stages both sides agree on: a
     // conflicted path once, though the index has a stage of it for each side.
-    var entries = std.mem.splitScalar(u8, stage, 0);
+    var entries = std.mem.splitScalar(u8, index, 0);
     var previous: []const u8 = "";
     while (entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry, "U ")) continue;
         const tab = std.mem.findScalar(u8, entry, '\t') orelse continue;
         const path = entry[tab + 1 ..];
         if (std.mem.eql(u8, path, previous)) continue;
@@ -255,11 +258,14 @@ pub fn expectSameState(
             return err;
         };
     }
+    // A root ref is a file in the files format and a record in a reftable,
+    // where what git reads of each, its name and value, is what both must
+    // agree on: one `for-each-ref` a side.
+    var root_refs: std.ArrayList([]const u8) = .empty;
+    defer root_refs.deinit(gpa);
     for (state) |name| {
-        // A root ref is a file in the files format and a record in a
-        // reftable, and what git reads of it is what both must agree on.
         if (pair.format == .reftable and ref_names.isRootRef(name)) {
-            try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "rev-parse", "--verify", "-q", name });
+            try root_refs.append(gpa, name);
             continue;
         }
         const path = try gpa.print(".git/{s}", .{name});
@@ -273,13 +279,21 @@ pub fn expectSameState(
             return err;
         };
     }
+    if (root_refs.items.len != 0) {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "for-each-ref", "--include-root-refs", "--format=%(refname) %(objectname)" });
+        try argv.appendSlice(gpa, root_refs.items);
+        try expectSameOutput(gpa, io, &pair.git, &pair.ours, argv.items);
+    }
+    if (pair.format == .reftable) {
+        // No file holds a reftable's log; what git reads back of each
+        // entry does: the new name, who, when and why, each entry named by
+        // its ref.
+        try expectSameReflogs(pair, io, logs);
+        return;
+    }
     for (logs) |name| {
-        if (pair.format == .reftable) {
-            // No file holds a reftable's log; what git reads back of each
-            // entry does: the new name, who, when and why.
-            try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "reflog", "show", "--format=%H %gn <%ge> %gd %gs", "--date=raw", name, "--" });
-            continue;
-        }
         const path = try gpa.print(".git/logs/{s}", .{name});
         defer gpa.free(path);
         const left = try readOrMissing(gpa, io, &pair.git, path);
@@ -291,6 +305,25 @@ pub fn expectSameState(
             return err;
         };
     }
+}
+
+/// The reflogs of `logs` as git reads them back from each copy: every log
+/// in one `reflog show` a side, each entry named by its ref (`%gD`). Where
+/// that fails on either side, a log neither has among them, each log alone,
+/// so the others are still compared.
+fn expectSameReflogs(pair: *Pair, io: Io, logs: []const []const u8) !void {
+    if (logs.len == 0) return;
+    const gpa = pair.gpa;
+    const format = "--format=%H %gn <%ge> %gD %gs";
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ "reflog", "show", format, "--date=raw" });
+    try argv.appendSlice(gpa, logs);
+    try argv.append(gpa, "--");
+    const all = try sameOutput(gpa, io, &pair.git, &pair.ours, argv.items);
+    defer gpa.free(all);
+    if (!std.mem.eql(u8, all, "<failed>") or logs.len == 1) return;
+    for (logs) |name| try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "reflog", "show", format, "--date=raw", name, "--" });
 }
 
 //=========================================================================
