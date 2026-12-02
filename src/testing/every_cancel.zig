@@ -100,7 +100,9 @@ const Sweep = struct {
     pub fn setUp(s: *Sweep, fio: *shakedown.FaultIo) !void {
         s.fio = fio;
         if (!s.op.writes()) return;
-        s.copy = try testgit.Repo.copyOf(testing.allocator, testing.io, s.git);
+        // `settle` moves every file's time, so no refresh of the copy's
+        // index would hold: each run reads every tracked file again.
+        s.copy = try testgit.Repo.copyOfUnrefreshed(testing.allocator, testing.io, s.git);
         try settle(testing.io, &s.copy.?);
     }
     pub fn tearDown(s: *Sweep) void {
