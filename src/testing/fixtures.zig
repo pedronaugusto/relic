@@ -359,7 +359,7 @@ test "a version 4 index git wrote is written back byte for byte" {
     const gpa = std.testing.allocator;
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
-    try repo.exec(io, &.{ "config", "index.version", "4" });
+    try repo.setConfig(io, "index.version", "4");
     // feature.manyFiles also turns on index.skipHash, so the two are set
     // apart here and both arms are exercised.
     for (0..30) |i| {
@@ -400,7 +400,7 @@ test "an index written with index.skipHash round trips" {
     // is only a question where git can write them.
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
-    try repo.exec(io, &.{ "config", "index.skipHash", "true" });
+    try repo.setConfig(io, "index.skipHash", "true");
     try repo.writeFile(io, "a.txt", "a\n");
     try repo.exec(io, &.{ "add", "-A" });
 
@@ -417,7 +417,7 @@ test "a split index is read whole and loses no entry" {
     const gpa = std.testing.allocator;
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
-    try repo.exec(io, &.{ "config", "core.splitIndex", "true" });
+    try repo.setConfig(io, "core.splitIndex", "true");
 
     try repo.writeFile(io, "a.txt", "a\n");
     try repo.writeFile(io, "b.txt", "b\n");
@@ -644,7 +644,7 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
     // git reads the index and calls the working tree clean, because the
     // missing file is marked as not wanted there.
     try index.write(io, git_dir, "index", .{});
-    try repo.exec(io, &.{ "config", "core.sparseCheckout", "true" });
+    try repo.setConfig(io, "core.sparseCheckout", "true");
     const status = try repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
     try std.testing.expectEqualStrings("", status);

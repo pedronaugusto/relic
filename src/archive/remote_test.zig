@@ -95,13 +95,13 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     defer git.deinit();
     try fixture(io, &git);
     // filters of its own: two a client may ask for, one it may not
-    try git.exec(io, &.{ "config", "tar.cat.command", "cat" });
-    try git.exec(io, &.{ "config", "tar.cat.remote", "true" });
-    try git.exec(io, &.{ "config", "tar.rev.command", "cat; echo level" });
-    try git.exec(io, &.{ "config", "tar.rev.remote", "true" });
-    try git.exec(io, &.{ "config", "tar.secret.command", "cat" });
-    try git.exec(io, &.{ "config", "tar.fail.command", "cat >/dev/null; exit 3" });
-    try git.exec(io, &.{ "config", "tar.fail.remote", "true" });
+    try git.setConfig(io, "tar.cat.command", "cat");
+    try git.setConfig(io, "tar.cat.remote", "true");
+    try git.setConfig(io, "tar.rev.command", "cat; echo level");
+    try git.setConfig(io, "tar.rev.remote", "true");
+    try git.setConfig(io, "tar.secret.command", "cat");
+    try git.setConfig(io, "tar.fail.command", "cat >/dev/null; exit 3");
+    try git.setConfig(io, "tar.fail.remote", "true");
     const path = try testremote.absolutePath(gpa, io, git.dir);
     defer gpa.free(path);
     // git runs `--exec` through a shell, which reads a backslash.
@@ -177,7 +177,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     }
 
     // A commit no ref names, when the repository allows it.
-    try git.exec(io, &.{ "config", "uploadarchive.allowUnreachable", "true" });
+    try git.setConfig(io, "uploadarchive.allowUnreachable", "true");
     var theirs = try gitArchive(gpa, io, &git, path, null, &.{head});
     defer theirs.deinit(gpa);
     var ours = try gitArchive(gpa, io, &git, path, helper, &.{head});
@@ -216,7 +216,7 @@ test "relic's client takes git's archive, here and from git's upload-archive ove
 
     var here = try testgit.Repo.init(gpa, io, &.{});
     defer here.deinit();
-    try here.exec(io, &.{ "config", "core.sshCommand", fake });
+    try here.setConfig(io, "core.sshCommand", fake);
     var repo = try repo_mod.Repository.open(gpa, io, here.dir, .{});
     defer repo.deinit(io);
 
@@ -273,12 +273,12 @@ test "a cancel that stops a read of git's upload-archive is Canceled, not a prot
     defer env.deinit();
     var here = try testgit.Repo.init(gpa, io, &.{});
     defer here.deinit();
-    try here.exec(io, &.{ "config", "core.sshCommand", fake });
+    try here.setConfig(io, "core.sshCommand", fake);
     // OpenSSH's variant named, so no `-G` probe runs: the probe runs a
     // program to its end, which on Windows reads its pipes on tasks the
     // `Io` below refuses (ConcurrencyUnavailable, push run 44642088256).
     // The reads canceled are the conversation's own.
-    try here.exec(io, &.{ "config", "ssh.variant", "ssh" });
+    try here.setConfig(io, "ssh.variant", "ssh");
     var repo = try repo_mod.Repository.open(gpa, io, here.dir, .{});
     defer repo.deinit(io);
     // Over ssh, so the answer comes through a program's pipe.

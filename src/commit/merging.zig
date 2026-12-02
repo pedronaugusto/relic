@@ -1613,11 +1613,11 @@ test "a merge of the upstream refuses a remote whose fetch refspec git cannot re
     var fixture = try testgit.Repo.init(gpa, io, &.{});
     defer fixture.deinit();
     try fixture.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "a" });
-    try fixture.exec(io, &.{ "config", "remote.origin.url", "/nonexistent" });
+    try fixture.setConfig(io, "remote.origin.url", "/nonexistent");
     // A pattern on one side only: git says "invalid refspec" and stops.
-    try fixture.exec(io, &.{ "config", "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/x" });
-    try fixture.exec(io, &.{ "config", "branch.main.remote", "origin" });
-    try fixture.exec(io, &.{ "config", "branch.main.merge", "refs/heads/main" });
+    try fixture.setConfig(io, "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/x");
+    try fixture.setConfig(io, "branch.main.remote", "origin");
+    try fixture.setConfig(io, "branch.main.merge", "refs/heads/main");
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     var arena: std.heap.ArenaAllocator = .init(gpa);

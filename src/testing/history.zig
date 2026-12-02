@@ -137,15 +137,6 @@ fn built(io: Io, format: testgit.RefFormat, script: *const fn (Io, *testgit.Repo
     return if (fixture.repo) |*r| r else null;
 }
 
-/// Writes `edits` into `r`'s repository configuration with this package's
-/// writer, as `git config` writes them: a fixture's settings, for no process
-/// start. git reads the file it acts on, as it reads one it wrote itself.
-pub fn configure(io: Io, r: *testgit.Repo, edits: []const repo_mod.Repository.ConfigEdit) !void {
-    var opened = try repo_mod.Repository.open(r.gpa, io, r.dir, .{});
-    defer opened.deinit(io);
-    _ = try opened.writeConfig(io, .local, edits, .{});
-}
-
 /// Run `git` and keep going whatever it exits with; what it left is what is
 /// compared.
 pub fn gitMayFail(io: Io, repo: *testgit.Repo, args: []const []const u8) !void {
@@ -380,8 +371,8 @@ test "a conflicted merge stops exactly where git's does" {
             defer pair.deinit();
 
             for ([_][]const u8{ "merge", "diff3", "zdiff3" }) |style| {
-                try configure(io, &pair.git, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
-                try configure(io, &pair.ours, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
+                try pair.git.configure(io, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
+                try pair.ours.configure(io, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
                 try gitMayFail(io, &pair.git, &.{ "merge", "topic" });
                 {
                     var repo = try pair.open(io);
@@ -493,7 +484,7 @@ test "a merge setting git dies on refuses the merge where git's does, and leaves
         try Pair.init(gpa, io, &pair, .files, case.script);
         defer pair.deinit();
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            try r.exec(io, &.{ "config", case.key, case.value });
+            try r.setConfig(io, case.key, case.value);
             if (then_good and !std.mem.eql(u8, case.key, "commit.cleanup")) try r.exec(io, &.{ "config", "--add", good[0], good[1] });
         }
         const branch = if (case.script == cleanScript) "clean" else "topic";
@@ -517,8 +508,8 @@ test "a merge setting git dies on refuses the merge where git's does, and leaves
     try Pair.init(gpa, io, &pair, .files, cleanScript);
     defer pair.deinit();
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-        try configure(io, r, &.{.{ .set = .{ .name = "merge.log", .value = "true" } }});
-        try configure(io, r, &.{.{ .set = .{ .name = "merge.summary", .value = "false" } }});
+        try r.configure(io, &.{.{ .set = .{ .name = "merge.log", .value = "true" } }});
+        try r.configure(io, &.{.{ .set = .{ .name = "merge.summary", .value = "false" } }});
     }
     try pair.git.exec(io, &.{ "merge", "clean" });
     {
@@ -668,7 +659,7 @@ test "a criss-cross merge folds its two bases into one, as git does" {
             try Pair.init(gpa, io, &pair, format, crissCrossScript);
             defer pair.deinit();
 
-            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = "diff3" } }});
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = "diff3" } }});
             try gitMayFail(io, &pair.git, &.{ "merge", "side" });
             {
                 var repo = try pair.open(io);
@@ -1042,8 +1033,8 @@ test "-x and --signoff clean a picked message as commit.cleanup or --cleanup say
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
             try gitMayFail(io, r, &.{ "cherry-pick", "--abort" });
             try r.exec(io, &.{ "reset", "-q", "--hard", "start" });
-            try configure(io, r, &.{.{ .unset = .{ .name = "commit.cleanup" } }});
-            for (setting) |value| try configure(io, r, &.{.{ .add = .{ .name = "commit.cleanup", .value = value } }});
+            try r.configure(io, &.{.{ .unset = .{ .name = "commit.cleanup" } }});
+            for (setting) |value| try r.configure(io, &.{.{ .add = .{ .name = "commit.cleanup", .value = value } }});
         }
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
@@ -1282,9 +1273,9 @@ test "merge.log lists the merged commits as git's fmt-merge-msg does" {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "start" });
                     for ([_][]const u8{ "merge.log", "merge.summary", "merge.branchdesc", "merge.suppressDest", "branch.a.description", "branch.b.description" }) |key| {
-                        try configure(io, r, &.{.{ .unset = .{ .name = key } }});
+                        try r.configure(io, &.{.{ .unset = .{ .name = key } }});
                     }
-                    for (case.settings) |setting| try configure(io, r, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
+                    for (case.settings) |setting| try r.configure(io, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
                 }
                 var argv: std.ArrayList([]const u8) = .empty;
                 defer argv.deinit(gpa);
@@ -1319,7 +1310,7 @@ fn expectMergesRefused(cases: []const DyingSetting) !void {
         try Pair.init(gpa, io, &pair, .files, shortlogScript);
         defer pair.deinit();
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            for (case.settings) |setting| try configure(io, r, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
+            for (case.settings) |setting| try r.configure(io, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
             if (case.bare) |name| {
                 const section: []const u8 = if (std.mem.eql(u8, name, "description")) "[branch \"a\"]" else "[merge]";
                 const config_text = try r.readFile(io, ".git/config");
@@ -1419,7 +1410,7 @@ test "a cherry-pick and a rebase refuse what git's sequencer dies on as it begin
         try Pair.init(gpa, io, &pair, .files, divergedScript);
         defer pair.deinit();
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            for (case.settings) |setting| try configure(io, r, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
+            for (case.settings) |setting| try r.configure(io, &.{.{ .add = .{ .name = setting[0], .value = setting[1] } }});
             if (at >= cases.len) {
                 const config_path = try r.dir.realPathFileAlloc(io, ".git/config", gpa);
                 defer gpa.free(config_path);
@@ -1539,7 +1530,7 @@ test "an octopus stops at its last head's conflict as git's does, and each side 
             for ([_][]const u8{ "merge", "diff3" }, [_]bool{ false, true }) |style, swap| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "start" });
-                    try configure(io, r, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
+                    try r.configure(io, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
                 }
                 const names: []const []const u8 = &.{ "b3", "b1", "b4", "b2" };
                 try gitMayFail(io, &pair.git, &(.{"merge"} ++ .{ "b3", "b1", "b4", "b2" }));
@@ -2022,8 +2013,8 @@ test "a rebase cleans picked messages as commit.cleanup says, --signoff followin
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
             try gitMayFail(io, r, &.{ "rebase", "--abort" });
             try r.exec(io, &.{ "checkout", "-q", "-B", "side", "side0" });
-            try configure(io, r, &.{.{ .unset = .{ .name = "commit.cleanup" } }});
-            for (setting) |value| try configure(io, r, &.{.{ .add = .{ .name = "commit.cleanup", .value = value } }});
+            try r.configure(io, &.{.{ .unset = .{ .name = "commit.cleanup" } }});
+            for (setting) |value| try r.configure(io, &.{.{ .add = .{ .name = "commit.cleanup", .value = value } }});
         }
         try gitMayFail(io, &pair.git, if (signoff) &.{ "rebase", "--signoff", "main" } else &.{ "rebase", "main" });
         {
@@ -2486,7 +2477,7 @@ test "with renames off the same merge conflicts as git's does" {
             try Pair.init(gpa, io, &pair, format, renameScript);
             defer pair.deinit();
 
-            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "merge.renames", .value = "false" } }});
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "merge.renames", .value = "false" } }});
             try gitMayFail(io, &pair.git, &.{ "merge", "topic" });
             {
                 var repo = try pair.open(io);
@@ -2700,7 +2691,7 @@ test "a criss-cross merge whose bases conflict leaves git's nested markers" {
             defer pair.deinit();
 
             for ([_][]const u8{ "merge", "diff3" }) |style| {
-                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "merge.conflictStyle", .value = style } }});
                 try gitMayFail(io, &pair.git, &.{ "merge", "topic" });
                 {
                     var repo = try pair.open(io);
@@ -2758,7 +2749,7 @@ test "cherry-picks and a rebase follow a moved directory as git's do" {
 
             // Rebased the other way, the moved directory takes topic's commits.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "merge.directoryRenames", .value = "true" } }});
                 try r.exec(io, &.{ "checkout", "-q", "topic" });
             }
             try gitMayFail(io, &pair.git, &.{ "rebase", "main" });
@@ -2932,7 +2923,7 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
                 try r.exec(io, &.{ "tag", "before" });
             }
 
@@ -2968,7 +2959,7 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
             for ([_]bool{ false, true }) |autoupdate| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
-                    try configure(io, r, &.{.{ .set = .{ .name = "rerere.autoUpdate", .value = if (autoupdate) "true" else "false" } }});
+                    try r.configure(io, &.{.{ .set = .{ .name = "rerere.autoUpdate", .value = if (autoupdate) "true" else "false" } }});
                 }
                 try gitMayFail(io, &pair.git, &.{ "merge", "topic" });
                 {
@@ -2996,7 +2987,7 @@ test "rerere records a cherry-pick's and a rebase's resolutions and replays them
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
                 try r.exec(io, &.{ "tag", "before" });
             }
             const conflicting = try oidOf(gpa, io, &pair.ours, "topic~1");
@@ -3043,7 +3034,7 @@ test "rerere records a cherry-pick's and a rebase's resolutions and replays them
             // A rebase of topic meets the same conflict, and the resolution is
             // replayed and, with autoupdate, staged.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.autoUpdate", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.autoUpdate", .value = "true" } }});
                 try r.exec(io, &.{ "checkout", "-q", "topic" });
             }
             try gitMayFail(io, &pair.git, &.{ "rebase", "main" });
@@ -3117,7 +3108,7 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
                 for (variant.words) |word| try args.appendSlice(gpa, &.{ "-X", word });
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     if (variant.config) |value| {
-                        try configure(io, r, &.{.{ .set = .{ .name = "diff.algorithm", .value = value } }});
+                        try r.configure(io, &.{.{ .set = .{ .name = "diff.algorithm", .value = value } }});
                     } else try gitMayFail(io, r, &.{ "config", "--unset", "diff.algorithm" });
                 }
 
@@ -3258,7 +3249,7 @@ test "rerere's status, remaining, diff, forget and gc answer as git's do" {
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
                 try r.exec(io, &.{ "tag", "before" });
                 try gitMayFail(io, r, &.{ "merge", "topic" });
             }
@@ -3326,8 +3317,8 @@ test "rerere's status, remaining, diff, forget and gc answer as git's do" {
             // A resolution a day in the future is already too old; a conflict
             // never resolved is kept for ever.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "gc.rerereResolved", .value = "-1" } }});
-                try configure(io, r, &.{.{ .set = .{ .name = "gc.rerereUnresolved", .value = "never" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "gc.rerereResolved", .value = "-1" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "gc.rerereUnresolved", .value = "never" } }});
             }
             try pair.git.exec(io, &.{ "rerere", "gc" });
             {
@@ -3344,7 +3335,7 @@ test "rerere's status, remaining, diff, forget and gc answer as git's do" {
                 try gitMayFail(io, r, &.{ "merge", "topic" });
             }
             for ([_][]const u8{ "never", "-1" }) |age| {
-                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "gc.rerereUnresolved", .value = age } }});
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "gc.rerereUnresolved", .value = age } }});
                 try pair.git.exec(io, &.{ "rerere", "gc" });
                 {
                     var repo = try pair.open(io);
@@ -3366,7 +3357,7 @@ test "rerere refuses a forged MERGE_RR and variant, and a replay keeps its resol
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
                 try r.exec(io, &.{ "tag", "before" });
                 try gitMayFail(io, r, &.{ "merge", "topic" });
             }
@@ -3460,7 +3451,7 @@ test "an aborted, skipped or quit pick, merge or rebase leaves rerere's records 
             try Pair.init(gpa, io, &pair, format, divergedScript);
             defer pair.deinit();
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
                 try r.exec(io, &.{ "tag", "before" });
             }
             const commits = [_]Oid{ try oidOf(gpa, io, &pair.ours, "topic~1"), try oidOf(gpa, io, &pair.ours, "topic") };
@@ -3614,7 +3605,7 @@ test "a merge renormalizes when asked and writes its files through their attribu
             }) |variant| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     if (variant.config) |value| {
-                        try configure(io, r, &.{.{ .set = .{ .name = "merge.renormalize", .value = value } }});
+                        try r.configure(io, &.{.{ .set = .{ .name = "merge.renormalize", .value = value } }});
                     } else try gitMayFail(io, r, &.{ "config", "--unset", "merge.renormalize" });
                 }
                 var args: std.ArrayList([]const u8) = .empty;
@@ -4050,9 +4041,9 @@ fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, 
             defer gpa.free(allowed_path);
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = allowed_path, .data = allowed });
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-                try configure(io, r, &.{.{ .set = .{ .name = "gpg.format", .value = "ssh" } }});
-                try configure(io, r, &.{.{ .set = .{ .name = "user.signingKey", .value = key } }});
-                try configure(io, r, &.{.{ .set = .{ .name = "gpg.ssh.allowedSignersFile", .value = allowed_path } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "gpg.format", .value = "ssh" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "user.signingKey", .value = key } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "gpg.ssh.allowedSignersFile", .value = allowed_path } }});
             }
         },
         .openpgp => {
@@ -4065,7 +4056,7 @@ fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, 
         },
         .x509 => unreachable,
     }
-    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "true" } }});
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "true" } }});
     return true;
 }
 
@@ -4203,7 +4194,7 @@ fn signedStoppedPick(pair: *Pair, io: Io, programs: program.Programs) !void {
         var repo = try pair.open(io);
         defer repo.deinit(io);
         const commits = [_]Oid{ try oidOf(gpa, io, &pair.ours, "topic~1"), try oidOf(gpa, io, &pair.ours, "topic") };
-        try configure(io, &pair.ours, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "false" } }});
+        try pair.ours.configure(io, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "false" } }});
         var outcome = try sequencer.pick(gpa, io, &repo, &commits, .{ .who = who, .signing = .{ .sign = .always, .programs = programs } });
         defer outcome.deinit();
     }
@@ -4230,7 +4221,7 @@ fn signedStoppedPick(pair: *Pair, io: Io, programs: program.Programs) !void {
 fn unsignedPick(pair: *Pair, io: Io, programs: program.Programs) !void {
     const gpa = pair.gpa;
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-        try configure(io, r, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "true" } }});
+        try r.configure(io, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "true" } }});
         try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
     }
     {
@@ -4353,7 +4344,7 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
             for (cases) |case| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
-                    if (case.config.len != 0) try r.exec(io, &.{ "config", case.config[0], case.config[1] }) else try gitMayFail(io, r, &.{ "config", "--unset", "gpg.minTrustLevel" });
+                    if (case.config.len != 0) try r.setConfig(io, case.config[0], case.config[1]) else try gitMayFail(io, r, &.{ "config", "--unset", "gpg.minTrustLevel" });
                 }
                 try gitMayFail(io, &pair.git, &.{ "merge", "--verify-signatures", "--no-edit", case.name });
                 {
@@ -4377,7 +4368,7 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
 
             // By `merge.verifySignatures`, and not asked of a commit already
             // merged.
-            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "merge.verifySignatures", .value = "true" } }});
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "merge.verifySignatures", .value = "true" } }});
             try pair.git.exec(io, &.{ "merge", "clean" });
             {
                 var repo = try pair.open(io);
@@ -4417,7 +4408,7 @@ test "merge.default decides a path the attributes say nothing about, as git's do
             for ([_][]const u8{ "union", "binary", "text" }) |driver| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
-                    try configure(io, r, &.{.{ .set = .{ .name = "merge.default", .value = driver } }});
+                    try r.configure(io, &.{.{ .set = .{ .name = "merge.default", .value = driver } }});
                 }
                 try gitMayFail(io, &pair.git, &.{ "merge", "--no-edit", "topic" });
                 {
@@ -4448,15 +4439,15 @@ test "a merge with no commit named merges the branch's upstream, as git merge do
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                 try r.exec(io, &.{ "tag", "before" });
                 try r.exec(io, &.{ "update-ref", "refs/remotes/origin/clean", "clean" });
-                try configure(io, r, &.{.{ .set = .{ .name = "remote.origin.url", .value = "/nonexistent" } }});
-                try configure(io, r, &.{.{ .set = .{ .name = "remote.origin.fetch", .value = "+refs/heads/*:refs/remotes/origin/*" } }});
-                try configure(io, r, &.{.{ .set = .{ .name = "branch.main.merge", .value = "refs/heads/clean" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "remote.origin.url", .value = "/nonexistent" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "remote.origin.fetch", .value = "+refs/heads/*:refs/remotes/origin/*" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "branch.main.merge", .value = "refs/heads/clean" } }});
             }
             // Through a remote's tracking ref, and from the repository itself.
             for ([_][]const u8{ "origin", "." }) |remote| {
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
-                    try configure(io, r, &.{.{ .set = .{ .name = "branch.main.remote", .value = remote } }});
+                    try r.configure(io, &.{.{ .set = .{ .name = "branch.main.remote", .value = remote } }});
                 }
                 try pair.git.exec(io, &.{ "merge", "--no-edit" });
                 {
@@ -4472,7 +4463,7 @@ test "a merge with no commit named merges the branch's upstream, as git merge do
             }
             // No upstream, or asked not to use it: the two refusals git makes.
             {
-                try configure(io, &pair.ours, &.{.{ .set = .{ .name = "merge.defaultToUpstream", .value = "false" } }});
+                try pair.ours.configure(io, &.{.{ .set = .{ .name = "merge.defaultToUpstream", .value = "false" } }});
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -4546,7 +4537,7 @@ fn renormalizeWithMergedAttributes(script: *const fn (Io, *testgit.Repo) anyerro
     try Pair.init(gpa, io, &pair, .files, script);
     defer pair.deinit();
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-        if (eol) |value| try configure(io, r, &.{.{ .set = .{ .name = "core.eol", .value = value } }});
+        if (eol) |value| try r.configure(io, &.{.{ .set = .{ .name = "core.eol", .value = value } }});
         try r.exec(io, &.{ "tag", "before" });
     }
     for ([_][]const []const u8{ &.{}, &.{"renormalize"} }) |words| {
@@ -4765,9 +4756,9 @@ test "notes follow rewritten commits as notes.rewriteRef says: a rebase with its
                 try r.exec(io, &.{ "notes", "add", "-m", "on the squash", "side" });
                 try r.exec(io, &.{ "notes", "--ref=other", "add", "-m", "other on third", "side~2" });
                 try r.exec(io, &.{ "notes", "--ref=left", "add", "-m", "never copied", "side~2" });
-                try configure(io, r, &.{.{ .set = .{ .name = "notes.rewriteRef", .value = "refs/notes/c*" } }});
-                try configure(io, r, &.{.{ .add = .{ .name = "notes.rewriteRef", .value = "refs/notes/other" } }});
-                try configure(io, r, &.{.{ .add = .{ .name = "notes.rewriteRef", .value = "refs/heads/side" } }});
+                try r.configure(io, &.{.{ .set = .{ .name = "notes.rewriteRef", .value = "refs/notes/c*" } }});
+                try r.configure(io, &.{.{ .add = .{ .name = "notes.rewriteRef", .value = "refs/notes/other" } }});
+                try r.configure(io, &.{.{ .add = .{ .name = "notes.rewriteRef", .value = "refs/heads/side" } }});
             }
             const notes_refs = [_][]const u8{ "refs/notes/commits", "refs/notes/other", "refs/notes/left", "HEAD" };
 
@@ -4788,7 +4779,7 @@ test "notes follow rewritten commits as notes.rewriteRef says: a rebase with its
 
             // An amend, then one `notes.rewrite.amend` keeps the notes from.
             for ([_]bool{ true, false }) |follow| {
-                if (!follow) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try configure(io, r, &.{.{ .set = .{ .name = "notes.rewrite.amend", .value = "false" } }});
+                if (!follow) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "notes.rewrite.amend", .value = "false" } }});
                 const text = if (follow) "third, amended" else "third, again";
                 try pair.git.exec(io, &.{ "commit", "-q", "--amend", "-m", text });
                 var repo = try pair.open(io);

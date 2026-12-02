@@ -63,7 +63,7 @@ fn mergeCommit(io: Io, repo: *testgit.Repo, ref: []const u8, parents: []const []
 fn setup(io: Io, repo: *testgit.Repo) !void {
     const command = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "upper-file");
     defer repo.gpa.free(command);
-    try repo.exec(io, &.{ "config", "diff.up.textconv", command });
+    try repo.setConfig(io, "diff.up.textconv", command);
     try repo.writeFile(io, ".gitattributes", "*.up diff=up\n*.raw -diff\n");
     try repo.writeFile(io, "both.txt", ten);
     try repo.writeFile(io, "ours.txt", "a\nb\nc\n");

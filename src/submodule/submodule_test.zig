@@ -530,12 +530,12 @@ test "the superproject's status reports each submodule state as git status --por
     try lib.writeFile(io, "l.txt", "changed\n");
     try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
     for ([_][]const u8{ "all", "dirty", "untracked", "none" }) |value| {
-        try f.super.exec(io, &.{ "config", "submodule.vendor/lib.ignore", value });
+        try f.super.setConfig(io, "submodule.vendor/lib.ignore", value);
         try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
     }
     try f.super.exec(io, &.{ "config", "--unset", "submodule.vendor/lib.ignore" });
     // From .gitmodules, and from diff.ignoreSubmodules, which the file beats.
-    try f.super.exec(io, &.{ "config", "diff.ignoreSubmodules", "dirty" });
+    try f.super.setConfig(io, "diff.ignoreSubmodules", "dirty");
     try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
     try f.super.exec(io, &.{ "config", "-f", ".gitmodules", "submodule.vendor/lib.ignore", "untracked" });
     try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
@@ -544,7 +544,7 @@ test "the superproject's status reports each submodule state as git status --por
 
     // A staged gitlink change shows whatever the setting says.
     try f.super.exec(io, &.{ "add", "vendor/lib" });
-    try f.super.exec(io, &.{ "config", "submodule.vendor/lib.ignore", "all" });
+    try f.super.setConfig(io, "submodule.vendor/lib.ignore", "all");
     try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
     try f.super.exec(io, &.{ "config", "--unset", "submodule.vendor/lib.ignore" });
     try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
@@ -971,13 +971,13 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     try testing.expectEqualStrings("", lib_status);
 
     // merge and rebase are named, not run, without their options.
-    try c.git.exec(io, &.{ "config", "submodule.vendor/lib.update", "rebase" });
+    try c.git.setConfig(io, "submodule.vendor/lib.update", "rebase");
     try reopen(gpa, io, &repo, c.git.dir);
     try lib.exec(io, &.{ "checkout", "-q", "moved" });
     try testing.expectError(error.UnsupportedUpdate, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
     try testing.expectEqualStrings("rebase", refusal.setting());
     // none skips it.
-    try c.git.exec(io, &.{ "config", "submodule.vendor/lib.update", "none" });
+    try c.git.setConfig(io, "submodule.vendor/lib.update", "none");
     try reopen(gpa, io, &repo, c.git.dir);
     try testing.expectEqual(@as(u32, 1), (try submodule.update(gpa, io, &repo, .{})).skipped);
 
@@ -1007,7 +1007,7 @@ test "a !command update runs only with the permission to run programs" {
     defer gpa.free(command);
     const update = try gpa.print("!{s}", .{command});
     defer gpa.free(update);
-    try c.git.exec(io, &.{ "config", "submodule.vendor/lib.update", update });
+    try c.git.setConfig(io, "submodule.vendor/lib.update", update);
     try reopen(gpa, io, &repo, c.git.dir);
     // Without the permission, a named refusal carrying the setting.
     var refusal: submodule.Refusal = .{};
@@ -1413,7 +1413,7 @@ fn pathConfigFixture(gpa: Allocator, io: Io, absorbed: bool) !testgit.Repo {
 }
 
 fn enablePathConfig(io: Io, repo: *testgit.Repo) !void {
-    try repo.exec(io, &.{ "config", "core.repositoryformatversion", "1" });
+    try repo.setConfig(io, "core.repositoryformatversion", "1");
     try repo.exec(io, &.{ "config", "extensions.submodulePathConfig", "true" });
 }
 

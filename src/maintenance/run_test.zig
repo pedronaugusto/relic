@@ -113,11 +113,18 @@ fn compare(format: testgit.RefFormat, cases: []const Case) !void {
         defer theirs.deinit();
         var ours = try testgit.Repo.copyOfDated(gpa, io, &built);
         defer ours.deinit();
+        // The settings, as `git config` writes them, by relic's writer:
+        // what each maintenance reads, written for no process start.
+        var expire: [32]u8 = undefined;
+        var edits: std.ArrayList(repo_mod.Repository.ConfigEdit) = .empty;
+        defer edits.deinit(gpa);
+        try edits.appendSlice(gpa, &.{
+            .{ .set = .{ .name = "gc.pruneExpire", .value = try std.mem.print(&expire, "@{d}", .{now - 14 * day}) } },
+            .{ .set = .{ .name = "gc.autoDetach", .value = "false" } },
+        });
+        for (case.config) |kv| try edits.append(gpa, .{ .set = .{ .name = kv[0], .value = kv[1] } });
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
-            var expire: [32]u8 = undefined;
-            try r.exec(io, &.{ "config", "gc.pruneExpire", try std.mem.print(&expire, "@{d}", .{now - 14 * day}) });
-            try r.exec(io, &.{ "config", "gc.autoDetach", "false" });
-            for (case.config) |kv| try r.exec(io, &.{ "config", kv[0], kv[1] });
+            try r.configure(io, edits.items);
             try looseIn17(r, case.loose_in_17, now);
             try recordConflicts(r, case.rerere_ages, now);
         }
@@ -268,12 +275,12 @@ test "the tasks a run takes, as git's initialize_task_config chooses them" {
     for (cases) |case| {
         var unset = try git.capture(io, &.{ "config", "--unset-all", "maintenance.strategy" });
         unset.deinit(gpa);
-        if (case.config) |kv| try git.exec(io, &.{ "config", kv[0], kv[1] });
+        if (case.config) |kv| try git.setConfig(io, kv[0], kv[1]);
         _ = try native.refreshConfig(io, .{});
         const selection = try run_mod.selectTasks(&native, &.{}, case.schedule);
         try std.testing.expectEqualSlices(run_mod.Task, case.tasks, selection.slice());
     }
-    try git.exec(io, &.{ "config", "maintenance.strategy", "nightly" });
+    try git.setConfig(io, "maintenance.strategy", "nightly");
     _ = try native.refreshConfig(io, .{});
     try std.testing.expectError(error.UnknownMaintenanceStrategy, run_mod.selectTasks(&native, &.{}, null));
     try std.testing.expectError(error.TaskSelectedTwice, run_mod.selectTasks(&native, &.{ .gc, .gc }, null));
@@ -423,7 +430,7 @@ test "the prefetch task fetches each remote into refs/prefetch/ as git's" {
         r.* = try testgit.Repo.init(gpa, io, &.{});
         try r.exec(io, &.{ "remote", "add", "origin", source_path });
         try r.exec(io, &.{ "remote", "add", "skipped", source_path });
-        try r.exec(io, &.{ "config", "remote.skipped.skipDefaultUpdate", "true" });
+        try r.setConfig(io, "remote.skipped.skipDefaultUpdate", "true");
         try r.exec(io, &.{ "fetch", "-q", "origin" });
     }
     defer for (&repos) |*r| r.deinit();
@@ -505,7 +512,7 @@ test "the commit-graph task writes the changed-path filters git's does: changedP
                 var text: [32]u8 = undefined;
                 try shared.commitAt(r, testgit.fixture_date + @as(i64, @intCast(i)) * 60, try std.mem.print(&text, "version {d}\n", .{i}));
             }
-            for (case.config) |kv| try r.exec(io, &.{ "config", kv[0], kv[1] });
+            for (case.config) |kv| try r.configure(io, &.{.{ .set = .{ .name = kv[0], .value = kv[1] } }});
         }
         defer for (&repos) |*r| r.deinit();
         try repos[0].exec(io, &.{ "maintenance", "run", "--quiet", "--task=commit-graph" });

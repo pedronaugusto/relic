@@ -127,7 +127,7 @@ test "follow shows the commits git log --follow shows, through renames, a direct
     try Pair.init(gpa, io, &pair, .files, script);
     defer pair.deinit();
     for ([_]?[]const u8{ null, "copies", "false" }) |setting| {
-        if (setting) |value| try pair.git.exec(io, &.{ "config", "diff.renames", value });
+        if (setting) |value| try pair.git.setConfig(io, "diff.renames", value);
         for ([_][]const u8{ "copy.txt", "dir/third.txt", "other", "first.txt", "a-twin.txt" }) |path| {
             const raw = try pair.git.run(io, &.{ "log", "--follow", "--format=%x00%H", "--name-status", "--", path });
             defer gpa.free(raw);

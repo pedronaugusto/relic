@@ -2397,8 +2397,8 @@ const Twins = struct {
         errdefer by_relic.deinit();
         for ([_]*testgit.Repo{ &by_git, &by_relic }) |twin| {
             try twin.exec(io, &.{ "remote", "add", "origin", source_path });
-            try twin.exec(io, &.{ "config", "branch.main.remote", "origin" });
-            try twin.exec(io, &.{ "config", "branch.main.merge", "refs/heads/main" });
+            try twin.setConfig(io, "branch.main.remote", "origin");
+            try twin.setConfig(io, "branch.main.merge", "refs/heads/main");
         }
         return .{ .source = source, .source_path = source_path, .by_git = by_git, .by_relic = by_relic };
     }
@@ -2573,7 +2573,7 @@ test "git 2.56, followRemoteHEAD and fetch.followRemoteHEAD do with refs/remotes
             } else try twin.exec(io, &.{ "update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD" });
             for (case.config) |setting| {
                 const eq = std.mem.findScalar(u8, setting, '=').?;
-                try twin.exec(io, &.{ "config", setting[0..eq], setting[eq + 1 ..] });
+                try twin.setConfig(io, setting[0..eq], setting[eq + 1 ..]);
             }
         }
         const printed = try twins.by_git.run(io, &.{ "fetch", "origin" });
@@ -2656,7 +2656,7 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
     var twins = try Twins.init(gpa, io, 3);
     defer twins.deinit(gpa);
     for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
-        try twin.exec(io, &.{ "config", "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*" });
+        try twin.setConfig(io, "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*");
     }
     var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
     defer first.deinit();
@@ -2722,7 +2722,7 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     try twins.source.writeFile(io, ".gitmodules", "[submodule \"a\"]\n\tpath = a\n\turl = -u/x\n");
     try twins.source.exec(io, &.{ "add", ".gitmodules" });
     try twins.source.exec(io, &.{ "commit", "-q", "-m", "modules" });
-    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.exec(io, &.{ "config", "fetch.fsckObjects", "true" });
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.setConfig(io, "fetch.fsckObjects", "true");
 
     twins.by_git.report_failures = false;
     try testing.expectError(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin" }));
@@ -2733,7 +2733,7 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     }
 
     // Lowered to a warning, it comes in for both, and is said.
-    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.exec(io, &.{ "config", "fetch.fsck.gitmodulesUrl", "warn" });
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.setConfig(io, "fetch.fsck.gitmodulesUrl", "warn");
     // (`git fsck` reads `fsck.*`, not `fetch.fsck.*`, so the twins are
     // compared by their refs alone.)
     try twins.by_git.exec(io, &.{ "fetch", "origin" });

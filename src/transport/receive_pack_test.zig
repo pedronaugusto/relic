@@ -394,8 +394,8 @@ const Pair = struct {
             defer p.gpa.free(line);
             try Io.Dir.cwd().writeFile(p.io, .{ .sub_path = allowed, .data = line });
         }
-        try p.source.exec(p.io, &.{ "config", "gpg.format", "ssh" });
-        try p.source.exec(p.io, &.{ "config", "user.signingKey", key });
+        try p.source.setConfig(p.io, "gpg.format", "ssh");
+        try p.source.setConfig(p.io, "user.signingKey", key);
         try p.gitBoth(&.{ "config", "gpg.ssh.allowedSignersFile", allowed });
         return true;
     }

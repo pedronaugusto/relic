@@ -51,7 +51,7 @@ test "a submodule's change is git diff --submodule's: its log, or its own diff, 
         .{ .format = .diff, .by_config = true },
     };
     for (modes) |mode| {
-        if (mode.by_config) try git.exec(io, &.{ "config", "diff.submodule", @tagName(mode.format) });
+        if (mode.by_config) try git.setConfig(io, "diff.submodule", @tagName(mode.format));
         defer if (mode.by_config) git.exec(io, &.{ "config", "--unset", "diff.submodule" }) catch {};
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);

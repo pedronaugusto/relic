@@ -343,8 +343,8 @@ fn buildFixture(io: Io, git: *testgit.Repo, env: *std.process.Environ.Map) !void
     try git.exec(io, &.{ "commit", "-q", "-m", "Main moves on" });
     try git.exec(io, &.{ "notes", "add", "-m", "a note", "HEAD" });
 
-    try git.exec(io, &.{ "config", "remote.origin.url", "https://example.com/repo.git" });
-    try git.exec(io, &.{ "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*" });
+    try git.setConfig(io, "remote.origin.url", "https://example.com/repo.git");
+    try git.setConfig(io, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
     try git.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
     try git.exec(io, &.{ "update-ref", "refs/remotes/origin/feature", "feature~1" });
     try git.exec(io, &.{ "update-ref", "refs/remotes/origin/old", "feature" });
@@ -357,7 +357,7 @@ fn buildFixture(io: Io, git: *testgit.Repo, env: *std.process.Environ.Map) !void
         .{ "branch.fix/one.remote", "origin" },         .{ "branch.fix/one.merge", "refs/heads/gone" },
         .{ "branch.local.remote", "." },                .{ "branch.local.merge", "refs/heads/main" },
         .{ "branch.caf\xc3\xa9.pushRemote", "origin" },
-    }) |pair| try git.exec(io, &.{ "config", pair[0], pair[1] });
+    }) |pair| try git.setConfig(io, pair[0], pair[1]);
     try git.exec(io, &.{ "pack-refs", "--all" });
     // a loose ref over a packed one, and one only loose
     try step(env, &date, 60);
@@ -485,17 +485,17 @@ test "sort keys, version sort and versionsort.suffix order refs as git orders th
     }) |args| try compareWith(gpa, io, git, .for_each_ref, args, format);
     try compare(gpa, io, git, .for_each_ref, &.{ "--sort=contents:size", format });
     try compare(gpa, io, git, .for_each_ref, &.{ "--no-sort", format });
-    try git.exec(io, &.{ "config", "versionsort.suffix", "-rc" });
+    try git.setConfig(io, "versionsort.suffix", "-rc");
     try compare(gpa, io, git, .tag, &.{"--sort=version:refname"});
     try compare(gpa, io, git, .tag, &.{"--sort=-version:refname"});
     try git.exec(io, &.{ "config", "--unset", "versionsort.suffix" });
-    try git.exec(io, &.{ "config", "versionsort.prereleaseSuffix", "-rc2" });
+    try git.setConfig(io, "versionsort.prereleaseSuffix", "-rc2");
     try git.exec(io, &.{ "config", "--add", "versionsort.prereleaseSuffix", "-rc1" });
     try compare(gpa, io, git, .tag, &.{"--sort=v:refname"});
-    try git.exec(io, &.{ "config", "tag.sort", "-version:refname" });
+    try git.setConfig(io, "tag.sort", "-version:refname");
     try compare(gpa, io, git, .tag, &.{});
     try compare(gpa, io, git, .tag, &.{"--sort=refname"});
-    try git.exec(io, &.{ "config", "branch.sort", "-committerdate" });
+    try git.setConfig(io, "branch.sort", "-committerdate");
     try compare(gpa, io, git, .branch, &.{"-a"});
 }
 
@@ -617,11 +617,11 @@ test "colour comes out as git's for-each-ref, branch and tag write it: %(color:.
         try compare(gpa, io, git, .branch, args);
     }
     // `color.ui` reaches tag and branch, not for-each-ref
-    try git.exec(io, &.{ "config", "color.ui", "always" });
+    try git.setConfig(io, "color.ui", "always");
     try compare(gpa, io, git, .for_each_ref, &.{formats[0]});
     try compare(gpa, io, git, .tag, &.{formats[0]});
     try compare(gpa, io, git, .branch, &.{ "-a", "-vv" });
-    try git.exec(io, &.{ "config", "color.branch", "never" });
+    try git.setConfig(io, "color.branch", "never");
     try compare(gpa, io, git, .branch, &.{ "-a", "-v" });
     try git.exec(io, &.{ "config", "--unset", "color.branch" });
     for ([_][2][]const u8{
@@ -632,7 +632,7 @@ test "colour comes out as git's for-each-ref, branch and tag write it: %(color:.
         .{ "color.branch.worktree", "bold" },
         .{ "color.branch.reset", "reverse" },
         .{ "color.branch.plain", "red" },
-    }) |setting| try git.exec(io, &.{ "config", setting[0], setting[1] });
+    }) |setting| try git.setConfig(io, setting[0], setting[1]);
     inline for (.{ &.{}, &.{"-a"}, &.{"-vv"}, &.{ "-a", "-v" } }) |args| try compare(gpa, io, git, .branch, args);
 
     // a colour that does not parse is refused even where none is written

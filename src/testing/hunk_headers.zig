@@ -43,10 +43,10 @@ const swift = "@MainActor public final class Box<T> {\n    @inlinable func value
 fn setup(io: Io, repo: *testgit.Repo) anyerror!void {
     const command = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "upper-file");
     defer repo.gpa.free(command);
-    try repo.exec(io, &.{ "config", "diff.sections.xfuncname", "!^SECTION skip\n^SECTION (.*)" });
-    try repo.exec(io, &.{ "config", "diff.chapters.funcname", "^chapter \\([a-z]*\\)" });
-    try repo.exec(io, &.{ "config", "diff.upfn.textconv", command });
-    try repo.exec(io, &.{ "config", "diff.upfn.xfuncname", "^SECTION (.*)" });
+    try repo.setConfig(io, "diff.sections.xfuncname", "!^SECTION skip\n^SECTION (.*)");
+    try repo.setConfig(io, "diff.chapters.funcname", "^chapter \\([a-z]*\\)");
+    try repo.setConfig(io, "diff.upfn.textconv", command);
+    try repo.setConfig(io, "diff.upfn.xfuncname", "^SECTION (.*)");
     try repo.writeFile(io, ".gitattributes", "*.py diff=python\n*.cfg diff=sections\n*.txt diff=chapters\n*.adb diff=ada\n*.up diff=upfn\n*.swift diff=swift\n");
     try repo.writeFile(io, "code.py", python);
     try repo.writeFile(io, "conf.cfg", sections);
@@ -118,7 +118,7 @@ test "a patch's function lines are the ones each file's diff driver finds, as gi
     git.environ = &env;
     try setup(io, &git);
     for ([_]?[]const u8{ null, "^(class|int) (.*)" }) |default| {
-        if (default) |pattern| try git.exec(io, &.{ "config", "diff.default.xfuncname", pattern });
+        if (default) |pattern| try git.setConfig(io, "diff.default.xfuncname", pattern);
         const theirs = try git.run(io, &.{ "diff", "--no-color", "-M", "HEAD~1", "HEAD" });
         defer gpa.free(theirs);
         const mine = try ours(gpa, io, &git, &env);

@@ -53,8 +53,8 @@ test "every expression reads as git rev-parse reads it" {
     try r.exec(io, &.{ "remote", "add", "origin", "https://example.invalid/r.git" });
     try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
     try r.exec(io, &.{ "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main" });
-    try r.exec(io, &.{ "config", "branch.main.remote", "origin" });
-    try r.exec(io, &.{ "config", "branch.main.merge", "refs/heads/main" });
+    try r.setConfig(io, "branch.main.remote", "origin");
+    try r.setConfig(io, "branch.main.merge", "refs/heads/main");
     const short = try r.line(io, &.{ "rev-parse", "--short=7", "HEAD~2" });
     defer gpa.free(short);
     const described = try r.line(io, &.{ "describe", "--tags", "--long", "HEAD" });
@@ -134,11 +134,11 @@ test "git 2.56, @{push} is what git rev-parse makes of it: push.default, push re
         try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
         try r.exec(io, &.{ "update-ref", "refs/remotes/other/main", "HEAD~2" });
         try r.exec(io, &.{ "update-ref", "refs/remotes/other/feature", "HEAD" });
-        try r.exec(io, &.{ "config", "branch.main.remote", "origin" });
-        try r.exec(io, &.{ "config", "branch.main.merge", "refs/heads/main" });
+        try r.setConfig(io, "branch.main.remote", "origin");
+        try r.setConfig(io, "branch.main.merge", "refs/heads/main");
         for (case.config) |setting| {
             const eq = std.mem.findScalar(u8, setting, '=').?;
-            try r.exec(io, &.{ "config", setting[0..eq], setting[eq + 1 ..] });
+            try r.setConfig(io, setting[0..eq], setting[eq + 1 ..]);
         }
         errdefer std.debug.print("case: {s}\n", .{if (case.config.len == 0) "simple" else case.config[case.config.len - 1]});
         r.report_failures = false;

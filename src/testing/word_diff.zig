@@ -41,7 +41,7 @@ fn repeated(comptime n: usize) []const u8 {
 }
 
 fn setup(io: Io, repo: *testgit.Repo) anyerror!void {
-    try repo.exec(io, &.{ "config", "diff.letters.wordRegex", "[a-z]+" });
+    try repo.setConfig(io, "diff.letters.wordRegex", "[a-z]+");
     try repo.writeFile(io, ".gitattributes", "*.py diff=python\n*.let diff=letters\n*.swift diff=swift\n");
     try repo.writeFile(io, "prose.txt", "The quick brown fox\njumps over the lazy dog.\n\nA second paragraph here,\nwith words that stay.\nkeep one\nkeep two\nkeep three\nkeep four\nAnd a third one\n");
     try repo.writeFile(io, "code.py", "def f(x):\n    return x+1  # inc\n\nvalue = f(41)\n");
@@ -126,7 +126,7 @@ test "a word diff is git diff's, in each style, with words cut as each driver an
     };
     for (variants) |v| try expectSame(gpa, io, &git, v);
     // `diff.wordRegex` under the drivers' own.
-    try git.exec(io, &.{ "config", "diff.wordRegex", "[a-z]" });
+    try git.setConfig(io, "diff.wordRegex", "[a-z]");
     try expectSame(gpa, io, &git, .{ .args = &.{"--word-diff"}, .style = .plain });
     try expectSame(gpa, io, &git, .{ .args = &.{"--word-diff=porcelain"}, .style = .porcelain });
 }

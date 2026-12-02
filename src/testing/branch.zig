@@ -99,7 +99,7 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
             try Pair.init(gpa, io, &pair, format, script);
             defer pair.deinit();
             for (cases) |case| {
-                if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", case.config[0], case.config[1] });
+                if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config[0], case.config[1]);
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 if (case.err) |want| {
@@ -191,7 +191,7 @@ test "branch.<name>.mergeOptions are git merge's options under the caller's, as 
         var pair: Pair = undefined;
         try Pair.init(gpa, io, &pair, .files, divergedScript);
         defer pair.deinit();
-        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "branch.main.mergeOptions", case.setting });
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "branch.main.mergeOptions", case.setting);
         try history.gitMayFail(io, &pair.git, case.args);
         var repo = try pair.open(io);
         defer repo.deinit(io);
@@ -234,9 +234,9 @@ test "a branch no local ref has is guessed from the one remote that has it, or c
         try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
         try repo.exec(io, &.{ "remote", "add", "origin", "../origin" });
         try repo.exec(io, &.{ "remote", "add", "upstream", "../upstream" });
-        try repo.exec(io, &.{ "config", "remote.upstream.fetch", "+refs/heads/*:refs/remotes/up/*" });
+        try repo.setConfig(io, "remote.upstream.fetch", "+refs/heads/*:refs/remotes/up/*");
         for ([_][]const u8{ "refs/remotes/origin/only-origin", "refs/remotes/origin/both", "refs/remotes/up/both", "refs/remotes/up/only-upstream" }) |ref| try repo.exec(io, &.{ "update-ref", ref, "HEAD" });
-        if (case.default_remote) |r| try repo.exec(io, &.{ "config", "checkout.defaultRemote", r });
+        if (case.default_remote) |r| try repo.setConfig(io, "checkout.defaultRemote", r);
 
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);

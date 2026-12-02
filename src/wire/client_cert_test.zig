@@ -272,17 +272,17 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
     for ([_]*testgit.Repo{ &by_git, &by_relic }, [_]Io.Dir{ tools_git.dir, tools_relic.dir }) |r, tools| {
         try r.exec(io, &.{ "remote", "add", "origin", url });
         try testremote.alreadyHas(gpa, io, root, r);
-        try r.exec(io, &.{ "config", "http.sslCAInfo", front.cert_path });
+        try r.setConfig(io, "http.sslCAInfo", front.cert_path);
         // curl's OpenSSL backend reads certificates from files; a
         // system's own backend may look in the person's keychain instead.
-        try r.exec(io, &.{ "config", "http.sslBackend", "openssl" });
-        try r.exec(io, &.{ "config", "http.sslCert", cert });
-        if (key) |k| try r.exec(io, &.{ "config", "http.sslKey", k });
+        try r.setConfig(io, "http.sslBackend", "openssl");
+        try r.setConfig(io, "http.sslCert", cert);
+        if (key) |k| try r.setConfig(io, "http.sslKey", k);
         if (case.protected) |answer| {
-            try r.exec(io, &.{ "config", "http.sslCertPasswordProtected", "true" });
+            try r.setConfig(io, "http.sslCertPasswordProtected", "true");
             const helper = try testlfs.passwordHelper(gpa, io, tools, "helper", answer);
             defer gpa.free(helper);
-            try r.exec(io, &.{ "config", "credential.helper", helper });
+            try r.setConfig(io, "credential.helper", helper);
         }
     }
 
@@ -327,8 +327,8 @@ fn sideBySideWithout(gpa: Allocator, io: Io, front: *testremote.TlsFront, url: [
     var by_git = try testgit.Repo.init(gpa, io, &.{});
     defer by_git.deinit();
     try by_git.exec(io, &.{ "remote", "add", "origin", url });
-    try by_git.exec(io, &.{ "config", "http.sslCAInfo", front.cert_path });
-    try by_git.exec(io, &.{ "config", "http.sslBackend", "openssl" });
+    try by_git.setConfig(io, "http.sslCAInfo", front.cert_path);
+    try by_git.setConfig(io, "http.sslBackend", "openssl");
     try testing.expectError(error.ClientCertificateRejected, relicFetch(gpa, io, by_git.dir, &env));
     if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", false)) |out| {
         gpa.free(out);

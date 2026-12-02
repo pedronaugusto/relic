@@ -102,7 +102,7 @@ test "HEAD's log gains a detach where it exists already and core.logAllRefUpdate
     for (try formats(gpa, io)) |args| {
         var r = try committed(gpa, io, args);
         defer r.deinit();
-        try r.exec(io, &.{ "config", "core.logAllRefUpdates", "false" });
+        try r.setConfig(io, "core.logAllRefUpdates", "false");
         const tip_text = try r.line(io, &.{ "rev-parse", "HEAD" });
         defer gpa.free(tip_text);
         var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});

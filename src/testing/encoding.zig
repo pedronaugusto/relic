@@ -233,7 +233,7 @@ fn encodedHistory(io: Io, r: *testgit.Repo) !void {
 const log_encodings = [_]?[]const u8{ null, "UTF-8", "utf8", "ISO-8859-1", "latin1" };
 
 fn setLogEncoding(io: Io, r: *testgit.Repo, e: ?[]const u8) !void {
-    if (e) |name| try r.exec(io, &.{ "config", "i18n.logOutputEncoding", name }) else {
+    if (e) |name| try r.setConfig(io, "i18n.logOutputEncoding", name) else {
         r.report_failures = false;
         defer r.report_failures = true;
         // unsetting what is not set exits 5; either way it is unset
@@ -849,7 +849,7 @@ test "a picked commit and a new one are in i18n.commitEncoding, as git's are" {
         var pair: history.Pair = undefined;
         try history.Pair.init(gpa, io, &pair, .files, encodedHistory);
         defer pair.deinit();
-        if (e) |name| for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "i18n.commitEncoding", name });
+        if (e) |name| for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "i18n.commitEncoding", name);
         try pair.git.exec(io, &.{ "cherry-pick", "main..topic" });
         {
             var repo = try pair.open(io);
@@ -922,8 +922,8 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
         var twin = try ft.Twin.init(gpa, io, &.{}, &.{ .{ ".gitattributes", attributes }, case.file });
         defer twin.deinit();
         if (case.list) |list| {
-            try twin.theirs.exec(io, &.{ "config", "core.checkRoundtripEncoding", list });
-            try twin.ours.exec(io, &.{ "config", "core.checkRoundtripEncoding", list });
+            try twin.theirs.setConfig(io, "core.checkRoundtripEncoding", list);
+            try twin.ours.setConfig(io, "core.checkRoundtripEncoding", list);
         }
         twin.theirs.report_failures = false;
         const theirs_ok = if (twin.theirs.run(io, &.{ "add", "-A" })) |out| blk: {
@@ -962,7 +962,7 @@ test "attr.tree's attributes write a checkout in place of the checked-out tree's
         try repo.writeFile(io, "sub/c.txt", "c\nd\n");
         try repo.exec(io, &.{ "add", "-A" });
         try repo.exec(io, &.{ "commit", "-qm", "crlf" });
-        try repo.exec(io, &.{ "config", "attr.tree", "plain" });
+        try repo.setConfig(io, "attr.tree", "plain");
     }
     const tree = try ft.treeOf(gpa, io, &twin.ours);
     try ft.emptyWorktree(io, twin.theirs.dir);
