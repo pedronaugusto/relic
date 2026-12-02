@@ -375,6 +375,17 @@ const Scenario = struct {
     /// Fewer names and more duplication: renames that tie, basenames
     /// shared across directories, identical files, empty ones.
     crowded: bool = false,
+    /// The commits the scenario makes, for one `git fast-import` (`import`):
+    /// each the working tree whole, as `git add -A` and `git commit` record
+    /// it, rather than two processes of git's a commit and one more a
+    /// checkout.
+    stream: std.ArrayList(u8) = .empty,
+    /// Each commit's tree, by its mark less one, for `restore`.
+    trees: std.ArrayList([]const Entry) = .empty,
+
+    /// A path of a commit's tree: its mode (a file, an executable or a
+    /// symbolic link) and its bytes (a link's target).
+    const Entry = struct { path: []const u8, mode: u32, bytes: []const u8 };
 
     const dirs = [_][]const u8{ "", "src", "src/core", "docs", "lib", "lib/util", "assets" };
     const words = [_][]const u8{ "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa" };
@@ -431,6 +442,80 @@ const Scenario = struct {
             }
         }.less);
         for (paths.items) |path| try s.files.put(a, path, {});
+    }
+
+    /// The working tree as `git add -A` stages it: every file outside
+    /// `.git`, executable or not, and every symbolic link, in the index's
+    /// order.
+    fn tree(s: *Scenario) ![]const Entry {
+        try s.refresh();
+        const a = s.arena.allocator();
+        const entries = try a.alloc(Entry, s.files.count());
+        for (s.files.keys(), entries) |path, *entry| {
+            const stat = try s.repo.dir.statFile(s.io, path, .{ .follow_symlinks = false });
+            if (stat.kind == .sym_link) {
+                var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+                const n = try s.repo.dir.readLink(s.io, path, &buf);
+                entry.* = .{ .path = path, .mode = 0o120000, .bytes = try a.dupe(u8, buf[0..n]) };
+                continue;
+            }
+            entry.* = .{ .path = path, .mode = if (executable(stat)) 0o100755 else 0o100644, .bytes = try s.read(path) };
+        }
+        return entries;
+    }
+
+    fn executable(stat: Io.File.Stat) bool {
+        return if (comptime Io.File.Permissions.has_executable_bit) stat.permissions.toMode() & 0o100 != 0 else false;
+    }
+
+    /// A commit of the working tree on `ref`, its parents the commits
+    /// `parents` marks, saying `message` (as `git commit -m` stores it), by
+    /// the fixture's identity at the fixture's date; its mark.
+    fn commit(s: *Scenario, ref: []const u8, parents: []const usize, message: []const u8) !usize {
+        const a = s.arena.allocator();
+        const entries = try s.tree();
+        try s.trees.append(a, entries);
+        const mark = s.trees.items.len;
+        const who = "Fixture <fixture@example.com> 1700000000 +0000";
+        try s.stream.print(a, "commit refs/heads/{s}\nmark :{d}\nauthor {s}\ncommitter {s}\ndata {d}\n{s}\n\n", .{ ref, mark, who, who, message.len + 1, message });
+        for (parents, 0..) |parent, i| try s.stream.print(a, "{s} :{d}\n", .{ if (i == 0) "from" else "merge", parent });
+        try s.stream.appendSlice(a, "deleteall\n");
+        for (entries) |entry| try s.stream.print(a, "M {o} inline {s}\ndata {d}\n{s}\n", .{ entry.mode, entry.path, entry.bytes.len, entry.bytes });
+        try s.stream.appendSlice(a, "\n");
+        return mark;
+    }
+
+    /// The working tree made the tree of the commit `mark` names, as `git
+    /// checkout -f` and `git clean -fdx` leave it.
+    fn restore(s: *Scenario, mark: usize) !void {
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(s.gpa);
+        var it = s.repo.dir.iterate();
+        while (try it.next(s.io)) |entry| {
+            if (std.mem.eql(u8, entry.name, ".git")) continue;
+            try names.append(s.gpa, try s.arena.allocator().dupe(u8, entry.name));
+        }
+        for (names.items) |name| try s.repo.dir.deleteTree(s.io, name);
+        for (s.trees.items[mark - 1]) |entry| {
+            if (std.Io.Dir.path.dirname(entry.path)) |parent| try s.repo.dir.createDirPath(s.io, parent);
+            switch (entry.mode) {
+                0o120000 => try s.repo.dir.symLink(s.io, entry.bytes, entry.path, .{}),
+                else => {
+                    try s.repo.dir.writeFile(s.io, .{ .sub_path = entry.path, .data = entry.bytes });
+                    if (entry.mode == 0o100755) try s.makeExecutable(entry.path);
+                },
+            }
+        }
+    }
+
+    fn makeExecutable(s: *Scenario, path: []const u8) !void {
+        if (comptime Io.File.Permissions.has_executable_bit) try s.repo.dir.setFilePermissions(s.io, path, .fromMode(0o755), .{});
+    }
+
+    /// The commits made, written by one `git fast-import`.
+    fn import(s: *Scenario) !void {
+        try s.stream.appendSlice(s.arena.allocator(), "done\n");
+        s.gpa.free(try s.repo.runInput(s.io, &.{ "fast-import", "--quiet", "--done" }, s.stream.items));
     }
 
     fn pick(s: *Scenario) ?[]const u8 {
@@ -512,13 +597,12 @@ const Scenario = struct {
                 6, 7 => try s.write(try s.pathIn(dirs[s.random.uintLessThan(usize, dirs.len)]), try s.text(4 + s.random.uintLessThan(usize, 8))),
                 8 => {
                     if (builtin.target.os.tag == .windows) continue;
-                    // The index this step starts from: the tree staged.
-                    try s.repo.exec(s.io, &.{ "add", "-A" });
-                    // A symlink has no executable bit to set.
-                    s.repo.report_failures = false;
-                    defer s.repo.report_failures = true;
-                    s.repo.exec(s.io, &.{ "update-index", "--chmod=+x", path }) catch continue;
-                    try s.repo.exec(s.io, &.{ "checkout", "--", path });
+                    // The file made executable, as `update-index --chmod=+x`
+                    // and `checkout` leave it. A symlink has no executable
+                    // bit to set.
+                    const stat = try s.repo.dir.statFile(s.io, path, .{ .follow_symlinks = false });
+                    if (stat.kind == .sym_link) continue;
+                    try s.makeExecutable(path);
                 },
                 9 => {
                     if (builtin.target.os.tag == .windows) continue;
@@ -539,7 +623,6 @@ const Scenario = struct {
                 else => unreachable,
             }
         }
-        try s.repo.exec(s.io, &.{ "add", "-A" });
     }
 };
 
@@ -551,14 +634,13 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
     defer s.arena.deinit();
 
     for (0..12) |_| try s.write(try s.pathIn(Scenario.dirs[s.random.uintLessThan(usize, Scenario.dirs.len)]), try s.text(6 + s.random.uintLessThan(usize, 10)));
-    try commitAll(io, &repo, "base");
-    try repo.exec(io, &.{ "branch", "topic" });
+    const base = try s.commit("main", &.{}, "base");
     try s.operate(1 + s.random.uintLessThan(usize, 5));
-    try commitAll(io, &repo, "main");
-    try repo.exec(io, &.{ "checkout", "-q", "-f", "topic" });
-    try repo.exec(io, &.{ "clean", "-q", "-fdx" });
+    _ = try s.commit("main", &.{base}, "main");
+    try s.restore(base);
     try s.operate(1 + s.random.uintLessThan(usize, 5));
-    try commitAll(io, &repo, "topic");
+    _ = try s.commit("topic", &.{base}, "topic");
+    try s.import();
 
     const tips = try revParsePair(gpa, io, &repo, "main", "topic");
     const reversed: [2]Oid = .{ tips[1], tips[0] };
@@ -934,23 +1016,22 @@ fn runCrissCross(gpa: Allocator, io: Io, seed: u64) !void {
     defer s.arena.deinit();
 
     for (0..12) |_| try s.write(try s.pathIn(Scenario.dirs[s.random.uintLessThan(usize, Scenario.dirs.len)]), try s.text(6 + s.random.uintLessThan(usize, 10)));
-    try commitAll(io, &repo, "base");
-    try repo.exec(io, &.{ "branch", "topic" });
+    const base = try s.commit("main", &.{}, "base");
     try s.operate(1 + s.random.uintLessThan(usize, 4));
-    try commitAll(io, &repo, "main one");
-    try repo.exec(io, &.{ "branch", "main-one" });
-    try repo.exec(io, &.{ "checkout", "-q", "-f", "topic" });
-    try repo.exec(io, &.{ "clean", "-q", "-fdx" });
+    const main_one = try s.commit("main", &.{base}, "main one");
+    try s.restore(base);
     try s.operate(1 + s.random.uintLessThan(usize, 4));
-    try commitAll(io, &repo, "topic one");
-    try repo.exec(io, &.{ "merge", "-q", "-s", "ours", "--no-edit", "main-one" });
+    const topic_one = try s.commit("topic", &.{base}, "topic one");
+    // `merge -s ours main-one`: the merge commit keeps topic's tree.
+    const merged = try s.commit("topic", &.{ topic_one, main_one }, "Merge branch 'main-one' into topic");
     try s.operate(1 + s.random.uintLessThan(usize, 3));
-    try commitAll(io, &repo, "topic two");
-    try repo.exec(io, &.{ "checkout", "-q", "-f", "main" });
-    try repo.exec(io, &.{ "clean", "-q", "-fdx" });
-    try repo.exec(io, &.{ "merge", "-q", "-s", "ours", "--no-edit", "topic~1" });
+    _ = try s.commit("topic", &.{merged}, "topic two");
+    try s.restore(main_one);
+    // `merge -s ours topic~1`, which never fast-forwards: main's tree.
+    const main_merged = try s.commit("main", &.{ main_one, merged }, "Merge commit 'topic~1'");
     try s.operate(1 + s.random.uintLessThan(usize, 3));
-    try commitAll(io, &repo, "main two");
+    _ = try s.commit("main", &.{main_merged}, "main two");
+    try s.import();
 
     const tips = try revParsePair(gpa, io, &repo, "main", "topic");
     expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{}) catch |err| {
@@ -1245,9 +1326,10 @@ fn runDiffScenario(gpa: Allocator, io: Io, seed: u64) !void {
     var s: Scenario = .{ .gpa = gpa, .io = io, .repo = &repo, .random = prng.random(), .arena = .init(gpa), .crowded = seed % 2 == 1 };
     defer s.arena.deinit();
     for (0..14) |_| try s.write(try s.pathIn(Scenario.dirs[s.random.uintLessThan(usize, Scenario.dirs.len)]), try s.text(6 + s.random.uintLessThan(usize, 10)));
-    try commitAll(io, &repo, "base");
+    const base = try s.commit("main", &.{}, "base");
     try s.operate(2 + s.random.uintLessThan(usize, 6));
-    try commitAll(io, &repo, "changes");
+    _ = try s.commit("main", &.{base}, "changes");
+    try s.import();
 
     errdefer std.debug.print("diff seed {d}\n", .{seed});
     const trees = try revParsePair(gpa, io, &repo, "main~1^{tree}", "main^{tree}");
