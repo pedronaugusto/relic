@@ -216,14 +216,6 @@ const Seeds = struct {
         @memcpy(&seeds.second, second);
         return seeds;
     }
-
-    fn deinit(seeds: *Seeds, gpa: std.mem.Allocator) void {
-        seeds.before.deinit(gpa);
-        seeds.after.deinit(gpa);
-        seeds.pruning.deinit(gpa);
-        gpa.free(seeds.pruning_unreachable);
-        gpa.free(seeds.pack);
-    }
 };
 
 /// One operation, run by `shakedown.everyCrash`.
@@ -559,9 +551,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
     defer if (safe.deinit() != 0) std.debug.panic("the crash exploration leaked", .{});
     const gpa = safe.allocator();
     const io = testing.io;
-    var seeds = try Seeds.make(gpa, io, format);
-    defer seeds.deinit(gpa);
-    var case: Case = .{ .kind = kind, .gpa = gpa, .seeds = &seeds, .arena = .init(gpa) };
+    var case: Case = .{ .kind = kind, .gpa = gpa, .seeds = try seedsOf(io, format), .arena = .init(gpa) };
     defer case.deinit();
     const started = Io.Clock.awake.now(io);
     var report: shakedown.EveryFaultReport = .{};
@@ -583,6 +573,18 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
     std.debug.print("crash {t} ({t} refs): {d} points, {d} recoveries, {d} distinct states, {d} bounded\n", .{ kind, format, done.steps + 1, done.runs, case.states.count(), done.bounded });
     try case.checkStates(gpa, io, format);
     std.debug.print("  {d} ms\n", .{@divTrunc(started.durationTo(Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms)});
+}
+
+/// The seeds git made in each ref format, made on first use and kept for
+/// the test process: every case of a format starts from the same ones.
+/// Made on the page allocator, past every exploration's leak check. Tests
+/// run one at a time in the process.
+var made_seeds: std.EnumArray(testgit.RefFormat, ?Seeds) = .initFill(null);
+
+fn seedsOf(io: Io, format: testgit.RefFormat) !*const Seeds {
+    const slot = made_seeds.getPtr(format);
+    if (slot.* == null) slot.* = try Seeds.make(std.heap.page_allocator, io, format);
+    return &slot.*.?;
 }
 
 fn inFormat(kind: Kind, format: testgit.RefFormat) !void {
