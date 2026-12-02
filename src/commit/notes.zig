@@ -1833,14 +1833,21 @@ const Twin = struct {
         t.* = undefined;
     }
 
-    fn blob(t: *Twin, io: Io, i: usize) !Oid {
-        const name = try t.git.gpa.print("o{d}", .{i});
-        defer t.git.gpa.free(name);
-        const hex = try t.git.line(io, &.{ "hash-object", "-w", name });
-        defer t.git.gpa.free(hex);
-        const again = try t.ours.line(io, &.{ "hash-object", "-w", name });
-        t.ours.gpa.free(again);
-        return Oid.parse(.sha1, hex);
+    /// The blobs of `o0` up to `o<objects.len - 1>`, written into both
+    /// twins by git, one `hash-object --stdin-paths` a twin.
+    fn blobs(t: *Twin, io: Io, objects: []Oid) !void {
+        const gpa = t.git.gpa;
+        var paths: std.ArrayList(u8) = .empty;
+        defer paths.deinit(gpa);
+        for (0..objects.len) |i| try paths.print(gpa, "o{d}\n", .{i});
+        const said = try t.git.runInput(io, &.{ "hash-object", "-w", "--stdin-paths" }, paths.items);
+        defer gpa.free(said);
+        const again = try t.ours.runInput(io, &.{ "hash-object", "-w", "--stdin-paths" }, paths.items);
+        defer gpa.free(again);
+        try std.testing.expectEqualStrings(said, again);
+        var lines = std.mem.tokenizeScalar(u8, said, '\n');
+        for (objects) |*o| o.* = try Oid.parse(.sha1, lines.next() orelse return error.TestUnexpectedResult);
+        if (lines.next() != null) return error.TestUnexpectedResult;
     }
 
     fn expectSame(t: *Twin, io: Io, args: []const []const u8) !void {
@@ -1890,7 +1897,7 @@ test "notes added, appended, copied and removed are git's commits, trees and log
             defer repo.deinit(io);
 
             var objects: [140]Oid = undefined;
-            for (&objects, 0..) |*o, i| o.* = try t.blob(io, i);
+            try t.blobs(io, &objects);
             try repo.objectDatabase().refresh(io);
 
             var hex: [hash.max_hex_len]u8 = undefined;
@@ -1974,7 +1981,7 @@ test "a notes tree's other entries and unread fanout survive an edit as git keep
             defer t.deinit();
             var hex: [hash.max_hex_len]u8 = undefined;
             var objects: [40]Oid = undefined;
-            for (&objects, 0..) |*o, i| o.* = try t.blob(io, i);
+            try t.blobs(io, &objects);
             // A tree git would not write itself: a README beside the notes, one
             // note fanned out by hand and one flat, and a directory that is not a
             // fanout.
@@ -2051,7 +2058,7 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
                 defer t.deinit();
                 var hex: [hash.max_hex_len]u8 = undefined;
                 var objects: [8]Oid = undefined;
-                for (&objects, 0..) |*o, i| o.* = try t.blob(io, i);
+                try t.blobs(io, &objects);
                 // The same base, then each side changes, adds and deletes notes.
                 for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
                     for (objects[0..5], 0..) |o, i| {
