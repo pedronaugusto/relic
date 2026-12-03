@@ -128,7 +128,7 @@ test "UTF-16 and UTF-32 files are stored as UTF-8 and checked out as git checks 
         // git then refuses to read back: on a musl host relic is held to its
         // meaning, the mark and the order of the Linux git it is on.
         const plain: ?encoding.Encoding = if (std.mem.endsWith(u8, file[0], ".u16")) .utf16 else if (std.mem.endsWith(u8, file[0], ".u32")) .utf32 else null;
-        if (host == .musl and file[1].len > 0) if (plain) |e| {
+        if ((try host()) == .musl and file[1].len > 0) if (plain) |e| {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const ours = try twin.ours.dir.readFileAlloc(io, file[0], arena.allocator(), .limited(1 << 20));
@@ -275,7 +275,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
                 var ours: std.ArrayList(u8) = .empty;
                 try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = format }, &ours, .{ .output_encoding = try message.logOutputEncoding(repo.configuration()) });
                 try ours.append(a, '\n');
-                if (keptWhereMuslSubstitutes(e, ours.items)) continue;
+                if (try keptWhereMuslSubstitutes(e, ours.items)) continue;
                 testing.expectEqualStrings(theirs, ours.items) catch |err| {
                     std.debug.print("git log --format={s} {s} in {?s}\n", .{ format, hex, e });
                     return err;
@@ -292,7 +292,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             while (lines.next()) |hex| try s.add(io, repo.objectDatabase(), try hash.Oid.parse(.sha1, hex));
             var w: Io.Writer.Allocating = .init(a);
             try s.write(&w.writer);
-            if (keptWhereMuslSubstitutes(e, w.written())) continue;
+            if (try keptWhereMuslSubstitutes(e, w.written())) continue;
             testing.expectEqualStrings(theirs, w.written()) catch |err| {
                 std.debug.print("git shortlog in {?s}\n", .{e});
                 return err;
@@ -307,7 +307,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             defer series.deinit();
             var w: Io.Writer.Allocating = .init(a);
             try series.writeMbox(&w.writer);
-            if (keptWhereMuslSubstitutes(e, w.written())) continue;
+            if (try keptWhereMuslSubstitutes(e, w.written())) continue;
             testing.expectEqualStrings(theirs, w.written()) catch |err| {
                 std.debug.print("git format-patch in {?s}\n", .{e});
                 return err;
@@ -321,8 +321,8 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
 /// euro, in Latin-1), which musl's iconv writes as `*` where Apple's, glibc's
 /// and Git for Windows' refuse it and git keeps the text. relic is held to
 /// its meaning there (designs/relic.md §14): the euro kept, in UTF-8.
-fn keptWhereMuslSubstitutes(e: ?[]const u8, ours: []const u8) bool {
-    return substitutedOn(host, e, ours);
+fn keptWhereMuslSubstitutes(e: ?[]const u8, ours: []const u8) !bool {
+    return substitutedOn(try host(), e, ours);
 }
 
 fn substitutedOn(on: Host, e: ?[]const u8, ours: []const u8) bool {
@@ -431,7 +431,7 @@ test "each encoding is converted as the host's git log converts it where its ico
             var cps: [2]u21 = undefined;
             // A byte the host's iconv reads otherwise than relic: its git
             // converts what relic keeps.
-            if (hostDisputes(disputesOf(l).reads, 1, byte) != .agrees) continue;
+            if ((try hostDisputes(disputesOf(l).reads, 1, byte)) != .agrees) continue;
             if (legacy.decodeAt(l, &.{ byte, 0x20 }, &i, &cps) == null) {
                 refused = byte;
                 break;
@@ -447,7 +447,7 @@ test "each encoding is converted as the host's git log converts it where its ico
         if (emoji_len) |n| if (try heldToStandardWrite(l, 0x1f600, emoji[0..n])) continue;
         // musl's iconv writes `*` for it where relic and the other three keep
         // the message: relic is held to its meaning, and the host's git is not asked.
-        if (emoji_len == null and hostDisputes(disputesOf(l).writes, 0, 0x1f600) == .meaning) continue;
+        if (emoji_len == null and (try hostDisputes(disputesOf(l).writes, 0, 0x1f600)) == .meaning) continue;
         try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, null, "unmappable \xf0\x9f\x98\x80\n"), name, name);
     }
 }
@@ -597,13 +597,61 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
     try testing.expectError(error.NotTheHeldGit, heldIconv(a, "D:/Git/ucrt64/bin"));
 }
 
-/// The iconv the host's git converts through: Apple's on macOS, glibc's on
-/// a GNU Linux, musl's on a musl Linux (Alpine's git, and the held git on
-/// riscv64), Git for Windows' own on Windows (its record,
-/// tools/git-for-windows-iconv.txt). Elsewhere (a BSD) it is none relic's
-/// meaning was measured against, so every disputed sequence is the
-/// standard's alone.
-const host = hostOf(builtin.os.tag, builtin.abi);
+/// The iconv the host's git converts through: Apple's on macOS, Git for
+/// Windows' own on Windows (its record, tools/git-for-windows-iconv.txt),
+/// and on Linux the C library's that git links (`gitLibc`): glibc's, or
+/// musl's (Alpine's git, and the held git for a musl target). Elsewhere (a
+/// BSD) it is none relic's meaning was measured against, so every disputed
+/// sequence is the standard's alone. It is the git's, not the test
+/// program's: the x86_64 musl job compares with the held glibc git, and was
+/// held to musl's readings there (tis-620, relic's release run 47158037236).
+fn host() !Host {
+    const known = judge.load(.acquire);
+    if (known != unjudged) return @fromBackingInt(@intCast(known));
+    const found: Host = switch (builtin.os.tag) {
+        .linux => try gitLibc(testing.allocator, testing.io),
+        else => hostOf(builtin.os.tag, builtin.abi),
+    };
+    judge.store(@backingInt(found), .release);
+    return found;
+}
+
+const unjudged = std.math.maxInt(u8);
+var judge: std.atomic.Value(u8) = .init(unjudged);
+
+/// The C library the tests' git links, read from its program (`git
+/// --exec-path`'s `git`): musl's where its interpreter is musl's loader or
+/// it has none (the held git for a musl target is static), glibc's where it
+/// is glibc's.
+fn gitLibc(gpa: std.mem.Allocator, io: Io) !Host {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try testgit.programEnviron(a);
+    const said = try testgit.run(a, io, .{ .argv = &.{ testgit.program(), "--exec-path" }, .environ_map = &env });
+    if (said.term != .exited or said.term.exited != 0) return error.GitFailed;
+    const git = try std.fs.path.join(a, &.{ std.mem.trimEnd(u8, said.stdout, "\r\n"), "git" });
+    var buffer: [64 * 1024]u8 = undefined;
+    return libcOf(try Io.Dir.cwd().readFile(io, git, &buffer));
+}
+
+/// The C library an ELF program's start (`bytes`, its headers among them) names by its
+/// interpreter: musl's loader, glibc's, or none (a static program, as the held git for a
+/// musl target is); `.other` for any other interpreter or what is no ELF.
+fn libcOf(bytes: []const u8) Host {
+    var r: Io.Reader = .fixed(bytes);
+    const header = std.elf.Header.read(&r) catch return .other;
+    var headers = header.iterateProgramHeadersBuffer(bytes);
+    while (headers.next() catch return .other) |ph| {
+        if (ph.type != .INTERP) continue;
+        if (ph.offset > bytes.len or ph.filesz > bytes.len - ph.offset) return .other;
+        const interpreter = bytes[@intCast(ph.offset)..][0..@intCast(ph.filesz)];
+        if (std.mem.find(u8, interpreter, "ld-musl-") != null) return .musl;
+        if (std.mem.find(u8, interpreter, "ld-linux") != null) return .glibc;
+        return .other;
+    }
+    return .musl;
+}
 
 const Host = enum { apple, glibc, musl, windows, other };
 
@@ -614,6 +662,38 @@ fn hostOf(os: std.Target.Os.Tag, abi: std.Target.Abi) Host {
         .windows => .windows,
         else => .other,
     };
+}
+
+test "the C library a git links is read from its program's interpreter: musl's loader or none is musl's, glibc's is glibc's" {
+    var buffer: [256]u8 = undefined;
+    try testing.expectEqual(Host.musl, libcOf(elfWith(&buffer, "/lib/ld-musl-riscv64.so.1\x00")));
+    try testing.expectEqual(Host.glibc, libcOf(elfWith(&buffer, "/lib64/ld-linux-x86-64.so.2\x00")));
+    try testing.expectEqual(Host.glibc, libcOf(elfWith(&buffer, "/lib/ld-linux-aarch64.so.1\x00")));
+    try testing.expectEqual(Host.musl, libcOf(elfWith(&buffer, null)));
+    try testing.expectEqual(Host.other, libcOf(elfWith(&buffer, "/libexec/ld-elf.so.1\x00")));
+    try testing.expectEqual(Host.other, libcOf("#!/bin/sh\nexec git \"$@\"\n"));
+}
+
+/// An x86_64 ELF program's start with one program header: its interpreter, or a load
+/// segment where `interpreter` is null.
+fn elfWith(buffer: *[256]u8, interpreter: ?[]const u8) []const u8 {
+    @memset(buffer, 0);
+    buffer[0..7].* = "\x7fELF\x02\x01\x01".*;
+    std.mem.writeInt(u16, buffer[16..18], @backingInt(std.elf.ET.EXEC), .little);
+    std.mem.writeInt(u16, buffer[18..20], @backingInt(std.elf.EM.X86_64), .little);
+    std.mem.writeInt(u32, buffer[20..24], 1, .little);
+    std.mem.writeInt(u64, buffer[32..40], 64, .little);
+    std.mem.writeInt(u16, buffer[52..54], 64, .little);
+    std.mem.writeInt(u16, buffer[54..56], 56, .little);
+    std.mem.writeInt(u16, buffer[56..58], 1, .little);
+    std.mem.writeInt(u16, buffer[58..60], 64, .little);
+    const path = interpreter orelse "";
+    const ph = buffer[64..120];
+    std.mem.writeInt(u32, ph[0..4], @backingInt(if (interpreter != null) std.elf.PT.INTERP else std.elf.PT.LOAD), .little);
+    std.mem.writeInt(u64, ph[8..16], 120, .little);
+    std.mem.writeInt(u64, ph[32..40], path.len, .little);
+    @memcpy(buffer[120..][0..path.len], path);
+    return buffer[0 .. 120 + path.len];
 }
 
 fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
@@ -627,8 +707,8 @@ fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
 /// where they agree and relic is their common reading.
 const Verdict = enum { agrees, standard, meaning };
 
-fn hostDisputes(ranges: []const legacy_disputes.Range, len: usize, key: u32) Verdict {
-    return verdictOn(host, ranges, len, key);
+fn hostDisputes(ranges: []const legacy_disputes.Range, len: usize, key: u32) !Verdict {
+    return verdictOn(try host(), ranges, len, key);
 }
 
 fn verdictOn(on: Host, ranges: []const legacy_disputes.Range, len: usize, key: u32) Verdict {
@@ -696,7 +776,7 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
 /// For a sequence the host's iconv reads otherwise than relic: that relic
 /// reads it as the standard does, and true; false for any other.
 fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21) !bool {
-    switch (hostDisputes(disputesOf(l).reads, seq.len, std.mem.readVarInt(u32, seq, .big))) {
+    switch (try hostDisputes(disputesOf(l).reads, seq.len, std.mem.readVarInt(u32, seq, .big))) {
         .agrees => return false,
         // musl's alone: relic reads it as the three iconvs of its meaning do,
         // which the tables are, and the host's git is not asked.
@@ -717,7 +797,7 @@ fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21
 /// For a character the host's iconv writes otherwise than relic: that relic
 /// writes the standard's bytes, and true; false for any other.
 fn heldToStandardWrite(l: *const legacy.Legacy, cp: u21, bytes: []const u8) !bool {
-    switch (hostDisputes(disputesOf(l).writes, 0, cp)) {
+    switch (try hostDisputes(disputesOf(l).writes, 0, cp)) {
         .agrees => return false,
         .meaning => return true,
         .standard => {},
@@ -792,7 +872,7 @@ test "a picked commit and a new one are in i18n.commitEncoding, as git's are" {
         defer gpa.free(ours);
         // The commit holding the euro, which Latin-1 lacks: musl's git picks it
         // with `*` in its place, the other three keep it in UTF-8, as relic does.
-        if (e != null and keptWhereMuslSubstitutes(e, ours)) {} else testing.expectEqualStrings(theirs, ours) catch |err| {
+        if (e != null and try keptWhereMuslSubstitutes(e, ours)) {} else testing.expectEqualStrings(theirs, ours) catch |err| {
             std.debug.print("cherry-pick under i18n.commitEncoding={?s}\n", .{e});
             return err;
         };
@@ -861,7 +941,7 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
             else => |e| return e,
         };
         if (builtin.os.tag == .linux) try testing.expectEqual(case.linux, ours_tree != null);
-        if (host == .musl and theirs_ok != case.linux) continue;
+        if ((try host()) == .musl and theirs_ok != case.linux) continue;
         testing.expectEqual(theirs_ok, ours_tree != null) catch |err| {
             std.debug.print("{?s} with {s}: git {s} it\n", .{ case.list, case.file[0], if (theirs_ok) "stored" else "refused" });
             return err;

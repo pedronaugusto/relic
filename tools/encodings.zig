@@ -635,6 +635,7 @@ fn measure(a: Allocator, encoding: xg.Encoding, map: *const Map, apple: ?Convert
     try cx.buildDecode(keys);
     const chars = try cx.encodeKeys(encoding);
     try cx.buildEncode(chars);
+    try cx.measureUnmappable();
     const pairs = try cx.pairKeys();
     try cx.buildPairs(pairs);
     try cx.verify(keys, chars, pairs);
@@ -656,6 +657,10 @@ fn measure(a: Allocator, encoding: xg.Encoding, map: *const Map, apple: ?Convert
         .summary = try a.print("{s}: {d} decode, {d} encode, {d} pairs", .{ xg.name(encoding), cx.decode.items.len, cx.encode.items.len, cx.pairs.items.len }),
     };
 }
+
+/// The character the tests write in every encoding as one it lacks (U+1F600; GB18030 alone
+/// has it, src/testing/encoding.zig).
+const unmappable: u21 = 0x1f600;
 
 const Key = struct {
     bytes: []const u8,
@@ -738,6 +743,25 @@ const Context = struct {
         const standard: ?[]const u8 = if (try writeWith(cx.a, &cx.standard, cps, &out)) out.items else null;
         if (cps.len == 1) try cx.disputed_writes.append(cx.a, .{ .first = cps[0], .last = cps[0], .apple = !same(theirs, standard), .glibc = !same(mine, standard), .musl = !same(musl, standard), .windows = !same(windows, standard) });
         return standard;
+    }
+
+    /// What musl's iconv writes for `unmappable` in an encoding relic writes it in nowhere,
+    /// recorded against relic's meaning: musl's writes `*` for a character a table lacks,
+    /// which git takes as written, where relic, and the three where they were measured,
+    /// refuse it and git keeps the text. The three are not measured past the Basic
+    /// Multilingual Plane (Git for Windows' record stops there for a table of one plane),
+    /// so the range names musl alone; a test on a musl host then holds relic to its meaning
+    /// there. Unrecorded, a musl git was asked and wrote `*` where relic kept the text (cp1250,
+    /// relic's release run 47158037236).
+    fn measureUnmappable(cx: *Context) !void {
+        cx.sync();
+        var out: std.ArrayList(u8) = .empty;
+        if (try cx.relicWrite(&.{unmappable}, &out)) return;
+        const m = cx.musl orelse return;
+        var in: [8]u8 = undefined;
+        var mbuf: [64]u8 = undefined;
+        if (m.write(utf8Into(&in, &.{unmappable}), &mbuf) == null) return;
+        try cx.disputed_writes.append(cx.a, .{ .first = unmappable, .last = unmappable, .apple = false, .glibc = false, .musl = true, .windows = false });
     }
 
     fn same(x: ?[]const u8, y: ?[]const u8) bool {

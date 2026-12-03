@@ -9202,26 +9202,31 @@ pub const all = [_]struct { *const Legacy, Disputes }{
     .{ &tables.cp1250, .{
         .writes = &.{
             .{ .first = 0x81, .last = 0x98, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1251, .{
         .writes = &.{
             .{ .first = 0x98, .last = 0x98, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1252, .{
         .writes = &.{
             .{ .first = 0x81, .last = 0x9d, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1253, .{
         .writes = &.{
             .{ .first = 0x81, .last = 0x9f, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1254, .{
         .writes = &.{
             .{ .first = 0x81, .last = 0x9e, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1255, .{
@@ -9324,12 +9329,18 @@ pub const all = [_]struct { *const Legacy, Disputes }{
         .writes = &.{
             .{ .first = 0x81, .last = 0x9f, .apple = false, .glibc = false, .musl = true, .windows = false },
             .{ .first = 0x5ba, .last = 0x5ba, .apple = true, .glibc = true, .musl = true, .windows = false },
-            .{ .first = 0xfb1d, .last = 0xfb4e, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0xfb1d, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
+        },
+    } },
+    .{ &tables.cp1256, .{
+        .writes = &.{
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1257, .{
         .writes = &.{
             .{ .first = 0x81, .last = 0x9f, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp1258, .{
@@ -9559,6 +9570,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
             .{ .first = 0x340, .last = 0x341, .apple = false, .glibc = false, .musl = true, .windows = false },
             .{ .first = 0x385, .last = 0x385, .apple = true, .glibc = true, .musl = true, .windows = true },
             .{ .first = 0x1e04, .last = 0x1fee, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.big5_csbig5, .{
@@ -20108,7 +20120,27 @@ pub const all = [_]struct { *const Legacy, Disputes }{
     .{ &tables.iso_8859_11, .{
         .writes = &.{
             .{ .first = 0x2013, .last = 0x2026, .apple = true, .glibc = true, .musl = true, .windows = true },
-            .{ .first = 0x20ac, .last = 0x20ac, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x20ac, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
+        },
+    } },
+    .{ &tables.iso_8859_13, .{
+        .writes = &.{
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
+        },
+    } },
+    .{ &tables.iso_8859_14, .{
+        .writes = &.{
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
+        },
+    } },
+    .{ &tables.iso_8859_15, .{
+        .writes = &.{
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
+        },
+    } },
+    .{ &tables.iso_8859_16, .{
+        .writes = &.{
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.iso_8859_1, .{
@@ -20137,7 +20169,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
             .{ .first = 0x9d, .last = 0x9d, .apple = true, .glibc = false, .musl = false, .windows = true },
             .{ .first = 0x9e, .last = 0x9f, .apple = false, .glibc = true, .musl = true, .windows = false },
             .{ .first = 0xa0, .last = 0xff, .apple = true, .glibc = false, .musl = false, .windows = true },
-            .{ .first = 0x152, .last = 0x2122, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x152, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.iso_8859_11_iso885911, .{
@@ -20159,7 +20191,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
             .{ .first = 0x86, .last = 0x90, .apple = true, .glibc = false, .musl = false, .windows = true },
             .{ .first = 0x91, .last = 0x97, .apple = false, .glibc = true, .musl = true, .windows = false },
             .{ .first = 0x98, .last = 0xe5b, .apple = true, .glibc = false, .musl = false, .windows = true },
-            .{ .first = 0x2013, .last = 0x20ac, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x2013, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.iso_8859_9_iso88599, .{
@@ -20186,7 +20218,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
             .{ .first = 0xa0, .last = 0x131, .apple = true, .glibc = false, .musl = false, .windows = true },
             .{ .first = 0x152, .last = 0x153, .apple = false, .glibc = false, .musl = true, .windows = false },
             .{ .first = 0x15e, .last = 0x15f, .apple = true, .glibc = false, .musl = false, .windows = true },
-            .{ .first = 0x160, .last = 0x2122, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x160, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.koi_8, .{
@@ -20237,6 +20269,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
         .writes = &.{
             .{ .first = 0x40e, .last = 0x40e, .apple = false, .glibc = false, .musl = true, .windows = false },
             .{ .first = 0x45e, .last = 0x45e, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x1f600, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.cp932, .{
@@ -20524,7 +20557,7 @@ pub const all = [_]struct { *const Legacy, Disputes }{
         .writes = &.{
             .{ .first = 0x81, .last = 0xa0, .apple = false, .glibc = true, .musl = false, .windows = true },
             .{ .first = 0x2013, .last = 0x2026, .apple = true, .glibc = true, .musl = true, .windows = true },
-            .{ .first = 0x20ac, .last = 0x20ac, .apple = false, .glibc = false, .musl = true, .windows = false },
+            .{ .first = 0x20ac, .last = 0x1f600, .apple = false, .glibc = false, .musl = true, .windows = false },
         },
     } },
     .{ &tables.ibm874, .{
