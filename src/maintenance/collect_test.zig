@@ -297,7 +297,7 @@ fn writePid(repo: *testgit.Repo, pid: u64, host: []const u8, age: i64) !void {
 
 test "gc.pid stops a gc while its holder runs, as git's: here or on another host, within twelve hours, --force aside" {
     var host_buf: [fs.max_host_name]u8 = undefined;
-    const host = try fs.hostName(&host_buf);
+    const host = try fs.hostName(io, &host_buf);
     const pid: u64 = fs.currentPid();
     const Lock = struct { pid: u64, host: []const u8, age: i64, held: bool };
     const locks = [_]Lock{
@@ -343,7 +343,7 @@ test "gc.pid stops a gc while its holder runs, as git's: here or on another host
 
 test "gc --auto under a held gc.pid says who holds it" {
     var host_buf: [fs.max_host_name]u8 = undefined;
-    const host = try fs.hostName(&host_buf);
+    const host = try fs.hostName(io, &host_buf);
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try shared.commitAt(&git, testgit.fixture_date, "one");
