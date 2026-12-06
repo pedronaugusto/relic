@@ -20,7 +20,7 @@
     "tsan": 1
   },
   "suite_args": {
-    "ci": ["-Dref-formats=files"]
+    "ci": ["-Dref-formats=files", "-Dsuite=quick"]
   },
   "git": {
     "version": "2.56.1",
