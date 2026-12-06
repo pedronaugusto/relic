@@ -13,11 +13,14 @@
   "hardened": true,
   "shards": {
     "linux": 1,
-    "macos": 1,
-    "windows": 1,
-    "linux_arm": 2,
-    "windows_arm": 4,
-    "tsan": 4
+    "macos": 2,
+    "windows": 3,
+    "linux_arm": 1,
+    "windows_arm": 1,
+    "tsan": 1
+  },
+  "suite_args": {
+    "ci": ["-Dref-formats=files"]
   },
   "git": {
     "version": "2.56.1",
