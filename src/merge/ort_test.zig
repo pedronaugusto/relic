@@ -431,7 +431,7 @@ const Scenario = struct {
             .directory => if (!std.mem.eql(u8, entry.path, ".git")) try walker.enter(s.io, entry),
             .file, .sym_link => {
                 const path = try a.dupe(u8, entry.path);
-                std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
+                std.mem.replaceScalar(u8, path, std.Io.Dir.path.sep, '/');
                 try paths.append(s.gpa, path);
             },
             else => {},

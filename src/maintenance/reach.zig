@@ -120,7 +120,7 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
     if (repo.isLinkedWorktree()) try admin_paths.append(arena, ".");
     for (others) |id| try admin_paths.append(arena, try arena.print("worktrees/{s}", .{id}));
     for (admin_paths.items) |admin| {
-        const path = try std.fs.path.join(arena, &.{ admin, "index" });
+        const path = try std.Io.Dir.path.join(arena, &.{ admin, "index" });
         var index = repo.openIndexAt(io, repo.commonDirectory(), path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,

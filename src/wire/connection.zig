@@ -628,7 +628,7 @@ const builtin = @import("builtin");
 const testremote = @import("../testing/remote.zig");
 
 test "a program's standard error is read from its first byte, and stays its own where no task can read it" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // `sh` is the program
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // `sh` is the program
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testremote.environ(gpa);
@@ -658,7 +658,7 @@ fn closeThenSleep(io: Io, c: *Connection) Io.Cancelable!void {
 }
 
 test "a cancel that lands while a conversation closes is put back for the caller, not lost" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // `sleep` is the program
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // `sleep` is the program
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testremote.environ(gpa);

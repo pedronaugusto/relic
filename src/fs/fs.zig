@@ -512,8 +512,12 @@ pub const Stat = struct {
     fn splitSec(t: Io.Timestamp) u32 {
         const whole = WholeSeconds.fromTimestamp(t, .down);
         if (whole.compare(.fromRaw(0)) == .lt) return 0;
-        const sec = whole.raw();
-        return @truncate(@as(u96, @intCast(sec)));
+        // 32 bits of it, as git's `(unsigned int)` keeps: the seconds past
+        // the start of their span of 2^32.
+        const span_start = whole.floor(.fromRaw(1 << 32));
+        const within = span_start.saturatingDurationTo(whole).convert(.second, u32, .exact) catch
+            aegis.assert.never("seconds within a span of 2^32 hold in 32 bits");
+        return within.raw();
     }
 
     const Nanoseconds = aegis.units.Instant(.real, .nanosecond, i96);
@@ -523,7 +527,9 @@ pub const Stat = struct {
     fn splitNsec(t: Io.Timestamp) u32 {
         const at = Nanoseconds.fromTimestamp(t, .exact);
         const second_start = at.floor(.fromRaw(second_ns));
-        return @intCast(second_start.saturatingDurationTo(at).raw());
+        const within = second_start.saturatingDurationTo(at).convert(.nanosecond, u32, .exact) catch
+            aegis.assert.never("the nanoseconds within a second are below a billion");
+        return within.raw();
     }
 };
 
@@ -1597,6 +1603,19 @@ pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
         first = false;
     }
     return out;
+}
+
+test "a time is split as git's index keeps it: its seconds modulo 2^32, none before 1970, and its nanoseconds within the second" {
+    const ns_per_s = std.time.ns_per_s;
+    const past_wrap: Io.Timestamp = .{ .nanoseconds = ((1 << 32) + 7) * ns_per_s + 123 };
+    try std.testing.expectEqual(@as(u32, 7), Stat.splitSec(past_wrap));
+    try std.testing.expectEqual(@as(u32, 123), Stat.splitNsec(past_wrap));
+    const last: Io.Timestamp = .{ .nanoseconds = ((1 << 32) - 1) * ns_per_s + ns_per_s - 1 };
+    try std.testing.expectEqual(@as(u32, (1 << 32) - 1), Stat.splitSec(last));
+    try std.testing.expectEqual(@as(u32, ns_per_s - 1), Stat.splitNsec(last));
+    const before_epoch: Io.Timestamp = .{ .nanoseconds = -5 * ns_per_s + 250 };
+    try std.testing.expectEqual(@as(u32, 0), Stat.splitSec(before_epoch));
+    try std.testing.expectEqual(@as(u32, 250), Stat.splitNsec(before_epoch));
 }
 
 test "the filesystem's timestamp resolution is measured, not assumed" {

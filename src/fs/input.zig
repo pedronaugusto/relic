@@ -85,7 +85,7 @@ pub fn readSecretFile(
     sub_path: []const u8,
     max_bytes: usize,
 ) (aegis.own.ReadFileError)!?aegis.SecretBytes {
-    var file = dir.openFile(io, sub_path, .{ .allow_directory = builtin.os.tag != .windows }) catch |err| switch (err) {
+    var file = dir.openFile(io, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         else => |e| return e,
     };

@@ -456,22 +456,22 @@ test "each encoding is converted as the host's git log converts it where its ico
 // record, each within a test's time on a Windows runner, x86_64's or
 // arm64's.
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 1 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(0) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(0) else return error.SkipZigTest;
 }
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 2 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(1) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(1) else return error.SkipZigTest;
 }
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 3 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(2) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(2) else return error.SkipZigTest;
 }
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 4 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(3) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(3) else return error.SkipZigTest;
 }
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 5 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(4) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(4) else return error.SkipZigTest;
 }
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 6 of 6" {
-    if (comptime builtin.os.tag == .windows) try heldIconvAsRecorded(5) else return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) try heldIconvAsRecorded(5) else return error.SkipZigTest;
 }
 
 comptime {
@@ -517,7 +517,7 @@ fn heldIconvAsRecorded(part: u8) !void {
     const version_line = std.mem.trimEnd(u8, said.stdout, "\r\n");
     const release = if (std.mem.startsWith(u8, version_line, "git version ")) version_line["git version ".len..] else version_line;
     const source: [2][]const u8 = .{ try a.print("git-{s}", .{release}), "-" };
-    const arch = builtin.cpu.arch;
+    const arch = builtin.target.cpu.arch;
     const dll_bytes = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, dll }), a, .limited(64 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dll_bytes, &digest, .{});
@@ -570,7 +570,7 @@ fn heldIconvAsRecorded(part: u8) !void {
 /// as a path within the tree. The prefix is the git's own, not a name
 /// assumed: `ucrt64` or `mingw64`, whichever the build has.
 fn heldIconv(a: std.mem.Allocator, exec_path: []const u8) !struct { tree: []const u8, dll: []const u8 } {
-    const path = std.fs.path;
+    const path = std.Io.Dir.path;
     const libexec = path.dirname(exec_path) orelse return error.NotAGitExecPath;
     const prefix = path.dirname(libexec) orelse return error.NotAGitExecPath;
     if (!std.mem.eql(u8, path.basename(exec_path), "git-core") or !std.mem.eql(u8, path.basename(libexec), "libexec")) return error.NotAGitExecPath;
@@ -605,9 +605,9 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
 fn host() !Host {
     const known = judge.load(.acquire);
     if (known != unjudged) return @fromBackingInt(@intCast(known));
-    const found: Host = switch (builtin.os.tag) {
+    const found: Host = switch (builtin.target.os.tag) {
         .linux => try gitLibc(testing.allocator, testing.io),
-        else => hostOf(builtin.os.tag, builtin.abi),
+        else => hostOf(builtin.target.os.tag, builtin.target.abi),
     };
     judge.store(@backingInt(found), .release);
     return found;
@@ -627,7 +627,7 @@ fn gitLibc(gpa: std.mem.Allocator, io: Io) !Host {
     var env = try testgit.programEnviron(a);
     const said = try testgit.run(a, io, .{ .argv = &.{ testgit.program(), "--exec-path" }, .environ_map = &env });
     if (said.term != .exited or said.term.exited != 0) return error.GitFailed;
-    const git = try std.fs.path.join(a, &.{ std.mem.trimEnd(u8, said.stdout, "\r\n"), "git" });
+    const git = try std.Io.Dir.path.join(a, &.{ std.mem.trimEnd(u8, said.stdout, "\r\n"), "git" });
     var buffer: [64 * 1024]u8 = undefined;
     return libcOf(try Io.Dir.cwd().readFile(io, git, &buffer));
 }
@@ -937,7 +937,7 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
             error.WorkingTreeEncodingRoundtrip => null,
             else => |e| return e,
         };
-        if (builtin.os.tag == .linux) try testing.expectEqual(case.linux, ours_tree != null);
+        if (builtin.target.os.tag == .linux) try testing.expectEqual(case.linux, ours_tree != null);
         if ((try host()) == .musl and theirs_ok != case.linux) continue;
         testing.expectEqual(theirs_ok, ours_tree != null) catch |err| {
             std.debug.print("{?s} with {s}: git {s} it\n", .{ case.list, case.file[0], if (theirs_ok) "stored" else "refused" });

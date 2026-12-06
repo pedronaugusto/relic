@@ -138,7 +138,7 @@ pub fn configured(arena: Allocator, io: Io, config: *const config_mod.Config, di
 
 /// Whether git makes its own checks of the volumes before it asks a monitor
 /// (`HAVE_FSMONITOR_OS_SETTINGS`): where it has a daemon of its own.
-const os_settings = builtin.os.tag == .linux or builtin.os.tag.isDarwin() or builtin.os.tag == .windows;
+const os_settings = builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin() or builtin.target.os.tag == .windows;
 
 /// git's `check_for_incompatible` for a hook or the daemon: a working tree
 /// on another machine's volume is no monitor unless `fsmonitor.allowRemote`
@@ -151,7 +151,7 @@ fn compatible(io: Io, config: *const config_mod.Config, dirs: Dirs) Self.Error!b
         else => return false,
     };
     if (volume.remote and !try config.getBool("fsmonitor.allowremote", false)) return false;
-    if (builtin.os.tag == .windows and config.find("core.virtualfilesystem") != null) return false;
+    if (builtin.target.os.tag == .windows and config.find("core.virtualfilesystem") != null) return false;
     return true;
 }
 
@@ -162,7 +162,7 @@ fn compatible(io: Io, config: *const config_mod.Config, dirs: Dirs) Self.Error!b
 /// monitor, and so is a directory that cannot be asked.
 fn daemonConfigured(arena: Allocator, io: Io, config: *const config_mod.Config, dirs: Dirs) Self.Error!?Source {
     if (!try compatible(io, config, dirs)) return null;
-    if (!os_settings or builtin.os.tag == .windows) return .{ .daemon = .{ .git_dir = dirs.git_dir } };
+    if (!os_settings or builtin.target.os.tag == .windows) return .{ .daemon = .{ .git_dir = dirs.git_dir } };
     // `fsmonitor__is_fs_remote(gitdir) < 1`: a git directory that cannot be
     // asked keeps the socket where it is.
     const git_volume: ?airlock.Volume = airlock.Volume.of(io, dirs.git_dir.get()) catch |err| switch (err) {
@@ -171,7 +171,7 @@ fn daemonConfigured(arena: Allocator, io: Io, config: *const config_mod.Config, 
     };
     const moved = if (git_volume) |v| v.remote else false;
     const socket: ?[]const u8 = if (moved) (try movedSocket(arena, io, config, dirs)) orelse return null else null;
-    const socket_volume = if (socket) |path| try volumeOfPath(io, std.fs.path.dirname(path) orelse "/") else git_volume;
+    const socket_volume = if (socket) |path| try volumeOfPath(io, std.Io.Dir.path.dirname(path) orelse "/") else git_volume;
     if (!takesSockets(socket_volume)) return null;
     return .{ .daemon = .{ .git_dir = dirs.git_dir, .socket = socket } };
 }
@@ -218,8 +218,8 @@ fn movedSocket(arena: Allocator, io: Io, config: *const config_mod.Config, dirs:
     const dir: []const u8 = if (config.find("fsmonitor.socketdir")) |e| e.value orelse return error.MissingPath else "";
     const written = try arena.print("{s}/.git-fsmonitor-{s}", .{ if (dir.len != 0) dir else "~", digest.hex(&hex) });
     const path = try config_mod.interpolatePath(arena, written, config.context.home);
-    if (std.fs.path.isAbsolute(path)) return path;
-    return try std.fs.path.join(arena, &.{ top, path });
+    if (std.Io.Dir.path.isAbsolute(path)) return path;
+    return try std.Io.Dir.path.join(arena, &.{ top, path });
 }
 
 test "a socket's volume takes it unless remote, FAT or NTFS, or unknown" {
@@ -341,7 +341,7 @@ fn askDaemon(arena: Allocator, io: Io, daemon: Daemon, since: []const u8) Error!
 fn converseWithDaemon(arena: Allocator, io: Io, daemon: Daemon, since: []const u8) Error!?[]const u8 {
     const read_buffer = try arena.alloc(u8, pkt_line.max_line);
     var write_buffer: [4096]u8 = undefined;
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         const name = (try pipeName(arena, io, daemon.git_dir.get())) orelse return null;
         const pipe = Io.Dir.openFileAbsolute(io, name, .{ .mode = .read_write }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -406,7 +406,7 @@ fn exchange(arena: Allocator, w: *Io.Writer, r: *Io.Reader, message: []const u8)
 }
 
 /// The longest socket path `connect` takes, its NUL not counted.
-const max_socket_path = if (builtin.os.tag == .windows or !Io.net.has_unix_sockets)
+const max_socket_path = if (builtin.target.os.tag == .windows or !Io.net.has_unix_sockets)
     0
 else
     @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len - 1;
@@ -449,18 +449,18 @@ fn socketPath(arena: Allocator, io: Io, daemon: Daemon) Error!?[]const u8 {
             error.Canceled => return error.Canceled,
             else => return null,
         };
-        break :absolute try std.fs.path.join(arena, &.{ buffer[0..dir_len], daemon_name });
+        break :absolute try std.Io.Dir.path.join(arena, &.{ buffer[0..dir_len], daemon_name });
     };
     if (absolute.len <= max_socket_path) return absolute;
     if (std.process.currentPath(io, &buffer)) |cwd_len| {
         const cwd = buffer[0..cwd_len];
-        const relative = try std.fs.path.relativeAllocPosix(arena, cwd, cwd, absolute);
+        const relative = try std.Io.Dir.path.relativeAllocPosix(arena, cwd, cwd, absolute);
         if (relative.len <= max_socket_path) return relative;
     } else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {},
     }
-    if (builtin.os.tag == .linux and daemon.socket == null) {
+    if (builtin.target.os.tag == .linux and daemon.socket == null) {
         const through_handle = try arena.print("/proc/self/fd/{d}/" ++ daemon_name, .{daemon.git_dir.get().handle});
         if (through_handle.len <= max_socket_path) return through_handle;
     }
@@ -584,7 +584,7 @@ test "a git directory on another machine's volume has its socket in fsmonitor.so
         .{ .text = "", .want = "/home/me/.git-fsmonitor-" ++ hex },
         .{ .text = "[fsmonitor]\n\tsocketDir =\n", .want = "/home/me/.git-fsmonitor-" ++ hex },
         .{ .text = "[fsmonitor]\n\tsocketDir = ~/s\n", .want = "/home/me/s/.git-fsmonitor-" ++ hex },
-        .{ .text = "[fsmonitor]\n\tsocketDir = run\n", .want = try std.fs.path.join(arena, &.{ top, "run/.git-fsmonitor-" ++ hex }) },
+        .{ .text = "[fsmonitor]\n\tsocketDir = run\n", .want = try std.Io.Dir.path.join(arena, &.{ top, "run/.git-fsmonitor-" ++ hex }) },
     };
     for (cases) |case| {
         var config = try config_mod.Config.parseText(gpa, case.text, .local);

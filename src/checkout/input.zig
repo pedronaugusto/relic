@@ -75,7 +75,7 @@ test "a read past its limit fails, and a link's target is the link's" {
     @memset(big, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "long", .data = big });
     try std.testing.expectError(error.StreamTooLong, file(io, tmp.dir, "long", std.testing.allocator, .gitdir));
-    if (@import("builtin").os.tag == .windows) return;
+    if (@import("builtin").target.os.tag == .windows) return;
     try tmp.dir.symLink(io, "gitdir", "pointer", .{});
     var buffer: [max_link_len]u8 = undefined;
     try std.testing.expectEqualStrings("gitdir", try link(io, tmp.dir, "pointer", &buffer));

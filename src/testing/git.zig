@@ -324,9 +324,9 @@ pub const Repo = struct {
     pub fn addRemote(r: *Repo, io: Io, name: []const u8, url: []const u8) !void {
         var key_buf: [256]u8 = undefined;
         var refspec_buf: [512]u8 = undefined;
-        const fetch_key = try std.fmt.bufPrint(&key_buf, "remote.{s}.fetch", .{name});
-        const url_key = try std.fmt.bufPrint(key_buf[fetch_key.len..], "remote.{s}.url", .{name});
-        const refspec = try std.fmt.bufPrint(&refspec_buf, "+refs/heads/*:refs/remotes/{s}/*", .{name});
+        const fetch_key = try std.mem.print((&key_buf), "remote.{s}.fetch", .{name});
+        const url_key = try std.mem.print(key_buf[fetch_key.len..], "remote.{s}.url", .{name});
+        const refspec = try std.mem.print((&refspec_buf), "+refs/heads/*:refs/remotes/{s}/*", .{name});
         try r.configure(io, &.{
             .{ .set = .{ .name = url_key, .value = url } },
             .{ .set = .{ .name = fetch_key, .value = refspec } },
@@ -946,7 +946,7 @@ pub fn copiesWhole(gpa: Allocator, io: Io, dir: Io.Dir) !bool {
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
-            .directory => if (std.mem.eql(u8, entry.path, ".git" ++ std.fs.path.sep_str ++ "worktrees")) return false,
+            .directory => if (std.mem.eql(u8, entry.path, ".git" ++ std.Io.Dir.path.sep_str ++ "worktrees")) return false,
             .file => {},
             else => return false,
         }

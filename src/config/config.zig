@@ -2672,13 +2672,13 @@ test "path settings read as git_config_pathname: :(optional), bare names, a stat
     // directory that cannot be searched, and a file standing where a
     // directory would be (ENOTDIR, which std's macOS stat reads as
     // `FileNotFound` and airlock's tells apart).
-    if (builtin.os.tag == .windows) return;
+    if (builtin.target.os.tag == .windows) return;
     try tmp.dir.createDir(io, "shut", .fromMode(0));
     defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
     var unstatable: std.ArrayList([]const u8) = .empty;
     defer unstatable.deinit(gpa);
     // Root searches any directory.
-    const euid = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid = if (builtin.target.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
     if (euid != 0) try unstatable.append(gpa, "[p]\n\tv = :(optional)shut/x\n");
     try unstatable.append(gpa, "[p]\n\tv = :(optional)here/below\n");
     for (unstatable.items) |text| {
