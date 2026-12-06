@@ -530,15 +530,17 @@ pub fn dev(b: *std.Build, tools: type) void {
         // the same repository from two processes and two tasks at once.
         // Whether that is free of races is a claim a race detector can check
         // and a reader cannot: preflight's ThreadSanitizer build of the
-        // tests, `bay test -Dci-tsan=true`, each test's bound scaled for it.
+        // tests, `bay dev hardened-tsan`, each test's bound scaled for it.
         .hardened = .{},
         // The comparisons with git run on the riscv64 machine too, with
         // preflight's held git (ci/workflow.json `git`), already on the
-        // machine; Alpine's git-lfs is the LFS comparisons' (the git it
-        // pulls in stays behind the held one on the path), and its
-        // ssh-keygen and gpg the signing tests', which a hosted Linux job
-        // requires (`testing/git.zig`'s `signersRequired`).
-        .vm_packages = &.{ "git-lfs", "openssh-keygen", "gnupg" },
+        // machine; Alpine's ssh-keygen and gpg are the signing tests',
+        // which a hosted Linux job requires (`testing/git.zig`'s
+        // `signersRequired`). The LFS comparisons are held to git-lfs
+        // 3.8.0, which Alpine's repositories do not carry (theirs is
+        // 3.7.1): the release's own riscv64 build is a tree of its own.
+        .vm_packages = &.{ "openssh-keygen", "gnupg" },
+        .vm_trees = lfsTree(b, target),
         .test_timeout = if (large_objects) .{ .bound = .{
             .limit = .fromSeconds(40 * 60),
             .reason = "the blob past 4 GiB goes through relic and git several times over: tens of minutes, within the nightly job's 45",
@@ -671,6 +673,20 @@ fn lazyModule(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget,
         error.LazyDependencyNeeded => return null,
     };
     return dep.module(name);
+}
+
+/// git-lfs's own riscv64 build of the release the LFS comparisons are held
+/// to, at `bin/git-lfs`, for the riscv64 machine (`vm_trees`). Only a
+/// build for riscv64 fetches it: relic's tiers build riscv64 for that
+/// machine alone, riscv64 being none of `ci/workflow.json`'s targets.
+fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget) []const std.Build.LazyPath {
+    if (target.result.cpu.arch != .riscv64) return &.{};
+    const release = b.dependencyLazy("git_lfs_riscv64", .{}) catch |err| switch (err) {
+        error.LazyDependencyNeeded => return &.{},
+    };
+    const tree = b.addWriteFiles();
+    _ = tree.addCopyFile(release.path("git-lfs"), "bin/git-lfs");
+    return b.allocator.dupe(std.Build.LazyPath, &.{tree.getDirectory()}) catch @panic("out of memory");
 }
 
 /// Every example, listed rather than globbed: a build graph that scans a
