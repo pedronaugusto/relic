@@ -45,16 +45,16 @@ const FakeDaemon = struct {
     /// Each question, one per line.
     asked: std.ArrayList(u8) = .empty,
 
-    const Listener = if (builtin.os.tag == .windows) Pipe else Io.net.Server;
+    const Listener = if (builtin.target.os.tag == .windows) Pipe else Io.net.Server;
 
     fn start(gpa: Allocator, io: Io, r: *testgit.Repo) !*FakeDaemon {
         const top = try r.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(top);
-        const absolute = try std.fs.path.join(gpa, &.{ top, ".git", "fsmonitor--daemon.ipc" });
+        const absolute = try std.Io.Dir.path.join(gpa, &.{ top, ".git", "fsmonitor--daemon.ipc" });
         defer gpa.free(absolute);
         var path: []u8 = undefined;
         var listener: Listener = undefined;
-        if (builtin.os.tag == .windows) {
+        if (builtin.target.os.tag == .windows) {
             // git for Windows' name: `\\.\pipe\` and the path, the drive's
             // `:` as `_`.
             path = try std.mem.concat(gpa, u8, &.{ "\\\\.\\pipe\\", absolute });
@@ -68,7 +68,7 @@ const FakeDaemon = struct {
             // name is past what a socket address holds.
             const cwd = try std.process.currentPathAlloc(io, gpa);
             defer gpa.free(cwd);
-            path = try std.fs.path.relativeAllocPosix(gpa, cwd, cwd, absolute);
+            path = try std.Io.Dir.path.relativeAllocPosix(gpa, cwd, cwd, absolute);
             errdefer gpa.free(path);
             if (path.len >= @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len) return error.SkipZigTest;
             const address: Io.net.UnixAddress = .{ .path = path };
@@ -87,7 +87,7 @@ const FakeDaemon = struct {
         const io = d.io;
         d.stopping.store(true, .release);
         // A client of its own wakes the daemon from its wait.
-        if (builtin.os.tag == .windows) {
+        if (builtin.target.os.tag == .windows) {
             if (Io.Dir.openFileAbsolute(io, d.path, .{ .mode = .read_write })) |pipe| pipe.close(io) else |_| {}
         } else {
             const address: Io.net.UnixAddress = .{ .path = d.path };
@@ -119,7 +119,7 @@ const FakeDaemon = struct {
             const read_buffer = d.gpa.alloc(u8, pkt_line.max_line) catch return;
             defer d.gpa.free(read_buffer);
             var write_buffer: [256]u8 = undefined;
-            if (builtin.os.tag == .windows) {
+            if (builtin.target.os.tag == .windows) {
                 const pipe = d.listener.accept() catch return;
                 defer Pipe.hangUp(io, pipe);
                 if (d.stopping.load(.acquire)) return;
@@ -533,7 +533,7 @@ test "git's own daemon, where git has one, answers this package as it answers gi
     // tree's: a failure below prints it.
     const top = try r.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(top);
-    const trace = try std.fs.path.join(gpa, &.{ top, ".git", "fsmonitor-trace" });
+    const trace = try std.Io.Dir.path.join(gpa, &.{ top, ".git", "fsmonitor-trace" });
     defer gpa.free(trace);
     try r.isolated.?.put("GIT_TRACE_FSMONITOR", trace);
     // A git built without the daemon says so, and the test has nothing to
@@ -576,7 +576,7 @@ test "git's own daemon, where git has one, answers this package as it answers gi
 
 test "a cancel that lands in the conversation with the daemon is returned, not taken for no answer" {
     // Windows talks to its daemon through a named pipe's file reads and writes.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;

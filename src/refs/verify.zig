@@ -170,7 +170,7 @@ const Checker = struct {
                 else => |e| return e,
             };
             var referent: []const u8 = real;
-            if (std.mem.startsWith(u8, real, git_dir) and real.len > git_dir.len and std.fs.path.isSep(real[git_dir.len]))
+            if (std.mem.startsWith(u8, real, git_dir) and real.len > git_dir.len and std.Io.Dir.path.isSep(real[git_dir.len]))
                 referent = real[git_dir.len + 1 ..];
             return c.symrefTarget(path, name, referent, true);
         }

@@ -121,7 +121,7 @@ const Node = struct {
     /// git's `PARENT2`: reached from a boundary.
     below: bool = false,
     /// The paths still to be placed, by index, or `null`.
-    active: ?std.DynamicBitSetUnmanaged = null,
+    active: ?std.bit_set.Dynamic = null,
 };
 
 const Path = struct { oid: Oid, index: usize };
@@ -207,7 +207,7 @@ const LastModified = struct {
         for (lm.all, 0..) |path, i| lm.open.getPtr(path).?.index = i;
     }
 
-    fn activeOf(lm: *LastModified, n: *Node) Allocator.Error!*std.DynamicBitSetUnmanaged {
+    fn activeOf(lm: *LastModified, n: *Node) Allocator.Error!*std.bit_set.Dynamic {
         if (n.active == null) n.active = try .initEmpty(lm.gpa, lm.all.len);
         return &n.active.?;
     }
@@ -237,7 +237,7 @@ const LastModified = struct {
             start.queued = true;
             (try lm.activeOf(start)).setRangeValue(.{ .start = 0, .end = lm.all.len }, true);
         }
-        var scratch: std.DynamicBitSetUnmanaged = try .initEmpty(lm.gpa, lm.all.len);
+        var scratch: std.bit_set.Dynamic = try .initEmpty(lm.gpa, lm.all.len);
         defer scratch.deinit(lm.gpa);
         var popped: usize = 0;
         while (queue.pop()) |q| {
@@ -286,7 +286,7 @@ const LastModified = struct {
 
     /// git's `process_parent`: the paths `c` holds as `parent` does pass to
     /// it, and it is queued when it has any.
-    fn processParent(lm: *LastModified, queue: *Queue, scratch: *std.DynamicBitSetUnmanaged, c: *Node, parent: *Node) Error!void {
+    fn processParent(lm: *LastModified, queue: *Queue, scratch: *std.bit_set.Dynamic, c: *Node, parent: *Node) Error!void {
         const active_c = try lm.activeOf(c);
         const active_p = try lm.activeOf(parent);
         var changes = try lm.diffOf(parent.tree, c.tree);

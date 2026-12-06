@@ -44,7 +44,7 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository, args: 
 /// line; against it relic's answer is held to `-e ^`'s, every line too.
 fn compareEmpty(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository) !void {
     const options: grep_mod.Options = .{ .patterns = &.{""} };
-    if (builtin.os.tag == .macos) {
+    if (builtin.target.os.tag == .macos) {
         var c = try git.capture(io, &.{ "grep", "-e", "" });
         defer c.deinit(gpa);
         if (c.code == 128 and std.mem.find(u8, c.stderr, "-e option, '': empty (sub)expression") != null)

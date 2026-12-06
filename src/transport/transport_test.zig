@@ -1394,7 +1394,7 @@ test "http.sslVersion=tlsv1.3 and http.pinnedPubkey hold the server as curl hold
     for ([_]Case{
         .{ .front = old, .key = "http.sslVersion", .value = "tlsv1.3", .fetched = false, .refused = error.TlsFailed },
         .{ .front = old, .key = "http.sslVersion", .value = "tlsv1.2", .fetched = true },
-        .{ .front = front, .key = "http.sslVersion", .value = "tlsv1.3", .fetched = true, .git = builtin.os.tag != .macos },
+        .{ .front = front, .key = "http.sslVersion", .value = "tlsv1.3", .fetched = true, .git = builtin.target.os.tag != .macos },
         .{ .front = front, .key = "http.pinnedPubkey", .value = right, .fetched = true },
         .{ .front = front, .key = "http.pinnedPubkey", .value = try arena.print("{s};{s}", .{ wrong, right }), .fetched = true },
         .{ .front = front, .key = "http.pinnedPubkey", .value = wrong, .fetched = false },
@@ -2464,14 +2464,14 @@ const SubmoduleWorld = struct {
             defer gpa.free(text);
             var moved = false;
             for (moves) |move| {
-                if (std.mem.indexOf(u8, text, move[0]) == null) continue;
+                if (std.mem.find(u8, text, move[0]) == null) continue;
                 const next = try std.mem.replaceOwned(u8, gpa, text, move[0], move[1]);
                 gpa.free(text);
                 text = next;
                 moved = true;
             }
             for ([_][]const u8{ &built.root.sub_path, built.host }) |left| {
-                if (std.mem.indexOf(u8, text, left) != null) {
+                if (std.mem.find(u8, text, left) != null) {
                     std.debug.print("{s} still names the built world's {s}\n", .{ entry.path, left });
                     return error.WorldNotMoved;
                 }

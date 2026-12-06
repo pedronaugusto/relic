@@ -1038,7 +1038,7 @@ pub const Store = struct {
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.path);
-            if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+            if (std.Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, name, std.Io.Dir.path.sep, '/');
             if (!isRefName(name)) continue;
             if (owner) |want| if (names.parseWorktreeRef(name).owner != want) continue;
             try out.append(arena, if (prefix.len == 0) name else try std.mem.concat(arena, u8, &.{ prefix, name }));
