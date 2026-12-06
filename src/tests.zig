@@ -66,6 +66,12 @@ test {
     _ = @import("lfs_tests.zig");
 }
 
+// The quick form's roots (`-Dsuite=quick`), each a subset of this one: named
+// here so the whole suite compiles them and runs what they hold.
+test {
+    _ = @import("quick_tests.zig");
+}
+
 // The core's own tests: its facades keep the contract.
 test {
     _ = @import("core.zig");

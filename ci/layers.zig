@@ -64,23 +64,23 @@ pub const modules: []const gantry.NamedModule = &.{
 pub const references: []const gantry.rules.ReferenceRule = &.{
     .{ .name = "named dependencies", .unresolved_only = true, .except_targets = &.{ "aegis", "build_options", "builtin", "conduit", "reactor", "root", "std", "sweep", "parallax", "relic_lfs", "uplink", "cloak", "strand", "airlock", "airlock.testing", "warp", "xenoglyph", "ladar", "shakedown", "testdata", "iconv_record" } },
     .{ .name = "source siblings", .suffix = ".zig", .relative = true, .except_targets = &.{"src/**"} },
-    .{ .name = "facade imports", .target = "src/commit.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/config.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/diff.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/hash.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/index.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/merge.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/maintenance.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/object.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/odb.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/patch.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/pretty.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/refs.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/repo.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/rev_walk.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/submodule.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/transport.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
-    .{ .name = "facade imports", .target = "src/worktree.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/commit.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/config.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/diff.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/hash.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/index.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/merge.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/maintenance.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/object.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/odb.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/patch.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/pretty.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/refs.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/repo.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/rev_walk.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/submodule.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/transport.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
+    .{ .name = "facade imports", .target = "src/worktree.zig", .relative = true, .except_from = &.{ "src/core.zig", "src/testing/**", "src/tests.zig", "src/quick_tests.zig", "src/**/*_test.zig" } },
     // The three modules' layering (designs: relic's core, `relic` and
     // `relic_lfs`): the core imports neither public root nor LFS; LFS
     // reaches the core through `relic_core`, never by path and never the
@@ -95,7 +95,7 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
 };
 
 /// Files of the one test module, which holds the core's files and LFS's.
-const test_files = .{ "src/testing/**", "src/tests.zig", "src/lfs_tests.zig", "src/**/*_test.zig", "src/benchmark.zig" };
+const test_files = .{ "src/testing/**", "src/tests.zig", "src/lfs_tests.zig", "src/quick_tests.zig", "src/quick_lfs_tests.zig", "src/**/*_test.zig", "src/benchmark.zig" };
 /// relic_lfs's own files.
 const lfs_files = .{ "src/lfs/**", "src/lfs.zig" };
 

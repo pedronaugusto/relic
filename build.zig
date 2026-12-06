@@ -2,6 +2,9 @@ const std = @import("std");
 /// airlock's build, for its test seam and the aegis it is built on.
 const airlock_build = @import("airlock");
 
+/// The tests a test binary holds (`-Dsuite`).
+const Suite = enum { whole, quick };
+
 /// The ref formats the tests' comparisons with git run in (`-Dref-formats`).
 const RefFormats = enum { files, reftable, both };
 
@@ -360,8 +363,17 @@ pub fn dev(b: *std.Build, tools: type) void {
     // core's production files import test helpers by path for their in-file
     // tests, and LFS's tests share those helpers, so a separate LFS test
     // module over the core module holds them twice and does not compile.
+    // Which tests the binary holds: the whole suite, or its quick form, the
+    // core's files with their own tests and none of the suites that compare
+    // relic with git or sweep its crash and cancel points, which the ci
+    // tier runs (`ci/workflow.json`'s `suite_args`) and the release and
+    // nightly tiers run whole.
+    const suite = b.option(Suite, "suite", "The tests the binary holds: whole (the default), or quick, the files' own tests without the suites that compare relic with git") orelse .whole;
     const test_module = p.createModule(.{
-        .root_source_file = p.path("src/tests.zig"),
+        .root_source_file = p.path(switch (suite) {
+            .whole => "src/tests.zig",
+            .quick => "src/quick_tests.zig",
+        }),
         .target = target,
         .optimize = optimize,
         // The imports of the modules a consumer gets.
