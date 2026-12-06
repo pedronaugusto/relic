@@ -482,9 +482,9 @@ fn holderOf(io: Io, repo: *Repository, clock: date.Context) Self.Error!?Holder {
     holder.host_len = @min(host.len, holder.host_buf.len);
     @memcpy(holder.host_buf[0..holder.host_len], host[0..holder.host_len]);
     var mine: [fs.max_host_name]u8 = undefined;
-    if (!std.mem.eql(u8, holder.host(), try fs.hostName(&mine))) return holder;
+    if (!std.mem.eql(u8, holder.host(), try fs.hostName(io, &mine))) return holder;
     // `kill(pid, 0)`; a platform that cannot say counts it there.
-    const alive = if (std.math.cast(u32, pid)) |id| fs.processAlive(id) orelse true else false;
+    const alive = if (std.math.cast(u32, pid)) |id| fs.processAlive(io, id) orelse true else false;
     return if (alive) holder else null;
 }
 
@@ -496,7 +496,7 @@ fn lockGc(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Erro
     defer lock.deinit(io);
     if (!options.force) if (try holderOf(io, repo, options.clock)) |holder| return holder;
     var host_buf: [fs.max_host_name]u8 = undefined;
-    try lock.print("{d} {s}", .{ fs.currentPid(), try fs.hostName(&host_buf) });
+    try lock.print("{d} {s}", .{ fs.currentPid(), try fs.hostName(io, &host_buf) });
     try lock.commit(io);
     return null;
 }

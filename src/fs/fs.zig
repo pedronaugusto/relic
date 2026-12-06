@@ -1376,7 +1376,7 @@ pub fn staleReport(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!Stal
         else => return none,
     }) orelse return none;
     const pid = held.pid orelse return .{ .held = true, .pid = null, .holder_alive = null };
-    return .{ .held = true, .pid = pid, .holder_alive = processAlive(pid) };
+    return .{ .held = true, .pid = pid, .holder_alive = processAlive(io, pid) };
 }
 
 /// This process's id.
@@ -1384,10 +1384,13 @@ pub const currentPid = platform.currentPid;
 
 /// Whether a process has the id `pid`, as conduit asks the system; a
 /// number the platform's ids cannot hold names no process at all: the file
-/// was written by something else.
-pub fn processAlive(pid: u32) ?bool {
+/// was written by something else. `null` where the system will not say, and
+/// under `conduit.testing`'s `Io`, whose processes are none of the system's.
+pub fn processAlive(io: Io, pid: u32) ?bool {
     const id = std.math.cast(conduit.Child.Id, pid) orelse return false;
-    return conduit.processExists(id);
+    return conduit.processExists(io, id) catch |err| switch (err) {
+        error.Unsupported => null,
+    };
 }
 
 /// The longest host name `hostName` gives.
@@ -1398,8 +1401,8 @@ pub const HostNameError = conduit.HostNameError;
 
 /// This machine's name, as git's `xgethostname` reads it: what a lock
 /// that names its holder by host and process says, as `gc.pid` does.
-pub fn hostName(buf: *[max_host_name]u8) HostNameError![]const u8 {
-    return conduit.hostName(buf);
+pub fn hostName(io: Io, buf: *[max_host_name]u8) HostNameError![]const u8 {
+    return conduit.hostName(io, buf);
 }
 
 /// Whether `<sub_path>.lock` exists in `dir`. A cancel is returned.
