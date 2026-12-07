@@ -92,6 +92,29 @@ pub fn gitInputSettings(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ
     return outcome.stdout;
 }
 
+/// Run `git` in `dir` as `gitInputEnv` does, with no input: null where it
+/// succeeds, else what it said on its standard error, the caller's. For a
+/// comparison whose oracle may refuse for a reason of its own build, which
+/// the test names by git's words rather than taking any failure for it.
+pub fn gitFailure(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map, args: []const []const u8) !?[]u8 {
+    try testgit.requireGit(gpa, io);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, "git");
+    try argv.appendSlice(gpa, &testgit.default_settings);
+    try argv.appendSlice(gpa, args);
+    var outcome = try program.run(gpa, io, .{ .environ = env }, .{
+        .argv = argv.items,
+        .cwd = .{ .dir = .of(dir) },
+    }, .{});
+    gpa.free(outcome.stdout);
+    if (outcome.succeeded()) {
+        gpa.free(outcome.stderr);
+        return null;
+    }
+    return outcome.stderr;
+}
+
 /// The absolute path of `dir`. The result is the caller's.
 pub fn absolutePath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
     const path = try dir.realPathFileAlloc(io, ".", gpa);
