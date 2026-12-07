@@ -5,8 +5,8 @@
 //!
 //! It takes git's arguments: the repository's path.
 //!
-//! `zig build test` builds this and hands the test binary its path through
-//! `build_options`.
+//! `zig build test` builds this and hands the tests its path when they run
+//! (`testing/helpers.zig`).
 
 const std = @import("std");
 const Io = std.Io;

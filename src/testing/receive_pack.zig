@@ -9,8 +9,8 @@
 //! `GIT_COMMITTER_EMAIL` at `GIT_COMMITTER_DATE` (seconds), and the hooks
 //! run with this process's environment.
 //!
-//! `zig build test` builds this and hands the test binary its path through
-//! `build_options`.
+//! `zig build test` builds this and hands the tests its path when they run
+//! (`testing/helpers.zig`).
 
 const std = @import("std");
 const Io = std.Io;
