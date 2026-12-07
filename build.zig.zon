@@ -8,8 +8,8 @@
         },
 
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit#4356bf01ad3e6c40d3e9d3505a1bf242ad27d33c",
-            .hash = "conduit-0.10.6-4rIA76q0FwC5ORkaO4NCuC7wygn7l2tszOBohPy9xtkN",
+            .url = "git+https://github.com/pedronaugusto/conduit#57f07d3a4b2bdccd821dd358f19d464fad14b03a",
+            .hash = "conduit-0.10.6-4rIA75zJFwAGzkXSLw74dHj9ilAWYpuxHPKkRv5eAdMJ",
         },
 
         .sweep = .{
@@ -75,8 +75,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#f630a256e2f21c0e29e982eab129d5736bb183c5",
-            .hash = "preflight-0.20.0-LX1Zwk0rIwBQAELtx-YihCnsu_M6R3WySihWiMfS7091",
+            .url = "git+https://github.com/pedronaugusto/preflight#837dea8c111492aefc883b725a7d7dc060a4b322",
+            .hash = "preflight-0.20.0-LX1ZwnYoJwCmjISmq5XfxrqyzGljkKWuH7rUjDyntMIQ",
         },
 
         .shakedown = .{
