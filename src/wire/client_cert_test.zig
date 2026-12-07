@@ -269,13 +269,16 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
     defer by_git.deinit();
     var by_relic = try testgit.Repo.init(gpa, io, &.{});
     defer by_relic.deinit();
+    const openssl = try testgit.offersSslBackend(gpa, io, "openssl");
     for ([_]*testgit.Repo{ &by_git, &by_relic }, [_]Io.Dir{ tools_git.dir, tools_relic.dir }) |r, tools| {
         try r.addRemote(io, "origin", url);
         try testremote.alreadyHas(gpa, io, root, r);
         try r.setConfig(io, "http.sslCAInfo", front.cert_path);
         // curl's OpenSSL backend reads certificates from files; a
         // system's own backend may look in the person's keychain instead.
-        try r.setConfig(io, "http.sslBackend", "openssl");
+        // A curl of one backend (the Ubuntu runner's, GnuTLS's) reads its
+        // files, and refuses another named.
+        if (openssl) try r.setConfig(io, "http.sslBackend", "openssl");
         try r.setConfig(io, "http.sslCert", cert);
         if (key) |k| try r.setConfig(io, "http.sslKey", k);
         if (case.protected) |answer| {
@@ -328,7 +331,7 @@ fn sideBySideWithout(gpa: Allocator, io: Io, front: *testremote.TlsFront, url: [
     defer by_git.deinit();
     try by_git.addRemote(io, "origin", url);
     try by_git.setConfig(io, "http.sslCAInfo", front.cert_path);
-    try by_git.setConfig(io, "http.sslBackend", "openssl");
+    if (try testgit.offersSslBackend(gpa, io, "openssl")) try by_git.setConfig(io, "http.sslBackend", "openssl");
     try testing.expectError(error.ClientCertificateRejected, relicFetch(gpa, io, by_git.dir, &env));
     if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", false)) |out| {
         gpa.free(out);
