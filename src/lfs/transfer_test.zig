@@ -1496,8 +1496,15 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             try fx.config(d, "lfs.url", lfs_url);
             for (case.config) |kv| try fx.config(d, kv[0], kv[1]);
             fx.server.clearLog();
+            // PROBE (wip/relic-probe-tls): where the tunnel test waits.
+            std.debug.print("probe: tunnel case {d} by {s}: fetch starts\n", .{ n, if (i == 0) "git-lfs" else "relic" });
+            defer std.debug.print("probe: tunnel case {d} by {s}: fetch ended\n", .{ n, if (i == 0) "git-lfs" else "relic" });
             if (i == 0) {
-                try fx.gitWith(d, case.env, &.{ "lfs", "fetch" });
+                var traced: std.ArrayList([2][]const u8) = .empty;
+                defer traced.deinit(gpa);
+                try traced.appendSlice(gpa, case.env);
+                try traced.appendSlice(gpa, &.{ .{ "GIT_TRACE", "1" }, .{ "GIT_TRANSFER_TRACE", "1" }, .{ "GIT_CURL_VERBOSE", "1" } });
+                try fx.gitWith(d, traced.items, &.{ "lfs", "fetch" });
             } else {
                 var env = try fx.env.clone(gpa);
                 defer env.deinit();

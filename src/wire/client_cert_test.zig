@@ -292,7 +292,10 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
     } else try relic_result;
     if (case.relic_only) return;
 
-    const git_ok = if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", false)) |out| blk: {
+    // PROBE (wip/relic-probe-tls): git's diagnostics and curl's trace when its fetch fails.
+    try env.put("GIT_CURL_VERBOSE", "1");
+    std.debug.print("probe: cert case {s} cert={s} key={s}: relic {s}; git fetch starts\n", .{ case.kind, case.cert orelse "-", case.key orelse "-", if (relic_result) |_| "fetched" else |e| @errorName(e) });
+    const git_ok = if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true)) |out| blk: {
         gpa.free(out);
         break :blk true;
     } else |_| false;

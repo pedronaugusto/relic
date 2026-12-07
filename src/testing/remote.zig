@@ -923,8 +923,18 @@ pub const TlsFront = struct {
         try argv.appendSlice(gpa, &.{ "openssl", "s_server", "-accept", "127.0.0.1:0", "-cert", cert_path, "-key", key_path, "-HTTP", "-http_server_binmode" });
         if (options.client_ca) |ca| try argv.appendSlice(gpa, &.{ "-Verify", "1", "-verify_return_error", "-CAfile", ca });
         if (options.version) |flag| try argv.append(gpa, flag);
+        // PROBE (wip/relic-probe-tls): s_server's stderr, and how it ended if it ended before
+        // `stop`, kept in its directory and printed at `stop`.
+        const err_path = try std.Io.Dir.path.join(gpa, &.{ base, "s_server.err" });
+        defer gpa.free(err_path);
+        var wrapped: std.ArrayList([]const u8) = .empty;
+        defer wrapped.deinit(gpa);
+        if (builtin.target.os.tag != .windows) {
+            try wrapped.appendSlice(gpa, &.{ "sh", "-c", "\"$@\" 2>>\"$0\"; echo \"probe: s_server ended with status $? while serving\" >>\"$0\"", err_path });
+        }
+        try wrapped.appendSlice(gpa, argv.items);
         var running = program.start(gpa, io, .{ .environ = &env }, .{
-            .argv = argv.items,
+            .argv = wrapped.items,
             .cwd = .{ .dir = .of(www) },
             .stderr = .ignore,
         }) catch return error.SkipZigTest;
@@ -973,6 +983,11 @@ pub const TlsFront = struct {
 
     /// Stop serving and release everything.
     pub fn stop(f: *TlsFront, io: Io) void {
+        // PROBE (wip/relic-probe-tls)
+        if (f.dir.dir.readFileAlloc(io, "s_server.err", f.gpa, .limited(1 << 16))) |said| {
+            defer f.gpa.free(said);
+            std.debug.print("probe: TlsFront on port {d} at stop; s_server's stderr ({d} bytes):\n{s}\nprobe: end of s_server's stderr\n", .{ f.port, said.len, said });
+        } else |err| std.debug.print("probe: TlsFront on port {d} at stop; no stderr file: {t}\n", .{ f.port, err });
         f.running.deinit(io);
         f.www.close(io);
         f.env.deinit();
