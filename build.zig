@@ -568,25 +568,10 @@ pub fn dev(b: *std.Build, tools: type) void {
     // modules, over every package relic takes. Its program names the
     // entry points that reach a remote, relic_lfs's, and relic_net's
     // network put in a `Means`.
-    const conduit_dependency = p.dependency("conduit", .{ .target = target, .optimize = optimize });
     preflight.addConsumerCheck(b, p, .{
         .package = "relic",
         .program = p.path("ci/consumer.zig"),
         .modules = &.{ "relic", "relic_lfs", "relic_net" },
-        .packages = &.{
-            conduit_dependency,
-            p.dependency("aegis", .{}),
-            p.dependency("reactor", .{}),
-            p.dependency("sweep", .{}),
-            p.dependency("parallax", .{}),
-            airlock_dependency,
-            p.dependency("warp", .{}),
-            p.dependency("xenoglyph", .{}),
-            p.dependency("ladar", .{}),
-            p.dependency("strand", .{}),
-            p.dependency("uplink", .{}),
-            p.dependency("cloak", .{}),
-        },
     });
     // Only relic_net reaches the network's engines. A program over `relic`
     // alone, every public declaration referenced, compiles with uplink and
