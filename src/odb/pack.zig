@@ -16,6 +16,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const io_mod = @import("../testing/io.zig");
+const testtmp = @import("../testing/tmp.zig");
 const entry_mod = @import("pack/entry.zig");
 const input = @import("pack/input.zig");
 const Allocator = std.mem.Allocator;
@@ -3099,7 +3100,7 @@ fn encodeBackOffset(buf: []u8, back: u64) []const u8 {
 /// several read blocks, and one large enough to stream, for the failure
 /// tests below.
 const FailurePack = struct {
-    tmp: std.testing.TmpDir,
+    tmp: testtmp.Owned,
     name_buf: [64]u8 = undefined,
     name_buf2: [80]u8 = undefined,
     name_len: usize = 0,
@@ -3108,21 +3109,26 @@ const FailurePack = struct {
     large: u64 = 0,
 
     fn init(gpa: Allocator, io: Io) !FailurePack {
-        var f: FailurePack = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }) };
-        errdefer f.tmp.cleanup();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
         const noise = try gpa.alloc(u8, 200_000);
         defer gpa.free(noise);
         var prng: std.Random.DefaultPrng = .init(0xfa11);
         prng.random().bytes(noise);
-        var w = try Writer.open(gpa, io, f.tmp.dir, .{ .kind = .sha1, .object_count = 3 }, .{});
+        var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 3 }, .{});
         defer w.deinit(io);
-        f.small = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('1'))), .blob, "small");
-        f.spanning = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('2'))), .blob, noise[0 .. 3 * read_block_bytes]);
-        f.large = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('3'))), .blob, noise);
+        const small = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('1'))), .blob, "small");
+        const spanning = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('2'))), .blob, noise[0 .. 3 * read_block_bytes]);
+        const large = try w.add(try Oid.parse(.sha1, &@as([40]u8, @splat('3'))), .blob, noise);
         const report = try w.finish(io);
         var hex: [hash.max_hex_len]u8 = undefined;
+        var f: FailurePack = .{ .tmp = .init(tmp), .small = small, .spanning = spanning, .large = large };
         f.name_len = (try std.mem.print(&f.name_buf, "pack-{s}", .{report.name.hex(&hex)})).len;
         return f;
+    }
+
+    fn dir(f: *FailurePack) Io.Dir {
+        return f.tmp.borrow().dir;
     }
 
     fn name(f: *const FailurePack) []const u8 {
@@ -3134,14 +3140,14 @@ test "pack inflates preserve I/O and cancellation resource failures" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var fixture = try FailurePack.init(gpa, io);
-    defer fixture.tmp.cleanup();
+    defer fixture.tmp.deinit();
     const faults = try shakedown.FaultIo.init(gpa, io, .{});
     defer faults.deinit();
     const failing_io = faults.io();
     for ([_]Io.File.ReadPositionalError{ error.InputOutput, error.Canceled }) |failure| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = failure }, .times = 0 }};
         try faults.setPlan(&plan);
-        var p = try Pack.open(gpa, io, fixture.tmp.dir, .{ .base = fixture.name(), .kind = .sha1 }, .{});
+        var p = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{});
         defer p.deinit(io);
         // The header's block is read; the rest of the body, through the
         // blocks or streamed, fails.
@@ -3150,7 +3156,7 @@ test "pack inflates preserve I/O and cancellation resource failures" {
         const large = try p.entryHeaderAt(io, fixture.large);
         try std.testing.expectError(failure, p.inflateAt(failing_io, large.data_at, large.size));
         // And with nothing read yet, the first block fails.
-        var fresh = try Pack.open(gpa, io, fixture.tmp.dir, .{ .base = fixture.name(), .kind = .sha1 }, .{});
+        var fresh = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{});
         defer fresh.deinit(io);
         try std.testing.expectError(failure, fresh.inflateAt(failing_io, spanning.data_at, spanning.size));
         try std.testing.expectError(failure, fresh.inflateHead(failing_io, spanning.data_at, spanning.size));
@@ -3164,10 +3170,10 @@ test "the block reader serves every std reader call across block boundaries" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var fixture = try FailurePack.init(gpa, io);
-    defer fixture.tmp.cleanup();
-    var p = try Pack.open(gpa, io, fixture.tmp.dir, .{ .base = fixture.name(), .kind = .sha1 }, .{ .read_cache_bytes = 2 * read_block_bytes });
+    defer fixture.tmp.deinit();
+    var p = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{ .read_cache_bytes = 2 * read_block_bytes });
     defer p.deinit(io);
-    const file = try fixture.tmp.dir.readFileAlloc(io, try std.mem.print(&fixture.name_buf2, "{s}.pack", .{fixture.name()}), gpa, .limited(1 << 20));
+    const file = try fixture.dir().readFileAlloc(io, try std.mem.print(&fixture.name_buf2, "{s}.pack", .{fixture.name()}), gpa, .limited(1 << 20));
     defer gpa.free(file);
 
     // Starting a few bytes before each of the first boundaries, every kind
@@ -3205,14 +3211,14 @@ test "pack header reads preserve I/O and cancellation resource failures" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var fixture = try FailurePack.init(gpa, io);
-    defer fixture.tmp.cleanup();
+    defer fixture.tmp.deinit();
     const faults = try shakedown.FaultIo.init(gpa, io, .{});
     defer faults.deinit();
     const failing_io = faults.io();
     for ([_]Io.File.ReadPositionalError{ error.AccessDenied, error.InputOutput, error.Canceled }) |failure| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = failure }, .times = 0 }};
         try faults.setPlan(&plan);
-        var p = try Pack.open(gpa, io, fixture.tmp.dir, .{ .base = fixture.name(), .kind = .sha1 }, .{});
+        var p = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{});
         defer p.deinit(io);
         try std.testing.expectError(failure, p.entryHeaderAt(failing_io, fixture.small));
         try std.testing.expectError(failure, p.headerAt(failing_io, fixture.small));

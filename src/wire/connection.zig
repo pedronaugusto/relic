@@ -186,8 +186,9 @@ pub const Tail = struct {
     /// The read end, taken from the child, whose own clean-up would
     /// close it under the reading task.
     file: ?conduit.OwnedFile = null,
-    /// The read end, lent to the reading task once the program runs.
-    handed: aegis.BlockingGuarded(?Io.File) = .init(null),
+    /// The read end, lent to the reading task once the program runs:
+    /// `file` keeps it and closes it.
+    handed: aegis.BlockingGuarded(?aegis.own.Unowned(Io.File)) = .init(null),
     handed_set: aegis.Condition = .init(),
     /// Why the reading task stopped, once it has: the pipe's end, a failed
     /// read, or a cancel, which alone leaves something for `finish`.
@@ -215,7 +216,7 @@ pub const Tail = struct {
         var held = try tail.handed.acquire(io);
         defer held.deinit(io);
         while (true) {
-            if (held.value().*) |file| return file;
+            if (held.value().*) |file| return file.get();
             try held.wait(&tail.handed_set, io, .none);
         }
     }
@@ -223,7 +224,7 @@ pub const Tail = struct {
     /// Lend the reading task `file`.
     fn hand(tail: *Tail, io: Io, file: Io.File) void {
         var held = tail.handed.acquireUncancelable(io);
-        held.value().* = file;
+        held.value().* = .of(file);
         held.deinit(io);
         tail.handed_set.signal(io);
     }
