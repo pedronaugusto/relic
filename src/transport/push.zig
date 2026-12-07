@@ -1473,6 +1473,7 @@ const submodule = @import("../submodule/submodule.zig");
 const sub_changes = @import("../submodule/changes.zig");
 const testremote = @import("../testing/remote.zig");
 const testnet = @import("../testing/net.zig");
+const testtmp = @import("../testing/tmp.zig");
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
@@ -1481,7 +1482,7 @@ const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .wh
 /// them: git pushes one pair and relic the other.
 const PushTwins = struct {
     gpa: Allocator,
-    root: testing.TmpDir,
+    root: testtmp.Owned,
     root_path: []u8,
     env: std.process.Environ.Map,
     /// Settings git's push is run with, in front of the subcommand.
@@ -1497,7 +1498,7 @@ const PushTwins = struct {
         // Commits made in two places come out with the same names.
         try env.put("GIT_AUTHOR_DATE", "1700000000 +0000");
         try env.put("GIT_COMMITTER_DATE", "1700000000 +0000");
-        var t: PushTwins = .{ .gpa = gpa, .root = root, .root_path = root_path, .env = env };
+        var t: PushTwins = .{ .gpa = gpa, .root = .init(root), .root_path = root_path, .env = env };
 
         var source = try testremote.historyRepo(gpa, io, 3);
         defer source.deinit();
@@ -1543,7 +1544,7 @@ const PushTwins = struct {
     fn deinit(t: *PushTwins) void {
         t.env.deinit();
         t.gpa.free(t.root_path);
-        t.root.cleanup();
+        t.root.deinit();
         t.* = undefined;
     }
 
@@ -1563,7 +1564,7 @@ const PushTwins = struct {
     /// else.
     fn inBothRemotes(t: *PushTwins, args: []const []const u8) !void {
         for ([_][]const u8{ "remote-git.git", "remote-relic.git" }) |name| {
-            var dir = try t.root.dir.openDir(testing.io, name, .{});
+            var dir = try t.root.borrow().dir.openDir(testing.io, name, .{});
             defer dir.close(testing.io);
             try t.git(dir, args);
         }
@@ -1573,7 +1574,7 @@ const PushTwins = struct {
     /// the remotes and the remote-tracking refs come out the same.
     fn pushBoth(t: *PushTwins, git_args: []const []const u8, options: Options) !Outcome {
         const io = testing.io;
-        var work_git = try t.root.dir.openDir(io, "work-git", .{});
+        var work_git = try t.root.borrow().dir.openDir(io, "work-git", .{});
         defer work_git.close(io);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(t.gpa);
@@ -1585,7 +1586,7 @@ const PushTwins = struct {
             break :blk false;
         } else |_| true;
 
-        var work_relic = try t.root.dir.openDir(io, "work-relic", .{ .iterate = true });
+        var work_relic = try t.root.borrow().dir.openDir(io, "work-relic", .{ .iterate = true });
         defer work_relic.close(io);
         var repo = try Repository.open(t.gpa, io, work_relic, .{});
         defer repo.deinit(io);
@@ -1603,9 +1604,9 @@ const PushTwins = struct {
         const io = testing.io;
         const format = "--format=%(refname) %(objectname) %(symref)";
         for ([_][2][]const u8{ .{ "remote-git.git", "remote-relic.git" }, .{ "work-git", "work-relic" } }) |pair| {
-            var a = try t.root.dir.openDir(io, pair[0], .{});
+            var a = try t.root.borrow().dir.openDir(io, pair[0], .{});
             defer a.close(io);
-            var b = try t.root.dir.openDir(io, pair[1], .{});
+            var b = try t.root.borrow().dir.openDir(io, pair[1], .{});
             defer b.close(io);
             const theirs = try t.gitOut(a, &.{ "for-each-ref", format });
             defer t.gpa.free(theirs);
@@ -1613,7 +1614,7 @@ const PushTwins = struct {
             defer t.gpa.free(ours);
             try testing.expectEqualStrings(theirs, ours);
         }
-        var remote = try t.root.dir.openDir(io, "remote-relic.git", .{});
+        var remote = try t.root.borrow().dir.openDir(io, "remote-relic.git", .{});
         defer remote.close(io);
         try t.git(remote, &.{ "fsck", "--strict", "--no-dangling" });
     }
@@ -1647,11 +1648,11 @@ test "git 2.56, a push to a URL moves the remote-tracking refs of the one config
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
-    var work_git = try twins.root.dir.openDir(io, "work-git", .{});
+    var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
     defer work_git.close(io);
     const git_url = try twins.gitOut(work_git, &.{ "config", "remote.origin.url" });
     defer gpa.free(git_url);
-    var work_relic = try twins.root.dir.openDir(io, "work-relic", .{ .iterate = true });
+    var work_relic = try twins.root.borrow().dir.openDir(io, "work-relic", .{ .iterate = true });
     defer work_relic.close(io);
     const relic_url = try twins.gitOut(work_relic, &.{ "config", "remote.origin.url" });
     defer gpa.free(relic_url);
@@ -1672,7 +1673,7 @@ fn expectSameBranchConfig(twins: *PushTwins) !void {
     const io = testing.io;
     var config: [2][]u8 = undefined;
     for ([_][]const u8{ "work-git", "work-relic" }, 0..) |name, i| {
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         config[i] = try twins.gitOut(dir, &.{ "config", "--get-regexp", "^branch\\." });
     }
@@ -1683,7 +1684,7 @@ fn expectSameBranchConfig(twins: *PushTwins) !void {
 /// The same git command in both working repositories.
 fn inBothWorks(twins: *PushTwins, args: []const []const u8) !void {
     for ([_][]const u8{ "work-git", "work-relic" }) |name| {
-        var dir = try twins.root.dir.openDir(testing.io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(testing.io, name, .{});
         defer dir.close(testing.io);
         try twins.git(dir, args);
     }
@@ -1713,12 +1714,12 @@ test "push.followTags, --set-upstream and push.autoSetupRemote as git's, and a b
     // A branch of its own, with no upstream: refused under `simple`.
     try inBothWorks(&twins, &.{ "switch", "-q", "-c", "lone" });
     {
-        var work_git = try twins.root.dir.openDir(io, "work-git", .{});
+        var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
         defer work_git.close(io);
         const said = try twins.gitOut(work_git, &.{ "push", "-q", "origin" });
         defer gpa.free(said);
         try testing.expectEqualStrings("failed", said);
-        var work_relic = try twins.root.dir.openDir(io, "work-relic", .{});
+        var work_relic = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
         defer work_relic.close(io);
         var repo = try Repository.open(gpa, io, work_relic, .{});
         defer repo.deinit(io);
@@ -1746,7 +1747,7 @@ test "push.pushOption gives the push options when none are named, an empty one c
     ;
     try twins.inBothRemotes(&.{ "config", "receive.advertisePushOptions", "true" });
     for ([_][]const u8{ "remote-git.git", "remote-relic.git" }) |name| {
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = "hooks/pre-receive", .data = hook });
         if (builtin.target.os.tag != .windows) {
@@ -1773,7 +1774,7 @@ test "--force-if-includes and push.useForceIfIncludes refuse a lease the local r
     // Someone else moves the remote's main, and both fetch it without
     // taking it in.
     for ([_][]const u8{ "remote-git.git", "remote-relic.git" }) |name| {
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         const made = try twins.gitOut(dir, &.{ "commit-tree", "main^{tree}", "-p", "main", "-m", "elsewhere" });
         defer gpa.free(made);
@@ -1803,10 +1804,10 @@ test "push.negotiate leaves out what a negotiation finds the remote has, asking 
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
-    const fake = try testremote.fakeSsh(gpa, io, twins.root.dir);
+    const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
     defer gpa.free(fake);
     for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
-        var dir = try twins.root.dir.openDir(io, pair[0], .{});
+        var dir = try twins.root.borrow().dir.openDir(io, pair[0], .{});
         defer dir.close(io);
         const url = try gpa.print("example.invalid:{s}/{s}", .{ twins.root_path, pair[1] });
         defer gpa.free(url);
@@ -1820,7 +1821,7 @@ test "push.negotiate leaves out what a negotiation finds the remote has, asking 
         defer gpa.free(trace);
         try twins.env.put("GIT_TRACE_PACKET", trace);
         defer _ = twins.env.swapRemove("GIT_TRACE_PACKET");
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         if (i == 0) {
             try twins.git(dir, &.{ "push", "-q", "origin", "main" });
@@ -1865,7 +1866,7 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
 
     // Someone else moved main on past this side's history: fetch first.
     for ([_][]const u8{ "remote-git.git", "remote-relic.git" }) |name| {
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         const made = try twins.gitOut(dir, &.{ "commit-tree", "main^{tree}", "-p", "main", "-m", "elsewhere" });
         defer gpa.free(made);
@@ -1877,9 +1878,9 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     try twins.inBothRemotes(&.{ "update-ref", "refs/heads/main", "refs/heads/main~1" });
 
     // A history rewritten here: non-fast-forward, then forced.
-    var work_relic = try twins.root.dir.openDir(io, "work-relic", .{});
+    var work_relic = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
     defer work_relic.close(io);
-    var work_git = try twins.root.dir.openDir(io, "work-git", .{});
+    var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
     defer work_git.close(io);
     for ([_]Io.Dir{ work_git, work_relic }) |dir| try twins.git(dir, &.{ "reset", "-q", "--hard", "main~2" });
     var non_ff = try twins.pushBoth(&.{ "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"} });
@@ -1944,7 +1945,7 @@ test "the pre-push hook point is shown what git's pre-push hook is shown, and ca
     defer twins.deinit();
 
     // git's own hook, noting its arguments and its input.
-    var work_git = try twins.root.dir.openDir(io, "work-git", .{});
+    var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
     defer work_git.close(io);
     const hook_log = try gpa.print("{s}/pre-push.log", .{twins.root_path});
     defer gpa.free(hook_log);
@@ -1962,13 +1963,13 @@ test "the pre-push hook point is shown what git's pre-push hook is shown, and ca
         .pre_push = &seen.interface,
     });
     outcome.deinit();
-    const theirs = try twins.root.dir.readFileAlloc(io, "pre-push.log", gpa, .unlimited);
+    const theirs = try twins.root.borrow().dir.readFileAlloc(io, "pre-push.log", gpa, .unlimited);
     defer gpa.free(theirs);
     try testing.expectEqualStrings(theirs, seen.text.items);
 
     // Refused by the hook point, nothing is sent.
     seen.allow = false;
-    var work_relic = try twins.root.dir.openDir(io, "work-relic", .{ .iterate = true });
+    var work_relic = try twins.root.borrow().dir.openDir(io, "work-relic", .{ .iterate = true });
     defer work_relic.close(io);
     var repo = try Repository.open(gpa, io, work_relic, .{});
     defer repo.deinit(io);
@@ -1978,7 +1979,7 @@ test "the pre-push hook point is shown what git's pre-push hook is shown, and ca
         .refspecs = &.{"v2"},
         .pre_push = &seen.interface,
     }));
-    var remote = try twins.root.dir.openDir(io, "remote-relic.git", .{});
+    var remote = try twins.root.borrow().dir.openDir(io, "remote-relic.git", .{});
     defer remote.close(io);
     const tags = try twins.gitOut(remote, &.{ "tag", "-l", "v2" });
     defer gpa.free(tags);
@@ -1991,18 +1992,18 @@ test "a push over ssh and over HTTP leaves the remote as git push leaves it" {
     for ([_]bool{ false, true }) |over_http| {
         var twins = try PushTwins.init(gpa, io);
         defer twins.deinit();
-        const fake = try testremote.fakeSsh(gpa, io, twins.root.dir);
+        const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
         defer gpa.free(fake);
         var server: ?*testremote.HttpServer = null;
         defer if (server) |s| s.stop();
-        if (over_http) server = try testremote.HttpServer.start(gpa, io, twins.root.dir, .{});
+        if (over_http) server = try testremote.HttpServer.start(gpa, io, twins.root.borrow().dir, .{});
         const ssh_path = try gpa.dupe(u8, twins.root_path);
         defer gpa.free(ssh_path);
         if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, ssh_path, '\\', '/');
         for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
-            var work = try twins.root.dir.openDir(io, pair[0], .{});
+            var work = try twins.root.borrow().dir.openDir(io, pair[0], .{});
             defer work.close(io);
-            var remote_dir = try twins.root.dir.openDir(io, pair[1], .{});
+            var remote_dir = try twins.root.borrow().dir.openDir(io, pair[1], .{});
             defer remote_dir.close(io);
             try twins.git(remote_dir, &.{ "config", "http.receivepack", "true" });
             const url = if (server) |s|
@@ -2041,15 +2042,15 @@ test "a proc-receive hook's report-status-v2 options move the remote-tracking re
     for (reports) |answer| {
         var twins = try PushTwins.init(gpa, io);
         defer twins.deinit();
-        const fake = try testremote.fakeSsh(gpa, io, twins.root.dir);
+        const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
         defer gpa.free(fake);
         const ssh_path = try gpa.dupe(u8, twins.root_path);
         defer gpa.free(ssh_path);
         if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, ssh_path, '\\', '/');
         for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
-            var work = try twins.root.dir.openDir(io, pair[0], .{});
+            var work = try twins.root.borrow().dir.openDir(io, pair[0], .{});
             defer work.close(io);
-            var remote_dir = try twins.root.dir.openDir(io, pair[1], .{});
+            var remote_dir = try twins.root.borrow().dir.openDir(io, pair[1], .{});
             defer remote_dir.close(io);
             try twins.git(remote_dir, &.{ "config", "receive.procReceiveRefs", "refs/for" });
             try testgit.fixtureHook(gpa, io, remote_dir, "hooks/proc-receive", "proc_receive", answer);
@@ -2081,7 +2082,7 @@ const cert_hook =
 /// them signs and they know. `false` when `ssh-keygen` is not installed.
 fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed: bool) !bool {
     const gpa = twins.gpa;
-    const fake = try testremote.fakeSsh(gpa, io, twins.root.dir);
+    const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
     defer gpa.free(fake);
     const key = try gpa.print("{s}/signer", .{twins.root_path});
     defer gpa.free(key);
@@ -2093,16 +2094,16 @@ fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed:
     defer gpa.free(public);
     const allowed = try gpa.print("signer@example.com namespaces=\"git\" {s}", .{public});
     defer gpa.free(allowed);
-    try twins.root.dir.writeFile(io, .{ .sub_path = "allowed", .data = allowed });
+    try twins.root.borrow().dir.writeFile(io, .{ .sub_path = "allowed", .data = allowed });
     const allowed_path = try gpa.print("{s}/allowed", .{twins.root_path});
     defer gpa.free(allowed_path);
     const ssh_path = try gpa.dupe(u8, twins.root_path);
     defer gpa.free(ssh_path);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, ssh_path, '\\', '/');
     for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
-        var work = try twins.root.dir.openDir(io, pair[0], .{});
+        var work = try twins.root.borrow().dir.openDir(io, pair[0], .{});
         defer work.close(io);
-        var remote_dir = try twins.root.dir.openDir(io, pair[1], .{});
+        var remote_dir = try twins.root.borrow().dir.openDir(io, pair[1], .{});
         defer remote_dir.close(io);
         if (seed) {
             try twins.git(remote_dir, &.{ "config", "receive.certNonceSeed", "a seed" });
@@ -2136,7 +2137,7 @@ fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed:
 fn expectSameHookLogs(twins: *PushTwins, io: Io) !void {
     var logs: [2][]u8 = undefined;
     for ([_][]const u8{ "remote-git.git", "remote-relic.git" }, 0..) |name, i| {
-        var dir = try twins.root.dir.openDir(io, name, .{});
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
         defer dir.close(io);
         logs[i] = try input.file(io, dir, "hook.log", twins.gpa, .test_record);
     }
@@ -2152,7 +2153,7 @@ test "a signed push carries a certificate git's receive-pack checks, as git's pu
         defer twins.deinit();
         var server: ?*testremote.HttpServer = null;
         defer if (server) |s| s.stop();
-        if (over_http) server = try testremote.HttpServer.start(gpa, io, twins.root.dir, .{});
+        if (over_http) server = try testremote.HttpServer.start(gpa, io, twins.root.borrow().dir, .{});
         if (!try signedTwins(&twins, io, server, true)) return error.SkipZigTest;
         var outcome = try twins.pushBoth(&.{ "--signed", "-o", "an option", "origin", "main", "feature", ":refs/heads/side" }, .{
             .means = .none,
@@ -2163,7 +2164,7 @@ test "a signed push carries a certificate git's receive-pack checks, as git's pu
         });
         defer outcome.deinit();
         try expectSameHookLogs(&twins, io);
-        const log = try twins.root.dir.readFileAlloc(io, "remote-relic.git/hook.log", gpa, .unlimited);
+        const log = try twins.root.borrow().dir.readFileAlloc(io, "remote-relic.git/hook.log", gpa, .unlimited);
         defer gpa.free(log);
         try testing.expect(std.mem.startsWith(u8, log, "G signer@example.com SHA256:"));
         try testing.expect(std.mem.find(u8, log, " nonce OK\n") != null);
@@ -2187,13 +2188,13 @@ test "push.gpgSign signs a push, and a server asking for no certificate takes on
         try testing.expectEqual(warning.Warning.push_cert_not_asked, warnings.items.items[0]);
         try expectSameHookLogs(&twins, io);
     }
-    var work = try twins.root.dir.openDir(io, "work-relic", .{});
+    var work = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
     defer work.close(io);
     var repo = try Repository.open(gpa, io, work, .{});
     defer repo.deinit(io);
     // Signed always: git's push refuses, and so does this, from the
     // setting as from the option.
-    var work_git = try twins.root.dir.openDir(io, "work-git", .{});
+    var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
     defer work_git.close(io);
     const refused = try twins.gitOut(work_git, &.{ "push", "--signed", "origin", "feature" });
     defer gpa.free(refused);
@@ -2217,16 +2218,16 @@ test "under transfer.advertiseSID a push and a fetch name their session to a ser
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
-    const fake = try testremote.fakeSsh(gpa, io, twins.root.dir);
+    const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
     defer gpa.free(fake);
     // git's servers write what they were told to their trace2 log.
     const events = try gpa.print("{s}/events", .{twins.root_path});
     defer gpa.free(events);
     try twins.env.put("GIT_TRACE2_EVENT", events);
-    var remote_dir = try twins.root.dir.openDir(io, "remote-relic.git", .{});
+    var remote_dir = try twins.root.borrow().dir.openDir(io, "remote-relic.git", .{});
     defer remote_dir.close(io);
     try twins.git(remote_dir, &.{ "config", "transfer.advertiseSID", "true" });
-    var work = try twins.root.dir.openDir(io, "work-relic", .{});
+    var work = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
     defer work.close(io);
     const ssh_path = try gpa.dupe(u8, twins.root_path);
     defer gpa.free(ssh_path);
@@ -2270,16 +2271,16 @@ test "a push goes through the proxy it is given, and past the configured one whe
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
-    const server = try testremote.HttpServer.start(gpa, io, twins.root.dir, .{});
+    const server = try testremote.HttpServer.start(gpa, io, twins.root.borrow().dir, .{});
     defer server.stop();
     const proxy = try testremote.Proxy.start(gpa, io, null);
     defer proxy.stop();
     const proxy_url = try proxy.url(gpa);
     defer gpa.free(proxy_url);
-    var remote_dir = try twins.root.dir.openDir(io, "remote-relic.git", .{});
+    var remote_dir = try twins.root.borrow().dir.openDir(io, "remote-relic.git", .{});
     defer remote_dir.close(io);
     try twins.git(remote_dir, &.{ "config", "http.receivepack", "true" });
-    var work = try twins.root.dir.openDir(io, "work-relic", .{});
+    var work = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
     defer work.close(io);
     const url = try server.url(gpa, "remote-relic.git");
     defer gpa.free(url);
@@ -2380,10 +2381,10 @@ test "a remote with two push URLs is pushed to both, as git pushes to both" {
         defer gpa.free(first);
         const second = try gpa.print("{s}/extra-{s}.git", .{ twins.root_path, who });
         defer gpa.free(second);
-        try twins.git(twins.root.dir, &.{ "clone", "-q", "--bare", first, second });
+        try twins.git(twins.root.borrow().dir, &.{ "clone", "-q", "--bare", first, second });
         const work_name = try gpa.print("work-{s}", .{who});
         defer gpa.free(work_name);
-        var work = try twins.root.dir.openDir(io, work_name, .{});
+        var work = try twins.root.borrow().dir.openDir(io, work_name, .{});
         defer work.close(io);
         try twins.git(work, &.{ "config", "--add", "remote.origin.pushurl", first });
         try twins.git(work, &.{ "config", "--add", "remote.origin.pushurl", second });
@@ -2392,9 +2393,9 @@ test "a remote with two push URLs is pushed to both, as git pushes to both" {
     defer outcome.deinit();
     try testing.expectEqual(@as(usize, 2), outcome.refs.len);
     try testing.expect(!std.mem.eql(u8, outcome.refs[0].url, outcome.refs[1].url));
-    var extra_git = try twins.root.dir.openDir(io, "extra-git.git", .{});
+    var extra_git = try twins.root.borrow().dir.openDir(io, "extra-git.git", .{});
     defer extra_git.close(io);
-    var extra_relic = try twins.root.dir.openDir(io, "extra-relic.git", .{});
+    var extra_relic = try twins.root.borrow().dir.openDir(io, "extra-relic.git", .{});
     defer extra_relic.close(io);
     const theirs = try twins.gitOut(extra_git, &.{ "rev-parse", "main" });
     defer gpa.free(theirs);

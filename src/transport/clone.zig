@@ -1517,6 +1517,7 @@ const testing = std.testing;
 const testgit = @import("../testing/git.zig");
 const decimal = @import("../text.zig").decimal;
 const testremote = @import("../testing/remote.zig");
+const testtmp = @import("../testing/tmp.zig");
 const testnet = @import("../testing/net.zig");
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -1574,7 +1575,7 @@ fn expectSameClone(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, 
 }
 
 const Twin = struct {
-    tmp: testing.TmpDir,
+    tmp: testtmp.Owned,
     path: []u8,
     dir: fs.OwnedDir,
 
@@ -1587,13 +1588,13 @@ const Twin = struct {
         const base = try testremote.absolutePath(gpa, io, tmp.dir);
         defer gpa.free(base);
         const path = try gpa.print("{s}/clone", .{base});
-        return .{ .tmp = tmp, .path = path, .dir = dir.move() };
+        return .{ .tmp = .init(tmp), .path = path, .dir = dir.move() };
     }
 
     fn deinit(t: *Twin, gpa: Allocator, io: Io) void {
         t.dir.deinit(io);
         gpa.free(t.path);
-        t.tmp.cleanup();
+        t.tmp.deinit();
         t.* = undefined;
     }
 };
@@ -1635,7 +1636,7 @@ test "a clone from a local repository is the clone git makes, checked out, bare,
         try argv.appendSlice(gpa, &.{ "clone", "-q" });
         try argv.appendSlice(gpa, case.git_args);
         try argv.appendSlice(gpa, &.{ source_path, by_git.path });
-        const out = try git(gpa, io, &env, by_git.tmp.dir, argv.items);
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv.items);
         gpa.free(out);
 
         var repo = try clone(gpa, io, source_path, by_relic.dir.borrow().*, case.options);
@@ -1776,7 +1777,7 @@ test "a clone over ssh and over HTTP is the clone git makes" {
         defer by_git.deinit(gpa, io);
         var by_relic = try Twin.init(gpa, io);
         defer by_relic.deinit(gpa, io);
-        const out = try git(gpa, io, &env, by_git.tmp.dir, &.{ "-c", ssh_setting, "clone", "-q", url, by_git.path });
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "-c", ssh_setting, "clone", "-q", url, by_git.path });
         gpa.free(out);
         var repo = try clone(gpa, io, url, by_relic.dir.borrow().*, .{
             .who = test_who,
@@ -1801,7 +1802,7 @@ test "an empty remote clones to an unborn branch, as git's does" {
     defer by_git.deinit(gpa, io);
     var by_relic = try Twin.init(gpa, io);
     defer by_relic.deinit(gpa, io);
-    const out = try git(gpa, io, &env, by_git.tmp.dir, &.{ "clone", "-q", empty_path, by_git.path });
+    const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "clone", "-q", empty_path, by_git.path });
     gpa.free(out);
     var repo = try clone(gpa, io, empty_path, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who });
     repo.deinit(io);
@@ -1866,9 +1867,9 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
         var by_relic = try Twin.init(gpa, io);
         defer by_relic.deinit(gpa, io);
         const out = if (origin) |name|
-            try git(gpa, io, &env, by_git.tmp.dir, &.{ "-c", "clone.defaultRemoteName=upstream", "clone", "-q", "--origin", name, repo_path, by_git.path })
+            try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "-c", "clone.defaultRemoteName=upstream", "clone", "-q", "--origin", name, repo_path, by_git.path })
         else
-            try git(gpa, io, &env, by_git.tmp.dir, &.{ "-c", "clone.defaultRemoteName=upstream", "clone", "-q", repo_path, by_git.path });
+            try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "-c", "clone.defaultRemoteName=upstream", "clone", "-q", repo_path, by_git.path });
         gpa.free(out);
         var settings = try config_mod.Config.parseText(gpa, "[clone]\ndefaultRemoteName = upstream\n", .command);
         defer settings.deinit();
@@ -1908,7 +1909,7 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
         if (case.depth != null) try argv.append(gpa, "--depth=1");
         if (case.reject != null) try argv.append(gpa, "--no-reject-shallow");
         try argv.appendSlice(gpa, &.{ case.url, by_git.path });
-        const by_git_ok = if (testremote.gitInputEnv(gpa, io, by_git.tmp.dir, &env, argv.items, "", false)) |out| ok: {
+        const by_git_ok = if (testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false)) |out| ok: {
             gpa.free(out);
             break :ok true;
         } else |err| switch (err) {
@@ -1990,7 +1991,7 @@ test "a clone copies its template and reads the template's configuration, as git
         try argv.appendSlice(gpa, &.{ "clone", "-q", template_arg });
         if (case.bare) try argv.append(gpa, "--bare");
         try argv.appendSlice(gpa, &.{ case.url, by_git.path });
-        gpa.free(try git(gpa, io, &env, by_git.tmp.dir, argv.items));
+        gpa.free(try git(gpa, io, &env, by_git.tmp.borrow().dir, argv.items));
 
         var template = try root.dir.openDir(io, case.template, .{ .iterate = true });
         defer template.close(io);
@@ -2076,7 +2077,7 @@ test "a clone runs post-checkout from its template after the checkout, as git cl
         try argv.appendSlice(gpa, &.{ "clone", "-q", template_arg });
         if (case.bare) try argv.append(gpa, "--bare");
         try argv.appendSlice(gpa, &.{ source_path, by_git.path });
-        const by_git_out = testremote.gitInputSettings(gpa, io, by_git.tmp.dir, &env, &testgit.settings_with_hooks, argv.items, "", false);
+        const by_git_out = testremote.gitInputSettings(gpa, io, by_git.tmp.borrow().dir, &env, &testgit.settings_with_hooks, argv.items, "", false);
 
         var failure: hooks_mod.Failure = .{};
         const cloned = clone(gpa, io, source_path, by_relic.dir.borrow().*, .{
@@ -2152,7 +2153,7 @@ test "a clone takes init.defaultBranch for an empty remote that names no branch,
         defer by_relic.deinit(gpa, io);
         const version_setting = try gpa.print("protocol.version={s}", .{version});
         defer gpa.free(version_setting);
-        const out = try git(gpa, io, &env, by_git.tmp.dir, &.{ "-c", ssh_setting, "-c", version_setting, "-c", "init.defaultBranch=stem", "-c", "init.defaultRefFormat=" ++ @tagName(refs_mod.Format.reftable), "clone", "-q", ssh_url, by_git.path });
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "-c", ssh_setting, "-c", version_setting, "-c", "init.defaultBranch=stem", "-c", "init.defaultRefFormat=" ++ @tagName(refs_mod.Format.reftable), "clone", "-q", ssh_url, by_git.path });
         gpa.free(out);
         const pairs = [_]config_mod.Sources.Pair{
             .{ .name = "core.sshCommand", .value = fake },
@@ -2434,11 +2435,11 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         defer warnings.deinit();
         const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .warnings = &warnings });
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.dir, &env, argv.items, "", false));
+            try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false));
             try testing.expectError(err, made);
             continue;
         }
-        const out = try git(gpa, io, &env, by_git.tmp.dir, argv.items);
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv.items);
         gpa.free(out);
         var repo = try made;
         repo.deinit(io);
