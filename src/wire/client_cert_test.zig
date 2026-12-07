@@ -295,19 +295,27 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
     } else try relic_result;
     if (case.relic_only) return;
 
-    const git_ok = if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", false)) |out| blk: {
-        gpa.free(out);
-        break :blk true;
-    } else |_| false;
+    const git_said = try testremote.gitFailure(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" });
+    defer if (git_said) |said| gpa.free(said);
+    var diverged = false;
     if (case.refused != null) {
-        try testing.expect(!git_ok);
-    } else if (git_ok) {
-        try expectSameFetch(gpa, io, &by_git, &by_relic);
-    } else {
-        // git's TLS library here may not sign with this key — LibreSSL's
-        // does not with Ed25519 — where relic's does.
-        try testing.expectEqualStrings("ed25519", case.kind);
-    }
+        try testing.expect(git_said != null);
+    } else if (git_said) |said| {
+        // git refuses where relic, and git over OpenSSL, take the key: its
+        // TLS library's own refusal, named by what git says of it.
+        diverged = true;
+        if (!openssl and case.protected != null and std.mem.eql(u8, case.key orelse "", "key")) {
+            // GnuTLS's curl, the Ubuntu runner's, reads a key it is given
+            // a passphrase for as an encrypted PKCS #8 one, and refuses one
+            // that is not; OpenSSL's ignores the passphrase.
+            if (std.mem.find(u8, said, "error reading X.509 potentially-encrypted key file") == null) std.debug.print("git fetch failed:\n{s}\n", .{said});
+            try testing.expect(std.mem.find(u8, said, "error reading X.509 potentially-encrypted key file") != null);
+        } else {
+            // LibreSSL's, macOS's git's, does not sign with Ed25519.
+            if (!std.mem.eql(u8, case.kind, "ed25519")) std.debug.print("git fetch failed:\n{s}\n", .{said});
+            try testing.expectEqualStrings("ed25519", case.kind);
+        }
+    } else try expectSameFetch(gpa, io, &by_git, &by_relic);
     if (case.protected != null) {
         const theirs = try tools_git.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
         defer gpa.free(theirs);
@@ -317,11 +325,28 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
         // the certificate (`CURLE_SSL_CERTPROBLEM`), on which git erases the
         // passphrase; relic keeps it, as git with a current curl does.
         const key_refused = if (case.refused) |e| e != error.SslClientCertificateUnreadable else false;
-        if (key_refused and !try testgit.curlAtLeast(gpa, io, 8, 17)) {
+        if (diverged) {
+            // git asked the helper as relic did; what follows its refusal
+            // (an `erase`) is no part of a fetch relic made.
+            try testing.expect(std.mem.startsWith(u8, theirs, firstRequest(ours)));
+        } else if (key_refused and !try testgit.curlAtLeast(gpa, io, 8, 17)) {
             try testing.expect(std.mem.startsWith(u8, theirs, ours));
             try testing.expect(std.mem.startsWith(u8, theirs[ours.len..], "== erase\n"));
         } else try testing.expectEqualStrings(theirs, ours);
     }
+}
+
+/// The first request of a helper's log: from its start to the next `== `
+/// line, or all of it.
+fn firstRequest(log: []const u8) []const u8 {
+    const next = std.mem.find(u8, if (log.len > 0) log[1..] else log, "\n== ") orelse return log;
+    return log[0 .. next + 2];
+}
+
+test "a helper log's first request ends where the next begins" {
+    try testing.expectEqualStrings("== get\nprotocol=cert\n", firstRequest("== get\nprotocol=cert\n== erase\nprotocol=cert\n"));
+    try testing.expectEqualStrings("== get\nx\n", firstRequest("== get\nx\n"));
+    try testing.expectEqualStrings("", firstRequest(""));
 }
 
 fn sideBySideWithout(gpa: Allocator, io: Io, front: *testremote.TlsFront, url: []const u8) !void {
