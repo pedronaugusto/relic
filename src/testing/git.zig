@@ -455,7 +455,11 @@ pub const no_home = if (builtin.target.os.tag == .windows) "C:\\relic-test-no-ho
 
 /// The variables `isolate` removes besides every `GIT_*` one: the agents
 /// that hold a person's keys, the programs that would ask them for a
-/// password, and the settings that move git's own config elsewhere.
+/// password, the settings that move git's own config elsewhere, and the
+/// proxies a person's network goes through. Each is compared without case,
+/// as curl reads `http_proxy` and `HTTPS_PROXY` alike: left in, a fixture's
+/// fetch from its own server on 127.0.0.1 went to the person's proxy, and
+/// failed where that proxy is not there. A test of proxies sets its own.
 const personal_variables = [_][]const u8{
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -466,6 +470,10 @@ const personal_variables = [_][]const u8{
     "GNUPGHOME",
     "XDG_CONFIG_HOME",
     "EMAIL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 };
 
 /// The date every git a test starts commits, tags and logs with, unless the
@@ -1194,7 +1202,7 @@ test "a git the harness runs reads no configuration but the harness's own" {
     try std.testing.expect(std.mem.startsWith(u8, home, scratch));
 }
 
-test "isolation takes out a person's repository variables, agents and prompts, and keeps the rest" {
+test "isolation takes out a person's repository variables, agents, prompts and proxies, and keeps the rest" {
     const gpa = std.testing.allocator;
     var map: Environ.Map = .init(gpa);
     defer map.deinit();
@@ -1213,13 +1221,17 @@ test "isolation takes out a person's repository variables, agents and prompts, a
         .{ "GNUPGHOME", "/home/person/.gnupg" },
         .{ "XDG_CONFIG_HOME", "/home/person/.config" },
         .{ "HOME", "/home/person" },
+        .{ "http_proxy", "http://127.0.0.1:9" },
+        .{ "HTTPS_PROXY", "http://127.0.0.1:9" },
+        .{ "all_proxy", "socks5://127.0.0.1:9" },
+        .{ "no_proxy", "example.com" },
     }) |pair| try map.put(pair[0], pair[1]);
     try isolate(&map, "/scratch");
 
     for ([_][]const u8{
         "GIT_DIR",          "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_ASKPASS",    "GIT_SSH_COMMAND",
         "GIT_CONFIG_COUNT", "SSH_AUTH_SOCK", "SSH_ASKPASS",    "GPG_AGENT_INFO", "GNUPGHOME",
-        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_HOME",  "http_proxy",    "HTTPS_PROXY",    "all_proxy",      "no_proxy",
     }) |name| try std.testing.expect(map.get(name) == null);
     try std.testing.expectEqualStrings("/bin", map.get("PATH").?);
     try std.testing.expectEqualStrings("C", map.get("LANG").?);
