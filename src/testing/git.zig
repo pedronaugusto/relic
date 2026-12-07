@@ -1077,6 +1077,51 @@ test "the libcurl a git names in its build options" {
     try std.testing.expectEqual(@as(?git_release.Version, null), libcurlRelease("git version 2.56.0\ncpu: arm64\n"));
 }
 
+/// Whether the git's curl offers the TLS backend `name` for `http.sslBackend`: git lists its
+/// curl's backends when asked for one it has none of, before it reaches the network. A curl
+/// built with one backend lists it alone (the Ubuntu runner's git, GnuTLS's), and there setting
+/// another fails every https fetch at once: `fatal: Unsupported SSL backend 'openssl'`.
+pub fn offersSslBackend(gpa: Allocator, io: Io, name: []const u8) !bool {
+    try requireGit(gpa, io);
+    var env = try isolatedEnviron(gpa, no_home);
+    defer env.deinit();
+    const result = try run(gpa, io, .{ .argv = &.{ program(), "-c", "http.sslBackend=relic-no-such-backend", "ls-remote", "https://127.0.0.1:9/relic" }, .environ_map = &env });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    return listsSslBackend(result.stderr, name);
+}
+
+/// Whether git's refusal of an unknown `http.sslBackend`, `text`, lists `name` among its curl's
+/// backends: one to a line, each indented, after `Supported SSL backends:`.
+fn listsSslBackend(text: []const u8, name: []const u8) bool {
+    const label = "Supported SSL backends:";
+    const at = std.mem.find(u8, text, label) orelse return false;
+    var lines = std.mem.splitScalar(u8, text[at + label.len ..], '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0 or (line[0] != '\t' and line[0] != ' ')) return false;
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), name)) return true;
+    }
+    return false;
+}
+
+test "the TLS backends a git's curl offers, as git lists them refusing one it lacks" {
+    const macos = "fatal: Unsupported SSL backend 'relic-no-such-backend'. Supported SSL backends:\n\tsecure-transport\n\topenssl\nfatal: remote helper 'https' aborted session\n";
+    try std.testing.expect(listsSslBackend(macos, "openssl"));
+    try std.testing.expect(listsSslBackend(macos, "secure-transport"));
+    // The Ubuntu runner's git (relic's probe run 47726589600): GnuTLS's alone.
+    const ubuntu = "fatal: Unsupported SSL backend 'relic-no-such-backend'. Supported SSL backends:\n\tgnutls\nfatal: remote helper 'https' aborted session\n";
+    try std.testing.expect(!listsSslBackend(ubuntu, "openssl"));
+    try std.testing.expect(listsSslBackend(ubuntu, "gnutls"));
+    // A name on a line of its own after the list is none of it.
+    try std.testing.expect(!listsSslBackend(ubuntu, "fatal: remote helper 'https' aborted session"));
+    try std.testing.expect(!listsSslBackend("fatal: Could not set SSL backend to 'x': cURL was built without SSL backends\n", "openssl"));
+}
+
+test "a git offers the TLS backends it lists, and none it names nowhere" {
+    try std.testing.expect(!try offersSslBackend(std.testing.allocator, std.testing.io, "relic-no-such-backend"));
+}
+
 test "a copy's indexes are as clean as git left the source's, a checked-out submodule's too, and a .git below the top is what says one is there" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
