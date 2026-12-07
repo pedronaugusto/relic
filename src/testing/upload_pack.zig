@@ -9,8 +9,8 @@
 //! configuration its environment names, `git -c` values included, as
 //! git's own reads it.
 //!
-//! `zig build test` builds this and hands the test binary its path through
-//! `build_options`.
+//! `zig build test` builds this and hands the tests its path when they run
+//! (`testing/helpers.zig`).
 
 const std = @import("std");
 const Io = std.Io;

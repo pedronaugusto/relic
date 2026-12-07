@@ -313,9 +313,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         b.graph.cwdRelativePath(gnupg_fixture_root)
     else
         p.path(gnupg_fixture_root));
-    build_options.addOptionPath("lock_helper_path", lock_helper.getEmittedBin());
-    build_options.addOptionPath("filter_helper_path", filter_helper.getEmittedBin());
-    build_options.addOptionPath("lfs_transfer_helper_path", lfs_transfer_helper.getEmittedBin());
     // A real `git-lfs-transfer` server — Scutiger's is the one git-lfs's
     // own suite uses — for the tests that prove relic's client against one
     // rather than against the suite's own; they skip without it.
@@ -343,15 +340,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     // Where a test leaves what a hosted job uploads with preflight's
     // timings (.zig-cache/preflight-timings, the job's artifact).
     build_options.addOptionPathUntracked("repo_root", p.path("."));
-    build_options.addOptionPath("upload_pack_helper_path", upload_pack_helper.getEmittedBin());
-    build_options.addOptionPath("receive_pack_helper_path", receive_pack_helper.getEmittedBin());
-    build_options.addOptionPath("upload_archive_helper_path", upload_archive_helper.getEmittedBin());
-    build_options.addOptionPath("hook_fixture_path", hook_fixture.getEmittedBin());
-    build_options.addOptionPath("fake_ssh_helper_path", fake_ssh.getEmittedBin());
-    build_options.addOptionPath("lfs_test_tool_path", lfs_tool.getEmittedBin());
-    build_options.addOptionPath("process_fixture_path", process_fixture.getEmittedBin());
-    build_options.addOptionPath("remote_helper_path", remote_helper.getEmittedBin());
-    build_options.addOptionPath("lfs_agent_path", lfs_agent.getEmittedBin());
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
@@ -408,6 +396,26 @@ pub fn dev(b: *std.Build, tools: type) void {
     });
 
     const run_tests = b.addRunArtifact(tests);
+    // The programs the build makes for the suite, which the tests find by
+    // the names `src/testing/helpers.zig` reads: handed to the run, not
+    // named in `build_options`, so the tests' compile waits on none of them
+    // and they compile beside it (127 s and 2.4 GB of a run's compile, ahead
+    // of the tests'). preflight's runner puts each in the tests'
+    // environment, absolute; the path resolves where the run runs.
+    for ([_]struct { []const u8, *std.Build.Step.Compile }{
+        .{ "LOCK_HELPER", lock_helper },
+        .{ "FILTER_HELPER", filter_helper },
+        .{ "LFS_TRANSFER_HELPER", lfs_transfer_helper },
+        .{ "UPLOAD_PACK_HELPER", upload_pack_helper },
+        .{ "RECEIVE_PACK_HELPER", receive_pack_helper },
+        .{ "UPLOAD_ARCHIVE_HELPER", upload_archive_helper },
+        .{ "HOOK_FIXTURE", hook_fixture },
+        .{ "FAKE_SSH_HELPER", fake_ssh },
+        .{ "LFS_TEST_TOOL", lfs_tool },
+        .{ "PROCESS_FIXTURE", process_fixture },
+        .{ "REMOTE_HELPER", remote_helper },
+        .{ "LFS_AGENT", lfs_agent },
+    }) |helper| run_tests.addPrefixedFileArg(b.fmt("--preflight-env=RELIC_{s}=", .{helper[0]}), helper[1].getEmittedBin());
     // The git the comparisons are held to, asked once before the tests run,
     // where they run.
     const held_git = b.addExecutable(.{ .name = "relic-held-git", .root_module = b.createModule(.{

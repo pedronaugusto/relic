@@ -4,7 +4,7 @@
 //!
 //! The command-line filters need `sh`, so these tests stand aside on
 //! Windows; the long-running one is `relic-filter-helper`, which the build
-//! compiles and hands in through `build_options`.
+//! compiles and hands the tests when they run (`testing/helpers.zig`).
 
 const std = @import("std");
 const suite = @import("../testing/helpers.zig");

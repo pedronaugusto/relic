@@ -18,8 +18,8 @@
 //!   at random, holding a line per request, so a test can count how many
 //!   processes ran and what each was asked.
 //!
-//! `zig build test` builds this and hands the test binary its path through
-//! `build_options`.
+//! `zig build test` builds this and hands the tests its path when they run
+//! (`testing/helpers.zig`).
 
 const std = @import("std");
 const Io = std.Io;
