@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const testgit = @import("git.zig");
 
 pub const Program = enum {
     lock_helper,
@@ -36,12 +37,12 @@ var resolved: std.EnumArray(Program, Resolved) = .initFill(.{});
 /// The variable the run names `program`'s path by: `RELIC_` and its name
 /// in capitals (`RELIC_LOCK_HELPER`), as `build.zig` hands it.
 pub fn variable(comptime program: Program) []const u8 {
-    comptime {
+    return comptime capitals: {
         var name: [@tagName(program).len]u8 = undefined;
         _ = std.ascii.upperString(&name, @tagName(program));
         const fixed = name;
-        return "RELIC_" ++ &fixed;
-    }
+        break :capitals "RELIC_" ++ fixed;
+    };
 }
 
 /// `program`'s absolute path, read from the tests' environment on first use
@@ -58,14 +59,9 @@ pub fn path(comptime program: Program) []const u8 {
 }
 
 fn given(name: []const u8, buffer: []u8) usize {
-    var env = std.testing.environ.createMap(std.heap.page_allocator) catch |err|
-        std.debug.panic("the tests' environment cannot be read: {t}", .{err});
-    defer env.deinit();
-    const value = env.get(name) orelse
+    const value = testgit.runGiven(name, buffer) orelse
         std.debug.panic("{s} is not in the tests' environment: build.zig hands it to the tests' run (--preflight-env), which preflight's runner reads", .{name});
     if (!std.Io.Dir.path.isAbsolute(value)) std.debug.panic("{s}: {s} is not absolute, as preflight's runner makes it", .{ name, value });
-    if (value.len > buffer.len) std.debug.panic("{s}: the path is longer than a path can be", .{name});
-    @memcpy(buffer[0..value.len], value);
     return value.len;
 }
 

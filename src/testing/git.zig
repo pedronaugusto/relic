@@ -669,6 +669,21 @@ pub fn noRepositoryAbove(map: *Environ.Map, dir: []const u8) !void {
     try map.put("GIT_CEILING_DIRECTORIES", std.Io.Dir.path.dirname(dir) orelse dir);
 }
 
+/// What the tests' run hands them as `name` (`--preflight-env=NAME=PATH`,
+/// absolute as preflight's runner makes it), copied into `buffer`; null
+/// where the run hands no such name. The suite's helper programs come so
+/// (`testing/helpers.zig`): this file is the one that reads the tests'
+/// environment.
+pub fn runGiven(name: []const u8, buffer: []u8) ?[]const u8 {
+    var env = std.testing.environ.createMap(std.heap.page_allocator) catch |err|
+        std.debug.panic("the tests' environment cannot be read: {t}", .{err});
+    defer env.deinit();
+    const value = env.get(name) orelse return null;
+    if (value.len > buffer.len) std.debug.panic("{s}: the path is longer than a path can be", .{name});
+    @memcpy(buffer[0..value.len], value);
+    return buffer[0..value.len];
+}
+
 /// The test process's environment, isolated: see `isolate`, with `PATH`
 /// as `searchPath` makes it.
 pub fn isolatedEnviron(gpa: Allocator, home: []const u8) !Environ.Map {
