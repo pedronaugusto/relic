@@ -762,14 +762,30 @@ test "a program relic starts has its three streams and no other descriptor of re
     defer listener.deinit(io);
     const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer stream.close(io);
-    const unmarked: std.c.fd_t = 200;
-    if (std.c.dup2(stream.socket.handle, unmarked) != unmarked) return error.SkipZigTest;
+    //
+    // The numbers are the lowest free ones from 200, `F_DUPFD`'s, never one the process
+    // holds: `dup2` onto a number closes what is there, and a test process holds the
+    // directories of the fixtures it keeps for every test after (testing/remote.zig's
+    // histories). One kept at 200 was closed here, and each later copy of it copied an
+    // empty directory: "not a git repository" (relic 775da7a0's full gate, three tests,
+    // named by fd guards on the fixtures' directories). One taken first, marked, is the
+    // test's own bystander: still marked after, it was never closed or replaced.
+    const bystander = std.c.fcntl(stream.socket.handle, std.c.F.DUPFD_CLOEXEC, @as(c_int, 200));
+    if (bystander < 0) return error.SkipZigTest;
+    defer _ = std.c.close(bystander);
+    // `F_DUPFD` never copies close-on-exec.
+    const unmarked = std.c.fcntl(stream.socket.handle, std.c.F.DUPFD, @as(c_int, 200));
+    if (unmarked < 0) return error.SkipZigTest;
     defer _ = std.c.close(unmarked);
+    try testing.expect(std.c.fcntl(unmarked, std.c.F.GETFD) & std.c.FD_CLOEXEC == 0);
+    const command = try gpa.print("if test -e /dev/fd/{d}; then echo held; else echo free; fi", .{unmarked});
+    defer gpa.free(command);
     var outcome = try run(gpa, io, .{ .environ = &environ }, .{
-        .argv = &.{"if test -e /dev/fd/200; then echo held; else echo free; fi"},
+        .argv = &.{command},
         .shell = true,
     }, .{});
     defer outcome.deinit(gpa);
     try testing.expect(outcome.succeeded());
     try testing.expectEqualStrings("free\n", outcome.stdout);
+    try testing.expect(std.c.fcntl(bystander, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
 }
