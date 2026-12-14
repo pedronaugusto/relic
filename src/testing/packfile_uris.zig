@@ -376,7 +376,7 @@ fn uriSection(gpa: Allocator, trace: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-test "packfile URIs from relic's upload-pack: git's clone is named the packs git's upload-pack names, loose objects alone, under sideband-all, and both die on a setting git's pack-objects dies on" {
+test "packfile URIs from relic's upload-pack: git's clone is named the packs git's upload-pack names, loose objects alone, under sideband-all, and relic's pack dies on a setting git's pack-objects dies on, in its words, past a pipe's worth of wants" {
     const gpa = testing.allocator;
     const io = testing.io;
     const helper = try gpa.dupe(u8, suite.path(.upload_pack_helper));
@@ -548,31 +548,40 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
         try testing.expectEqualStrings(sections[0], hooked[1][1]);
     }
 
-    // A value not of git's form: each server's pack dies, in git's words.
+    // A value not of git's form: relic's pack dies in the words git's pack-objects dies in,
+    // relayed as git's upload-pack relays them. git's own upload-pack is no oracle for it:
+    // it starts pack-objects and then writes it the wants, and a pack-objects that dies on
+    // the setting before reading them leaves git's upload-pack to die of SIGPIPE, saying
+    // nothing, and its client only that the remote end hung up (git 2.56.1,
+    // odb/source-files.c; probe run 47734054831 on Ubuntu, where the race went that way).
+    // Wants past a pipe's buffer make it go that way every time, so the clone here asks
+    // for that many: relic's server takes them all and still says why it died.
+    var many: std.ArrayList(u8) = .empty;
+    for (0..2000) |i| try many.print(arena, "commit refs/heads/many/{d}\ncommitter T <t@example.com> 1700000000 +0000\ndata <<END\nmany {d}\nEND\n\n", .{ i, i });
+    gpa.free(try src.runInput(io, &.{ "-C", bare, "fast-import", "--quiet" }, many.items));
     try src.exec(io, &.{ "-C", bare, "config", "--add", "uploadpack.blobPackfileUri", "not a value of the form" });
-    var words: [2][]u8 = undefined;
-    var said: usize = 0;
-    defer for (words[0..said]) |text| gpa.free(text);
-    for ([_]?[]const u8{ null, helper }, [_][]const u8{ "bad-git", "bad-relic" }) |upload_pack, name| {
-        var args: std.ArrayList([]const u8) = .empty;
-        try args.appendSlice(arena, &.{ "-C", outside, "-c", "fetch.uriProtocols=http", "clone", "-q", "--no-checkout" });
-        if (upload_pack) |p| try args.appendSlice(arena, &.{ "--upload-pack", p });
-        try args.appendSlice(arena, &.{ url, name });
-        const captured = try src.capture(io, args.items);
-        defer gpa.free(captured.stdout);
-        defer gpa.free(captured.stderr);
-        try testing.expect(captured.code != 0);
-        // What the client says the server told it; over `file://` the
-        // server's own standard error is the client's too.
-        var told: std.ArrayList(u8) = .empty;
-        errdefer told.deinit(gpa);
-        var lines = std.mem.tokenizeScalar(u8, captured.stderr, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "remote: ") or std.mem.startsWith(u8, line, "fatal: remote error: ")) try told.print(gpa, "{s}\n", .{line});
-        }
-        words[said] = try told.toOwnedSlice(gpa);
-        said += 1;
+    // pack-objects reads its configuration before anything else, so it dies the same each
+    // time, on its standard error, with nothing to race.
+    const died = try src.capture(io, &.{ "-C", bare, "pack-objects", "--stdout" });
+    defer gpa.free(died.stdout);
+    defer gpa.free(died.stderr);
+    try testing.expect(died.code != 0);
+    const death = std.mem.trimEnd(u8, died.stderr, "\n");
+    try testing.expect(std.mem.startsWith(u8, death, "fatal: value of uploadpack.blobpackfileuri must be of the form"));
+    try testing.expect(std.mem.findScalar(u8, death, '\n') == null);
+    const expected = try std.mem.concat(arena, u8, &.{ "remote: ", death, "\nfatal: remote error: aborting due to possible repository corruption on the remote side.\n" });
+
+    const captured = try src.capture(io, &.{ "-C", outside, "-c", "fetch.uriProtocols=http", "clone", "-q", "--no-checkout", "--upload-pack", helper, url, "bad-relic" });
+    defer gpa.free(captured.stdout);
+    defer gpa.free(captured.stderr);
+    try testing.expect(captured.code != 0);
+    // What git's client says the server told it, each line without the spaces it pads a
+    // relayed line with where its standard error is no terminal.
+    var told: std.ArrayList(u8) = .empty;
+    defer told.deinit(gpa);
+    var lines = std.mem.tokenizeScalar(u8, captured.stderr, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "remote: ") or std.mem.startsWith(u8, line, "fatal: remote error: ")) try told.print(gpa, "{s}\n", .{std.mem.trimEnd(u8, line, " ")});
     }
-    try testing.expectEqualStrings(words[0], words[1]);
-    try testing.expect(std.mem.find(u8, words[1], "remote: fatal: value of uploadpack.blobpackfileuri must be of the form") != null);
+    try testing.expectEqualStrings(expected, told.items);
 }
