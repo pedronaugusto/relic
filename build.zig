@@ -192,53 +192,25 @@ pub fn dev(b: *std.Build, tools: type) void {
         }),
     });
 
-    // git-lfs does not ship a `git-lfs-transfer` server, so the suite
-    // brings one: relic and git-lfs are each pointed at it over the same
-    // stand-in ssh and what it was asked is compared: relic_lfs's server.
-    const lfs_transfer_helper = b.addExecutable(.{
-        .name = "relic-lfs-transfer-helper",
+    // relic's servers, as programs real git can be pointed at: its upload-pack
+    // (`--upload-pack`), receive-pack (`--receive-pack`), upload-archive (`git
+    // archive --exec`) and, as git-lfs ships no `git-lfs-transfer` server, relic_lfs's
+    // transfer agent over the stand-in ssh; what git makes of each is compared with
+    // what it makes of its own. One program, run by the name of the copy the run is
+    // handed (src/testing/servers.zig): four, each compiled the relic module again.
+    const servers = b.addExecutable(.{
+        .name = "relic-servers",
         .root_module = b.createModule(.{
-            .root_source_file = p.path("src/testing/lfs/transfer.zig"),
+            .root_source_file = p.path("src/testing/servers.zig"),
             .target = target,
             .optimize = optimize,
         }),
     });
-
-    // relic's own upload-pack, as a program real git can be pointed at with
-    // `--upload-pack`, so what git makes of relic's server is compared with
-    // what it makes of its own.
-    const upload_pack_helper = b.addExecutable(.{
-        .name = "relic-upload-pack",
-        .root_module = b.createModule(.{
-            .root_source_file = p.path("src/testing/upload_pack.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-
-    // relic's own upload-archive, as a program real git can be pointed at
-    // with `git archive --exec`, so the archive git receives from relic's
-    // server is compared with the one it receives from its own.
-    const upload_archive_helper = b.addExecutable(.{
-        .name = "relic-upload-archive",
-        .root_module = b.createModule(.{
-            .root_source_file = p.path("src/testing/upload_archive.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-
-    // relic's own receive-pack, as a program real git can be pointed at
-    // with `--receive-pack`, so what a push git makes to relic's server
-    // does is compared with what it does to git's own.
-    const receive_pack_helper = b.addExecutable(.{
-        .name = "relic-receive-pack",
-        .root_module = b.createModule(.{
-            .root_source_file = p.path("src/testing/receive_pack.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
+    const server_copies = b.addWriteFiles();
+    var server_paths: [4]std.Build.LazyPath = undefined;
+    for (&server_paths, [_][]const u8{ "relic-upload-pack", "relic-receive-pack", "relic-upload-archive", "relic-lfs-transfer-helper" }) |*copy, name| {
+        copy.* = server_copies.addCopyFile(servers.getEmittedBin(), b.fmt("{s}{s}", .{ name, target.result.exeFileExt() }));
+    }
 
     // Hook fixtures use a native program on every target. Each copy reads
     // its own sidecar description, so git and relic run the same behaviour.
@@ -381,12 +353,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     test_module.addImport("git-for-windows-iconv.txt", p.createModule(.{ .root_source_file = p.path("tools/git-for-windows-iconv.txt") }));
     test_module.addImport("iconv_record", p.createModule(.{ .root_source_file = p.path("tools/iconv_record.zig"), .target = target, .optimize = optimize }));
     filter_helper.root_module.addImport("relic", module);
-    lfs_transfer_helper.root_module.addImport("relic", module);
-    lfs_transfer_helper.root_module.addImport("relic_lfs", package.module("relic_lfs"));
-    upload_pack_helper.root_module.addImport("relic", module);
-    receive_pack_helper.root_module.addImport("relic", module);
-    upload_archive_helper.root_module.addImport("relic", module);
-    upload_pack_helper.root_module.addImport("conduit", conduit);
+    servers.root_module.addImport("relic", module);
+    servers.root_module.addImport("relic_lfs", package.module("relic_lfs"));
+    servers.root_module.addImport("conduit", conduit);
     test_module.addOptions("build_options", build_options);
 
     const tests = b.addTest(.{
@@ -402,20 +371,20 @@ pub fn dev(b: *std.Build, tools: type) void {
     // and they compile beside it (127 s and 2.4 GB of a run's compile, ahead
     // of the tests'). preflight's runner puts each in the tests'
     // environment, absolute; the path resolves where the run runs.
-    for ([_]struct { []const u8, *std.Build.Step.Compile }{
-        .{ "LOCK_HELPER", lock_helper },
-        .{ "FILTER_HELPER", filter_helper },
-        .{ "LFS_TRANSFER_HELPER", lfs_transfer_helper },
-        .{ "UPLOAD_PACK_HELPER", upload_pack_helper },
-        .{ "RECEIVE_PACK_HELPER", receive_pack_helper },
-        .{ "UPLOAD_ARCHIVE_HELPER", upload_archive_helper },
-        .{ "HOOK_FIXTURE", hook_fixture },
-        .{ "FAKE_SSH_HELPER", fake_ssh },
-        .{ "LFS_TEST_TOOL", lfs_tool },
-        .{ "PROCESS_FIXTURE", process_fixture },
-        .{ "REMOTE_HELPER", remote_helper },
-        .{ "LFS_AGENT", lfs_agent },
-    }) |helper| run_tests.addPrefixedFileArg(b.fmt("--preflight-env=RELIC_{s}=", .{helper[0]}), helper[1].getEmittedBin());
+    for ([_]struct { []const u8, std.Build.LazyPath }{
+        .{ "LOCK_HELPER", lock_helper.getEmittedBin() },
+        .{ "FILTER_HELPER", filter_helper.getEmittedBin() },
+        .{ "UPLOAD_PACK_HELPER", server_paths[0] },
+        .{ "RECEIVE_PACK_HELPER", server_paths[1] },
+        .{ "UPLOAD_ARCHIVE_HELPER", server_paths[2] },
+        .{ "LFS_TRANSFER_HELPER", server_paths[3] },
+        .{ "HOOK_FIXTURE", hook_fixture.getEmittedBin() },
+        .{ "FAKE_SSH_HELPER", fake_ssh.getEmittedBin() },
+        .{ "LFS_TEST_TOOL", lfs_tool.getEmittedBin() },
+        .{ "PROCESS_FIXTURE", process_fixture.getEmittedBin() },
+        .{ "REMOTE_HELPER", remote_helper.getEmittedBin() },
+        .{ "LFS_AGENT", lfs_agent.getEmittedBin() },
+    }) |helper| run_tests.addPrefixedFileArg(b.fmt("--preflight-env=RELIC_{s}=", .{helper[0]}), helper[1]);
     // The git the comparisons are held to, asked once before the tests run,
     // where they run.
     const held_git = b.addExecutable(.{ .name = "relic-held-git", .root_module = b.createModule(.{
@@ -453,10 +422,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     check_step.dependOn(&held_git.step);
     check_step.dependOn(&lock_helper.step);
     check_step.dependOn(&filter_helper.step);
-    check_step.dependOn(&lfs_transfer_helper.step);
-    check_step.dependOn(&upload_pack_helper.step);
-    check_step.dependOn(&receive_pack_helper.step);
-    check_step.dependOn(&upload_archive_helper.step);
+    check_step.dependOn(&servers.step);
     check_step.dependOn(&hook_fixture.step);
     check_step.dependOn(&fake_ssh.step);
     check_step.dependOn(&lfs_tool.step);

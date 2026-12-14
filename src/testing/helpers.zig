@@ -6,6 +6,7 @@
 //! tests' compile wait on every one of them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testgit = @import("git.zig");
 
@@ -79,5 +80,26 @@ test "each helper's path is absolute and names the program the build made for it
 test "the tests' compile names no helper's path, so it waits on none of them: each comes with the run" {
     inline for (@typeInfo(Program).@"enum".field_names) |name| {
         try std.testing.expect(!@hasDecl(build_options, name ++ "_path"));
+    }
+}
+
+test "relic's four servers are one program, copied to each server's name: each compiled the relic module again" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const servers = [_]struct { Program, []const u8 }{
+        .{ .upload_pack_helper, "relic-upload-pack" },
+        .{ .receive_pack_helper, "relic-receive-pack" },
+        .{ .upload_archive_helper, "relic-upload-archive" },
+        .{ .lfs_transfer_helper, "relic-lfs-transfer-helper" },
+    };
+    const first = try std.Io.Dir.cwd().readFileAlloc(io, path(servers[0][0]), gpa, .unlimited);
+    defer gpa.free(first);
+    inline for (servers) |server| {
+        const base = std.Io.Dir.path.basename(path(server[0]));
+        try std.testing.expect(std.mem.startsWith(u8, base, server[1]));
+        try std.testing.expectEqualStrings(builtin.target.exeFileExt(), base[server[1].len..]);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path(server[0]), gpa, .unlimited);
+        defer gpa.free(bytes);
+        try std.testing.expect(std.mem.eql(u8, first, bytes));
     }
 }
