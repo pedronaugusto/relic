@@ -61,6 +61,29 @@ test "the plumbing is relic's own: no public name reaches it" {
     try std.testing.expect(!@hasDecl(transport, "client_cert"));
 }
 
+test "every test stands at its file's top level, where the suite compiled in parts takes it by its file's name" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var src = try std.Io.Dir.cwd().openDir(io, @import("build_options").repo_root ++ "/src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    var inside: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const source = try entry.dir.readFileAllocOptions(io, entry.basename, a, .limited(16 * 1024 * 1024), .of(u8), 0);
+        defer a.free(source);
+        var tree = try std.zig.Ast.parse(a, source, .{});
+        defer tree.deinit(a);
+        var tests: usize = 0;
+        for (0..tree.nodes.len) |node| tests += @intFromBool(tree.nodeTag(@fromBackingInt(@intCast(node))) == .test_decl);
+        for (tree.rootDecls()) |node| tests -= @intFromBool(tree.nodeTag(node) == .test_decl);
+        if (tests != 0) std.debug.print("src/{s}: {d} tests inside a container, which no part of the suite would hold (build.zig, testParts)\n", .{ entry.path, tests });
+        inside += tests;
+    }
+    try std.testing.expectEqual(0, inside);
+}
+
 // relic_lfs's tests.
 test {
     _ = @import("lfs_tests.zig");
