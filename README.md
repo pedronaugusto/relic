@@ -46,7 +46,7 @@ or `https` remote, an LFS server over HTTP(S) among them, is
 repositories, bundles and the file system alone. A program that never names
 `relic_net` compiles neither uplink nor cloak (`bay check-offline` proves it).
 
-Zig 0.17.0, and a `git` on the path for the fixture tests, which are skipped
+Zig 0.17.1, and a `git` on the path for the fixture tests, which are skipped
 without one.
 
 Supported git: 2.39 and newer. The floor is the oldest git shipped by a
