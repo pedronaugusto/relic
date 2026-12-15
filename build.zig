@@ -454,8 +454,9 @@ pub fn dev(b: *std.Build, tools: type) void {
         b.installArtifact(example);
         check_step.dependOn(&example.step);
         const run = b.addRunArtifact(example);
-        run.step.dependOn(b.getInstallStep());
-        run.setCwd(p.path("zig-out"));
+        // An example writes where it runs: a directory of its own in the cache, never zig-out, which
+        // a job that replays this run on another machine does not have.
+        run.setCwd(b.tmpPath());
         examples_step.dependOn(&run.step);
 
         // The examples' own tests take shakedown, as the suite's do; the
