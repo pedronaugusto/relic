@@ -598,11 +598,7 @@ fn indexEntries(gpa: Allocator, indexer: *const Indexer, options: Options) Error
     for (indexer.entries.items, index_entries) |entry, *out| {
         out.* = .{ .oid = entry.oid, .offset = entry.offset, .crc = entry.crc };
     }
-    std.mem.sort(pack.IndexEntry, index_entries, {}, struct {
-        fn lessThan(_: void, a: pack.IndexEntry, b: pack.IndexEntry) bool {
-            return a.oid.order(b.oid) == .lt;
-        }
-    }.lessThan);
+    pack.IndexEntry.sort(index_entries);
     for (index_entries[1..], 0..) |entry, i| {
         if (entry.oid.eql(index_entries[i].oid)) {
             if (options.diagnostic) |d| d.* = .{ .oid = entry.oid };

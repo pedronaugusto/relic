@@ -47,6 +47,7 @@ const abbrev = @import("../odb/abbrev.zig");
 const convert = @import("../checkout/convert.zig");
 const parallax = @import("parallax");
 const message = @import("../object/message.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 
@@ -281,6 +282,15 @@ pub const Conflicted = struct {
     /// Stages 1, 2 and 3: the base's version, ours and theirs, each absent
     /// where the index has no entry at that stage.
     stages: [3]?Stage,
+
+    /// By path; a merge leaves a path conflicted once, so no two tie.
+    pub fn sort(items: []Conflicted) void {
+        std.mem.sortUnstable(Conflicted, items, {}, before);
+    }
+
+    fn before(_: void, a: Conflicted, b: Conflicted) bool {
+        return std.mem.order(u8, a.path, b.path) == .lt;
+    }
 };
 
 /// What a merge produced. Everything in it is the result's.
@@ -1810,7 +1820,8 @@ const Merge = struct {
 
     /// `write_tree`.
     fn writeTree(m: *Merge, versions: []VersionItem) Error!Oid {
-        std.mem.sort(VersionItem, versions, {}, treeEntryLess);
+        // Unique: a tree holds a name once.
+        std.mem.sortUnstable(VersionItem, versions, {}, treeEntryLess);
         var buf: std.ArrayList(u8) = .empty;
         for (versions) |item| {
             try buf.print(m.arena, "{o} {s}", .{ item.version.mode, item.name });
@@ -2042,7 +2053,8 @@ const Merge = struct {
         var plist: std.ArrayList([]const u8) = .empty;
         var it = m.paths.keyIterator();
         while (it.next()) |key| try plist.append(m.arena, key.*);
-        std.mem.sort([]const u8, plist.items, {}, dirsNextToChildren);
+        // Unique: the paths are a map's keys.
+        std.mem.sortUnstable([]const u8, plist.items, {}, dirsNextToChildren);
         var meta: DirMetadata = .{};
         var i = plist.items.len;
         while (i > 0) {
@@ -2183,10 +2195,6 @@ const Merge = struct {
         return outcome;
     }
 
-    fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-        return std.mem.order(u8, a, b) == .lt;
-    }
-
     fn finish(m: *Merge, gpa: Allocator, arena_instance: *std.heap.ArenaAllocator, outcome: Outcome) Error!Result {
         var conflicted: std.ArrayList(Conflicted) = .empty;
         var cit = m.conflicted.iterator();
@@ -2199,16 +2207,12 @@ const Merge = struct {
             }
             try conflicted.append(m.arena, .{ .path = entry.key_ptr.*, .stages = stages });
         }
-        std.mem.sort(Conflicted, conflicted.items, {}, struct {
-            fn less(_: void, a: Conflicted, b: Conflicted) bool {
-                return std.mem.order(u8, a.path, b.path) == .lt;
-            }
-        }.less);
+        Conflicted.sort(conflicted.items);
 
         var keys: std.ArrayList([]const u8) = .empty;
         var kit = m.conflicts.keyIterator();
         while (kit.next()) |key| try keys.append(m.arena, key.*);
-        std.mem.sort([]const u8, keys.items, {}, lessThanPath);
+        order.bytes([]const u8, keys.items);
         var messages: std.ArrayList(Message) = .empty;
         for (keys.items) |key| try messages.appendSlice(m.arena, m.conflicts.get(key).?.items);
 

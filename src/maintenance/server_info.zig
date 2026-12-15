@@ -15,6 +15,7 @@ const object = @import("../object/object.zig");
 const fs = @import("../fs/fs.zig");
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
+const order = @import("../text.zig").order;
 const Repository = repo_mod.Repository;
 
 /// Failures of `updateServerInfo`.
@@ -110,7 +111,7 @@ fn infoPacks(arena: Allocator, io: Io, db: *odb_mod.Odb, out: *Io.Writer) Self.E
         };
         try present.append(arena, pack_name);
     }
-    std.mem.sort([]const u8, present.items, {}, lessString);
+    order.bytes([]const u8, present.items);
 
     var ordered: std.ArrayList([]const u8) = .empty;
     const old: []const u8 = seam.file(io, db.objectsDirectory(), "info/packs", arena, .pack_list) catch |err| switch (err) {
@@ -146,10 +147,6 @@ fn infoPacks(arena: Allocator, io: Io, db: *odb_mod.Odb, out: *Io.Writer) Self.E
     }
     for (ordered.items) |name| try out.print("P {s}\n", .{name});
     try out.writeAll("\n");
-}
-
-fn lessString(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 /// `update_info_file`: `<sub_dir>/<name>` in `dir` holds `bytes`, written

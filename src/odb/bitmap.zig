@@ -278,10 +278,12 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, inputs: WriteInputs, options: Wri
         for (order, 0..) |*p, i| p.* = @intCast(i);
         const Order = struct {
             fn less(context: []const WriteCommit, a: u32, b: u32) bool {
-                return context[a].position < context[b].position;
+                if (context[a].position != context[b].position) return context[a].position < context[b].position;
+                return a < b;
             }
         };
-        std.mem.sort(u32, order, commits, Order.less);
+        // Ties broken by index: a total order, so the unstable sort keeps no choice.
+        std.mem.sortUnstable(u32, order, commits, Order.less);
         for (order, 0..) |pos, i| inverse[pos] = @intCast(i);
         for (order) |pos| {
             try out.int(u32, commits[pos].position);

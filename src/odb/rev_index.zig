@@ -55,9 +55,11 @@ pub fn write(
     const positions = try gpa.alloc(u32, entries.len);
     defer gpa.free(positions);
     for (positions, 0..) |*p, i| p.* = @intCast(i);
-    std.mem.sort(u32, positions, entries, struct {
+    // Ties broken by position: a total order, so the unstable sort keeps no choice.
+    std.mem.sortUnstable(u32, positions, entries, struct {
         fn lessThan(e: []const pack.IndexEntry, a: u32, b: u32) bool {
-            return e[a].offset < e[b].offset;
+            if (e[a].offset != e[b].offset) return e[a].offset < e[b].offset;
+            return a < b;
         }
     }.lessThan);
 

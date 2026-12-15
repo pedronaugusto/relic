@@ -25,6 +25,7 @@ const convert = @import("../checkout/convert.zig");
 const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const three_way = @import("../merge/three_way.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Index = index_mod.Index;
@@ -130,8 +131,8 @@ pub fn toTree(
         }
         try rewrite.append(arena, path.*);
     }
-    std.mem.sort([]const u8, rewrite.items, {}, lessThanPath);
-    std.mem.sort([]const u8, remove.items, {}, lessThanPath);
+    order.bytes([]const u8, rewrite.items);
+    order.bytes([]const u8, remove.items);
     if (rules.submodules) |mover| {
         try worktree.verifySubmoduleMoves(gpa, io, wt, .{ .index = index, .updates = &try changedPaths(arena, &wanted, &current, remove.items, rewrite.items) }, .{
             .mover = mover,
@@ -236,10 +237,6 @@ fn install(
     cache_tree.root.oid = tree;
     // As git's `unpack_trees` leaves it: no resolutions remembered.
     index.dropResolveUndo();
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// Whether the file for `entry` is something other than the index says. A

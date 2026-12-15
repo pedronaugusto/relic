@@ -123,7 +123,8 @@ pub fn spans(gpa: Allocator, bytes: []const u8) Allocator.Error!Spans {
     if (n > 0) try list.append(gpa, .{ .bucket = bucketOf(accum1, accum2), .bytes = n });
 
     // One entry per bucket, in bucket order.
-    std.mem.sort(Span, list.items, {}, lessBucket);
+    // Spans of one bucket are summed next, in any order.
+    std.mem.sortUnstable(Span, list.items, {}, lessBucket);
     var kept: usize = 0;
     for (list.items) |span| {
         if (kept != 0 and list.items[kept - 1].bucket == span.bucket) {

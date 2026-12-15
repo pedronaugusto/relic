@@ -26,6 +26,7 @@ const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
 const attributes = @import("../patterns.zig").attributes;
 const blob_merge = @import("blob_merge.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 
@@ -261,7 +262,7 @@ pub fn trees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: TreeInputs, optio
             if (!slot.found_existing) try paths.append(arena, key.*);
         }
     }
-    std.mem.sort([]const u8, paths.items, {}, lessThanPath);
+    order.bytes([]const u8, paths.items);
 
     var index: index_mod.Index = .initEmpty(gpa, db.objectFormat());
     errdefer index.deinit();
@@ -389,10 +390,6 @@ pub fn fromOrt(gpa: Allocator, io: Io, db: *odb_mod.Odb, merged: *const ort.Resu
         .messages = messages,
         .renames_clean = merged.renames_clean,
     };
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 fn sameSide(a: ?Side, b: ?Side) bool {

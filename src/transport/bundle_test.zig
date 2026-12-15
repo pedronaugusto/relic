@@ -18,6 +18,7 @@ const unbundle = bundle.unbundle;
 
 const testgit = @import("../testing/git.zig");
 const fetch_mod = @import("fetch.zig");
+const order = @import("../text.zig").order;
 
 /// A history with a merge, a side branch, an annotated and a lightweight
 /// tag, made by git at fixed dates.
@@ -167,11 +168,7 @@ fn packObjects(gpa: Allocator, io: Io, r: *testgit.Repo, dir: Io.Dir, dir_path: 
         if (line.len < 41 or line[40] != ' ') continue;
         try names.append(gpa, line[0..40]);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, names.items);
     return std.mem.join(gpa, "\n", names.items);
 }
 

@@ -108,11 +108,7 @@ pub fn write(gpa: Allocator, io: Io, common_dir: Io.Dir, set: *const Oid.Set, op
     var it = set.keyIterator();
     var i: usize = 0;
     while (it.next()) |oid| : (i += 1) sorted[i] = oid.*;
-    std.mem.sort(Oid, sorted, {}, struct {
-        fn lessThan(_: void, a: Oid, b: Oid) bool {
-            return a.order(b) == .lt;
-        }
-    }.lessThan);
+    Oid.sort(sorted);
     const w = &lock;
     for (sorted) |oid| try w.print("{f}\n", .{oid});
     try lock.commit(io);

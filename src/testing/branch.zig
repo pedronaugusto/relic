@@ -154,6 +154,7 @@ test "--set-upstream-to sets an existing branch's upstream as git's does, and re
 }
 
 const merging = @import("../commit/merging.zig");
+const order = @import("../text.zig").order;
 
 /// `main` and `topic` each with a commit of their own, both changing `a`.
 fn divergedScript(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -361,11 +362,7 @@ fn mergedLines(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, outcome: *co
 }
 
 fn sortedLines(gpa: std.mem.Allocator, lines: [][]const u8) ![]const u8 {
-    std.mem.sort([]const u8, lines, {}, struct {
-        fn lessThan(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines);
     var out: std.ArrayList(u8) = .empty;
     for (lines) |l| {
         try out.appendSlice(gpa, l);

@@ -26,6 +26,7 @@ const transport = @import("transport.zig");
 const pkt_line = @import("../codec.zig").pkt_line;
 const program = @import("../process.zig").program;
 const testnet = @import("../testing/net.zig");
+const order = @import("../text.zig").order;
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
@@ -112,11 +113,7 @@ fn sortLines(gpa: Allocator, text: []const u8) ![]u8 {
     defer lines.deinit(gpa);
     var it = std.mem.tokenizeScalar(u8, text, '\n');
     while (it.next()) |line| try lines.append(gpa, line);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines.items);
     return std.mem.join(gpa, "\n", lines.items);
 }
 

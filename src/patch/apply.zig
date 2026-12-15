@@ -50,6 +50,7 @@ const safe_path = @import("../names.zig").path;
 const glob_mod = @import("../text.zig").glob;
 const rerere = @import("../merge/rerere.zig");
 const program = @import("../process.zig").program;
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -618,7 +619,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     var conflicted: std.ArrayList([]const u8) = .empty;
     if (st.apply) {
         try writeOutResults(&st, list.items, &conflicted);
-        std.mem.sort([]const u8, conflicted.items, {}, lessPath);
+        order.bytes([]const u8, conflicted.items);
         if (st.locked_index) |*locked| try locked.commit(io);
         if (conflicted.items.len != 0 and !st.cached and st.index != null) {
             _ = try rerere.afterStop(gpa, io, repo, .{ .arena = a, .autoupdate = null });
@@ -802,10 +803,6 @@ fn ownNames(st: *State, conflicted: [][]const u8) Allocator.Error!void {
         .becomes_empty => |*x| x.path = try a.dupe(u8, x.path),
     };
     for (conflicted) |*c| c.* = try a.dupe(u8, c.*);
-}
-
-fn lessPath(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.order(u8, x, y) == .lt;
 }
 
 fn reversePatch(p: *FilePatch) void {

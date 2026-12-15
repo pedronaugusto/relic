@@ -20,6 +20,7 @@ const fs = @import("../fs/fs.zig");
 const stash = @import("../commit/stash.zig");
 const sparse = @import("../patterns.zig").sparse;
 const Counting = @import("shakedown").alloc.Counting;
+const order = @import("../text.zig").order;
 
 fn oidOf(gpa: Allocator, io: Io, git: *testgit.Repo, rev: []const u8) !hash.Oid {
     const text = try git.line(io, &.{ "rev-parse", rev });
@@ -232,11 +233,7 @@ fn objectLayout(gpa: Allocator, io: Io, git: *testgit.Repo) ![]u8 {
             n += 1;
         }
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.less);
+    order.bytes([]const u8, names.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (names.items) |n| {

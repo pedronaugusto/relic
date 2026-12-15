@@ -10,6 +10,7 @@ const am = @import("am.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
 
@@ -106,11 +107,7 @@ fn stateFiles(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
         if (std.mem.eql(u8, entry.name, "patch-merge-index")) continue;
         try names.append(gpa, try gpa.dupe(u8, entry.name));
     }
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn less(_: void, x: []u8, y: []u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.less);
+    order.bytes([]u8, names.items);
     for (names.items) |name| {
         const bytes = try dir.readFileAlloc(io, name, gpa, .limited(1 << 20));
         defer gpa.free(bytes);

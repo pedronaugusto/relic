@@ -42,6 +42,7 @@ const gitlink = @import("../discover.zig").gitlink;
 const native = @import("native.zig");
 const program = @import("../process.zig").program;
 const config_mod = @import("../config/config.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Index = index_mod.Index;
@@ -525,7 +526,8 @@ const Walker = struct {
             errdefer w.gpa.free(name);
             try entries.append(w.gpa, .{ .name = name, .entry = item.entry });
         }
-        std.mem.sort(Found, entries.items, {}, lessThanFound);
+        // Unique: a directory holds a name once.
+        std.mem.sortUnstable(Found, entries.items, {}, lessThanFound);
 
         for (entries.items) |e| {
             // A step is one file: its stat came with the scan, and an
@@ -905,10 +907,6 @@ const Found = struct {
 
 fn lessThanFound(_: void, a: Found, b: Found) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
-}
-
-fn lessThanName(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// Build the tree the index describes, through the cache tree, and return
@@ -1433,7 +1431,8 @@ fn keepChanged(
         i += 1;
     }
     assert.invariant(i == kept, "every status entry kept is placed once");
-    std.mem.sort(StatusEntry, out, {}, lessThanStatus);
+    // Unique: the paths are a map's keys.
+    std.mem.sortUnstable(StatusEntry, out, {}, lessThanStatus);
     return out;
 }
 
@@ -2165,7 +2164,8 @@ pub fn checkout(
     var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
 
     // Write what the tree has, in path order.
-    std.mem.sort(safe_path.Checked, paths, {}, safe_path.Checked.lessThan);
+    // Unique: a tree holds a path once.
+    std.mem.sortUnstable(safe_path.Checked, paths, {}, safe_path.Checked.lessThan);
     if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
     try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
 
@@ -3487,7 +3487,7 @@ pub fn verifyUpdates(
     };
 
     const paths = try arena.dupe([]const u8, updates.keys());
-    std.mem.sort([]const u8, paths, {}, lessThanName);
+    order.bytes([]const u8, paths);
     for (paths) |path| {
         try io.checkCancel();
         const want = updates.get(path).?;
@@ -3556,7 +3556,7 @@ pub fn verifySubmoduleMoves(
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const paths = try arena.dupe([]const u8, inputs.updates.keys());
-    std.mem.sort([]const u8, paths, {}, lessThanName);
+    order.bytes([]const u8, paths);
     var refused: std.ArrayList([]const u8) = .empty;
     try refusedMoves(arena, io, wt, inputs, options, paths, &refused);
     if (refused.items.len == 0) return;
@@ -4172,8 +4172,8 @@ pub fn list(
     };
     try scan.walk("", 0);
 
-    std.mem.sort([]const u8, paths.items[0..tracked_count], {}, lessThanName);
-    std.mem.sort([]const u8, paths.items[tracked_count..], {}, lessThanName);
+    order.bytes([]const u8, paths.items[0..tracked_count]);
+    order.bytes([]const u8, paths.items[tracked_count..]);
 
     return .{
         .gpa = gpa,

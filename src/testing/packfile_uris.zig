@@ -23,6 +23,7 @@ const fetch_mod = @import("../transport/fetch.zig");
 const partial = @import("../transport/partial.zig");
 const hash_mod = @import("../hash/hash.zig");
 const testnet = @import("net.zig");
+const order = @import("../text.zig").order;
 
 const who: object.Signature = .{ .name = "T", .email = "t@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
 
@@ -47,11 +48,7 @@ fn packsOf(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
         if (!std.mem.endsWith(u8, entry.name, ".pack")) continue;
         try names.append(gpa, try gpa.dupe(u8, entry.name));
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
+    order.bytes([]const u8, names.items);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |n| try out.print(gpa, "{s}\n", .{n});
     return out.toOwnedSlice(gpa);

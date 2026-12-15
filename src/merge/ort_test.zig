@@ -12,6 +12,7 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const ort = @import("ort.zig");
 const testgit = @import("../testing/git.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 
@@ -436,11 +437,7 @@ const Scenario = struct {
             },
             else => {},
         };
-        std.mem.sort([]const u8, paths.items, {}, struct {
-            fn less(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.less);
+        order.bytes([]const u8, paths.items);
         for (paths.items) |path| try s.files.put(a, path, {});
     }
 

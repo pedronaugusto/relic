@@ -11,6 +11,7 @@ const collect_test = @import("collect_test.zig");
 const run_mod = @import("run.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fs = @import("../fs/fs.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 const day = shared.day;
@@ -479,11 +480,7 @@ fn graphFilters(repo: *testgit.Repo) ![]u8 {
         const filter = try graph.changedPaths(@intCast(i));
         try lines.append(gpa, if (filter) |f| (if (f.bytes.len == 0) try gpa.print("{s} none", .{name}) else try gpa.print("{s} v{d} {x}", .{ name, f.settings.version, f.bytes })) else try gpa.print("{s} none", .{name}));
     }
-    std.mem.sort([]u8, lines.items, {}, struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]u8, lines.items);
     for (lines.items) |l| try out.print(gpa, "{s}\n", .{l});
     return out.toOwnedSlice(gpa);
 }

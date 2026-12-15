@@ -2061,11 +2061,7 @@ fn sortedShallow(gpa: Allocator, db: *odb_mod.Odb) Allocator.Error![]Oid {
     var it = db.shallow.keyIterator();
     var i: usize = 0;
     while (it.next()) |oid| : (i += 1) boundary[i] = oid.*;
-    std.mem.sort(Oid, boundary, {}, struct {
-        fn lessThan(_: void, a: Oid, b: Oid) bool {
-            return a.order(b) == .lt;
-        }
-    }.lessThan);
+    Oid.sort(boundary);
     return boundary;
 }
 

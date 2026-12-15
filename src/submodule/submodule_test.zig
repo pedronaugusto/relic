@@ -22,6 +22,7 @@ const worktree = @import("../checkout/checkout.zig");
 const submodule = @import("submodule.zig");
 const gitmodules_mod = @import("../config/gitmodules.zig");
 const hooks_mod = @import("../hooks.zig");
+const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 const testing = std.testing;
@@ -253,11 +254,7 @@ fn relicPorcelainV2(gpa: Allocator, io: Io, repo: *Repository, options: submodul
 }
 
 fn joinSorted(gpa: Allocator, lines: [][]const u8) ![]u8 {
-    std.mem.sort([]const u8, lines, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (lines) |line| {
@@ -1439,11 +1436,7 @@ fn pathConfigState(gpa: Allocator, io: Io, repo: *testgit.Repo) ![]u8 {
         }
         var it = modules.iterate();
         while (try it.next(io)) |entry| try names.append(gpa, try gpa.dupe(u8, entry.name));
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn less(_: void, a: []u8, b: []u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        order.bytes([]u8, names.items);
         for (names.items) |n| try out.print(gpa, "module {s}\n", .{n});
     } else |_| {}
     for ([_][]const u8{ "vendor/lib", "Plain" }) |path| {

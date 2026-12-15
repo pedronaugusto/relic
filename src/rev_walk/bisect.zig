@@ -724,7 +724,8 @@ fn findBisection(c: *Ctx, listed: *const Listed, first_parent: bool, find_all: b
         try dists.append(c.a, .{ .oid = oid, .distance = distance });
     }
     const sorted = dists.items;
-    std.mem.sort(Dist, sorted, {}, struct {
+    // Total: the name ends every tie.
+    std.mem.sortUnstable(Dist, sorted, {}, struct {
         fn lessThan(_: void, x: Dist, y: Dist) bool {
             if (x.distance != y.distance) return x.distance > y.distance;
             return x.oid.order(y.oid) == .lt;

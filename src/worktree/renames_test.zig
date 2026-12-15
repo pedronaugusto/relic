@@ -7,6 +7,7 @@ const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
 const renames = @import("renames.zig");
+const order = @import("../text.zig").order;
 
 fn code(change: checkout.Change) u8 {
     return switch (change) {
@@ -68,11 +69,7 @@ fn ours(gpa: std.mem.Allocator, io: std.Io, git: *testgit.Repo) ![]u8 {
 }
 
 fn sorted(gpa: std.mem.Allocator, lines: [][]const u8) ![]u8 {
-    std.mem.sort([]const u8, lines, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.less);
+    order.bytes([]const u8, lines);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (lines) |l| try out.print(gpa, "{s}\n", .{l});

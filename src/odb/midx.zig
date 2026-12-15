@@ -404,7 +404,8 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, packs: []const WritePack, options
             return std.mem.order(u8, context[a].name, context[b].name) == .lt;
         }
     };
-    std.mem.sort(u32, order, packs, NameOrder.less);
+    // Two packs of one name are refused below, whichever comes first.
+    std.mem.sortUnstable(u32, order, packs, NameOrder.less);
     const permutation = try arena.alloc(u32, packs.len);
     var preferred: ?u32 = null;
     for (order, 0..) |original, i| {
@@ -425,7 +426,8 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, packs: []const WritePack, options
         if (entry.oid.kind != kind or entry.offset < 12) return error.InvalidMidxInput;
         try all.append(arena, .{ .oid = entry.oid, .offset = entry.offset, .pack = permutation[i], .original = @intCast(i), .mtime = if (p.previously_indexed) 0 else p.mtime, .preferred = if (preferred) |preferred_index| preferred_index == i else false });
     };
-    std.mem.sort(Selected, all.items, {}, Selected.byName);
+    // Total: the original index ends every tie.
+    std.mem.sortUnstable(Selected, all.items, {}, Selected.byName);
     var entries: std.ArrayList(Selected) = .empty;
     for (all.items) |entry| {
         if (entries.items.len > 0 and entries.items[entries.items.len - 1].oid.eql(entry.oid)) continue;
@@ -478,10 +480,12 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, packs: []const WritePack, options
                 const y = context[b];
                 if (x.preferred != y.preferred) return x.preferred;
                 if (x.pack != y.pack) return x.pack < y.pack;
-                return x.offset < y.offset;
+                if (x.offset != y.offset) return x.offset < y.offset;
+                return a < b;
             }
         };
-        std.mem.sort(u32, reverse, entries.items, PackOrder.less);
+        // Ties broken by index: a total order, so the unstable sort keeps no choice.
+        std.mem.sortUnstable(u32, reverse, entries.items, PackOrder.less);
         const starts = try arena.alloc(u32, packs.len);
         @memset(starts, 0);
         const counts = try arena.alloc(u32, packs.len);

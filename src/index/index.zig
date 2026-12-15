@@ -576,8 +576,8 @@ pub const CacheTree = struct {
         for (node.children.items) |*child| child.deinit(t.gpa);
         node.children.deinit(t.gpa);
         // git keeps a node's children shortest name first, and by bytes
-        // among names of one length, and writes them in that order.
-        std.mem.sort(CacheTreeNode, kept.items, {}, CacheTreeNode.lessThan);
+        // among names of one length (a tree's, so unique), in that order.
+        std.mem.sortUnstable(CacheTreeNode, kept.items, {}, CacheTreeNode.lessThan);
         node.children = kept;
         // The node holds them now: a failure writing its tree below frees
         // them once, with the node, and not here as well.
@@ -2328,6 +2328,37 @@ test "version 4 prefix compression round trips" {
     try std.testing.expectEqualStrings("dir/aab.txt", back.entries.items[1].path);
     try std.testing.expectEqualStrings("dir/sub/x", back.entries.items[2].path);
     try std.testing.expectEqualStrings("other", back.entries.items[3].path);
+}
+
+test "addMany given one path several times keeps the last, as add does, past a sort's small-input pass" {
+    // 96 entries over 8 paths: past the 24 that std.sort's insertion pass
+    // takes whole, where an unstable sort reorders entries of one path.
+    const gpa = std.testing.allocator;
+    var index: Index = .initEmpty(gpa, .sha1);
+    defer index.deinit();
+    var entries: [96]Entry = undefined;
+    var names: [96][8]u8 = undefined;
+    for (&entries, &names, 0..) |*entry, *name, i| {
+        var raw: [20]u8 = @splat(0);
+        raw[19] = @intCast(i);
+        entry.* = .{
+            .path = try std.mem.print(name, "p{d}", .{(i * 5) % 8}),
+            .oid = try Oid.fromRaw(.sha1, &raw),
+            .mode = .file,
+            .stat = .{},
+        };
+    }
+    try index.addMany(&entries);
+    try std.testing.expectEqual(@as(usize, 8), index.entries.items.len);
+    for (0..8) |path| {
+        var last: usize = 0;
+        for (0..96) |i| if ((i * 5) % 8 == path) {
+            last = i;
+        };
+        var name: [8]u8 = undefined;
+        const entry = index.find(try std.mem.print(&name, "p{d}", .{path})).?;
+        try std.testing.expectEqual(@as(u8, @intCast(last)), entry.oid.raw()[19]);
+    }
 }
 
 test "the offset caches are written on request, and kept by an index that had them" {

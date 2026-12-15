@@ -21,6 +21,7 @@ const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
 const testing_io = @import("io.zig");
 const testnet = @import("net.zig");
+const order = @import("../text.zig").order;
 
 const who: object.Signature = .{ .name = "T", .email = "t@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
 
@@ -319,11 +320,11 @@ test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, 
     var wanted: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.tokenizeScalar(u8, new, '\n');
     while (lines.next()) |hex| try wanted.append(s.arena(), try std.mem.concat(s.arena(), u8, &.{ "GET /repo.git/objects/", hex[0..2], "/", hex[2..], " -" }));
-    std.mem.sort([]const u8, wanted.items, {}, lessThan);
+    order.bytes([]const u8, wanted.items);
     var asked: std.ArrayList([]const u8) = .empty;
     var log = std.mem.tokenizeScalar(u8, (try s.server.requests(s.arena()))[seen_before..], '\n');
     while (log.next()) |line| if (std.mem.find(u8, line, "/objects/") != null) try asked.append(s.arena(), line);
-    std.mem.sort([]const u8, asked.items, {}, lessThan);
+    order.bytes([]const u8, asked.items);
     try testing.expectEqual(wanted.items.len, asked.items.len);
     for (wanted.items, asked.items) |w, a| try testing.expectEqualStrings(w, a);
 }
@@ -357,10 +358,6 @@ test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as 
     try testing.expect(git_most <= 3);
     try testing.expect(ours_most <= 3);
     if (!builtin.single_threaded) try testing.expect(ours_most >= 2);
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// `<root>/<name>`, a bare copy of `source` with every object loose.

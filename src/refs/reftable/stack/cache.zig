@@ -281,7 +281,8 @@ fn mergedRefs(gpa: Allocator, arena: Allocator, tables: []const reftable.Table, 
             try out.append(arena, copy);
         }
     }
-    std.mem.sort(reftable.RefRecord, out.items, {}, lessThanRef);
+    // Unique: `seen` kept each name once.
+    std.mem.sortUnstable(reftable.RefRecord, out.items, {}, lessThanRef);
     return out.items;
 }
 

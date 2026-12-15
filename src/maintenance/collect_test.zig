@@ -11,6 +11,7 @@ const shared = @import("repack_test.zig");
 const collect = @import("collect.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fs = @import("../fs/fs.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 const day = shared.day;
@@ -60,11 +61,7 @@ pub fn housekeeping(repo: *testgit.Repo) ![]u8 {
         refs.deinit(gpa);
     }
     while (try walker.next(io)) |entry| if (entry.kind == .file) try refs.append(gpa, try gpa.dupe(u8, entry.path));
-    std.mem.sort([]const u8, refs.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, refs.items);
     for (refs.items) |r| try out.print(gpa, "ref file {s}\n", .{r});
     for ([_][]const u8{ ".git/packed-refs", ".git/objects/info/commit-graph", ".git/gc.pid", ".git/gc.log" }) |path| {
         const bytes = repo.readFile(io, path) catch |err| switch (err) {

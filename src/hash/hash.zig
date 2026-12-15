@@ -154,6 +154,17 @@ pub const Oid = struct {
         return std.mem.order(u8, a.raw(), b.raw());
     }
 
+    /// Sorts `items` into `order`. Unstable (pdq): two names that compare equal are the
+    /// same name. Every list of names relic sorts goes through this one comparator, so
+    /// the sort is compiled once (`text.order` says why that matters).
+    pub fn sort(items: []Oid) void {
+        std.mem.sortUnstable(Oid, items, {}, before);
+    }
+
+    fn before(_: void, a: Oid, b: Oid) bool {
+        return a.order(b) == .lt;
+    }
+
     /// Whether `prefix`, a hexadecimal abbreviation, names this object.
     ///
     /// Case-insensitive, and a prefix longer than the hash is never a match.

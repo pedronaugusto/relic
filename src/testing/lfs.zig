@@ -29,6 +29,7 @@ const program = core.process.program;
 const testgit = @import("git.zig");
 const testremote = @import("remote.zig");
 const lfsapi = @import("../lfs/api.zig");
+const byte_order = @import("../text.zig").order;
 
 /// relic's network with relic_lfs's Git LFS engine, as `relic_net.network`
 /// holds it: what a Git LFS test reaches its servers over.
@@ -331,11 +332,7 @@ pub const Server = struct {
             lines.deinit(gpa);
         }
         for (s.locks.items) |l| try lines.append(gpa, try gpa.print("{s} {s}\n", .{ l.path, l.owner }));
-        std.mem.sort([]const u8, lines.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        byte_order.bytes([]const u8, lines.items);
         var out: std.ArrayList(u8) = .empty;
         for (lines.items) |l| try out.appendSlice(gpa, l);
         return out.toOwnedSlice(gpa);
@@ -415,11 +412,7 @@ pub const Server = struct {
         defer lines.deinit(gpa);
         var it = std.mem.tokenizeScalar(u8, s.object_log.items, '\n');
         while (it.next()) |line| try lines.append(gpa, line);
-        std.mem.sort([]const u8, lines.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        byte_order.bytes([]const u8, lines.items);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (lines.items) |line| {
@@ -1071,11 +1064,7 @@ pub fn transferLog(gpa: Allocator, io: Io, log_dir: Io.Dir) ![]u8 {
         if (e.kind != .file) continue;
         try texts.append(gpa, try log_dir.readFileAlloc(io, e.name, gpa, .unlimited));
     }
-    std.mem.sort([]u8, texts.items, {}, struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    byte_order.bytes([]u8, texts.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (texts.items) |t| try out.appendSlice(gpa, t);

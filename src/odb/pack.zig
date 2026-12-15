@@ -995,9 +995,12 @@ pub const Pack = struct {
         const order = try gpa.alloc(Entry, n);
         defer gpa.free(order);
         for (order, 0..) |*e, i| e.* = .{ .offset = try p.index.offsetAt(@intCast(i)), .position = @intCast(i) };
-        std.mem.sort(Entry, order, {}, struct {
+        // Ties (a damaged index) broken by position: a total order, so the
+        // unstable sort keeps no choice.
+        std.mem.sortUnstable(Entry, order, {}, struct {
             fn less(_: void, a: Entry, b: Entry) bool {
-                return a.offset < b.offset;
+                if (a.offset != b.offset) return a.offset < b.offset;
+                return a.position < b.position;
             }
         }.less);
         // Each position's header once it is read, in the file's order.
@@ -1123,11 +1126,14 @@ pub const Pack = struct {
         const order = try p.gpa.alloc(u32, p.index.count);
         defer p.gpa.free(order);
         for (order, 0..) |*slot, i| slot.* = @intCast(i);
-        std.mem.sort(u32, order, &p.index, struct {
+        // Ties (a damaged index) broken by position: a total order, so the
+        // unstable sort keeps no choice.
+        std.mem.sortUnstable(u32, order, &p.index, struct {
             fn lessThan(index: *const Index, a: u32, b: u32) bool {
                 const oa = index.offsetAt(a) catch 0;
                 const ob = index.offsetAt(b) catch 0;
-                return oa < ob;
+                if (oa != ob) return oa < ob;
+                return a < b;
             }
         }.lessThan);
 
@@ -1612,9 +1618,14 @@ const TestPack = struct {
         const order = try p.gpa.alloc(u32, p.names.items.len);
         defer p.gpa.free(order);
         for (order, 0..) |*slot, i| slot.* = @intCast(i);
-        std.mem.sort(u32, order, @as([]const Oid, p.names.items), struct {
+        // Ties broken by index: a total order, so the unstable sort keeps no choice.
+        std.mem.sortUnstable(u32, order, @as([]const Oid, p.names.items), struct {
             fn lessThan(names: []const Oid, a: u32, b: u32) bool {
-                return names[a].order(names[b]) == .lt;
+                return switch (names[a].order(names[b])) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => a < b,
+                };
             }
         }.lessThan);
 
@@ -1901,6 +1912,18 @@ pub const WriteReport = struct {
 pub const IndexEntry = entry_mod.IndexEntry;
 
 const WrittenEntry = IndexEntry;
+
+/// Sorts `order`, positions into `offsets`, by offset, and two at one
+/// offset by position: a total order, so the unstable sort keeps no choice.
+/// A pack's reverse index, in the order its entries sit in the file.
+pub fn sortByOffset(order: []u32, offsets: []const u64) void {
+    std.mem.sortUnstable(u32, order, offsets, struct {
+        fn before(at: []const u64, a: u32, b: u32) bool {
+            if (at[a] != at[b]) return at[a] < at[b];
+            return a < b;
+        }
+    }.before);
+}
 
 /// One deflate state, reused from entry to entry: what `Writer.add` deflates
 /// through, and what a task deflating entries ahead of the writer owns one
@@ -2658,7 +2681,7 @@ pub fn writeIndexFile(
 ) Self.WriteError!u64 {
     const entries = options.entries;
     const sync = options.sync;
-    std.mem.sort(WrittenEntry, entries, {}, lessThanWritten);
+    IndexEntry.sort(entries);
     // The names rise, each once: what `Index.parse` checks before anything
     // is looked up.
     if (entries.len > 1) for (1..entries.len) |i| aegis.assert.invariant(entries[i - 1].oid.order(entries[i].oid) == .lt, "entries[i - 1].oid.order(entries[i].oid) == .lt");
@@ -3045,10 +3068,6 @@ fn copyThenInsert(gpa: Allocator, base_len: usize, suffix: []const u8) ![]u8 {
     try out.append(gpa, @intCast(suffix.len));
     try out.appendSlice(gpa, suffix);
     return out.toOwnedSlice(gpa);
-}
-
-fn lessThanWritten(_: void, a: WrittenEntry, b: WrittenEntry) bool {
-    return std.mem.order(u8, a.oid.raw(), b.oid.raw()) == .lt;
 }
 
 /// The type-and-size byte string a pack entry begins with: three type bits

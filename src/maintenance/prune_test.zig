@@ -8,6 +8,7 @@ const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
 const prune_mod = @import("prune.zig");
 const repo_mod = @import("../repo/repo.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 
@@ -137,11 +138,7 @@ fn state(repo: *testgit.Repo) ![]u8 {
         paths.deinit(gpa);
     }
     while (try walker.next(io)) |entry| try paths.append(gpa, try std.mem.concat(gpa, u8, &.{ entry.path, if (entry.kind == .directory) "/" else "" }));
-    std.mem.sort([]u8, paths.items, {}, struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]u8, paths.items);
     for (paths.items) |p| try out.print(gpa, "{s}\n", .{p});
     const shallow = repo.readFile(io, ".git/shallow") catch |err| switch (err) {
         error.FileNotFound => try gpa.dupe(u8, "(no shallow file)\n"),

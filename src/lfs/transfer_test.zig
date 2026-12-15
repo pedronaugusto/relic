@@ -33,6 +33,7 @@ const program = core.process.program;
 const auth = core.wire.auth;
 const worktree = core.checkout.engine;
 const builtin = @import("builtin");
+const order = core.text.order;
 
 /// A server, a home, and a place for tools and repositories.
 pub const Fixture = struct {
@@ -982,11 +983,7 @@ pub fn storeListing(fx: *Fixture, d: Io.Dir) ![]u8 {
     while (try walker.next(fx.io)) |e| {
         if (e.kind == .file) try names.append(fx.gpa, try fx.gpa.dupe(u8, e.basename));
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, names.items);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |n| {
         try out.appendSlice(fx.gpa, n);
@@ -1908,11 +1905,7 @@ test "lfs/tmp is swept of what git-lfs sweeps from it, counted from the time giv
             if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
             try found.append(gpa, path);
         }
-        std.mem.sort([]const u8, found.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        order.bytes([]const u8, found.items);
         for (found.items) |f| {
             try names.appendSlice(gpa, f);
             try names.append(gpa, '\n');
@@ -2064,11 +2057,7 @@ fn agentLines(fx: *Fixture, logs: []const u8) ![]u8 {
         var split = std.mem.splitScalar(u8, text, '\n');
         while (split.next()) |l| if (l.len != 0) try lines.append(gpa, l);
     }
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines.items);
     return std.mem.join(gpa, "\n", lines.items);
 }
 

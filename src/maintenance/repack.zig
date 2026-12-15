@@ -228,7 +228,7 @@ pub fn dropCandidates(gpa: Allocator, io: Io, repo: *Repository, filter: object_
     var it = found.keyIterator();
     var at: usize = 0;
     while (it.next()) |oid| : (at += 1) out[at] = oid.*;
-    std.mem.sort(Oid, out, {}, oidBefore);
+    Oid.sort(out);
     return out;
 }
 
@@ -990,7 +990,8 @@ fn writeCruft(
     }
     if (entries.items.len == 0) return 0;
     // In name order, so the same objects make the same packs.
-    std.mem.sort(odb_mod.PackEntry, entries.items, {}, struct {
+    // Unique: the names are a map's keys.
+    std.mem.sortUnstable(odb_mod.PackEntry, entries.items, {}, struct {
         fn less(_: void, a: odb_mod.PackEntry, b: odb_mod.PackEntry) bool {
             return a.oid.order(b.oid) == .lt;
         }
@@ -1016,8 +1017,4 @@ fn writeLimited(db: *Odb, io: Io, pack_dir: Io.Dir, entries: []const odb_mod.Pac
 fn addFresh(gpa: Allocator, db: *Odb, name: []const u8, fresh: *Oid.Map(?i64), time: ?i64) pack_mod.IndexError!void {
     const p = db.packNamed(name) orelse return;
     for (0..p.index.count) |i| try fresh.put(gpa, try p.index.nameAt(@intCast(i)), time);
-}
-
-fn oidBefore(_: void, l: Oid, r: Oid) bool {
-    return l.order(r) == .lt;
 }

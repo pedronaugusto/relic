@@ -332,11 +332,7 @@ pub const Server = struct {
         var it = s.db().shallow.keyIterator();
         var i: usize = 0;
         while (it.next()) |oid| : (i += 1) boundary[i] = oid.*;
-        std.mem.sort(Oid, boundary, {}, struct {
-            fn lessThan(_: void, a: Oid, b: Oid) bool {
-                return a.order(b) == .lt;
-            }
-        }.lessThan);
+        Oid.sort(boundary);
         for (boundary) |oid| try pkt_line.print(w, "shallow {f}\n", .{oid});
         try pkt_line.flush(w);
     }
@@ -1397,11 +1393,7 @@ const Negotiation = struct {
             while (it.next()) |oid| try shallow.append(n.arena, oid.*);
             var own = n.db().shallow.keyIterator();
             while (own.next()) |oid| if (!n.boundary.contains(oid.*)) try shallow.append(n.arena, oid.*);
-            std.mem.sort(Oid, shallow.items, {}, struct {
-                fn lessThan(_: void, a: Oid, b: Oid) bool {
-                    return a.order(b) == .lt;
-                }
-            }.lessThan);
+            Oid.sort(shallow.items);
         }
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(n.arena, &.{ hook, "git" });

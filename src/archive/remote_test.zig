@@ -14,6 +14,7 @@ const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
 const suite = @import("../testing/helpers.zig");
 const testnet = @import("../testing/net.zig");
+const order = @import("../text.zig").order;
 
 fn fixture(io: Io, git: *testgit.Repo) !void {
     // UTC, so a zip's DOS times are the same on both sides
@@ -60,11 +61,7 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![][]const u8 {
     errdefer lines.deinit(gpa);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| try lines.append(gpa, l);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lessThan(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines.items);
     return lines.toOwnedSlice(gpa);
 }
 

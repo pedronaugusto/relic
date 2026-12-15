@@ -21,6 +21,7 @@ const lfstransfer = @import("transfer.zig");
 const object_walk = core.walk.object.walk;
 const testlfs = @import("../testing/lfs.zig");
 const testremote = @import("../testing/remote.zig");
+const order = core.text.order;
 
 const Fixture = struct {
     gpa: Allocator,
@@ -138,11 +139,7 @@ const Fixture = struct {
                 try lines.append(fx.gpa, try std.json.Stringify.valueAlloc(fx.gpa, parsed.value, .{}));
             }
         }
-        std.mem.sort([]u8, lines.items, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
+        order.bytes([]u8, lines.items);
         return std.mem.join(fx.gpa, "\n", lines.items);
     }
 

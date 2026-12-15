@@ -158,7 +158,8 @@ pub fn writeCommitGraph(gpa: Allocator, io: Io, db: *odb.Odb, tips: []const Oid,
     };
     try collectGraphNodes(arena, io, db, &pending, &seen, &nodes);
     if (nodes.items.len == 0) return null;
-    std.mem.sort(GraphNode, nodes.items, {}, GraphNode.byName);
+    // Unique: `seen` collected each commit once.
+    std.mem.sortUnstable(GraphNode, nodes.items, {}, GraphNode.byName);
     var by_name: Oid.Map(usize) = .empty;
     for (nodes.items, 0..) |node, i| try by_name.put(arena, node.oid, i);
     try computeGenerations(arena, nodes.items, &by_name);
@@ -784,12 +785,7 @@ pub fn writePackBitmap(gpa: Allocator, io: Io, db: *odb.Odb, inputs: BitmapInput
         pos.* = @intCast(i);
         offset.* = try index.offsetAt(@intCast(i));
     }
-    const Order = struct {
-        fn less(context: []const u64, a: u32, b: u32) bool {
-            return context[a] < context[b];
-        }
-    };
-    std.mem.sort(u32, reverse, offsets, Order.less);
+    pack_mod.sortByOffset(reverse, offsets);
     // The writer owns this data across any implicit database refresh.
     var previous = try storedBitmap(gpa, io, db);
     defer if (previous) |*value| value.deinit();
@@ -890,12 +886,13 @@ pub fn repackMidx(gpa: Allocator, io: Io, db: *odb.Odb, options: MidxRepackOptio
     }
     const order = try arena.alloc(u32, index.pack_count);
     for (order, 0..) |*p, i| p.* = @intCast(i);
-    const Order = struct {
-        fn less(times: []const i64, a: u32, b: u32) bool {
-            return times[a] < times[b];
+    // Ties broken by index: a total order, so the unstable sort keeps no choice.
+    std.mem.sortUnstable(u32, order, mtimes, struct {
+        fn before(times: []const i64, a: u32, b: u32) bool {
+            if (times[a] != times[b]) return times[a] < times[b];
+            return a < b;
         }
-    };
-    std.mem.sort(u32, order, mtimes, Order.less);
+    }.before);
     const selected = try arena.alloc(bool, index.pack_count);
     @memset(selected, false);
     var total: u64 = 0;

@@ -15,6 +15,7 @@ const cache = @import("cache.zig");
 pub const Options = @import("policy.zig").Options;
 pub const Error = @import("policy.zig").Error;
 const ref_names = @import("../../../names.zig").ref;
+const order = @import("../../../text.zig").order;
 const Stack = cache.Stack;
 const Cache = cache.Cache;
 const mergedRefs = cache.internal.mergedRefs;
@@ -255,7 +256,7 @@ pub fn logNames(gpa: Allocator, arena: Allocator, io: Io, store: anytype, every_
             try ownLogNames(gpa, arena, &stack, try arena.print("worktrees/{s}/", .{id}), &out);
         }
     }
-    std.mem.sort([]const u8, out.items, {}, lessThanText);
+    order.bytes([]const u8, out.items);
     return out.items;
 }
 
@@ -268,10 +269,6 @@ fn ownLogNames(gpa: Allocator, arena: Allocator, stack: *const Stack, prefix: []
         last = record.name;
         try out.append(arena, try std.mem.concat(arena, u8, &.{ prefix, record.name }));
     }
-}
-
-fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// `Store.readLog` over reftable: the entries oldest first, as the files
