@@ -347,12 +347,14 @@ pub fn dev(b: *std.Build, tools: type) void {
 
     const test_step = b.step("test", "Run the relic tests");
     const check_step = b.step("check", "Compile everything without running it");
-    // The suite is one binary, or as many as `-Dtest-parts` says, compiled at once, each with its
-    // share of the tests: the compile is mostly one thread's, so a hosted job with cores to spare
-    // ends sooner, for more CPU time in all, as every part compiles the code they share. A filtered
-    // run is one binary: the filters name its tests.
+    // The suite is two binaries, or as many as `-Dtest-parts` says, compiled at once, each with its
+    // share of the tests: the compile is mostly one thread's, so a job with cores to spare ends
+    // sooner, for more CPU time in all, as every part compiles the code they share. x86_64-linux
+    // ReleaseSafe took 370 s in one, 308 s in two with 11.4 GB between them, and 275 s in three
+    // with 15.1 GB, which a hosted runner's 16 GB does not hold. A filtered run is one binary: the
+    // filters name its tests.
     const asked = b.option([]const []const u8, "test-filter", "Select tests by name; repeat for multiple families") orelse &.{};
-    const parts = b.option(usize, "test-parts", "The binaries the tests are compiled in, at once (1, the default)") orelse 1;
+    const parts = b.option(usize, "test-parts", "The binaries the tests are compiled in, at once (2, the default)") orelse 2;
     const filters: []const []const []const u8 = if (parts > 1 and asked.len == 0) testParts(b, p, parts) else &.{asked};
     // The parts run one after another, each with the machine to itself, as the one binary has.
     var last_tests: ?*std.Build.Step = null;
@@ -674,15 +676,14 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget) []const std.Build.La
     return b.allocator.dupe(std.Build.LazyPath, &.{tree.getDirectory()}) catch @panic("out of memory");
 }
 
-/// The test filters of each of `count` binaries that hold the suite between them, every test in
-/// at least one. A test's name starts with its file's path under src/, and Zig's filters match
-/// anywhere in a name, so each file's path is a filter (`odb.pack.`), and files where one's path
-/// is in another's (`fs.` in `refs.fs.`) go in the same part. A test whose own words hold another
-/// file's path (`core.fsync is read as git reads it`) runs in both files' parts, 47 of 2,247 in
-/// two: a filter that left those out (`core.test.`) would lose a test inside a container. The
-/// parts are dealt by the files' sizes, the largest first to the lightest. src/ is read, not
-/// listed here as the examples are: the parts together are the whole suite whatever it holds,
-/// and a file added or renamed configures the build again.
+/// The test filters of each of `count` binaries that hold the suite between them, each named test
+/// in one. A test's name is its file's path under src/ and then `test.` or `decltest.`, so a
+/// file's filters are those (`odb.pack.test.`); src/tests.zig holds every test to that form, as
+/// one inside a container has the container's name between and would be in no part. Zig's filters
+/// match anywhere in a name, so a file whose path ends another's (`fs.` and `lfs.`) goes in that
+/// one's part. The parts are dealt by the files' sizes, the largest first to the lightest. src/
+/// is read, not listed here as the examples are: the parts together are the whole suite whatever
+/// it holds, and a file added or renamed configures the build again.
 fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const u8 {
     const File = struct {
         name: []const u8,
@@ -727,7 +728,7 @@ fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const
     // A directory lists in any order: the parts are the same on every machine.
     std.mem.sort(File, files, {}, File.byName);
     for (files, 0..) |*file, i| file.group = i;
-    for (files) |inner| for (files) |outer| if (inner.group != outer.group and std.mem.find(u8, outer.name, inner.name) != null) {
+    for (files) |inner| for (files) |outer| if (inner.group != outer.group and std.mem.endsWith(u8, outer.name, inner.name)) {
         const from = @max(inner.group, outer.group);
         for (files) |*each| if (each.group == from) {
             each.group = @min(inner.group, outer.group);
@@ -746,7 +747,7 @@ fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const
     for (groups.items) |group| {
         const lightest = std.mem.findMin(u64, sizes);
         sizes[lightest] += group.size;
-        for (files) |file| if (file.group == group.first) parts[lightest].append(a, file.name) catch @panic("out of memory");
+        for (files) |file| if (file.group == group.first) parts[lightest].appendSlice(a, &.{ b.fmt("{s}test.", .{file.name}), b.fmt("{s}decltest.", .{file.name}) }) catch @panic("out of memory");
     }
     const filters = a.alloc([]const []const u8, count) catch @panic("out of memory");
     for (filters, parts) |*held, part| held.* = part.items;
