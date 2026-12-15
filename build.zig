@@ -329,62 +329,12 @@ pub fn dev(b: *std.Build, tools: type) void {
     // tier runs (`ci/workflow.json`'s `suite_args`) and the release and
     // nightly tiers run whole.
     const suite = b.option(Suite, "suite", "The tests the binary holds: whole (the default), or quick, the files' own tests without the suites that compare relic with git") orelse .whole;
-    const test_module = p.createModule(.{
-        .root_source_file = p.path(switch (suite) {
-            .whole => "src/tests.zig",
-            .quick => "src/quick_tests.zig",
-        }),
-        .target = target,
-        .optimize = optimize,
-        // The imports of the modules a consumer gets.
-        .imports = moduleImports(p, target, optimize, .{}, &lfs_packages),
-    });
-    test_module.addImport("relic_core", test_module);
-    test_module.addImport("README.md", p.createModule(.{ .root_source_file = p.path("README.md") }));
     // shakedown, and airlock's seam built on it.
     const shakedown = b.dependency("shakedown", .{ .target = target, .optimize = optimize });
-    test_module.addImport("airlock.testing", airlock_build.testing(airlock_dependency, shakedown.module("shakedown")));
-    test_module.addImport("shakedown", shakedown.module("shakedown"));
-    // The fixtures the tests read, outside src/ and the paths a project fetches.
-    test_module.addImport("testdata", p.createModule(.{ .root_source_file = p.path("testdata/root.zig") }));
-    // Git for Windows' iconv as recorded, which the tables were written
-    // from, and the record a Windows run holds that DLL to it with
-    // (designs/relic.md §14).
-    test_module.addImport("git-for-windows-iconv.txt", p.createModule(.{ .root_source_file = p.path("tools/git-for-windows-iconv.txt") }));
-    test_module.addImport("iconv_record", p.createModule(.{ .root_source_file = p.path("tools/iconv_record.zig"), .target = target, .optimize = optimize }));
     filter_helper.root_module.addImport("relic", module);
     servers.root_module.addImport("relic", module);
     servers.root_module.addImport("relic_lfs", package.module("relic_lfs"));
     servers.root_module.addImport("conduit", conduit);
-    test_module.addOptions("build_options", build_options);
-
-    const tests = b.addTest(.{
-        .name = "relic-tests",
-        .root_module = test_module,
-        .filters = b.option([]const []const u8, "test-filter", "Select tests by name; repeat for multiple families") orelse &.{},
-    });
-
-    const run_tests = b.addRunArtifact(tests);
-    // The programs the build makes for the suite, which the tests find by
-    // the names `src/testing/helpers.zig` reads: handed to the run, not
-    // named in `build_options`, so the tests' compile waits on none of them
-    // and they compile beside it (127 s and 2.4 GB of a run's compile, ahead
-    // of the tests'). preflight's runner puts each in the tests'
-    // environment, absolute; the path resolves where the run runs.
-    for ([_]struct { []const u8, std.Build.LazyPath }{
-        .{ "LOCK_HELPER", lock_helper.getEmittedBin() },
-        .{ "FILTER_HELPER", filter_helper.getEmittedBin() },
-        .{ "UPLOAD_PACK_HELPER", server_paths[0] },
-        .{ "RECEIVE_PACK_HELPER", server_paths[1] },
-        .{ "UPLOAD_ARCHIVE_HELPER", server_paths[2] },
-        .{ "LFS_TRANSFER_HELPER", server_paths[3] },
-        .{ "HOOK_FIXTURE", hook_fixture.getEmittedBin() },
-        .{ "FAKE_SSH_HELPER", fake_ssh.getEmittedBin() },
-        .{ "LFS_TEST_TOOL", lfs_tool.getEmittedBin() },
-        .{ "PROCESS_FIXTURE", process_fixture.getEmittedBin() },
-        .{ "REMOTE_HELPER", remote_helper.getEmittedBin() },
-        .{ "LFS_AGENT", lfs_agent.getEmittedBin() },
-    }) |helper| run_tests.addPrefixedFileArg(b.fmt("--preflight-env=RELIC_{s}=", .{helper[0]}), helper[1]);
     // The git the comparisons are held to, asked once before the tests run,
     // where they run.
     const held_git = b.addExecutable(.{ .name = "relic-held-git", .root_module = b.createModule(.{
@@ -394,10 +344,75 @@ pub fn dev(b: *std.Build, tools: type) void {
     }) });
     const ask_git = b.addRunArtifact(held_git);
     ask_git.has_side_effects = true;
-    run_tests.step.dependOn(&ask_git.step);
 
     const test_step = b.step("test", "Run the relic tests");
-    test_step.dependOn(&run_tests.step);
+    const check_step = b.step("check", "Compile everything without running it");
+    // The suite is one binary, or as many as `-Dtest-parts` says, compiled at once, each with its
+    // share of the tests: the compile is mostly one thread's, so a hosted job with cores to spare
+    // ends sooner, for more CPU time in all, as every part compiles the code they share. A filtered
+    // run is one binary: the filters name its tests.
+    const asked = b.option([]const []const u8, "test-filter", "Select tests by name; repeat for multiple families") orelse &.{};
+    const parts = b.option(usize, "test-parts", "The binaries the tests are compiled in, at once (1, the default)") orelse 1;
+    const filters: []const []const []const u8 = if (parts > 1 and asked.len == 0) testParts(b, p, parts) else &.{asked};
+    // The parts run one after another, each with the machine to itself, as the one binary has.
+    var last_tests: ?*std.Build.Step = null;
+    for (filters, 0..) |held, part| {
+        const test_module = p.createModule(.{
+            .root_source_file = p.path(switch (suite) {
+                .whole => "src/tests.zig",
+                .quick => "src/quick_tests.zig",
+            }),
+            .target = target,
+            .optimize = optimize,
+            // The imports of the modules a consumer gets.
+            .imports = moduleImports(p, target, optimize, .{}, &lfs_packages),
+        });
+        test_module.addImport("relic_core", test_module);
+        test_module.addImport("README.md", p.createModule(.{ .root_source_file = p.path("README.md") }));
+        test_module.addImport("airlock.testing", airlock_build.testing(airlock_dependency, shakedown.module("shakedown")));
+        test_module.addImport("shakedown", shakedown.module("shakedown"));
+        // The fixtures the tests read, outside src/ and the paths a project fetches.
+        test_module.addImport("testdata", p.createModule(.{ .root_source_file = p.path("testdata/root.zig") }));
+        // Git for Windows' iconv as recorded, which the tables were written
+        // from, and the record a Windows run holds that DLL to it with
+        // (designs/relic.md §14).
+        test_module.addImport("git-for-windows-iconv.txt", p.createModule(.{ .root_source_file = p.path("tools/git-for-windows-iconv.txt") }));
+        test_module.addImport("iconv_record", p.createModule(.{ .root_source_file = p.path("tools/iconv_record.zig"), .target = target, .optimize = optimize }));
+        test_module.addOptions("build_options", build_options);
+
+        const tests = b.addTest(.{
+            .name = if (filters.len == 1) "relic-tests" else b.fmt("relic-tests-{d}", .{part + 1}),
+            .root_module = test_module,
+            .filters = held,
+        });
+
+        const run_tests = b.addRunArtifact(tests);
+        // The programs the build makes for the suite, which the tests find by
+        // the names `src/testing/helpers.zig` reads: handed to the run, not
+        // named in `build_options`, so the tests' compile waits on none of them
+        // and they compile beside it (127 s and 2.4 GB of a run's compile, ahead
+        // of the tests'). preflight's runner puts each in the tests'
+        // environment, absolute; the path resolves where the run runs.
+        for ([_]struct { []const u8, std.Build.LazyPath }{
+            .{ "LOCK_HELPER", lock_helper.getEmittedBin() },
+            .{ "FILTER_HELPER", filter_helper.getEmittedBin() },
+            .{ "UPLOAD_PACK_HELPER", server_paths[0] },
+            .{ "RECEIVE_PACK_HELPER", server_paths[1] },
+            .{ "UPLOAD_ARCHIVE_HELPER", server_paths[2] },
+            .{ "LFS_TRANSFER_HELPER", server_paths[3] },
+            .{ "HOOK_FIXTURE", hook_fixture.getEmittedBin() },
+            .{ "FAKE_SSH_HELPER", fake_ssh.getEmittedBin() },
+            .{ "LFS_TEST_TOOL", lfs_tool.getEmittedBin() },
+            .{ "PROCESS_FIXTURE", process_fixture.getEmittedBin() },
+            .{ "REMOTE_HELPER", remote_helper.getEmittedBin() },
+            .{ "LFS_AGENT", lfs_agent.getEmittedBin() },
+        }) |helper| run_tests.addPrefixedFileArg(b.fmt("--preflight-env=RELIC_{s}=", .{helper[0]}), helper[1]);
+        run_tests.step.dependOn(&ask_git.step);
+        if (last_tests) |before| run_tests.step.dependOn(before);
+        last_tests = &run_tests.step;
+        test_step.dependOn(&run_tests.step);
+        check_step.dependOn(&tests.step);
+    }
 
     // relic_net's contract, its root's test: the relic tests import nothing
     // of relic_net, and a module's test blocks run only where it is the
@@ -416,8 +431,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     // Compiling without running: the step a cross-compilation check uses,
     // and the one an editor can keep warm. It covers the tests too, which
     // the default install step does not.
-    const check_step = b.step("check", "Compile everything without running it");
-    check_step.dependOn(&tests.step);
     check_step.dependOn(&net_contract.step);
     check_step.dependOn(&held_git.step);
     check_step.dependOn(&lock_helper.step);
@@ -467,7 +480,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         if (target.result.os.tag == .windows) {
             // Zig inherits all inheritable Windows pipe handles at
             // spawn. Concurrent runners can keep each other's pipes open.
-            run_example_tests.step.dependOn(&run_tests.step);
+            run_example_tests.step.dependOn(last_tests.?); // safe: the suite is at least one binary
             run.step.dependOn(&run_example_tests.step);
         }
         examples_step.dependOn(&run_example_tests.step);
@@ -659,6 +672,85 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget) []const std.Build.La
     const tree = b.addWriteFiles();
     _ = tree.addCopyFile(release.path("git-lfs"), "bin/git-lfs");
     return b.allocator.dupe(std.Build.LazyPath, &.{tree.getDirectory()}) catch @panic("out of memory");
+}
+
+/// The test filters of each of `count` binaries that hold the suite between them, every test in
+/// at least one. A test's name starts with its file's path under src/, and Zig's filters match
+/// anywhere in a name, so each file's path is a filter (`odb.pack.`), and files where one's path
+/// is in another's (`fs.` in `refs.fs.`) go in the same part. A test whose own words hold another
+/// file's path (`core.fsync is read as git reads it`) runs in both files' parts, 47 of 2,247 in
+/// two: a filter that left those out (`core.test.`) would lose a test inside a container. The
+/// parts are dealt by the files' sizes, the largest first to the lightest. src/ is read, not
+/// listed here as the examples are: the parts together are the whole suite whatever it holds,
+/// and a file added or renamed configures the build again.
+fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const u8 {
+    const File = struct {
+        name: []const u8,
+        size: u64,
+        /// The first file of those that go with this one.
+        group: usize,
+
+        fn under(build_: *std.Build, package: *std.Build, files: *std.ArrayList(@This()), path: []const u8, prefix: []const u8) void {
+            const io = build_.graph.io;
+            const a = build_.allocator;
+            build_.dependOnDirectoryContents(package.path(path));
+            const root = package.root.join(a, path) catch @panic("out of memory");
+            var directory = root.root_dir.handle.openDir(io, root.sub_path, .{ .iterate = true }) catch |err| std.debug.panic("{s}: {t}", .{ path, err });
+            defer directory.close(io);
+            var entries = directory.iterate();
+            while (entries.next(io) catch |err| std.debug.panic("{s}: {t}", .{ path, err })) |entry| switch (entry.kind) {
+                .directory => under(build_, package, files, build_.fmt("{s}/{s}", .{ path, entry.name }), build_.fmt("{s}{s}.", .{ prefix, entry.name })),
+                .file => if (std.mem.cutSuffix(u8, entry.name, ".zig")) |stem| {
+                    const stat = directory.statFile(io, entry.name, .{}) catch |err| std.debug.panic("{s}/{s}: {t}", .{ path, entry.name, err });
+                    files.append(a, .{ .name = build_.fmt("{s}{s}.", .{ prefix, stem }), .size = stat.size, .group = 0 }) catch @panic("out of memory");
+                },
+                else => {},
+            };
+        }
+
+        fn byName(_: void, x: @This(), y: @This()) bool {
+            return std.mem.lessThan(u8, x.name, y.name);
+        }
+    };
+    const Group = struct {
+        first: usize,
+        size: u64,
+
+        fn larger(_: void, x: @This(), y: @This()) bool {
+            return x.size > y.size or (x.size == y.size and x.first < y.first);
+        }
+    };
+    const a = b.allocator;
+    var found: std.ArrayList(File) = .empty;
+    File.under(b, p, &found, "src", "");
+    const files = found.items;
+    // A directory lists in any order: the parts are the same on every machine.
+    std.mem.sort(File, files, {}, File.byName);
+    for (files, 0..) |*file, i| file.group = i;
+    for (files) |inner| for (files) |outer| if (inner.group != outer.group and std.mem.find(u8, outer.name, inner.name) != null) {
+        const from = @max(inner.group, outer.group);
+        for (files) |*each| if (each.group == from) {
+            each.group = @min(inner.group, outer.group);
+        };
+    };
+    var groups: std.ArrayList(Group) = .empty;
+    for (files, 0..) |file, i| if (file.group == i) groups.append(a, .{ .first = i, .size = 0 }) catch @panic("out of memory");
+    for (files) |file| for (groups.items) |*group| if (group.first == file.group) {
+        group.size += file.size;
+    };
+    std.mem.sort(Group, groups.items, {}, Group.larger);
+    const parts = a.alloc(std.ArrayList([]const u8), count) catch @panic("out of memory");
+    const sizes = a.alloc(u64, count) catch @panic("out of memory");
+    @memset(parts, .empty);
+    @memset(sizes, 0);
+    for (groups.items) |group| {
+        const lightest = std.mem.findMin(u64, sizes);
+        sizes[lightest] += group.size;
+        for (files) |file| if (file.group == group.first) parts[lightest].append(a, file.name) catch @panic("out of memory");
+    }
+    const filters = a.alloc([]const []const u8, count) catch @panic("out of memory");
+    for (filters, parts) |*held, part| held.* = part.items;
+    return filters;
 }
 
 /// Every example, listed rather than globbed: a build graph that scans a
