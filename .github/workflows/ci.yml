@@ -46,11 +46,11 @@ permissions:
   id-token: write
 jobs:
   gate:
-    uses: pedronaugusto/preflight/.github/workflows/zig.yml@06946b6a7a01cdfd4c8a9e91627eed9d013d753e
+    uses: pedronaugusto/preflight/.github/workflows/zig.yml@fab26f210fc23c52927effb4df3fabd57ff729bc
     with:
       tier: ${{ github.event_name == 'schedule' && (github.event.schedule == '53 3 * * 1' && 'ci' || 'nightly') || github.event_name == 'workflow_dispatch' && inputs.tier || 'ci' }}
       working-directory: "."
-      preflight-ref: 06946b6a7a01cdfd4c8a9e91627eed9d013d753e
+      preflight-ref: fab26f210fc23c52927effb4df3fabd57ff729bc
       ci-matrix: >-
         {"include":[{"os":"ubuntu-latest","name":"source checks","step":"lint","args":"","shard":"","setup":false,"job_timeout":10,"cache_key":"e298c653c27ea8b7","compile_key":"709e80c88487a241","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"linux"},{"os":"ubuntu-latest","name":"documented snippets","step":"snippets","args":"","shard":"","setup":false,"job_timeout":10,"cache_key":"9f94a74fdc6724c2","compile_key":"709e80c88487a241","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"linux"}]}
       ci-runners: '["linux","macos","windows"]'
