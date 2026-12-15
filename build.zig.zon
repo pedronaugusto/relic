@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink#45754abb7bb795279dc5f8866b5d1402201759bc",
-            .hash = "uplink-0.10.3-0eVSJk0YHwBFcwfRrGQd7QVZ3LcM8T3i1f2uRMePwTqS",
+            .url = "git+https://github.com/pedronaugusto/uplink#6e94aec879da034bf852245e6fd03279f5794e02",
+            .hash = "uplink-0.10.3-0eVSJm4zHwCMlZ5VBDn_phZnGp5MrPw9ew7eLi-WlI0Y",
             .lazy = true,
         },
 
@@ -63,7 +63,7 @@
             .hash = "ladar-0.1.1-fezdEsqWAAC2btuC8MLFcHp-fn0Xn8Vd7j77hBdng311",
         },
     },
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0x688191cb6037a69f,
     .paths = .{
         "build.zig",
