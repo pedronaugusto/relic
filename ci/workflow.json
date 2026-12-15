@@ -11,6 +11,8 @@
   ],
   "setup_step": "ci-setup",
   "hardened": true,
+  "sdk_targets": [],
+  "compile_timeout_minutes": 19,
   "shards": {
     "linux": 1,
     "macos": 2,
