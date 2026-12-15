@@ -75,8 +75,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#06946b6a7a01cdfd4c8a9e91627eed9d013d753e",
-            .hash = "preflight-0.20.0-LX1ZwkltKAAUlotjUIWW5yYyxWy-s4nOpB39Xv76GlM-",
+            .url = "git+https://github.com/pedronaugusto/preflight#fab26f210fc23c52927effb4df3fabd57ff729bc",
+            .hash = "preflight-0.20.0-LX1ZwsC4KQBU1OTGnSyv5XhWqTV8hUdo3D-bB3c04NiC",
         },
 
         .shakedown = .{
