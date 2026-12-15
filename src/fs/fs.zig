@@ -37,6 +37,7 @@ const conduit = @import("conduit");
 pub const Durability = enum { none, durable };
 const airlock = @import("airlock");
 const aegis = @import("aegis");
+const order = @import("../text.zig").order;
 
 /// A directory handle with its one owner, which closes it once: what an
 /// opener hands its caller, and what a struct keeping a handle open holds.
@@ -1807,11 +1808,7 @@ test "a lock names its holder in ~pid.lock beside it only when asked, as git's c
         }
         var it = dir.iterate();
         while (try it.next(io)) |entry| if (!std.mem.eql(u8, entry.name, "thing")) try names.append(gpa, try gpa.dupe(u8, entry.name));
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn less(_: void, x: []u8, y: []u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.less);
+        order.bytes([]u8, names.items);
         try std.testing.expectEqual(@as(usize, if (write_pid) 2 else 1), names.items.len);
         try std.testing.expectEqualStrings("thing.lock", names.items[0]);
         if (write_pid) {

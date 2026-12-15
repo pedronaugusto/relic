@@ -786,11 +786,7 @@ pub const Session = struct {
                 var it = db.shallow.keyIterator();
                 var i: usize = 0;
                 while (it.next()) |oid| : (i += 1) shallow[i] = oid.*;
-                std.mem.sort(Oid, shallow, {}, struct {
-                    fn lessThan(_: void, a: Oid, b: Oid) bool {
-                        return a.order(b) == .lt;
-                    }
-                }.lessThan);
+                Oid.sort(shallow);
                 return send_pack.send(gpa, io, smart.conn, .{ .advertisement = &smart.advertisement, .db = db }, .{
                     .shallow = shallow,
                     .commands = request.commands,

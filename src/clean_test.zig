@@ -9,6 +9,7 @@ const Io = std.Io;
 const clean_mod = @import("clean.zig");
 const repo_mod = @import("repo/repo.zig");
 const testgit = @import("testing/git.zig");
+const order = @import("text.zig").order;
 
 const Repository = repo_mod.Repository;
 
@@ -68,7 +69,7 @@ fn listTree(gpa: Allocator, io: Io, dir: Io.Dir) ![]const u8 {
             try walker.enter(io, entry);
         } else try out.append(gpa, try gpa.dupe(u8, entry.path));
     }
-    std.mem.sort([]const u8, out.items, {}, lessThan);
+    order.bytes([]const u8, out.items);
     var joined: std.ArrayList(u8) = .empty;
     errdefer joined.deinit(gpa);
     for (out.items) |p| {
@@ -78,10 +79,6 @@ fn listTree(gpa: Allocator, io: Io, dir: Io.Dir) ![]const u8 {
     return joined.toOwnedSlice(gpa);
 }
 
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.order(u8, x, y) == .lt;
-}
-
 /// The lines of `text`, sorted: git prints a directory's entries in the
 /// filesystem's order and this in name order.
 fn sortedLines(gpa: Allocator, text: []const u8) ![]const u8 {
@@ -89,7 +86,7 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![]const u8 {
     defer lines.deinit(gpa);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| if (l.len > 0) try lines.append(gpa, l);
-    std.mem.sort([]const u8, lines.items, {}, lessThan);
+    order.bytes([]const u8, lines.items);
     var joined: std.ArrayList(u8) = .empty;
     errdefer joined.deinit(gpa);
     for (lines.items) |l| {

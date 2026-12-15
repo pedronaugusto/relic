@@ -6,6 +6,7 @@ const std = @import("std");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const remove_mod = @import("remove.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 
@@ -56,11 +57,7 @@ pub fn state(repo: *testgit.Repo) ![]u8 {
         if (isGitDir(entry.path)) continue;
         try files.append(gpa, try gpa.print("{s}{s}", .{ entry.path, if (entry.kind == .directory) "/" else "" }));
     }
-    std.mem.sort([]u8, files.items, {}, struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]u8, files.items);
     for (files.items) |f| try out.print(gpa, "{s}\n", .{f});
     if (repo.dir.readFileAlloc(io, ".gitmodules", gpa, .unlimited)) |modules| {
         defer gpa.free(modules);

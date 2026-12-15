@@ -21,6 +21,7 @@ const testremote = @import("../testing/remote.zig");
 const warning = @import("../report.zig").warning;
 const config_mod = @import("../config/config.zig");
 const testnet = @import("../testing/net.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -66,11 +67,7 @@ fn promisorFiles(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
         if (!std.mem.endsWith(u8, entry.name, ".promisor")) continue;
         try texts.append(gpa, try pack_dir.readFileAlloc(io, entry.name, gpa, .unlimited));
     }
-    std.mem.sort([]u8, texts.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]u8, texts.items);
     var out: std.ArrayList(u8) = .empty;
     for (texts.items) |t| {
         try out.appendSlice(gpa, t);
@@ -87,11 +84,7 @@ fn objectList(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
     defer lines.deinit(gpa);
     var it = std.mem.tokenizeScalar(u8, out, '\n');
     while (it.next()) |line| try lines.append(gpa, line);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines.items);
     return std.mem.join(gpa, "\n", lines.items);
 }
 

@@ -49,6 +49,7 @@ const hooks_mod = @import("../hooks.zig");
 const config_mod = @import("../config/config.zig");
 const glob_mod = @import("../text.zig").glob;
 const warning = @import("../report.zig").warning;
+const byte_order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -748,11 +749,7 @@ pub const Notes = struct {
                     var it = std.mem.splitScalar(u8, found.bytes, '\n');
                     while (it.next()) |line| if (line.len != 0) try lines.append(t.gpa, line);
                 }
-                std.mem.sort([]const u8, lines.items, {}, struct {
-                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.order(u8, a, b) == .lt;
-                    }
-                }.lessThan);
+                byte_order.bytes([]const u8, lines.items);
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(t.gpa);
                 var last: ?[]const u8 = null;

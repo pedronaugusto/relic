@@ -27,6 +27,7 @@ const signing = @import("../object/signing.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
 const ref_names = @import("../names.zig").ref;
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 
@@ -2898,11 +2899,7 @@ fn expectSameRerere(pair: *Pair, io: Io) !void {
             if (entry.kind != .file) continue;
             try names.append(gpa, try gpa.dupe(u8, entry.path));
         }
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn less(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        order.bytes([]u8, names.items);
         for (names.items) |name| {
             const sub = try gpa.print(".git/rr-cache/{s}", .{name});
             defer gpa.free(sub);

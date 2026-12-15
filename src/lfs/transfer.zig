@@ -74,6 +74,7 @@ const time_text = @import("time_text.zig");
 const strand = @import("strand");
 const lfsssh = @import("ssh.zig");
 const custom = @import("custom.zig");
+const byte_order = core.text.order;
 const remote_mod = core.wire.remote;
 const rev_walk = core.walk.engine;
 const diff_mod = core.diff;
@@ -1848,11 +1849,7 @@ pub const ParseSshBatchError = Allocator.Error || error{MalformedResponse};
 /// nothing to do. A line that is not that is `error.MalformedResponse`.
 pub fn parseSshBatch(a: Allocator, lines: lfsssh.Lines) ParseSshBatchError!BatchResponse {
     const sorted = try a.dupe([]const u8, lines.readForParse());
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    byte_order.bytes([]const u8, sorted);
     var out: std.ArrayList(BatchObject) = .empty;
     var actions: std.ArrayList(strand.core.Pair([]const u8, ?Action)) = .empty;
     for (sorted) |line| {

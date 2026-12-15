@@ -155,6 +155,7 @@ const deflate_output_buffer_len = 64 * 1024;
 pub const Stats = policy_mod.Stats;
 const testgit = @import("../testing/git.zig");
 const io_mod = @import("../testing/io.zig");
+const byte_order = @import("../text.zig").order;
 
 /// The object database.
 pub const Odb = struct {
@@ -2230,7 +2231,7 @@ pub const Odb = struct {
             if (offset >= p.bodyEnd()) return error.TruncatedPack;
             o.* = (offset << 32) | i;
         }
-        std.mem.sort(u64, order, {}, std.sort.asc(u64));
+        std.mem.sortUnstable(u64, order, {}, std.sort.asc(u64));
         const items = try gpa.alloc(VerifyItem, n);
         errdefer gpa.free(items);
         for (items, order) |*item, o| item.* = .{ .position = @truncate(o), .offset = o >> 32, .end = 0 };
@@ -3891,11 +3892,7 @@ pub const Odb = struct {
             try names.ensureUnusedCapacity(gpa, 1);
             names.appendAssumeCapacity(try gpa.dupe(u8, entry.name));
         }
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn less(_: void, a: []u8, b: []u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        byte_order.bytes([]u8, names.items);
         var doomed: std.ArrayList([]const u8) = .empty;
         defer doomed.deinit(gpa);
         // `report_pack_garbage`: the names in order, each base up to its
@@ -5578,9 +5575,12 @@ fn orderOf(gpa: Allocator, orders: *std.ArrayList(PackEntryOrder), p: *pack.Pack
     const pairs = try gpa.alloc(Pair, n);
     defer gpa.free(pairs);
     for (pairs, 0..) |*pair, i| pair.* = .{ .offset = try p.index.offsetAt(@intCast(i)), .position = @intCast(i) };
-    std.mem.sort(Pair, pairs, {}, struct {
+    // Ties (a damaged index) broken by position: a total order, so the
+    // unstable sort keeps no choice.
+    std.mem.sortUnstable(Pair, pairs, {}, struct {
         fn less(_: void, a: Pair, b: Pair) bool {
-            return a.offset < b.offset;
+            if (a.offset != b.offset) return a.offset < b.offset;
+            return a.position < b.position;
         }
     }.less);
     const offsets = try gpa.alloc(u64, n);

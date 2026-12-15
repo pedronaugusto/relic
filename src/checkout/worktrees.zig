@@ -195,7 +195,8 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
         });
     }
 
-    std.mem.sort(Entry, entries.items, {}, lessThanName);
+    // Unique: a directory holds a name once.
+    std.mem.sortUnstable(Entry, entries.items, {}, lessThanName);
     return .{ .gpa = gpa, .arena = arena_instance.state, .entries = entries.items };
 }
 
@@ -553,7 +554,8 @@ pub fn prune(gpa: Allocator, io: Io, refs: *const refs_mod.Store, options: Prune
     }
     // `prune_dups`: by path, the main working tree ahead of any linked
     // one, then by id; each after the first at a path goes.
-    std.mem.sort(Kept, kept.items, options.ignore_case, Kept.less);
+    // Total: no two linked working trees share an id.
+    std.mem.sortUnstable(Kept, kept.items, options.ignore_case, Kept.less);
     for (kept.items[1..], 1..) |k, i| {
         if (pathOrder(k.path, kept.items[i - 1].path, options.ignore_case) == .eq) try pruned.append(arena, .{ .id = k.id.?, .reason = .duplicate });
     }

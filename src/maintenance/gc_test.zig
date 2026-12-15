@@ -6,6 +6,7 @@ const date = @import("../text.zig").date;
 const testgit = @import("../testing/git.zig");
 const gc = @import("gc.zig");
 const repo_mod = @import("../repo/repo.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 
@@ -74,11 +75,7 @@ fn refsState(repo: *testgit.Repo, format: testgit.RefFormat) ![]u8 {
                 paths.deinit(gpa);
             }
             while (try walker.next(io)) |entry| try paths.append(gpa, try gpa.print("{t} {s}", .{ entry.kind, entry.path }));
-            std.mem.sort([]u8, paths.items, {}, struct {
-                fn less(_: void, a: []u8, b: []u8) bool {
-                    return std.mem.order(u8, a, b) == .lt;
-                }
-            }.less);
+            order.bytes([]u8, paths.items);
             for (paths.items) |p| {
                 try out.appendSlice(gpa, p);
                 try out.append(gpa, '\n');

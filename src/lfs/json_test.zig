@@ -160,7 +160,8 @@ fn objectError(w: *Io.Writer, code: i64, message: []const u8) Io.Writer.Error!vo
 
 /// Entries by name, as Go's sorted keys.
 fn sorted(w: *Io.Writer, entries: []Named) Io.Writer.Error!void {
-    std.mem.sort(Named, entries, {}, struct {
+    // Unique: an object holds a key once.
+    std.mem.sortUnstable(Named, entries, {}, struct {
         fn less(_: void, x: Named, y: Named) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }
@@ -176,7 +177,8 @@ fn sorted(w: *Io.Writer, entries: []Named) Io.Writer.Error!void {
 fn actions(a: Allocator, w: *Io.Writer, set: transfer.ActionSet) !void {
     const named = try a.alloc(Named, set.items.len);
     for (set.items, named) |kv, *n| n.* = .{ .name = kv.key, .value = "" };
-    std.mem.sort(Named, named, {}, struct {
+    // Unique: the names are a map's keys.
+    std.mem.sortUnstable(Named, named, {}, struct {
         fn less(_: void, x: Named, y: Named) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }

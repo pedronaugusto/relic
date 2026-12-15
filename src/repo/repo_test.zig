@@ -20,6 +20,7 @@ const repo_mod = @import("repo.zig");
 const discover_directory = @import("../discover/directory.zig");
 const worktree = @import("../checkout/checkout.zig");
 const worktrees = @import("../checkout/worktrees.zig");
+const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 
 const fixture_who: object.Signature = .{
@@ -471,11 +472,7 @@ fn worktreeIds(git: *testgit.Repo) ![]u8 {
     defer dir.close(io_test);
     var it = dir.iterate();
     while (try it.next(io_test)) |entry| try names.append(gpa, try gpa.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, names.items);
     var out: std.ArrayList(u8) = .empty;
     for (names.items) |n| try out.print(gpa, "{s}\n", .{n});
     return out.toOwnedSlice(gpa);
@@ -1887,11 +1884,7 @@ fn migrationState(git: *testgit.Repo) ![]u8 {
             files.deinit(gpa);
         }
         while (try walker.next(io)) |entry| if (entry.kind == .file) try files.append(gpa, try gpa.dupe(u8, entry.path));
-        std.mem.sort([]u8, files.items, {}, struct {
-            fn less(_: void, a: []u8, b: []u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        order.bytes([]u8, files.items);
         for (files.items) |f| try out.print(gpa, "{s}/{s}\n", .{ top, f });
     }
     return out.toOwnedSlice(gpa);

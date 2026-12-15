@@ -36,6 +36,7 @@ const rev_parse = @import("../repo/rev_parse.zig");
 const refs_pretty = @import("../pretty/refs.zig");
 const refspec = @import("../wire.zig").refspec;
 const rev_walk = @import("../walk/walk.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -535,7 +536,7 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
         }
     };
     deletable.sort(Order{ .keys = deletable.keys() });
-    std.mem.sort([]const u8, kept.items, {}, lessThanName);
+    order.bytes([]const u8, kept.items);
     outcome.deleted = try a.dupe(Deleted, deletable.values());
     outcome.kept = try kept.toOwnedSlice(a);
     if (options.dry_run or deletable.count() == 0) return outcome;
@@ -554,10 +555,6 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     try repo.refStore().deleteRefs(gpa, io, doomed, null);
     _ = try repo.writeConfig(io, .local, edits.items, .{});
     return outcome;
-}
-
-fn lessThanName(_: void, l: []const u8, r: []const u8) bool {
-    return std.mem.order(u8, l, r) == .lt;
 }
 
 /// The branch an upstream is, when it is one here.

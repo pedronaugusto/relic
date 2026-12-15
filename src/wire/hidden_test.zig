@@ -12,6 +12,7 @@ const fetch_mod = @import("../transport/fetch.zig");
 const push_mod = @import("../transport/push.zig");
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
+const order = @import("../text.zig").order;
 
 const testing = std.testing;
 const Repository = repo_mod.Repository;
@@ -34,11 +35,7 @@ fn hidingSource(gpa: Allocator, io: Io) !testgit.Repo {
 
 /// `<oid> <name>` lines, in byte order.
 fn sortLines(lines: *std.ArrayList([]u8)) void {
-    std.mem.sort([]u8, lines.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]u8, lines.items);
 }
 
 test "a repository on this machine lists what git ls-remote lists of it, hidden refs left out" {

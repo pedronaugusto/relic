@@ -161,8 +161,8 @@ test "core.sharedRepository gives what is written git's permissions" {
                 std.debug.print("{?s}: relic wrote no {s}\n", .{ setting, kind });
                 return error.TestUnexpectedResult;
             };
-            std.mem.sort(u32, git_modes.items, {}, std.sort.asc(u32));
-            std.mem.sort(u32, relic_modes.items, {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, git_modes.items, {}, std.sort.asc(u32));
+            std.mem.sortUnstable(u32, relic_modes.items, {}, std.sort.asc(u32));
             std.testing.expectEqualSlices(u32, git_modes.items, relic_modes.items) catch |err| {
                 std.debug.print("{?s}: {s}: git {any} relic {any}\n", .{ setting, kind, git_modes.items, relic_modes.items });
                 return err;

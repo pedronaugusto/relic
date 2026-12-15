@@ -98,12 +98,7 @@ pub const Store = struct {
                 pos.* = @intCast(i);
                 offset.* = try index.offsetAt(@intCast(i));
             }
-            const Order = struct {
-                fn less(context: []const u64, a: u32, b: u32) bool {
-                    return context[a] < context[b];
-                }
-            };
-            std.mem.sort(u32, reverse, offsets, Order.less);
+            pack.sortByOffset(reverse, offsets);
             return .{ .gpa = gpa, .names = names, .reverse = reverse, .bitmap = parsed };
         }
         return null;

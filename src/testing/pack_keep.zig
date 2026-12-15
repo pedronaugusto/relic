@@ -16,6 +16,7 @@ const Io = std.Io;
 const testgit = @import("git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const hash = @import("../hash/hash.zig");
+const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 /// Windows renames through the handle of the file.
 const rename_call: seam.Call = if (builtin.target.os.tag == .windows) .win_rename_ex else .rename;
@@ -282,11 +283,7 @@ fn packSet(gpa: std.mem.Allocator, io: std.Io, r: *testgit.Repo) ![]u8 {
         }
         try lines.append(gpa, try gpa.print("{s} {d}", .{ marker, n }));
     }
-    std.mem.sort([]u8, lines.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
+    order.bytes([]u8, lines.items);
     return std.mem.join(gpa, "\n", lines.items);
 }
 

@@ -130,11 +130,7 @@ pub fn commits(gpa: Allocator, io: Io, db: *Odb, inputs: CommitInputs, options: 
         c.path = u.path;
         for (u.stages, &c.stages) |s, *out| out.* = if (s) |e| .{ .mode = e.mode.raw(), .oid = e.oid } else null;
     }
-    std.mem.sort(ort.Conflicted, conflicted, {}, struct {
-        fn lessThan(_: void, a: ort.Conflicted, b: ort.Conflicted) bool {
-            return std.mem.order(u8, a.path, b.path) == .lt;
-        }
-    }.lessThan);
+    ort.Conflicted.sort(conflicted);
     return .{
         .gpa = gpa,
         .arena = arena_instance.state,

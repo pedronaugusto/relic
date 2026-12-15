@@ -42,6 +42,7 @@ const diff = @import("../diff/diff.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const abbrev = @import("../odb/abbrev.zig");
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Index = index_mod.Index;
@@ -446,7 +447,7 @@ fn carry(
         try changes.append(arena, path);
         try updates.put(arena, path, want);
     }
-    std.mem.sort([]const u8, changes.items, {}, lessThanPath);
+    order.bytes([]const u8, changes.items);
     if (rules.submodules != null) worktree.gitmodulesFirst([]const u8, changes.items);
 
     try refuseUnsafeChanges(&desired, rules.protect, options.blocked);
@@ -502,7 +503,8 @@ fn carry(
     for (conflicted.keys(), conflicted.values(), conflicts) |path, c, *out| {
         out.* = .{ .path = path, .kind = merge.Conflict.Kind.of(c.stages[0] != null, c.stages[1] != null, c.stages[2] != null) };
     }
-    std.mem.sort(Conflict, conflicts, {}, lessThanConflict);
+    // Unique: the paths are a map's keys.
+    std.mem.sortUnstable(Conflict, conflicts, {}, lessThanConflict);
 
     var merged_tree: ?Oid = null;
     const auto_merge: Oid = merged.tree;
@@ -712,7 +714,7 @@ fn updateIndex(
             try coming.append(arena, .{ .path = path, .oid = st.oid, .mode = mode, .stage = @intCast(at + 1) });
         }
     }
-    std.mem.sort([]const u8, leaving.items, {}, lessThanPath);
+    order.bytes([]const u8, leaving.items);
     index.removeMany(leaving.items);
     try index.addMany(coming.items);
 }
@@ -1059,10 +1061,6 @@ fn entryAt(io: Io, db: *odb_mod.Odb, tree: Oid, path: []const u8) Error!?TreeEnt
         at = entry.oid;
     }
     return null;
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 fn lessThanConflict(_: void, a: Conflict, b: Conflict) bool {

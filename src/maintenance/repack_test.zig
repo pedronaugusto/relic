@@ -16,6 +16,7 @@ const pack_mod = @import("../odb/pack.zig");
 const mtimes = @import("../odb/mtimes.zig");
 const midx = @import("../odb/midx.zig");
 const hash = @import("../hash/hash.zig");
+const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 
@@ -209,11 +210,7 @@ pub fn state(repo: *testgit.Repo) ![]u8 {
             try lines.append(arena, try arena.print("loose {s}{s}@{d}", .{ fan.name, file.name, stat.mtime.toSeconds() }));
         }
     }
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, lines.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (lines.items) |l| try out.print(gpa, "{s}\n", .{l});
@@ -488,11 +485,7 @@ fn objectsByKind(repo: *testgit.Repo) ![]u8 {
         const cruft = std.mem.find(u8, kind, ".mtimes") != null;
         while (words.next()) |w| try lines.append(gpa, try arena_instance.allocator().print("{s} {s}", .{ w, if (cruft) "cruft" else "pack" }));
     }
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, lines.items);
     var out: std.ArrayList(u8) = .empty;
     for (lines.items) |l| try out.print(gpa, "{s}\n", .{l});
     return out.toOwnedSlice(gpa);

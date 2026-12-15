@@ -39,6 +39,7 @@ const dir_scan = @import("checkout/dir_scan.zig");
 const c_quote = @import("text.zig").c_quote;
 const config_core = @import("config/config.zig");
 const fs = @import("fs/fs.zig");
+const byte_order = @import("text.zig").order;
 
 const Repository = repo_mod.Repository;
 const Index = index_mod.Index;
@@ -180,8 +181,8 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     defer walk.entries.deinit(gpa);
     defer walk.ignored.deinit(gpa);
     _ = try walk.readDirectory("", 0, false);
-    std.mem.sort([]const u8, walk.entries.items, {}, lessThan);
-    std.mem.sort([]const u8, walk.ignored.items, {}, lessThan);
+    byte_order.bytes([]const u8, walk.entries.items);
+    byte_order.bytes([]const u8, walk.ignored.items);
     walk.correctUntracked();
 
     var remover: Remover = .{
@@ -291,7 +292,8 @@ const Walk = struct {
                 try names.append(w.gpa, .{ .name = name, .kind = item.entry.kind });
             }
         }
-        std.mem.sort(Named, names.items, {}, Named.lessThan);
+        // Unique: a directory holds a name once.
+        std.mem.sortUnstable(Named, names.items, {}, Named.lessThan);
 
         var dir_state: State = .none;
         for (names.items) |item| {
@@ -555,7 +557,7 @@ const Remover = struct {
                 else => null,
             }) |entry| try names.append(r.a, try r.a.dupe(u8, entry.name));
         }
-        std.mem.sort([]const u8, names.items, {}, lessThan);
+        byte_order.bytes([]const u8, names.items);
 
         if (path.items.len == 0 or path.items[path.items.len - 1] != '/') try path.append(r.a, '/');
         const len = path.items.len;

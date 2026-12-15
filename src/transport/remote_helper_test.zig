@@ -24,6 +24,7 @@ const testremote = @import("../testing/remote.zig");
 const program = @import("../process.zig").program;
 const warning = @import("../report.zig").warning;
 const testnet = @import("../testing/net.zig");
+const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
 
@@ -554,10 +555,6 @@ fn sortedLines(arena: Allocator, text: []const u8) ![]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| if (l.len != 0) try lines.append(arena, l);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    order.bytes([]const u8, lines.items);
     return std.mem.join(arena, "\n", lines.items);
 }

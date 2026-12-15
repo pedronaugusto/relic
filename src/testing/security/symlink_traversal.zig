@@ -28,6 +28,7 @@ const hash = @import("../../hash/hash.zig");
 const hostile = @import("hostile.zig");
 const testgit = @import("../git.zig");
 const testnet = @import("../net.zig");
+const order = @import("../../text.zig").order;
 
 const Repository = repo_mod.Repository;
 const who: object.Signature = .{ .name = "S", .email = "s@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -336,11 +337,7 @@ test "CVE-2024-32021, t5604-clone-reference 'setup repo with manually symlinked 
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory and entry.name.len == 2) try loose.append(gpa, try gpa.dupe(u8, entry.name));
     }
-    std.mem.sort([]const u8, loose.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.less);
+    order.bytes([]const u8, loose.items);
     try std.testing.expect(loose.items.len >= 2);
     const last = loose.items[loose.items.len - 1];
     try objects.rename(last, objects, "a-loose-dir", io);

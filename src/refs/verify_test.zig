@@ -9,6 +9,7 @@ const Io = std.Io;
 const verify = @import("verify.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
 
@@ -53,11 +54,7 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![]u8 {
         }
     }
     if (start < text.len) try messages.append(gpa, text[start..]);
-    std.mem.sort([]const u8, messages.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, messages.items);
     return std.mem.concat(gpa, u8, messages.items);
 }
 

@@ -221,7 +221,8 @@ const Checker = struct {
                 try items.append(c.a, .{ .sub = sub, .kind = entry.kind });
             }
         }
-        std.mem.sort(Item, items.items, {}, struct {
+        // Unique: a directory holds a name once.
+        std.mem.sortUnstable(Item, items.items, {}, struct {
             fn lessThan(_: void, x: Item, y: Item) bool {
                 return std.mem.order(u8, x.sub, y.sub) == .lt;
             }

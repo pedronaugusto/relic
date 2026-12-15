@@ -418,7 +418,7 @@ pub const Decorations = struct {
         defer sorted.deinit(gpa);
         var it = grafts.keyIterator();
         while (it.next()) |oid| try sorted.append(gpa, oid.*);
-        std.mem.sort(Oid, sorted.items, {}, oidLess);
+        Oid.sort(sorted.items);
         for (sorted.items) |oid| try d.add(.grafted, "grafted", oid);
         return d;
     }
@@ -432,10 +432,6 @@ pub const Decorations = struct {
     pub fn deinit(d: *Decorations) void {
         d.arena.deinit();
         d.* = undefined;
-    }
-
-    fn oidLess(_: void, x: Oid, y: Oid) bool {
-        return std.mem.order(u8, x.raw(), y.raw()) == .lt;
     }
 
     /// git's `ref_namespace` decorations, by the ref's name.

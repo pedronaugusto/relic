@@ -39,6 +39,7 @@ const repack = @import("../maintenance/repack.zig");
 const maintenance = @import("../maintenance/maintenance.zig");
 const maintenance_run = @import("../maintenance/run.zig");
 const date = @import("../text.zig").date;
+const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 
 const os = builtin.target.os.tag;
@@ -474,11 +475,7 @@ fn unreachableObjects(git: *testgit.Repo, io: Io) ![]u8 {
     defer lines.deinit(git.gpa);
     var it = std.mem.tokenizeScalar(u8, fsck.stdout, '\n');
     while (it.next()) |line| try lines.append(git.gpa, line);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.less);
+    order.bytes([]const u8, lines.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(git.gpa);
     for (lines.items) |line| {

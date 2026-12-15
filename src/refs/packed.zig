@@ -327,5 +327,27 @@ test "a listing finds the first of two lines naming one ref, sorted or not" {
     try std.testing.expect(listing.find("refs/tags/c") == null);
 }
 
+test "a listing finds the first of many lines naming one ref, past a sort's small-input pass" {
+    // 96 unsorted lines over 8 refs: past the 24 that std.sort's insertion
+    // pass takes whole, where an unstable sort reorders lines of one ref.
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..96) |i| {
+        var line: [64]u8 = undefined;
+        try text.appendSlice(gpa, try std.mem.print(&line, "{x:0>40} refs/tags/t{d}\n", .{ i, (i * 5) % 8 }));
+    }
+    var listing = try parse(gpa, .sha1, try text.toOwnedSlice(gpa));
+    defer listing.deinit();
+    for (0..8) |tag| {
+        var first: usize = 0;
+        while ((first * 5) % 8 != tag) first += 1;
+        var name: [16]u8 = undefined;
+        var hex: [40]u8 = undefined;
+        const want = try Oid.parse(.sha1, try std.mem.print(&hex, "{x:0>40}", .{first}));
+        try std.testing.expect(listing.find(try std.mem.print(&name, "refs/tags/t{d}", .{tag})).?.oid.eql(want));
+    }
+}
+
 /// All errors reported by this namespace.
 pub const Error = ReadError;

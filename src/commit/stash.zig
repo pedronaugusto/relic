@@ -64,6 +64,7 @@ const Index = index_mod.Index;
 
 /// The ref every stash hangs from.
 const ref_names = @import("../names.zig").ref;
+const order = @import("../text.zig").order;
 const ref_name = ref_names.stash;
 
 /// Errors from stashing.
@@ -723,7 +724,7 @@ fn collectUntracked(ctx: *Ctx, options: PushOptions, out: *std.ArrayList([]const
         }
         if (ctx.paths.?.matches(e.path)) try out.append(ctx.arena, try ctx.arena.dupe(u8, e.path));
     }
-    std.mem.sort([]const u8, out.items, {}, lessThanPath);
+    order.bytes([]const u8, out.items);
 }
 
 fn walkFiles(ctx: *Ctx, dir_path: []const u8, specs: []const []const u8, out: *std.ArrayList([]const u8), depth: u32) Error!void {
@@ -739,10 +740,6 @@ fn walkFiles(ctx: *Ctx, dir_path: []const u8, specs: []const []const u8, out: *s
             try out.append(ctx.arena, path);
         }
     }
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// Put the working tree and the index back the way `git stash push` does
@@ -966,7 +963,7 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
             if (e.stage == 0) continue;
             try ctx.locked.index.add(e);
         }
-        std.mem.sort([]const u8, conflicts.items, {}, lessThanPath);
+        order.bytes([]const u8, conflicts.items);
     } else if (restored_index) |tree| {
         _ = try worktree.resetIndex(gpa, io, &ctx.locked.index, db, tree);
         applied_index = true;

@@ -31,6 +31,7 @@ const repo_mod = @import("../repo/repo.zig");
 const sparse = @import("../patterns.zig").sparse;
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
+const order = @import("../text.zig").order;
 
 const Config = config_mod.Config;
 const Repository = repo_mod.Repository;
@@ -266,7 +267,7 @@ pub fn list(io: Io, repo: *Repository) Self.Error!Listing {
             defer cone.deinit(repo.allocator());
             var it = cone.recursive.keyIterator();
             while (it.next()) |dir| try entries.append(arena, dir.*);
-            std.mem.sort([]const u8, entries.items, {}, lessThanBytes);
+            order.bytes([]const u8, entries.items);
             cone_listing = true;
         }
     }
@@ -542,7 +543,7 @@ fn renderCone(arena: Allocator, cone: *const sparse.Cone) Allocator.Error![]cons
         if (hasAncestorIn(cone, dir.*, .recursive)) continue;
         try parents.append(arena, dir.*);
     }
-    std.mem.sort([]const u8, parents.items, {}, lessThanBytes);
+    order.bytes([]const u8, parents.items);
 
     var recursive: std.ArrayList([]const u8) = .empty;
     var rit = cone.recursive.keyIterator();
@@ -550,7 +551,7 @@ fn renderCone(arena: Allocator, cone: *const sparse.Cone) Allocator.Error![]cons
         if (hasAncestorIn(cone, dir.*, .recursive)) continue;
         try recursive.append(arena, dir.*);
     }
-    std.mem.sort([]const u8, recursive.items, {}, lessThanBytes);
+    order.bytes([]const u8, recursive.items);
 
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "/*\n!/*/\n");
@@ -607,10 +608,6 @@ fn existingLines(arena: Allocator, text: []const u8, out: *std.ArrayList([]const
         if (line.len == 0 or line[0] == '#') continue;
         try out.append(arena, line);
     }
-}
-
-fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 //=========================================================================
@@ -731,11 +728,7 @@ fn listFiles(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
         std.mem.replaceScalar(u8, path, '\\', '/');
         try paths.append(gpa, path);
     }
-    std.mem.sort([]u8, paths.items, {}, struct {
-        fn lessThan(_: void, x: []u8, y: []u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]u8, paths.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (paths.items) |p| {

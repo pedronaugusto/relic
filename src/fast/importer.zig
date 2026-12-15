@@ -301,7 +301,7 @@ pub const Marks = struct {
         var it = m.map.keyIterator();
         var i: usize = 0;
         while (it.next()) |k| : (i += 1) keys[i] = k.*;
-        std.mem.sort(u64, keys, {}, std.sort.asc(u64));
+        std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
         for (keys) |k| {
             aegis.assert.invariant(k != 0, "k != 0");
             try w.print(":{d} {f}\n", .{ k, m.map.get(k).? });

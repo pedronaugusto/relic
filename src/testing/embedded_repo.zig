@@ -15,6 +15,7 @@ const testgit = @import("git.zig");
 const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
+const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
 const testing = std.testing;
@@ -147,11 +148,7 @@ fn relicStatus(gpa: Allocator, io: Io, git: *testgit.Repo, untracked: worktree.S
 }
 
 fn joinSorted(gpa: Allocator, lines: [][]const u8) ![]u8 {
-    std.mem.sort([]const u8, lines, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (lines) |line| {

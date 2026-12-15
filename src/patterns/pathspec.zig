@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 
 const glob_mod = @import("../text.zig").glob;
 const decimal = @import("../text.zig").decimal;
+const byte_order = @import("../text.zig").order;
 
 /// Errors from reading a pathspec.
 pub const Error = error{
@@ -486,11 +487,7 @@ test "a pathspec's magic is read as git's parse_short_magic and parse_long_magic
         defer ours.deinit(gpa);
         // ls-files lists in index order, which is byte order here.
         var sorted = files;
-        std.mem.sort([]const u8, &sorted, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.order(u8, x, y) == .lt;
-            }
-        }.lessThan);
+        byte_order.bytes([]const u8, &sorted);
         for (sorted) |f| if (p.matches(f)) try ours.print(gpa, "{s}\n", .{f});
         std.testing.expect(theirs != null) catch |e| {
             std.debug.print("git refused [{s}], relic listed:\n{s}", .{ spec, ours.items });

@@ -35,6 +35,7 @@ const pull_mod = @import("pull.zig");
 const program = @import("../process.zig").program;
 const input = @import("input.zig");
 const testnet = @import("../testing/net.zig");
+const byte_order = @import("../text.zig").order;
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
@@ -1106,11 +1107,7 @@ fn cookieLines(arena: Allocator, text: []const u8) ![]const u8 {
         if (line.len == 0 or (line[0] == '#' and !std.mem.startsWith(u8, line, "#HttpOnly_"))) continue;
         try lines.append(arena, try std.mem.replaceOwned(u8, arena, line, "/\t", "\t"));
     }
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.less);
+    byte_order.bytes([]const u8, lines.items);
     return std.mem.join(arena, "\n", lines.items);
 }
 
@@ -2386,11 +2383,7 @@ test "several remotes are fetched as git fetches them: fetch.all and skipFetchAl
             defer lines.deinit(gpa);
             var it = std.mem.tokenizeScalar(u8, text, '\n');
             while (it.next()) |line| try lines.append(gpa, line);
-            std.mem.sort([]const u8, lines.items, {}, struct {
-                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lessThan);
+            byte_order.bytes([]const u8, lines.items);
             heads[i] = try std.mem.join(gpa, "\n", lines.items);
         }
         defer for (heads) |h| gpa.free(h);
@@ -2678,11 +2671,7 @@ fn expectSubmoduleFetches(cases: []const SubmoduleFetch) !void {
         var went: std.ArrayList([]const u8) = .empty;
         defer went.deinit(gpa);
         for (outcome.submodules) |s| try went.append(gpa, s.path);
-        std.mem.sort([]const u8, went.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        byte_order.bytes([]const u8, went.items);
         try testing.expectEqual(case.went.len, went.items.len);
         for (case.went, went.items) |want, got| try testing.expectEqualStrings(want, got);
         try expectSameSubmoduleFetch(gpa, io, &world);

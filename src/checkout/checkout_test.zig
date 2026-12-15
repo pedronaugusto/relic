@@ -20,6 +20,7 @@ const attributes = @import("../patterns.zig").attributes;
 const fs = @import("../fs/fs.zig");
 const sparse = @import("../patterns.zig").sparse;
 const pathspec = @import("../patterns.zig").pathspec;
+const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 
@@ -1446,13 +1447,8 @@ fn expectCheckAttr(gpa: std.mem.Allocator, io: Io, h: *Harness, path: []const u8
         };
         try ours.append(a, try a.print("{s}: {s}", .{ item.name, value }));
     }
-    const less = struct {
-        fn f(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.f;
-    std.mem.sort([]const u8, theirs.items, {}, less);
-    std.mem.sort([]const u8, ours.items, {}, less);
+    order.bytes([]const u8, theirs.items);
+    order.bytes([]const u8, ours.items);
     std.testing.expectEqual(theirs.items.len, ours.items.len) catch |err| {
         std.debug.print("{s}: git {any}, relic {any}\n", .{ path, theirs.items, ours.items });
         return err;
@@ -1606,11 +1602,7 @@ test "pathspecs choose the files git ls-files lists" {
         var ours: std.ArrayList(u8) = .empty;
         defer ours.deinit(gpa);
         var sorted = files;
-        std.mem.sort([]const u8, &sorted, {}, struct {
-            fn f(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.order(u8, x, y) == .lt;
-            }
-        }.f);
+        order.bytes([]const u8, &sorted);
         for (sorted) |path| if (p.matches(path)) try ours.print(gpa, "{s}\n", .{path});
         std.testing.expectEqualStrings(said, ours.items) catch |err| {
             std.debug.print("pathspec {s}\n", .{spec});

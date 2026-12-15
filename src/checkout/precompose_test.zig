@@ -12,6 +12,7 @@ const checkout = @import("checkout.zig");
 const clean_mod = @import("../clean.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
 
@@ -41,11 +42,7 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![]const u8 {
     defer lines.deinit(gpa);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| if (l.len > 0) try lines.append(gpa, l);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]const u8, lines.items);
     var joined: std.ArrayList(u8) = .empty;
     errdefer joined.deinit(gpa);
     for (lines.items) |l| {

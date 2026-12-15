@@ -356,7 +356,8 @@ pub const Tree = struct {
 
         /// The tree object's bytes, sorted. The result is the caller's.
         pub fn build(b: *Builder) Allocator.Error![]u8 {
-            std.mem.sort(Owned, b.entries.items, {}, lessThan);
+            // Unique: `add` refuses a name twice.
+            std.mem.sortUnstable(Owned, b.entries.items, {}, lessThan);
             var out: std.Io.Writer.Allocating = .init(b.gpa);
             errdefer out.deinit();
             const w = &out.writer;

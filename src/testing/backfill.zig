@@ -22,6 +22,7 @@ const repo_mod = @import("../repo/repo.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const backfill = @import("../transport/backfill.zig");
 const testnet = @import("net.zig");
+const order = @import("../text.zig").order;
 
 const Server = struct {
     tmp: testing.TmpDir,
@@ -201,12 +202,8 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![]u8 {
     defer lines.deinit(gpa);
     var it = std.mem.tokenizeScalar(u8, text, '\n');
     while (it.next()) |line| try lines.append(gpa, line);
-    std.mem.sort([]const u8, lines.items, {}, lessThan);
+    order.bytes([]const u8, lines.items);
     return std.mem.join(gpa, "\n", lines.items);
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// The object names a version 2 pack index lists, a line each, as the
@@ -248,11 +245,7 @@ fn packs(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
         defer gpa.free(listed);
         try each.append(gpa, try sortedLines(gpa, listed));
     }
-    std.mem.sort([]u8, each.items, {}, struct {
-        fn f(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.f);
+    order.bytes([]u8, each.items);
     return std.mem.join(gpa, "\n--\n", each.items);
 }
 

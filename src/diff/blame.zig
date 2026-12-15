@@ -156,7 +156,8 @@ pub fn file(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: O
     }
 
     // One hunk per run of lines with one source, in the file's order.
-    std.mem.sort(Guilty, s.guilty.items, {}, Guilty.lessThan);
+    // Unique: each line of the file is blamed once.
+    std.mem.sortUnstable(Guilty, s.guilty.items, {}, Guilty.lessThan);
     const arena = out_arena.allocator();
     var hunks: std.ArrayList(Hunk) = .empty;
     for (s.guilty.items) |g| {

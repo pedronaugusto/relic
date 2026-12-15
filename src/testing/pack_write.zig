@@ -693,7 +693,8 @@ const Entries = struct {
         defer all.deinit(gpa);
         var it = p.index.iterate();
         while (try it.next()) |found| try all.append(gpa, .{ .offset = found.located.offset, .oid = found.oid });
-        std.mem.sort(At, all.items, {}, struct {
+        // Unique: each object of the pack sits at its own offset.
+        std.mem.sortUnstable(At, all.items, {}, struct {
             fn less(_: void, a: At, b: At) bool {
                 return a.offset < b.offset;
             }

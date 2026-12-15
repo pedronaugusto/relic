@@ -80,6 +80,7 @@ pub const Resolved = @import("value.zig").Resolved;
 
 /// What an edit requires the ref's current value to be.
 pub const Expected = @import("value.zig").Expected;
+const order = @import("../text.zig").order;
 
 /// Why a transaction that allows failure refused one of its edits.
 pub const Rejection = value_mod.Rejection;
@@ -990,7 +991,7 @@ pub const Store = struct {
                 try walkLogs(arena, io, admin, &out, .current, prefix);
             }
         }
-        std.mem.sort([]const u8, out.items, {}, Transaction.lessThanName);
+        order.bytes([]const u8, out.items);
         return out.items;
     }
 
@@ -2408,7 +2409,7 @@ pub const Transaction = struct {
         for (tx.edits.items) |e| {
             if (e.via == null and e.new == null and !e.rejected) try deleted.append(tx.gpa, e.name);
         }
-        std.mem.sort([]const u8, deleted.items, {}, lessThanName);
+        order.bytes([]const u8, deleted.items);
         var kept: std.ArrayList(Store.PackedEntry) = .empty;
         defer kept.deinit(tx.gpa);
         try kept.ensureTotalCapacity(tx.gpa, listing.entries.len);
@@ -2418,10 +2419,6 @@ pub const Transaction = struct {
             kept.appendAssumeCapacity(entry);
         }
         try tx.store.writePackedLocked(io, &tx.packed_lock.?, kept.items);
-    }
-
-    fn lessThanName(_: void, a: []const u8, b: []const u8) bool {
-        return std.mem.order(u8, a, b) == .lt;
     }
 
     fn orderName(name: []const u8, item: []const u8) std.math.Order {
@@ -3569,11 +3566,7 @@ fn listTree(gpa: Allocator, io: Io, top: Io.Dir) ![]u8 {
             try paths.append(gpa, try gpa.print("{s}/{s}", .{ root, entry.path }));
         }
     }
-    std.mem.sort([]u8, paths.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    order.bytes([]u8, paths.items);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (paths.items) |p| {
