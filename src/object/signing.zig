@@ -45,6 +45,7 @@ const object = @import("object.zig");
 const config_mod = @import("../config/config.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
+const date = @import("../text.zig").date;
 
 /// Errors from signing and verifying.
 pub const Error = error{
@@ -622,20 +623,21 @@ pub const Signer = struct {
     }
 };
 
-/// `-Overify-time=YYYYMMDDHHMMSSZ` for a moment in seconds since the epoch.
+/// `-Overify-time=YYYYMMDDHHMMSSZ` for a moment in seconds since the epoch,
+/// on the calendar relic shows every time on: a moment before the epoch is
+/// the epoch, as git's unsigned timestamp has none, and so is one with no
+/// calendar date, as git's `show_date` writes it.
 fn verifyTime(arena: Allocator, secs: i64) Allocator.Error![]const u8 {
-    const clamped: u64 = if (secs < 0) 0 else @intCast(secs);
-    const epoch: std.time.epoch.EpochSeconds = .{ .secs = clamped };
-    const day = epoch.getEpochDay().calculateYearDay();
-    const month_day = day.calculateMonthDay();
-    const clock = epoch.getDaySeconds();
+    const cal = date.calendarUtc(@max(secs, 0));
+    // From the epoch on, the year is never negative.
+    const year = std.math.cast(u64, cal.year) orelse aegis.assert.never("a year from 1970 on is not negative");
     return arena.print("-Overify-time={d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
-        day.year,
-        month_day.month.numeric(),
-        month_day.day_index + 1,
-        clock.getHoursIntoDay(),
-        clock.getMinutesIntoHour(),
-        clock.getSecondsIntoMinute(),
+        year,
+        @as(u8, cal.month) + 1,
+        cal.day,
+        cal.hour,
+        cal.minute,
+        cal.second,
     });
 }
 
@@ -1094,6 +1096,20 @@ test "the verify time is the moment in UTC, marked so" {
     const text = try verifyTime(gpa, 1_700_000_000);
     defer gpa.free(text);
     try testing.expectEqualStrings("-Overify-time=20231114221320Z", text);
+}
+
+test "a verify time before the epoch, or with no calendar date, is the epoch, and the last of year 9999 is itself" {
+    const gpa = testing.allocator;
+    for ([_]struct { i64, []const u8 }{
+        .{ -1, "-Overify-time=19700101000000Z" },
+        .{ std.math.maxInt(i64), "-Overify-time=19700101000000Z" },
+        .{ 253_402_300_799, "-Overify-time=99991231235959Z" },
+        .{ 253_402_300_800, "-Overify-time=100000101000000Z" },
+    }) |case| {
+        const text = try verifyTime(gpa, case[0]);
+        defer gpa.free(text);
+        try testing.expectEqualStrings(case[1], text);
+    }
 }
 
 test "a key command splits into words without a shell" {

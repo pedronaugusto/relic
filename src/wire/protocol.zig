@@ -22,6 +22,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const decimal = @import("../text.zig").decimal;
+const date = @import("../text.zig").date;
 const pkt_line = @import("../codec.zig").pkt_line;
 const connection = @import("connection.zig");
 
@@ -39,25 +40,30 @@ pub const session_id_len = 48;
 /// as git writes its, then random bits where git names the host and the
 /// process, which say as surely that two are not the same.
 pub fn sessionId(io: Io, buf: *[session_id_len]u8) []const u8 {
-    // trace2's session id writes the time to the microsecond.
-    const now = Io.Clock.real.now(io);
-    const micro = Microseconds.fromTimestamp(now, .down);
-    // The microseconds into its second: under a million, so never saturated.
-    const micros = micro.floor(.literal("1s")).saturatingDurationTo(micro).raw();
-    // A time before the epoch, or past what a u64 of seconds holds, is written as the epoch.
-    const second = Seconds.fromTimestamp(now, .down) catch Seconds.fromRaw(0);
-    const epoch: std.time.epoch.EpochSeconds = .{ .secs = second.raw() };
-    const day = epoch.getEpochDay().calculateYearDay();
-    const month = day.calculateMonthDay();
-    const clock = epoch.getDaySeconds();
     var random: [8]u8 = undefined;
     io.random(&random);
-    const fields = .{ day.year, month.month.numeric(), month.day_index + 1, clock.getHoursIntoDay(), clock.getMinutesIntoHour(), clock.getSecondsIntoMinute(), micros, &random };
-    return std.mem.print(buf, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}.{d:0>6}Z-R{x}", fields) catch aegis.assert.never("24 bytes of time and 18 of the rest fit in 48");
+    return sessionIdAt(Io.Clock.real.now(io), random, buf);
+}
+
+/// The session id for the time `now` and the random bits `random`. The
+/// date is relic's one calendar's, in UTC: a time with no calendar date is
+/// written as the epoch, as git's `show_date` writes it, and a year before
+/// the first as 0, as relic writes every date.
+fn sessionIdAt(now: Io.Timestamp, random: [8]u8, buf: *[session_id_len]u8) []const u8 {
+    // trace2's session id writes the time to the microsecond.
+    const micro = Microseconds.fromTimestamp(now, .down);
+    // The microseconds into its second: under a million, so never saturated, and
+    // unsigned, as a signed count is written with its sign ("+123456").
+    const into_second = micro.floor(.literal("1s")).saturatingDurationTo(micro).raw();
+    const micros = std.math.cast(u20, into_second) orelse aegis.assert.never("the microseconds into a second are under a million");
+    const cal = date.calendarUtc(date.seconds(now));
+    const year: u64 = std.math.cast(u64, cal.year) orelse 0;
+    const fields = .{ year, @as(u8, cal.month) + 1, cal.day, cal.hour, cal.minute, cal.second, micros, &random };
+    // A calendar's year is at most ten digits (C's int of years from 1900).
+    return std.mem.print(buf, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}.{d:0>6}Z-R{x}", fields) catch aegis.assert.never("29 bytes of time and 18 of the rest fit in 48");
 }
 
 const Microseconds = aegis.units.Instant(.real, .microsecond, i96);
-const Seconds = aegis.units.Instant(.real, .second, u64);
 
 /// Which dialect the server opened in.
 pub const Version = enum { v0, v1, v2 };
@@ -565,6 +571,19 @@ fn hasFeature(value: []const u8, feature: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "a session id is its time in UTC to the microsecond, unsigned, the epoch where the time has no calendar date, then its random bits" {
+    const random: [8]u8 = .{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    var buf: [session_id_len]u8 = undefined;
+    for ([_]struct { i96, []const u8 }{
+        .{ 1_700_000_000_123_456_789, "20231114T221320.123456Z-R0123456789abcdef" },
+        .{ 253_402_300_799_999_999_000, "99991231T235959.999999Z-R0123456789abcdef" },
+        .{ 10_000_000_000_000_000_000_000_000_000, "19700101T000000.000000Z-R0123456789abcdef" },
+        .{ -1_000, "19691231T235959.999999Z-R0123456789abcdef" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], sessionIdAt(.{ .nanoseconds = case[0] }, random, &buf));
+    }
+}
 
 test "a v0 advertisement reads its refs, peels and symbolic refs" {
     const gpa = testing.allocator;

@@ -1091,6 +1091,15 @@ pub fn showFixed(w: *std.Io.Writer, secs: i64, tz_in: i32, form: Fixed) std.Io.W
     return writeFixed(w, cal, tz, form);
 }
 
+/// The calendar `secs` falls on in UTC, as `show` writes it: the epoch
+/// where it has none, as git's `show_date` writes such a time. What relic
+/// writes in UTC outside `show`, ssh's verify time and the session id,
+/// reads its date here.
+pub fn calendarUtc(secs: i64) Calendar {
+    var tz: i32 = 0;
+    return calendarShown(secs, &tz);
+}
+
 /// The calendar `show` writes `secs` on in zone `tz`. A time with no
 /// calendar date is shown as the epoch in UTC, as git's `show_date` shows
 /// it, and `tz` becomes 0.
