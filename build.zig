@@ -728,12 +728,16 @@ fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const
     // A directory lists in any order: the parts are the same on every machine.
     std.mem.sort(File, files, {}, File.byName);
     for (files, 0..) |*file, i| file.group = i;
-    for (files) |inner| for (files) |outer| if (inner.group != outer.group and std.mem.endsWith(u8, outer.name, inner.name)) {
+    for (files) |*inner| for (files) |*outer| if (inner.group != outer.group and std.mem.endsWith(u8, outer.name, inner.name)) {
+        // Both read before any is written: `inner` and `outer` are among those that move.
         const from = @max(inner.group, outer.group);
+        const to = @min(inner.group, outer.group);
         for (files) |*each| if (each.group == from) {
-            each.group = @min(inner.group, outer.group);
+            each.group = to;
         };
     };
+    // A file's filter takes no test of another group's, which may be another part's.
+    for (files) |inner| for (files) |outer| std.debug.assert(inner.group == outer.group or !std.mem.endsWith(u8, outer.name, inner.name));
     var groups: std.ArrayList(Group) = .empty;
     for (files, 0..) |file, i| if (file.group == i) groups.append(a, .{ .first = i, .size = 0 }) catch @panic("out of memory");
     for (files) |file| for (groups.items) |*group| if (group.first == file.group) {
