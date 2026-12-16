@@ -363,7 +363,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     const filters: []const []const []const u8 = if (parts > 1 and asked.len == 0) testParts(b, p, parts) else &.{asked};
     // The parts run one after another, each with the machine to itself, as the one binary has.
     var last_tests: ?*std.Build.Step = null;
-    for (filters, 0..) |held, part| {
+    const suite_compiles = b.allocator.alloc(*std.Build.Step.Compile, filters.len) catch @panic("out of memory");
+    for (filters, suite_compiles, 0..) |held, *compile, part| {
         const test_module = p.createModule(.{
             .root_source_file = p.path(switch (suite) {
                 .whole => "src/tests.zig",
@@ -392,6 +393,7 @@ pub fn dev(b: *std.Build, tools: type) void {
             .root_module = test_module,
             .filters = held,
         });
+        compile.* = tests;
 
         const run_tests = b.addRunArtifact(tests);
         // The programs the build makes for the suite, which the tests find by
@@ -460,6 +462,10 @@ pub fn dev(b: *std.Build, tools: type) void {
     // snippet a reader copies cannot drift from code CI executes.
     //=====================================================================
 
+    // The compiles beside the suite's that take a hosted job minutes, longest first: each holds
+    // relic whole (2 m and 1 m each of release run 49664909515, where the next took 24 s).
+    var long_compiles: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    long_compiles.appendSlice(b.allocator, &.{ servers, net_contract }) catch @panic("out of memory");
     const examples_step = b.step("examples", "Build and run the examples");
     for (example_sources) |source| {
         const example = b.addExecutable(.{
@@ -492,6 +498,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         }
         examples_step.dependOn(&run_example_tests.step);
         check_step.dependOn(&example_tests.step);
+        long_compiles.appendSlice(b.allocator, &.{ example, example_tests }) catch @panic("out of memory");
     }
     test_step.dependOn(examples_step);
 
@@ -532,6 +539,10 @@ pub fn dev(b: *std.Build, tools: type) void {
 
     preflight.addCi(b, p, .{
         .tests = test_step,
+        // The job that compiles the suite apart starts its binaries at once, and the rest beside
+        // them in chains: begun in the order Zig's build runner shuffles, the suite's one binary
+        // waited 4 to 5 minutes of a 13-minute job behind small ones.
+        .compiles = .{ .first = suite_compiles, .then = long_compiles.items },
         // The delta search runs its candidates on the caller's executor when
         // `PackOptions.threads` asks for more than one, and the suite writes
         // the same repository from two processes and two tasks at once.
