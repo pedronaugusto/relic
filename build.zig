@@ -167,6 +167,11 @@ pub fn dev(b: *std.Build, tools: type) void {
     // machine with no `git` skips those tests rather than failing them.
     //=====================================================================
 
+    // The programs below that hold none of relic are fixtures, the same whatever mode the
+    // suite is in: Debug, the quickest to compile. Eight of them took a hosted ReleaseSafe
+    // compile job 155 s of CPU. The filter helper and the servers hold relic, and take its mode.
+    const fixture_mode: std.lang.Optimize = .debug;
+
     // A second process is the only honest way to prove that a lock a
     // running git holds is refused rather than broken, so the suite spawns
     // one. Its path is compiled into the test binary rather than passed in
@@ -176,7 +181,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/lock.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -219,7 +224,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/hook.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -228,7 +233,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/fake_ssh.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -237,7 +242,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/lfs/tool.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -248,7 +253,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/remote_helper.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -258,7 +263,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/lfs/agent.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -267,7 +272,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_module = b.createModule(.{
             .root_source_file = p.path("src/testing/process.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = fixture_mode,
         }),
     });
 
@@ -340,7 +345,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     const held_git = b.addExecutable(.{ .name = "relic-held-git", .root_module = b.createModule(.{
         .root_source_file = p.path("src/testing/held_git.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = fixture_mode,
     }) });
     const ask_git = b.addRunArtifact(held_git);
     ask_git.has_side_effects = true;
