@@ -23,6 +23,7 @@
 //! test, is one forgotten line from doing all of it.
 
 const std = @import("std");
+const fdguard = @import("fdguard.zig");
 const suite = @import("helpers.zig");
 const git_release = @import("git_release.zig");
 const builtin = @import("builtin");
@@ -106,10 +107,15 @@ pub const Repo = struct {
 
         var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
         if (try freshRepository(io, extra_args)) |fresh| {
+            fdguard.reportLost(io, &fresh.tmp, fresh.dir);
             try copyTree(gpa, io, fresh.dir, repo.dir);
+            fdguard.guardTmp(&tmp);
+            fdguard.guardTmp(&home);
             return repo;
         }
         try repo.gitInit(io, extra_args);
+        fdguard.guardTmp(&tmp);
+        fdguard.guardTmp(&home);
         return repo;
     }
 
@@ -166,7 +172,10 @@ pub const Repo = struct {
         defer gpa.free(home_path);
         var isolated = try isolatedEnviron(gpa, home_path);
         errdefer isolated.deinit();
+        fdguard.reportLost(io, &source.tmp, source.dir);
         nested.* = try copyTreeCounting(gpa, io, source.dir, tmp.dir);
+        fdguard.guardTmp(&tmp);
+        fdguard.guardTmp(&home);
         return .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir, .home = home, .isolated = isolated };
     }
 
@@ -199,7 +208,11 @@ pub const Repo = struct {
     /// Remove the directory and release everything.
     pub fn deinit(r: *Repo) void {
         if (r.isolated) |*map| map.deinit();
-        if (r.home) |*home| home.cleanup();
+        if (r.home) |*home| {
+            fdguard.unguardTmp(home);
+            home.cleanup();
+        }
+        fdguard.unguardTmp(&r.tmp);
         r.tmp.cleanup();
         r.* = undefined;
     }
@@ -404,6 +417,7 @@ fn freshRepository(io: Io, extra_args: []const []const u8) !?*const Repo {
     errdefer tmp.cleanup();
     var repo: Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir };
     try repo.gitInit(io, extra_args);
+    fdguard.guardTmp(&tmp);
     const args = try gpa.alloc([]const u8, extra_args.len);
     for (args, extra_args) |*to, from| to.* = try gpa.dupe(u8, from);
     try fresh_repositories.append(gpa, .{ .args = args, .repo = repo });
