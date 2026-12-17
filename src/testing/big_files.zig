@@ -5,6 +5,7 @@
 //! it, every other file going loose.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -166,8 +167,8 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
         _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options });
         const their_deltas = try deltaCount(gpa, io, &theirs);
         const our_deltas = try deltaCount(gpa, io, &ours);
-        try std.testing.expectEqual(case[1], their_deltas != 0);
-        try std.testing.expectEqual(case[1], our_deltas != 0);
+        try expect.equal(case[1], their_deltas != 0);
+        try expect.equal(case[1], our_deltas != 0);
     }
 
     // Deltified first, then past the threshold: the deltas stay.
@@ -188,10 +189,10 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
     _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options });
-    try std.testing.expectEqual(before, try deltaCount(gpa, io, &theirs));
+    try expect.equal(before, try deltaCount(gpa, io, &theirs));
     // Every delta kept, its base written ahead of it whatever the order,
     // as git's `write_one` writes it.
-    try std.testing.expectEqual(before, try deltaCount(gpa, io, &ours));
+    try expect.equal(before, try deltaCount(gpa, io, &ours));
 }
 
 /// Where the objects are, sorted, one a line: each loose object's path,
@@ -288,7 +289,7 @@ test "git add streams a file past core.bigFileThreshold that nothing converts in
     for ([_]*testgit.Repo{ &theirs, &ours }) |r| try r.writeFile(io, "copy.bin", repeat("\x00\x01\x02 binary ", 20));
     try theirs.exec(io, &.{ "add", "-A" });
     const again = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
-    try std.testing.expectEqual(null, again.streamed_pack);
+    try expect.equal(null, again.streamed_pack);
     try index.write(io, repo.gitDirectory(), "index", .{});
     const their_again = try objectLayout(gpa, io, &theirs);
     defer gpa.free(their_again);
@@ -340,7 +341,7 @@ test "git add holds no more of a file past core.bigFileThreshold than the pieces
     try std.testing.expect(std.mem.find(u8, listed, named) != null);
     const content = try git.run(io, &.{ "cat-file", "blob", named });
     defer gpa.free(content);
-    try std.testing.expectEqualSlices(u8, big, content);
+    try expect.equalSlices(u8, big, content);
 }
 
 /// Text past the threshold whose lines and `$Id`s each conversion meets:
@@ -455,7 +456,7 @@ test "a checkout reads a file past core.bigFileThreshold whole where its convers
     try checkoutAsGit(gpa, io, .{ .attributes = "auto.txt text=auto eol=crlf ident\n", .files = &.{"auto.txt"} });
     try checkoutAsGit(gpa, io, .{ .attributes = "plain.txt ident\n", .files = &.{"plain.txt"}, .config = &.{"core.autocrlf=true"} });
     // Past the cap, such a file is refused.
-    try std.testing.expectError(error.ObjectTooLarge, checkoutAsGit(gpa, io, .{ .attributes = "auto.txt text=auto ident\n", .files = &.{"auto.txt"}, .config = &.{"core.autocrlf=true"}, .max_object_bytes = 1024 }));
+    try expect.failure(error.ObjectTooLarge, checkoutAsGit(gpa, io, .{ .attributes = "auto.txt text=auto ident\n", .files = &.{"auto.txt"}, .config = &.{"core.autocrlf=true"}, .max_object_bytes = 1024 }));
 }
 
 /// How long the tracked file past the threshold is: hashed as git's
@@ -520,12 +521,12 @@ test "status and a working-tree comparison name a tracked file past core.bigFile
         var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
         defer status.deinit();
         try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
-        try std.testing.expectEqual(changed, differs);
+        try expect.equal(changed, differs);
         var ours: worktree.Change = .unmodified;
         for (status.entries) |e| {
             if (std.mem.eql(u8, e.path, "big.txt")) ours = e.unstaged;
         }
-        try std.testing.expectEqual(if (changed) worktree.Change.modified else .unmodified, ours);
+        try expect.equal(if (changed) worktree.Change.modified else .unmodified, ours);
         const theirs = try git.run(io, &.{ "status", "--porcelain" });
         defer gpa.free(theirs);
         try std.testing.expectEqualStrings(if (changed) " M big.txt\n" else "", theirs);
@@ -566,9 +567,9 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
         const outcome = try worktree.applySparse(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .patterns = &patterns }, .{ .rules = try repo.worktreeRules() });
         try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
         // Unchanged, it goes; changed, it stays, the work in it kept.
-        try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), outcome.kept_dirty);
-        try std.testing.expectEqual(@as(u32, if (changed) 0 else 1), outcome.skipped);
-        try std.testing.expectEqual(changed, if (git.dir.access(io, "big.txt", .{})) |_| true else |_| false);
+        try expect.equal(@as(u32, if (changed) 1 else 0), outcome.kept_dirty);
+        try expect.equal(@as(u32, if (changed) 0 else 1), outcome.skipped);
+        try expect.equal(changed, if (git.dir.access(io, "big.txt", .{})) |_| true else |_| false);
     }
 }
 

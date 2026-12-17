@@ -5,6 +5,7 @@
 //! `refs/notes/textconv/<driver>` written, and read back.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -184,12 +185,12 @@ test "a textconv that fails is error.TextconvFailed, where git diff dies" {
     defer pair.deinit();
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "diff.up.textconv", "false");
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.run(io, &.{ "diff", "HEAD~3", "HEAD~2" }));
+    try expect.failure(error.GitFailed, pair.git.run(io, &.{ "diff", "HEAD~3", "HEAD~2" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
     var attrs = try attributes.Attrs.init(gpa, .{});
     defer attrs.deinit();
     const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.ours.dir), .config = repo.configuration() };
     const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env } };
-    try std.testing.expectError(error.TextconvFailed, ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc }));
+    try expect.failure(error.TextconvFailed, ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc }));
 }

@@ -5,6 +5,7 @@
 //! are, a pack or an index being a file anyone could have written.
 
 const std = @import("std");
+const expect = @import("../../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -279,9 +280,9 @@ test "a read past the end of a file gives what the file holds, and a reader star
     const file = try tmp.dir.openFile(io, "pack", .{});
     defer file.close(io);
     var out: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 5), try readAt(io, file, 4, &out));
+    try expect.equal(@as(usize, 5), try readAt(io, file, 4, &out));
     try std.testing.expectEqualStrings("bytes", out[0..5]);
-    try std.testing.expectEqual(@as(usize, 0), try readAt(io, file, 100, &out));
+    try expect.equal(@as(usize, 0), try readAt(io, file, 100, &out));
     var buffer: [4]u8 = undefined;
     var reader = readerAt(io, file, &buffer, 4);
     var got: [5]u8 = undefined;

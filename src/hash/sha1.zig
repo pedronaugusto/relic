@@ -23,6 +23,7 @@
 //! on every length from zero to a little over four kilobytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const ladar = @import("ladar");
@@ -658,7 +659,7 @@ test "every length from nothing to eight kilobytes agrees with the standard libr
         Sha1.hash(buf[0..len], &mine, .{});
         var theirs: [20]u8 = undefined;
         std.crypto.hash.Sha1.hash(buf[0..len], &theirs, .{});
-        try testing.expectEqualSlices(u8, &theirs, &mine);
+        try expect.equalSlices(u8, &theirs, &mine);
     }
 }
 
@@ -678,7 +679,7 @@ test "a split feed gives the same digest as one call" {
         d.update(buf[cut..]);
         var got: [20]u8 = undefined;
         d.final(&got);
-        try testing.expectEqualSlices(u8, &whole, &got);
+        try expect.equalSlices(u8, &whole, &got);
     }
 
     // And one byte at a time, which exercises the partial-block path on
@@ -687,7 +688,7 @@ test "a split feed gives the same digest as one call" {
     for (buf) |byte| byte_at_a_time.update(&[_]u8{byte});
     var got: [20]u8 = undefined;
     byte_at_a_time.final(&got);
-    try testing.expectEqualSlices(u8, &whole, &got);
+    try expect.equalSlices(u8, &whole, &got);
 }
 
 test "large inputs agree with the standard library" {
@@ -702,7 +703,7 @@ test "large inputs agree with the standard library" {
         Sha1.hash(buf, &mine, .{});
         var theirs: [20]u8 = undefined;
         std.crypto.hash.Sha1.hash(buf, &theirs, .{});
-        try testing.expectEqualSlices(u8, &theirs, &mine);
+        try expect.equalSlices(u8, &theirs, &mine);
     }
 }
 
@@ -720,7 +721,7 @@ test "the software rounds and the hardware arm agree" {
         compressSoftware(&soft, buf[0 .. blocks * 64]);
         var fast: [5]u32 = Sha1.initial;
         if (blocks != 0) compressBlocks(&fast, buf[0 .. blocks * 64]);
-        try testing.expectEqualSlices(u32, &soft, &fast);
+        try expect.equalSlices(u32, &soft, &fast);
     }
 }
 
@@ -730,7 +731,7 @@ test "the hardware arm runs exactly where ladar finds the instructions" {
         .x86_64 => if (ladar.has(.x86_sha) and ladar.has(.x86_ssse3)) .x86_sha_ni else .software,
         else => .software,
     };
-    try testing.expectEqual(want, backend());
+    try expect.equal(want, backend());
 }
 
 /// All errors reported by this namespace.

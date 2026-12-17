@@ -10,6 +10,7 @@
 //!   `strtoul_ui`).
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 
 /// All errors reported by this namespace: none, a text that is no number
@@ -134,43 +135,43 @@ pub fn whole(comptime T: type, text: []const u8, base: u8) ?T {
 }
 
 test "digits are digits and nothing else" {
-    try std.testing.expectEqual(@as(?u32, 42), digits(u32, "42"));
-    try std.testing.expectEqual(@as(?u32, 7), digits(u32, "007"));
+    try expect.equal(@as(?u32, 42), digits(u32, "42"));
+    try expect.equal(@as(?u32, 7), digits(u32, "007"));
     for ([_][]const u8{ "", "+1", "-1", "1_0", " 1", "1 ", "0x1", "4294967296" }) |text| {
-        try std.testing.expectEqual(@as(?u32, null), digits(u32, text));
+        try expect.equal(@as(?u32, null), digits(u32, text));
     }
 }
 
 test "goInt reads as Go's strconv reads" {
-    try std.testing.expectEqual(@as(?i64, -5), goInt(i64, "-5"));
-    try std.testing.expectEqual(@as(?i64, 5), goInt(i64, "+5"));
-    try std.testing.expectEqual(@as(?u64, null), goInt(u64, "-5"));
-    for ([_][]const u8{ "", "+", "1_0", " 1", "0x1" }) |text| try std.testing.expectEqual(@as(?i64, null), goInt(i64, text));
+    try expect.equal(@as(?i64, -5), goInt(i64, "-5"));
+    try expect.equal(@as(?i64, 5), goInt(i64, "+5"));
+    try expect.equal(@as(?u64, null), goInt(u64, "-5"));
+    for ([_][]const u8{ "", "+", "1_0", " 1", "0x1" }) |text| try expect.equal(@as(?i64, null), goInt(i64, text));
 }
 
 test "strtol reads as C reads: spaces, a sign, a base, and where it stopped" {
     const r = strtol("  -12abc", 10, 64);
-    try std.testing.expectEqual(@as(i128, -12), r.value);
-    try std.testing.expectEqual(@as(usize, 5), r.end);
-    try std.testing.expectEqual(@as(i128, 16), strtol("0x10", 0, 64).value);
-    try std.testing.expectEqual(@as(i128, 8), strtol("010", 0, 64).value);
-    try std.testing.expectEqual(@as(i128, 0), strtol("0x", 0, 64).value);
-    try std.testing.expectEqual(@as(usize, 1), strtol("0x", 0, 64).end);
-    try std.testing.expectEqual(@as(usize, 0), strtol("x", 10, 64).end);
-    try std.testing.expectEqual(@as(usize, 0), strtol("-", 10, 64).end);
+    try expect.equal(@as(i128, -12), r.value);
+    try expect.equal(@as(usize, 5), r.end);
+    try expect.equal(@as(i128, 16), strtol("0x10", 0, 64).value);
+    try expect.equal(@as(i128, 8), strtol("010", 0, 64).value);
+    try expect.equal(@as(i128, 0), strtol("0x", 0, 64).value);
+    try expect.equal(@as(usize, 1), strtol("0x", 0, 64).end);
+    try expect.equal(@as(usize, 0), strtol("x", 10, 64).end);
+    try expect.equal(@as(usize, 0), strtol("-", 10, 64).end);
     const big = strtol("99999999999999999999", 10, 64);
     try std.testing.expect(big.overflow);
-    try std.testing.expectEqual(@as(i128, std.math.maxInt(i64)), big.value);
-    try std.testing.expectEqual(@as(i128, std.math.maxInt(u64)), strtoul("-1", 10, 64).value);
-    try std.testing.expectEqual(@as(i128, 0), strtoul("-0", 10, 64).value);
+    try expect.equal(@as(i128, std.math.maxInt(i64)), big.value);
+    try expect.equal(@as(i128, std.math.maxInt(u64)), strtoul("-1", 10, 64).value);
+    try expect.equal(@as(i128, 0), strtoul("-0", 10, 64).value);
     // Each type's minimum is read, 128 bits' too, whose magnitude no i128 holds.
     for ([_][]const u8{ "-9223372036854775808", "-170141183460469231731687303715884105728" }, [_]i128{ std.math.minInt(i64), std.math.minInt(i128) }, [_]bool{ false, true }) |text, least, wide| {
         const read_min = if (wide) strtol(text, 10, 128) else strtol(text, 10, 64);
-        try std.testing.expectEqual(least, read_min.value);
+        try expect.equal(least, read_min.value);
         try std.testing.expect(!read_min.overflow);
     }
-    try std.testing.expectEqual(@as(?u16, null), whole(u16, "1_0", 10));
-    try std.testing.expectEqual(@as(?u16, 10), whole(u16, "+10", 10));
-    try std.testing.expectEqual(@as(?u16, null), whole(u16, "10 ", 10));
-    try std.testing.expectEqual(@as(?i32, -5), whole(i32, " -5", 10));
+    try expect.equal(@as(?u16, null), whole(u16, "1_0", 10));
+    try expect.equal(@as(?u16, 10), whole(u16, "+10", 10));
+    try expect.equal(@as(?u16, null), whole(u16, "10 ", 10));
+    try expect.equal(@as(?i32, -5), whole(i32, " -5", 10));
 }

@@ -1,5 +1,6 @@
 //! Negotiation and received-pack integration against Git upload-pack.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -52,7 +53,7 @@ test "a fetch from git upload-pack negotiates, in v2 and in v0, and brings only 
             defer conn.deinit(io);
             var adv = try protocol.readAdvertisement(gpa, conn, repo.objectFormat());
             defer adv.deinit();
-            try testing.expectEqual(if (v2) protocol.Version.v2 else protocol.Version.v0, adv.version);
+            try expect.equal(if (v2) protocol.Version.v2 else protocol.Version.v0, adv.version);
             const want = try Oid.parse(.sha1, old);
             var result = try fetch_pack.fetch(gpa, io, conn, .{ .advertisement = &adv, .db = repo.objectDatabase(), .request = .{ .wants = &.{want}, .tips = &.{} } }, .{});
             defer result.deinit(gpa, io);
@@ -112,6 +113,6 @@ test "the server's refusal comes back by name, with its words" {
     defer adv.deinit();
     // An object the server does not have.
     const nowhere = hash.Hasher.object(.sha1, "blob", "not on the server");
-    try testing.expectError(error.RemoteError, fetch_pack.fetch(gpa, io, conn, .{ .advertisement = &adv, .db = repo.objectDatabase(), .request = .{ .wants = &.{nowhere}, .tips = &.{} } }, .{}));
+    try expect.failure(error.RemoteError, fetch_pack.fetch(gpa, io, conn, .{ .advertisement = &adv, .db = repo.objectDatabase(), .request = .{ .wants = &.{nowhere}, .tips = &.{} } }, .{}));
     try testing.expect(std.mem.find(u8, conn.message(), "not our ref") != null);
 }

@@ -9,6 +9,7 @@
 //! is opened the same way.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const repo_mod = @import("../../repo/repo.zig");
@@ -153,7 +154,7 @@ test "CVE-2024-32004, t0033-safe-directory 'local clone of unowned repo refused 
     defer gpa.free(path);
     var home = try Home.init(gpa, io);
     defer home.deinit(gpa);
-    try std.testing.expectError(error.DubiousOwnership, local.Remote.open(gpa, io, path, home.options(.assume_different)));
+    try expect.failure(error.DubiousOwnership, local.Remote.open(gpa, io, path, home.options(.assume_different)));
     const named = try safeDirectory(gpa, io, source.dir);
     defer gpa.free(named);
     try home.global(io, named);

@@ -23,6 +23,7 @@
 //! test, is one forgotten line from doing all of it.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const suite = @import("helpers.zig");
 const git_release = @import("git_release.zig");
 const builtin = @import("builtin");
@@ -1095,9 +1096,9 @@ fn libcurlRelease(text: []const u8) ?git_release.Version {
 
 test "the libcurl a git names in its build options" {
     const found = libcurlRelease("git version 2.56.0\ncpu: arm64\nlibcurl: 8.18.0-DEV\nOpenSSL: OpenSSL 3.5.1\n").?;
-    try std.testing.expectEqual(@as(u32, 8), found.major);
-    try std.testing.expectEqual(@as(u32, 18), found.minor);
-    try std.testing.expectEqual(@as(?git_release.Version, null), libcurlRelease("git version 2.56.0\ncpu: arm64\n"));
+    try expect.equal(@as(u32, 8), found.major);
+    try expect.equal(@as(u32, 18), found.minor);
+    try expect.equal(@as(?git_release.Version, null), libcurlRelease("git version 2.56.0\ncpu: arm64\n"));
 }
 
 /// Whether the git's curl offers the TLS backend `name` for `http.sslBackend`: git lists its
@@ -1156,7 +1157,7 @@ test "a copy's indexes are as clean as git left the source's, a checked-out subm
     {
         var plain = std.testing.tmpDir(.{});
         defer plain.cleanup();
-        try std.testing.expectEqual(@as(usize, 0), try copyTreeCounting(gpa, io, repo.dir, plain.dir));
+        try expect.equal(@as(usize, 0), try copyTreeCounting(gpa, io, repo.dir, plain.dir));
     }
     try repo.exec(io, &.{ "init", "-q", "-b", "main", "sub" });
     try repo.writeFile(io, "sub/s", "s\n");
@@ -1167,7 +1168,7 @@ test "a copy's indexes are as clean as git left the source's, a checked-out subm
     {
         var with_sub = std.testing.tmpDir(.{});
         defer with_sub.cleanup();
-        try std.testing.expectEqual(@as(usize, 1), try copyTreeCounting(gpa, io, repo.dir, with_sub.dir));
+        try expect.equal(@as(usize, 1), try copyTreeCounting(gpa, io, repo.dir, with_sub.dir));
     }
     var copy = try Repo.copyOf(gpa, io, &repo);
     defer copy.deinit();
@@ -1205,7 +1206,7 @@ test "a git the harness runs reads no configuration but the harness's own" {
     // names the global file from 2.42 on; git for Windows prints the path
     // with forward slashes, whichever it was given.
     var it = repo.home.?.dir.iterate();
-    try std.testing.expectEqual(@as(?Io.Dir.Entry, null), try it.next(io));
+    try expect.equal(@as(?Io.Dir.Entry, null), try it.next(io));
     const home = try repo.line(io, &.{ "var", "GIT_CONFIG_GLOBAL" });
     defer gpa.free(home);
     const scratch = try gpa.dupe(u8, repo.isolated.?.get("HOME").?);
@@ -1294,7 +1295,7 @@ test "GnuPG test homes use the selected root and clean up independently" {
     try std.testing.expectEqualStrings(resolved, std.Io.Dir.path.dirname(first.path()).?);
     try std.testing.expectEqualStrings(resolved, std.Io.Dir.path.dirname(removed).?);
     try std.testing.expect(!std.mem.eql(u8, first.path(), removed));
-    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, removed, .{}));
+    try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, removed, .{}));
     try Io.Dir.cwd().access(io, first.path(), .{});
 }
 
@@ -1313,5 +1314,5 @@ test "a fixture's git runs on the test runner's Io, whatever Io the test hands t
     const said = try repo.run(refused.io(), &.{ "cat-file", "-p", std.mem.trimEnd(u8, blob, "\n") });
     defer gpa.free(said);
     try std.testing.expectEqualStrings("fixture\n", said);
-    try std.testing.expectEqual(@as(usize, 0), refused.fired().len);
+    try expect.equal(@as(usize, 0), refused.fired().len);
 }

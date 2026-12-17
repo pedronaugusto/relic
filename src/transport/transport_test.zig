@@ -9,6 +9,7 @@
 
 const warning = @import("../report.zig").warning;
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const suite = @import("../testing/helpers.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -44,13 +45,13 @@ test "with no network an http(s) remote is HttpUnavailable and a git:// one Daem
     const io = testing.io;
     // Port 1 refuses a dial: an engine reached would fail as ConnectionFailed.
     for ([_][]const u8{ "http://127.0.0.1:1/repo.git", "https://127.0.0.1:1/repo.git" }) |url| {
-        try testing.expectError(error.HttpUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack }, .{ .who = test_who, .means = .none }));
-        try testing.expectError(error.HttpUnavailable, transport.Session.open(gpa, io, url, .{ .service = .receive_pack }, .{ .who = test_who, .means = .none }));
+        try expect.failure(error.HttpUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack }, .{ .who = test_who, .means = .none }));
+        try expect.failure(error.HttpUnavailable, transport.Session.open(gpa, io, url, .{ .service = .receive_pack }, .{ .who = test_who, .means = .none }));
     }
-    try testing.expectError(error.DaemonUnavailable, transport.Session.open(gpa, io, "git://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = .none }));
+    try expect.failure(error.DaemonUnavailable, transport.Session.open(gpa, io, "git://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = .none }));
     // The same remotes with relic's network reach for the host.
-    try testing.expectError(error.ConnectionFailed, transport.Session.open(gpa, io, "http://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = testnet.means(null) }));
-    try testing.expectError(error.ConnectionFailed, transport.Session.open(gpa, io, "git://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = testnet.means(null) }));
+    try expect.failure(error.ConnectionFailed, transport.Session.open(gpa, io, "http://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = testnet.means(null) }));
+    try expect.failure(error.ConnectionFailed, transport.Session.open(gpa, io, "git://127.0.0.1:1/repo.git", .{ .service = .upload_pack }, .{ .who = test_who, .means = testnet.means(null) }));
 }
 
 /// A bare copy of a history under a directory an HTTP server serves.
@@ -131,7 +132,7 @@ test "a fetch over smart HTTP leaves what git fetch leaves, in v2 and in v0" {
         try testing.expect(outcome.objects > 0);
         try testing.expect(heard.remote > 0);
         try testing.expect(heard.received > 0);
-        try testing.expectEqual(@as(u64, outcome.objects), heard.indexed);
+        try expect.equal(@as(u64, outcome.objects), heard.indexed);
         try expectSameFetch(gpa, io, &by_git, &by_relic);
     }
 }
@@ -200,7 +201,7 @@ test "a redirect to another server takes no credential with it, an extraHeader's
     defer never.deinit();
     const url = try here.url(gpa, "moved/repo.git");
     defer gpa.free(url);
-    try testing.expectError(error.HttpStatus, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &never }));
+    try expect.failure(error.HttpStatus, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &never }));
 }
 
 test "a cancel that lands in any read of a refused request comes back as Canceled, never as the refusal" {
@@ -250,7 +251,7 @@ test "a cancel that lands in any read of a refused request comes back as Cancele
         } else |err| {
             if (faults.fired().len == 0) continue;
             landed += 1;
-            testing.expectEqual(error.Canceled, err) catch |e| {
+            expect.equal(error.Canceled, err) catch |e| {
                 std.debug.print("read {d} of {d} canceled: {t}\n", .{ n, reads, err });
                 return e;
             };
@@ -277,7 +278,7 @@ test "a redirect whose user decodes to a newline is refused before any helper he
     // would be `ProgramsNotGranted`.
     var config = try config_mod.Config.parseText(gpa, "[credential]\n\thelper = store\n", .local);
     defer config.deinit();
-    try testing.expectError(error.CredentialValueUnsafe, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
+    try expect.failure(error.CredentialValueUnsafe, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
 }
 
 test "a transport the configuration or GIT_ALLOW_PROTOCOL refuses is not opened" {
@@ -285,12 +286,12 @@ test "a transport the configuration or GIT_ALLOW_PROTOCOL refuses is not opened"
     const io = testing.io;
     var config = try config_mod.Config.parseText(gpa, "[protocol \"http\"]\n\tallow = never\n", .local);
     defer config.deinit();
-    try testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, "http://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, "http://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
     var env = try testremote.environ(gpa);
     defer env.deinit();
     try env.put("GIT_ALLOW_PROTOCOL", "https");
-    try testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, "/nonexistent/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
-    try testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, "/nonexistent/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .from_user = false }));
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, "/nonexistent/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, "/nonexistent/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .from_user = false }));
 }
 
 test "a malformed transfer.advertiseSID is refused, as git dies on it, where no session id was sent" {
@@ -302,7 +303,7 @@ test "a malformed transfer.advertiseSID is refused, as git dies on it, where no 
     defer gpa.free(path);
     var config = try config_mod.Config.parseText(gpa, "[transfer]\n\tadvertiseSID = maybe\n", .local);
     defer config.deinit();
-    try testing.expectError(error.NotABoolean, transport.Session.open(gpa, io, path, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
+    try expect.failure(error.NotABoolean, transport.Session.open(gpa, io, path, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
 }
 
 test "a missing repository, a dumb setting and a header that is not one are refused by name" {
@@ -315,7 +316,7 @@ test "a missing repository, a dumb setting and a header that is not one are refu
     defer server.stop();
     const missing = try server.url(gpa, "nothere.git");
     defer gpa.free(missing);
-    try testing.expectError(error.RepositoryNotFound, transport.Session.open(gpa, io, missing, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null) }));
+    try expect.failure(error.RepositoryNotFound, transport.Session.open(gpa, io, missing, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null) }));
 
     const url = try server.url(gpa, "repo.git");
     defer gpa.free(url);
@@ -335,7 +336,7 @@ test "a missing repository, a dumb setting and a header that is not one are refu
         var config = try config_mod.Config.parseText(gpa, text, .local);
         defer config.deinit();
         const target = if (expected == error.InvalidHttpHeader) url else secure;
-        try testing.expectError(expected, transport.Session.open(gpa, io, target, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
+        try expect.failure(expected, transport.Session.open(gpa, io, target, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
     }
     // Over plain http git reads no TLS setting, and neither does relic.
     var plain = try config_mod.Config.parseText(gpa, "[http]\nsslVerify = false\n", .local);
@@ -406,8 +407,8 @@ test "credentials come from a helper as git asks for them, are stored when they 
             outcome.deinit();
             try expectSameFetch(gpa, io, &by_git, &by_relic);
         } else {
-            try testing.expectError(error.GitFailed, git_result);
-            try testing.expectError(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+            try expect.failure(error.GitFailed, git_result);
+            try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
         }
 
         // The helpers were asked the same things in the same order: `get`,
@@ -441,7 +442,7 @@ test "credentials in the URL, from askpass and from the caller's prompt are what
     defer gpa.free(url);
     // Without a helper, a prompt, or the permission to run askpass, there
     // is nothing to ask.
-    try testing.expectError(error.CredentialsUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null) }));
+    try expect.failure(error.CredentialsUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null) }));
 
     // askpass: asked with git's own prompts.
     var tools = testing.tmpDir(.{ .iterate = true });
@@ -456,7 +457,7 @@ test "credentials in the URL, from askpass and from the caller's prompt are what
     try env.put("GIT_ASKPASS", askpass);
     // askpass is a window in front of the person: without the caller's
     // leave it is not run, and there is still nothing to ask.
-    try testing.expectError(error.CredentialsUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.CredentialsUnavailable, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
     {
         var session = try transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .prompt = .{ .askpass = true } });
         session.deinit(io);
@@ -695,7 +696,7 @@ test "a server's own authority, in http.sslCAInfo or http.sslCAPath, is trusted 
         defer by_git.deinit();
         try by_git.addRemote(io, "origin", url);
         by_git.report_failures = false;
-        try testing.expectError(error.GitFailed, by_git.run(io, &.{ "fetch", "-q", "origin" }));
+        try expect.failure(error.GitFailed, by_git.run(io, &.{ "fetch", "-q", "origin" }));
         try testing.expect(std.meta.isError(relicFetch(gpa, io, by_git.dir, &env)));
     }
     // Trusted through the configuration, scoped to the server, or through
@@ -807,11 +808,11 @@ test "a proxy is gone through as git goes through it: the whole URL for http, CO
         const our_connects = try proxy.takeConnects(gpa);
         defer gpa.free(our_connects);
         try expectSameFetch(gpa, io, &by_git, &by_relic);
-        testing.expectEqual(case.through, theirs.len != 0) catch |err| {
+        expect.equal(case.through, theirs.len != 0) catch |err| {
             std.debug.print("proxy case {d}, git, {s}\n", .{ case_index, case.url });
             return err;
         };
-        testing.expectEqual(case.through, ours.len != 0) catch |err| {
+        expect.equal(case.through, ours.len != 0) catch |err| {
             std.debug.print("proxy case {d}, relic, {s}\n", .{ case_index, case.url });
             return err;
         };
@@ -823,12 +824,12 @@ test "a proxy is gone through as git goes through it: the whole URL for http, CO
         defer gpa.free(ours_lines);
         try testing.expectEqualStrings(theirs_lines, ours_lines);
         // A tunnel is asked for in curl's words, line for line.
-        try testing.expectEqual(case.through and case.url.ptr == secure.ptr, their_connects.len != 0);
+        try expect.equal(case.through and case.url.ptr == secure.ptr, their_connects.len != 0);
         try testing.expectEqualStrings(their_connects, our_connects);
         // And what goes through it is TLS from the first byte, git's and
         // relic's alike: no request in the clear inside the tunnel.
         const tunnels = try proxy.expectTlsInTunnels();
-        try testing.expectEqual(case.through and case.url.ptr == secure.ptr, tunnels != 0);
+        try expect.equal(case.through and case.url.ptr == secure.ptr, tunnels != 0);
     }
 }
 
@@ -861,7 +862,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
         outcome.deinit();
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
-        try testing.expectEqual(@as(usize, 0), seen.len);
+        try expect.equal(@as(usize, 0), seen.len);
     }
     // left to the configuration, it is gone through
     {
@@ -948,18 +949,18 @@ test "a proxy that asks is answered as curl answers for git: nothing first with 
                 } else |_| false;
             } else {
                 results[1] = if (relicFetch(gpa, io, r.dir, &env)) true else |err| blk: {
-                    try testing.expectEqual(error.ProxyAuthenticationFailed, err);
+                    try expect.equal(error.ProxyAuthenticationFailed, err);
                     break :blk false;
                 };
             }
             logs[who] = try proxy.takeAuth(gpa);
         }
         defer for (logs) |l| gpa.free(l);
-        testing.expectEqual(git_ok, results[0]) catch |err| {
+        expect.equal(git_ok, results[0]) catch |err| {
             std.debug.print("proxy auth git: {s} {?s} {s}\n{s}", .{ @tagName(case.scheme), case.method, url, logs[0] });
             return err;
         };
-        testing.expectEqual(case.ok, results[1]) catch |err| {
+        expect.equal(case.ok, results[1]) catch |err| {
             std.debug.print("proxy auth relic: {s} {?s} {s}\n", .{ @tagName(case.scheme), case.method, url });
             return err;
         };
@@ -1040,7 +1041,7 @@ test "a proxy's credentials come from its URL, or its user's from the helpers, a
                 } else |_| false;
             } else {
                 results[1] = if (relicFetch(gpa, io, r.dir, &env)) true else |err| blk: {
-                    try testing.expectEqual(error.ProxyAuthenticationFailed, err);
+                    try expect.equal(error.ProxyAuthenticationFailed, err);
                     break :blk false;
                 };
             }
@@ -1049,8 +1050,8 @@ test "a proxy's credentials come from its URL, or its user's from the helpers, a
         }
         const seen = try proxy.take(gpa);
         gpa.free(seen);
-        try testing.expectEqual(case.ok, results[0]);
-        try testing.expectEqual(case.ok, results[1]);
+        try expect.equal(case.ok, results[0]);
+        try expect.equal(case.ok, results[1]);
         if (case.ok) try expectSameFetch(gpa, io, &by_git, &by_relic);
         // The helper was asked for the proxy's password as git asks, and
         // told to store or erase it as git tells it.
@@ -1092,7 +1093,7 @@ test "an https server is fetched from unchecked when http.sslVerify says so, and
         var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
         outcome.deinit();
         try expectSameFetch(gpa, io, &by_git, &by_relic);
-        try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(@as(usize, 1), warnings.items.items.len);
         try testing.expectEqualStrings(if (through_env) "GIT_SSL_NO_VERIFY" else "http.sslverify", warnings.items.items[0].ssl_verify_disabled);
     }
 }
@@ -1150,7 +1151,7 @@ test "http.cookieFile's cookies are sent, its Set-Cookie lines among them, and h
     outcome.deinit();
     try expectSameFetch(gpa, io, &by_git, &by_relic);
     // The jar was written back: the warning kept for a failed write is given up.
-    try testing.expectEqual(@as(usize, 0), warnings.items.items.len);
+    try expect.equal(@as(usize, 0), warnings.items.items.len);
     const seen = try server.cookiesSeen(gpa);
     defer gpa.free(seen);
     // relic's requests carried the cookies git's did.
@@ -1199,7 +1200,7 @@ test "http.saveCookies to a file that cannot be written leaves it as curl leaves
         },
         else => {},
     };
-    try testing.expectEqual(@as(usize, 1), not_saved);
+    try expect.equal(@as(usize, 1), not_saved);
 }
 
 test "a 429 is answered as git answers it: http.maxRetries requests in all, Retry-After or http.retryAfter, neither past http.maxRetryTime" {
@@ -1261,16 +1262,16 @@ test "a 429 is answered as git answers it: http.maxRetries requests in all, Retr
             defer warnings.deinit();
             const opened = transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = repo.configuration(), .warnings = &warnings });
             if (case.fails) |f| {
-                try testing.expectError(f[1], opened);
+                try expect.failure(f[1], opened);
                 continue;
             }
             var session = try opened;
             session.deinit(io);
             if (case.waited) |seconds| {
-                try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
-                try testing.expectEqual(seconds, warnings.items.items[0].rate_limited.raw());
-            } else try testing.expectEqual(@as(usize, 0), warnings.items.items.len);
-            try testing.expectEqual(case.times, server.rate_limited);
+                try expect.equal(@as(usize, 1), warnings.items.items.len);
+                try expect.equal(seconds, warnings.items.items[0].rate_limited.raw());
+            } else try expect.equal(@as(usize, 0), warnings.items.items.len);
+            try expect.equal(case.times, server.rate_limited);
         }
     }
 }
@@ -1304,7 +1305,7 @@ test "a transfer slower than http.lowSpeedLimit for http.lowSpeedTime is given u
     try testing.expect(std.ascii.findIgnoreCase(outcome.stderr, "too slow") != null);
     var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
     defer repo.deinit(io);
-    try testing.expectError(error.ConnectionFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.ConnectionFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
 }
 
 test "http.version and http.sslVersion as git reads them: an unknown value warned of, SSL 2 and 3 refused, a pinned key nothing can match refused before a connection" {
@@ -1325,7 +1326,7 @@ test "http.version and http.sslVersion as git reads them: an unknown value warne
         // On http, the TLS version is not read.
         var session = try transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config, .warnings = &warnings });
         session.deinit(io);
-        try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(@as(usize, 1), warnings.items.items.len);
         try testing.expectEqualStrings("unknown value given to http.version: 'HTTP/3'", try warnings.items.items[0].message(warnings.arena.allocator()));
     }
     const refused = [_]struct { []const u8, anyerror }{
@@ -1336,13 +1337,13 @@ test "http.version and http.sslVersion as git reads them: an unknown value warne
     for (refused) |case| {
         var config = try config_mod.Config.parseText(gpa, case[0], .local);
         defer config.deinit();
-        try testing.expectError(case[1], transport.Session.open(gpa, io, "https://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
+        try expect.failure(case[1], transport.Session.open(gpa, io, "https://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config }));
     }
     var config = try config_mod.Config.parseText(gpa, "[http]\n\tsslVersion = tlsv1.5\n", .local);
     defer config.deinit();
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    try testing.expectError(error.ConnectionFailed, transport.Session.open(gpa, io, "https://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config, .warnings = &warnings }));
+    try expect.failure(error.ConnectionFailed, transport.Session.open(gpa, io, "https://127.0.0.1:1/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config, .warnings = &warnings }));
     try testing.expectEqualStrings("unsupported ssl version tlsv1.5: using default", try warnings.items.items[0].message(warnings.arena.allocator()));
 }
 
@@ -1420,7 +1421,7 @@ test "http.sslVersion=tlsv1.3 and http.pinnedPubkey hold the server as curl hold
             if (case.unverified) try r.setConfig(io, "http.sslVerify", "false") else try r.setConfig(io, "http.sslCAInfo", case.front.cert_path);
             try r.setConfig(io, case.key, case.value);
         }
-        if (case.fetched) try relicFetch(gpa, io, by_relic.dir, &env) else try testing.expectError(case.refused, relicFetch(gpa, io, by_relic.dir, &env));
+        if (case.fetched) try relicFetch(gpa, io, by_relic.dir, &env) else try expect.failure(case.refused, relicFetch(gpa, io, by_relic.dir, &env));
         if (!case.git) continue;
         const git_fetched = if (case.split and !split_at_each) !case.fetched else case.fetched;
         if (!git_fetched) {
@@ -1452,7 +1453,7 @@ test "an idle kept connection does not block another client" {
     {
         var response = try idle.send(io, .{ .url = first });
         defer response.deinit(io);
-        try testing.expectEqual(std.http.Status.found, response.status);
+        try expect.equal(std.http.Status.found, response.status);
         _ = try response.reader(io).discardRemaining();
     }
     // The first client's connection stays pooled while the second makes a
@@ -1462,12 +1463,12 @@ test "an idle kept connection does not block another client" {
     {
         var response = try active.send(io, .{ .url = second });
         defer response.deinit(io);
-        try testing.expectEqual(std.http.Status.found, response.status);
+        try expect.equal(std.http.Status.found, response.status);
         _ = try response.reader(io).discardRemaining();
     }
-    try testing.expectEqual(@as(u32, 1), idle.stats().idle);
-    try testing.expectEqual(@as(u64, 1), idle.stats().connections_opened);
-    try testing.expectEqual(@as(u64, 1), active.stats().connections_opened);
+    try expect.equal(@as(u32, 1), idle.stats().idle);
+    try expect.equal(@as(u64, 1), idle.stats().connections_opened);
+    try expect.equal(@as(u64, 1), active.stats().connections_opened);
     // Shutdown must also release handlers waiting on pooled connections.
     server.stop();
     stopped = true;
@@ -1512,7 +1513,7 @@ test "requests share one connection and a large upload-pack request is gzipped, 
         defer for (logs) |l| gpa.free(l);
         try testing.expectEqualStrings(logs[0], logs[1]);
         try testing.expect(std.mem.find(u8, logs[1], " gzip") != null);
-        try testing.expectEqual(connections[0], connections[1]);
+        try expect.equal(connections[0], connections[1]);
     }
 }
 
@@ -1718,7 +1719,7 @@ test "a fetch cancelled while its ssh never answers stops and reaps the ssh" {
     defer cancel.cancel(testing.io);
     state.canceled.waitTimeout(testing.io, watchdog) catch @panic("ssh cancellation watchdog expired");
     cancel.await(testing.io);
-    try testing.expectEqual(error.Canceled, state.failure.?);
+    try expect.equal(error.Canceled, state.failure.?);
     try testing.expect(state.read_canceled);
     try testing.expect(state.reaped);
 }
@@ -1766,7 +1767,7 @@ fn socksHttpsFetch(gpa: Allocator, io: Io, root: *testing.TmpDir, proxy: *testre
     try expectSameFetch(gpa, io, &by_git, &by_relic);
     try testing.expect(std.mem.find(u8, theirs, socksKind(scheme)) != null);
     try testing.expect(std.mem.find(u8, ours, socksKind(scheme)) != null);
-    try testing.expectEqual(tunnels + 2, proxy.tunnelCounts().tls);
+    try expect.equal(tunnels + 2, proxy.tunnelCounts().tls);
 }
 
 test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetch TLS to the origin inside it" {
@@ -1874,7 +1875,7 @@ test "a SOCKS proxy's refusals reach a fetch by name: credentials refused, comma
             if (std.mem.eql(u8, scheme, "socks4a") and std.mem.eql(u8, userinfo, "ada:wrong@")) continue;
             const text = try proxy.url(gpa, scheme, userinfo);
             defer gpa.free(text);
-            try testing.expectError(error.ProxyAuthenticationFailed, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .proxy = .{ .url = text } }));
+            try expect.failure(error.ProxyAuthenticationFailed, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .proxy = .{ .url = text } }));
         }
     }
     // RFC 1928's reply codes, 1 to 8.
@@ -1884,7 +1885,7 @@ test "a SOCKS proxy's refusals reach a fetch by name: credentials refused, comma
         defer proxy.stop();
         const text = try proxy.url(gpa, "socks5h", "");
         defer gpa.free(text);
-        try testing.expectError(expected, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .proxy = .{ .url = text } }));
+        try expect.failure(expected, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .proxy = .{ .url = text } }));
     }
 }
 
@@ -1922,12 +1923,12 @@ test "a fetch that prunes and a push that deletes leave no log of the gone remot
         defer repo.deinit(io);
         var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .prune = true });
         defer fetched.deinit();
-        try testing.expectEqual(@as(usize, 1), fetched.pruned.len);
+        try expect.equal(@as(usize, 1), fetched.pruned.len);
         try testing.expect(!try gitHasLog(io, &work, "refs/remotes/origin/gone"));
 
         var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .refspecs = &.{":refs/heads/feature"} });
         defer pushed.deinit();
-        try testing.expectEqual(push_mod.RefResult.Status.ok, pushed.refs[0].status);
+        try expect.equal(push_mod.RefResult.Status.ok, pushed.refs[0].status);
         try testing.expect(!try gitHasLog(io, &work, "refs/remotes/origin/feature"));
         try testing.expect(try gitHasLog(io, &work, "refs/remotes/origin/main"));
     }
@@ -2181,7 +2182,7 @@ test "server options go with each v2 request as git sends them, from the remote'
     try testing.expect(std.mem.find(u8, said, "server options require protocol version 2 or later") != null);
     var repo = try repo_mod.Repository.open(gpa, io, twin.dir, .{});
     defer repo.deinit(io);
-    try testing.expectError(error.ServerOptionsNeedV2, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = &.{"any"} }));
+    try expect.failure(error.ServerOptionsNeedV2, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = &.{"any"} }));
 }
 
 /// The haves git's upload-pack heard, and where each round ended, as its
@@ -2672,7 +2673,7 @@ fn expectSubmoduleFetches(cases: []const SubmoduleFetch) !void {
         defer went.deinit(gpa);
         for (outcome.submodules) |s| try went.append(gpa, s.path);
         byte_order.bytes([]const u8, went.items);
-        try testing.expectEqual(case.went.len, went.items.len);
+        try expect.equal(case.went.len, went.items.len);
         for (case.went, went.items) |want, got| try testing.expectEqualStrings(want, got);
         try expectSameSubmoduleFetch(gpa, io, &world);
     }
@@ -2801,8 +2802,8 @@ fn expectRecursiveClones(cases: []const RecursiveClone) !void {
         if (case.lender) options.reference = &references;
         const made = clone_mod.clone(gpa, io, super_url, dir, options);
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(err, made);
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(err, made);
             continue;
         }
         gpa.free(try by_git);
@@ -2953,9 +2954,9 @@ test "a clone with --recurse-submodules runs post-checkout in the superproject a
             .hook_failure = &failure,
         });
         if (status != 0) {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(error.HookRejected, made);
-            try testing.expectEqual(@as(?u32, status), failure.status());
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(error.HookRejected, made);
+            try expect.equal(@as(?u32, status), failure.status());
         } else {
             gpa.free(try by_git);
             var repo = try made;
@@ -2977,7 +2978,7 @@ test "a clone with --recurse-submodules runs post-checkout in the superproject a
                 std.debug.print("status {d}: {s}post-checkout.log\n", .{ status, at });
                 return err;
             };
-            try testing.expectEqual(status != 0 and at.len != 0, std.mem.eql(u8, said[1], "(none)"));
+            try expect.equal(status != 0 and at.len != 0, std.mem.eql(u8, said[1], "(none)"));
         }
     }
 }
@@ -3056,8 +3057,8 @@ fn expectRemoteUpdates(cases: []const RemoteUpdate) !void {
             .refusal = &refusal,
         });
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(err, updated);
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(err, updated);
             try testing.expectEqualStrings("vendor/inner", refusal.path());
             try testing.expectEqualStrings(case.setting, refusal.setting());
             continue;
@@ -3117,31 +3118,31 @@ test "submodules cloned several at once: one whose clone fails twice is named an
 
     // git dies on the setting before it clones anything.
     try world.git(gpa, io, "by-relic", &.{ "config", "submodule.fetchJobs", "-1" });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git_dir, &env, &.{ "-c", "submodule.fetchJobs=-1", "submodule", "update", "-q" }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git_dir, &env, &.{ "-c", "submodule.fetchJobs=-1", "submodule", "update", "-q" }, "", false));
     {
         var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
-        try testing.expectError(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport() }));
+        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport() }));
     }
     try world.git(gpa, io, "by-relic", &.{ "config", "--unset", "submodule.fetchJobs" });
 
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git_dir, &env, &.{ "submodule", "update", "-q", "--jobs", "2" }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git_dir, &env, &.{ "submodule", "update", "-q", "--jobs", "2" }, "", false));
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
     var refusal: submodule.Refusal = .{};
-    try testing.expectError(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal }));
+    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal }));
     try testing.expectEqualStrings("vendor/inner", refusal.path());
     try testing.expectEqualStrings(missing, refusal.setting());
     var kept = t.take(io);
     defer kept.auth_failure.deinit();
     try testing.expect(kept.failure != null);
-    try testing.expectEqual(@as(u32, 1), kept.clones);
+    try expect.equal(@as(u32, 1), kept.clones);
     // `lib` cloned and connected, and checked out by neither.
     for ([_]Io.Dir{ by_git_dir, dir }) |d| {
         try d.access(io, "lib/.git", .{});
-        try testing.expectError(error.FileNotFound, d.access(io, "lib/README", .{}));
-        try testing.expectError(error.FileNotFound, d.access(io, "vendor/inner/.git", .{}));
-        try testing.expectError(error.FileNotFound, d.access(io, ".git/modules/vendor/inner/HEAD", .{}));
+        try expect.failure(error.FileNotFound, d.access(io, "lib/README", .{}));
+        try expect.failure(error.FileNotFound, d.access(io, "vendor/inner/.git", .{}));
+        try expect.failure(error.FileNotFound, d.access(io, ".git/modules/vendor/inner/HEAD", .{}));
     }
 }
 
@@ -3183,23 +3184,23 @@ test "a submodule whose clone fails is cloned again after the others, as git's u
             kept.auth_failure.deinit();
         }
         // git's "Failed to clone 'lib'. Retry scheduled", either way.
-        try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(@as(usize, 1), warnings.items.items.len);
         try testing.expectEqualStrings("lib", warnings.items.items[0].submodule_clone_retried);
         if (failures == 2) {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(error.TransportFailed, updated);
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(error.TransportFailed, updated);
             try testing.expectEqualStrings("lib", refusal.path());
             // `vendor/inner` cloned, and nothing checked out by either.
             for ([_]Io.Dir{ by_git_dir, dir }) |d| {
                 try d.access(io, "vendor/inner/.git", .{});
-                try testing.expectError(error.FileNotFound, d.access(io, "vendor/inner/README", .{}));
-                try testing.expectError(error.FileNotFound, d.access(io, "lib/README", .{}));
+                try expect.failure(error.FileNotFound, d.access(io, "vendor/inner/README", .{}));
+                try expect.failure(error.FileNotFound, d.access(io, "lib/README", .{}));
             }
             continue;
         }
         gpa.free(try by_git);
         const outcome = try updated;
-        try testing.expectEqual(@as(u32, 2), outcome.cloned);
+        try expect.equal(@as(u32, 2), outcome.cloned);
         try expectSameRecursiveClone(gpa, io, &world);
     };
 }
@@ -3234,7 +3235,7 @@ test "an update goes on past submodules whose checkout git refuses and fails at 
     var by_git = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(by_git_dir) }, .stderr = .capture }, .{});
     defer by_git.deinit(gpa);
     // git's own exit status, and the submodules it names, in its order.
-    try testing.expectEqual(program.Term{ .exited = 1 }, by_git.term);
+    try expect.equal(program.Term{ .exited = 1 }, by_git.term);
     var named: std.ArrayList([]const u8) = .empty;
     defer named.deinit(gpa);
     var lines = std.mem.splitScalar(u8, by_git.stderr, '\n');
@@ -3254,14 +3255,14 @@ test "an update goes on past submodules whose checkout git refuses and fails at 
     var failed: submodule.Failed = .init(gpa);
     defer failed.deinit();
     var refusal: submodule.Refusal = .{};
-    try testing.expectError(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal }));
     try testing.expectEqualStrings("lib/inner", refusal.path());
-    try testing.expectEqual(named.items.len, failed.items.items.len);
+    try expect.equal(named.items.len, failed.items.items.len);
     for (named.items, failed.items.items) |path, failure| {
         try testing.expectEqualStrings(path, failure.refusal.path());
-        try testing.expectEqual(error.LocalModifications, failure.err);
+        try expect.equal(error.LocalModifications, failure.err);
     }
-    try testing.expectEqual(@as(usize, 2), named.items.len);
+    try expect.equal(@as(usize, 2), named.items.len);
     // lib moved on in both, and each inner left as its change left it.
     try expectSameRecursiveClone(gpa, io, &world);
 }
@@ -3329,8 +3330,8 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
             .submodule_transport = t.transport(),
         });
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(err, pulled);
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(err, pulled);
             continue;
         }
         gpa.free(by_git catch |err| {
@@ -3339,7 +3340,7 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
         });
         var outcome = try pulled;
         defer outcome.deinit();
-        try testing.expectEqual(case.updates, outcome.submodules != null);
+        try expect.equal(case.updates, outcome.submodules != null);
         try expectSameRecursiveClone(gpa, io, &world);
         // Each submodule's last `HEAD` log line: the pull's words, as git
         // hands them to its update's checkout.
@@ -3440,9 +3441,9 @@ fn expectSubmodulePushes(cases: []const SubmodulePush) !void {
         options.warnings = &warnings;
         const pushed = push_mod.push(gpa, io, &repo, "origin", options);
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, by_git);
-            try testing.expectError(err, pushed);
-            try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+            try expect.failure(error.GitFailed, by_git);
+            try expect.failure(err, pushed);
+            try expect.equal(@as(usize, 1), warnings.items.items.len);
         } else {
             gpa.free(try by_git);
             var outcome = try pushed;
@@ -3518,7 +3519,7 @@ test "a push to a remote group pushes each of its remotes in turn, as git 2.55's
     defer git_clone.close(io);
     const out = try testremote.gitInputEnv(gpa, io, git_clone, &env, &.{ "push", "-q", "both", "main" }, "", true);
     gpa.free(out);
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, git_clone, &env, &.{ "push", "-q", "--atomic", "both", "main" }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, git_clone, &env, &.{ "push", "-q", "--atomic", "both", "main" }, "", false));
 
     var relic_clone = try root.dir.openDir(io, "relic", .{});
     defer relic_clone.close(io);
@@ -3527,11 +3528,11 @@ test "a push to a remote group pushes each of its remotes in turn, as git 2.55's
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const names = try push_mod.remotesToPush(arena_state.allocator(), repo.configuration(), "both");
-    try testing.expectEqual(@as(usize, 3), names.len);
+    try expect.equal(@as(usize, 3), names.len);
     var many = try push_mod.pushMany(gpa, io, &repo, names, .{ .who = test_who, .refspecs = &.{"main"}, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
     defer many.deinit();
     try testing.expect(!many.anyFailed());
-    try testing.expectError(error.AtomicAcrossRemotes, push_mod.pushMany(gpa, io, &repo, names, .{ .means = testnet.means(null), .who = test_who, .refspecs = &.{"main"}, .atomic = true }));
+    try expect.failure(error.AtomicAcrossRemotes, push_mod.pushMany(gpa, io, &repo, names, .{ .means = testnet.means(null), .who = test_who, .refspecs = &.{"main"}, .atomic = true }));
     for ([_][]const u8{ "a", "b" }) |name| {
         var listed: [2][]u8 = undefined;
         for ([_][]const u8{ "git", "relic" }, &listed) |who, *l| {
@@ -3581,7 +3582,7 @@ test "a cancel that lands in one of several remotes' fetches is returned, and th
         defer many.deinit();
         try testing.expect(faults.fired().len != 0);
         return error.CancelLost;
-    } else |err| try testing.expectEqual(error.Canceled, err);
+    } else |err| try expect.equal(error.Canceled, err);
     const fetched = try into.run(io, &.{ "for-each-ref", "refs/remotes/b/" });
     defer gpa.free(fetched);
     try testing.expectEqualStrings("", fetched);
@@ -3598,5 +3599,5 @@ test "the input seam: a read past its limit fails, and one within it is the file
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big", .data = big });
-    try std.testing.expectError(error.StreamTooLong, input.file(std.testing.io, tmp.dir, "big", std.testing.allocator, .test_record));
+    try expect.failure(error.StreamTooLong, input.file(std.testing.io, tmp.dir, "big", std.testing.allocator, .test_record));
 }

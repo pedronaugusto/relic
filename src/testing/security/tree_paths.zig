@@ -9,6 +9,7 @@
 //! name that climbs out of it reaches a victim the test owns.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -115,7 +116,7 @@ test "a tree path git's verify_path refuses is refused before reset --hard delet
         const tree = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        std.testing.expectError(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard })) catch |err| {
+        expect.failure(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard })) catch |err| {
             std.debug.print("reset --hard to a tree holding '{s}'\n", .{name});
             return err;
         };
@@ -169,7 +170,7 @@ test "an index refuses a tree path git's verify_path refuses, as git's add_index
         const tree = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        std.testing.expectError(error.UnsafePath, worktree.resetIndex(gpa, io, &index, repo.objectDatabase(), tree)) catch |err| {
+        expect.failure(error.UnsafePath, worktree.resetIndex(gpa, io, &index, repo.objectDatabase(), tree)) catch |err| {
             std.debug.print("an index reset to a tree holding '{s}'\n", .{name});
             return err;
         };

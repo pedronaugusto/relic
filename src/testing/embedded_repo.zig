@@ -8,6 +8,7 @@
 //! has files under is walked like any other, `.git` or not.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -233,7 +234,7 @@ test "addAll stages a repository inside the working tree as the gitlink git add 
     var rules = try repo.worktreeRules();
     rules.ignore = &ignore_rules;
     const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
-    try testing.expectEqual(@as(u32, 1), outcome.nested_repositories);
+    try expect.equal(@as(u32, 1), outcome.nested_repositories);
     const ours_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     try index.write(io, repo.gitDirectory(), "index", .{});
     const ours = try git.run(io, &.{ "ls-files", "-s" });
@@ -265,12 +266,12 @@ test "a repository inside the working tree with no commit stops addAll, as it st
     var index = try repo.openIndex(io);
     defer index.deinit();
     var refusal: worktree.Refusal = .{};
-    try testing.expectError(error.NoCommitCheckedOut, worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
+    try expect.failure(error.NoCommitCheckedOut, worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
         .rules = try repo.worktreeRules(),
         .refusal = &refusal,
     }));
     try testing.expectEqualStrings("empty", refusal.path());
 
     git.report_failures = false;
-    try testing.expectError(error.GitFailed, git.exec(io, &.{ "add", "-A" }));
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "add", "-A" }));
 }

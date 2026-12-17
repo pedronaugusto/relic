@@ -28,6 +28,7 @@ const Self = @This();
 const retention = @import("keep.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Bytes = aegis.units.Bytes(u64);
 const shakedown = @import("shakedown");
@@ -1977,11 +1978,11 @@ test "a pack git wrote is received, and its index is byte for byte the one git w
         var in: Io.Reader = .fixed(pack_bytes);
         const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = threads });
         try testing.expect(result.deltas > 0);
-        try testing.expectEqual(@as(u32, 0), result.appended);
+        try expect.equal(@as(u32, 0), result.appended);
 
         const received = try pack_dir.readFileAlloc(io, idx_name, gpa, .unlimited);
         defer gpa.free(received);
-        try testing.expectEqualSlices(u8, idx_bytes, received);
+        try expect.equalSlices(u8, idx_bytes, received);
 
         // git reads it: the pack verifies, and with the history's refs in
         // place a strict fsck finds everything connected and well formed.
@@ -2030,10 +2031,10 @@ test "a pack git wrote is received, and its index is byte for byte the one git w
                 const counted = tasks.io();
                 const result = try receive(gpa, counted, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = threads });
                 // The caller resolves too, and there are only four roots.
-                try tasks.state.expect(0, @min(threads, 4) - 1);
-                try testing.expectEqual(@as(u32, 8), result.objects);
-                try testing.expectEqual(@as(u32, 4), result.deltas);
-                try testing.expectEqual(@as(u32, 0), result.appended);
+                try tasks.state.expectSettled(0, @min(threads, 4) - 1);
+                try expect.equal(@as(u32, 8), result.objects);
+                try expect.equal(@as(u32, 4), result.deltas);
+                try expect.equal(@as(u32, 0), result.appended);
                 const base = try onlyPack(gpa, io, pack_dir);
                 defer gpa.free(base);
                 const idx_name = try gpa.print("{s}.idx", .{base});
@@ -2042,7 +2043,7 @@ test "a pack git wrote is received, and its index is byte for byte the one git w
                 if (serial_index) |want| {
                     defer gpa.free(index);
                     try testing.expectEqualDeep(serial_result, result);
-                    try testing.expectEqualSlices(u8, want, index);
+                    try expect.equalSlices(u8, want, index);
                 } else {
                     serial_index = index;
                     serial_result = result;
@@ -2087,12 +2088,12 @@ test "a thin pack is completed from the database, and git indexes the result ide
     // Refused whole when completing it is not allowed, and nothing is left.
     var diagnostic: Diagnostic = .{};
     var refused_in: Io.Reader = .fixed(thin);
-    try testing.expectError(error.DeltaBaseMissing, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &refused_in }, .{
+    try expect.failure(error.DeltaBaseMissing, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &refused_in }, .{
         .fix_thin = false,
         .diagnostic = &diagnostic,
     }));
     try testing.expect(diagnostic.oid != null);
-    try testing.expectEqual(packs_before, try countEntries(io, pack_dir));
+    try expect.equal(packs_before, try countEntries(io, pack_dir));
 
     var thin_in: Io.Reader = .fixed(thin);
     const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &thin_in }, .{});
@@ -2108,7 +2109,7 @@ test "a thin pack is completed from the database, and git indexes the result ide
     defer gpa.free(ours);
     const theirs = try target.readFile(io, "check.idx");
     defer gpa.free(theirs);
-    try testing.expectEqualSlices(u8, theirs, ours);
+    try expect.equalSlices(u8, theirs, ours);
     // And the reverse index beside it, as git's index-pack writes it.
     const rev_path = try gpa.print("objects/pack/pack-{s}.rev", .{result.name.?.hex(&hex)});
     defer gpa.free(rev_path);
@@ -2116,7 +2117,7 @@ test "a thin pack is completed from the database, and git indexes the result ide
     defer gpa.free(our_rev);
     const their_rev = try target.readFile(io, "check.rev");
     defer gpa.free(their_rev);
-    try testing.expectEqualSlices(u8, their_rev, our_rev);
+    try expect.equalSlices(u8, their_rev, our_rev);
     try target.exec(io, &.{ "verify-pack", idx_path });
     try target.exec(io, &.{ "update-ref", "refs/heads/main", new });
     try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
@@ -2146,15 +2147,15 @@ test "a malformed tree is refused by name, and nothing is kept" {
     defer gpa.free(bytes);
     var diagnostic: Diagnostic = .{};
     var in: Io.Reader = .fixed(bytes);
-    try testing.expectError(error.MalformedTree, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
-    try testing.expectEqual(fsck.Problem.tree_not_sorted, diagnostic.problem.?);
+    try expect.failure(error.MalformedTree, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+    try expect.equal(fsck.Problem.tree_not_sorted, diagnostic.problem.?);
     try testing.expect(diagnostic.oid.?.eql(hash.Hasher.object(.sha1, "tree", tree.items)));
-    try testing.expectEqual(@as(usize, 0), try countEntries(io, pack_dir));
+    try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
 
     // Asked not to check, the same pack is kept.
     var unchecked: Io.Reader = .fixed(bytes);
     const kept = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &unchecked }, .{ .fsck = null });
-    try testing.expectEqual(@as(u32, 2), kept.objects);
+    try expect.equal(@as(u32, 2), kept.objects);
 }
 
 test "a pack is refused where git's index-pack --fsck-objects refuses it, at the levels it is given" {
@@ -2255,10 +2256,10 @@ test "a pack is refused where git's index-pack --fsck-objects refuses it, at the
             return error.TestUnexpectedResult;
         }
         if (case.problem) |problem| {
-            try testing.expectEqual(problem, diagnostic.problem.?);
+            try expect.equal(problem, diagnostic.problem.?);
             try testing.expect(std.mem.find(u8, said.stderr, problem.id()) != null);
         }
-        if (refused) try testing.expectEqual(@as(usize, 0), try countEntries(io, pack_dir));
+        if (refused) try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
     }
 }
 
@@ -2281,13 +2282,13 @@ test "a .gitmodules a tree names and nobody has is refused unless promised" {
     const strict: fsck.Rules = .{ .strict = true };
     var diagnostic: Diagnostic = .{};
     var in: Io.Reader = .fixed(bytes);
-    try testing.expectError(error.MalformedBlob, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &strict, .diagnostic = &diagnostic }));
-    try testing.expectEqual(fsck.Problem.gitmodules_missing, diagnostic.problem.?);
+    try expect.failure(error.MalformedBlob, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &strict, .diagnostic = &diagnostic }));
+    try expect.equal(fsck.Problem.gitmodules_missing, diagnostic.problem.?);
     var promised: Io.Reader = .fixed(bytes);
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
     _ = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &promised }, .{ .fsck = &strict, .promised = true, .warnings = &warnings });
-    try testing.expectEqual(@as(usize, 0), warnings.items.items.len);
+    try expect.equal(@as(usize, 0), warnings.items.items.len);
 }
 
 test "a damaged stream is a named error and leaves nothing behind" {
@@ -2328,13 +2329,13 @@ test "a damaged stream is a named error and leaves nothing behind" {
     };
     for (cases) |case| {
         var in: Io.Reader = .fixed(case.bytes);
-        try testing.expectError(case.err, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{}));
-        try testing.expectEqual(@as(usize, 0), try countEntries(io, pack_dir));
+        try expect.failure(case.err, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{}));
+        try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
     }
 
     var in: Io.Reader = .fixed(good);
     const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{});
-    try testing.expectEqual(@as(u32, 2), result.objects);
+    try expect.equal(@as(u32, 2), result.objects);
     const found = try repo.read(io, hash.Hasher.object(.sha1, "blob", "basemore\n"));
     defer repo.allocator().free(found.bytes);
     try testing.expectEqualStrings("basemore\n", found.bytes);
@@ -2431,19 +2432,19 @@ fn receiveChain(chain: usize, seed: u8) !usize {
     var in: Io.Reader = .fixed(bytes);
     var peak: Peak = .{ .child = gpa };
     const result = try receive(peak.allocator(), io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .delta_base_cache_limit = .literal("100KiB"), .threads = 1 });
-    try testing.expectEqual(@as(u32, @intCast(chain + 2)), result.objects);
+    try expect.equal(@as(u32, @intCast(chain + 2)), result.objects);
     const expected = try gpa.alloc(u8, base_len + chain + "side".len);
     defer gpa.free(expected);
     @memcpy(expected[0..base_len], base);
     @memset(expected[base_len..][0..chain], 'x');
     const last = try repo.read(io, hash.Hasher.object(.sha1, "blob", expected[0 .. base_len + chain]));
     defer gpa.free(last.bytes);
-    try testing.expectEqualSlices(u8, expected[0 .. base_len + chain], last.bytes);
+    try expect.equalSlices(u8, expected[0 .. base_len + chain], last.bytes);
     @memcpy(expected[base_len + 1 ..][0.."side".len], "side");
     const branched = expected[0 .. base_len + 1 + "side".len];
     const found = try repo.read(io, hash.Hasher.object(.sha1, "blob", branched));
     defer repo.allocator().free(found.bytes);
-    try testing.expectEqualSlices(u8, branched, found.bytes);
+    try expect.equalSlices(u8, branched, found.bytes);
     return peak.most;
 }
 
@@ -2486,9 +2487,9 @@ test "an object the database holds under the same name with other bytes is refus
         defer gpa.free(bytes);
         var diagnostic: Diagnostic = .{};
         var in: Io.Reader = .fixed(bytes);
-        try testing.expectError(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
         try testing.expect(diagnostic.oid.?.eql(oid));
-        try testing.expectEqual(@as(usize, 0), try countEntries(io, pack_dir));
+        try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
     }
 
     // The same bytes under the same name are no collision.
@@ -2677,19 +2678,19 @@ test "a receive canceled while it resolves stops every resolving task, even one 
         return error.TestUnexpectedResult;
     }
     const started = Io.Clock.awake.now(io);
-    try testing.expectError(error.Canceled, future.cancel(io));
+    try expect.failure(error.Canceled, future.cancel(io));
     // The task that waited was canceled too, rather than left to its wait.
     if (s.beside_canceled.load(.acquire) == .unset) {
         const waited = started.durationTo(Io.Clock.awake.now(io));
         std.debug.print("the task waiting in a read was left to its wait: the cancel took {d} ms\n", .{waited.toMilliseconds()});
         return error.TestUnexpectedResult;
     }
-    try testing.expectEqual(@as(usize, 0), try countEntries(io, pack_dir));
+    try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
 
     // Unarmed, the same stream is received whole.
     var in: Io.Reader = .fixed(bytes);
     const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = 3 });
-    try testing.expectEqual(@as(u32, 3 * pairs), result.objects);
+    try expect.equal(@as(u32, 3 * pairs), result.objects);
 }
 
 test "fuzz: any stream is a pack or a named error, and a kept pack verifies" {
@@ -2852,7 +2853,7 @@ test "a thin pack canceled as a task while its bases are read from the database 
                 // The points before the bases are looked for: those of a
                 // receive not allowed to complete the pack.
                 var refused = cancel.counted(io);
-                try testing.expectError(error.DeltaBaseMissing, into(refused.io(), c, threads, false));
+                try expect.failure(error.DeltaBaseMissing, into(refused.io(), c, threads, false));
                 const before = cancel.points(&refused);
                 var counter = cancel.counted(io);
                 const objects, const appended = try into(counter.io(), c, threads, true);
@@ -2861,11 +2862,11 @@ test "a thin pack canceled as a task while its bases are read from the database 
                 // object kept checked against the database.
                 try testing.expect(appended > 0);
                 try testing.expect(cancel.points(&counter) - before >= 2 * appended + objects);
-                try testing.expectEqual(packs, try c.packFiles(io));
+                try expect.equal(packs, try c.packFiles(io));
                 // Canceled among the bases: `error.Canceled`, and nothing
                 // left of the pack.
                 try cancel.expectCanceled(io, before + appended / 2, 0, into, .{ c, threads, true });
-                try testing.expectEqual(packs, try c.packFiles(io));
+                try expect.equal(packs, try c.packFiles(io));
             }
         }
 
@@ -2976,10 +2977,10 @@ test "a pack received as a task and canceled, reading its stream or resolving it
                 // `error.Canceled`, and the temporary pack gone.
                 for ([_]u64{ objects / 2, objects + (points - objects) / 2 }, [_]bool{ false, true }) |at, whole| {
                     try cancel.expectCanceled(io, at, if (threads == 1) 0 else points, into, .{ gpa, target.dir, c.pack_bytes, threads, &read });
-                    try testing.expectEqual(whole, read == c.pack_bytes.len);
+                    try expect.equal(whole, read == c.pack_bytes.len);
                     var emptied = try target.dir.openDir(io, "objects/pack", .{ .iterate = true });
                     defer emptied.close(io);
-                    try testing.expectEqual(@as(usize, 0), try countEntries(io, emptied));
+                    try expect.equal(@as(usize, 0), try countEntries(io, emptied));
                 }
             }
         }

@@ -5,6 +5,7 @@
 //! fetch, clone and push opens its remote through.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 
 const transport = @import("../../transport/transport.zig");
 const config_mod = @import("../../config/config.zig");
@@ -34,16 +35,16 @@ test "git 2.37.0 transfer.credentialsInUrl, t5551-http-fetch-smart 'clone warns 
 
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    try std.testing.expectError(error.ProgramsNotGranted, open(gpa, with_password, "allow", &warnings));
-    try std.testing.expectEqual(@as(usize, 0), warnings.items.items.len);
+    try expect.failure(error.ProgramsNotGranted, open(gpa, with_password, "allow", &warnings));
+    try expect.equal(@as(usize, 0), warnings.items.items.len);
 
-    try std.testing.expectError(error.ProgramsNotGranted, open(gpa, with_password, "warn", &warnings));
-    try std.testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+    try expect.failure(error.ProgramsNotGranted, open(gpa, with_password, "warn", &warnings));
+    try expect.equal(@as(usize, 1), warnings.items.items.len);
     const text = try warnings.items.items[0].message(warnings.arena.allocator());
     try std.testing.expectEqualStrings("URL 'ssh://user:<redacted>@example.com/r.git' uses plaintext credentials", text);
 
     for ([_][]const u8{ with_password, blank_password }) |url| {
-        try std.testing.expectError(error.CredentialsInUrl, open(gpa, url, "die", &warnings));
+        try expect.failure(error.CredentialsInUrl, open(gpa, url, "die", &warnings));
     }
 }
 
@@ -52,8 +53,8 @@ test "git 2.37.0 transfer.credentialsInUrl, t5551-http-fetch-smart 'clone does n
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
     for ([_][]const u8{ "ssh://user@example.com:2222/r.git", "ssh://example.com/r.git" }) |url| {
-        try std.testing.expectError(error.ProgramsNotGranted, open(gpa, url, "die", &warnings));
-        try std.testing.expectError(error.ProgramsNotGranted, open(gpa, url, "warn", &warnings));
+        try expect.failure(error.ProgramsNotGranted, open(gpa, url, "die", &warnings));
+        try expect.failure(error.ProgramsNotGranted, open(gpa, url, "warn", &warnings));
     }
-    try std.testing.expectEqual(@as(usize, 0), warnings.items.items.len);
+    try expect.equal(@as(usize, 0), warnings.items.items.len);
 }

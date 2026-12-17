@@ -1,5 +1,6 @@
 //! Received-pack retention through reference publication, against Git collection.
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const seam = @import("airlock.testing");
 
@@ -59,7 +60,7 @@ test "received pack survives prune before references are published" {
                 var failed = repo.refStore().begin(gpa);
                 defer failed.deinit(io);
                 try failed.update("refs/heads/failed", .{ .direct = oid }, .{ .matches = oid });
-                try testing.expectError(error.ExpectedValueMismatch, failed.commit(io, null));
+                try expect.failure(error.ExpectedValueMismatch, failed.commit(io, null));
                 try dir.access(io, marker, .{});
             }
             var tx = repo.refStore().begin(gpa);
@@ -81,7 +82,7 @@ test "received pack survives prune before references are published" {
             try tx.commit(io, null);
             received.deinit(io);
             released = true;
-            try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
+            try expect.failure(error.FileNotFound, dir.access(io, marker, .{}));
             try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
         }
     }
@@ -124,14 +125,14 @@ test "received pack retention and rollback survive a ref commit fault" {
             try tx.prepare(fault_io);
             // A fault Windows' replace-retry does not absorb.
             fault.setPlan(&.{seam.fail(rename_call, 1, no_space)});
-            try testing.expectError(error.NoSpaceLeft, tx.commit(fault_io, null));
-            try testing.expectEqual(@as(usize, 1), firedCount(fault));
+            try expect.failure(error.NoSpaceLeft, tx.commit(fault_io, null));
+            try expect.equal(@as(usize, 1), firedCount(fault));
             try target.dir.access(io, marker, .{});
         }
         try testing.expect((try repo.refStore().readOid(gpa, io, "refs/heads/faulted")) == null);
         received.deinit(fault_io);
         released = true;
-        try testing.expectError(error.FileNotFound, target.dir.access(io, marker, .{}));
+        try expect.failure(error.FileNotFound, target.dir.access(io, marker, .{}));
         try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
     }
 }
@@ -189,8 +190,8 @@ test "canceled publication releases ref locks before its received pack keep" {
         try target.exec(io, &.{ "repack", "-ad" });
         try target.exec(io, &.{ "prune", "--expire=now" });
         try target.exec(io, &.{ "cat-file", "-e", head });
-        try testing.expectError(error.Canceled, publication.cancel(io));
-        try testing.expectError(error.FileNotFound, target.dir.access(io, marker, .{}));
+        try expect.failure(error.Canceled, publication.cancel(io));
+        try expect.failure(error.FileNotFound, target.dir.access(io, marker, .{}));
         var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
         defer repo.deinit(io);
         try testing.expect((try repo.refStore().readOid(gpa, io, "refs/heads/canceled")) == null);
@@ -247,7 +248,7 @@ test "local receive owns a keep token with default receive options" {
             try tx.commit(io, null);
             fetched.deinit(io);
             released = true;
-            try testing.expectError(error.FileNotFound, pack_dir.access(io, marker, .{}));
+            try expect.failure(error.FileNotFound, pack_dir.access(io, marker, .{}));
             try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
         }
     }

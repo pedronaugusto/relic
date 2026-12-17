@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("expect.zig");
 const relic = @import("../relic.zig");
 
 test "a loose object's Adler checksum is verified before returning content" {
@@ -26,12 +27,12 @@ test "a loose object's Adler checksum is verified before returning content" {
         if (db.read(io, oid)) |found| {
             gpa.free(found.bytes);
         } else |err| {
-            try std.testing.expectEqual(error.CorruptLooseObject, err);
+            try expect.equal(error.CorruptLooseObject, err);
             refused = true;
         }
         try std.testing.expect(refused);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
-        try std.testing.expectError(error.CorruptLooseObject, db.readInto(io, oid, &out));
+        try expect.failure(error.CorruptLooseObject, db.readInto(io, oid, &out));
     }
 }

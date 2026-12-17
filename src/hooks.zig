@@ -31,6 +31,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -1198,7 +1199,7 @@ test "a hook runs from the top of the working tree with git's arguments, and not
     defer opened.config.deinit();
     defer opened.runner.deinit();
     const ran = try opened.runner.postMerge(io, .{ .squash = true });
-    try testing.expectEqual(@as(u32, 1), ran.count);
+    try expect.equal(@as(u32, 1), ran.count);
     try testing.expect(ran.succeeded());
     try testing.expectEqualStrings(
         "args=1 1\ntop\ndir=unset index=unset prefix= kept=kept\nto-stderr\n",
@@ -1222,7 +1223,7 @@ test "a hook that is not executable is passed over and said to be" {
     defer opened.config.deinit();
     defer opened.runner.deinit();
     const ran = try opened.runner.preRebase(io, "main", null);
-    try testing.expectEqual(@as(u32, 0), ran.count);
+    try expect.equal(@as(u32, 0), ran.count);
     try testing.expect(ran.passed_over);
     try testing.expect(!opened.runner.exists(io, "pre-rebase"));
 }
@@ -1240,9 +1241,9 @@ test "a blocking hook that fails is a named refusal carrying its status" {
     defer opened.git_dir.deinit(io);
     defer opened.config.deinit();
     defer opened.runner.deinit();
-    try testing.expectError(error.HookRejected, opened.runner.preRebase(io, "origin/main", "topic"));
+    try expect.failure(error.HookRejected, opened.runner.preRebase(io, "origin/main", "topic"));
     try testing.expectEqualStrings("pre-rebase", opened.runner.failure.event());
-    try testing.expectEqual(@as(?u32, 3), opened.runner.failure.status());
+    try expect.equal(@as(?u32, 3), opened.runner.failure.status());
     try testing.expectEqualStrings("no: origin/main topic\n", opened.runner.captured.items);
 }
 
@@ -1293,7 +1294,7 @@ test "configured hooks run first, in the order last named, through the shell" {
     defer opened.config.deinit();
     defer opened.runner.deinit();
     const ran = try opened.runner.postMerge(io, .{ .squash = true });
-    try testing.expectEqual(@as(u32, 3), ran.count);
+    try expect.equal(@as(u32, 3), ran.count);
     try testing.expectEqualStrings("first 1\nsecond 1 1\nfile 1\n", opened.runner.captured.items);
 
     // git runs the same hooks in the same order.
@@ -1346,7 +1347,7 @@ test "a configured hook named after an event is refused by name" {
     defer opened.git_dir.deinit(io);
     defer opened.config.deinit();
     defer opened.runner.deinit();
-    try testing.expectError(error.HookNameIsAnEvent, opened.runner.postMerge(io, .{ .squash = false }));
+    try expect.failure(error.HookNameIsAnEvent, opened.runner.postMerge(io, .{ .squash = false }));
     try testing.expectEqualStrings("pre-commit", opened.runner.refused);
 }
 
@@ -1361,7 +1362,7 @@ test "a configured hook with no command is refused by name" {
     defer opened.git_dir.deinit(io);
     defer opened.config.deinit();
     defer opened.runner.deinit();
-    try testing.expectError(error.HookCommandMissing, opened.runner.preCommit(io, .{ .index_path = "/i" }));
+    try expect.failure(error.HookCommandMissing, opened.runner.preCommit(io, .{ .index_path = "/i" }));
     try testing.expectEqualStrings("lint", opened.runner.refused);
 }
 
@@ -1424,9 +1425,9 @@ test "a hook that fails where it cannot stop anything is reported, not raised" {
     const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
     const committed = try opened.runner.referenceTransaction(io, .sha1, .committed, &.{});
     try testing.expect(!committed.succeeded());
-    try testing.expectError(error.HookRejected, opened.runner.referenceTransaction(io, .sha1, .preparing, &.{}));
+    try expect.failure(error.HookRejected, opened.runner.referenceTransaction(io, .sha1, .preparing, &.{}));
     const checkout = try opened.runner.postCheckout(io, one, one, .branch);
-    try testing.expectEqual(@as(?u32, 2), checkout.failure.?.status());
+    try expect.equal(@as(?u32, 2), checkout.failure.?.status());
 }
 
 /// Run git and return what it printed on standard error.
@@ -1496,7 +1497,7 @@ test "an event's hooks run hook.jobs at once when each may, their output whole i
         defer opened.config.deinit();
         defer opened.runner.deinit();
         const ran = try opened.runner.run(io, "pre-commit", .{});
-        try testing.expectEqual(@as(u32, 2), ran.count);
+        try expect.equal(@as(u32, 2), ran.count);
         const saw = try repo.dir.readFileAlloc(io, "first.saw", gpa, .limited(64));
         defer gpa.free(saw);
         testing.expectEqualStrings(if (case.at_once) "together\n" else "alone\n", saw) catch |err| {
@@ -1552,7 +1553,7 @@ test "a cancel that lands in reading whether a hook is git-lfs's is returned, no
         // Returned: the runner has an error to return it with.
         pub fn check(_: *@This(), _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             const at = injected orelse return result;
-            if (at.fault == .cancel) try testing.expectError(error.Canceled, result);
+            if (at.fault == .cancel) try expect.failure(error.Canceled, result);
         }
         pub fn tearDown(_: *@This()) void {}
     };
@@ -1590,8 +1591,8 @@ test "a cancel that lands in one of an event's hooks run at once starts none of 
         if (opened.runner.run(faults.io(), "pre-commit", .{})) |_| {
             for ([_][]const u8{ "ran-one", "ran-two", "ran-three" }) |name| try repo.dir.deleteFile(io, name);
             continue;
-        } else |err| try testing.expectEqual(error.Canceled, err);
-        for ([_][]const u8{ "ran-two", "ran-three" }) |name| try testing.expectError(error.FileNotFound, repo.dir.access(io, name, .{}));
+        } else |err| try expect.equal(error.Canceled, err);
+        for ([_][]const u8{ "ran-two", "ran-three" }) |name| try expect.failure(error.FileNotFound, repo.dir.access(io, name, .{}));
         return;
     }
     return error.TestUnexpectedResult;

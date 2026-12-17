@@ -9,6 +9,7 @@
 //! with the server's message kept.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Io = std.Io;
@@ -506,8 +507,8 @@ test "the server's fatal error ends the stream and is kept" {
     var in = fixed.limited(.unlimited, &buffer);
     var demux: Demux = .init(&in.interface, &.{}, null);
     var out: [64]u8 = undefined;
-    try testing.expectError(error.ReadFailed, demux.interface.readSliceShort(&out));
-    try testing.expectEqual(Error.RemoteError, demux.err.?);
+    try expect.failure(error.ReadFailed, demux.interface.readSliceShort(&out));
+    try expect.equal(Error.RemoteError, demux.err.?);
     try testing.expectEqualStrings("upload-pack: not our ref", demux.message());
 }
 
@@ -543,6 +544,6 @@ test "the server's last words in colour: the keyword they start with, as git's m
     var ignore: progress_mod.Reporter = .{ .vtable = &.{ .report = Ignore.report } };
     var demux: Demux = .init(&in.interface, &.{}, .{ .reporter = &ignore, .remote_keywords = colors.keywords() });
     var out: [8]u8 = undefined;
-    try testing.expectError(error.ReadFailed, demux.interface.readSliceShort(&out));
+    try expect.failure(error.ReadFailed, demux.interface.readSliceShort(&out));
     try testing.expectEqualStrings("\x1b[1;31mError\x1b[m: no such ref^G", demux.message());
 }

@@ -21,6 +21,7 @@
 //! characters encoded, as git encodes them.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const percent = @import("../text.zig").percent;
 const Allocator = std.mem.Allocator;
 
@@ -637,7 +638,7 @@ test "a server advertises its promisor remotes and the fields it sends" {
     defer warnings.deinit();
     const text = (try advertisement(arena, &config, &warnings)).?;
     try testing.expectEqualStrings("name=lop,url=https://example.com/a%2cb%3bc,partialCloneFilter=blob:none,token=s3cret", text);
-    try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+    try expect.equal(@as(usize, 1), warnings.items.items.len);
     try testing.expectEqualStrings("lop", (try acceptedByClient(arena, &config, "lop;nobody", &warnings))[0]);
 }
 
@@ -646,7 +647,7 @@ test "a malformed promisor.advertise is refused, as git dies on it, where it adv
     defer arena_state.deinit();
     var config = try config_mod.Config.parseText(testing.allocator, "[promisor]\n\tadvertise = maybe\n[remote \"lop\"]\n\turl = https://example.com/lop\n\tpromisor = true\n", .local);
     defer config.deinit();
-    try testing.expectError(error.NotABoolean, advertisement(arena_state.allocator(), &config, null));
+    try expect.failure(error.NotABoolean, advertisement(arena_state.allocator(), &config, null));
 }
 
 test "a client takes what promisor.acceptFromServer and checkFields allow, and stores what storeFields asks" {
@@ -667,7 +668,7 @@ test "a client takes what promisor.acceptFromServer and checkFields allow, and s
         var config = try config_mod.Config.parseText(testing.allocator, case.text, .local);
         defer config.deinit();
         const r = try reply(arena, &config, advertised, null);
-        try testing.expectEqual(case.accepted.len, r.accepted.len);
+        try expect.equal(case.accepted.len, r.accepted.len);
         for (case.accepted, r.accepted) |want, got| try testing.expectEqualStrings(want, got.name);
     }
 
@@ -684,8 +685,8 @@ test "a client takes what promisor.acceptFromServer and checkFields allow, and s
     defer config.deinit();
     const r = try reply(arena, &config, advertised, null);
     try testing.expectEqualStrings("lop", r.text.?);
-    try testing.expectEqual(@as(usize, 1), r.stores.len);
-    try testing.expectEqual(Field.partial_clone_filter, r.stores[0].field);
+    try expect.equal(@as(usize, 1), r.stores.len);
+    try expect.equal(Field.partial_clone_filter, r.stores[0].field);
     try testing.expectEqualStrings("blob:limit=1k", r.stores[0].new);
     try testing.expectEqualStrings("blob:limit=1024", (try autoFilter(arena, &config, r.accepted)).?);
 }

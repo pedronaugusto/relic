@@ -6,6 +6,7 @@
 //! named here: a whole file to `Limit`'s bytes, and a reader over an object
 //! file to the length the object's own header states (`objectFile`).
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -54,5 +55,5 @@ test "a whole read past its limit fails, and one within it is the file's bytes" 
     const bytes = try file(io, tmp.dir, "small", gpa, .{ .mtimes = .fromRaw(4) });
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("MTME", bytes);
-    try std.testing.expectError(error.StreamTooLong, file(io, tmp.dir, "small", gpa, .{ .mtimes = .fromRaw(3) }));
+    try expect.failure(error.StreamTooLong, file(io, tmp.dir, "small", gpa, .{ .mtimes = .fromRaw(3) }));
 }

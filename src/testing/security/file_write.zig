@@ -6,6 +6,7 @@
 //! the remote helper's own import does as git's transport helper does.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const fast_import = @import("../../fast/importer.zig");
@@ -38,9 +39,9 @@ test "CVE-2019-1348, t9300-fast-import 'R: export-marks feature forbidden by def
         "feature import-marks=secret\n" ++ blob,
         "feature import-marks-if-exists=secret\n" ++ blob,
     }) |stream| {
-        try std.testing.expectError(error.UnsafeFeature, import(gpa, io, &repo, stream, elsewhere.dir, false));
+        try expect.failure(error.UnsafeFeature, import(gpa, io, &repo, stream, elsewhere.dir, false));
     }
-    try std.testing.expectError(error.FileNotFound, elsewhere.dir.access(io, "written", .{}));
+    try expect.failure(error.FileNotFound, elsewhere.dir.access(io, "written", .{}));
 
     // The same stream, allowed: the marks are written where it says.
     try import(gpa, io, &repo, "feature export-marks=written\n" ++ blob, elsewhere.dir, true);

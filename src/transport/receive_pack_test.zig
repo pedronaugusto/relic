@@ -6,6 +6,7 @@
 //! checked-out branch, in protocol v0, v1 and v2.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -245,7 +246,7 @@ const Pair = struct {
             std.debug.print("push {s}\n", .{args[args.len - 1]});
             return err;
         };
-        try testing.expectEqual(theirs.ok, ours.ok);
+        try expect.equal(theirs.ok, ours.ok);
         try testing.expectEqualStrings(theirs.remote_lines, ours.remote_lines);
         try p.expectSame();
     }
@@ -558,15 +559,15 @@ test "relic pushes to a repository on this machine through its receive-pack, hoo
     defer repo.deinit(io);
     const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
     // Without permission to run programs, a repository with hooks refuses.
-    try testing.expectError(error.RemoteHooksNotRun, push_mod.push(gpa, io, &repo, p.ours, .{ .means = testnet.means(null), .who = who, .refspecs = &.{"main:refs/heads/main"} }));
+    try expect.failure(error.RemoteHooksNotRun, push_mod.push(gpa, io, &repo, p.ours, .{ .means = testnet.means(null), .who = who, .refspecs = &.{"main:refs/heads/main"} }));
     const theirs = try p.push(p.theirs, false, &.{ "main:refs/heads/main", "main:refs/heads/declined" });
     defer gpa.free(theirs.report);
     defer gpa.free(theirs.remote_lines);
     var outcome = try push_mod.push(gpa, io, &repo, p.ours, .{ .who = who, .refspecs = &.{ "main:refs/heads/main", "main:refs/heads/declined" }, .means = .{ .programs = .{ .environ = &p.env }, .network = &testnet.network } });
     defer outcome.deinit();
-    try testing.expectEqual(@as(usize, 2), outcome.refs.len);
-    try testing.expectEqual(push_mod.RefResult.Status.ok, outcome.refs[0].status);
-    try testing.expectEqual(push_mod.RefResult.Status.rejected_by_remote, outcome.refs[1].status);
+    try expect.equal(@as(usize, 2), outcome.refs.len);
+    try expect.equal(push_mod.RefResult.Status.ok, outcome.refs[0].status);
+    try expect.equal(push_mod.RefResult.Status.rejected_by_remote, outcome.refs[1].status);
     try testing.expectEqualStrings("hook declined", outcome.refs[1].message.?);
     try p.expectSame();
 }
@@ -772,8 +773,8 @@ test "a push kept waiting hears a keepalive every receive.keepAlive seconds, as 
     }
     // None at all when it is zero.
     try p.gitBoth(&.{ "config", "receive.keepAlive", "0" });
-    try testing.expectEqual(@as(usize, 0), try p.keepalives(p.theirs, false, &.{"main:refs/heads/again"}));
-    try testing.expectEqual(@as(usize, 0), try p.keepalives(p.ours, true, &.{"main:refs/heads/again2"}));
+    try expect.equal(@as(usize, 0), try p.keepalives(p.theirs, false, &.{"main:refs/heads/again"}));
+    try expect.equal(@as(usize, 0), try p.keepalives(p.ours, true, &.{"main:refs/heads/again2"}));
 }
 
 test "receive.updateServerInfo writes the dumb HTTP files after a push, as git's receive-pack does" {
@@ -793,7 +794,7 @@ test "receive.updateServerInfo writes the dumb HTTP files after a push, as git's
     defer for (files) |pair| for (pair) |text| gpa.free(text);
     try testing.expectEqualStrings(files[0][0], files[1][0]);
     // The same packs, by number: their names are each repository's own.
-    try testing.expectEqual(std.mem.count(u8, files[0][1], "P pack-"), std.mem.count(u8, files[1][1], "P pack-"));
+    try expect.equal(std.mem.count(u8, files[0][1], "P pack-"), std.mem.count(u8, files[1][1], "P pack-"));
     try testing.expect(std.mem.count(u8, files[1][1], "P pack-") >= 1);
 }
 
@@ -887,7 +888,7 @@ test "a push to a repository on this machine and a fetch back cross as they are 
         const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
         var pushed = try push_mod.push(gpa, io, &repo, target_path, .{ .means = testnet.means(null), .who = who, .refspecs = &.{"HEAD:refs/heads/main"} });
         defer pushed.deinit();
-        try testing.expectEqual(push_mod.RefResult.Status.ok, pushed.refs[0].status);
+        try expect.equal(push_mod.RefResult.Status.ok, pushed.refs[0].status);
         try target.exec(io, &.{ "fsck", "--strict" });
         // And back, into a repository that has none of it.
         var empty = try testgit.Repo.init(gpa, io, &.{});

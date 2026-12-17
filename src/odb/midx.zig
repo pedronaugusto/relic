@@ -9,6 +9,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -294,7 +295,7 @@ pub const Index = struct {
 test "a multi-pack index that is not one is refused by name" {
     const gpa = std.testing.allocator;
     const bytes = try gpa.dupe(u8, "nope");
-    try std.testing.expectError(error.NotAMultiPackIndex, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.NotAMultiPackIndex, Index.parse(gpa, .sha1, bytes));
 }
 
 test "fuzz: any bytes are an index or a named error" {
@@ -311,7 +312,7 @@ fn fuzzMidx(_: void, case: *shakedown.Case) anyerror!void {
     var index = Index.parse(gpa, .sha1, bytes) catch |err| return std.testing.expect(Index.refuses(err));
     defer index.deinit();
     // An index that parsed refuses a row past its tables by name.
-    if (index.find(Oid.zero(.sha1))) |_| {} else |err| try std.testing.expectEqual(error.CorruptMultiPackIndex, err);
+    if (index.find(Oid.zero(.sha1))) |_| {} else |err| try expect.equal(error.CorruptMultiPackIndex, err);
     _ = index.packName(0);
 }
 
@@ -323,9 +324,9 @@ test "without a LOFF chunk a 4-byte offset with its high bit set is that offset,
     const packs = [_]WritePack{.{ .name = "pack-a.idx", .mtime = 0, .entries = &entries }};
     var index = try Index.parse(gpa, .sha1, try encode(gpa, .sha1, &packs, .{}));
     defer index.deinit();
-    try std.testing.expectEqual(@as(?Rows, null), index.large);
-    try std.testing.expectEqual(@as(u64, 0x9000_0000), (try index.find(oid)).?.offset);
-    try std.testing.expectEqual(@as(?Located, null), try index.find(Oid.zero(.sha1)));
+    try expect.equal(@as(?Rows, null), index.large);
+    try expect.equal(@as(u64, 0x9000_0000), (try index.find(oid)).?.offset);
+    try expect.equal(@as(?Located, null), try index.find(Oid.zero(.sha1)));
 }
 
 test "a position past a multi-pack index's tables is refused, not read past" {
@@ -336,12 +337,12 @@ test "a position past a multi-pack index's tables is refused, not read past" {
     const packs = [_]WritePack{.{ .name = "pack-a.idx", .mtime = 0, .entries = &entries }};
     var index = try Index.parse(gpa, .sha1, try encode(gpa, .sha1, &packs, .{ .reverse_index = true }));
     defer index.deinit();
-    try std.testing.expectEqual(@as(u32, 2), index.count);
+    try expect.equal(@as(u32, 2), index.count);
     try std.testing.expect((try index.nameAt(1)).eql(high));
-    try std.testing.expectEqual(@as(u64, 0x1_0000_0000), (try index.find(high)).?.offset);
-    try std.testing.expectError(error.CorruptMultiPackIndex, index.nameAt(2));
-    try std.testing.expectError(error.CorruptMultiPackIndex, index.locate(2));
-    try std.testing.expectError(error.CorruptMultiPackIndex, index.reverseAt(2));
+    try expect.equal(@as(u64, 0x1_0000_0000), (try index.find(high)).?.offset);
+    try expect.failure(error.CorruptMultiPackIndex, index.nameAt(2));
+    try expect.failure(error.CorruptMultiPackIndex, index.locate(2));
+    try expect.failure(error.CorruptMultiPackIndex, index.reverseAt(2));
 }
 
 test "a refused on-disk multi-pack index releases its bytes once" {
@@ -350,7 +351,7 @@ test "a refused on-disk multi-pack index releases its bytes once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "multi-pack-index", .data = "nope" });
-    try std.testing.expectError(error.NotAMultiPackIndex, Index.open(gpa, io, tmp.dir, .sha1));
+    try expect.failure(error.NotAMultiPackIndex, Index.open(gpa, io, tmp.dir, .sha1));
 }
 
 const format = @import("accelerators/chunks.zig");

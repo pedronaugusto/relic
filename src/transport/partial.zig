@@ -22,6 +22,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const odb_mod = @import("../odb/odb.zig");
 const Allocator = std.mem.Allocator;
@@ -364,25 +365,25 @@ test "filters are read and sent as git reads and sends them, and the ones git do
     try std.testing.expectEqualStrings("blob:limit=1024", try normalize(arena, "blob:limit=1k"));
     try std.testing.expectEqualStrings("blob:limit=5", try normalize(arena, "blob:limit=5"));
     try std.testing.expectEqualStrings("tree:0", try normalize(arena, "tree:0"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "blob:some"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "tree:x"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "blob:some"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "tree:x"));
     try std.testing.expectEqualStrings("combine:blob:none+tree:3", try normalize(arena, "combine:blob:none+tree:3"));
     try std.testing.expectEqualStrings("combine:blob:limit=1k+tree:3", try normalize(arena, "combine:blob:limit=1k+tree:3"));
     try std.testing.expectEqualStrings("combine:blob:none+sparse:oid=main%3aspec", try normalize(arena, "combine:blob:none+sparse:oid=main%3aspec"));
     try std.testing.expectEqualStrings("object:type=tree", try normalize(arena, "object:type=tree"));
     try std.testing.expectEqualStrings("sparse:oid=main:spec", try normalize(arena, "sparse:oid=main:spec"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "object:type=file"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "object:type=file"));
     try std.testing.expectEqualStrings("combine:blob:none+", try normalize(arena, "combine:blob:none+"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "combine:"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "combine:blob:none+tree:x"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "combine:blob:none+sparse:oid=a~b"));
-    try std.testing.expectError(error.InvalidFilter, normalize(arena, "sparse:path=x"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "combine:"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "combine:blob:none+tree:x"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "combine:blob:none+sparse:oid=a~b"));
+    try expect.failure(error.InvalidFilter, normalize(arena, "sparse:path=x"));
 }
 
 test "a malformed remote.<name>.promisor is refused, as git dies on it, where the remote was taken for no promisor" {
     var config = try config_mod.Config.parseText(std.testing.allocator, "[remote \"lop\"]\n\turl = https://example.com/lop\n\tpromisor = maybe\n", .local);
     defer config.deinit();
-    try std.testing.expectError(error.NotABoolean, isPromisor(&config, "lop"));
+    try expect.failure(error.NotABoolean, isPromisor(&config, "lop"));
 }
 
 test "fuzz: a filter is sent as git spells it or refused by name" {

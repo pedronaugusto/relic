@@ -6,6 +6,7 @@
 //! (the architecture's `config/`) as git's fsck checks it.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 
 const transport = @import("../../transport/transport.zig");
 const gitmodules = @import("../../config/gitmodules.zig");
@@ -16,7 +17,7 @@ test "CVE-2021-40330, t5570-git-daemon 'client refuses to ask for repo with newl
     const io = std.testing.io;
     for ([_][]const u8{ "git://example.com/re\npo.git", "git://exa\nmple.com/repo.git", "git://example.com/re%0apo.git" }) |url| {
         // git's `parse_connect_url` decodes the URL first, so `%0a` is a newline too.
-        try std.testing.expectError(error.NewlineInRequest, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .none }));
+        try expect.failure(error.NewlineInRequest, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = .none }));
     }
     // From a `.gitmodules`, decoded or not, it is a URL fsck refuses.
     for ([_][]const u8{ "git://example.com/re%0apo.git", "git://example.com/re%0Apo.git" }) |url| {
@@ -24,7 +25,7 @@ test "CVE-2021-40330, t5570-git-daemon 'client refuses to ask for repo with newl
         const text = try gpa.print("[submodule \"x\"]\n\tpath = x\n\turl = {s}\n", .{url});
         defer gpa.free(text);
         const finding = (try fsck.checkBlob(gpa, &fsck.baseline, .{ .oid = .zero(.sha1), .as = .modules, .bytes = text }, .{ .sink = null })).?;
-        try std.testing.expectEqual(fsck.Problem.gitmodules_url, finding.problem.?);
+        try expect.equal(fsck.Problem.gitmodules_url, finding.problem.?);
     }
     try std.testing.expect(try gitmodules.checkUrl(gpa, "git://example.com/repo.git"));
 }

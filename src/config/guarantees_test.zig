@@ -7,6 +7,7 @@
 //! is `parse_value`'s quotes and escapes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const config = @import("config.zig");
 const testing = std.testing;
@@ -53,14 +54,14 @@ fn anyKey(_: void, case: *shakedown.Case) !void {
         break :blk true;
     };
     const split = config.checkKey(full) catch |err| {
-        try testing.expectEqual(error.InvalidKey, err);
+        try expect.equal(error.InvalidKey, err);
         try testing.expect(!want);
         return;
     };
     try testing.expect(want);
     try testing.expectEqualStrings(full[0..first.?], split.section);
     try testing.expectEqualStrings(full[last.? + 1 ..], split.name);
-    if (first.? == last.?) try testing.expectEqual(null, split.subsection) else try testing.expectEqualStrings(full[first.? + 1 .. last.?], split.subsection.?);
+    if (first.? == last.?) try expect.equal(null, split.subsection) else try testing.expectEqualStrings(full[first.? + 1 .. last.?], split.subsection.?);
 }
 
 test "property: a key is checked and split as git's git_config_parse_key does" {
@@ -142,9 +143,9 @@ fn expectGit(comptime T: type, raw: []const u8) !void {
     const want = if (info.signedness == .signed) gitSigned(raw, std.math.maxInt(T)) else gitUnsigned(raw, std.math.maxInt(T));
     const got = config.parseInteger(T, raw);
     switch (want) {
-        .value => |v| try testing.expectEqual(@as(T, @intCast(v)), try got),
-        .invalid => try testing.expectError(error.NotAnInteger, got),
-        .range => try testing.expectError(error.OutOfRange, got),
+        .value => |v| try expect.equal(@as(T, @intCast(v)), try got),
+        .invalid => try expect.failure(error.NotAnInteger, got),
+        .range => try expect.failure(error.OutOfRange, got),
     }
 }
 
@@ -181,12 +182,12 @@ fn anyBool(_: void, case: *shakedown.Case) !void {
     var buffer: [64]u8 = undefined;
     const raw = pieced(case.source, &buffer, &bool_pieces, 3);
     const got = config.parseBool(raw);
-    if (raw.len == 0) return testing.expectEqual(false, try got);
-    for ([_][]const u8{ "true", "yes", "on" }) |word| if (std.ascii.eqlIgnoreCase(raw, word)) return testing.expectEqual(true, try got);
-    for ([_][]const u8{ "false", "no", "off" }) |word| if (std.ascii.eqlIgnoreCase(raw, word)) return testing.expectEqual(false, try got);
+    if (raw.len == 0) return expect.equal(false, try got);
+    for ([_][]const u8{ "true", "yes", "on" }) |word| if (std.ascii.eqlIgnoreCase(raw, word)) return expect.equal(true, try got);
+    for ([_][]const u8{ "false", "no", "off" }) |word| if (std.ascii.eqlIgnoreCase(raw, word)) return expect.equal(false, try got);
     switch (gitSigned(raw, std.math.maxInt(c_int))) {
-        .value => |v| try testing.expectEqual(v != 0, try got),
-        .invalid, .range => try testing.expectError(error.NotABoolean, got),
+        .value => |v| try expect.equal(v != 0, try got),
+        .invalid, .range => try expect.failure(error.NotABoolean, got),
     }
 }
 
@@ -243,7 +244,7 @@ fn anyValue(_: void, case: *shakedown.Case) !void {
     defer want.deinit(gpa);
     const ok = try parseValue(raw, &want, gpa);
     const got = config.unquote(gpa, raw) catch |err| {
-        try testing.expectEqual(error.MalformedValue, err);
+        try expect.equal(error.MalformedValue, err);
         try testing.expect(!ok);
         return;
     };

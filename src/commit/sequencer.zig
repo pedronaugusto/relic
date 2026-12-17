@@ -17,6 +17,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const state_file = @import("../repo/state.zig");
 const in_progress = @import("../repo/in_progress.zig");
@@ -1152,9 +1153,9 @@ test "an opts file with a mainline past any parent number is malformed" {
     var options: Options = .{ .who = undefined };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.MalformedState, parseOpts(std.testing.allocator, arena.allocator(), "[options]\n\tmainline = 99999999999\n", &options));
+    try expect.failure(error.MalformedState, parseOpts(std.testing.allocator, arena.allocator(), "[options]\n\tmainline = 99999999999\n", &options));
     try parseOpts(std.testing.allocator, arena.allocator(), "[options]\n\tmainline = 2\n\tsignoff = true\n", &options);
-    try std.testing.expectEqual(@as(?u32, 2), options.mainline);
+    try expect.equal(@as(?u32, 2), options.mainline);
     try std.testing.expect(options.signoff);
 }
 
@@ -1199,7 +1200,7 @@ test "sequencer signing policy refuses malformed values, and reads one without t
     var r = try Repository.create(failing.allocator(), io, tmp.dir, .{ .default_branch = "main" });
     defer r.deinit(io);
     try r.editConfig(io, &.{.{ .name = "commit.gpgsign", .value = "maybe" }}, .{});
-    try std.testing.expectError(error.NotABoolean, Read.run(&r, .{}));
+    try expect.failure(error.NotABoolean, Read.run(&r, .{}));
     try std.testing.expect(try Read.run(&r, .{ .sign = .always }));
     try std.testing.expect(!try Read.run(&r, .{ .sign = .never }));
     try r.editConfig(io, &.{.{ .name = "commit.gpgsign", .value = "true" }}, .{});

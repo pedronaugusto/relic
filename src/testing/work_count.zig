@@ -1,6 +1,7 @@
 //! Work and result checks, independent of the machine's clock.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const builtin = @import("builtin");
 
@@ -87,13 +88,13 @@ test "staging and cache-tree reuse count only the work they need" {
     // the fan-out directories are made once each rather than once per object:
     // two hundred and fifty-six is every directory that can exist, so this
     // bound holds whatever the tree looks like.
-    try std.testing.expectEqual(@as(u64, file_count), cold_stats.loose_written);
+    try expect.equal(@as(u64, file_count), cold_stats.loose_written);
     try std.testing.expect(cold_stats.fan_out_created <= 256);
 
     // The stat shortcut: a warm pass opens nothing.
-    try std.testing.expectEqual(@as(u32, @intCast(file_count)), cold.hashed);
-    try std.testing.expectEqual(@as(u32, 0), warm.hashed);
-    try std.testing.expectEqual(@as(u32, @intCast(file_count)), warm.unchanged);
+    try expect.equal(@as(u32, @intCast(file_count)), cold.hashed);
+    try expect.equal(@as(u32, 0), warm.hashed);
+    try expect.equal(@as(u32, @intCast(file_count)), warm.unchanged);
 
     // The cache tree: a warm write-tree writes no tree object at all
     // and returns the same name.
@@ -264,7 +265,7 @@ test "a warm pass over a small pack reads no more than a cold one, at every pinn
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), failed);
+    try expect.equal(@as(usize, 0), failed);
 }
 
 test "hardware and checked hashes process the same bytes as software" {
@@ -333,10 +334,10 @@ test "hardware and checked hashes process the same bytes as software" {
     try std.testing.expect(!pass.checked_attack);
 
     // The name is the name whichever arm produced it.
-    try std.testing.expectEqualSlices(u8, &reference, mine_oid.raw());
+    try expect.equalSlices(u8, &reference, mine_oid.raw());
     var reference256: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(buf, &reference256, .{});
-    try std.testing.expectEqualSlices(u8, &reference256, pass.sha256.raw());
+    try expect.equalSlices(u8, &reference256, pass.sha256.raw());
 }
 
 test "loose and packed staging count object writes and deltas reduce pack bytes" {
@@ -374,12 +375,12 @@ test "loose and packed staging count object writes and deltas reduce pack bytes"
             .rules = wt_rules,
             .new_blobs = where,
         });
-        try std.testing.expectEqual(@as(u32, @intCast(file_count)), outcome.added);
+        try expect.equal(@as(u32, @intCast(file_count)), outcome.added);
         if (where == .pack) {
             packed_report = outcome.pack;
-            try std.testing.expectEqual(@as(u64, file_count), repo.objectDatabase().stats.packed_written);
-            try std.testing.expectEqual(@as(u64, 0), repo.objectDatabase().stats.loose_written);
-        } else try std.testing.expectEqual(@as(u64, file_count), repo.objectDatabase().stats.loose_written);
+            try expect.equal(@as(u64, file_count), repo.objectDatabase().stats.packed_written);
+            try expect.equal(@as(u64, 0), repo.objectDatabase().stats.loose_written);
+        } else try expect.equal(@as(u64, file_count), repo.objectDatabase().stats.loose_written);
         trees[pass] = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     }
     try std.testing.expect(trees[0].eql(trees[1]));

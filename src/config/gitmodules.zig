@@ -23,6 +23,7 @@ const testgit = @import("../testing/git.zig");
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const percent = @import("../text.zig").percent;
 const urlmatch = @import("../text.zig").urlmatch;
@@ -422,15 +423,15 @@ test "a section's settings are read, the last value winning" {
         \\
     );
     defer g.deinit();
-    try testing.expectEqual(@as(usize, 2), g.submodules.len);
+    try expect.equal(@as(usize, 2), g.submodules.len);
     const lib = g.byPath("vendor/lib").?;
     try testing.expectEqualStrings("vendor/lib", lib.name);
     try testing.expectEqualStrings("../lib", lib.url.?);
     try testing.expectEqualStrings("stable", lib.branch.?);
-    try testing.expectEqual(Update.rebase, lib.update.?);
-    try testing.expectEqual(Ignore.dirty, lib.ignore.?);
-    try testing.expectEqual(true, lib.shallow.?);
-    try testing.expectEqual(FetchRecurse.on_demand, lib.fetch_recurse.?);
+    try expect.equal(Update.rebase, lib.update.?);
+    try expect.equal(Ignore.dirty, lib.ignore.?);
+    try expect.equal(true, lib.shallow.?);
+    try expect.equal(FetchRecurse.on_demand, lib.fetch_recurse.?);
     const other = g.byName("other").?;
     try testing.expectEqualStrings("other dir", other.path.?);
     try testing.expectEqualStrings("./other-moved", other.url.?);
@@ -451,40 +452,40 @@ test "a suspicious name and an option-like value are left out and listed" {
         \\
     );
     defer g.deinit();
-    try testing.expectEqual(@as(usize, 1), g.submodules.len);
+    try expect.equal(@as(usize, 1), g.submodules.len);
     const ok = g.byName("ok").?;
     try testing.expectEqualStrings("./ok", ok.url.?);
     try testing.expectEqualStrings("ok", ok.path.?);
     try testing.expect(ok.ignore == null);
-    try testing.expectEqual(@as(usize, 5), g.refused.len);
-    try testing.expectEqual(Reason.suspicious_name, g.refused[0].reason);
+    try expect.equal(@as(usize, 5), g.refused.len);
+    try expect.equal(Reason.suspicious_name, g.refused[0].reason);
     try testing.expectEqualStrings("../escape", g.refused[0].name);
-    try testing.expectEqual(Reason.suspicious_name, g.refused[1].reason);
-    try testing.expectEqual(Reason.option_like_value, g.refused[2].reason);
+    try expect.equal(Reason.suspicious_name, g.refused[1].reason);
+    try expect.equal(Reason.option_like_value, g.refused[2].reason);
     try testing.expectEqualStrings("url", g.refused[2].key);
-    try testing.expectEqual(Reason.option_like_value, g.refused[3].reason);
+    try expect.equal(Reason.option_like_value, g.refused[3].reason);
     try testing.expectEqualStrings("path", g.refused[3].key);
-    try testing.expectEqual(Reason.unknown_ignore_value, g.refused[4].reason);
+    try expect.equal(Reason.unknown_ignore_value, g.refused[4].reason);
 }
 
 test "a !command update in .gitmodules is refused, as git refuses it" {
-    try testing.expectError(error.InvalidUpdate, Gitmodules.parse(testing.allocator,
+    try expect.failure(error.InvalidUpdate, Gitmodules.parse(testing.allocator,
         \\[submodule "a"]
         \\    path = a
         \\    update = !rm -rf /
         \\
     ));
-    try testing.expectError(error.InvalidUpdate, Gitmodules.parse(testing.allocator,
+    try expect.failure(error.InvalidUpdate, Gitmodules.parse(testing.allocator,
         \\[submodule "a"]
         \\    update = sideways
         \\
     ));
-    try testing.expectError(error.MissingValue, Gitmodules.parse(testing.allocator,
+    try expect.failure(error.MissingValue, Gitmodules.parse(testing.allocator,
         \\[submodule "a"]
         \\    url
         \\
     ));
-    try testing.expectError(error.InvalidFetchRecurse, Gitmodules.parse(testing.allocator,
+    try expect.failure(error.InvalidFetchRecurse, Gitmodules.parse(testing.allocator,
         \\[submodule "a"]
         \\    fetchRecurseSubmodules = sometimes
         \\

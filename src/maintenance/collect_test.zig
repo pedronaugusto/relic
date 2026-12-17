@@ -5,6 +5,7 @@
 //! `gc.log` and the `pre-auto-gc` hook decided as git's.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const shared = @import("repack_test.zig");
@@ -284,8 +285,8 @@ test "gc prunes the worktrees gone longer than gc.worktreePruneExpire and the pa
     const actual = try leftoversState(&ours);
     defer gpa.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
-    try std.testing.expectEqual(@as(u32, 1), report.worktrees_pruned);
-    try std.testing.expectEqual(@as(u32, 2), report.pack_garbage);
+    try expect.equal(@as(u32, 1), report.worktrees_pruned);
+    try expect.equal(@as(u32, 2), report.pack_garbage);
 }
 
 fn writePid(repo: *testgit.Repo, pid: u64, host: []const u8, age: i64) !void {
@@ -317,27 +318,27 @@ test "gc.pid stops a gc while its holder runs, as git's: here or on another host
         var captured = try git.capture(io, &.{ "gc", "-q" });
         git.defaults = &testgit.default_settings;
         defer captured.deinit(gpa);
-        try std.testing.expectEqual(lock.held, captured.code != 0);
+        try expect.equal(lock.held, captured.code != 0);
         try writePid(&git, lock.pid, lock.host, lock.age);
 
         var native = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer native.deinit(io);
         if (lock.held) {
-            try std.testing.expectError(error.GcRunning, collect.collect(gpa, io, &native, clock()));
+            try expect.failure(error.GcRunning, collect.collect(gpa, io, &native, clock()));
             var auto = clock();
             auto.auto = true;
             auto.detach = false;
             auto.prune = .never;
             // Nothing asks for an automatic gc here, so it stops first.
-            try std.testing.expectEqual(collect.Outcome.not_needed, (try collect.collect(gpa, io, &native, auto)).outcome);
+            try expect.equal(collect.Outcome.not_needed, (try collect.collect(gpa, io, &native, auto)).outcome);
             var forced = clock();
             forced.force = true;
-            try std.testing.expectEqual(collect.Outcome.ran, (try collect.collect(gpa, io, &native, forced)).outcome);
+            try expect.equal(collect.Outcome.ran, (try collect.collect(gpa, io, &native, forced)).outcome);
         } else {
-            try std.testing.expectEqual(collect.Outcome.ran, (try collect.collect(gpa, io, &native, clock())).outcome);
+            try expect.equal(collect.Outcome.ran, (try collect.collect(gpa, io, &native, clock())).outcome);
         }
         // The pid file goes with the gc that wrote it.
-        try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/gc.pid", .{}));
+        try expect.failure(error.FileNotFound, git.dir.access(io, ".git/gc.pid", .{}));
     }
 }
 
@@ -358,8 +359,8 @@ test "gc --auto under a held gc.pid says who holds it" {
     auto.auto = true;
     auto.detach = false;
     const report = try collect.collect(gpa, io, &native, auto);
-    try std.testing.expectEqual(collect.Outcome.running, report.outcome);
-    try std.testing.expectEqual(@as(u64, fs.currentPid()), report.holder.?.pid);
+    try expect.equal(collect.Outcome.running, report.outcome);
+    try expect.equal(@as(u64, fs.currentPid()), report.holder.?.pid);
     try std.testing.expectEqualStrings(host, report.holder.?.host());
 }
 
@@ -375,25 +376,25 @@ test "a detached gc stops at a recent gc.log and records its warning there, and 
     var detached = clock();
     detached.auto = true;
     detached.detach = true;
-    try std.testing.expectEqual(collect.Outcome.last_failed, (try collect.collect(gpa, io, &native, detached)).outcome);
+    try expect.equal(collect.Outcome.last_failed, (try collect.collect(gpa, io, &native, detached)).outcome);
 
     // A log older than `gc.logExpiry` is let be, and this run's warning
     // replaces it: the unreachable loose objects in `objects/17` are new.
     const old = Io.Clock.real.now(io).toSeconds() - 2 * day;
     try fs.setTimestamps(io, git.dir, ".git/gc.log", .{ .modify_timestamp = .{ .new = .fromNanoseconds(@as(i96, old) * std.time.ns_per_s) } });
     const report = try collect.collect(gpa, io, &native, detached);
-    try std.testing.expectEqual(collect.Outcome.ran, report.outcome);
+    try expect.equal(collect.Outcome.ran, report.outcome);
     try std.testing.expect(report.too_many_loose);
     const log = try git.readFile(io, ".git/gc.log");
     defer gpa.free(log);
     try std.testing.expect(std.mem.startsWith(u8, log, "warning: There are too many unreachable loose objects"));
 
     // A detached run stops at that log; one in the foreground removes it.
-    try std.testing.expectEqual(collect.Outcome.last_failed, (try collect.collect(gpa, io, &native, detached)).outcome);
+    try expect.equal(collect.Outcome.last_failed, (try collect.collect(gpa, io, &native, detached)).outcome);
     var foreground = detached;
     foreground.detach = false;
-    try std.testing.expectEqual(collect.Outcome.ran, (try collect.collect(gpa, io, &native, foreground)).outcome);
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/gc.log", .{}));
+    try expect.equal(collect.Outcome.ran, (try collect.collect(gpa, io, &native, foreground)).outcome);
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/gc.log", .{}));
 }
 
 test "a failing pre-auto-gc hook stops gc --auto, as git's" {
@@ -418,7 +419,7 @@ test "a failing pre-auto-gc hook stops gc --auto, as git's" {
     var auto = clock();
     auto.auto = true;
     auto.hooks = &runner;
-    try std.testing.expectEqual(collect.Outcome.hook_declined, (try collect.collect(gpa, io, &native, auto)).outcome);
+    try expect.equal(collect.Outcome.hook_declined, (try collect.collect(gpa, io, &native, auto)).outcome);
     const expected = try shared.state(&theirs);
     defer gpa.free(expected);
     const actual = try shared.state(&ours);
@@ -460,7 +461,7 @@ test "a detached gc a cancel stops returns it and writes no gc.log, which would 
         }
         pub fn check(g: *@This(), fio: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(fio, result, injected);
-            if (result) |_| {} else |err| if (err == error.Canceled) try std.testing.expectError(error.FileNotFound, g.dir.access(io, ".git/gc.log", .{}));
+            if (result) |_| {} else |err| if (err == error.Canceled) try expect.failure(error.FileNotFound, g.dir.access(io, ".git/gc.log", .{}));
         }
         pub fn tearDown(g: *@This()) void {
             g.repo.deinit(io);

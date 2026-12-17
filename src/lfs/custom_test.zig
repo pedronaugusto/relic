@@ -4,6 +4,7 @@
 //! and an agent that refuses to start.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const custom_mod = @import("custom.zig");
 const shakedown_mod = @import("shakedown");
 const suite = @import("../testing/helpers.zig");
@@ -187,8 +188,8 @@ test "a standalone agent is sent what git-lfs sends it, an upload and a download
     {
         var outcome = try relicUpload(&fx, ours);
         defer outcome.deinit();
-        try testing.expectEqual(@as(usize, 0), outcome.failures());
-        try testing.expectEqual(@as(usize, 2), outcome.results.len);
+        try expect.equal(@as(usize, 0), outcome.failures());
+        try expect.equal(@as(usize, 2), outcome.results.len);
     }
     {
         const a = try fx.sent("logs-theirs-up", theirs);
@@ -218,7 +219,7 @@ test "a standalone agent is sent what git-lfs sends it, an upload and a download
     {
         var outcome = try relicFetch(&fx, ours);
         defer outcome.deinit();
-        try testing.expectEqual(@as(usize, 0), outcome.failures());
+        try expect.equal(@as(usize, 0), outcome.failures());
     }
     const a = try fx.sent("logs-theirs-down", theirs);
     defer gpa.free(a);
@@ -251,10 +252,10 @@ test "concurrent agents start as many as git-lfs starts, one when not concurrent
     {
         var outcome = try relicUpload(&fx, ours);
         defer outcome.deinit();
-        try testing.expectEqual(@as(usize, 0), outcome.failures());
+        try expect.equal(@as(usize, 0), outcome.failures());
     }
-    try testing.expectEqual(try fx.processes("logs-theirs"), try fx.processes("logs-ours"));
-    try testing.expectEqual(@as(usize, 3), try fx.processes("logs-ours"));
+    try expect.equal(try fx.processes("logs-theirs"), try fx.processes("logs-ours"));
+    try expect.equal(@as(usize, 3), try fx.processes("logs-ours"));
     {
         const a = try fx.sent("logs-theirs", theirs);
         defer gpa.free(a);
@@ -269,7 +270,7 @@ test "concurrent agents start as many as git-lfs starts, one when not concurrent
         var outcome = try relicUpload(&fx, single);
         defer outcome.deinit();
     }
-    try testing.expectEqual(@as(usize, 1), try fx.processes("logs-single"));
+    try expect.equal(@as(usize, 1), try fx.processes("logs-single"));
     const sent = try fx.sent("logs-single", single);
     defer gpa.free(sent);
     try testing.expect(std.mem.find(u8, sent, "{\"event\":\"init\",\"operation\":\"upload\",\"remote\":\"origin\",\"concurrent\":false,\"concurrenttransfers\":3}") != null);
@@ -283,7 +284,7 @@ test "concurrent agents start as many as git-lfs starts, one when not concurrent
     const args = try gpa.print("'{s}' '{s}' refuse-init", .{ objects, log_dir });
     defer gpa.free(args);
     try fx.git(refusing, &.{ "config", "lfs.customtransfer.agent.args", args });
-    try testing.expectError(error.LfsAdapterInitFailed, relicUpload(&fx, refusing));
+    try expect.failure(error.LfsAdapterInitFailed, relicUpload(&fx, refusing));
 }
 
 test "cached custom adapter uses the transfer Io for pipe reads and writes" {
@@ -313,7 +314,7 @@ test "cached custom adapter uses the transfer Io for pipe reads and writes" {
     };
     const result = try agent.transfer(faults.io(), .{ .operation = .download, .oid = "missing", .size = 1 }, Progress{});
     try testing.expect(result == .failed);
-    try testing.expectEqual(@as(i64, 404), result.failed.code);
+    try expect.equal(@as(i64, 404), result.failed.code);
     try testing.expect(faults.count(.file_read_streaming) > 0);
     try testing.expect(faults.count(.file_write_streaming) > 0);
 }
@@ -352,7 +353,7 @@ test "cached custom adapter refuses pipe failure and cancellation through the tr
             pub const Self = @This();
             pub fn bytes(_: Self, _: usize) void {}
         };
-        try testing.expectError(case.expected, agent.transfer(faults.io(), .{ .operation = .download, .oid = "missing", .size = 1 }, Progress{}));
+        try expect.failure(case.expected, agent.transfer(faults.io(), .{ .operation = .download, .oid = "missing", .size = 1 }, Progress{}));
         try testing.expect(faults.count(case.call) > 0);
     }
 }

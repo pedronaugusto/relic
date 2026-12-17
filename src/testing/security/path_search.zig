@@ -7,6 +7,7 @@
 //! Windows' own places first.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -46,7 +47,7 @@ test "CVE-2018-19486, t0061-run-command 'run_command is restricted to PATH': a p
     var env = try testgit.programEnviron(gpa);
     defer env.deinit();
     try runBare(gpa, io, &env, "should-not-run", repo.dir);
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, "ran", .{}));
+    try expect.failure(error.FileNotFound, repo.dir.access(io, "ran", .{}));
 }
 
 test "CVE-2018-19486, t0061-run-command 'run_command is restricted to PATH': a program beside relic's own executable is not run either" {
@@ -66,7 +67,7 @@ test "CVE-2018-19486, t0061-run-command 'run_command is restricted to PATH': a p
     var env = try testgit.programEnviron(gpa);
     defer env.deinit();
     try runBare(gpa, io, &env, name, work.dir);
-    try std.testing.expectError(error.FileNotFound, work.dir.access(io, "ran", .{}));
+    try expect.failure(error.FileNotFound, work.dir.access(io, "ran", .{}));
 }
 
 test "CVE-2018-19486, git for Windows' path_lookup: a bare name is found in PATH, in order, and nowhere else" {
@@ -91,6 +92,6 @@ test "CVE-2018-19486, git for Windows' path_lookup: a bare name is found in PATH
     const expected = try gpa.print("{s}{c}tool{s}", .{ second_path, std.Io.Dir.path.sep, exe });
     defer gpa.free(expected);
     try std.testing.expectEqualStrings(expected, found);
-    try std.testing.expectEqual(null, try program.lookupOnPath(gpa, io, path, "absent"));
-    try std.testing.expectEqual(null, try program.lookupOnPath(gpa, io, null, "tool"));
+    try expect.equal(null, try program.lookupOnPath(gpa, io, path, "absent"));
+    try expect.equal(null, try program.lookupOnPath(gpa, io, null, "tool"));
 }

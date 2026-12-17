@@ -5,6 +5,7 @@
 //! each made, or what the daemon logged of what each asked.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -175,7 +176,7 @@ test "git://: a clone, a fetch and ls-remote under protocol v0 and v2 are what g
         const ours_listed = try lsRemote(s, io, remote, .{ .means = testnet.means(null), .config = &config });
         try testing.expectEqualStrings(git_asked, try s.asked(before_ours));
         try testing.expectEqualStrings(theirs_listed, ours_listed);
-        try testing.expectEqual(std.mem.eql(u8, version, "2"), std.mem.find(u8, git_asked, "\"protocol\": version=2") != null);
+        try expect.equal(std.mem.eql(u8, version, "2"), std.mem.find(u8, git_asked, "\"protocol\": version=2") != null);
 
         const theirs = try std.Io.Dir.path.join(s.arena(), &.{ s.out_path, try std.mem.concat(s.arena(), u8, &.{ "git-v", version }) });
         _ = try s.git(io, &.{ "-c", setting, "clone", "-q", remote, theirs });
@@ -242,16 +243,16 @@ test "git://: a push goes where the daemon takes receive-pack, and where it does
         defer s.deinit();
         _ = try s.publish(io, &source, "repo.git");
         const remote = try s.url("repo.git");
-        try testing.expectError(error.GitFailed, testremote.gitInputEnv(s.arena(), io, source.dir, &s.env, &.{ "push", remote, "HEAD:refs/heads/other" }, "", false));
-        try testing.expectError(error.RemoteError, transport.Session.open(gpa, io, remote, .{ .service = .receive_pack }, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+        try expect.failure(error.GitFailed, testremote.gitInputEnv(s.arena(), io, source.dir, &s.env, &.{ "push", remote, "HEAD:refs/heads/other" }, "", false));
+        try expect.failure(error.RemoteError, transport.Session.open(gpa, io, remote, .{ .service = .receive_pack }, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
     }
     {
         const s = try Served.init(gpa, io, .{ .export_all = false });
         defer s.deinit();
         const served = try s.publish(io, &source, "repo.git");
         const remote = try s.url("repo.git");
-        try testing.expectError(error.GitFailed, testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "ls-remote", remote }, "", false));
-        try testing.expectError(error.RemoteError, lsRemote(s, io, remote, .{ .means = testnet.means(null) }));
+        try expect.failure(error.GitFailed, testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "ls-remote", remote }, "", false));
+        try expect.failure(error.RemoteError, lsRemote(s, io, remote, .{ .means = testnet.means(null) }));
         // Exported, it is served.
         var dir = try Io.Dir.cwd().openDir(io, served, .{});
         defer dir.close(io);
@@ -351,7 +352,7 @@ test "git://: with no network a proxy command still reaches the daemon, and a TC
     defer config.deinit();
     const offline: transport.Means = .{ .programs = .{ .environ = &s.env }, .network = null };
     try testing.expectEqualStrings(expected, try lsRemote(s, io, remote, .{ .config = &config, .means = offline }));
-    try testing.expectError(error.DaemonUnavailable, lsRemote(s, io, remote, .{ .means = offline }));
+    try expect.failure(error.DaemonUnavailable, lsRemote(s, io, remote, .{ .means = offline }));
 }
 
 test "git://: GIT_OVERRIDE_VIRTUAL_HOST and a ~user path reach the daemon as git sends them, and a newline in either is refused before anything is sent" {
@@ -389,7 +390,7 @@ test "git://: GIT_OVERRIDE_VIRTUAL_HOST and a ~user path reach the daemon as git
     // git dies on a newline in either, before it connects.
     try env.put("GIT_OVERRIDE_VIRTUAL_HOST", "virtual\nexample");
     const before = try s.logLength();
-    try testing.expectError(error.NewlineInRequest, lsRemote(s, io, try s.url("repo.git"), .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
-    try testing.expectError(error.NewlineInRequest, lsRemote(s, io, try s.url("repo%0A.git"), .{ .means = testnet.means(null) }));
-    try testing.expectEqual(before, try s.logLength());
+    try expect.failure(error.NewlineInRequest, lsRemote(s, io, try s.url("repo.git"), .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.NewlineInRequest, lsRemote(s, io, try s.url("repo%0A.git"), .{ .means = testnet.means(null) }));
+    try expect.equal(before, try s.logLength());
 }

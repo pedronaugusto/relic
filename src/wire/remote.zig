@@ -16,6 +16,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 
 const config_mod = @import("../config/config.zig");
@@ -492,12 +493,12 @@ test "a configured remote carries its URLs, refspecs and tag rule" {
     try testing.expectEqualStrings("origin", remote.name.?);
     try testing.expectEqualStrings("https://example.com/repo.git", remote.urls[0]);
     try testing.expectEqualStrings("https://example.com/repo.git", remote.push_urls[0]);
-    try testing.expectEqual(@as(usize, 2), remote.fetch.len);
+    try expect.equal(@as(usize, 2), remote.fetch.len);
     try testing.expect(remote.fetch[1].negative);
-    try testing.expectEqual(@as(usize, 1), remote.push.len);
-    try testing.expectEqual(TagMode.none, remote.tags);
-    try testing.expectEqual(@as(?bool, true), remote.prune);
-    try testing.expectEqual(@as(?bool, true), remote.prune_tags);
+    try expect.equal(@as(usize, 1), remote.push.len);
+    try expect.equal(TagMode.none, remote.tags);
+    try expect.equal(@as(?bool, true), remote.prune);
+    try expect.equal(@as(?bool, true), remote.prune_tags);
 }
 
 test "a malformed prune, pruneTags or mirror is refused, as git dies on it, where it was taken as unset" {
@@ -509,7 +510,7 @@ test "a malformed prune, pruneTags or mirror is refused, as git dies on it, wher
     }) |text| {
         var config = try Config.parseText(gpa, text, .local);
         defer config.deinit();
-        try testing.expectError(error.NotABoolean, Remote.get(gpa, &config, .sha1, "origin"));
+        try expect.failure(error.NotABoolean, Remote.get(gpa, &config, .sha1, "origin"));
     }
 }
 
@@ -536,15 +537,15 @@ test "an empty url, pushurl or transport option clears the values before it, as 
     defer config.deinit();
     var remote = try Remote.get(gpa, &config, .sha1, "origin");
     defer remote.deinit();
-    try std.testing.expectEqual(@as(usize, 1), remote.urls.len);
+    try expect.equal(@as(usize, 1), remote.urls.len);
     try std.testing.expectEqualStrings("https://example.com/repo.git", remote.urls[0]);
     // No push URL left: pushes go to the URL.
     try std.testing.expectEqualStrings("https://example.com/repo.git", remote.push_urls[0]);
-    try std.testing.expectEqual(@as(usize, 1), remote.negotiation_restrict.len);
+    try expect.equal(@as(usize, 1), remote.negotiation_restrict.len);
     try std.testing.expectEqualStrings("refs/heads/main", remote.negotiation_restrict[0]);
     const options = try serverOptions(gpa, &config, "origin");
     defer freeList(gpa, options);
-    try std.testing.expectEqual(@as(usize, 1), options.len);
+    try expect.equal(@as(usize, 1), options.len);
     try std.testing.expectEqualStrings("new", options[0]);
 }
 
@@ -601,7 +602,7 @@ test "a name with no remote behind it is a URL" {
     defer remote.deinit();
     try testing.expect(remote.name == null);
     try testing.expectEqualStrings("https://mirror.example.com/org/repo", remote.urls[0]);
-    try testing.expectEqual(@as(usize, 0), remote.fetch.len);
+    try expect.equal(@as(usize, 0), remote.fetch.len);
 }
 
 test "a remote with a refspec git refuses is refused by name, with the value" {
@@ -613,7 +614,7 @@ test "a remote with a refspec git refuses is refused by name, with the value" {
         \\
     , .local);
     defer config.deinit();
-    try testing.expectError(error.InvalidRefspec, Remote.get(gpa, &config, .sha1, "bad"));
+    try expect.failure(error.InvalidRefspec, Remote.get(gpa, &config, .sha1, "bad"));
 }
 
 test "branch settings choose the fetch and push remotes in git's order" {

@@ -14,6 +14,7 @@ const Self = @This();
 const ort = @import("ort.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const repeat = shakedown.corpus.repeat;
@@ -588,8 +589,8 @@ test "blob conflicts match git merge-file in merge and diff3 styles" {
         defer gpa.free(expected);
         var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{ .conflict_style = style });
         defer got.deinit();
-        try std.testing.expectEqual(BlobResult.Status.conflicted, got.status);
-        try std.testing.expectEqualSlices(u8, expected, got.bytes);
+        try expect.equal(BlobResult.Status.conflicted, got.status);
+        try expect.equalSlices(u8, expected, got.bytes);
     }
 }
 
@@ -603,8 +604,8 @@ test "adjacent blob edits form the same conflict region as git" {
     defer gpa.free(expected);
     var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{});
     defer got.deinit();
-    try std.testing.expectEqual(BlobResult.Status.conflicted, got.status);
-    try std.testing.expectEqualSlices(u8, expected, got.bytes);
+    try expect.equal(BlobResult.Status.conflicted, got.status);
+    try expect.equalSlices(u8, expected, got.bytes);
 }
 
 test "conflict markers terminate lines that had no newline" {
@@ -614,7 +615,7 @@ test "conflict markers terminate lines that had no newline" {
     defer gpa.free(expected);
     var got = try blobs(gpa, std.testing.io, .{ .ancestor = "base", .ours = "ours", .theirs = "theirs" }, .{});
     defer got.deinit();
-    try std.testing.expectEqualSlices(u8, expected, got.bytes);
+    try expect.equalSlices(u8, expected, got.bytes);
 }
 
 test "merge style moves a shared conflict tail outside the markers" {
@@ -627,7 +628,7 @@ test "merge style moves a shared conflict tail outside the markers" {
     defer gpa.free(expected);
     var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{});
     defer got.deinit();
-    try std.testing.expectEqualSlices(u8, expected, got.bytes);
+    try expect.equalSlices(u8, expected, got.bytes);
 }
 
 test "conflicts with only punctuation between them join as git merge-file joins them" {
@@ -640,11 +641,11 @@ test "conflicts with only punctuation between them join as git merge-file joins 
     defer gpa.free(expected);
     var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{ .level = .zealous_alnum });
     defer got.deinit();
-    try std.testing.expectEqualSlices(u8, expected, got.bytes);
+    try expect.equalSlices(u8, expected, got.bytes);
     // The merge machinery keeps them apart.
     var apart = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{});
     defer apart.deinit();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, apart.bytes, "<<<<<<<"));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, apart.bytes, "<<<<<<<"));
 }
 
 test "independent and identical blob changes match git merge-file" {
@@ -660,7 +661,7 @@ test "independent and identical blob changes match git merge-file" {
         var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = fixture.ours, .theirs = fixture.theirs }, .{});
         defer got.deinit();
         try std.testing.expect(got.isClean());
-        try std.testing.expectEqualSlices(u8, expected, got.bytes);
+        try expect.equalSlices(u8, expected, got.bytes);
     }
 }
 
@@ -674,8 +675,8 @@ test "a delete modify blob conflict matches git merge-file" {
     defer gpa.free(expected);
     var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{});
     defer got.deinit();
-    try std.testing.expectEqual(BlobResult.Status.conflicted, got.status);
-    try std.testing.expectEqualSlices(u8, expected, got.bytes);
+    try expect.equal(BlobResult.Status.conflicted, got.status);
+    try expect.equalSlices(u8, expected, got.bytes);
 }
 
 test "binary blob content is refused like git merge-file" {
@@ -686,8 +687,8 @@ test "binary blob content is refused like git merge-file" {
     const theirs = "a\x00theirs\n";
     const git_bytes = try gitMergeFileFixture(gpa, io, ancestor, ours, theirs, .merge);
     defer gpa.free(git_bytes);
-    try std.testing.expectEqualSlices(u8, ours, git_bytes);
-    try std.testing.expectError(error.BinaryBlob, blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{}));
+    try expect.equalSlices(u8, ours, git_bytes);
+    try expect.failure(error.BinaryBlob, blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, .{}));
 }
 
 test "a random corpus of three-way merges matches git merge-file in every style and every algorithm" {
@@ -769,7 +770,7 @@ test "labels, marker size and a resolved side are written as git merge-file writ
         var got = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = theirs }, options);
         defer got.deinit();
         try std.testing.expectEqualStrings(expected, got.bytes);
-        try std.testing.expectEqual(options.resolve == .markers, !got.isClean());
+        try expect.equal(options.resolve == .markers, !got.isClean());
     }
 }
 
@@ -884,7 +885,7 @@ test "the content-merging tree merge writes the tree and the stages git merge-tr
         try got_stages.appendSlice(gpa, line);
     }
     try std.testing.expectEqualStrings(expected_stages.items, got_stages.items);
-    try std.testing.expectEqual(@as(usize, 4), result.conflicts.len);
+    try expect.equal(@as(usize, 4), result.conflicts.len);
 }
 
 test "the content merge takes blob.whitespace, and reads a file 66 directories down, as git merge-tree does" {
@@ -955,5 +956,5 @@ fn fuzzBlobs(_: void, case: *shakedown.Case) anyerror!void {
     var unchanged = try blobs(gpa, std.testing.io, .{ .ancestor = ancestor, .ours = ours, .theirs = ancestor }, .{});
     defer unchanged.deinit();
     try std.testing.expect(unchanged.isClean());
-    try std.testing.expectEqualSlices(u8, ours, unchanged.bytes);
+    try expect.equalSlices(u8, ours, unchanged.bytes);
 }

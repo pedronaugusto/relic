@@ -6,6 +6,7 @@
 //! `*Moved*` slots, as git's `diff_flush_patch_all_file_pairs` does.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const parallax = @import("parallax");
 const config_mod = @import("../config/config.zig");
@@ -375,19 +376,19 @@ fn sameInBlock(cur: *const Line, l: *const Line, block: *Marker.Block) bool {
 }
 
 test "colorMoved and colorMovedWS read as git reads them" {
-    try std.testing.expectEqual(ColorMoved.zebra, ColorMoved.parse(null).?);
-    try std.testing.expectEqual(ColorMoved.no, ColorMoved.parse("").?);
-    try std.testing.expectEqual(ColorMoved.zebra, ColorMoved.parse("YES").?);
-    try std.testing.expectEqual(ColorMoved.no, ColorMoved.parse("0").?);
-    try std.testing.expectEqual(ColorMoved.zebra, ColorMoved.parse("1k").?);
-    try std.testing.expectEqual(ColorMoved.dimmed_zebra, ColorMoved.parse("dimmed_zebra").?);
-    try std.testing.expectEqual(ColorMoved.zebra, ColorMoved.parse("default").?);
+    try expect.equal(ColorMoved.zebra, ColorMoved.parse(null).?);
+    try expect.equal(ColorMoved.no, ColorMoved.parse("").?);
+    try expect.equal(ColorMoved.zebra, ColorMoved.parse("YES").?);
+    try expect.equal(ColorMoved.no, ColorMoved.parse("0").?);
+    try expect.equal(ColorMoved.zebra, ColorMoved.parse("1k").?);
+    try expect.equal(ColorMoved.dimmed_zebra, ColorMoved.parse("dimmed_zebra").?);
+    try expect.equal(ColorMoved.zebra, ColorMoved.parse("default").?);
     try std.testing.expect(ColorMoved.parse("Zebra") == null);
 
-    try std.testing.expectEqual(ColorMovedWs{ .ignore_space_change = true, .ignore_space_at_eol = true }, ColorMovedWs.parse(" ignore-space-change ,ignore-space-at-eol").?);
-    try std.testing.expectEqual(ColorMovedWs{ .allow_indentation_change = true }, ColorMovedWs.parse("ignore-all-space,no,allow-indentation-change").?);
+    try expect.equal(ColorMovedWs{ .ignore_space_change = true, .ignore_space_at_eol = true }, ColorMovedWs.parse(" ignore-space-change ,ignore-space-at-eol").?);
+    try expect.equal(ColorMovedWs{ .allow_indentation_change = true }, ColorMovedWs.parse("ignore-all-space,no,allow-indentation-change").?);
     try std.testing.expect(ColorMovedWs.parse("allow-indentation-change,ignore-all-space") == null);
     try std.testing.expect(ColorMovedWs.parse("") == null);
     try std.testing.expect(ColorMovedWs.parse("no,,no") == null);
-    try std.testing.expectEqual(ColorMovedWs{}, ColorMovedWs.parse("no").?);
+    try expect.equal(ColorMovedWs{}, ColorMovedWs.parse("no").?);
 }

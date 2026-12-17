@@ -16,6 +16,7 @@ const pack = @import("pack.zig");
 const delta = @import("../codec.zig").delta;
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("../text.zig").ctype;
 const policy_mod = @import("policy.zig");
 const database = @import("database.zig");
@@ -5665,24 +5666,24 @@ test "search groups end after enough objects, and never inside one name's run" {
         groups += 1;
         try std.testing.expect(i == 0 or ordered[i].name_hash != ordered[i - 1].name_hash);
     }
-    try std.testing.expectEqual(@as(usize, 3), groups);
+    try expect.equal(@as(usize, 3), groups);
     // The first group ends at the first name change after its objects.
     const second = std.mem.findScalarPos(bool, starts, 1, true).?;
-    try std.testing.expectEqual((search_group_objects + 9) / 10 * 10, second);
+    try expect.equal((search_group_objects + 9) / 10 * 10, second);
 
     // Objects with no name end a full group where they stand, whatever
     // their sizes.
     for (&ordered, 0..) |*item, i| item.* = .{ .oid = undefined, .type = .blob, .size = i * 1000, .name_hash = 0, .cached = null };
     const unnamed = try groupStarts(gpa, &ordered);
     defer gpa.free(unnamed);
-    for (unnamed, 0..) |start, i| try std.testing.expectEqual(i % search_group_objects == 0, start);
+    for (unnamed, 0..) |start, i| try expect.equal(i % search_group_objects == 0, start);
 }
 
 test "delta candidate bounds account for chain depth" {
     const no_window: []const WindowSlot = &.{};
-    try std.testing.expectEqual(@as(usize, 100), deltaCandidateLimit(100, 50, 0, null, no_window));
-    try std.testing.expectEqual(@as(usize, 50), deltaCandidateLimit(100, 50, 25, null, no_window));
-    try std.testing.expectEqual(@as(usize, 0), deltaCandidateLimit(100, 50, 50, null, no_window));
+    try expect.equal(@as(usize, 100), deltaCandidateLimit(100, 50, 0, null, no_window));
+    try expect.equal(@as(usize, 50), deltaCandidateLimit(100, 50, 25, null, no_window));
+    try expect.equal(@as(usize, 0), deltaCandidateLimit(100, 50, 50, null, no_window));
 }
 
 fn hexPair(name: []const u8) ?u8 {
@@ -5719,12 +5720,12 @@ test "a loose object written is a loose object read" {
 
     const found = try odb.read(io, oid);
     defer odb.allocator().free(found.bytes);
-    try std.testing.expectEqual(object.Type.blob, found.type);
+    try expect.equal(object.Type.blob, found.type);
     try std.testing.expectEqualStrings("hello\n", found.bytes);
 
     const header = try odb.readHeader(io, oid);
-    try std.testing.expectEqual(object.Type.blob, header.type);
-    try std.testing.expectEqual(@as(u64, 6), header.size);
+    try expect.equal(object.Type.blob, header.type);
+    try expect.equal(@as(u64, 6), header.size);
 
     const cached = try odb.readHeaderForPack(io, oid, 6);
     defer gpa.free(cached.bytes.?);
@@ -5737,9 +5738,9 @@ test "a loose object written is a loose object read" {
     try std.testing.expect(again.eql(oid));
 
     const report = try odb.verify(io);
-    try std.testing.expectEqual(@as(u32, 1), report.loose);
+    try expect.equal(@as(u32, 1), report.loose);
 
-    try std.testing.expectError(
+    try expect.failure(
         error.ObjectNotFound,
         odb.read(io, try Oid.parse(.sha1, &@as([40]u8, @splat('1')))),
     );
@@ -5817,7 +5818,7 @@ test "alternates API reads a relative chain, preserves comments, and updates ope
     try a.addAlternate(io, "../b");
     var listed = try a.listAlternates(gpa, io);
     defer listed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), listed.paths.len);
+    try expect.equal(@as(usize, 1), listed.paths.len);
     try std.testing.expectEqualStrings("../b", listed.paths[0]);
     try std.testing.expect(std.mem.startsWith(u8, listed.text, "# keep this comment\n"));
     const found = try a.read(io, oid);
@@ -5828,7 +5829,7 @@ test "alternates API reads a relative chain, preserves comments, and updates ope
     var after = try a.listAlternates(gpa, io);
     defer after.deinit();
     try std.testing.expectEqualStrings("# keep this comment\n", after.text);
-    try std.testing.expectError(error.InvalidAlternatePath, a.addAlternate(io, "bad\x00path"));
+    try expect.failure(error.InvalidAlternatePath, a.addAlternate(io, "bad\x00path"));
 }
 
 test "alternate path quoting round trips comment prefixes and control bytes" {
@@ -5885,7 +5886,7 @@ test "git reads an alternate relic wrote and relic reads one git wrote" {
     try db.removeAlternate(io, source_objects);
     try std.testing.expect(!try db.exists(io, oid));
     borrower.report_failures = false;
-    try std.testing.expectError(error.GitFailed, borrower.run(io, &.{ "cat-file", "-e", std.mem.trim(u8, oid_text, "\r\n") }));
+    try expect.failure(error.GitFailed, borrower.run(io, &.{ "cat-file", "-e", std.mem.trim(u8, oid_text, "\r\n") }));
     if (builtin.target.os.tag != .windows) {
         const quoted_line = try gpa.print("\"{s}\"\n", .{source_objects});
         defer gpa.free(quoted_line);
@@ -5955,7 +5956,7 @@ test "alternates are read as git reads them: each once, never the database's own
             gpa.free(out);
             break :blk true;
         } else |_| false;
-        try std.testing.expectEqual(theirs, try db.exists(io, try Oid.parse(.sha1, name[0..40])));
+        try expect.equal(theirs, try db.exists(io, try Oid.parse(.sha1, name[0..40])));
     }
     // The deepest are past git's reach, and so past this one's.
     try std.testing.expect(!try db.exists(io, try Oid.parse(.sha1, names[levels - 1][0..40])));
@@ -5983,7 +5984,7 @@ test "a pack and an index that are not a pair are refused, as git refuses them" 
     while (try it.next(io)) |entry| if (std.mem.endsWith(u8, entry.name, ".idx")) {
         try bases.append(gpa, try gpa.dupe(u8, entry.name[0 .. entry.name.len - 4]));
     };
-    try std.testing.expectEqual(@as(usize, 2), bases.items.len);
+    try expect.equal(@as(usize, 2), bases.items.len);
     // Each index beside the other's pack.
     for (bases.items, 0..) |base, i| {
         const other = bases.items[1 - i];
@@ -5997,7 +5998,7 @@ test "a pack and an index that are not a pair are refused, as git refuses them" 
         try pack_dir.copyFile(idx_name, pack_dir, "mixed.idx", io, .{});
         // The copies are scratch for this test; a leftover goes with the temporary repository.
         defer fs.removeLeftover(io, pack_dir, "mixed.idx");
-        try std.testing.expectError(error.PackIndexMismatch, pack.Pack.open(gpa, io, pack_dir, .{ .base = "mixed", .kind = .sha1 }, .{}));
+        try expect.failure(error.PackIndexMismatch, pack.Pack.open(gpa, io, pack_dir, .{ .base = "mixed", .kind = .sha1 }, .{}));
     }
 }
 
@@ -6045,8 +6046,8 @@ test "an index offset past its pack is refused by verify, not read as another en
     defer git_dir.close(io);
     var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(io);
-    try std.testing.expectEqual(@as(usize, 1), db.packCount());
-    try std.testing.expectError(error.TruncatedPack, db.verify(io));
+    try expect.equal(@as(usize, 1), db.packCount());
+    try expect.failure(error.TruncatedPack, db.verify(io));
 }
 
 test "a pack with a version 1 index reads and verifies, as git's does" {
@@ -6071,15 +6072,15 @@ test "a pack with a version 1 index reads and verifies, as git's does" {
     defer git_dir.close(io);
     var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(io);
-    try std.testing.expectEqual(@as(usize, 1), db.packCount());
+    try expect.equal(@as(usize, 1), db.packCount());
     const found = try db.read(io, try Oid.parse(.sha1, blob));
     defer db.allocator().free(found.bytes);
     try std.testing.expectEqualStrings("file 3\n", found.bytes);
     const report = try db.verify(io);
-    try std.testing.expectEqual(@as(u32, 12), report.packed_objects);
+    try expect.equal(@as(u32, 12), report.packed_objects);
     const commit = try db.read(io, try Oid.parse(.sha1, head));
     defer gpa.free(commit.bytes);
-    try std.testing.expectEqual(object.Type.commit, commit.type);
+    try expect.equal(object.Type.commit, commit.type);
 }
 
 test "bytes after a loose object's stream are refused, as git refuses them" {
@@ -6103,16 +6104,16 @@ test "bytes after a loose object's stream are refused, as git refuses them" {
     try repo.writeFile(io, path, damaged);
 
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "cat-file", "commit", hex }));
+    try expect.failure(error.GitFailed, repo.run(io, &.{ "cat-file", "commit", hex }));
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(io);
     const oid = try Oid.parse(.sha1, hex);
-    try std.testing.expectError(error.CorruptLooseObject, db.read(io, oid));
+    try expect.failure(error.CorruptLooseObject, db.read(io, oid));
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(gpa);
-    try std.testing.expectError(error.CorruptLooseObject, db.readInto(io, oid, &list));
+    try expect.failure(error.CorruptLooseObject, db.readInto(io, oid, &list));
 }
 
 test "an abbreviated name resolves, and an ambiguous one is named" {
@@ -6131,7 +6132,7 @@ test "an abbreviated name resolves, and an ambiguous one is named" {
     const text = oid.hex(&hex);
     const resolved = try odb.findPrefix(io, text[0..8]);
     try std.testing.expect(resolved.eql(oid));
-    try std.testing.expectError(error.ObjectNotFound, odb.findPrefix(io, "ffffffff"));
+    try expect.failure(error.ObjectNotFound, odb.findPrefix(io, "ffffffff"));
 }
 
 test "a streamed object is the same object" {
@@ -6290,7 +6291,7 @@ test "loose inflate preserves allocation resource failures" {
             copy.state = &data_copy;
             const found = try copy.readLooseFile(std.testing.io, input);
             defer allocator.free(found.bytes);
-            try std.testing.expectEqual(object.Type.blob, found.type);
+            try expect.equal(object.Type.blob, found.type);
             try std.testing.expectEqualStrings("hello\n", found.bytes);
         }
     };
@@ -6312,13 +6313,13 @@ test "loose inflate distinguishes policy resource failures from corruption" {
     defer odb.deinit(io);
     const oid = try odb.write(io, .blob, "hello\n");
     odb.backendData().options.max_object_bytes = .fromRaw(1);
-    try std.testing.expectError(error.ObjectTooLarge, odb.read(io, oid));
+    try expect.failure(error.ObjectTooLarge, odb.read(io, oid));
     odb.backendData().options.max_object_bytes = .fromRaw(100);
     var path_buf: [hash.max_hex_len + 2]u8 = undefined;
     // a loose object is read-only, as git's are
     try objects.deleteFile(io, odb.loosePath(oid, &path_buf));
     try objects.writeFile(io, .{ .sub_path = odb.loosePath(oid, &path_buf), .data = "bad zlib" });
-    try std.testing.expectError(error.CorruptLooseObject, odb.read(io, oid));
+    try expect.failure(error.CorruptLooseObject, odb.read(io, oid));
 }
 
 test "loose reads preserve I/O and cancellation resource failures" {
@@ -6338,9 +6339,9 @@ test "loose reads preserve I/O and cancellation resource failures" {
     for ([_]Io.File.ReadPositionalError{ error.InputOutput, error.Canceled }) |failure| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = failure }, .times = 0 }};
         try faults.setPlan(&plan);
-        try std.testing.expectError(failure, odb.read(failing_io, oid));
-        try std.testing.expectError(failure, odb.readHeader(failing_io, oid));
-        try std.testing.expectError(failure, odb.readHeaderForPack(failing_io, oid, 100));
+        try expect.failure(failure, odb.read(failing_io, oid));
+        try expect.failure(failure, odb.readHeader(failing_io, oid));
+        try expect.failure(failure, odb.readHeaderForPack(failing_io, oid, 100));
     }
 }
 
@@ -6366,7 +6367,7 @@ test "a loose object's header is read without inflating its body" {
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
     defer faults.deinit();
     const header = try odb.readHeader(faults.io(), oid);
-    try std.testing.expectEqual(object.Header{ .type = .blob, .size = body.len }, header);
+    try expect.equal(object.Header{ .type = .blob, .size = body.len }, header);
     const bytes = io_mod.moved(faults, .fileReadPositional);
     // The zlib header, the first block's and the object's own: well under
     // a kilobyte, against the whole inflate window a full read fills.
@@ -6392,7 +6393,7 @@ test "packed source registration owns its files and names when allocation stops"
         fn run(allocator: Allocator, git_dir: Io.Dir) !void {
             var db = try Odb.open(allocator, std.testing.io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
             defer db.deinit(std.testing.io);
-            try std.testing.expectEqual(@as(usize, 1), db.packCount());
+            try expect.equal(@as(usize, 1), db.packCount());
         }
     };
     {
@@ -6440,7 +6441,7 @@ test "selected object durability names a foreign object format" {
     defer tmp.cleanup();
     var db = try Odb.openAt(std.testing.allocator, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(io);
-    try std.testing.expectError(error.ObjectFormatMismatch, db.makeDurable(io, &.{hash.Hasher.object(.sha256, "blob", "a")}));
+    try expect.failure(error.ObjectFormatMismatch, db.makeDurable(io, &.{hash.Hasher.object(.sha256, "blob", "a")}));
 }
 
 test "object discovery refuses unreadable loose state instead of partial answers" {
@@ -6460,20 +6461,20 @@ test "object discovery refuses unreadable loose state instead of partial answers
     for ([_]Io.Dir.OpenError{ error.AccessDenied, error.ProcessFdQuotaExceeded, error.Canceled }) |err| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .exact = &fan_out } } }, .fault = .{ .fail = err }, .times = 0 }};
         try faults.setPlan(&plan);
-        try std.testing.expectError(err, db.verify(io));
-        try std.testing.expectError(err, db.listObjects(io));
-        try std.testing.expectError(err, db.collectLoose(io, .{}));
-        try std.testing.expectError(err, db.collectAll(io, .{}));
-        try std.testing.expectError(err, db.findPrefix(io, oid.hex(&hex)[0..8]));
+        try expect.failure(err, db.verify(io));
+        try expect.failure(err, db.listObjects(io));
+        try expect.failure(err, db.collectLoose(io, .{}));
+        try expect.failure(err, db.collectAll(io, .{}));
+        try expect.failure(err, db.findPrefix(io, oid.hex(&hex)[0..8]));
     }
     const refused_access = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = 1 } }, .fault = .{ .fail = error.InputOutput }, .times = 0 }};
     try faults.setPlan(&refused_access);
-    try std.testing.expectError(error.InputOutput, db.exists(io, oid));
-    try std.testing.expectError(error.InputOutput, db.existsOwn(io, oid));
+    try expect.failure(error.InputOutput, db.exists(io, oid));
+    try expect.failure(error.InputOutput, db.existsOwn(io, oid));
     // Iteration itself must not turn a failed prefix search into a miss.
     const refused_read = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirRead, .n = 1 } }, .fault = .{ .fail = error.Canceled }, .times = 0 }};
     try faults.setPlan(&refused_read);
-    try std.testing.expectError(error.Canceled, db.findPrefix(io, oid.hex(&hex)[0..8]));
+    try expect.failure(error.Canceled, db.findPrefix(io, oid.hex(&hex)[0..8]));
 }
 
 test "object source discovery keeps alternate and pack read refusals" {
@@ -6492,7 +6493,7 @@ test "object source discovery keeps alternate and pack read refusals" {
         var unexpected = value;
         unexpected.deinit(base);
         return error.TestUnexpectedResult;
-    } else |err| try std.testing.expectEqual(error.ProcessFdQuotaExceeded, err);
+    } else |err| try expect.equal(error.ProcessFdQuotaExceeded, err);
     try tmp.dir.deleteFile(base, "objects/info/alternates");
     // An index with no pack beside it is one being written, and is not
     // listed; one beside a pack that does not read as an index is left out
@@ -6501,13 +6502,13 @@ test "object source discovery keeps alternate and pack read refusals" {
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.idx", .data = "x" });
     var without_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer without_pack.deinit(base);
-    try std.testing.expectEqual(@as(usize, 0), without_pack.packCount());
+    try expect.equal(@as(usize, 0), without_pack.packCount());
     _ = try without_pack.verify(base);
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.pack", .data = "PACK" });
     var beside_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer beside_pack.deinit(base);
-    try std.testing.expectEqual(@as(usize, 0), beside_pack.packCount());
-    try std.testing.expectError(error.TruncatedIndex, beside_pack.verify(base));
+    try expect.equal(@as(usize, 0), beside_pack.packCount());
+    try expect.failure(error.TruncatedIndex, beside_pack.verify(base));
 }
 
 test "object discovery preserves optional index and hint read resources" {
@@ -6530,7 +6531,7 @@ test "object discovery preserves optional index and hint read resources" {
     const io = faults.io();
     const no_index = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .exact = "multi-pack-index" } } }, .fault = .{ .fail = error.SystemResources }, .times = 0 }};
     try faults.setPlan(&no_index);
-    try std.testing.expectError(error.SystemResources, Probe.open(io, tmp.dir));
+    try expect.failure(error.SystemResources, Probe.open(io, tmp.dir));
     var db = try Odb.openAt(std.testing.allocator, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(base);
     const tree = try db.write(base, .tree, "");
@@ -6540,7 +6541,7 @@ test "object discovery preserves optional index and hint read resources" {
     const loose = try std.mem.print(&loose_buf, "{s}/", .{tree.hex(&hex)[0..2]});
     const no_loose = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .prefix = loose } } }, .fault = .{ .fail = error.SystemResources }, .times = 0 }};
     try faults.setPlan(&no_loose);
-    try std.testing.expectError(error.SystemResources, Probe.collect(&db, io));
+    try expect.failure(error.SystemResources, Probe.collect(&db, io));
 }
 
 test "a cached loose body fits one buffered read and an end check" {
@@ -6561,8 +6562,8 @@ test "a cached loose body fits one buffered read and an end check" {
     defer faults.deinit();
     const found = try odb.readHeaderForPack(faults.io(), oid, bytes.len);
     defer gpa.free(found.bytes.?);
-    try std.testing.expectEqual(object.Type.blob, found.header.type);
-    try std.testing.expectEqualSlices(u8, &bytes, found.bytes.?);
+    try expect.equal(object.Type.blob, found.header.type);
+    try expect.equalSlices(u8, &bytes, found.bytes.?);
     try std.testing.expect(faults.count(.fileReadPositional) >= 1 and faults.count(.fileReadPositional) <= 2);
 }
 
@@ -6622,11 +6623,11 @@ test "an object read into a kept buffer is the object read, and borrows the buff
         const expected = try odb.read(io, oid);
         defer gpa.free(expected.bytes);
         const got = try odb.readInto(io, oid, &buffer);
-        try std.testing.expectEqual(expected.type, got.type);
-        try std.testing.expectEqualSlices(u8, expected.bytes, got.bytes);
+        try expect.equal(expected.type, got.type);
+        try expect.equalSlices(u8, expected.bytes, got.bytes);
         // Borrowed: the bytes are the buffer's.
-        try std.testing.expectEqual(buffer.items.ptr, got.bytes.ptr);
-        try std.testing.expectEqual(buffer.items.len, got.bytes.len);
+        try expect.equal(buffer.items.ptr, got.bytes.ptr);
+        try expect.equal(buffer.items.len, got.bytes.len);
     }
 
     // The pack's whole object, read again into a buffer already large
@@ -6636,11 +6637,11 @@ test "an object read into a kept buffer is the object read, and borrows the buff
     _ = try odb.readInto(io, whole, &buffer);
     const allocations = counting.allocations;
     const again = try odb.readInto(io, whole, &buffer);
-    try std.testing.expectEqual(allocations, counting.allocations);
-    try std.testing.expectEqual(before_ptr, again.bytes.ptr);
+    try expect.equal(allocations, counting.allocations);
+    try expect.equal(before_ptr, again.bytes.ptr);
 
     // A miss is the miss `read` gives, and leaves the buffer the caller's.
-    try std.testing.expectError(error.ObjectNotFound, odb.readInto(io, try Oid.parse(.sha1, &@as([40]u8, @splat('1'))), &buffer));
+    try expect.failure(error.ObjectNotFound, odb.readInto(io, try Oid.parse(.sha1, &@as([40]u8, @splat('1'))), &buffer));
     _ = try odb.readInto(io, names.items[0], &buffer);
 }
 
@@ -6664,17 +6665,17 @@ test "a batch of loose objects is made durable by one flush of each directory th
         fanouts.set(oid.raw()[0]);
     }
     // Each object was ordered before its name appeared, and no directory was flushed.
-    try std.testing.expectEqual(@as(u32, 0), seam.count(.sync_dir));
+    try expect.equal(@as(u32, 0), seam.count(.sync_dir));
     seam.reset();
     try odb.syncBatch(io);
     // The directories that received an object, and `objects`, which received them.
     // Linux hands airlock a handle it cannot sync and airlock syncs one it reopens, so the refused call is counted too.
     const reopened: u32 = if (builtin.target.os.tag == .linux) seam.count(.getfl) else 0;
-    try std.testing.expectEqual(@as(u32, @intCast(fanouts.count())) + 1 + reopened, seam.count(.sync_dir));
+    try expect.equal(@as(u32, @intCast(fanouts.count())) + 1 + reopened, seam.count(.sync_dir));
     // Nothing is left to flush.
     seam.reset();
     try odb.syncBatch(io);
-    try std.testing.expectEqual(@as(u32, 0), seam.count(.sync_dir));
+    try expect.equal(@as(u32, 0), seam.count(.sync_dir));
 }
 
 /// The file name `base` and `extension` make, written into `buf`, or `null`
@@ -6796,14 +6797,14 @@ test "a loose object takes its name as core.createObject says, and one already t
         try finalizeLoose(io, tmp.dir, "tmp", "obj", mode);
         var buf: [32]u8 = undefined;
         try std.testing.expectEqualStrings("bytes", try tmp.dir.readFile(io, "obj", &buf));
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "tmp", .{}));
+        try expect.failure(error.FileNotFound, tmp.dir.access(io, "tmp", .{}));
         // There already with the same bytes: kept, the temporary gone.
         try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "bytes" });
         try finalizeLoose(io, tmp.dir, "tmp", "obj", mode);
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "tmp", .{}));
+        try expect.failure(error.FileNotFound, tmp.dir.access(io, "tmp", .{}));
         // There already with other bytes: kept, and refused.
         try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "other" });
-        try std.testing.expectError(error.LooseObjectDiffers, finalizeLoose(io, tmp.dir, "tmp", "obj", mode));
+        try expect.failure(error.LooseObjectDiffers, finalizeLoose(io, tmp.dir, "tmp", "obj", mode));
         try std.testing.expectEqualStrings("bytes", try tmp.dir.readFile(io, "obj", &buf));
         try tmp.dir.deleteFile(io, "tmp");
         try tmp.dir.deleteFile(io, "obj");

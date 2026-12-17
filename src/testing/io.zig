@@ -2,6 +2,7 @@
 //! executor runs them: a layer whose state is the counts, so each test
 //! holds its own. Await every submitted task before reading them.
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const shakedown = @import("shakedown");
 
@@ -15,11 +16,11 @@ pub const Counts = struct {
     group_async: std.atomic.Value(usize) = .init(0),
     group_concurrent: std.atomic.Value(usize) = .init(0),
 
-    pub fn expect(c: *const Counts, async_groups: usize, concurrent_groups: usize) !void {
-        try std.testing.expectEqual(@as(usize, 0), c.async_count.load(.monotonic));
-        try std.testing.expectEqual(@as(usize, 0), c.concurrent_count.load(.monotonic));
-        try std.testing.expectEqual(async_groups, c.group_async.load(.monotonic));
-        try std.testing.expectEqual(concurrent_groups, c.group_concurrent.load(.monotonic));
+    pub fn expectSettled(c: *const Counts, async_groups: usize, concurrent_groups: usize) !void {
+        try expect.equal(@as(usize, 0), c.async_count.load(.monotonic));
+        try expect.equal(@as(usize, 0), c.concurrent_count.load(.monotonic));
+        try expect.equal(async_groups, c.group_async.load(.monotonic));
+        try expect.equal(concurrent_groups, c.group_concurrent.load(.monotonic));
     }
 };
 

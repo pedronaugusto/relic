@@ -2,6 +2,7 @@
 //! same bytes and the same exit status.
 
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,7 +34,7 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository, args: 
         std.debug.print("git grep {any}: exit {d}\n{s}\n", .{ args, c.code, c.stderr });
     }
     try std.testing.expectEqualStrings(c.stdout, out.written());
-    try std.testing.expectEqual(c.code == 0, outcome.matched);
+    try expect.equal(c.code == 0, outcome.matched);
 }
 
 /// An empty pattern, which matches every line. git matches a pattern with no
@@ -186,10 +187,10 @@ test "--and, --or, --not, parentheses and --all-match select lines and files as 
 
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .@"and", .{ .pattern = "a" } } }));
-    try std.testing.expectError(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .open, .{ .pattern = "a" } } }));
-    try std.testing.expectError(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .{ .pattern = "a" }, .close } }));
-    try std.testing.expectError(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .{ .pattern = "a" }, .not } }));
+    try expect.failure(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .@"and", .{ .pattern = "a" } } }));
+    try expect.failure(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .open, .{ .pattern = "a" } } }));
+    try expect.failure(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .{ .pattern = "a" }, .close } }));
+    try expect.failure(error.InvalidExpression, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .expression = &.{ .{ .pattern = "a" }, .not } }));
 }
 
 const functions_c =
@@ -332,7 +333,7 @@ test "-P matches through the caller's matcher, and without one is refused by nam
     try compare(gpa, io, &git, &repo, &.{ "-F", "-w", "-c", "-e", "count", "--and", "--not", "-e", "x *" }, .{ .expression = &.{ .{ .pattern = "count" }, .@"and", .not, .{ .pattern = "x *" } }, .syntax = .perl, .perl = perl, .word = true, .show = .count });
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.UnsupportedPerlRegex, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"a"}, .syntax = .perl }));
+    try expect.failure(error.UnsupportedPerlRegex, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"a"}, .syntax = .perl }));
 }
 
 fn randomAtom(a: Allocator, random: std.Random, out: *std.ArrayList(u8), depth: u32, extended: bool) !void {
@@ -447,11 +448,11 @@ test "patterns made of braces, brackets, anchors and repetitions compile and mat
             if (c.code > 1) std.debug.print("git refused {s} {s}: {s}\n", .{ flag, pattern.items, c.stderr });
             try std.testing.expect(c.code <= 1);
             try std.testing.expectEqualStrings(c.stdout, out.written());
-            try std.testing.expectEqual(c.code == 0, outcome.matched);
+            try expect.equal(c.code == 0, outcome.matched);
         } else |err| {
             if (c.code != 128) std.debug.print("relic refused {s} {s} ({t}); git: exit {d}\n", .{ flag, pattern.items, err, c.code });
-            try std.testing.expectEqual(error.InvalidPattern, err);
-            try std.testing.expectEqual(@as(u8, 128), c.code);
+            try expect.equal(error.InvalidPattern, err);
+            try expect.equal(@as(u8, 128), c.code);
         }
     }
 }
@@ -501,7 +502,7 @@ test "git grep --color=always comes out byte for byte, under color.grep.<slot> a
     // a slot grep does not have is refused, as git dies on it
     var config = try config_mod.Config.parseText(gpa, "[color \"grep\"]\n\tbogus = red\n", .local);
     defer config.deinit();
-    try std.testing.expectError(error.UnknownColorSlot, grep_mod.Colors.configured(&config, color.Output.always));
+    try expect.failure(error.UnknownColorSlot, grep_mod.Colors.configured(&config, color.Output.always));
 }
 
 test "grep --recurse-submodules searches submodules as git's does" {

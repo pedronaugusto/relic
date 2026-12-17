@@ -2,6 +2,7 @@
 //! same counts, and the same patch text byte for byte.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 
 const testgit = @import("../testing/git.zig");
@@ -346,12 +347,12 @@ test "gitlink counts and patch text agree with git" {
     defer pair.deinit(gpa, io);
     var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{});
     defer changes.deinit();
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
+    try expect.equal(@as(usize, 1), changes.items.len);
 
     const counts = try diff.numstat(gpa, io, .{ .db = &pair.db, .changes = changes.items }, .{});
     defer gpa.free(counts);
-    try std.testing.expectEqual(@as(u32, 1), counts[0].plus);
-    try std.testing.expectEqual(@as(u32, 1), counts[0].minus);
+    try expect.equal(@as(u32, 1), counts[0].plus);
+    try expect.equal(@as(u32, 1), counts[0].minus);
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -415,7 +416,7 @@ test "the hunk header carries the enclosing line git puts there" {
 
     var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{});
     defer changes.deinit();
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
+    try expect.equal(@as(usize, 1), changes.items.len);
 
     for ([_]u32{ 0, 1, 3, 5 }) |context| {
         var out: std.Io.Writer.Allocating = .init(gpa);
@@ -474,13 +475,13 @@ test "rename detection finds what git -M finds" {
     // With detection, both moves are renames and git agrees which is which.
     var renamed = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{} });
     defer renamed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), renamed.items.len);
+    try expect.equal(@as(usize, 2), renamed.items.len);
     for (renamed.items) |change| {
-        try std.testing.expectEqual(diff.Status.renamed, change.status);
+        try expect.equal(diff.Status.renamed, change.status);
         try std.testing.expect(change.similarity >= 50);
     }
     const exact = renamed.find("elsewhere.txt").?;
-    try std.testing.expectEqual(@as(u8, 100), exact.similarity);
+    try expect.equal(@as(u8, 100), exact.similarity);
     try std.testing.expectEqualStrings("exact.txt", exact.old.?.path);
     const inexact = renamed.find("after.txt").?;
     try std.testing.expectEqualStrings("before.txt", inexact.old.?.path);
@@ -503,7 +504,7 @@ test "a diff against the empty tree is every file added" {
     var changes = try diff.tree(gpa, io, &pair.db, .{ .old = null, .new = pair.new }, .{});
     defer changes.deinit();
     for (changes.items) |change| {
-        try std.testing.expectEqual(diff.Status.added, change.status);
+        try expect.equal(diff.Status.added, change.status);
     }
     const expected = try pair.repo.run(io, &.{ "ls-tree", "-r", "--name-only", pair.new_text });
     defer gpa.free(expected);
@@ -514,7 +515,7 @@ test "a diff against the empty tree is every file added" {
         try std.testing.expect(changes.find(line) != null);
         count += 1;
     }
-    try std.testing.expectEqual(count, changes.items.len);
+    try expect.equal(count, changes.items.len);
 }
 
 const frob_before =
@@ -763,7 +764,7 @@ fn expectCorpusLikeGit(
 
         var got = try parallax.diffLines(gpa, old.items, new.items, options);
         defer got.deinit();
-        std.testing.expectEqualSlices(parallax.Change, expected, got.diff.changes) catch |err| {
+        expect.equalSlices(parallax.Change, expected, got.diff.changes) catch |err| {
             std.debug.print("{s}, case {d}\n", .{ flag, case });
             return err;
         };
@@ -845,13 +846,13 @@ test "diff.algorithm picks the algorithm git picks when none is asked for" {
 
     var bogus = try config_mod.Config.parseText(gpa, "[diff]\n\talgorithm = sideways\n", .local);
     defer bogus.deinit();
-    try std.testing.expectError(error.UnknownDiffAlgorithm, diff.configured(&bogus, .{}));
+    try expect.failure(error.UnknownDiffAlgorithm, diff.configured(&bogus, .{}));
     var histogram = try config_mod.Config.parseText(gpa, "[diff]\n\talgorithm = HISTOGRAM\n", .local);
     defer histogram.deinit();
-    try std.testing.expectEqual(diff.Algorithm.histogram, (try diff.configured(&histogram, .{})).algorithm);
+    try expect.equal(diff.Algorithm.histogram, (try diff.configured(&histogram, .{})).algorithm);
     var absent = config_mod.Config.initEmpty(gpa);
     defer absent.deinit();
-    try std.testing.expectEqual(diff.Algorithm.histogram, (try diff.configured(&absent, .{ .algorithm = .histogram })).algorithm);
+    try expect.equal(diff.Algorithm.histogram, (try diff.configured(&absent, .{ .algorithm = .histogram })).algorithm);
 }
 
 test "under a whitespace option a context line is the new side's, \\v and \\f are text, and a heading keeps them, as git diff prints it" {
@@ -1045,14 +1046,14 @@ test "diff.renames and diff.renameLimit read as git log reads them: every value,
         errdefer std.debug.print("settings: {s}\ngit: {d} {s}{s}\n", .{ text.items, theirs.code, theirs.stdout, theirs.stderr });
         const ours = diff.RenameSettings.read(&config);
         if (theirs.code != 0) {
-            try std.testing.expectError(error.InvalidDiffSetting, ours);
+            try expect.failure(error.InvalidDiffSetting, ours);
             continue;
         }
         const options = (try ours).options();
         const renamed = std.mem.find(u8, theirs.stdout, "\nR") != null or std.mem.startsWith(u8, theirs.stdout, "R");
         const copied = std.mem.find(u8, theirs.stdout, "C") != null;
-        try std.testing.expectEqual(renamed, options != null);
-        try std.testing.expectEqual(copied, options != null and options.?.detect_copies);
+        try expect.equal(renamed, options != null);
+        try expect.equal(copied, options != null and options.?.detect_copies);
     }
 }
 
@@ -1306,7 +1307,7 @@ test "diff.colorMoved and diff.colorMovedWS values git dies on are refused" {
     for ([_][]const u8{ "[diff]\n\tcolorMoved = Zebra\n", "[diff]\n\tcolorMovedWS\n", "[diff]\n\tcolorMovedWS = allow-indentation-change,ignore-all-space\n", "[diff]\n\tcolorMovedWS = sideways\n" }) |text| {
         var config = try config_mod.Config.parseText(std.testing.allocator, text, .local);
         defer config.deinit();
-        try std.testing.expectError(error.InvalidDiffSetting, diff.configured(&config, .{}));
+        try expect.failure(error.InvalidDiffSetting, diff.configured(&config, .{}));
     }
 }
 

@@ -14,6 +14,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -478,8 +479,8 @@ test "every instruction reads and writes back as git writes it" {
         "\n";
     var list = try parse(gpa, sheet, TestResolver{}, .{});
     defer list.deinit();
-    try std.testing.expectEqual(@as(usize, 19), list.items.items.len);
-    try std.testing.expectEqual(@as(usize, 17), list.count());
+    try expect.equal(@as(usize, 19), list.items.items.len);
+    try expect.equal(@as(usize, 17), list.count());
     const written = try toBytes(gpa, list.items.items, .{}, TestResolver{});
     defer gpa.free(written);
     try std.testing.expectEqualStrings(
@@ -526,14 +527,14 @@ test "a bad line is refused with its number and why" {
     };
     for (cases) |case| {
         var diagnostic: Diagnostic = .{};
-        try std.testing.expectError(error.InvalidTodoLine, parse(gpa, case.sheet, TestResolver{}, .{ .diagnostic = &diagnostic }));
-        try std.testing.expectEqual(case.line, diagnostic.line);
-        try std.testing.expectEqual(case.reason, diagnostic.reason);
+        try expect.failure(error.InvalidTodoLine, parse(gpa, case.sheet, TestResolver{}, .{ .diagnostic = &diagnostic }));
+        try expect.equal(case.line, diagnostic.line);
+        try expect.equal(case.reason, diagnostic.reason);
     }
     var diagnostic: Diagnostic = .{};
-    try std.testing.expectError(error.InvalidTodoLine, parse(gpa, "pick f123456\n", TestResolver{}, .{ .rebase = true, .diagnostic = &diagnostic }));
-    try std.testing.expectEqual(Diagnostic.Reason.merge_commit, diagnostic.reason);
-    try std.testing.expectError(error.FixupWithoutCommit, parse(gpa, "# c\nfixup 1234567\n", TestResolver{}, .{}));
+    try expect.failure(error.InvalidTodoLine, parse(gpa, "pick f123456\n", TestResolver{}, .{ .rebase = true, .diagnostic = &diagnostic }));
+    try expect.equal(Diagnostic.Reason.merge_commit, diagnostic.reason);
+    try expect.failure(error.FixupWithoutCommit, parse(gpa, "# c\nfixup 1234567\n", TestResolver{}, .{}));
     var ok = try parse(gpa, "fixup 1234567\n", TestResolver{}, .{ .fixup_first_ok = true });
     ok.deinit();
 }
@@ -556,10 +557,10 @@ fn fuzzTodo(_: void, case: *shakedown.Case) anyerror!void {
     defer gpa.free(written);
     var again = try parse(gpa, written, TestResolver{}, .{ .fixup_first_ok = true });
     defer again.deinit();
-    try std.testing.expectEqual(list.items.items.len, again.items.items.len);
+    try expect.equal(list.items.items.len, again.items.items.len);
     for (list.items.items, again.items.items) |a, b| {
-        try std.testing.expectEqual(a.command, b.command);
-        try std.testing.expectEqual(a.commit, b.commit);
+        try expect.equal(a.command, b.command);
+        try expect.equal(a.commit, b.commit);
     }
 }
 

@@ -3,6 +3,7 @@
 //! compared.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const suite = @import("../testing/helpers.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -275,7 +276,7 @@ test "an index git wrote with FSMN is written back byte for byte" {
     for (index.entries.items) |entry| try std.testing.expect(entry.fsmonitor_valid);
     const written = try index.toBytes(.{});
     defer gpa.free(written);
-    try std.testing.expectEqualSlices(u8, original, written);
+    try expect.equalSlices(u8, original, written);
 }
 
 test "a version 1 hook, and a version 2 question falling back to version 1, as git asks them" {

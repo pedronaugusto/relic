@@ -3,6 +3,7 @@
 //! client takes from git's server what git's client takes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testing_io = @import("../testing/io.zig");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;
@@ -141,7 +142,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
         defer theirs.deinit(gpa);
         var ours = try gitArchive(gpa, io, &git, path, helper, args);
         defer ours.deinit(gpa);
-        std.testing.expectEqual(theirs.code, ours.code) catch |err| {
+        expect.equal(theirs.code, ours.code) catch |err| {
             std.debug.print("{any}: git {d} {s}\nrelic {d} {s}\n", .{ args, theirs.code, theirs.stderr, ours.code, ours.stderr });
             return err;
         };
@@ -161,7 +162,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
         defer theirs.deinit(gpa);
         var ours = try gitArchive(gpa, io, &git, path, helper, args);
         defer ours.deinit(gpa);
-        try std.testing.expectEqual(theirs.code, ours.code);
+        try expect.equal(theirs.code, ours.code);
         if (std.mem.startsWith(u8, theirs.stderr, "remote: ")) {
             const first = theirs.stderr[0 .. std.mem.findScalar(u8, theirs.stderr, '\n') orelse theirs.stderr.len];
             std.testing.expect(std.mem.find(u8, ours.stderr, first) != null) catch |err| {
@@ -179,7 +180,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     defer theirs.deinit(gpa);
     var ours = try gitArchive(gpa, io, &git, path, helper, &.{head});
     defer ours.deinit(gpa);
-    try std.testing.expectEqual(@as(u8, 0), ours.code);
+    try expect.equal(@as(u8, 0), ours.code);
     try std.testing.expect(std.mem.eql(u8, theirs.stdout, ours.stdout));
 
     // Asked from another repository: git runs the server where it is run,
@@ -190,7 +191,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     defer theirs_away.deinit(gpa);
     var ours_away = try gitArchive(gpa, io, &elsewhere, path, helper, &.{"HEAD"});
     defer ours_away.deinit(gpa);
-    try std.testing.expectEqual(@as(u8, 0), ours_away.code);
+    try expect.equal(@as(u8, 0), ours_away.code);
     try std.testing.expect(try same(gpa, theirs_away.stdout, ours_away.stdout));
 }
 
@@ -245,7 +246,7 @@ test "relic's client takes git's archive, here and from git's upload-archive ove
         var said: remote.Said = .{};
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        try std.testing.expectError(error.ArchiveFailed, remote.fetch(gpa, io, &out.writer, .{ .url = url, .args = &.{"nowhere"} }, .{
+        try expect.failure(error.ArchiveFailed, remote.fetch(gpa, io, &out.writer, .{ .url = url, .args = &.{"nowhere"} }, .{
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .config = repo.configuration(),
             .said = &said,

@@ -15,6 +15,7 @@
 //! would refuse is `error.InvalidRefspec` here too.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 
@@ -261,7 +262,7 @@ test "a fetch refspec reads as git reads it, force and pattern and all" {
     try testing.expect((try Refspec.parse(long ++ ":refs/heads/x", .fetch, .sha256)).exact_oid);
     try testing.expect(!(try Refspec.parse("0123456789012345678901234567890123456789:refs/heads/x", .fetch, .sha256)).exact_oid);
     _ = try Refspec.parse("^" ++ long, .fetch, .sha1);
-    try testing.expectError(error.InvalidRefspec, Refspec.parse("^" ++ long, .fetch, .sha256));
+    try expect.failure(error.InvalidRefspec, Refspec.parse("^" ++ long, .fetch, .sha256));
     const no_dst = try Refspec.parse("main", .fetch, .sha1);
     try testing.expect(no_dst.dst == null);
     const empty_dst = try Refspec.parse("main:", .fetch, .sha1);
@@ -315,14 +316,14 @@ test "what git refuses is refused by name" {
         "refs/heads/a:refs/heads/b.lock",
         "refs/heads/**:refs/remotes/**",
     }) |text| {
-        try testing.expectError(error.InvalidRefspec, Refspec.parse(text, .fetch, .sha1));
+        try expect.failure(error.InvalidRefspec, Refspec.parse(text, .fetch, .sha1));
     }
     for ([_][]const u8{
         "refs/heads/main:", // an empty push destination
         "refs/heads/*:refs/heads/x",
         "HEAD~1", // an expression with nowhere named to go
     }) |text| {
-        try testing.expectError(error.InvalidRefspec, Refspec.parse(text, .push, .sha1));
+        try expect.failure(error.InvalidRefspec, Refspec.parse(text, .push, .sha1));
     }
 }
 
@@ -338,7 +339,7 @@ fn fuzzParse(_: void, case: *shakedown.Case) anyerror!void {
     for ([_]Direction{ .fetch, .push }) |direction| {
         const spec = Refspec.parse(input, direction, .sha1) catch |err| {
             // Text that is no refspec is refused as one.
-            try testing.expectEqual(error.InvalidRefspec, err);
+            try expect.equal(error.InvalidRefspec, err);
             continue;
         };
         // A name a pattern maps onto its destination maps back onto itself:

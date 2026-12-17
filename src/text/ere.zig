@@ -7,6 +7,7 @@
 const ErrorNamespace = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown_mod = @import("shakedown");
 const Allocator = std.mem.Allocator;
 
@@ -82,13 +83,13 @@ test "a pattern matches where POSIX extended expressions match" {
     }) |case| {
         var p = try Pattern.compile(testing.allocator, case.pattern);
         defer p.deinit();
-        testing.expectEqual(case.match, try p.search(testing.allocator, case.text)) catch |err| {
+        expect.equal(case.match, try p.search(testing.allocator, case.text)) catch |err| {
             std.debug.print("{s} on {s}\n", .{ case.pattern, case.text });
             return err;
         };
     }
     for ([_][]const u8{ "(ab", "[abc", "a{3,2}", "\\" }) |bad| {
-        try testing.expectError(error.InvalidPattern, Pattern.compile(testing.allocator, bad));
+        try expect.failure(error.InvalidPattern, Pattern.compile(testing.allocator, bad));
     }
 }
 
@@ -1213,7 +1214,7 @@ test "a regex finds the leftmost, longest match, in basic and extended syntax" {
         var r = try Regex.compile(testing.allocator, case.pattern, .{ .syntax = case.syntax, .icase = case.icase });
         defer r.deinit();
         const got = try r.find(testing.allocator, case.text, false);
-        testing.expectEqual(case.want, got) catch |err| {
+        expect.equal(case.want, got) catch |err| {
             std.debug.print("{s} on {s}\n", .{ case.pattern, case.text });
             return err;
         };
@@ -1239,13 +1240,13 @@ test "a back-reference takes the way glibc takes: the furthest end any assignmen
         var r = try Regex.compile(testing.allocator, case.pattern, .{ .syntax = case.syntax, .icase = case.icase });
         defer r.deinit();
         const got = try r.find(testing.allocator, case.text, false);
-        testing.expectEqual(case.want, got) catch |err| {
+        expect.equal(case.want, got) catch |err| {
             std.debug.print("{s} on {s}\n", .{ case.pattern, case.text });
             return err;
         };
     }
-    try testing.expectError(error.InvalidPattern, Regex.compile(testing.allocator, "\\1(a)", .{}));
-    try testing.expectError(error.InvalidPattern, Regex.compile(testing.allocator, "\\(a\\1\\)", .{ .syntax = .basic }));
+    try expect.failure(error.InvalidPattern, Regex.compile(testing.allocator, "\\1(a)", .{}));
+    try expect.failure(error.InvalidPattern, Regex.compile(testing.allocator, "\\(a\\1\\)", .{ .syntax = .basic }));
 }
 
 test "fuzz: any regex compiles or is refused, and any match is within the line" {
@@ -1294,7 +1295,7 @@ test "boolean ERE uses git extensions and captures" {
     }) |case| {
         var p = try Pattern.compile(testing.allocator, case[0]);
         defer p.deinit();
-        try testing.expectEqual(case[2], try p.search(testing.allocator, case[1]));
+        try expect.equal(case[2], try p.search(testing.allocator, case[1]));
     }
 }
 
@@ -1322,14 +1323,14 @@ test "regex adapters share newline policy and bounded backreferences" {
     try std.testing.expect(try whole.search(gpa, "one\ntwo"));
     var lines = try Regex.compile(gpa, "one.two", .{});
     defer lines.deinit();
-    try std.testing.expectEqual(@as(?Match, null), try lines.find(gpa, "one\ntwo", false));
+    try expect.equal(@as(?Match, null), try lines.find(gpa, "one\ntwo", false));
     var anchors = try Regex.compile(gpa, "^two$", .{});
     defer anchors.deinit();
     try std.testing.expect((try anchors.find(gpa, "one\ntwo", true)) != null);
     var backref = try Pattern.compile(gpa, "(a*)*\\1b");
     defer backref.deinit();
     const text: [1024]u8 = @splat('a');
-    try std.testing.expectError(error.PatternTooComplex, backref.search(gpa, &text));
+    try expect.failure(error.PatternTooComplex, backref.search(gpa, &text));
 }
 
 test "ERE adapters refuse repetition operators with no operand" {
@@ -1338,12 +1339,12 @@ test "ERE adapters refuse repetition operators with no operand" {
             var p = compiled;
             defer p.deinit();
             try testing.expect(false);
-        } else |err| try testing.expectEqual(error.InvalidPattern, err);
+        } else |err| try expect.equal(error.InvalidPattern, err);
         if (Regex.compile(testing.allocator, pattern, .{})) |compiled| {
             var r = compiled;
             defer r.deinit();
             try testing.expect(false);
-        } else |err| try testing.expectEqual(error.InvalidPattern, err);
+        } else |err| try expect.equal(error.InvalidPattern, err);
     }
     var literal = try Regex.compile(testing.allocator, "*a", .{ .syntax = .basic });
     defer literal.deinit();
@@ -1356,12 +1357,12 @@ test "ERE adapters reject reversed and oversized intervals" {
             var p = compiled;
             defer p.deinit();
             try testing.expect(false);
-        } else |err| try testing.expectEqual(error.InvalidPattern, err);
+        } else |err| try expect.equal(error.InvalidPattern, err);
         if (Regex.compile(testing.allocator, pattern, .{})) |compiled| {
             var r = compiled;
             defer r.deinit();
             try testing.expect(false);
-        } else |err| try testing.expectEqual(error.InvalidPattern, err);
+        } else |err| try expect.equal(error.InvalidPattern, err);
     }
 }
 
@@ -1396,7 +1397,7 @@ test "patterns compile or are refused as git's compat/regex reads them" {
             try testing.expect(case[2]);
         } else |err| {
             if (case[2]) std.debug.print("{s} ({t}) refused\n", .{ case[0], case[1] });
-            try testing.expectEqual(error.InvalidPattern, err);
+            try expect.equal(error.InvalidPattern, err);
             try testing.expect(!case[2]);
         }
     }
@@ -1411,6 +1412,6 @@ test "findGroups reports what each group took, null for one that took no part, a
     try testing.expectEqualStrings("refs/virtual/12/heads/", line[whole.start..whole.end]);
     try testing.expectEqualStrings("12", line[groups[1].?.start..groups[1].?.end]);
     try testing.expectEqualStrings("heads", line[groups[2].?.start..groups[2].?.end]);
-    try testing.expectEqual(@as(?Match, null), groups[3]);
-    try testing.expectEqual(@as(?Match, null), try r.findGroups("refs/heads/main", &groups));
+    try expect.equal(@as(?Match, null), groups[3]);
+    try expect.equal(@as(?Match, null), try r.findGroups("refs/heads/main", &groups));
 }

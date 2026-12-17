@@ -27,6 +27,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const input = @import("input.zig");
 const decimal = @import("../text.zig").decimal;
@@ -1160,12 +1161,12 @@ test "a conflict is named and normalized as git's rerere names it, whichever sid
     const theirs_first = "top\n<<<<<<< topic\nyours\n=======\nmine\n>>>>>>> HEAD\nend\n";
     const one = try normalize(a, ours_first, 7, .sha1);
     const two = try normalize(a, theirs_first, 7, .sha1);
-    try std.testing.expectEqual(@as(i8, 1), one.conflicts);
+    try expect.equal(@as(i8, 1), one.conflicts);
     try std.testing.expectEqualStrings(one.id.?, two.id.?);
     try std.testing.expectEqualStrings("top\n<<<<<<<\nmine\n=======\nyours\n>>>>>>>\nend\n", one.text);
     try std.testing.expectEqualStrings(one.text, two.text);
     const clean = try normalize(a, "no markers here\n<<<<<<<< eight\n", 7, .sha1);
-    try std.testing.expectEqual(@as(i8, 0), clean.conflicts);
+    try expect.equal(@as(i8, 0), clean.conflicts);
 }
 
 test "a marker ends at a space, a tab or a line end, as git's isspace has it, and may be any length" {
@@ -1177,7 +1178,7 @@ test "a marker ends at a space, a tab or a line end, as git's isspace has it, an
     for ([_][]const u8{ "\x0b", "\x0c" }) |space| {
         const text = try a.print("<<<<<<< a\nmine\n=======\nyours\n======={s}\n>>>>>>> b\n", .{space});
         const n = try normalize(a, text, 7, .sha1);
-        try std.testing.expectEqual(@as(i8, 1), n.conflicts);
+        try expect.equal(@as(i8, 1), n.conflicts);
         const want = try a.print("<<<<<<<\nmine\n=======\nyours\n======={s}\n>>>>>>>\n", .{space});
         try std.testing.expectEqualStrings(want, n.text);
     }
@@ -1185,22 +1186,22 @@ test "a marker ends at a space, a tab or a line end, as git's isspace has it, an
     var merged = try blob_merge.blobs(a, std.testing.io, .{ .ancestor = "base\n", .ours = "mine\n", .theirs = "yours\n" }, .{ .marker_size = 300 });
     defer merged.deinit();
     try std.testing.expect(std.mem.startsWith(u8, merged.bytes, @as([300]u8, @splat('<')) ++ " "));
-    try std.testing.expectEqual(@as(i8, 1), (try normalize(a, merged.bytes, 300, .sha1)).conflicts);
+    try expect.equal(@as(i8, 1), (try normalize(a, merged.bytes, 300, .sha1)).conflicts);
 }
 
 test "a variant is digits, no sign, and no more than rerere keeps" {
-    try std.testing.expectEqual(@as(?i32, 0), variantOf("preimage", "preimage"));
-    try std.testing.expectEqual(@as(?i32, 3), variantOf("preimage.3", "preimage"));
+    try expect.equal(@as(?i32, 0), variantOf("preimage", "preimage"));
+    try expect.equal(@as(?i32, 3), variantOf("preimage.3", "preimage"));
     for ([_][]const u8{ "preimage.-1", "preimage.+1", "preimage.", "preimage.2147483647", "preimage.99999999999", "preimage.1x" }) |name| {
-        try std.testing.expectEqual(@as(?i32, null), variantOf(name, "preimage"));
+        try expect.equal(@as(?i32, null), variantOf(name, "preimage"));
     }
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const id = &@as([40]u8, @splat('a'));
-    try std.testing.expectError(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ ".-1\tf\x00", .sha1));
-    try std.testing.expectError(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ ".2147483647\tf\x00", .sha1));
-    try std.testing.expectError(error.MalformedMergeRr, parseMergeRr(arena.allocator(), "../../victim/" ++ @as([27]u8, @splat('a')) ++ "\tf\x00", .sha1));
-    try std.testing.expectError(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ "\t../outside\x00", .sha1));
+    try expect.failure(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ ".-1\tf\x00", .sha1));
+    try expect.failure(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ ".2147483647\tf\x00", .sha1));
+    try expect.failure(error.MalformedMergeRr, parseMergeRr(arena.allocator(), "../../victim/" ++ @as([27]u8, @splat('a')) ++ "\tf\x00", .sha1));
+    try expect.failure(error.MalformedMergeRr, parseMergeRr(arena.allocator(), id ++ "\t../outside\x00", .sha1));
 }
 
 test "fuzz: any bytes are a MERGE_RR or a named failure" {
@@ -1248,11 +1249,11 @@ test "a rerere run holds MERGE_RR.lock from its read to its write, and is refuse
     try g.writeFile(io, ".git/MERGE_RR.lock", "");
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
-    try std.testing.expectError(error.LockHeld, run(gpa, io, &repo, &locked.index, .{}));
-    try std.testing.expectError(error.LockHeld, clear(gpa, io, &repo));
+    try expect.failure(error.LockHeld, run(gpa, io, &repo, &locked.index, .{}));
+    try expect.failure(error.LockHeld, clear(gpa, io, &repo));
     try g.dir.deleteFile(io, ".git/MERGE_RR.lock");
     var outcome = try run(gpa, io, &repo, &locked.index, .{});
     outcome.deinit();
     try g.dir.access(io, ".git/MERGE_RR", .{});
-    try std.testing.expectError(error.FileNotFound, g.dir.access(io, ".git/MERGE_RR.lock", .{}));
+    try expect.failure(error.FileNotFound, g.dir.access(io, ".git/MERGE_RR.lock", .{}));
 }

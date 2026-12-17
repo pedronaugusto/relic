@@ -4,6 +4,7 @@
 //! with its paths and its kind.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -117,7 +118,7 @@ fn expectSameMergeOf(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const 
             var result = r;
             result.deinit();
         } else |_| {}
-        std.testing.expectError(error.DirectoryRenameLostStage, merged) catch |err| {
+        expect.failure(error.DirectoryRenameLostStage, merged) catch |err| {
             std.debug.print("git's merge-tree of {s} and {s} failed without a tree: {s}\n", .{ ours, theirs, git.stderr });
             return err;
         };
@@ -214,7 +215,7 @@ test "a directory rename split is unclean with no path conflicted, as git's merg
     const tips = try revParsePair(gpa, io, &repo, "main", "topic");
     var result = try ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
     defer result.deinit();
-    try std.testing.expectEqual(0, result.conflicted.len);
+    try expect.equal(0, result.conflicted.len);
     try std.testing.expect(!result.isClean());
 }
 
@@ -256,7 +257,7 @@ test "trees nested to git's depth limit merge, and deeper ones are refused by na
         const tips = try revParsePair(gpa, io, &repo, "main", "topic");
         const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
         if (depth > ort.max_tree_depth) {
-            try std.testing.expectError(error.TreeTooDeep, merged);
+            try expect.failure(error.TreeTooDeep, merged);
         } else {
             var result = try merged;
             defer result.deinit();
@@ -1619,11 +1620,11 @@ test "a tree naming a path twice is refused, as git 2.56's merge refuses it" {
     for (&commits, [_]Oid{ base, ours, theirs }, 0..) |*c, tree, i| c.* = try repo.line(io, &.{ "commit-tree", "-m", "t", tree.hex(&hex[i]) });
     defer for (commits) |c| gpa.free(c);
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "merge-tree", "--write-tree", "--merge-base", commits[0], commits[1], commits[2] }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "merge-tree", "--write-tree", "--merge-base", commits[0], commits[1], commits[2] }));
 
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    try std.testing.expectError(error.DuplicateTreeEntry, ort.trees(gpa, io, &db, .{ .base = base, .ours = ours, .theirs = theirs }, .{}));
+    try expect.failure(error.DuplicateTreeEntry, ort.trees(gpa, io, &db, .{ .base = base, .ours = ours, .theirs = theirs }, .{}));
 }

@@ -8,6 +8,7 @@
 //! names nothing else.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 
@@ -109,7 +110,7 @@ test "a short name grows until it names one object" {
     var buf: [hash.max_hex_len]u8 = undefined;
     const short = try unique(io, &db, pair.?[0], 4, &buf);
     try std.testing.expect(short.len >= 6);
-    try std.testing.expectEqual(pair.?[0], try db.findPrefix(io, short));
+    try expect.equal(pair.?[0], try db.findPrefix(io, short));
 }
 
 test "a packed object is found by any prefix that names it alone" {
@@ -155,13 +156,13 @@ test "a packed object is found by any prefix that names it alone" {
         const got = db.findPrefix(io, prefix);
         if (prefix.len < 2) {
             // The database asks for two digits at least.
-            try std.testing.expectError(error.ObjectNotFound, got);
+            try expect.failure(error.ObjectNotFound, got);
         } else if (ambiguous) {
-            try std.testing.expectError(error.AmbiguousPrefix, got);
+            try expect.failure(error.AmbiguousPrefix, got);
         } else if (expected) |oid| {
             try std.testing.expect((try got).eql(oid));
         } else {
-            try std.testing.expectError(error.ObjectNotFound, got);
+            try expect.failure(error.ObjectNotFound, got);
         }
     }
 }

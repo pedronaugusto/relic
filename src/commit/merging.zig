@@ -15,6 +15,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const state_file = @import("../repo/state.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1622,5 +1623,5 @@ test "a merge of the upstream refuses a remote whose fetch refspec git cannot re
     defer repo.deinit(io);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try std.testing.expectError(error.InvalidRefspec, upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
+    try expect.failure(error.InvalidRefspec, upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
 }

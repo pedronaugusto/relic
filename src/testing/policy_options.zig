@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("expect.zig");
 const relic = @import("../relic.zig");
 /// relic_lfs's root.
 const relic_lfs = @import("../lfs.zig");
@@ -25,5 +26,5 @@ test "conversion handles use open and explicit cleanup Io" {
     const Session = relic.worktree.convert.Session;
     try std.testing.expect(@hasDecl(Session, "open"));
     try std.testing.expect(!@hasDecl(Session, "init"));
-    try std.testing.expectEqual(@as(usize, 2), @typeInfo(@TypeOf(Session.deinit)).@"fn".param_types.len);
+    try expect.equal(@as(usize, 2), @typeInfo(@TypeOf(Session.deinit)).@"fn".param_types.len);
 }

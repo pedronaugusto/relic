@@ -14,6 +14,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -231,10 +232,10 @@ test "a gitlink's format refusals are no commit, and its filesystem refusals are
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1 } }, .fault = .{ .fail = err }, .times = 0 }};
         try faults.setPlan(&plan);
         // No configuration is a version 0 repository's.
-        if (err == error.FileNotFound) try Probe.store(&g, io) else try std.testing.expectError(err, Probe.store(&g, io));
+        if (err == error.FileNotFound) try Probe.store(&g, io) else try expect.failure(err, Probe.store(&g, io));
     }
 
     const real = std.testing.io;
     try tmp.dir.writeFile(real, .{ .sub_path = "config", .data = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknown = yes\n" });
-    try std.testing.expectError(error.UnsupportedExtension, Probe.store(&g, real));
+    try expect.failure(error.UnsupportedExtension, Probe.store(&g, real));
 }

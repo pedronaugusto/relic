@@ -9,6 +9,7 @@
 //! credential options take.
 
 const std = @import("std");
+const expect = @import("../../../testing/expect.zig");
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
@@ -465,7 +466,7 @@ test "a cancel that lands in sending an answer is the daemon's end, not lost wit
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_write, .n = 1 } }, .fault = .cancel, .times = 1 }};
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
-    try std.testing.expectError(error.Canceled, sendAnswer(gpa, faults.io(), served, &e, false));
+    try expect.failure(error.Canceled, sendAnswer(gpa, faults.io(), served, &e, false));
 }
 
 test "a cancel that stops the read of a request is the daemon's end, not a client served" {
@@ -488,7 +489,7 @@ test "a cancel that stops the read of a request is the daemon's end, not a clien
     // `serveOne` reads and answers; the listening socket is not its.
     var d: Daemon = .{ .gpa = gpa, .io = faults.io(), .server = undefined, .socket_path = &.{} };
     defer d.entries.deinit(gpa);
-    try std.testing.expectError(error.Canceled, d.serveOne(served));
+    try expect.failure(error.Canceled, d.serveOne(served));
 }
 
 test "a cancel that lands in making the socket's directory is returned, not taken for a socket unbound" {

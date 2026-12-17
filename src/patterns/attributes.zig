@@ -17,6 +17,7 @@ const c_quote = @import("../text.zig").c_quote;
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown_mod = @import("shakedown");
 const builtin = @import("builtin");
@@ -1121,12 +1122,12 @@ test "a macro expands, and the built-in binary macro is there" {
     defer arena.deinit();
 
     const zz = try attrs.lookup(arena.allocator(), "a.zz", .file);
-    try std.testing.expectEqual(State.unset, zz.get("text").?);
+    try expect.equal(State.unset, zz.get("text").?);
     try std.testing.expectEqualStrings("zig", zz.value("diff").?);
 
     const png = try attrs.lookup(arena.allocator(), "a.png", .file);
-    try std.testing.expectEqual(State.unset, png.get("text").?);
-    try std.testing.expectEqual(State.unset, png.get("diff").?);
+    try expect.equal(State.unset, png.get("text").?);
+    try expect.equal(State.unset, png.get("diff").?);
 }
 
 test "macros naming each other many times over expand once each, where each expansion used to repeat" {
@@ -1148,7 +1149,7 @@ test "macros naming each other many times over expand once each, where each expa
     defer arena.deinit();
     const found = try attrs.lookup(arena.allocator(), "f", .file);
     try std.testing.expect(found.isSet("leaf"));
-    try std.testing.expectEqual(@as(usize, 10), found.items.len);
+    try expect.equal(@as(usize, 10), found.items.len);
 }
 
 test "a deeper file wins, and info/attributes wins over both" {
@@ -1160,7 +1161,7 @@ test "a deeper file wins, and info/attributes wins over both" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const deep = try attrs.lookup(arena.allocator(), "sub/a.txt", .file);
-    try std.testing.expectEqual(State.unset, deep.get("text").?);
+    try expect.equal(State.unset, deep.get("text").?);
 
     try attrs.addText("* text=auto\n", .{ .base = "", .source = "info/attributes", .precedence = info_precedence });
     const highest = try attrs.lookup(arena.allocator(), "sub/a.txt", .file);
@@ -1239,7 +1240,7 @@ test "attribute sets survive every allocation failure and keep precedence" {
             try std.testing.expectEqualStrings("deep", found.value("diff").?);
             try std.testing.expect(found.isSet("text"));
             const binary = try attrs.lookup(arena.allocator(), "src/data.BIN", .file);
-            try std.testing.expectEqual(State.unset, binary.get("diff").?);
+            try expect.equal(State.unset, binary.get("diff").?);
         }
     }.exercise, .{});
 }

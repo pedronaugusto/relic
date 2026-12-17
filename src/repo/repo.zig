@@ -18,6 +18,7 @@ const safe = @import("safe.zig");
 const rev_parse = @import("rev_parse.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
@@ -2628,7 +2629,7 @@ test "reading a signing policy allocates nothing of the configuration's" {
     defer diagnostic.deinit();
     // The policy is read, and a tag it says to sign has nothing to sign
     // with.
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, .{
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, .{
         .target = hash.Hasher.object(.sha1, "tree", ""),
         .target_type = .tree,
         .name = "t",
@@ -2654,28 +2655,28 @@ test "a malformed core setting is refused when it is published, as git dies read
     defer repo.deinit(io);
     // The engines' settings are read once, as a configuration is published.
     inline for (.{ "core.ignorecase", "core.filemode", "core.symlinks", "core.trustctime" }) |setting| {
-        try std.testing.expectError(error.NotABoolean, repo.editConfig(io, &.{.{ .name = setting, .value = "maybe" }}, .{}));
+        try expect.failure(error.NotABoolean, repo.editConfig(io, &.{.{ .name = setting, .value = "maybe" }}, .{}));
     }
-    try std.testing.expectError(error.MalformedValue, repo.editConfig(io, &.{.{ .name = "core.checkstat", .value = "unknown" }}, .{}));
+    try expect.failure(error.MalformedValue, repo.editConfig(io, &.{.{ .name = "core.checkstat", .value = "unknown" }}, .{}));
     // The line-ending settings are asked for by the conversions that use them.
     inline for (.{ "core.autocrlf", "core.safecrlf" }) |setting| {
         try repo.editConfig(io, &.{.{ .name = setting, .value = "maybe" }}, .{});
-        try std.testing.expectError(error.NotABoolean, Adapter.rules(&repo));
+        try expect.failure(error.NotABoolean, Adapter.rules(&repo));
         try repo.editConfig(io, &.{.{ .name = setting, .value = "false" }}, .{});
     }
     try repo.editConfig(io, &.{.{ .name = "core.eol", .value = "unknown" }}, .{});
-    try std.testing.expectError(error.MalformedValue, Adapter.rules(&repo));
+    try expect.failure(error.MalformedValue, Adapter.rules(&repo));
     try repo.editConfig(io, &.{.{ .name = "core.eol", .value = "native" }}, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[core]\n autocrlf = \"input\"\n" });
     var reread = try Self.Repository.open(gpa, io, tmp.dir, .{});
     defer reread.deinit(io);
-    try std.testing.expectEqual(attributes.CoreSettings.AutoCrlf.input, (try Adapter.core(&reread)).autocrlf);
+    try expect.equal(attributes.CoreSettings.AutoCrlf.input, (try Adapter.core(&reread)).autocrlf);
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     const config_gpa = &config_owner.get(reread.data().config_state).gpa;
     config_gpa.* = failing.allocator();
     defer config_gpa.* = gpa;
     // The value was read once, quotes and all, when the file was.
-    try std.testing.expectEqual(attributes.CoreSettings.AutoCrlf.input, (try Adapter.core(&reread)).autocrlf);
+    try expect.equal(attributes.CoreSettings.AutoCrlf.input, (try Adapter.core(&reread)).autocrlf);
 }
 
 test "a malformed case policy is refused when it is published, and the rule loaders read the published one without the configuration allocating" {
@@ -2695,7 +2696,7 @@ test "a malformed case policy is refused when it is published, and the rule load
     defer tmp.cleanup();
     var r = try Self.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer r.deinit(io);
-    try std.testing.expectError(error.NotABoolean, r.editConfig(io, &.{.{ .name = "core.ignorecase", .value = "maybe" }}, .{}));
+    try expect.failure(error.NotABoolean, r.editConfig(io, &.{.{ .name = "core.ignorecase", .value = "maybe" }}, .{}));
     try r.editConfig(io, &.{.{ .name = "core.ignorecase", .value = "true" }}, .{});
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     const config_gpa = &config_owner.get(r.data().config_state).gpa;
@@ -2723,7 +2724,7 @@ test "required filter discovery keeps full names, and reads the policy without t
     try r.editConfig(io, &.{.{ .name = "filter." ++ long_name ++ ".required", .value = "true" }}, .{});
     const names = try r.requiredFilters(gpa);
     defer gpa.free(names);
-    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try expect.equal(@as(usize, 1), names.len);
     try std.testing.expectEqualStrings(long_name, names[0]);
     // The values were read when the file was: asking for them allocates
     // nothing of the configuration's.
@@ -2731,7 +2732,7 @@ test "required filter discovery keeps full names, and reads the policy without t
     const config_gpa = &config_owner.get(r.data().config_state).gpa;
     config_gpa.* = failing.allocator();
     defer config_gpa.* = gpa;
-    try std.testing.expectEqual(@as(usize, 1), try Read.count(&r));
+    try expect.equal(@as(usize, 1), try Read.count(&r));
 }
 
 const shakedown = @import("shakedown");
@@ -2755,6 +2756,6 @@ test "a cancel that lands in discovering a repository's start or its .git is ret
             var repo = opened;
             repo.deinit(io);
             return error.TestUnexpectedResult;
-        } else |err| try std.testing.expectEqual(error.Canceled, err);
+        } else |err| try expect.equal(error.Canceled, err);
     }
 }

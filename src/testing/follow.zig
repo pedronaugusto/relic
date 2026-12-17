@@ -5,6 +5,7 @@
 //! it differently, and a root that created it.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -80,7 +81,7 @@ fn twoNames(io: Io, repo: *testgit.Repo) anyerror!void {
     // Both renamed it: git stops, and the merge keeps main's name with
     // both lines' edits.
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "merge", "-q", "-m", "merge side", "side" }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "merge", "-q", "-m", "merge side", "side" }));
     repo.report_failures = true;
     try repo.exec(io, &.{ "rm", "-q", "--cached", "--ignore-unmatch", "side-name.txt", "shared.txt" });
     try repo.dir.deleteFile(io, "side-name.txt");
@@ -158,7 +159,7 @@ test "follow takes each line of history down the name it gave the file, as git 2
     const parents = try pair.git.line(io, &.{ "rev-list", "--parents", "-n1", "HEAD~1" });
     defer gpa.free(parents);
     // The merge is a merge: three names on its line.
-    try std.testing.expectEqual(@as(usize, 3), std.mem.countScalar(u8, parents, ' ') + 1);
+    try expect.equal(@as(usize, 3), std.mem.countScalar(u8, parents, ' ') + 1);
     for ([_][]const u8{ "main-name.txt", "side-name.txt", "shared.txt" }) |path| {
         const raw = try pair.git.run(io, &.{ "log", "--follow", "--format=%x00%H", "--name-status", "--", path });
         defer gpa.free(raw);

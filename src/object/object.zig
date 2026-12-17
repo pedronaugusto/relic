@@ -10,6 +10,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.object.<name>`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const decimal = @import("../text.zig").decimal;
 const ctype = @import("../text.zig").ctype;
 const crud = @import("crud.zig");
@@ -496,27 +497,27 @@ pub const Signature = struct {
 test "an ident reads as git's split_ident_line reads it: the date after the last >, a malformed tail a person with no date" {
     const plain = try Signature.parse("Ada  <a@b> 100 +0130");
     try std.testing.expectEqualStrings("Ada", plain.name);
-    try std.testing.expectEqual(@as(i64, 100), plain.when_secs);
-    try std.testing.expectEqual(@as(i16, 90), plain.offset_minutes);
-    try std.testing.expectEqual(@as(i16, -300), (try Signature.parse("A <a@b> 1 -0500")).offset_minutes);
+    try expect.equal(@as(i64, 100), plain.when_secs);
+    try expect.equal(@as(i16, 90), plain.offset_minutes);
+    try expect.equal(@as(i16, -300), (try Signature.parse("A <a@b> 1 -0500")).offset_minutes);
     // The zone's digits as far as they go, `+0x00` being `+0`.
-    try std.testing.expectEqual(@as(i16, 0), (try Signature.parse("A <a@b> 1 +0x00")).offset_minutes);
+    try expect.equal(@as(i16, 0), (try Signature.parse("A <a@b> 1 +0x00")).offset_minutes);
     for ([_][]const u8{ "A <a@b>", "A <a@b> x +0000", "A <a@b> 1", "A <a@b> 1 0000", "A <a@b> 1 +" }) |line| {
         const sig = try Signature.parse(line);
-        try std.testing.expectEqual(@as(i64, 0), sig.when_secs);
-        try std.testing.expectEqual(@as(i16, 0), sig.offset_minutes);
+        try expect.equal(@as(i64, 0), sig.when_secs);
+        try expect.equal(@as(i16, 0), sig.offset_minutes);
     }
     const broken = try Signature.parse("A <a@b>c> 7 +0000");
     try std.testing.expectEqualStrings("a@b", broken.email);
-    try std.testing.expectEqual(@as(i64, 7), broken.when_secs);
-    try std.testing.expectError(error.MalformedSignature, Signature.parse("A a@b 1 +0000"));
+    try expect.equal(@as(i64, 7), broken.when_secs);
+    try expect.failure(error.MalformedSignature, Signature.parse("A a@b 1 +0000"));
 }
 
 test "a tree builder refuses an object name from another hash format" {
     const gpa = std.testing.allocator;
     var builder: Tree.Builder = .init(gpa, .sha256);
     defer builder.deinit();
-    try std.testing.expectError(
+    try expect.failure(
         error.ObjectFormatMismatch,
         builder.add(.file, "file.txt", Oid.zero(.sha1)),
     );
@@ -959,9 +960,9 @@ test "a duplicate entry is refused" {
     defer b.deinit();
     const oid = try Oid.parse(.sha1, &@as([40]u8, @splat('0')));
     try b.add(.file, "a", oid);
-    try std.testing.expectError(error.DuplicateEntry, b.add(.file, "a", oid));
-    try std.testing.expectError(error.DuplicateEntry, b.add(.tree, "a", oid));
-    try std.testing.expectError(error.InvalidEntryName, b.add(.file, "a/b", oid));
+    try expect.failure(error.DuplicateEntry, b.add(.file, "a", oid));
+    try expect.failure(error.DuplicateEntry, b.add(.tree, "a", oid));
+    try expect.failure(error.InvalidEntryName, b.add(.file, "a/b", oid));
 }
 
 test "a tree of many entries is built in what sorting them costs, and still refuses a name twice" {
@@ -974,7 +975,7 @@ test "a tree of many entries is built in what sorting them costs, and still refu
     const count = 20_000;
     var name: [16]u8 = undefined;
     for (0..count) |i| try b.add(.file, try std.mem.print(&name, "f{d}", .{count - i}), oid);
-    try std.testing.expectError(error.DuplicateEntry, b.add(.tree, "f7", oid));
+    try expect.failure(error.DuplicateEntry, b.add(.tree, "f7", oid));
     const bytes = try b.build();
     defer gpa.free(bytes);
     try std.testing.expect(std.mem.startsWith(u8, bytes, "100644 f1\x00"));
@@ -1021,7 +1022,7 @@ test "commit round trip keeps parent order and header order" {
     var c = try Commit.parse(gpa, .sha1, bytes);
     defer c.deinit();
     try std.testing.expect(c.tree.eql(tree));
-    try std.testing.expectEqual(@as(usize, 2), c.parents.len);
+    try expect.equal(@as(usize, 2), c.parents.len);
     try std.testing.expect(c.parents[0].eql(p1));
     try std.testing.expect(c.parents[1].eql(p2));
     try std.testing.expectEqualStrings("subject\n", c.message);
@@ -1029,7 +1030,7 @@ test "commit round trip keeps parent order and header order" {
         "-----BEGIN-----\n\nline\n-----END-----",
         c.extraHeader("gpgsig").?,
     );
-    try std.testing.expectEqual(@as(i16, -300), c.author.offset_minutes);
+    try expect.equal(@as(i16, -300), c.author.offset_minutes);
 }
 
 test "a commit's tree is its first line and its parents the lines after, as git reads them" {
@@ -1044,14 +1045,14 @@ test "a commit's tree is its first line and its parents the lines after, as git 
         "\ntree " ++ one ++ "\nparent " ++ two ++ "\nauthor B <b@b> 2 +0000\n\nm\n");
     defer c.deinit();
     try std.testing.expect(c.tree.eql(try Oid.parse(.sha1, zero)));
-    try std.testing.expectEqual(@as(usize, 0), c.parents.len);
+    try expect.equal(@as(usize, 0), c.parents.len);
     try std.testing.expectEqualStrings("A", c.author.name);
-    try std.testing.expectEqual(@as(usize, 3), c.extra.len);
+    try expect.equal(@as(usize, 3), c.extra.len);
     try std.testing.expectEqualStrings("tree", c.extra[0].name);
     try std.testing.expectEqualStrings("parent", c.extra[1].name);
     try std.testing.expectEqualStrings("author", c.extra[2].name);
     // A tree anywhere but the first line is no tree.
-    try std.testing.expectError(error.MissingHeader, Commit.parse(gpa, .sha1, "author " ++ ident ++ "\ntree " ++ zero ++
+    try expect.failure(error.MissingHeader, Commit.parse(gpa, .sha1, "author " ++ ident ++ "\ntree " ++ zero ++
         "\ncommitter " ++ ident ++ "\n\nm\n"));
 }
 
@@ -1064,8 +1065,8 @@ test "a tag's object, type and name are its first three lines" {
     try std.testing.expect(t.target.eql(try Oid.parse(.sha1, zero)));
     try std.testing.expectEqualStrings("v1", t.name);
     try std.testing.expect(t.tagger != null);
-    try std.testing.expectEqual(@as(usize, 2), t.extra.len);
-    try std.testing.expectError(error.MissingHeader, Tag.parse(gpa, .sha1, "type commit\nobject " ++ zero ++ "\ntag v1\n\nm\n"));
+    try expect.equal(@as(usize, 2), t.extra.len);
+    try expect.failure(error.MissingHeader, Tag.parse(gpa, .sha1, "type commit\nobject " ++ zero ++ "\ntag v1\n\nm\n"));
 }
 
 test "a header of many continuation lines costs its length to unfold, not its square" {
@@ -1090,7 +1091,7 @@ test "a header of many continuation lines costs its length to unfold, not its sq
             defer c.deinit();
             break :blk c.extraHeader("gpgsig").?.len;
         };
-        try std.testing.expectEqual(@as(usize, "-----BEGIN-----".len + lines * 64), value_len);
+        try expect.equal(@as(usize, "-----BEGIN-----".len + lines * 64), value_len);
         try std.testing.expect(counting.allocated_bytes < 4 * bytes.items.len);
     }
 }
@@ -1109,7 +1110,7 @@ test "tag round trip" {
     var t = try Tag.parse(gpa, .sha1, bytes);
     defer t.deinit();
     try std.testing.expect(t.target.eql(target));
-    try std.testing.expectEqual(Type.commit, t.target_type);
+    try expect.equal(Type.commit, t.target_type);
     try std.testing.expectEqualStrings("v1.0", t.name);
     try std.testing.expectEqualStrings("release\n", t.message);
 }
@@ -1123,42 +1124,42 @@ test "modes read and write the way a tree carries them" {
     for (std.enums.values(Mode)) |m| {
         var octal: [6]u8 = undefined;
         try std.testing.expectEqualStrings(try std.mem.print(&octal, "{o}", .{m.raw()}), m.text(&buf));
-        try std.testing.expectEqual(m, try Mode.parse(m.text(&buf)));
+        try expect.equal(m, try Mode.parse(m.text(&buf)));
     }
-    try std.testing.expectEqual(Mode.file, try Mode.parse("100664"));
-    try std.testing.expectEqual(Mode.tree, try Mode.parse("40000"));
+    try expect.equal(Mode.file, try Mode.parse("100664"));
+    try expect.equal(Mode.tree, try Mode.parse("40000"));
 }
 
 test "a tree's mode folds as git's canon_mode folds it" {
     // The owner's execute bit alone makes a file executable.
-    try std.testing.expectEqual(Mode.exec, try Mode.parse("100700"));
-    try std.testing.expectEqual(Mode.file, try Mode.parse("100655"));
+    try expect.equal(Mode.exec, try Mode.parse("100700"));
+    try expect.equal(Mode.file, try Mode.parse("100655"));
     // A link and a directory by their type bits, whatever else is set.
-    try std.testing.expectEqual(Mode.symlink, try Mode.parse("120644"));
-    try std.testing.expectEqual(Mode.tree, try Mode.parse("040755"));
+    try expect.equal(Mode.symlink, try Mode.parse("120644"));
+    try expect.equal(Mode.tree, try Mode.parse("040755"));
     // Everything else, nothing at all among it, is a gitlink.
-    try std.testing.expectEqual(Mode.gitlink, try Mode.parse("0"));
-    try std.testing.expectEqual(Mode.gitlink, try Mode.parse("777777"));
-    try std.testing.expectEqual(Mode.gitlink, try Mode.parse("1"));
+    try expect.equal(Mode.gitlink, try Mode.parse("0"));
+    try expect.equal(Mode.gitlink, try Mode.parse("777777"));
+    try expect.equal(Mode.gitlink, try Mode.parse("1"));
     // As many digits as there are, wrapping as an unsigned int: eleven
     // digits leave the low 32 bits, here a file.
-    try std.testing.expectEqual(Mode.file, try Mode.parse("00000100644"));
-    try std.testing.expectEqual(Mode.file, try Mode.parse("40000100644"));
-    try std.testing.expectError(error.InvalidMode, Mode.parse(""));
-    try std.testing.expectError(error.InvalidMode, Mode.parse("10064x"));
-    try std.testing.expectError(error.InvalidMode, Mode.parse("-1"));
+    try expect.equal(Mode.file, try Mode.parse("00000100644"));
+    try expect.equal(Mode.file, try Mode.parse("40000100644"));
+    try expect.failure(error.InvalidMode, Mode.parse(""));
+    try expect.failure(error.InvalidMode, Mode.parse("10064x"));
+    try expect.failure(error.InvalidMode, Mode.parse("-1"));
 }
 
 test "a loose object header parses and refuses a padded size" {
     const parsed = try parseHeader("blob 12\x00hello");
-    try std.testing.expectEqual(Type.blob, parsed.header.type);
-    try std.testing.expectEqual(@as(u64, 12), parsed.header.size);
-    try std.testing.expectEqual(@as(usize, 8), parsed.len);
-    try std.testing.expectError(error.InvalidObjectSize, parseHeader("blob 012\x00"));
-    try std.testing.expectError(error.InvalidObjectSize, parseHeader("blob +5\x00hello"));
-    try std.testing.expectError(error.InvalidObjectSize, parseHeader("blob 1_0\x00"));
-    try std.testing.expectError(error.UnknownObjectType, parseHeader("blub 1\x00"));
-    try std.testing.expectError(error.MissingHeaderTerminator, parseHeader("blob 1"));
+    try expect.equal(Type.blob, parsed.header.type);
+    try expect.equal(@as(u64, 12), parsed.header.size);
+    try expect.equal(@as(usize, 8), parsed.len);
+    try expect.failure(error.InvalidObjectSize, parseHeader("blob 012\x00"));
+    try expect.failure(error.InvalidObjectSize, parseHeader("blob +5\x00hello"));
+    try expect.failure(error.InvalidObjectSize, parseHeader("blob 1_0\x00"));
+    try expect.failure(error.UnknownObjectType, parseHeader("blub 1\x00"));
+    try expect.failure(error.MissingHeaderTerminator, parseHeader("blob 1"));
 }
 
 test "fuzz: any bytes are an object or a named error" {

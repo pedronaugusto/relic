@@ -8,6 +8,7 @@
 //! architecture's `checkout/`), `object.zig` and `index.zig`.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const object = @import("../../object/object.zig");
@@ -83,5 +84,5 @@ test "git 2.2.3 (strbuf for path buffers, no t/ test): a path longer than PATH_M
     var ours: Io.Writer.Allocating = .init(gpa);
     defer ours.deinit();
     try archive.archive(gpa, io, &ours.writer, .{ .repo = &repo, .treeish = commit }, .{});
-    try std.testing.expectEqualSlices(u8, theirs, ours.written());
+    try expect.equalSlices(u8, theirs, ours.written());
 }

@@ -16,6 +16,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -376,8 +377,8 @@ test "a path only one side changed is taken without a file merge" {
     other.bytes[0] = 1;
     const base: Entry = .{ .mode = .file, .oid = z };
     const changed: Entry = .{ .mode = .file, .oid = other };
-    try std.testing.expectEqual(changed, threewayMerge(&.{base}, base, changed).take);
-    try std.testing.expectEqual(changed, threewayMerge(&.{base}, changed, base).take);
+    try expect.equal(changed, threewayMerge(&.{base}, base, changed).take);
+    try expect.equal(changed, threewayMerge(&.{base}, changed, base).take);
     try std.testing.expect(threewayMerge(&.{base}, null, base) == .remove);
     try std.testing.expect(threewayMerge(&.{null}, null, changed) == .take);
     try std.testing.expect(threewayMerge(&.{}, null, changed) == .unmerged);

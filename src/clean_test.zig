@@ -2,6 +2,7 @@
 //! one and this the other, and the lines printed and the files left agree.
 
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -123,8 +124,8 @@ fn compare(gpa: Allocator, io: Io, args: []const []const u8, options: clean_mod.
     if (!quiet) opts.out = &printed.writer;
     var outcome = try clean_mod.clean(gpa, io, &repo, opts);
     defer outcome.deinit();
-    try std.testing.expectEqual(@as(usize, 0), outcome.failures.len);
-    if (!quiet) try std.testing.expectEqual(std.mem.count(u8, printed.written(), "\n"), outcome.reports.len);
+    try expect.equal(@as(usize, 0), outcome.failures.len);
+    if (!quiet) try expect.equal(std.mem.count(u8, printed.written(), "\n"), outcome.reports.len);
 
     const a = try sortedLines(gpa, git_out);
     defer gpa.free(a);
@@ -192,7 +193,7 @@ test "clean refuses without force as git does, and names a bare repository" {
     try std.testing.expect(std.mem.find(u8, refused.stderr, "refusing to clean") != null);
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectError(error.ForceRequired, clean_mod.clean(gpa, io, &repo, .{}));
+    try expect.failure(error.ForceRequired, clean_mod.clean(gpa, io, &repo, .{}));
 
     try git.setConfig(io, "clean.requireForce", "false");
     var again = try Repository.open(gpa, io, git.dir, .{});

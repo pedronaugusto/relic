@@ -22,6 +22,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
@@ -493,7 +494,7 @@ test "the closest http.<url> section wins, and a looser one after it does not" {
     try testing.expectEqualStrings("http://team:3128", team.proxy.?);
     try testing.expectEqualStrings("/etc/team-ca.pem", team.ca_info.?);
     try testing.expectEqualStrings("http.https://git.example.com/team.sslcainfo", team.ca_info_from.?);
-    try testing.expectEqual(@as(usize, 2), team.extra_headers.len);
+    try expect.equal(@as(usize, 2), team.extra_headers.len);
 
     const elsewhere = try resolve(arena, testing.io, try url_mod.Url.parse("https://git.example.com/solo/repo.git"), .{ .config = &config });
     try testing.expectEqualStrings("http://host:3128", elsewhere.proxy.?);
@@ -501,7 +502,7 @@ test "the closest http.<url> section wins, and a looser one after it does not" {
 
     const wild = try resolve(arena, testing.io, try url_mod.Url.parse("https://ci.example.com/repo.git"), .{ .config = &config });
     try testing.expectEqualStrings("http://wild:3128", wild.proxy.?);
-    try testing.expectEqual(@as(usize, 1), wild.extra_headers.len);
+    try expect.equal(@as(usize, 1), wild.extra_headers.len);
 }
 
 test "http.followRedirects is read as git reads it: initial, a boolean, scoped by URL" {
@@ -520,11 +521,11 @@ test "http.followRedirects is read as git reads it: initial, a boolean, scoped b
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqual(FollowRedirects.initial, (try resolve(arena, testing.io, try url_mod.Url.parse("https://a.example.com/r"), .{})).follow_redirects);
-    try testing.expectEqual(FollowRedirects.always, (try resolve(arena, testing.io, try url_mod.Url.parse("https://a.example.com/r"), .{ .config = &config })).follow_redirects);
-    try testing.expectEqual(FollowRedirects.never, (try resolve(arena, testing.io, try url_mod.Url.parse("https://git.example.com/r"), .{ .config = &config })).follow_redirects);
-    try testing.expectEqual(FollowRedirects.initial, (try resolve(arena, testing.io, try url_mod.Url.parse("https://initial.example.com/r"), .{ .config = &config })).follow_redirects);
-    try testing.expectError(error.InvalidHttpSetting, resolve(arena, testing.io, try url_mod.Url.parse("https://bad.example.com/r"), .{ .config = &config }));
+    try expect.equal(FollowRedirects.initial, (try resolve(arena, testing.io, try url_mod.Url.parse("https://a.example.com/r"), .{})).follow_redirects);
+    try expect.equal(FollowRedirects.always, (try resolve(arena, testing.io, try url_mod.Url.parse("https://a.example.com/r"), .{ .config = &config })).follow_redirects);
+    try expect.equal(FollowRedirects.never, (try resolve(arena, testing.io, try url_mod.Url.parse("https://git.example.com/r"), .{ .config = &config })).follow_redirects);
+    try expect.equal(FollowRedirects.initial, (try resolve(arena, testing.io, try url_mod.Url.parse("https://initial.example.com/r"), .{ .config = &config })).follow_redirects);
+    try expect.failure(error.InvalidHttpSetting, resolve(arena, testing.io, try url_mod.Url.parse("https://bad.example.com/r"), .{ .config = &config }));
 }
 
 test "http.maxRequests is git's: 5 below one, GIT_HTTP_MAX_REQUESTS over it as atoi reads it" {
@@ -544,14 +545,14 @@ test "http.maxRequests is git's: 5 below one, GIT_HTTP_MAX_REQUESTS over it as a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const url = try url_mod.Url.parse("https://a.example.com/r");
-    try testing.expectEqual(5, (try resolve(arena, testing.io, url, .{})).requests());
-    try testing.expectEqual(3, (try resolve(arena, testing.io, url, .{ .config = &config })).requests());
-    try testing.expectEqual(5, (try resolve(arena, testing.io, try url_mod.Url.parse("https://none.example.com/r"), .{ .config = &config })).requests());
-    try testing.expectEqual(Settings.max_requests_cap, (try resolve(arena, testing.io, try url_mod.Url.parse("https://many.example.com/r"), .{ .config = &config })).requests());
+    try expect.equal(5, (try resolve(arena, testing.io, url, .{})).requests());
+    try expect.equal(3, (try resolve(arena, testing.io, url, .{ .config = &config })).requests());
+    try expect.equal(5, (try resolve(arena, testing.io, try url_mod.Url.parse("https://none.example.com/r"), .{ .config = &config })).requests());
+    try expect.equal(Settings.max_requests_cap, (try resolve(arena, testing.io, try url_mod.Url.parse("https://many.example.com/r"), .{ .config = &config })).requests());
     try env.put("GIT_HTTP_MAX_REQUESTS", "2x");
-    try testing.expectEqual(2, (try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env })).requests());
+    try expect.equal(2, (try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env })).requests());
     try env.put("GIT_HTTP_MAX_REQUESTS", "none");
-    try testing.expectEqual(5, (try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env })).requests());
+    try expect.equal(5, (try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env })).requests());
 }
 
 test "the environment overrides the files, and no_proxy names hosts as curl reads it" {

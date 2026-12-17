@@ -22,6 +22,7 @@ const testremote = @import("../testing/remote.zig");
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -308,15 +309,15 @@ test "ssh without the permission to run it, or a port a simple ssh cannot take, 
     const gpa = testing.allocator;
     const io = testing.io;
     const url = try url_mod.Url.parse("ssh://example.invalid:2222/srv/repo");
-    try testing.expectError(error.ProgramsNotGranted, connect(gpa, io, url, .upload_pack, .{}));
+    try expect.failure(error.ProgramsNotGranted, connect(gpa, io, url, .upload_pack, .{}));
     var env = try testremote.environ(gpa);
     defer env.deinit();
     var config = try config_mod.Config.parseText(gpa, "[ssh]\nvariant = simple\n", .local);
     defer config.deinit();
-    try testing.expectError(error.SshVariantRefusesPort, connect(gpa, io, url, .upload_pack, .{
+    try expect.failure(error.SshVariantRefusesPort, connect(gpa, io, url, .upload_pack, .{
         .programs = .{ .environ = &env },
         .config = &config,
     }));
     const dashed = try url_mod.Url.parse("-oProxyCommand=evil:repo");
-    try testing.expectError(error.SuspiciousHostname, connect(gpa, io, dashed, .upload_pack, .{ .programs = .{ .environ = &env } }));
+    try expect.failure(error.SuspiciousHostname, connect(gpa, io, dashed, .upload_pack, .{ .programs = .{ .environ = &env } }));
 }

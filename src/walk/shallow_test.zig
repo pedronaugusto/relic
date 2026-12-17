@@ -5,6 +5,7 @@
 //! walks and fetches on what git made.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -101,7 +102,7 @@ fn expectSameShallow(gpa: Allocator, io: Io, by_git: Io.Dir, by_relic: Io.Dir) !
     try walk.push(try Oid.parse(repo.objectFormat(), head_text));
     const count_text = try git(gpa, io, by_relic, &.{ "rev-list", "--count", "HEAD" });
     defer gpa.free(count_text);
-    try testing.expectEqual(try std.fmt.parseUnsigned(usize, count_text, 10), try walk.count(io));
+    try expect.equal(try std.fmt.parseUnsigned(usize, count_text, 10), try walk.count(io));
 }
 
 const Twins = struct {
@@ -205,7 +206,7 @@ test "a fetch deepens, and unshallows, as git fetch does, and a plain fetch into
     {
         var repo = try repo_mod.Repository.open(gpa, io, twins.by_relic, .{});
         defer repo.deinit(io);
-        try testing.expectEqual(@as(u32, 1), repo.objectDatabase().shallow.count());
+        try expect.equal(@as(u32, 1), repo.objectDatabase().shallow.count());
     }
 
     const Step = struct { git_args: []const []const u8, options: fetch_mod.Options };
@@ -254,7 +255,7 @@ test "a fetch deepens, and unshallows, as git fetch does, and a plain fetch into
     // Whole again: there is nothing left to unshallow.
     var repo = try repo_mod.Repository.open(gpa, io, twins.by_relic, .{});
     defer repo.deinit(io);
-    try testing.expectError(error.NotShallow, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .unshallow = true, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.NotShallow, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .unshallow = true, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
 }
 
 test "a shallow clone over ssh is git's, and one from a path is a whole local clone, as git's is" {

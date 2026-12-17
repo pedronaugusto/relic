@@ -10,6 +10,7 @@
 //! suite is reached.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -139,21 +140,21 @@ test "locks relic takes git lfs locks lists, and the other way round, with the o
     // relic lists both, and the server's split says whose is whose.
     var all = try lfslocks.list(io, server, &repo, .{}, .{});
     defer all.deinit();
-    try testing.expectEqual(@as(usize, 2), all.locks.len);
+    try expect.equal(@as(usize, 2), all.locks.len);
     var split = try lfslocks.verify(io, server, &repo, .{});
     defer split.deinit();
     var table = try lfslocks.Table.fromVerified(gpa, split.ours, split.theirs);
     defer table.deinit();
     try testing.expectEqualStrings("bob", table.find("y.bin").?.owner.?);
-    try testing.expectEqual(@as(?bool, false), table.find("y.bin").?.ours);
-    try testing.expectEqual(@as(?bool, true), table.find("x.bin").?.ours);
+    try expect.equal(@as(?bool, false), table.find("y.bin").?.ours);
+    try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
     try testing.expect(table.find("plain.txt") == null);
 
     // A lock someone holds is theirs: taking it says who, and giving it
     // back is refused unless forced.
     const held = try lfslocks.lock(arena, io, server, &repo, .{ .path = "y.bin", .request = .{} });
     try testing.expectEqualStrings("bob", held.held.owner.?);
-    try testing.expectError(error.LockOwnedByOther, lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "y.bin", .request = .{ .force = false } }));
+    try expect.failure(error.LockOwnedByOther, lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "y.bin", .request = .{ .force = false } }));
     if (testlfs.git(gpa, io, pair.theirs, &fx.env, &.{ "lfs", "unlock", "x.bin" }, false)) |out| {
         gpa.free(out);
         return error.TestUnexpectedResult;
@@ -165,7 +166,7 @@ test "locks relic takes git lfs locks lists, and the other way round, with the o
     const after = try fx.server.lockListing(gpa);
     defer gpa.free(after);
     try testing.expectEqualStrings("", after);
-    try testing.expectError(error.LockNotFound, lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "x.bin", .request = .{ .force = false } }));
+    try expect.failure(error.LockNotFound, lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "x.bin", .request = .{ .force = false } }));
 }
 
 test "the lock cache is where git-lfs keeps it and what git-lfs writes, read both ways" {
@@ -211,8 +212,8 @@ test "the lock cache is where git-lfs keeps it and what git-lfs writes, read bot
     var table = try lfslocks.Table.cached(gpa, io, &store, "refs/heads/main");
     defer table.deinit();
     try testing.expectEqualStrings("ada", table.find("x.bin").?.owner.?);
-    try testing.expectEqual(@as(?bool, false), table.find("x.bin").?.ours);
-    try testing.expectEqual(@as(?bool, true), table.find("y.bin").?.ours);
+    try expect.equal(@as(?bool, false), table.find("x.bin").?.ours);
+    try expect.equal(@as(?bool, true), table.find("y.bin").?.ours);
 }
 
 test "lockable files are read-only unless the person holds the lock, with git-lfs's bits" {
@@ -235,7 +236,7 @@ test "lockable files are read-only unless the person holds the lock, with git-lf
     _ = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .environ = &fx.env });
     try fx.gitIn(pair.theirs, &.{ "lfs", "post-checkout", zero, "HEAD", "1" });
     for ([_][]const u8{ "x.bin", "y.bin", "plain.txt", ".gitattributes" }) |p| {
-        try testing.expectEqual(try mode(io, pair.theirs, p), try mode(io, pair.ours, p));
+        try expect.equal(try mode(io, pair.theirs, p), try mode(io, pair.ours, p));
     }
     try testing.expect(!try writable(io, pair.ours, "x.bin"));
 
@@ -243,8 +244,8 @@ test "lockable files are read-only unless the person holds the lock, with git-lf
     // the other's still read-only.
     _ = try lfslocks.lock(arena, io, server, &repo, .{ .path = "x.bin", .request = .{} });
     try fx.gitIn(pair.theirs, &.{ "lfs", "lock", "y.bin" });
-    try testing.expectEqual(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
-    try testing.expectEqual(try mode(io, pair.theirs, "x.bin"), try mode(io, pair.ours, "y.bin"));
+    try expect.equal(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
+    try expect.equal(try mode(io, pair.theirs, "x.bin"), try mode(io, pair.ours, "y.bin"));
     try testing.expect(try writable(io, pair.ours, "x.bin"));
 
     // A checkout keeps it so, from the cache alone.
@@ -252,13 +253,13 @@ test "lockable files are read-only unless the person holds the lock, with git-lf
     split.deinit();
     _ = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .environ = &fx.env });
     try fx.gitIn(pair.theirs, &.{ "lfs", "post-checkout", zero, "HEAD", "1" });
-    try testing.expectEqual(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
-    try testing.expectEqual(try mode(io, pair.theirs, "x.bin"), try mode(io, pair.ours, "y.bin"));
+    try expect.equal(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
+    try expect.equal(try mode(io, pair.theirs, "x.bin"), try mode(io, pair.ours, "y.bin"));
 
     // Giving the lock back makes the file read-only again.
     _ = try lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "x.bin", .request = .{ .force = false } });
     try fx.gitIn(pair.theirs, &.{ "lfs", "unlock", "y.bin" });
-    try testing.expectEqual(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
+    try expect.equal(try mode(io, pair.theirs, "y.bin"), try mode(io, pair.ours, "x.bin"));
     try testing.expect(!try writable(io, pair.ours, "x.bin"));
 }
 
@@ -283,7 +284,7 @@ test "GIT_LFS_SET_LOCKABLE_READONLY false leaves lockable files as they are, as 
         try testing.expect(try writable(io, dir, "x.bin"));
     }
     const fixed = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .environ = &off });
-    try testing.expectEqual(@as(u32, 0), fixed.read_only);
+    try expect.equal(@as(u32, 0), fixed.read_only);
     try testing.expect(try writable(io, pair.ours, "x.bin"));
     gpa.free(try testlfs.git(gpa, io, pair.theirs, &off, &.{ "lfs", "post-checkout", zero, "HEAD", "1" }, true));
     try testing.expect(try writable(io, pair.theirs, "x.bin"));
@@ -326,7 +327,7 @@ test "a lock's file is the one asked about, and a path the server answers with o
     try testing.expect(try writable(io, pair.theirs, "outside.bin"));
     fx.server.answerLocksWith("../theirs/outside.bin");
     _ = try lfslocks.unlock(arena, io, server, &repo, .{ .id = taken.locked.id, .request = .{ .force = false } });
-    try testing.expectEqual(outside_before, try mode(io, pair.theirs, "outside.bin"));
+    try expect.equal(outside_before, try mode(io, pair.theirs, "outside.bin"));
     fx.server.answerLocksWith(null);
 }
 
@@ -345,9 +346,9 @@ test "a server with no locking API is named" {
     defer server.deinit(io);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    try testing.expectError(error.LockingUnsupported, lfslocks.lock(arena_state.allocator(), io, server, &repo, .{ .path = "a.bin", .request = .{ .ref = "refs/heads/main" } }));
-    try testing.expectError(error.LockingUnsupported, lfslocks.verify(io, server, &repo, .{ .ref = "refs/heads/main" }));
-    try testing.expectError(error.LockingUnsupported, lfslocks.list(io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
+    try expect.failure(error.LockingUnsupported, lfslocks.lock(arena_state.allocator(), io, server, &repo, .{ .path = "a.bin", .request = .{ .ref = "refs/heads/main" } }));
+    try expect.failure(error.LockingUnsupported, lfslocks.verify(io, server, &repo, .{ .ref = "refs/heads/main" }));
+    try expect.failure(error.LockingUnsupported, lfslocks.list(io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
 }
 
 test "a repository with git-lfs's hooks works on a machine without git-lfs" {
@@ -395,7 +396,7 @@ test "a repository with git-lfs's hooks works on a machine without git-lfs" {
         var lfs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const beside = try std.mem.print(&lfs_buf, "{s}\\git-lfs.exe", .{sh_dir});
         // The test means nothing where git-lfs sits beside `sh`.
-        try testing.expectError(error.FileNotFound, Io.Dir.accessAbsolute(io, beside, .{}));
+        try expect.failure(error.FileNotFound, Io.Dir.accessAbsolute(io, beside, .{}));
         const both = try std.mem.concat(gpa, u8, &.{ empty, ";", sh_dir });
         defer gpa.free(both);
         try bare_env.put("PATH", both);
@@ -413,7 +414,7 @@ test "a repository with git-lfs's hooks works on a machine without git-lfs" {
         var runner = try hooks.Runner.init(gpa, io, place, .{ .environ = &bare_env }, .{ .output = .capture });
         defer runner.deinit();
         const ran = try runner.postCheckout(io, zero, head.oid, .branch);
-        try testing.expectEqual(@as(?u32, 2), ran.failure.?.status());
+        try expect.equal(@as(?u32, 2), ran.failure.?.status());
         try testing.expect(std.mem.find(u8, runner.captured.items, "'git-lfs' was not found") != null);
     }
     // Handed to relic, they do git-lfs's work and succeed.
@@ -472,7 +473,7 @@ test "LFS HTTP pagination ends or fails without publishing partial caches" {
             }
             if (verify) {
                 if (i >= 4) {
-                    try testing.expectError(error.MalformedResponse, lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" }));
+                    try expect.failure(error.MalformedResponse, lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" }));
                 } else {
                     var result = try lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" });
                     defer result.deinit();
@@ -480,7 +481,7 @@ test "LFS HTTP pagination ends or fails without publishing partial caches" {
                 }
             } else {
                 if (i >= 4) {
-                    try testing.expectError(error.MalformedResponse, lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
+                    try expect.failure(error.MalformedResponse, lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
                 } else {
                     var result = try lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" });
                     defer result.deinit();
@@ -490,7 +491,7 @@ test "LFS HTTP pagination ends or fails without publishing partial caches" {
             const store: lfs.Store = .{ .base = .of(repo.commonDirectory()), .root = "lfs" };
             var cached = try lfslocks.Table.cached(fx.gpa, fx.io, &store, "refs/heads/main");
             defer cached.deinit();
-            try testing.expectEqual(i < 4, cached.find("a.bin") != null);
+            try expect.equal(i < 4, cached.find("a.bin") != null);
             if (i >= 4) {
                 try testing.expect(cached.find("old.bin") != null);
                 for ([_][2][]const u8{ .{ "remote", remote_bytes }, .{ "verifiable", verify_bytes } }) |file| {
@@ -502,7 +503,7 @@ test "LFS HTTP pagination ends or fails without publishing partial caches" {
                 }
             }
 
-            try testing.expectEqual(cursors.len, fx.server.lock_page);
+            try expect.equal(cursors.len, fx.server.lock_page);
         }
     }
 }
@@ -535,7 +536,7 @@ test "a cancel that lands in a native hook's work is returned, not taken for the
         // to return it with.
         pub fn check(_: *@This(), _: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             const at = injected orelse return result;
-            if (at.fault == .cancel) try testing.expectError(error.Canceled, result);
+            if (at.fault == .cancel) try expect.failure(error.Canceled, result);
         }
         pub fn tearDown(m: *@This()) void {
             m.repo.deinit(testing.io);

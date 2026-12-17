@@ -7,6 +7,7 @@
 //! hold.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -579,14 +580,14 @@ test "repack refuses what git refuses" {
     try commitAt(&repo, testgit.fixture_date, "one");
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .keep_unreachable = true }));
-    try std.testing.expectError(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all_loosen, .keep_unreachable = true }));
-    try std.testing.expectError(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .write_bitmaps = true }));
-    try std.testing.expectError(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .geometric = 2, .write_bitmaps = true }));
-    try std.testing.expectError(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .geometric = 2 }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .keep_unreachable = true }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all_loosen, .keep_unreachable = true }));
+    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .write_bitmaps = true }));
+    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .geometric = 2, .write_bitmaps = true }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .geometric = 2 }));
     try repo.exec(io, &.{ "config", "extensions.preciousObjects", "true" });
     _ = try native.refreshConfig(io, .{});
-    try std.testing.expectError(error.PreciousObjects, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+    try expect.failure(error.PreciousObjects, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
 }
 
 /// Each pack's entries as `git verify-pack -v` reads them: whether the
@@ -684,7 +685,7 @@ test "pack.window, pack.depth, pack.compression and pack.indexVersion shape the 
                 if (pack_dir.access(io, keep, .{})) |_| continue else |_| {}
                 var head: [4]u8 = undefined;
                 _ = try pack_dir.readFile(io, entry.name, &head);
-                try std.testing.expectEqual(setting.index_v1, !std.mem.eql(u8, &head, "\xfftOc"));
+                try expect.equal(setting.index_v1, !std.mem.eql(u8, &head, "\xfftOc"));
             };
         }
         try ours.exec(io, &.{ "fsck", "--no-progress", "--no-dangling" });
@@ -709,8 +710,8 @@ test "core.looseCompression and core.compression set a loose object's level as g
         defer gpa.free(theirs);
         var their_head: [2]u8 = undefined;
         _ = try git.dir.readFile(io, try std.mem.print(&path_buf, ".git/objects/{s}/{s}", .{ theirs[0..2], theirs[2..] }), &their_head);
-        try std.testing.expectEqualSlices(u8, &their_head, &head);
-        try std.testing.expectEqual(case[2], head[1]);
+        try expect.equalSlices(u8, &their_head, &head);
+        try expect.equal(case[2], head[1]);
     }
 }
 
@@ -823,8 +824,8 @@ test "repack -i keeps every delta within its object's islands, as git's" {
         const theirs_crossing = try crossIslandDeltas(&theirs);
         const ours_crossing = try crossIslandDeltas(&ours);
         if (islands) {
-            try std.testing.expectEqual(@as(usize, 0), theirs_crossing);
-            try std.testing.expectEqual(@as(usize, 0), ours_crossing);
+            try expect.equal(@as(usize, 0), theirs_crossing);
+            try expect.equal(@as(usize, 0), ours_crossing);
         } else {
             // Without islands each makes a delta across them, so the
             // islands are what keeps them apart above.
@@ -889,7 +890,7 @@ test "repack --cruft -d --expire-to writes what goes into a cruft pack of its ow
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
     const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day), .expire_to = .{ .dir = .of(expired) }, .pack = pack_options });
-    try std.testing.expectEqual(@as(u32, 1), report.expired_written);
+    try expect.equal(@as(u32, 1), report.expired_written);
     const expected_expired = try expiredPacks(&theirs, "expired");
     defer gpa.free(expected_expired);
     const actual_expired = try expiredPacks(&ours, "expired");
@@ -942,7 +943,7 @@ test "repack --filter puts what the filter leaves out into a pack of its own, as
         var pack_options = native.objectDatabase().packOptions();
         pack_options.threads = 1;
         const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none, .filter_to = if (elsewhere) .{ .dir = .of(filtered) } else null, .pack = pack_options });
-        try std.testing.expectEqual(@as(u32, 1), report.filtered_written);
+        try expect.equal(@as(u32, 1), report.filtered_written);
         const expected = try state(&theirs);
         defer gpa.free(expected);
         const actual = try state(&ours);
@@ -1047,14 +1048,14 @@ test "repack --drop-filtered drops the promisor blobs git 2.56's does, and lists
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
     const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = filter, .drop_filtered = true, .pack = pack_options });
-    try std.testing.expectEqual(@as(u32, 1), report.dropped);
+    try expect.equal(@as(u32, 1), report.dropped);
     const expected = try state(&theirs.repo);
     defer gpa.free(expected);
     const actual = try state(&ours.repo);
     defer gpa.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
     ours.repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, ours.repo.exec(io, &.{ "cat-file", "-e", ours.big[0..ours.hex_len] }));
+    try expect.failure(error.GitFailed, ours.repo.exec(io, &.{ "cat-file", "-e", ours.big[0..ours.hex_len] }));
     try ours.repo.exec(io, &.{ "cat-file", "-e", ours.small[0..ours.hex_len] });
 }
 
@@ -1079,14 +1080,14 @@ test "repack --drop-filtered refuses what git 2.56's refuses: no blob:limit filt
             try argv.appendSlice(gpa, args);
             r.report_failures = false;
             defer r.report_failures = true;
-            std.testing.expectError(error.GitFailed, r.exec(io, argv.items)) catch |err| {
+            expect.failure(error.GitFailed, r.exec(io, argv.items)) catch |err| {
                 for (args) |arg| std.debug.print("{s} ", .{arg});
                 std.debug.print(": git took it\n", .{});
                 return err;
             };
             var native = try repo_mod.Repository.open(gpa, io, r.dir, .{});
             defer native.deinit(io);
-            try std.testing.expectError(want, repack_mod.repack(gpa, io, &native, options));
+            try expect.failure(want, repack_mod.repack(gpa, io, &native, options));
         }
     };
     for (refusals) |refusal| try Check.refused(repo, refusal.args, refusal.options, refusal.err);
@@ -1149,9 +1150,9 @@ test "repack --drop-filtered keeps a large blob made here, which no promisor rem
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
     const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = .{ .blob_limit = .fromRaw(1024) }, .drop_filtered = true, .pack = pack_options });
-    try std.testing.expectEqual(@as(u32, 1), report.dropped);
+    try expect.equal(@as(u32, 1), report.dropped);
     try repo.exec(io, &.{ "cat-file", "-e", local });
     try repo.exec(io, &.{ "fsck", "--no-progress", "--connectivity-only" });
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "cat-file", "-e", f.big[0..f.hex_len] }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "cat-file", "-e", f.big[0..f.hex_len] }));
 }

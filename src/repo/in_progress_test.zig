@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const in_progress = @import("in_progress.zig");
 const Repository = @import("repo.zig").Repository;
@@ -31,13 +32,13 @@ fn agrees(gpa: std.mem.Allocator, io: std.Io, r: *testgit.Repo, read: in_progres
             return std.mem.find(u8, text, needle) != null;
         }
     }.f;
-    try std.testing.expectEqual(has(said, "You have unmerged paths") and !read.rebase_merge and !read.rebase and !read.cherry_pick and !read.revert and !read.am, read.merge);
-    try std.testing.expectEqual(has(said, "interactive rebase in progress"), read.rebase_merge and read.interactive);
-    try std.testing.expectEqual(has(said, "You are currently cherry-picking"), read.cherry_pick);
-    try std.testing.expectEqual(has(said, "You are currently reverting"), read.revert);
-    try std.testing.expectEqual(has(said, "You are currently bisecting"), read.bisect);
-    try std.testing.expectEqual(has(said, "You are in the middle of an am session"), read.am);
-    try std.testing.expectEqual(has(said, "You are currently rebasing") and !has(said, "interactive"), read.rebase or (read.rebase_merge and !read.interactive));
+    try expect.equal(has(said, "You have unmerged paths") and !read.rebase_merge and !read.rebase and !read.cherry_pick and !read.revert and !read.am, read.merge);
+    try expect.equal(has(said, "interactive rebase in progress"), read.rebase_merge and read.interactive);
+    try expect.equal(has(said, "You are currently cherry-picking"), read.cherry_pick);
+    try expect.equal(has(said, "You are currently reverting"), read.revert);
+    try expect.equal(has(said, "You are currently bisecting"), read.bisect);
+    try expect.equal(has(said, "You are in the middle of an am session"), read.am);
+    try expect.equal(has(said, "You are currently rebasing") and !has(said, "interactive"), read.rebase or (read.rebase_merge and !read.interactive));
 }
 
 fn readOf(gpa: std.mem.Allocator, io: std.Io, r: *testgit.Repo) !in_progress.InProgress {
@@ -73,7 +74,7 @@ test "what is in progress is what git status says: merge, rebase, interactive re
         const read = try readOf(gpa, io, &r);
         inline for (@typeInfo(in_progress.InProgress).@"struct".field_names) |name| {
             if (!comptime std.mem.eql(u8, name, "interactive")) {
-                try std.testing.expectEqual(std.mem.eql(u8, name, case.want), @field(read, name));
+                try expect.equal(std.mem.eql(u8, name, case.want), @field(read, name));
             }
         }
         try agrees(gpa, io, &r, read);

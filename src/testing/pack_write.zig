@@ -2,6 +2,7 @@
 //! of `std.Io` writes the bytes the serial writer writes.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const warp_mod = @import("warp");
 const Io = std.Io;
 const hash = @import("../hash/hash.zig");
@@ -84,7 +85,7 @@ test "a pack submits several tasks to the caller's Io by default, none when aske
 
     var serial_tasks: Tasks = .init(io, .{});
     const serial = try corpus.write(gpa, serial_tasks.io(), .{ .threads = 1 });
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     try std.testing.expect(serial.deltas > 0);
     const workers = @min(std.Thread.getCpuCount() catch 1, corpus.entries.items.len);
     // One batch: headers and bodies on at most six tasks, one search group
@@ -94,9 +95,9 @@ test "a pack submits several tasks to the caller's Io by default, none when aske
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
         const parallel = try corpus.write(gpa, tasks.io(), .{});
-        try tasks.state.expect(spawned, 0);
+        try tasks.state.expectSettled(spawned, 0);
         try std.testing.expect(parallel.name.eql(serial.name));
-        try std.testing.expectEqual(serial.deltas, parallel.deltas);
+        try expect.equal(serial.deltas, parallel.deltas);
     }
 }
 
@@ -114,8 +115,8 @@ test "every worker count, Io and delta encoding writes the serial writer's bytes
             for ([_]u16{ 0, 2, 3, 8 }) |threads| {
                 const report = try corpus.write(gpa, each_io, .{ .threads = threads, .delta = encoding });
                 try std.testing.expect(report.name.eql(serial.name));
-                try std.testing.expectEqual(serial.pack_bytes, report.pack_bytes);
-                try std.testing.expectEqual(serial.deltas, report.deltas);
+                try expect.equal(serial.pack_bytes, report.pack_bytes);
+                try expect.equal(serial.deltas, report.deltas);
             }
         }
     }
@@ -284,13 +285,13 @@ test "a pack write canceled or failed part way leaves nothing behind" {
         try faults.setPlan(&parks);
         var future = try io.concurrent(writeWith, .{ &corpus, gpa, interrupted, .{ .threads = threads } });
         while (!parked.reached.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-        try std.testing.expectError(error.Canceled, future.cancel(io));
-        try std.testing.expectEqual(@as(usize, 0), try leftovers(&corpus, io));
+        try expect.failure(error.Canceled, future.cancel(io));
+        try expect.equal(@as(usize, 0), try leftovers(&corpus, io));
 
         // A read that fails: the write returns why.
         try faults.setPlan(&fails);
-        try std.testing.expectError(error.AccessDenied, corpus.write(gpa, interrupted, .{ .threads = threads }));
-        try std.testing.expectEqual(@as(usize, 0), try leftovers(&corpus, io));
+        try expect.failure(error.AccessDenied, corpus.write(gpa, interrupted, .{ .threads = threads }));
+        try expect.equal(@as(usize, 0), try leftovers(&corpus, io));
     }
     try faults.setPlan(&.{});
     _ = try corpus.write(gpa, interrupted, .{});
@@ -347,16 +348,16 @@ test "objects repacked from packs are read by several tasks, and the pack is the
     };
     var serial_tasks: Tasks = .init(io, .{});
     const serial = try Repack.write(&corpus, gpa, io, serial_tasks.io(), 1);
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     try std.testing.expect(serial.deltas > 0);
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
         const parallel = try Repack.write(&corpus, gpa, io, tasks.io(), 4);
         // Headers, packed bodies and deflation, three submissions each,
         // plus one submission for the second search group.
-        try tasks.state.expect(10, 0);
+        try tasks.state.expectSettled(10, 0);
         try std.testing.expect(parallel.name.eql(serial.name));
-        try std.testing.expectEqual(serial.deltas, parallel.deltas);
+        try expect.equal(serial.deltas, parallel.deltas);
     }
 }
 
@@ -500,22 +501,22 @@ test "collecting loose objects reads their trees on several tasks and hints as o
     var serial_tasks: Tasks = .init(io, .{});
     var serial = try db.collectLoose(serial_tasks.io(), .{ .threads = 1 });
     defer serial.deinit();
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
         var parallel = try db.collectLoose(tasks.io(), .{ .threads = 4 });
         defer parallel.deinit();
         // Headers and the six tree bodies, each on four tasks including
         // the caller, even when the executor runs every submission inline.
-        try tasks.state.expect(6, 0);
-        try std.testing.expectEqual(serial.entries.len, parallel.entries.len);
+        try tasks.state.expectSettled(6, 0);
+        try expect.equal(serial.entries.len, parallel.entries.len);
         var hinted: usize = 0;
         for (serial.entries, parallel.entries) |a, b| {
             try std.testing.expect(a.oid.eql(b.oid));
             try std.testing.expectEqualStrings(a.hint, b.hint);
             if (a.hint.len != 0) hinted += 1;
         }
-        try std.testing.expectEqual(@as(usize, 48), hinted);
+        try expect.equal(@as(usize, 48), hinted);
     }
 }
 
@@ -533,7 +534,7 @@ test "the delta search runs on several tasks, a group on each, and the pack is t
     defer corpus.deinit(gpa, io);
     var serial_tasks: Tasks = .init(io, .{});
     const serial = try corpus.write(gpa, serial_tasks.io(), .{ .threads = 1 });
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     try std.testing.expect(serial.deltas > 0);
 
     var single: Io.Threaded = .init_single_threaded;
@@ -542,9 +543,9 @@ test "the delta search runs on several tasks, a group on each, and the pack is t
         const parallel = try corpus.write(gpa, tasks.io(), .{ .threads = 4 });
         // Headers, bodies, four search groups and deflation: four stages
         // with three submissions each, in addition to the calling task.
-        try tasks.state.expect(12, 0);
+        try tasks.state.expectSettled(12, 0);
         try std.testing.expect(parallel.name.eql(serial.name));
-        try std.testing.expectEqual(serial.deltas, parallel.deltas);
+        try expect.equal(serial.deltas, parallel.deltas);
     }
 }
 
@@ -853,7 +854,7 @@ test "a stored delta whose bytes no longer match the pack index's CRC is refused
 
     for ([_]u16{ 1, 4 }) |threads| {
         var dir_name: [16]u8 = undefined;
-        try std.testing.expectError(error.CorruptPackEntry, repackInto(gpa, io, &repo, try std.mem.print(&dir_name, "after{d}", .{threads}), .{ .threads = threads }));
+        try expect.failure(error.CorruptPackEntry, repackInto(gpa, io, &repo, try std.mem.print(&dir_name, "after{d}", .{threads}), .{ .threads = threads }));
     }
 }
 
@@ -877,18 +878,18 @@ test "verifying a database checks its packs' entries on several tasks" {
     defer p.deinit(io);
     var serial_tasks: Tasks = .init(io, .{});
     const serial = try p.verify(serial_tasks.io(), .{});
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     var single: Io.Threaded = .init_single_threaded;
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
         const report = try db.verify(tasks.io());
         try std.testing.expect(report.packed_objects > 100);
-        try std.testing.expectEqual(@as(u32, 1), report.packs);
-        try std.testing.expectEqual(@as(u32, 0), report.loose);
-        try std.testing.expectEqual(serial.objects, report.packed_objects);
-        try std.testing.expectEqual(serial.bytes, report.bytes);
+        try expect.equal(@as(u32, 1), report.packs);
+        try expect.equal(@as(u32, 0), report.loose);
+        try expect.equal(serial.objects, report.packed_objects);
+        try expect.equal(serial.bytes, report.bytes);
         // One batch's entries and checksum, shared with the caller.
-        try tasks.state.expect(@min(std.Thread.getCpuCount() catch 1, report.packed_objects + 1) - 1, 0);
+        try tasks.state.expectSettled(@min(std.Thread.getCpuCount() catch 1, report.packed_objects + 1) - 1, 0);
     }
 }
 
@@ -929,9 +930,9 @@ const CancelRun = struct {
         // no file behind. Alone it asks no point after; on tasks the
         // others each finish the object they hold.
         try cancel.expectCanceled(io, entries / 2, 0, write, .{ c, gpa, odb_mod.PackOptions{ .threads = 1 } });
-        try std.testing.expectEqual(@as(usize, 0), try packFiles(c, io));
+        try expect.equal(@as(usize, 0), try packFiles(c, io));
         try cancel.expectCanceled(io, entries / 2, entries, write, .{ c, gpa, odb_mod.PackOptions{ .threads = 4 } });
-        try std.testing.expectEqual(@as(usize, 0), try packFiles(c, io));
+        try expect.equal(@as(usize, 0), try packFiles(c, io));
     }
 };
 

@@ -10,6 +10,7 @@
 //! value holds a line break, a name given twice its last value.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const lfs = @import("lfs.zig");
 const transfer = @import("transfer.zig");
@@ -50,19 +51,19 @@ const spaces = [_][]const u8{ " ", "\t", "\n", "\r", "\x0b", "\x0c" };
 const Decoded = Pointer.Decoded;
 
 fn expectSame(want: Decoded, got: Decoded) !void {
-    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    try expect.equal(std.meta.activeTag(want), std.meta.activeTag(got));
     const a = switch (want) {
         .pointer => |p| p,
         .not_a_pointer, .bad_pointer => return,
     };
     const b = got.pointer;
-    try testing.expectEqualSlices(u8, &a.oid, &b.oid);
-    try testing.expectEqual(a.size, b.size);
-    try testing.expectEqual(a.extension_count, b.extension_count);
+    try expect.equalSlices(u8, &a.oid, &b.oid);
+    try expect.equal(a.size, b.size);
+    try expect.equal(a.extension_count, b.extension_count);
     for (a.exts(), b.exts()) |x, y| {
-        try testing.expectEqual(x.priority, y.priority);
+        try expect.equal(x.priority, y.priority);
         try testing.expectEqualStrings(x.name, y.name);
-        try testing.expectEqualSlices(u8, &x.oid, &y.oid);
+        try expect.equalSlices(u8, &x.oid, &y.oid);
     }
 }
 
@@ -80,7 +81,7 @@ fn anyPointer(_: void, case: *shakedown.Case) !void {
     const after = pieced(case.source, padded_buffer[before.len + body.len ..], &spaces, 40);
     const padded = padded_buffer[0 .. before.len + body.len + after.len];
     if (body.len == 0 and padded.len != 0)
-        try testing.expectEqual(.not_a_pointer, std.meta.activeTag(Pointer.decode(padded)))
+        try expect.equal(.not_a_pointer, std.meta.activeTag(Pointer.decode(padded)))
     else
         try expectSame(decoded, Pointer.decode(padded));
 
@@ -177,16 +178,16 @@ fn anyBatch(_: void, case: *shakedown.Case) !void {
     try w.writeAll("]}");
 
     const answer = transfer.parseBatch(arena, .init(text.written())) catch |err| {
-        try testing.expectEqual(error.MalformedResponse, err);
+        try expect.equal(error.MalformedResponse, err);
         try testing.expect(!good);
         return;
     };
     try testing.expect(good);
     // Every object, in the answer's order, with the action it was given.
-    try testing.expectEqual(n, answer.objects.len);
+    try expect.equal(n, answer.objects.len);
     for (answer.objects, oids[0..n], hrefs[0..n]) |o, id, href| {
         try testing.expectEqualStrings(id, o.oid);
-        if (href) |h| try testing.expectEqualStrings(h, o.action(.download).?.href) else try testing.expectEqual(null, o.action(.download));
+        if (href) |h| try testing.expectEqualStrings(h, o.action(.download).?.href) else try expect.equal(null, o.action(.download));
     }
 }
 
@@ -247,12 +248,12 @@ fn anyHeaders(_: void, case: *shakedown.Case) !void {
         good = good and !name_bad and !value_bad;
     }
     const auth = api.parseAuthenticate(arena, .init(text.written())) catch |err| {
-        try testing.expectEqual(error.InvalidHttpHeader, err);
+        try expect.equal(error.InvalidHttpHeader, err);
         try testing.expect(!good);
         return;
     };
     try testing.expect(good);
-    try testing.expectEqual(distinct, auth.headers.len);
+    try expect.equal(distinct, auth.headers.len);
     for (auth.headers) |h| {
         var last: ?[]const u8 = null;
         for (names[0..n], values[0..n]) |name, value| if (std.mem.eql(u8, name, h.name)) {

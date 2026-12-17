@@ -7,6 +7,7 @@
 //! `HEAD`, index and files.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const remove_test = @import("../stage/remove_test.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -134,7 +135,7 @@ fn compare(n: usize, case: Case, built: *const [2]testgit.Repo) !void {
     defer ran.deinit(gpa);
     const refused = try move(&ours, case);
 
-    std.testing.expectEqual(ran.code != 0, refused) catch |err| {
+    expect.equal(ran.code != 0, refused) catch |err| {
         std.debug.print("case {d}: git exited {d}: {s}\n", .{ n, ran.code, ran.stderr });
         return err;
     };

@@ -6,6 +6,7 @@
 //! data so it reads back, refusing data past `max_data` before a byte.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const pkt_line = @import("pkt_line.zig");
 const testing = std.testing;
@@ -29,7 +30,7 @@ fn anyLength(_: void, case: *shakedown.Case) !void {
         value = value * 16 + digit;
     }
     const want: ?usize = if (hex and value <= pkt_line.max_line) value else null;
-    try testing.expectEqual(want, pkt_line.parseLength(&head));
+    try expect.equal(want, pkt_line.parseLength(&head));
 }
 
 test "property: a pkt-line length is four hexadecimal digits of either case, up to max_line" {
@@ -91,14 +92,14 @@ fn anyStream(_: void, case: *shakedown.Case) !void {
     var in = fixed.limited(.unlimited, buffer);
     for (sent[0..n], ends[0..n]) |packet, end| {
         // "The end of the stream before a whole line is error.EndOfStream."
-        if (end > cut) return testing.expectError(error.EndOfStream, pkt_line.read(&in.interface));
+        if (end > cut) return expect.failure(error.EndOfStream, pkt_line.read(&in.interface));
         const got = try pkt_line.read(&in.interface);
         switch (packet) {
-            .data => |data| try testing.expectEqualSlices(u8, data, got.data.readForParse()),
+            .data => |data| try expect.equalSlices(u8, data, got.data.readForParse()),
             else => try testing.expectEqualStrings(@tagName(packet), @tagName(got)),
         }
     }
-    try testing.expectError(error.EndOfStream, pkt_line.read(&in.interface));
+    try expect.failure(error.EndOfStream, pkt_line.read(&in.interface));
 }
 
 test "property: a stream framed git's way reads back line for line, and cut anywhere ends after its whole lines" {
@@ -119,16 +120,16 @@ fn anyWrite(_: void, case: *shakedown.Case) !void {
     defer out.deinit();
     pkt_line.write(&out.writer, data) catch |err| {
         // Refused past max_data, and nothing written.
-        try testing.expectEqual(error.PacketTooLong, err);
+        try expect.equal(error.PacketTooLong, err);
         try testing.expect(len > pkt_line.max_data);
-        try testing.expectEqual(@as(usize, 0), out.written().len);
+        try expect.equal(@as(usize, 0), out.written().len);
         return;
     };
     try testing.expect(len <= pkt_line.max_data);
     // Four hex digits giving the length, the four included, then the data.
     const written = out.written();
-    try testing.expectEqual(len + 4, try std.fmt.parseUnsigned(usize, written[0..4], 16));
-    try testing.expectEqualSlices(u8, data, written[4..]);
+    try expect.equal(len + 4, try std.fmt.parseUnsigned(usize, written[0..4], 16));
+    try expect.equalSlices(u8, data, written[4..]);
 }
 
 test "property: write frames data as a line of its length, and refuses data past max_data before a byte" {

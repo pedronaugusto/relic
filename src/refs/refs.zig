@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const stack_engine = @import("reftable/stack/transaction.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const glob = @import("../text.zig").glob;
@@ -2559,10 +2560,10 @@ test "a loose ref is written, read and resolved" {
     // Both refs got a log: git writes HEAD's as well as the branch's.
     var log = try reflog.read(gpa, io, tmp.dir, "refs/heads/main", .sha1);
     defer log.deinit();
-    try std.testing.expectEqual(@as(usize, 1), log.entries.len);
+    try expect.equal(@as(usize, 1), log.entries.len);
     var head_log = try reflog.read(gpa, io, tmp.dir, "HEAD", .sha1);
     defer head_log.deinit();
-    try std.testing.expectEqual(@as(usize, 1), head_log.entries.len);
+    try expect.equal(@as(usize, 1), head_log.entries.len);
 }
 
 test "a log is reached only under a ref's name, never a path out of the ref directories" {
@@ -2576,8 +2577,8 @@ test "a log is reached only under a ref's name, never a path out of the ref dire
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
     for ([_][]const u8{ "worktrees/../../HEAD", "worktrees/x/../../../HEAD", "refs/heads/../../config", "/etc/passwd" }) |name| {
-        try std.testing.expectError(error.InvalidRefName, store.readLog(gpa, io, name));
-        try std.testing.expectError(error.InvalidRefName, store.logExists(gpa, io, name));
+        try expect.failure(error.InvalidRefName, store.readLog(gpa, io, name));
+        try expect.failure(error.InvalidRefName, store.logExists(gpa, io, name));
     }
 }
 
@@ -2601,7 +2602,7 @@ test "preparing an existing symbolic ref releases every parsed target" {
         try tx.update("HEAD", .{ .symbolic = "refs/heads/next" }, .any);
         try tx.prepare(io);
     }
-    try std.testing.expectEqual(0, safe_allocator.deinit());
+    try expect.equal(0, safe_allocator.deinit());
 }
 
 test "an expected value that does not hold changes nothing" {
@@ -2628,7 +2629,7 @@ test "an expected value that does not hold changes nothing" {
         var tx = store.begin(gpa);
         defer tx.deinit(io);
         try tx.update("refs/heads/main", .{ .direct = three }, .{ .matches = two });
-        try std.testing.expectError(error.ExpectedValueMismatch, tx.commit(io, null));
+        try expect.failure(error.ExpectedValueMismatch, tx.commit(io, null));
     }
     const found = (try store.read(gpa, io, "refs/heads/main")).?;
     try std.testing.expect(found.direct.eql(one));
@@ -2638,7 +2639,7 @@ test "an expected value that does not hold changes nothing" {
         var tx = store.begin(gpa);
         defer tx.deinit(io);
         try tx.create("refs/heads/main", .{ .direct = three });
-        try std.testing.expectError(error.RefAlreadyExists, tx.commit(io, null));
+        try expect.failure(error.RefAlreadyExists, tx.commit(io, null));
     }
 }
 
@@ -2663,7 +2664,7 @@ test "a whole transaction rolls back when one lock is held" {
     defer tx.deinit(io);
     try tx.create("refs/heads/a", .{ .direct = one });
     try tx.create("refs/heads/b", .{ .direct = one });
-    try std.testing.expectError(error.LockHeld, tx.commit(io, null));
+    try expect.failure(error.LockHeld, tx.commit(io, null));
 
     // Neither ref moved, and the lock this did not take is untouched.
     try std.testing.expect((try store.read(gpa, io, "refs/heads/a")) == null);
@@ -2708,7 +2709,7 @@ test "packed refs read, shadow and write" {
     }
     var listing = try store.list(gpa, io, "refs/");
     defer listing.deinit();
-    try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
+    try expect.equal(@as(usize, 2), listing.entries.len);
     const main = listing.find("refs/heads/main").?;
     try std.testing.expect(main.loose);
     try std.testing.expect(main.target.direct.eql(three));
@@ -2746,7 +2747,7 @@ test "a store parses packed-refs once, and again when the file is replaced" {
     }
     var listing = try store.list(gpa, io, "refs/tags/");
     listing.deinit();
-    try std.testing.expectEqual(@as(u64, 2), cache.loads(io));
+    try expect.equal(@as(u64, 2), cache.loads(io));
 
     // The same size, other contents: the new file is another file.
     try other.writePacked(io, &.{
@@ -2754,14 +2755,14 @@ test "a store parses packed-refs once, and again when the file is replaced" {
         .{ .name = "refs/tags/v1", .oid = two, .peeled = null },
     });
     try std.testing.expect((try store.read(gpa, io, "refs/tags/v1")).?.direct.eql(two));
-    try std.testing.expectEqual(@as(u64, 3), cache.loads(io));
+    try expect.equal(@as(u64, 3), cache.loads(io));
 
     // Gone is empty.
     try tmp.dir.deleteFile(io, "packed-refs");
     try std.testing.expect((try store.read(gpa, io, "refs/tags/v1")) == null);
     var none = try store.list(gpa, io, "refs/");
     defer none.deinit();
-    try std.testing.expectEqual(@as(usize, 0), none.entries.len);
+    try expect.equal(@as(usize, 0), none.entries.len);
 }
 
 test "a listing takes the packed refs under its prefix and no others" {
@@ -2780,12 +2781,12 @@ test "a listing takes the packed refs under its prefix and no others" {
         "4444444444444444444444444444444444444444 refs/tagsx\n" });
     var tags = try store.list(gpa, io, "refs/tags/");
     defer tags.deinit();
-    try std.testing.expectEqual(@as(usize, 2), tags.entries.len);
+    try expect.equal(@as(usize, 2), tags.entries.len);
     try std.testing.expectEqualStrings("refs/tags/a", tags.entries[0].name);
     try std.testing.expectEqualStrings("refs/tags/b", tags.entries[1].name);
     var all = try store.list(gpa, io, "");
     defer all.deinit();
-    try std.testing.expectEqual(@as(usize, 4), all.entries.len);
+    try expect.equal(@as(usize, 4), all.entries.len);
     try std.testing.expect((try store.read(gpa, io, "refs/tagsx")).?.direct.eql(try Oid.parse(.sha1, &@as([40]u8, @splat('4')))));
 }
 
@@ -2837,7 +2838,7 @@ test "deleting a ref that is loose and packed at once removes both, as git does"
 
     try std.testing.expect((try store.read(gpa, io, "refs/heads/x")) == null);
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "rev-parse", "--verify", "-q", "refs/heads/x" }));
+    try expect.failure(error.GitFailed, repo.run(io, &.{ "rev-parse", "--verify", "-q", "refs/heads/x" }));
 }
 
 test "a deletion holds packed-refs.lock from prepare, so git cannot pack a ref in between" {
@@ -2861,7 +2862,7 @@ test "a deletion holds packed-refs.lock from prepare, so git cannot pack a ref i
     // git's pack-refs waits for the lock this transaction holds, and gives
     // up rather than write a file the deletion would then overwrite.
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "-c", "core.packedRefsTimeout=0", "pack-refs", "--all" }));
+    try expect.failure(error.GitFailed, repo.run(io, &.{ "-c", "core.packedRefsTimeout=0", "pack-refs", "--all" }));
     repo.report_failures = true;
     try tx.commit(io, null);
     try repo.exec(io, &.{ "pack-refs", "--all" });
@@ -2875,7 +2876,7 @@ test "a deletion holds packed-refs.lock from prepare, so git cannot pack a ref i
     var held = store.begin(gpa);
     defer held.deinit(io);
     try held.delete("refs/heads/b", .must_exist);
-    try std.testing.expectError(error.LockHeld, held.commit(io, null));
+    try expect.failure(error.LockHeld, held.commit(io, null));
     try std.testing.expect((try store.read(gpa, io, "refs/heads/b")) != null);
 }
 
@@ -2899,13 +2900,13 @@ test "a name that shares a path with an existing ref is refused, loose or packed
     defer store.deinit();
     repo.report_failures = false;
     for ([_][]const u8{ "refs/heads/a/b", "refs/heads/c", "refs/heads/e" }) |name| {
-        try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "update-ref", name, "HEAD" }));
+        try expect.failure(error.GitFailed, repo.run(io, &.{ "update-ref", name, "HEAD" }));
         var tx = store.begin(gpa);
         defer tx.deinit(io);
         // The first edit is not installed when the second is refused.
         try tx.create("refs/heads/first", .{ .direct = head });
         try tx.create(name, .{ .direct = head });
-        try std.testing.expectError(error.RefNameConflict, tx.commit(io, null));
+        try expect.failure(error.RefNameConflict, tx.commit(io, null));
         try std.testing.expect((try store.read(gpa, io, "refs/heads/first")) == null);
     }
     // A ref beside them, sharing only a prefix of its name, is no conflict.
@@ -2946,7 +2947,7 @@ test "FETCH_HEAD and a merge's MERGE_HEAD read as their first object name, as gi
     }
     // An object name run into more text is not one.
     try repo.writeFile(io, ".git/ORIG_HEAD", @as([41]u8, @splat('1')) ++ "\n");
-    try std.testing.expectError(error.MalformedRef, store.read(gpa, io, names.Root.orig_head.name()));
+    try expect.failure(error.MalformedRef, store.read(gpa, io, names.Root.orig_head.name()));
 }
 
 test "a symbolic ref's target is checked as git checks it" {
@@ -2960,9 +2961,9 @@ test "a symbolic ref's target is checked as git checks it" {
     defer store.deinit();
     var tx = store.begin(gpa);
     defer tx.deinit(io);
-    try std.testing.expectError(error.InvalidRefName, tx.update("HEAD", .{ .symbolic = "../x\nfoo" }, .any));
-    try std.testing.expectError(error.InvalidRefName, tx.update("refs/heads/s", .{ .symbolic = "refs/heads/a..b" }, .any));
-    try std.testing.expectError(error.InvalidRefName, tx.update("HEAD", .{ .symbolic = names.Root.orig_head.name() }, .any));
+    try expect.failure(error.InvalidRefName, tx.update("HEAD", .{ .symbolic = "../x\nfoo" }, .any));
+    try expect.failure(error.InvalidRefName, tx.update("refs/heads/s", .{ .symbolic = "refs/heads/a..b" }, .any));
+    try expect.failure(error.InvalidRefName, tx.update("HEAD", .{ .symbolic = names.Root.orig_head.name() }, .any));
     try tx.update("refs/heads/s", .{ .symbolic = names.Root.orig_head.name() }, .any);
     try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
 }
@@ -2986,7 +2987,7 @@ test "an update through HEAD is refused when HEAD moves between the split and th
     try tx.splitSymbolic(io);
     // A checkout elsewhere moves HEAD to another branch.
     try tmp.dir.writeFile(io, .{ .sub_path = "HEAD", .data = "ref: refs/heads/other\n" });
-    try std.testing.expectError(error.ExpectedValueMismatch, tx.lockAndCheck(io));
+    try expect.failure(error.ExpectedValueMismatch, tx.lockAndCheck(io));
     const main = (try store.read(gpa, io, "refs/heads/main")).?;
     try std.testing.expect(main.direct.eql(try Oid.parse(.sha1, &@as([40]u8, @splat('1')))));
 }
@@ -3002,7 +3003,7 @@ test "a ref name ending in .lock is refused" {
     defer store.deinit();
     var tx = store.begin(gpa);
     defer tx.deinit(io);
-    try std.testing.expectError(
+    try expect.failure(
         error.InvalidRefName,
         tx.create("refs/heads/main.lock", .{ .direct = Oid.zero(.sha1) }),
     );
@@ -3022,7 +3023,7 @@ test "nesting names in one transaction is refused" {
     const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
     try tx.create("refs/heads/a", .{ .direct = one });
     try tx.create("refs/heads/a/b", .{ .direct = one });
-    try std.testing.expectError(error.RefNameConflict, tx.commit(io, null));
+    try expect.failure(error.RefNameConflict, tx.commit(io, null));
 }
 
 /// Two repositories holding the same commit, made by git with a fixed date,
@@ -3158,7 +3159,7 @@ test "a cancel that lands in reading a loose ref's link is returned, where the r
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirReadLink, .n = 1 } }, .fault = .cancel, .times = 1 }};
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
-    try std.testing.expectError(error.Canceled, store.read(gpa, faults.io(), "refs/heads/main"));
+    try expect.failure(error.Canceled, store.read(gpa, faults.io(), "refs/heads/main"));
 }
 
 test "a cancel that lands in telling another worktree from this one is returned, not taken for a worktree" {
@@ -3179,11 +3180,11 @@ test "a cancel that lands in telling another worktree from this one is returned,
     defer store.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try std.testing.expectEqual(@as(usize, 1), (try store.otherWorktrees(arena.allocator(), io)).len);
+    try expect.equal(@as(usize, 1), (try store.otherWorktrees(arena.allocator(), io)).len);
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .suffix = "-tree" } } }, .fault = .cancel, .times = 1 }};
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
-    try std.testing.expectError(error.Canceled, store.otherWorktrees(arena.allocator(), faults.io()));
+    try expect.failure(error.Canceled, store.otherWorktrees(arena.allocator(), faults.io()));
 }
 
 test "a cancel that lands in removing a deleted ref's emptied directories is put back for the task, not lost" {
@@ -3209,8 +3210,8 @@ test "a cancel that lands in removing a deleted ref's emptied directories is put
         try tx.delete("refs/heads/a/b/c", .any);
         try tx.commit(canceled, null);
         // The ref is gone; the cancel is still the task's.
-        try std.testing.expectError(error.Canceled, canceled.checkCancel());
-        try std.testing.expectEqual(@as(?Ref, null), try store.read(gpa, io, "refs/heads/a/b/c"));
+        try expect.failure(error.Canceled, canceled.checkCancel());
+        try expect.equal(@as(?Ref, null), try store.read(gpa, io, "refs/heads/a/b/c"));
     }
 }
 
@@ -3262,7 +3263,7 @@ test "a cancel that lands in the hook a committed transaction runs is put back f
     var releaser = try io.concurrent(Commit.release, .{ io, twin.relic.dir });
     const outcome = task.cancel(io);
     try releaser.await(io);
-    try std.testing.expectError(error.Canceled, outcome);
+    try expect.failure(error.Canceled, outcome);
     try std.testing.expect((try store.read(gpa, io, "refs/heads/topic")).?.direct.eql(first));
 }
 
@@ -3380,7 +3381,7 @@ test "an edit named twice, once through HEAD, is refused before anything moves" 
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .direct = try Oid.parse(.sha1, &@as([40]u8, @splat('2'))) }, .any);
     try tx.update("refs/heads/main", .{ .direct = try Oid.parse(.sha1, &@as([40]u8, @splat('3'))) }, .any);
-    try std.testing.expectError(error.DuplicateEdit, tx.commit(io, null));
+    try expect.failure(error.DuplicateEdit, tx.commit(io, null));
     const main = (try store.read(gpa, io, "refs/heads/main")).?;
     try std.testing.expect(main.direct.eql(try Oid.parse(.sha1, &@as([40]u8, @splat('1')))));
     try std.testing.expect(!try fs.lockHeld(io, tmp.dir, "HEAD"));
@@ -3401,7 +3402,7 @@ test "a reference-transaction hook refusing a transaction leaves every ref as it
         const head = try Oid.parse(.sha1, head_text);
 
         twin.git.report_failures = false;
-        try std.testing.expectError(error.GitFailed, twin.gitWithHooks(io, &.{ "update-ref", "refs/heads/topic", head_text }));
+        try expect.failure(error.GitFailed, twin.gitWithHooks(io, &.{ "update-ref", "refs/heads/topic", head_text }));
 
         var git_dir = fs.OwnedDir.init(try twin.relic.gitDir(io));
         defer git_dir.deinit(io);
@@ -3423,7 +3424,7 @@ test "a reference-transaction hook refusing a transaction leaves every ref as it
             defer tx.deinit(io);
             tx.hooks = &runner;
             try tx.update("refs/heads/topic", .{ .direct = head }, .any);
-            try std.testing.expectError(error.HookRejected, tx.commit(io, null));
+            try expect.failure(error.HookRejected, tx.commit(io, null));
         }
         try std.testing.expectEqualStrings("reference-transaction", runner.failure.event());
         try std.testing.expect((try store.read(gpa, io, "refs/heads/topic")) == null);
@@ -3612,7 +3613,7 @@ test "reading packed refs has one owner when parsing stops" {
         try std.testing.checkAllAllocationFailures(no_resize.allocator(), readPackedForAllocation, .{ io, tmp.dir });
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "packed-refs", .data = "not a ref\n" });
-    try std.testing.expectError(error.MalformedPackedRefs, store.readPacked(gpa, io));
+    try expect.failure(error.MalformedPackedRefs, store.readPacked(gpa, io));
 }
 
 fn readPackedForAllocation(gpa: Allocator, io: Io, dir: Io.Dir) !void {
@@ -3622,7 +3623,7 @@ fn readPackedForAllocation(gpa: Allocator, io: Io, dir: Io.Dir) !void {
     defer store.deinit();
     var listed = try store.readPacked(gpa, io);
     defer listed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), listed.entries.len);
+    try expect.equal(@as(usize, 1), listed.entries.len);
     try std.testing.expectEqualStrings("refs/heads/main", listed.entries[0].name);
 }
 
@@ -3659,7 +3660,7 @@ test "listing loose refs preserves allocation resource failures" {
             }
         }.alloc;
         const recovering: Allocator = .{ .ptr = &failing, .vtable = &vtable };
-        try std.testing.expectError(error.OutOfMemory, listLooseRefsForAllocation(recovering, io, tmp.dir));
+        try expect.failure(error.OutOfMemory, listLooseRefsForAllocation(recovering, io, tmp.dir));
     }
 }
 
@@ -3670,7 +3671,7 @@ fn listLooseRefsForAllocation(gpa: Allocator, io: Io, dir: Io.Dir) !void {
     defer store.deinit();
     var listed = try store.list(gpa, io, "refs/heads/");
     defer listed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), listed.entries.len);
+    try expect.equal(@as(usize, 1), listed.entries.len);
     try std.testing.expect(listed.entries[0].loose);
     try std.testing.expectEqualStrings("refs/heads/" ++ @as([2000]u8, @splat('a')), listed.entries[0].target.symbolic);
 }

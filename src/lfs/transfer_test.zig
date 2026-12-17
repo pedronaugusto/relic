@@ -12,6 +12,7 @@ const core = @import("relic_core");
 const fs = core.fs.engine;
 const progress_mod = core.report.progress;
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const gitdate = core.text.date;
 const filter_mod = @import("filter.zig");
 const suite = @import("../testing/helpers.zig");
@@ -214,7 +215,7 @@ pub fn expectNoFailures(outcome: *const lfstransfer.Outcome) !void {
 pub fn expectFile(fx: *Fixture, d: Io.Dir, name: []const u8, want: []const u8) !void {
     const have = try d.readFileAlloc(fx.io, name, fx.gpa, .limited(64 << 20));
     defer fx.gpa.free(have);
-    try testing.expectEqualSlices(u8, want, have);
+    try expect.equalSlices(u8, want, have);
 }
 
 test "what relic uploads git lfs pull downloads, what git-lfs pushes relic pulls, and the helpers hear the same" {
@@ -245,11 +246,11 @@ test "what relic uploads git lfs pull downloads, what git-lfs pushes relic pulls
     {
         var outcome = try relicUploadHead(fx, ours, .{ .ref = "refs/heads/main" });
         defer outcome.deinit();
-        try testing.expectEqual(@as(usize, 2), outcome.results.len);
+        try expect.equal(@as(usize, 2), outcome.results.len);
         try expectNoFailures(&outcome);
-        for (outcome.results) |r| try testing.expectEqual(lfstransfer.Result.Status.transferred, r.status);
+        for (outcome.results) |r| try expect.equal(lfstransfer.Result.Status.transferred, r.status);
     }
-    try testing.expectEqual(@as(usize, 2), fx.server.objectCount());
+    try expect.equal(@as(usize, 2), fx.server.objectCount());
 
     // git-lfs downloads what relic uploaded.
     var theirs = try fx.cloneRepo("theirs", theirs_helper);
@@ -279,7 +280,7 @@ test "what relic uploads git lfs pull downloads, what git-lfs pushes relic pulls
     try fx.gitIn(theirs, &.{ "commit", "-q", "-m", "two" });
     try fx.gitIn(theirs, &.{ "lfs", "push", "origin", "main" });
     try fx.gitIn(theirs, &.{ "push", "-q", "--no-verify", "origin", "main" });
-    try testing.expectEqual(@as(usize, 3), fx.server.objectCount());
+    try expect.equal(@as(usize, 3), fx.server.objectCount());
 
     try fx.gitWith(ours, &.{.{ "GIT_LFS_SKIP_SMUDGE", "1" }}, &.{ "pull", "-q", "--no-rebase", "origin", "main" });
     {
@@ -289,8 +290,8 @@ test "what relic uploads git lfs pull downloads, what git-lfs pushes relic pulls
         defer server.deinit(io);
         var pulled = try lfstransfer.pull(io, server, &repo, .{});
         defer pulled.deinit();
-        try testing.expectEqual(@as(usize, 0), pulled.fetched.failures());
-        try testing.expectEqual(@as(u32, 1), pulled.replaced);
+        try expect.equal(@as(usize, 0), pulled.fetched.failures());
+        try expect.equal(@as(u32, 1), pulled.replaced);
     }
     try expectFile(fx, ours, "newer.bin", newer);
     const status = try fx.gitOut(ours, &.{ "status", "--porcelain" });
@@ -350,7 +351,7 @@ test "ssh is started for git-lfs-authenticate as git-lfs starts it, and its toke
         defer outcome.deinit();
         try expectNoFailures(&outcome);
     }
-    try testing.expectEqual(@as(usize, 1), fx.server.objectCount());
+    try expect.equal(@as(usize, 1), fx.server.objectCount());
 
     // Two clones fetch it back, one with git-lfs and one with relic; ssh is
     // handed the same arguments by each.
@@ -378,7 +379,7 @@ test "ssh is started for git-lfs-authenticate as git-lfs starts it, and its toke
             defer server.deinit(io);
             var pulled = try lfstransfer.pull(io, server, &repo, .{});
             defer pulled.deinit();
-            try testing.expectEqual(@as(usize, 0), pulled.fetched.failures());
+            try expect.equal(@as(usize, 0), pulled.fetched.failures());
         }
         try expectFile(fx, d, "a.bin", content);
         logs[i] = try fx.tools.readFileAlloc(io, "fake-ssh.log", gpa, .unlimited);
@@ -414,13 +415,13 @@ test "a failed transfer is retried with a fresh batch, a 429 is waited out, and 
         defer outcome.deinit();
         try expectNoFailures(&outcome);
     }
-    try testing.expectEqual(@as(usize, 2), fx.server.objectCount());
+    try expect.equal(@as(usize, 2), fx.server.objectCount());
     {
         const seen = try fx.server.requests(gpa);
         defer gpa.free(seen);
         // The 429, the first batch, and one batch per retried object.
-        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, seen, "POST /objects/batch"));
-        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, seen, "PUT /objects/"));
+        try expect.equal(@as(usize, 4), std.mem.count(u8, seen, "POST /objects/batch"));
+        try expect.equal(@as(usize, 4), std.mem.count(u8, seen, "PUT /objects/"));
     }
 
     try emptyStore(fx, ours);
@@ -431,19 +432,19 @@ test "a failed transfer is retried with a fresh batch, a 429 is waited out, and 
     defer server.deinit(io);
     var fetched = try lfstransfer.fetch(io, server, &repo, .{ .transfer = .{ .concurrency = 1 } });
     defer fetched.deinit();
-    try testing.expectEqual(@as(usize, 1), fetched.failures());
+    try expect.equal(@as(usize, 1), fetched.failures());
     var failed: ?lfstransfer.Result = null;
     for (fetched.results) |r| if (r.isFailure()) {
         failed = r;
     };
-    try testing.expectEqual(lfstransfer.Result.Status.failed, failed.?.status);
+    try expect.equal(lfstransfer.Result.Status.failed, failed.?.status);
     try testing.expect(std.mem.find(u8, failed.?.message.?, "HTTP 500") != null);
 
     // An object the server does not have is refused by the server's words.
     try fx.server.putObject(&testlfs.sha256Hex("x"), "y");
     var missing = try lfstransfer.download(io, server, &.{.{ .oid = testlfs.sha256Hex("absent"), .size = 6, .name = "absent.bin" }}, .{});
     defer missing.deinit();
-    try testing.expectEqual(lfstransfer.Result.Status.refused, missing.results[0].status);
+    try expect.equal(lfstransfer.Result.Status.refused, missing.results[0].status);
     try testing.expectEqualStrings("[404] Object does not exist", missing.results[0].message.?);
 }
 
@@ -467,7 +468,7 @@ test "a remote on this machine has its objects copied store to store, and git-lf
         var outcome = try relicUploadHead(fx, ours, .{});
         defer outcome.deinit();
         try expectNoFailures(&outcome);
-        try testing.expectEqual(lfstransfer.Result.Status.transferred, outcome.results[0].status);
+        try expect.equal(lfstransfer.Result.Status.transferred, outcome.results[0].status);
     }
     const oid = testlfs.sha256Hex(content);
     var path_buf: [256]u8 = undefined;
@@ -499,7 +500,7 @@ test "a remote on this machine has its objects copied store to store, and git-lf
     defer server.deinit(io);
     var pulled = try lfstransfer.pull(io, server, &repo, .{});
     defer pulled.deinit();
-    try testing.expectEqual(@as(usize, 0), pulled.fetched.failures());
+    try expect.equal(@as(usize, 0), pulled.fetched.failures());
     try expectFile(fx, ours, "more.bin", more);
 }
 
@@ -575,13 +576,13 @@ test "checkout fetches what the store lacks through the server, many at once, an
     const tree = (try repo.headTree(io)).?;
     // Every file is written again, as `git checkout -f` writes it.
     const outcome = try worktree.checkout(gpa, io, ours, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
-    try testing.expectEqual(@as(u32, 0), outcome.native_fallbacks);
+    try expect.equal(@as(u32, 0), outcome.native_fallbacks);
     for (files) |f| try expectFile(fx, ours, f[0], f[1]);
-    try testing.expectEqual(@as(u64, files.len), heard.objects);
-    try testing.expectEqual(total, heard.bytes);
-    try testing.expectEqual(total, heard.total);
+    try expect.equal(@as(u64, files.len), heard.objects);
+    try expect.equal(total, heard.bytes);
+    try expect.equal(total, heard.total);
     try testing.expect(!heard.wrong_thread);
-    try testing.expectEqual(@as(usize, 0), fetcher.last.?.failures());
+    try expect.equal(@as(usize, 0), fetcher.last.?.failures());
 }
 
 test "the endpoint and its access are the ones git lfs env names" {
@@ -664,8 +665,8 @@ test "a refused credential is erased, as git-lfs erases it, and the transfer say
     defer server.deinit(io);
     var fetched = try lfstransfer.fetch(io, server, &repo, .{});
     defer fetched.deinit();
-    try testing.expectEqual(@as(usize, 1), fetched.failures());
-    try testing.expectEqual(lfstransfer.Result.Status.failed, fetched.results[0].status);
+    try expect.equal(@as(usize, 1), fetched.failures());
+    try expect.equal(lfstransfer.Result.Status.failed, fetched.results[0].status);
     try testing.expect(std.mem.startsWith(u8, fetched.results[0].message.?, "no credential for "));
     _ = try fx.tools.statFile(io, "wrong-git.erased", .{});
     _ = try fx.tools.statFile(io, "wrong-relic.erased", .{});
@@ -705,7 +706,7 @@ test "an action's URL is rewritten by insteadOf when git-lfs's setting asks, and
         defer server.deinit(io);
         var fetched = try lfstransfer.fetch(io, server, &repo, .{});
         defer fetched.deinit();
-        try testing.expectEqual(@as(usize, if (rewrite) 0 else 1), fetched.failures());
+        try expect.equal(@as(usize, if (rewrite) 0 else 1), fetched.failures());
     }
 
     fx.server.options.transfer = "tus";
@@ -714,7 +715,7 @@ test "an action's URL is rewritten by insteadOf when git-lfs's setting asks, and
     defer repo.deinit(io);
     const server = try openServer(fx, &repo);
     defer server.deinit(io);
-    try testing.expectError(error.LfsTransferUnsupported, lfstransfer.fetch(io, server, &repo, .{}));
+    try expect.failure(error.LfsTransferUnsupported, lfstransfer.fetch(io, server, &repo, .{}));
 }
 
 test "an .lfsconfig missing from the working tree is read from the index, then from HEAD, as git-lfs reads it, by the server and by checkout" {
@@ -878,7 +879,7 @@ test "a .netrc in the home directory is used before any helper, as git-lfs uses 
     try expectNoFailures(&fetched);
     // Neither asked its helper, whose password is wrong.
     for ([_][]const u8{ "by-git-helper.log", "by-relic-helper.log" }) |log| {
-        try testing.expectError(error.FileNotFound, fx.tools.access(io, log, .{}));
+        try expect.failure(error.FileNotFound, fx.tools.access(io, log, .{}));
     }
 
     // A .netrc the server refuses is passed over for the helpers, by both.
@@ -964,7 +965,7 @@ test "a download that breaks off goes on from where it stopped, as git-lfs's doe
         var fetched = try lfstransfer.fetch(io, server, &repo, .{});
         defer fetched.deinit();
         try expectNoFailures(&fetched);
-        try testing.expectError(error.FileNotFound, dirs[1].access(io, part, .{}));
+        try expect.failure(error.FileNotFound, dirs[1].access(io, part, .{}));
     }
 }
 
@@ -1040,7 +1041,7 @@ test "a recent fetch brings what git lfs fetch --recent brings, counted from the
             defer repo.deinit(io);
             const server = try openServer(fx, &repo);
             defer server.deinit(io);
-            try testing.expectError(error.LfsRecentNeedsTime, lfstransfer.fetch(io, server, &repo, .{ .recent = true }));
+            try expect.failure(error.LfsRecentNeedsTime, lfstransfer.fetch(io, server, &repo, .{ .recent = true }));
             var fetched = try lfstransfer.fetch(io, server, &repo, .{ .recent = true, .now = gitdate.timestamp(now) });
             defer fetched.deinit();
             try expectNoFailures(&fetched);
@@ -1111,7 +1112,7 @@ test "a clone made with --shared takes its objects from the other repository's s
     }
     // A platform that permits Git LFS to hard-link gets a hard link from
     // relic too; on a platform where Git LFS copies, relic copies too.
-    try testing.expectEqual(linked[0], linked[1]);
+    try expect.equal(linked[0], linked[1]);
     try testing.expectEqualStrings(listings[0], listings[1]);
     try testing.expect(std.mem.find(u8, listings[1], &oid) != null);
     try testing.expect(std.mem.find(u8, listings[1], &testlfs.sha256Hex("shared twice\n")) != null);
@@ -1187,7 +1188,7 @@ test "a download asks for gzip, or for zstd when lfs.transfer.httpDownloadEncodi
             const refused = setting != null and std.mem.eql(u8, setting.?, "brotli");
             if (i == 0) {
                 if (refused) {
-                    try testing.expectError(error.GitFailed, testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false));
+                    try expect.failure(error.GitFailed, testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false));
                 } else try fx.gitIn(d, &.{ "lfs", "fetch" });
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, d, .{});
@@ -1197,7 +1198,7 @@ test "a download asks for gzip, or for zstd when lfs.transfer.httpDownloadEncodi
                 var fetched = try lfstransfer.fetch(io, server, &repo, .{});
                 defer fetched.deinit();
                 if (refused) {
-                    try testing.expectEqual(@as(usize, 1), fetched.failures());
+                    try expect.equal(@as(usize, 1), fetched.failures());
                     try testing.expectEqualStrings("unsupported lfs.transfer.httpDownloadEncoding value \"brotli\": must be \"gzip\" or \"zstd\"", fetched.results[0].message.?);
                 } else try expectNoFailures(&fetched);
             }
@@ -1237,7 +1238,7 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
             if (skip) try fx.config(d, "lfs.skipdownloaderrors", "true");
             if (i == 0) {
                 const run = testlfs.git(gpa, io, d, &fx.env, &.{ "checkout", "--", "." }, false);
-                if (skip) gpa.free(try run) else try testing.expectError(error.GitFailed, run);
+                if (skip) gpa.free(try run) else try expect.failure(error.GitFailed, run);
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, d, .{});
                 defer repo.deinit(io);
@@ -1258,11 +1259,11 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
                 // Every file is written again, as `git checkout -f` writes it.
                 const done = worktree.checkout(gpa, io, d, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
                 if (skip) {
-                    try testing.expectEqual(@as(u32, 1), (try done).native_fallbacks);
+                    try expect.equal(@as(u32, 1), (try done).native_fallbacks);
                 } else {
-                    try testing.expectError(error.NativeFilterFetchFailed, done);
+                    try expect.failure(error.NativeFilterFetchFailed, done);
                 }
-                try testing.expectEqual(@as(usize, 1), fetcher.last.?.failures());
+                try expect.equal(@as(usize, 1), fetcher.last.?.failures());
             }
             if (skip) {
                 try expectFile(fx, d, "a.bin", here);
@@ -1344,7 +1345,7 @@ test "an upload whose action asks for chunks is sent in chunks, as git-lfs sends
         }
         const stored = (try fx.server.object(gpa, &testlfs.sha256Hex(content))).?;
         defer gpa.free(stored);
-        try testing.expectEqualSlices(u8, content, stored);
+        try expect.equalSlices(u8, content, stored);
         logs[i] = try fx.server.objectHeaders(gpa);
     }
     try testing.expectEqualStrings(logs[0], logs[1]);
@@ -1422,7 +1423,7 @@ test "an unreadable client certificate, unreadable authorities and an unsupporte
         defer repo.deinit(io);
         const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{ .means = .{ .programs = .{ .environ = &env }, .network = &testlfs.network } });
         defer server.deinit(io);
-        try testing.expectError(case.want, lfstransfer.fetch(io, server, &repo, .{}));
+        try expect.failure(case.want, lfstransfer.fetch(io, server, &repo, .{}));
     }
     // A plain http URL through a proxy with an unsupported scheme.
     try fx.config(d, "lfs.url", "http://lfs.example.invalid/repo.git/info/lfs");
@@ -1431,7 +1432,7 @@ test "an unreadable client certificate, unreadable authorities and an unsupporte
     defer repo.deinit(io);
     const server = try openServer(fx, &repo);
     defer server.deinit(io);
-    try testing.expectError(error.InvalidProxy, lfstransfer.fetch(io, server, &repo, .{}));
+    try expect.failure(error.InvalidProxy, lfstransfer.fetch(io, server, &repo, .{}));
 }
 
 /// Have `front` answer the download of `content` where the LFS test
@@ -1518,11 +1519,11 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             // git-lfs's requests and relic's go through the tunnel as TLS,
             // never in the clear.
             const tunnels = try proxy.expectTlsInTunnels();
-            try testing.expectEqual(case.tunneled, tunnels != 0);
+            try expect.equal(case.tunneled, tunnels != 0);
         }
         try testing.expectEqualStrings(logs[0], logs[1]);
         // The tunnel is asked for in Go's words, as git-lfs asks for it.
-        try testing.expectEqual(case.tunneled, connects[0].len != 0);
+        try expect.equal(case.tunneled, connects[0].len != 0);
         try testing.expectEqualStrings(connects[0], connects[1]);
     }
     fx.server.options.href_base = null;
@@ -1600,12 +1601,12 @@ test "a client certificate is presented as git-lfs presents it, an encrypted key
                 const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{ .means = .{ .programs = .{ .environ = &fx.env }, .network = &testlfs.network } });
                 defer server.deinit(io);
                 if (case.refused) |refused| switch (refused) {
-                    .request => |want| try testing.expectError(want, lfstransfer.fetch(io, server, &repo, .{})),
+                    .request => |want| try expect.failure(want, lfstransfer.fetch(io, server, &repo, .{})),
                     .download => |said| {
                         var fetched = try lfstransfer.fetch(io, server, &repo, .{});
                         defer fetched.deinit();
-                        try testing.expectEqual(@as(usize, 1), fetched.results.len);
-                        try testing.expectEqual(lfstransfer.Result.Status.failed, fetched.results[0].status);
+                        try expect.equal(@as(usize, 1), fetched.results.len);
+                        try expect.equal(lfstransfer.Result.Status.failed, fetched.results[0].status);
                         const message = fetched.results[0].message.?;
                         testing.expect(std.mem.find(u8, message, said) != null) catch |err| {
                             std.debug.print("the download failed with: {s}\n", .{message});
@@ -1656,7 +1657,7 @@ test "a refused credential is described as git-lfs's helpers hear it, with the s
         defer d.close(io);
         try emptyStore(fx, d);
         if (i == 0) {
-            try testing.expectError(error.GitFailed, testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false));
+            try expect.failure(error.GitFailed, testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false));
         } else {
             var failure: auth.Failure = .{};
             defer failure.deinit();
@@ -1666,15 +1667,15 @@ test "a refused credential is described as git-lfs's helpers hear it, with the s
             defer server.deinit(io);
             var fetched = try lfstransfer.fetch(io, server, &repo, .{});
             defer fetched.deinit();
-            try testing.expectEqual(@as(usize, 1), fetched.failures());
-            try testing.expectEqual(.refused, failure.reason);
-            try testing.expectEqual(@as(?u16, 401), failure.status);
+            try expect.equal(@as(usize, 1), fetched.failures());
+            try expect.equal(.refused, failure.reason);
+            try expect.equal(@as(?u16, 401), failure.status);
             try testing.expectEqualStrings("ada", failure.username.?);
             try testing.expectEqualStrings("Credentials needed", failure.server_message);
-            try testing.expectEqual(@as(usize, 1), failure.challenges.len);
+            try expect.equal(@as(usize, 1), failure.challenges.len);
             try testing.expectEqualStrings("Basic realm=\"relic-lfs\"", failure.challenges[0]);
             try testing.expect(failure.helpers.len != 0);
-            try testing.expectEqual(.credential, failure.helpers[0].answer);
+            try expect.equal(.credential, failure.helpers[0].answer);
         }
         var log_name: [64]u8 = undefined;
         const log = try fx.tools.readFileAlloc(io, try std.mem.print(&log_name, "{s}.log", .{helper_name}), gpa, .unlimited);
@@ -1726,7 +1727,7 @@ test "a zstd body is decoded with the window its frame asks for, up to git-lfs's
             try fx.config(d, "lfs.transfer.maxretries", "1");
             if (i == 0) {
                 const run = testlfs.git(gpa, io, d, &fx.env, &.{ "lfs", "fetch" }, false);
-                if (case.ok) gpa.free(try run) else try testing.expectError(error.GitFailed, run);
+                if (case.ok) gpa.free(try run) else try expect.failure(error.GitFailed, run);
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, d, .{});
                 defer repo.deinit(io);
@@ -1735,11 +1736,11 @@ test "a zstd body is decoded with the window its frame asks for, up to git-lfs's
                 var fetched = try lfstransfer.fetch(io, server, &repo, .{});
                 defer fetched.deinit();
                 if (case.ok) try expectNoFailures(&fetched) else {
-                    try testing.expectEqual(@as(usize, 1), fetched.failures());
+                    try expect.equal(@as(usize, 1), fetched.failures());
                     try testing.expectEqualStrings("the server's zstd frame asks for a window wider than 512 MiB", fetched.results[0].message.?);
                 }
             }
-            if (case.ok) try expectFile(fx, d, object_path, case.content) else try testing.expectError(error.FileNotFound, d.access(io, object_path, .{}));
+            if (case.ok) try expectFile(fx, d, object_path, case.content) else try expect.failure(error.FileNotFound, d.access(io, object_path, .{}));
         }
     }
 }
@@ -1784,8 +1785,8 @@ test "an action that expires within five seconds of the time given is not used, 
         // git-lfs and relic with the time ask again for a fresh action;
         // relic without it uses the one it was given.
         try testing.expectEqualStrings(logs[0], logs[1]);
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, logs[1], "POST /objects/batch"));
-        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, logs[2], "POST /objects/batch"));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, logs[1], "POST /objects/batch"));
+        try expect.equal(@as(usize, 1), std.mem.count(u8, logs[2], "POST /objects/batch"));
     }
 }
 
@@ -1840,7 +1841,7 @@ test "a git-lfs-authenticate token is asked for again when it expires, lfs.defau
             logs[i] = try fx.tools.readFileAlloc(io, "git-lfs-authenticate.log", gpa, .unlimited);
         }
         try testing.expectEqualStrings(logs[0], logs[1]);
-        try testing.expectEqual(case.calls, std.mem.count(u8, logs[1], "/org/repo.git download\n"));
+        try expect.equal(case.calls, std.mem.count(u8, logs[1], "/org/repo.git download\n"));
     }
 }
 
@@ -1917,7 +1918,7 @@ test "lfs/tmp is swept of what git-lfs sweeps from it, counted from the time giv
     const want = try std.mem.print(&want_buf, "{s}-partial\nold-dir\nyoung-dir\nyoung-dir/old.tmp\nyoung.tmp\n", .{&absent});
     try testing.expectEqualStrings(want, listings[1]);
     // Without the time nothing is swept.
-    try testing.expectEqual(@as(usize, 8), std.mem.count(u8, listings[2], "\n"));
+    try expect.equal(@as(usize, 8), std.mem.count(u8, listings[2], "\n"));
 }
 
 test "a repeated .lfsconfig lookup is answered from what it was found from, and a change to any of that is seen" {
@@ -2025,7 +2026,7 @@ test "LFS uploads and downloads through each SOCKS scheme, and downloads with TL
                 const file = owned.borrow().*;
                 const bytes = try gpa.alloc(u8, content.len);
                 defer gpa.free(bytes);
-                try testing.expectEqual(content.len, try file.readPositionalAll(io, bytes, 0));
+                try expect.equal(content.len, try file.readPositionalAll(io, bytes, 0));
                 try testing.expectEqualStrings(content, bytes);
             }
             const log = try proxy.take(gpa);
@@ -2106,7 +2107,7 @@ test "a custom adapter the batch answer names moves the objects, handed the acti
         var fetched = try lfstransfer.fetch(io, server, &repo, .{});
         defer fetched.deinit();
         try expectNoFailures(&fetched);
-        try testing.expectEqual(lfstransfer.Result.Status.transferred, fetched.results[0].status);
+        try expect.equal(lfstransfer.Result.Status.transferred, fetched.results[0].status);
     }
     const theirs = try agentLines(fx, "logs-theirs");
     defer gpa.free(theirs);
@@ -2158,7 +2159,7 @@ test "a redirect to another host leaves the request's own Authorization behind, 
     // with the token; the other host: no token at all.
     const with_token = try gpa.print("{s}ada\n", .{line});
     defer gpa.free(with_token);
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, here, with_token));
+    try expect.equal(@as(usize, 3), std.mem.count(u8, here, with_token));
     try testing.expect(std.mem.find(u8, there, "ada") == null);
     try testing.expect(std.mem.find(u8, there, line) != null);
 }
@@ -2247,5 +2248,5 @@ test "an upload goes through while another connection holds the test server with
     var uploaded = try lfstransfer.upload(io, server, &.{object}, .{});
     defer uploaded.deinit();
     try expectNoFailures(&uploaded);
-    try testing.expectEqual(lfstransfer.Result.Status.transferred, uploaded.results[0].status);
+    try expect.equal(lfstransfer.Result.Status.transferred, uploaded.results[0].status);
 }

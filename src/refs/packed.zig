@@ -16,6 +16,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -308,7 +309,7 @@ test "packed-refs is read by git's exact grammar: a traits header first, a space
         a ++ " refs/heads/x\x00y\n",
         a ++ " ../escape\n",
     }) |text| {
-        std.testing.expectError(error.MalformedPackedRefs, parse(gpa, .sha1, try gpa.dupe(u8, text))) catch |err| {
+        expect.failure(error.MalformedPackedRefs, parse(gpa, .sha1, try gpa.dupe(u8, text))) catch |err| {
             std.debug.print("read: {s}\n", .{text});
             return err;
         };

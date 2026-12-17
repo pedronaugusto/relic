@@ -5,6 +5,7 @@
 //! and compares what each made.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -283,11 +284,11 @@ test "dumb HTTP: objects borrowed through http-alternates (/, ../ and a URL) and
 
     // Under git's default, `initial`, neither takes an alternate.
     const refused = try std.Io.Dir.path.join(s.arena(), &.{ s.out_path, "git-refused" });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "clone", "-q", try s.url("slash.git"), refused }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "clone", "-q", try s.url("slash.git"), refused }, "", false));
     const made = try s.target(io, "relic-refused");
     var dir = made.dir;
     defer dir.close(io);
-    try testing.expectError(error.ObjectMissing, clone_mod.clone(gpa, io, try s.url("slash.git"), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+    try expect.failure(error.ObjectMissing, clone_mod.clone(gpa, io, try s.url("slash.git"), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
 }
 
 test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, and its refs are git's" {
@@ -325,7 +326,7 @@ test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, 
     var log = std.mem.tokenizeScalar(u8, (try s.server.requests(s.arena()))[seen_before..], '\n');
     while (log.next()) |line| if (std.mem.find(u8, line, "/objects/") != null) try asked.append(s.arena(), line);
     order.bytes([]const u8, asked.items);
-    try testing.expectEqual(wanted.items.len, asked.items.len);
+    try expect.equal(wanted.items.len, asked.items.len);
     for (wanted.items, asked.items) |w, a| try testing.expectEqualStrings(w, a);
 }
 
@@ -373,13 +374,13 @@ fn publishLoose(s: *Served, io: Io, source: *testgit.Repo, name: []const u8) ![]
 fn expectBothRefuse(s: *Served, io: Io, remote: []const u8, tag: []const u8, git_args: []const []const u8, options: clone_mod.Options, expected: anyerror) !void {
     const arena = s.arena();
     const theirs = try std.Io.Dir.path.join(arena, &.{ s.out_path, try std.mem.concat(arena, u8, &.{ "git-", tag }) });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(arena, io, s.out.dir, &s.env, try std.mem.concat(arena, []const u8, &.{ &.{ "clone", "-q" }, git_args, &.{ remote, theirs } }), "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(arena, io, s.out.dir, &s.env, try std.mem.concat(arena, []const u8, &.{ &.{ "clone", "-q" }, git_args, &.{ remote, theirs } }), "", false));
     const made = try s.target(io, try std.mem.concat(arena, u8, &.{ "relic-", tag }));
     var dir = made.dir;
     defer dir.close(io);
     var opts = options;
     opts.means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network };
-    try testing.expectError(expected, clone_mod.clone(s.gpa, io, remote, dir, opts));
+    try expect.failure(expected, clone_mod.clone(s.gpa, io, remote, dir, opts));
 }
 
 test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a redirect after the first request are refused as git refuses them, and an exclusion besides; a filter fetches everything, as git's" {
@@ -440,7 +441,7 @@ test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a re
         const made = try s.target(io, "relic-exclude");
         var dir = made.dir;
         defer dir.close(io);
-        try testing.expectError(error.DumbHttpShallow, clone_mod.clone(gpa, io, try s.url("whole.git"), dir, .{ .who = who, .config = &follow, .shallow_exclude = &.{"side"}, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+        try expect.failure(error.DumbHttpShallow, clone_mod.clone(gpa, io, try s.url("whole.git"), dir, .{ .who = who, .config = &follow, .shallow_exclude = &.{"side"}, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
     }
 
     // A filter is never read: everything comes, and what each records of
@@ -451,7 +452,7 @@ test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a re
     }
 
     // A push goes nowhere: git's needs WebDAV.
-    try testing.expectError(error.DumbHttpPushUnsupported, transport.Session.open(gpa, io, try s.url("whole.git"), .{ .service = .receive_pack }, .{ .who = who, .means = testnet.means(.{ .environ = &s.env }) }));
+    try expect.failure(error.DumbHttpPushUnsupported, transport.Session.open(gpa, io, try s.url("whole.git"), .{ .service = .receive_pack }, .{ .who = who, .means = testnet.means(.{ .environ = &s.env }) }));
 }
 
 test "dumb HTTP: a cancel that stops any read of an answer or of the cookie file is Canceled, not a broken or corrupt download" {

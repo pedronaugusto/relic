@@ -16,6 +16,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -148,19 +149,19 @@ test "the file is written sorted, read back, and removed when the boundary goes"
     try std.testing.expectEqualStrings(@as([40]u8, @splat('a')) ++ "\n" ++ @as([40]u8, @splat('b')) ++ "\n", text);
     var back = try read(gpa, io, tmp.dir, .sha1);
     defer back.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 2), back.count());
+    try expect.equal(@as(u32, 2), back.count());
 
     var none = try apply(gpa, &back, &.{}, &.{ a, b });
     defer none.deinit(gpa);
     // A file another writer changed since it was read is not replaced.
     try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = @as([40]u8, @splat('c')) ++ "\n" ++ @as([40]u8, @splat('d')) ++ "\n\n" });
-    try std.testing.expectError(error.ShallowChanged, write(gpa, io, tmp.dir, &none, .{ .seen = written }));
-    try std.testing.expectError(error.ShallowChanged, write(gpa, io, tmp.dir, &none, .{ .seen = null }));
+    try expect.failure(error.ShallowChanged, write(gpa, io, tmp.dir, &none, .{ .seen = written }));
+    try expect.failure(error.ShallowChanged, write(gpa, io, tmp.dir, &none, .{ .seen = null }));
     _ = try write(gpa, io, tmp.dir, &none, .{ .seen = try seen(io, tmp.dir) });
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, file_name, .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, file_name, .{}));
     var whole = try read(gpa, io, tmp.dir, .sha1);
     defer whole.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 0), whole.count());
+    try expect.equal(@as(u32, 0), whole.count());
 }
 
 test "the shallow file is read as git's is_repository_shallow reads it" {
@@ -173,9 +174,9 @@ test "the shallow file is read as git's is_repository_shallow reads it" {
     try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = a ++ "\r\n" ++ b ++ " trailing" });
     var set = try read(gpa, io, tmp.dir, .sha1);
     defer set.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 2), set.count());
+    try expect.equal(@as(usize, 2), set.count());
     for ([_][]const u8{ a ++ "\n\n", "\n", a[0..39] ++ "\n", "g" ++ a[1..] ++ "\n" }) |text| {
         try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = text });
-        try std.testing.expectError(error.MalformedShallowFile, read(gpa, io, tmp.dir, .sha1));
+        try expect.failure(error.MalformedShallowFile, read(gpa, io, tmp.dir, .sha1));
     }
 }

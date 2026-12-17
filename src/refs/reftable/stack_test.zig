@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("../../testing/expect.zig");
 const shakedown = @import("shakedown");
 const hash_mod = @import("../../hash/hash.zig");
 const reftablestack_mod = @import("stack.zig");
@@ -12,11 +13,11 @@ const repo_mod = @import("../../repo/repo.zig");
 const config_mod = @import("../../config/config.zig");
 
 test "a zone is git's hhmm number both ways" {
-    try std.testing.expectEqual(@as(i16, 130), reftablestack_mod.zoneFromMinutes(90));
-    try std.testing.expectEqual(@as(i16, -500), reftablestack_mod.zoneFromMinutes(-300));
-    try std.testing.expectEqual(@as(i16, 90), reftablestack_mod.minutesFromZone(130));
-    try std.testing.expectEqual(@as(i16, -300), reftablestack_mod.minutesFromZone(-500));
-    try std.testing.expectEqual(@as(i16, 0), reftablestack_mod.minutesFromZone(0));
+    try expect.equal(@as(i16, 130), reftablestack_mod.zoneFromMinutes(90));
+    try expect.equal(@as(i16, -500), reftablestack_mod.zoneFromMinutes(-300));
+    try expect.equal(@as(i16, 90), reftablestack_mod.minutesFromZone(130));
+    try expect.equal(@as(i16, -300), reftablestack_mod.minutesFromZone(-500));
+    try expect.equal(@as(i16, 0), reftablestack_mod.minutesFromZone(0));
 }
 
 fn fixtureWho(when: i64) object.Signature {
@@ -80,7 +81,7 @@ test "a reftable repository git made is read through the refs API" {
 
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectEqual(refs.Format.reftable, repo.refStore().refFormat());
+    try expect.equal(refs.Format.reftable, repo.refStore().refFormat());
 
     const head = (try repo.head(io)).?;
     defer gpa.free(head.name);
@@ -198,7 +199,7 @@ test "what this writes into a reftable repository git reads, logs and all" {
 
     var log = try repo.readLog(io, "refs/heads/main");
     defer log.deinit();
-    try std.testing.expectEqual(@as(usize, 12), log.entries.len);
+    try expect.equal(@as(usize, 12), log.entries.len);
     const ours = try reflogText(gpa, &log);
     defer gpa.free(ours);
     const theirs = try gitReflog(io, &git, "refs/heads/main");
@@ -206,11 +207,11 @@ test "what this writes into a reftable repository git reads, logs and all" {
     try std.testing.expectEqualStrings(theirs, ours);
     const head_log = try gitReflog(io, &git, "HEAD");
     defer gpa.free(head_log);
-    try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, head_log, "\n"));
+    try expect.equal(@as(usize, 12), std.mem.count(u8, head_log, "\n"));
     // The deleted branch's log went with it.
     var doomed = try repo.readLog(io, "refs/heads/doomed");
     defer doomed.deinit();
-    try std.testing.expectEqual(@as(usize, 0), doomed.entries.len);
+    try expect.equal(@as(usize, 0), doomed.entries.len);
 
     // And git's own next write lands on the stack this left.
     try git.exec(io, &.{ "branch", "after", "main" });
@@ -289,9 +290,9 @@ test "a table written for a transaction is the table git writes for it" {
     defer for (lists) |bytes| gpa.free(bytes);
     defer for (newest) |bytes| gpa.free(bytes);
     // The same stack shape on both sides: nothing compacted the new table.
-    try std.testing.expectEqual(std.mem.count(u8, lists[0], "\n"), std.mem.count(u8, lists[1], "\n"));
+    try expect.equal(std.mem.count(u8, lists[0], "\n"), std.mem.count(u8, lists[1], "\n"));
     try std.testing.expect(std.mem.count(u8, lists[1], "\n") >= 2);
-    try std.testing.expectEqualSlices(u8, newest[0], newest[1]);
+    try expect.equalSlices(u8, newest[0], newest[1]);
 
     const a = try gitForEachRef(io, &twins[0]);
     defer gpa.free(a);
@@ -316,7 +317,7 @@ test "a held tables.list.lock refuses the transaction and changes nothing" {
         var tx = repo.beginRefs();
         defer tx.deinit(io);
         try tx.create("refs/heads/main", .{ .direct = hash_mod.Oid.zero(.sha1) });
-        try std.testing.expectError(error.LockHeld, tx.commit(io, null));
+        try expect.failure(error.LockHeld, tx.commit(io, null));
     }
     try tmp.dir.access(io, ".git/reftable/tables.list.lock", .{});
     const after = try tmp.dir.readFileAlloc(io, ".git/reftable/tables.list", gpa, .limited(4096));
@@ -343,7 +344,7 @@ test "a name and a directory of names conflict with what is already there" {
         var tx = repo.beginRefs();
         defer tx.deinit(io);
         try tx.create("refs/heads/a/b", .{ .direct = one });
-        try std.testing.expectError(error.RefNameConflict, tx.commit(io, null));
+        try expect.failure(error.RefNameConflict, tx.commit(io, null));
     }
     {
         // Deleting the one in the way in the same transaction is allowed.
@@ -378,7 +379,7 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
         // git's "refusing to update pseudoref": fetch and merge write these
         // files themselves.
         for ([_][]const u8{ "FETCH_HEAD", "MERGE_HEAD" }) |name| {
-            try std.testing.expectError(error.InvalidRefName, tx.create(name, .{ .direct = tip }));
+            try expect.failure(error.InvalidRefName, tx.create(name, .{ .direct = tip }));
             const path = try gpa.print(".git/{s}", .{name});
             defer gpa.free(path);
             try git.writeFile(io, path, want_line);
@@ -393,8 +394,8 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
         defer gpa.free(text);
         try std.testing.expectEqualStrings(want_line, text);
     }
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/ORIG_HEAD", .{}));
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/CHERRY_PICK_HEAD", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/ORIG_HEAD", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/CHERRY_PICK_HEAD", .{}));
     for ([_][]const u8{ "FETCH_HEAD", "MERGE_HEAD", "ORIG_HEAD", "CHERRY_PICK_HEAD" }) |name| {
         const seen = try git.line(io, &.{ "rev-parse", "--verify", "-q", name });
         defer gpa.free(seen);
@@ -405,18 +406,18 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
     // The special ones get no log.
     var fetch_log = try repo.readLog(io, "FETCH_HEAD");
     defer fetch_log.deinit();
-    try std.testing.expectEqual(@as(usize, 0), fetch_log.entries.len);
+    try expect.equal(@as(usize, 0), fetch_log.entries.len);
 
     {
         var tx = repo.beginRefs();
         defer tx.deinit(io);
-        try std.testing.expectError(error.InvalidRefName, tx.delete("MERGE_HEAD", .{ .matches = tip }));
+        try expect.failure(error.InvalidRefName, tx.delete("MERGE_HEAD", .{ .matches = tip }));
         try tx.delete("CHERRY_PICK_HEAD", .must_exist);
         try tx.commit(io, null);
     }
     try git.dir.access(io, ".git/MERGE_HEAD", .{});
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.exec(io, &.{ "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD" }));
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD" }));
     git.report_failures = true;
     try refsVerify(io, &git, &.{});
 }
@@ -443,7 +444,7 @@ test "git waits on the lock a prepared transaction holds, and reads the result" 
     // git gives up on `tables.list.lock` after its timeout rather than
     // break it, and writes nothing.
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.exec(io, &.{ "-c", "reftable.lockTimeout=0", "branch", "theirs" }));
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "-c", "reftable.lockTimeout=0", "branch", "theirs" }));
     git.report_failures = true;
 
     try tx.commit(io, .{ .who = fixtureWho(1_700_000_000), .message = "branch: Created" });
@@ -470,13 +471,13 @@ test "a repository's stack is kept between reads and read again only when it cha
         const head = (try repo.head(io)).?;
         gpa.free(head.name);
     }
-    try std.testing.expectEqual(@as(u64, 0), cache.reloads(io));
+    try expect.equal(@as(u64, 0), cache.reloads(io));
 
     // git adds a table, then compacts the stack away under the reader: the
     // next read sees both.
     try git.exec(io, &.{ "branch", "later" });
     try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/later") != null);
-    try std.testing.expectEqual(@as(u64, 1), cache.reloads(io));
+    try expect.equal(@as(u64, 1), cache.reloads(io));
     try git.exec(io, &.{ "branch", "-D", "later" });
     try git.exec(io, &.{"pack-refs"});
     try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/later") == null);
@@ -486,7 +487,7 @@ test "a repository's stack is kept between reads and read again only when it cha
     const settled = cache.reloads(io);
     var listing = try repo.refStore().list(gpa, io, "refs/");
     defer listing.deinit();
-    try std.testing.expectEqual(settled, cache.reloads(io));
+    try expect.equal(settled, cache.reloads(io));
 }
 
 test "a log entry goes into the stack, where git looks for it, and no file is written" {
@@ -504,12 +505,12 @@ test "a log entry goes into the stack, where git looks for it, and no file is wr
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     try repo.refStore().appendLog(gpa, io, .{ .name = "refs/heads/main", .old = tip, .new = tip }, .{ .who = fixtureWho(1_700_000_000), .message = "reset: moving to HEAD" });
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/logs/refs/heads/main", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/logs/refs/heads/main", .{}));
     const shown = try gitReflog(io, &git, "refs/heads/main");
     defer gpa.free(shown);
     try std.testing.expect(std.mem.startsWith(u8, shown, tip_text));
     try std.testing.expect(std.mem.find(u8, shown, "\treset: moving to HEAD\n") != null);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, shown, "\n"));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, shown, "\n"));
     var log = try repo.readLog(io, "refs/heads/main");
     defer log.deinit();
     try std.testing.expectEqualStrings("reset: moving to HEAD", log.entries[log.entries.len - 1].message);
@@ -550,7 +551,7 @@ test "a writer waits for tables.list.lock as long as reftable.lockTimeout says" 
     const clock_io = clock.io();
     var repo = try openWithTimeout(gpa, clock_io, tmp.dir, "10000");
     defer repo.deinit(clock_io);
-    try std.testing.expectEqual(@as(i64, 10000), repo.refStore().reftableOptions().lock.wait.toMilliseconds());
+    try expect.equal(@as(i64, 10000), repo.refStore().reftableOptions().lock.wait.toMilliseconds());
 
     // Held, then let go while the writer is waiting on it: the writer gets
     // the lock and commits rather than giving up.

@@ -26,6 +26,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const input = @import("input.zig");
 const gitdate = @import("../text.zig").date;
@@ -1595,7 +1596,7 @@ const PushTwins = struct {
         opts.means = .{ .programs = .{ .environ = &t.env }, .network = &testnet.network };
         var outcome = try push(t.gpa, io, &repo, "origin", opts);
         errdefer outcome.deinit();
-        try testing.expectEqual(git_failed, outcome.anyRejected());
+        try expect.equal(git_failed, outcome.anyRejected());
         try t.expectSame();
         return outcome;
     }
@@ -1628,18 +1629,18 @@ test "a push leaves the remote and the remote-tracking refs as git push leaves t
 
     var first = try twins.pushBoth(&.{ "origin", "main", "feature", "v2" }, .{ .means = .none, .who = test_who, .refspecs = &.{ "main", "feature", "v2" } });
     defer first.deinit();
-    for (first.refs) |r| try testing.expectEqual(RefResult.Status.ok, r.status);
+    for (first.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
 
     // Up to date, and a deletion.
     var second = try twins.pushBoth(&.{ "origin", "main", ":refs/heads/feature" }, .{ .means = .none, .who = test_who, .refspecs = &.{ "main", ":refs/heads/feature" } });
     defer second.deinit();
-    try testing.expectEqual(RefResult.Status.up_to_date, second.refs[0].status);
-    try testing.expectEqual(RefResult.Status.ok, second.refs[1].status);
+    try expect.equal(RefResult.Status.up_to_date, second.refs[0].status);
+    try expect.equal(RefResult.Status.ok, second.refs[1].status);
 
     // `push.default` of `simple`: the current branch, to its upstream.
     var simple = try twins.pushBoth(&.{}, .{ .means = .none, .who = test_who });
     defer simple.deinit();
-    try testing.expectEqual(@as(usize, 1), simple.refs.len);
+    try expect.equal(@as(usize, 1), simple.refs.len);
     try testing.expectEqualStrings("refs/heads/main", simple.refs[0].remote_ref);
 }
 
@@ -1702,13 +1703,13 @@ test "push.followTags, --set-upstream and push.autoSetupRemote as git's, and a b
     try inBothWorks(&twins, &.{ "config", "push.followTags", "true" });
     var followed = try twins.pushBoth(&.{ "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"} });
     defer followed.deinit();
-    try testing.expectEqual(@as(usize, 3), followed.refs.len);
+    try expect.equal(@as(usize, 3), followed.refs.len);
 
     // `--set-upstream`.
     try inBothWorks(&twins, &.{ "branch", "topic" });
     var upstream = try twins.pushBoth(&.{ "--set-upstream", "origin", "topic" }, .{ .means = .none, .who = test_who, .refspecs = &.{"topic"}, .set_upstream = true });
     defer upstream.deinit();
-    try testing.expectEqual(@as(usize, 1), upstream.upstreams.len);
+    try expect.equal(@as(usize, 1), upstream.upstreams.len);
     try expectSameBranchConfig(&twins);
 
     // A branch of its own, with no upstream: refused under `simple`.
@@ -1723,7 +1724,7 @@ test "push.followTags, --set-upstream and push.autoSetupRemote as git's, and a b
         defer work_relic.close(io);
         var repo = try Repository.open(gpa, io, work_relic, .{});
         defer repo.deinit(io);
-        try testing.expectError(error.NoUpstreamBranch, push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network } }));
+        try expect.failure(error.NoUpstreamBranch, push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network } }));
     }
     // `push.autoSetupRemote`: pushed to its own name, and set to track it.
     try inBothWorks(&twins, &.{ "config", "push.autoSetupRemote", "true" });
@@ -1784,19 +1785,19 @@ test "--force-if-includes and push.useForceIfIncludes refuse a lease the local r
     const lease: []const Lease = &.{.{ .ref = "refs/heads/main" }};
     var refused = try twins.pushBoth(&.{ "--force-with-lease", "--force-if-includes", "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"}, .leases = lease, .force_if_includes = true });
     defer refused.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_remote_updated, refused.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_remote_updated, refused.refs[0].status);
     // Without it the lease alone holds, and the push goes.
     try inBothWorks(&twins, &.{ "config", "push.useForceIfIncludes", "true" });
     var by_setting = try twins.pushBoth(&.{ "--force-with-lease", "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"}, .leases = lease });
     defer by_setting.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_remote_updated, by_setting.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_remote_updated, by_setting.refs[0].status);
     // Once the local ref has been at the remote's value, a rewrite on top
     // of it goes.
     try inBothWorks(&twins, &.{ "reset", "-q", "--hard", "origin/main" });
     try inBothWorks(&twins, &.{ "commit", "-q", "--amend", "--allow-empty", "-m", "rewritten" });
     var forced = try twins.pushBoth(&.{ "--force-with-lease", "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"}, .leases = lease });
     defer forced.deinit();
-    try testing.expectEqual(RefResult.Status.ok, forced.refs[0].status);
+    try expect.equal(RefResult.Status.ok, forced.refs[0].status);
 }
 
 test "push.negotiate leaves out what a negotiation finds the remote has, asking git's upload-pack as git's push asks it" {
@@ -1861,8 +1862,8 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     try twins.inBothRemotes(&.{ "tag", "-f", "v2", "main" });
     var refused = try twins.pushBoth(&.{ "origin", "main", "v2" }, .{ .means = .none, .who = test_who, .refspecs = &.{ "main", "v2" } });
     defer refused.deinit();
-    try testing.expectEqual(RefResult.Status.ok, refused.refs[0].status);
-    try testing.expectEqual(RefResult.Status.rejected_already_exists, refused.refs[1].status);
+    try expect.equal(RefResult.Status.ok, refused.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_already_exists, refused.refs[1].status);
 
     // Someone else moved main on past this side's history: fetch first.
     for ([_][]const u8{ "remote-git.git", "remote-relic.git" }) |name| {
@@ -1874,7 +1875,7 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     }
     var fetch_first = try twins.pushBoth(&.{ "origin", "feature:main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"feature:main"} });
     defer fetch_first.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_fetch_first, fetch_first.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_fetch_first, fetch_first.refs[0].status);
     try twins.inBothRemotes(&.{ "update-ref", "refs/heads/main", "refs/heads/main~1" });
 
     // A history rewritten here: non-fast-forward, then forced.
@@ -1885,7 +1886,7 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     for ([_]Io.Dir{ work_git, work_relic }) |dir| try twins.git(dir, &.{ "reset", "-q", "--hard", "main~2" });
     var non_ff = try twins.pushBoth(&.{ "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"} });
     defer non_ff.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_non_fast_forward, non_ff.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_non_fast_forward, non_ff.refs[0].status);
 
     // A lease on a value the remote no longer has is stale; on the value it
     // has, the update is forced.
@@ -1896,7 +1897,7 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
         .leases = &.{.{ .ref = "refs/heads/main", .expect = try tagTarget(gpa, io, work_relic, "v1") }},
     });
     defer stale.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_stale, stale.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_stale, stale.refs[0].status);
     var leased = try twins.pushBoth(&.{ "origin", "--force-with-lease=refs/heads/main", "main" }, .{
         .means = .none,
         .who = test_who,
@@ -1904,13 +1905,13 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
         .leases = &.{.{ .ref = "refs/heads/main" }},
     });
     defer leased.deinit();
-    try testing.expectEqual(RefResult.Status.ok, leased.refs[0].status);
+    try expect.equal(RefResult.Status.ok, leased.refs[0].status);
     try testing.expect(leased.refs[0].forced);
 
     // Atomic: one refused, none applied.
     var atomic = try twins.pushBoth(&.{ "origin", "--atomic", "feature", "v2" }, .{ .means = .none, .who = test_who, .refspecs = &.{ "feature", "v2" }, .atomic = true });
     defer atomic.deinit();
-    try testing.expectEqual(RefResult.Status.atomic_failed, atomic.refs[0].status);
+    try expect.equal(RefResult.Status.atomic_failed, atomic.refs[0].status);
 }
 
 fn tagTarget(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !Oid {
@@ -1973,7 +1974,7 @@ test "the pre-push hook point is shown what git's pre-push hook is shown, and ca
     defer work_relic.close(io);
     var repo = try Repository.open(gpa, io, work_relic, .{});
     defer repo.deinit(io);
-    try testing.expectError(error.PrePushRefused, push(gpa, io, &repo, "origin", .{
+    try expect.failure(error.PrePushRefused, push(gpa, io, &repo, "origin", .{
         .means = .none,
         .who = test_who,
         .refspecs = &.{"v2"},
@@ -2022,7 +2023,7 @@ test "a push over ssh and over HTTP leaves the remote as git push leaves it" {
             .refspecs = &.{ "main", "feature", "v2", ":refs/heads/side" },
         });
         defer outcome.deinit();
-        for (outcome.refs) |r| try testing.expectEqual(RefResult.Status.ok, r.status);
+        for (outcome.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
     }
 }
 
@@ -2184,8 +2185,8 @@ test "push.gpgSign signs a push, and a server asking for no certificate takes on
         twins.git_settings = &.{ "-c", "push.gpgSign=if-asked" };
         var outcome = try twins.pushBoth(&.{ "origin", "main" }, .{ .means = .none, .refspecs = &.{"main"}, .signed = .if_asked, .warnings = &warnings, .who = test_who });
         defer outcome.deinit();
-        try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
-        try testing.expectEqual(warning.Warning.push_cert_not_asked, warnings.items.items[0]);
+        try expect.equal(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(warning.Warning.push_cert_not_asked, warnings.items.items[0]);
         try expectSameHookLogs(&twins, io);
     }
     var work = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
@@ -2199,7 +2200,7 @@ test "push.gpgSign signs a push, and a server asking for no certificate takes on
     const refused = try twins.gitOut(work_git, &.{ "push", "--signed", "origin", "feature" });
     defer gpa.free(refused);
     try testing.expectEqualStrings("failed", refused);
-    try testing.expectError(error.SignedPushUnsupported, push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network }, .refspecs = &.{"feature"}, .signed = .always }));
+    try expect.failure(error.SignedPushUnsupported, push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network }, .refspecs = &.{"feature"}, .signed = .always }));
     for ([_][2][]const u8{ .{ "true", "SignedPushUnsupported" }, .{ "sometimes", "InvalidPushGpgSign" } }) |case| {
         try twins.git(work, &.{ "config", "push.gpgSign", case[0] });
         var configured = try Repository.open(gpa, io, work, .{});
@@ -2263,7 +2264,7 @@ test "under transfer.advertiseSID a push and a fetch name their session to a ser
         try testing.expect(std.mem.find(u8, rest[0..end], "Z-R") != null);
         told += 1;
     }
-    try testing.expectEqual(@as(usize, 3), told);
+    try expect.equal(@as(usize, 3), told);
 }
 
 test "a push goes through the proxy it is given, and past the configured one when given none" {
@@ -2291,7 +2292,7 @@ test "a push goes through the proxy it is given, and past the configured one whe
     {
         var outcome = try push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network }, .refspecs = &.{"main"}, .proxy = .{ .url = proxy_url } });
         defer outcome.deinit();
-        for (outcome.refs) |r| try testing.expectEqual(RefResult.Status.ok, r.status);
+        for (outcome.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
         try testing.expect(seen.len != 0);
@@ -2299,10 +2300,10 @@ test "a push goes through the proxy it is given, and past the configured one whe
     {
         var outcome = try push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network }, .refspecs = &.{"feature"}, .proxy = .none });
         defer outcome.deinit();
-        for (outcome.refs) |r| try testing.expectEqual(RefResult.Status.ok, r.status);
+        for (outcome.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
-        try testing.expectEqual(@as(usize, 0), seen.len);
+        try expect.equal(@as(usize, 0), seen.len);
     }
 }
 
@@ -2329,15 +2330,15 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
     defer repo.deinit(io);
     var outcome = try push(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .refspecs = &.{ "main", "main:refs/heads/other" } });
     defer outcome.deinit();
-    try testing.expectEqual(RefResult.Status.rejected_by_remote, outcome.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_by_remote, outcome.refs[0].status);
     try testing.expectEqualStrings("branch is currently checked out", outcome.refs[0].message.?);
-    try testing.expectEqual(RefResult.Status.ok, outcome.refs[1].status);
+    try expect.equal(RefResult.Status.ok, outcome.refs[1].status);
     // git refuses the same.
     here.report_failures = false;
-    try testing.expectError(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", "main" }));
+    try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", "main" }));
 
     try testgit.fixtureHook(gpa, io, target.dir, ".git/hooks/pre-receive", "status", "0");
-    try testing.expectError(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
+    try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
 }
 
 test "a repository on this machine refuses a ref of one level under refs/ as receive-pack does" {
@@ -2361,14 +2362,14 @@ test "a repository on this machine refuses a ref of one level under refs/ as rec
     defer outcome.deinit();
     // receive-pack checks the name after `refs/` as a full ref name, which
     // `funny` alone is not.
-    try testing.expectEqual(RefResult.Status.rejected_by_remote, outcome.refs[0].status);
+    try expect.equal(RefResult.Status.rejected_by_remote, outcome.refs[0].status);
     try testing.expectEqualStrings("funny refname", outcome.refs[0].message.?);
-    try testing.expectEqual(RefResult.Status.ok, outcome.refs[1].status);
+    try expect.equal(RefResult.Status.ok, outcome.refs[1].status);
     target.report_failures = false;
-    try testing.expectError(error.GitFailed, target.exec(io, &.{ "rev-parse", "--verify", "-q", "refs/funny" }));
+    try expect.failure(error.GitFailed, target.exec(io, &.{ "rev-parse", "--verify", "-q", "refs/funny" }));
     // git refuses the same.
     here.report_failures = false;
-    try testing.expectError(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", "main:refs/funny2" }));
+    try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", "main:refs/funny2" }));
 }
 
 test "a remote with two push URLs is pushed to both, as git pushes to both" {
@@ -2391,7 +2392,7 @@ test "a remote with two push URLs is pushed to both, as git pushes to both" {
     }
     var outcome = try twins.pushBoth(&.{ "origin", "main" }, .{ .means = .none, .who = test_who, .refspecs = &.{"main"} });
     defer outcome.deinit();
-    try testing.expectEqual(@as(usize, 2), outcome.refs.len);
+    try expect.equal(@as(usize, 2), outcome.refs.len);
     try testing.expect(!std.mem.eql(u8, outcome.refs[0].url, outcome.refs[1].url));
     var extra_git = try twins.root.borrow().dir.openDir(io, "extra-git.git", .{});
     defer extra_git.close(io);

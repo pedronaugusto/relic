@@ -24,6 +24,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("../text.zig").ctype;
 const quote = @import("../text.zig").quote;
 const decimal = @import("../text.zig").decimal;
@@ -287,7 +288,7 @@ test "the files are the ones git names, found from the person's environment" {
     var l = try locate(gpa, io, &env, .{ .environ = &env });
     defer l.deinit();
     try testing.expectEqualStrings(system, l.system.?);
-    try testing.expectEqual(@as(usize, 2), l.global.len);
+    try expect.equal(@as(usize, 2), l.global.len);
     const xdg_path = try std.Io.Dir.path.join(gpa, &.{ home_path, ".config", "git", "config" });
     defer gpa.free(xdg_path);
     try expectSameTestPath(gpa, l.global[0], xdg_path);
@@ -389,7 +390,7 @@ test "GIT_CONFIG_COUNT is read by strtoul and GIT_CONFIG_NOSYSTEM as a boolean, 
         const theirs = try gitCommandValues(gpa, io, home.dir, &env);
         defer if (theirs) |t| gpa.free(t);
         var l = locate(gpa, io, &env, null) catch |err| {
-            try testing.expectEqual(error.MalformedConfigEnvironment, err);
+            try expect.equal(error.MalformedConfigEnvironment, err);
             testing.expect(theirs == null) catch |e| {
                 std.debug.print("git read count [{s}], no-system {s}\n", .{ case.count, case.no_system });
                 return e;
@@ -447,14 +448,14 @@ test "GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT are read as git reads them, bot
         const theirs = try gitCommandValues(gpa, io, home.dir, &env);
         defer if (theirs) |t| gpa.free(t);
         var l = locate(gpa, io, &env, null) catch |err| {
-            try testing.expectEqual(error.MalformedConfigEnvironment, err);
+            try expect.equal(error.MalformedConfigEnvironment, err);
             try testing.expect(theirs == null);
             continue;
         };
         defer l.deinit();
         const ours = relicCommandValues(gpa, io, l.pairs) catch |err| {
             // A name git's own parse refuses as well.
-            try testing.expectEqual(error.InvalidKey, err);
+            try expect.equal(error.InvalidKey, err);
             try testing.expect(theirs == null);
             continue;
         };
@@ -537,7 +538,7 @@ test "GIT_CONFIG_PARAMETERS in both forms, a bare name and a quoted quote read a
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const pairs = try parseParameters(arena.allocator(), c.text);
-        try testing.expectEqual(c.pairs.len, pairs.len);
+        try expect.equal(c.pairs.len, pairs.len);
         for (c.pairs, pairs) |want, got| {
             try testing.expectEqualStrings(want.name, got.name);
             if (want.value) |v| try testing.expectEqualStrings(v, got.value.?) else try testing.expect(got.value == null);

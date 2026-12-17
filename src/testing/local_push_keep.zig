@@ -1,6 +1,7 @@
 //! A push to this machine holds its received pack until every ref transaction
 //! of the receiving side ends.
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const seam = @import("airlock.testing");
 
@@ -89,7 +90,7 @@ test "local push retains its pack through collection failure and cancellation" {
                     try ready.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
                     var pack_dir = try target.dir.openDir(io, "objects/pack", .{ .iterate = true });
                     defer pack_dir.close(io);
-                    try testing.expectEqual(@as(usize, 1), try keeps(io, pack_dir));
+                    try expect.equal(@as(usize, 1), try keeps(io, pack_dir));
                     const Collector = struct {
                         fn run(worker_io: Io, git: *testgit.Repo) !void {
                             for (0..3) |_| {
@@ -103,15 +104,15 @@ test "local push retains its pack through collection failure and cancellation" {
                     try collector.await(io);
                     try target.exec(io, &.{ "cat-file", "-e", head });
                     if (outcome == .cancellation) {
-                        try testing.expectError(error.Canceled, publication.cancel(io));
+                        try expect.failure(error.Canceled, publication.cancel(io));
                     } else {
                         if (outcome == .failure) fault.setPlan(&.{.{ .at = .{ .nth = .{ .call = .create_temp, .n = 1, .path = .{ .suffix = lock_name } } }, .fault = .{ .code = no_space } }});
                         release.set(io);
                         try publication.await(io);
-                        try testing.expectEqual(outcome == .success, push.accepted);
-                        if (outcome == .failure) try testing.expectEqual(@as(usize, 1), firedCount(fault));
+                        try expect.equal(outcome == .success, push.accepted);
+                        if (outcome == .failure) try expect.equal(@as(usize, 1), firedCount(fault));
                     }
-                    try testing.expectEqual(@as(usize, 0), try keeps(io, pack_dir));
+                    try expect.equal(@as(usize, 0), try keeps(io, pack_dir));
                     var reopened = try repo_mod.Repository.open(gpa, io, target.dir, .{});
                     defer reopened.deinit(io);
                     const received = try reopened.refStore().readOid(gpa, io, "refs/heads/arrived");

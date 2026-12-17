@@ -25,6 +25,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
@@ -542,7 +543,7 @@ test "Programs spawn hook receives prepared options and owns termination" {
     defer outcome.deinit(testing.allocator);
     try testing.expectEqualStrings("hello", outcome.stdout);
     try testing.expect(hooks.started and hooks.ended);
-    try testing.expectEqual(null, hooks.failure);
+    try expect.equal(null, hooks.failure);
     try testing.expect(hooks.prepared);
 }
 
@@ -587,11 +588,11 @@ test "a command line with nothing to interpret runs directly" {
     try testing.expect(needsShell("f() { cat; }; f"));
     const direct: CommandLine = try .init(testing.allocator, .{ .argv = &.{ "cat", "x" }, .shell = true });
     defer direct.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 2), direct.argv.len);
+    try expect.equal(@as(usize, 2), direct.argv.len);
     try testing.expectEqualStrings("cat", direct.argv[0]);
     const alone: CommandLine = try .init(testing.allocator, .{ .argv = &.{"cat | wc"}, .shell = true });
     defer alone.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 4), alone.argv.len);
+    try expect.equal(@as(usize, 4), alone.argv.len);
     try testing.expectEqualStrings("cat | wc", alone.argv[2]);
     try testing.expectEqualStrings("cat | wc", alone.argv[3]);
 }
@@ -610,7 +611,7 @@ test "input larger than a pipe goes in while output larger than a pipe comes out
     });
     defer outcome.deinit(gpa);
     try testing.expect(outcome.succeeded());
-    try testing.expectEqualSlices(u8, input, outcome.stdout);
+    try expect.equalSlices(u8, input, outcome.stdout);
 }
 
 test "a failing program is its status, its diagnostics kept apart" {
@@ -626,7 +627,7 @@ test "a failing program is its status, its diagnostics kept apart" {
     });
     defer outcome.deinit(gpa);
     try testing.expect(!outcome.succeeded());
-    try testing.expectEqual(Term{ .exited = 3 }, outcome.term);
+    try expect.equal(Term{ .exited = 3 }, outcome.term);
     try testing.expectEqualStrings("out\n", outcome.stdout);
     try testing.expectEqualStrings("err\n", outcome.stderr);
 }
@@ -643,7 +644,7 @@ test "output sent elsewhere is not collected, and the status still is" {
         .stderr = .ignore,
     }, .{});
     defer outcome.deinit(gpa);
-    try testing.expectEqual(Term{ .exited = 4 }, outcome.term);
+    try expect.equal(Term{ .exited = 4 }, outcome.term);
     try testing.expectEqualStrings("", outcome.stdout);
     try testing.expectEqualStrings("", outcome.stderr);
 
@@ -661,7 +662,7 @@ test "output past the limit is refused by name" {
     const io = testing.io;
     var environ = try testEnviron();
     defer environ.deinit();
-    try testing.expectError(error.OutputTooLong, run(gpa, io, .{ .environ = &environ }, .{
+    try expect.failure(error.OutputTooLong, run(gpa, io, .{ .environ = &environ }, .{
         .argv = &.{ suite.path(.process_fixture), "bytes" },
     }, .{ .output = .limited(1000) }));
 }
@@ -689,7 +690,7 @@ test "timeout bounds a helper that closes its output and keeps running" {
                 var outcome = value;
                 outcome.deinit(testing.allocator);
             } else |_| {};
-            try testing.expectError(error.Timeout, if (result) |_| @as(Error!void, {}) else |err| @as(Error!void, err));
+            try expect.failure(error.Timeout, if (result) |_| @as(Error!void, {}) else |err| @as(Error!void, err));
         }
     }
 }
@@ -723,7 +724,7 @@ test "opposite full pipes refuse unavailable concurrency instead of deadlocking"
             var outcome = value;
             outcome.deinit(testing.allocator);
         } else |_| {};
-        try testing.expectError(error.ConcurrencyUnavailable, if (result) |_| @as(Error!void, {}) else |err| @as(Error!void, err));
+        try expect.failure(error.ConcurrencyUnavailable, if (result) |_| @as(Error!void, {}) else |err| @as(Error!void, err));
     }
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -736,8 +737,8 @@ test "opposite full pipes refuse unavailable concurrency instead of deadlocking"
     });
     defer outcome.deinit(arena.allocator());
     try testing.expect(outcome.succeeded());
-    try testing.expectEqual(input.len, outcome.stdout.len);
-    for (outcome.stdout) |byte| try testing.expectEqual(@as(u8, 'x'), byte);
+    try expect.equal(input.len, outcome.stdout.len);
+    for (outcome.stdout) |byte| try expect.equal(@as(u8, 'x'), byte);
 }
 
 // The input seam's own tests, reached from here as preflight's test imports ask.

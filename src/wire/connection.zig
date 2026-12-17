@@ -14,6 +14,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const conduit = @import("conduit");
 const Io = std.Io;
@@ -596,11 +597,11 @@ test "the last of a program's standard error is what is kept" {
     @memset(&big, 'x');
     big[big.len - 1] = '!';
     tail.keep(&big);
-    try std.testing.expectEqual(@as(usize, 4096), tail.len);
-    try std.testing.expectEqual(@as(u8, '!'), tail.buffer[tail.len - 1]);
+    try expect.equal(@as(usize, 4096), tail.len);
+    try expect.equal(@as(u8, '!'), tail.buffer[tail.len - 1]);
     tail.len = 4000;
     tail.keep("0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789");
-    try std.testing.expectEqual(@as(usize, 4096), tail.len);
+    try expect.equal(@as(usize, 4096), tail.len);
     try std.testing.expect(std.mem.endsWith(u8, tail.buffer[0..tail.len], "6789"));
 }
 
@@ -615,14 +616,14 @@ test "a conversation that is not a program's is not read as one" {
         .deinit = undefined,
     };
     var c: Connection = .{ .context = &other, .vtable = &vtable, .stateless = false };
-    try std.testing.expectError(error.ConnectionFailed, Process.streams(&c, std.testing.io));
+    try expect.failure(error.ConnectionFailed, Process.streams(&c, std.testing.io));
     try Process.sayTo(&c, null);
-    for (other) |byte| try std.testing.expectEqual(0xaa, byte);
+    for (other) |byte| try expect.equal(0xaa, byte);
     try Process.finish(&c, std.testing.io);
     const ended = try Process.diagnose(&c, std.testing.io);
-    try std.testing.expectEqual(null, ended.code);
+    try expect.equal(null, ended.code);
     try std.testing.expectEqualStrings("", ended.stderr);
-    for (other) |byte| try std.testing.expectEqual(0xaa, byte);
+    for (other) |byte| try expect.equal(0xaa, byte);
 }
 
 const builtin = @import("builtin");
@@ -639,7 +640,7 @@ test "a program's standard error is read from its first byte, and stays its own 
         defer c.deinit(io);
         const ended = try Process.diagnose(c, io);
         try std.testing.expectEqualStrings("said", ended.stderr);
-        try std.testing.expectEqual(@as(?u32, 0), ended.code);
+        try expect.equal(@as(?u32, 0), ended.code);
     }
     // An `Io` that runs no task beside the caller's: nothing is captured,
     // and the program starts as it would with its standard error left alone.
@@ -650,7 +651,7 @@ test "a program's standard error is read from its first byte, and stays its own 
     defer c.deinit(alone);
     const ended = try Process.diagnose(c, alone);
     try std.testing.expectEqualStrings("", ended.stderr);
-    try std.testing.expectEqual(@as(?u32, 0), ended.code);
+    try expect.equal(@as(?u32, 0), ended.code);
 }
 
 fn closeThenSleep(io: Io, c: *Connection) Io.Cancelable!void {
@@ -667,7 +668,7 @@ test "a cancel that lands while a conversation closes is put back for the caller
     // A program that does not end when its input does: closing waits for it.
     const c = try Process.start(gpa, io, .{ .environ = &env }, .{ .argv = &.{ "sleep", "30" }, .stderr = .ignore });
     var closing = try io.concurrent(closeThenSleep, .{ io, c });
-    try std.testing.expectError(error.Canceled, closing.cancel(io));
+    try expect.failure(error.Canceled, closing.cancel(io));
 }
 
 test {

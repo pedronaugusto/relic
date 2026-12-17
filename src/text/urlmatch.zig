@@ -12,6 +12,7 @@
 //! path, then the one naming the user: git's `cmp_matches`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const percent = @import("percent.zig");
 
@@ -306,14 +307,14 @@ test "a URL normalizes as git's url_normalize does" {
         defer info.deinit(gpa);
         try testing.expectEqualStrings(case[1], info.url);
     }
-    try testing.expectError(error.InvalidUrlScheme, normalize(gpa, "1http://h", false));
-    try testing.expectError(error.MissingHost, normalize(gpa, "http:///x", false));
-    try testing.expectError(error.FileUrlPort, normalize(gpa, "file://:22/x", false));
-    try testing.expectError(error.InvalidHostName, normalize(gpa, "http://*.h/x", false));
-    try testing.expectError(error.InvalidPort, normalize(gpa, "http://h:0/x", false));
-    try testing.expectError(error.InvalidPort, normalize(gpa, "http://h:65536/x", false));
-    try testing.expectError(error.InvalidDotSegment, normalize(gpa, "http://h/../x", false));
-    try testing.expectError(error.InvalidEscape, normalize(gpa, "http://h/%G0", false));
+    try expect.failure(error.InvalidUrlScheme, normalize(gpa, "1http://h", false));
+    try expect.failure(error.MissingHost, normalize(gpa, "http:///x", false));
+    try expect.failure(error.FileUrlPort, normalize(gpa, "file://:22/x", false));
+    try expect.failure(error.InvalidHostName, normalize(gpa, "http://*.h/x", false));
+    try expect.failure(error.InvalidPort, normalize(gpa, "http://h:0/x", false));
+    try expect.failure(error.InvalidPort, normalize(gpa, "http://h:65536/x", false));
+    try expect.failure(error.InvalidDotSegment, normalize(gpa, "http://h/../x", false));
+    try expect.failure(error.InvalidEscape, normalize(gpa, "http://h/%G0", false));
 }
 
 test "the closer pattern is the longer host, then path, then a named user" {
@@ -332,7 +333,7 @@ test "the closer pattern is the longer host, then path, then a named user" {
     const b = match(url, exact).?;
     const c = match(url, user).?;
     try testing.expect(match(url, other) == null);
-    try testing.expectEqual(std.math.Order.lt, a.order(b));
-    try testing.expectEqual(std.math.Order.lt, b.order(c));
-    try testing.expectEqual(std.math.Order.lt, Match.any.order(a));
+    try expect.equal(std.math.Order.lt, a.order(b));
+    try expect.equal(std.math.Order.lt, b.order(c));
+    try expect.equal(std.math.Order.lt, Match.any.order(a));
 }

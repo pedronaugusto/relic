@@ -8,6 +8,7 @@
 //! reaches all of them through the same code a real remote meets.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const warp = @import("warp");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
@@ -1243,8 +1244,8 @@ pub const Proxy = struct {
         }
         for (p.tunnel_starts.items) |bytes| {
             try std.testing.expect(bytes.len >= 2);
-            try std.testing.expectEqual(@as(u8, 0x16), bytes[0]);
-            try std.testing.expectEqual(@as(u8, 0x03), bytes[1]);
+            try expect.equal(@as(u8, 0x16), bytes[0]);
+            try expect.equal(@as(u8, 0x03), bytes[1]);
             try std.testing.expect(std.mem.find(u8, bytes, " HTTP/1.") == null);
         }
         return p.tunnel_starts.items.len;

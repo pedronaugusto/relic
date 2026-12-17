@@ -3,6 +3,7 @@
 //! `git blame --line-porcelain` says.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -69,7 +70,7 @@ fn expectSameAsGit(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.R
     defer actual.deinit();
     var next: u32 = 1;
     for (got.hunks) |h| {
-        try std.testing.expectEqual(next, h.final_start);
+        try expect.equal(next, h.final_start);
         for (0..h.count) |i| {
             const n: u32 = @intCast(i);
             try actual.writer.print("{d} {s} {d} {s}{s}{s}\n", .{ h.final_start + n, h.commit.hex(&hex), h.orig_start + n, h.path, if (h.ignored) " ignored" else "", if (h.unblamable) " unblamable" else "" });
@@ -162,7 +163,7 @@ test "blame gives each line the commit git gives it, across edits, a rename and 
     try expectSameAsGit(gpa, io, &git, &repo, merged, "dir/b.txt", .{ .follow_renames = false });
     try expectSameAsGit(gpa, io, &git, &repo, merged, "other", .{});
     try expectSameAsGit(gpa, io, &git, &repo, edit, "a.txt", .{});
-    try std.testing.expectError(error.PathNotFound, blame.file(gpa, io, repo.objectDatabase(), .{ .commit = merged, .path = "a.txt" }, .{}));
+    try expect.failure(error.PathNotFound, blame.file(gpa, io, repo.objectDatabase(), .{ .commit = merged, .path = "a.txt" }, .{}));
 }
 
 test "blame of random histories with merges, renames and repeated lines agrees with git" {
@@ -324,11 +325,11 @@ test "an ignored commit's changed lines go where git's guess sends them, marked 
     var config_repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer config_repo.deinit(io);
     const both = try blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir) });
-    try std.testing.expectEqual(@as(usize, 3), both.len);
+    try expect.equal(@as(usize, 3), both.len);
     const reset = try blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir), .files = &.{ "", "ignore-a" } });
-    try std.testing.expectEqual(@as(usize, 2), reset.len);
-    try std.testing.expectError(error.InvalidIgnoreRev, blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir), .files = &.{"bad"} }));
-    try std.testing.expectError(error.IgnoreRevsFileMissing, blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir), .files = &.{"missing"} }));
+    try expect.equal(@as(usize, 2), reset.len);
+    try expect.failure(error.InvalidIgnoreRev, blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir), .files = &.{"bad"} }));
+    try expect.failure(error.IgnoreRevsFileMissing, blame.ignoredRevisions(a, io, config_repo.objectDatabase(), .{ .config = config_repo.configuration(), .base = .of(git.dir), .files = &.{"missing"} }));
 }
 
 test "blame ignoring random reformats, lines changed a little and moved about, agrees with git" {

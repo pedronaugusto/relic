@@ -22,6 +22,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -1496,5 +1497,5 @@ test "a cancel a search worker run inline meets is returned, though its group dr
         .used = &.{},
         .scratch = &.{},
     };
-    try std.testing.expectError(error.Canceled, searchAll(&work, eager.io(), 2));
+    try expect.failure(error.Canceled, searchAll(&work, eager.io(), 2));
 }

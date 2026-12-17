@@ -35,6 +35,7 @@
 //! detected, and no object any of the fixture repositories holds is.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 
 /// SHA-1, with the collision check run on every block.
@@ -916,12 +917,12 @@ test "the published colliding pair is detected, and has one name" {
 
     // Two different messages, one SHA-1.
     try testing.expect(!std.mem.eql(u8, collision_a, collision_b));
-    try testing.expectEqualSlices(u8, &a, &b);
+    try expect.equalSlices(u8, &a, &b);
 
     // The digest is SHA-1's digest; the check does not alter it.
     var reference: [20]u8 = undefined;
     std.crypto.hash.Sha1.hash(collision_a, &reference, .{});
-    try testing.expectEqualSlices(u8, &reference, &a);
+    try expect.equalSlices(u8, &reference, &a);
 
     // And both halves are recognised.
     try testing.expect(a_attacked);
@@ -951,7 +952,7 @@ test "every length to four kilobytes agrees with SHA-1 and is not flagged" {
         const attacked = Sha1Dc.hash(buf[0..len], &mine, .{});
         var theirs: [20]u8 = undefined;
         std.crypto.hash.Sha1.hash(buf[0..len], &theirs, .{});
-        try testing.expectEqualSlices(u8, &theirs, &mine);
+        try expect.equalSlices(u8, &theirs, &mine);
         try testing.expect(!attacked);
     }
 }
@@ -984,7 +985,7 @@ fn fuzzSha1Dc(_: void, case: *shakedown.Case) anyerror!void {
     std.crypto.hash.Sha1.hash(input, &theirs, .{});
 
     // Whatever the check decides, the name is SHA-1's name.
-    try testing.expectEqualSlices(u8, &theirs, &mine);
+    try expect.equalSlices(u8, &theirs, &mine);
     // And nothing reached by chance is half of a near-collision pair.
     try testing.expect(!attacked);
 }

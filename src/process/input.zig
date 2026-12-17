@@ -3,6 +3,7 @@
 //! here and nowhere else in the layer; what reads the bytes these hand back
 //! parses them as the file they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 
 /// How much of a program's file a read takes: each read names why it reads.
@@ -33,5 +34,5 @@ test "a head is the file's first bytes, never more than its limit" {
     const file = try tmp.dir.openFile(io, "script", .{});
     defer file.close(io);
     var buffer: [Limit.interpreter.bytes()]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 99), (try head(io, file, .interpreter, &buffer)).len);
+    try expect.equal(@as(usize, 99), (try head(io, file, .interpreter, &buffer)).len);
 }

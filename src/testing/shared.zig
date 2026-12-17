@@ -5,6 +5,7 @@
 //! directories, `packed-refs`, the index and the configuration.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -163,7 +164,7 @@ test "core.sharedRepository gives what is written git's permissions" {
             };
             std.mem.sortUnstable(u32, git_modes.items, {}, std.sort.asc(u32));
             std.mem.sortUnstable(u32, relic_modes.items, {}, std.sort.asc(u32));
-            std.testing.expectEqualSlices(u32, git_modes.items, relic_modes.items) catch |err| {
+            expect.equalSlices(u32, git_modes.items, relic_modes.items) catch |err| {
                 std.debug.print("{?s}: {s}: git {any} relic {any}\n", .{ setting, kind, git_modes.items, relic_modes.items });
                 return err;
             };
@@ -177,12 +178,12 @@ test "a core.sharedRepository mode the owner cannot read and write refuses the r
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "config", "core.sharedRepository", "0440" });
-    try std.testing.expectError(error.InvalidSharedMode, Repository.open(gpa, io, git.dir, .{}));
-    try std.testing.expectEqual(relic.repo.fs.Shared{ .mode = 0o640 }, try relic.repo.fs.Shared.parse("0640"));
-    try std.testing.expectEqual(relic.repo.fs.Shared.group, try relic.repo.fs.Shared.parse("1"));
-    try std.testing.expectEqual(relic.repo.fs.Shared.everybody, try relic.repo.fs.Shared.parse("2"));
-    try std.testing.expectEqual(relic.repo.fs.Shared.umask, try relic.repo.fs.Shared.parse("false"));
-    try std.testing.expectEqual(relic.repo.fs.Shared{ .mode = 0o666 }, try relic.repo.fs.Shared.parse("0666"));
+    try expect.failure(error.InvalidSharedMode, Repository.open(gpa, io, git.dir, .{}));
+    try expect.equal(relic.repo.fs.Shared{ .mode = 0o640 }, try relic.repo.fs.Shared.parse("0640"));
+    try expect.equal(relic.repo.fs.Shared.group, try relic.repo.fs.Shared.parse("1"));
+    try expect.equal(relic.repo.fs.Shared.everybody, try relic.repo.fs.Shared.parse("2"));
+    try expect.equal(relic.repo.fs.Shared.umask, try relic.repo.fs.Shared.parse("false"));
+    try expect.equal(relic.repo.fs.Shared{ .mode = 0o666 }, try relic.repo.fs.Shared.parse("0666"));
 }
 
 /// The permission bits of `path` under `dir`.
@@ -219,13 +220,13 @@ test "core.sharedRepository reaches the shallow file, MERGE_RR, and LFS objects 
         const dir_mode = try modeOf(io, git_dir, try std.mem.print(&fan_out_buf, "objects/{s}", .{head.oid.hex(&hex)[0..2]}));
         try repo.objectDatabase().shallow.put(gpa, head.oid, {});
         try repo.writeShallow(io);
-        try std.testing.expectEqual(file_mode, try modeOf(io, git_dir, "shallow"));
+        try expect.equal(file_mode, try modeOf(io, git_dir, "shallow"));
 
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
         var outcome = try relic.merge.rerere.run(gpa, io, &repo, &locked.index, .{});
         outcome.deinit();
-        try std.testing.expectEqual(file_mode, try modeOf(io, git_dir, "MERGE_RR"));
+        try expect.equal(file_mode, try modeOf(io, git_dir, "MERGE_RR"));
 
         var lfs = try relic_lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = repo.configuration() }, .{ .common_dir = .of(repo.commonDirectory()), .shared = repo.sharedPermissions() });
         defer lfs.deinit();
@@ -233,7 +234,7 @@ test "core.sharedRepository reaches the shallow file, MERGE_RR, and LFS objects 
         const pointer = try lfs.store.install(io, &source, null);
         var path_buf: [relic_lfs.Store.max_path]u8 = undefined;
         const object_path = try lfs.store.objectPath(&path_buf, &pointer.oid);
-        try std.testing.expectEqual(file_mode & 0o666, try modeOf(io, git_dir, object_path) & 0o666);
-        try std.testing.expectEqual(dir_mode, try modeOf(io, git_dir, std.Io.Dir.path.dirnamePosix(object_path).?));
+        try expect.equal(file_mode & 0o666, try modeOf(io, git_dir, object_path) & 0o666);
+        try expect.equal(dir_mode, try modeOf(io, git_dir, std.Io.Dir.path.dirnamePosix(object_path).?));
     }
 }

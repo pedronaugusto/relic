@@ -2,6 +2,7 @@
 //! configuration and kept by every writer they name: what a received pack,
 //! its index, a repack and a ref update sync, counted where airlock syncs.
 const std = @import("std");
+const expect = @import("expect.zig");
 const seam = @import("airlock.testing");
 const testing = std.testing;
 const Io = std.Io;
@@ -98,7 +99,7 @@ test "a repack syncs the directory its pack lands in before the loose objects go
 
         const before_dir = h.count(.sync_dir);
         const report = try repo.objectDatabase().repack(fault_io, .{});
-        try testing.expectEqual(@as(u32, 3), report.loose_removed);
+        try expect.equal(@as(u32, 3), report.loose_removed);
         expectSyncs(case.pack_dir, h.count(.sync_dir) - before_dir, case) catch |err| return err;
     }
 }
@@ -116,15 +117,15 @@ test "a refreshed configuration changes what is synced" {
     defer target.deinit();
     var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
     defer repo.deinit(io);
-    try testing.expectEqual(fs.Sync.per_file, repo.indexLock().sync);
-    try testing.expectEqual(fs.Sync.per_file, repo.refStore().referenceSync());
+    try expect.equal(fs.Sync.per_file, repo.indexLock().sync);
+    try expect.equal(fs.Sync.per_file, repo.refStore().referenceSync());
     try target.setConfig(io, "core.fsync", "loose-object");
     try target.setConfig(io, "core.fsyncMethod", "batch");
     _ = try repo.refreshConfig(io, .{});
-    try testing.expectEqual(fs.Sync.none, repo.indexLock().sync);
-    try testing.expectEqual(fs.Sync.none, repo.refStore().referenceSync());
-    try testing.expectEqual(fs.Sync.batch, repo.objectDatabase().settings().fsync.sync(.loose_object));
-    try testing.expectEqual(fs.Sync.per_file, repo.objectDatabase().settings().fsync.sync(.pack));
+    try expect.equal(fs.Sync.none, repo.indexLock().sync);
+    try expect.equal(fs.Sync.none, repo.refStore().referenceSync());
+    try expect.equal(fs.Sync.batch, repo.objectDatabase().settings().fsync.sync(.loose_object));
+    try expect.equal(fs.Sync.per_file, repo.objectDatabase().settings().fsync.sync(.pack));
 }
 
 test "core.fsyncObjectFiles syncs loose objects by the method, batched only where core.fsync names them" {
@@ -146,7 +147,7 @@ test "core.fsyncObjectFiles syncs loose objects by the method, batched only wher
         try target.setConfig(io, "core.fsyncMethod", method);
         if (components) |value| try target.setConfig(io, "core.fsync", value);
         _ = try repo.refreshConfig(io, .{});
-        try testing.expectEqual(want, repo.objectDatabase().settings().fsync.sync(.loose_object));
+        try expect.equal(want, repo.objectDatabase().settings().fsync.sync(.loose_object));
     }
 }
 
@@ -157,11 +158,11 @@ test "a refreshed core.sharedRepository reaches every writer" {
     defer target.deinit();
     var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
     defer repo.deinit(io);
-    try testing.expectEqual(fs.Shared.umask, repo.sharedPermissions());
+    try expect.equal(fs.Shared.umask, repo.sharedPermissions());
     try target.setConfig(io, "core.sharedRepository", "group");
     _ = try repo.refreshConfig(io, .{});
-    try testing.expectEqual(fs.Shared.group, repo.sharedPermissions());
-    try testing.expectEqual(fs.Shared.group, repo.refStore().sharedPermissions());
-    try testing.expectEqual(fs.Shared.group, repo.objectDatabase().sharedPermissions());
-    try testing.expectEqual(fs.Shared.group, repo.indexLock().shared);
+    try expect.equal(fs.Shared.group, repo.sharedPermissions());
+    try expect.equal(fs.Shared.group, repo.refStore().sharedPermissions());
+    try expect.equal(fs.Shared.group, repo.objectDatabase().sharedPermissions());
+    try expect.equal(fs.Shared.group, repo.indexLock().shared);
 }

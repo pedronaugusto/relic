@@ -1,5 +1,6 @@
 //! Accelerator files are held to git's writer and git's verifier.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const testgit = @import("../testing/git.zig");
 const repack_mod = @import("repack.zig");
@@ -43,7 +44,7 @@ fn sameFile(repo: *testgit.Repo, path: []const u8, expected: []const u8) !void {
             break;
         };
     }
-    try std.testing.expectEqualSlices(u8, expected, actual);
+    try expect.equalSlices(u8, expected, actual);
 }
 
 test "commit graph writing agrees byte for byte with git, including overflow and Bloom versions" {
@@ -70,7 +71,7 @@ test "commit graph writing agrees byte for byte with git, including overflow and
             var parsed = (try graph.Graph.open(gpa, io, db.objectsDirectory(), kind)).?;
             defer parsed.deinit();
             try parsed.verify();
-            try std.testing.expectEqual(@as(u32, 9), parsed.count);
+            try expect.equal(@as(u32, 9), parsed.count);
             try db.objectsDirectory().deleteFile(io, "info/commit-graph");
         }
     }
@@ -218,8 +219,8 @@ test "MIDX object selection, RIDX, BTMP and its bitmap agree byte for byte with 
         try repo.exec(io, &.{ "multi-pack-index", "verify" });
         try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
         const count = try object_walk.countObjects(gpa, io, &db, &.{head}, &.{});
-        try std.testing.expectEqual(@as(u64, 18), count.commits);
-        try std.testing.expectEqual(@as(u64, 54), count.total());
+        try expect.equal(@as(u64, 18), count.commits);
+        try expect.equal(@as(u64, 54), count.total());
         try std.testing.expect(db.stats.bitmap_hits > 0);
         try db.objectsDirectory().deleteFile(io, "pack/multi-pack-index");
         try repo.dir.deleteFile(io, path);
@@ -252,16 +253,16 @@ test "pack bitmap bytes, XORs, hashes, lookup table and accelerated counts agree
         defer store.deinit();
         const head_words = (try store.reach(gpa, head)).?;
         defer gpa.free(head_words);
-        try std.testing.expectEqual(@as(u64, 72), bitmaps.count(head_words, null));
+        try expect.equal(@as(u64, 72), bitmaps.count(head_words, null));
         const old_text = try repo.line(io, &.{ "rev-parse", "HEAD~7" });
         defer gpa.free(old_text);
         const old = try Oid.parse(.sha1, old_text);
-        try std.testing.expectEqual(@as(u64, 7), try object_walk.countCommits(gpa, io, &db, &.{head}, &.{old}));
+        try expect.equal(@as(u64, 7), try object_walk.countCommits(gpa, io, &db, &.{head}, &.{old}));
         const counts = try object_walk.countObjects(gpa, io, &db, &.{head}, &.{old});
-        try std.testing.expectEqual(@as(u64, 21), counts.total());
+        try expect.equal(@as(u64, 21), counts.total());
         var missing = try object_walk.missing(gpa, io, &db, &.{head}, .{ .exclude = &.{old} });
         defer missing.deinit();
-        try std.testing.expectEqual(@as(usize, 21), missing.entries.len);
+        try expect.equal(@as(usize, 21), missing.entries.len);
         const expected_objects = try repo.run(io, &.{ "rev-list", "--objects", "HEAD", "^HEAD~7" });
         defer gpa.free(expected_objects);
         var set: Oid.Set = .empty;
@@ -274,8 +275,8 @@ test "pack bitmap bytes, XORs, hashes, lookup table and accelerated counts agree
         try linearCommit(&repo, 24);
         const next = try tip(&repo, .sha1);
         const hits = db.stats.bitmap_hits;
-        try std.testing.expectEqual(@as(u64, 25), try object_walk.countCommits(gpa, io, &db, &.{next}, &.{}));
-        try std.testing.expectEqual(hits, db.stats.bitmap_hits);
+        try expect.equal(@as(u64, 25), try object_walk.countCommits(gpa, io, &db, &.{next}, &.{}));
+        try expect.equal(hits, db.stats.bitmap_hits);
     }
 }
 
@@ -296,13 +297,13 @@ test "MIDX repack and expire retain kept packs and match git's two-step semantic
         defer dir.close(io);
         var before = (try midx.Index.open(gpa, io, dir, .sha1)).?;
         defer before.deinit();
-        try std.testing.expectEqual(@as(u32, 3), before.pack_count);
+        try expect.equal(@as(u32, 3), before.pack_count);
         if (kept) {
             const path = try gpa.print(".git/objects/pack/{s}.keep", .{before.packName(0).?});
             defer gpa.free(path);
             try repo.writeFile(io, path, "");
         }
-        try std.testing.expectEqual(@as(?pack_mod.WriteReport, null), try ops.repackMidx(gpa, io, &db, .{ .batch_size = 1 }));
+        try expect.equal(@as(?pack_mod.WriteReport, null), try ops.repackMidx(gpa, io, &db, .{ .batch_size = 1 }));
         const report = (try ops.repackMidx(gpa, io, &db, .{ .pack = .{ .threads = 1 } })).?;
         try std.testing.expect(report.objects > 0);
         try repo.exec(io, &.{ "multi-pack-index", "verify" });
@@ -310,7 +311,7 @@ test "MIDX repack and expire retain kept packs and match git's two-step semantic
         try repo.exec(io, &.{ "multi-pack-index", "verify" });
         var after = (try midx.Index.open(gpa, io, dir, .sha1)).?;
         defer after.deinit();
-        try std.testing.expectEqual(@as(u32, if (kept) 2 else 1), after.pack_count);
+        try expect.equal(@as(u32, if (kept) 2 else 1), after.pack_count);
         const ids = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
         defer gpa.free(ids);
         var lines = std.mem.tokenizeScalar(u8, ids, '\n');
@@ -319,7 +320,7 @@ test "MIDX repack and expire retain kept packs and match git's two-step semantic
             try std.testing.expect((try after.find(try Oid.parse(.sha1, line[0..40]))) != null);
             count += 1;
         }
-        try std.testing.expectEqual(@as(usize, after.count), count);
+        try expect.equal(@as(usize, after.count), count);
         // Git sees nothing left to expire; the native expire's file set is final.
         const listing_before = try repo.run(io, &.{ "count-objects", "-v" });
         defer gpa.free(listing_before);
@@ -336,7 +337,7 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     for (0..5) |n| try linearCommit(&repo, n);
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectEqual(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .fetch));
+    try expect.equal(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .fetch));
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     try repo.exec(io, &.{ "commit-graph", "verify" });
     try repo.setConfig(io, "fetch.writeCommitGraph", "true");
@@ -471,7 +472,7 @@ test "merged split layers are marked at the write time before an older expiry cu
     const head = try tip(&repo, .sha1);
     _ = try ops.writeCommitGraph(gpa, io, &db, &.{head}, .{ .split = .replace, .expire_time = .fromNanoseconds(std.time.ns_per_s), .now = .fromNanoseconds(100 * std.time.ns_per_s) });
     try repo.dir.access(io, path, .{});
-    try std.testing.expectEqual(100, (try repo.dir.statFile(io, path, .{})).mtime.toSeconds());
+    try expect.equal(100, (try repo.dir.statFile(io, path, .{})).mtime.toSeconds());
     // Git marks the layer too, at its own time, so an older cutoff preserves
     // it. A cutoff of `@1` with no zone is approxidate's, the 1st of this
     // month at this time of day: on the 1st, no older than git's mark.
@@ -517,7 +518,7 @@ test "a bitmap whose pack has disappeared is refused instead of answering phanto
     try repo.dir.deleteFile(io, pack_path);
     const objects = try repo.dir.openDir(io, ".git/objects", .{ .iterate = true });
     defer objects.close(io);
-    try std.testing.expectError(error.CorruptReachabilityBitmap, bitmap_store.Store.open(gpa, io, objects, .sha1));
+    try expect.failure(error.CorruptReachabilityBitmap, bitmap_store.Store.open(gpa, io, objects, .sha1));
 }
 
 test "MIDX bitmap discovery preserves filesystem refusals for its packs" {
@@ -534,7 +535,7 @@ test "MIDX bitmap discovery preserves filesystem refusals for its packs" {
     for ([_]std.Io.Dir.AccessError{ error.AccessDenied, error.InputOutput, error.Canceled }) |err| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = 1 } }, .fault = .{ .fail = err }, .times = 0 }};
         try faults.setPlan(&plan);
-        try std.testing.expectError(err, bitmap_store.Store.open(gpa, refused_io, objects, .sha1));
+        try expect.failure(err, bitmap_store.Store.open(gpa, refused_io, objects, .sha1));
     }
 }
 
@@ -583,7 +584,7 @@ test "a MIDX naming a path outside its pack directory is no index, and expire re
     for (0..empty) |_| at = std.mem.findScalarPos(u8, bytes, at, 0).? + 1;
     const len = std.mem.findScalarPos(u8, bytes, at, 0).? - at;
     const name = "../../" ++ @as([39]u8, @splat('v')) ++ ".idx";
-    try std.testing.expectEqual(name.len, len);
+    try expect.equal(name.len, len);
     @memcpy(bytes[at..][0..len], name);
     resealMidx(bytes);
     try repo.dir.deleteFile(io, midx_path);
@@ -598,8 +599,8 @@ test "a MIDX naming a path outside its pack directory is no index, and expire re
     defer git_dir.close(io);
     var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), db.multiPackIndexCount());
-    try std.testing.expectEqual(@as(u32, 0), try ops.expireMidx(gpa, io, &db, .none));
+    try expect.equal(@as(usize, 0), db.multiPackIndexCount());
+    try expect.equal(@as(u32, 0), try ops.expireMidx(gpa, io, &db, .none));
     for ([_][]const u8{ ".pack", ".idx", ".rev", ".bitmap" }) |extension| {
         const victim = try gpa.print(".git/{s}{s}", .{ &@as([39]u8, @splat('v')), extension });
         defer gpa.free(victim);
@@ -623,10 +624,10 @@ test "a version 1 MIDX with its pack names out of order is refused as git refuse
         try repo.exec(io, &.{ "-c", "midx.version=2", "multi-pack-index", "write" });
         const written = try repo.readFile(io, midx_path);
         defer gpa.free(written);
-        try std.testing.expectEqual(@as(u8, 2), written[4]);
+        try expect.equal(@as(u8, 2), written[4]);
         var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
         defer db.deinit(io);
-        try std.testing.expectEqual(@as(usize, 1), db.multiPackIndexCount());
+        try expect.equal(@as(usize, 1), db.multiPackIndexCount());
         try repo.dir.deleteFile(io, midx_path);
     }
 
@@ -644,10 +645,10 @@ test "a version 1 MIDX with its pack names out of order is refused as git refuse
     try repo.dir.deleteFile(io, midx_path);
     try repo.writeFile(io, midx_path, bytes);
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "multi-pack-index", "verify" }));
+    try expect.failure(error.GitFailed, repo.run(io, &.{ "multi-pack-index", "verify" }));
     var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), db.multiPackIndexCount());
+    try expect.equal(@as(usize, 0), db.multiPackIndexCount());
 }
 
 test "a repository with replace refs is repacked; gc writes no commit graph while they are in use, and commit-graph write one of the parents its commits carry, as git does" {
@@ -660,10 +661,10 @@ test "a repository with replace refs is repacked; gc writes no commit graph whil
     _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 } });
     // git's gc writes in its own process, replace refs followed, and
     // `commit_graph_compatible` refuses: no graph.
-    try std.testing.expectEqual(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc));
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
+    try expect.equal(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc));
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
     try repo.exec(io, &.{ "-c", "gc.writeCommitGraph=true", "gc", "-q" });
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
     // `git commit-graph write` runs with them off.
     _ = try ops.writeCommitGraph(gpa, io, native.objectDatabase(), &.{try tip(&repo, .sha1)}, .{});
     try repo.exec(io, &.{ "commit-graph", "verify" });

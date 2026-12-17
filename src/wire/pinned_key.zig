@@ -13,6 +13,7 @@
 //! and of the PEM block's key, both kept, match the same keys.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -112,8 +113,8 @@ test "sha256// hashes match as curl 8.18 compares them: each entry to its `;`, t
         .{ prefix ++ "AAAA", 0 },
     }) |case| {
         const pins = try read(arena, testing.io, case[0]);
-        try testing.expectEqual(case[1], pins.len);
-        for (pins) |pin| try testing.expectEqualSlices(u8, &key, &pin);
+        try expect.equal(case[1], pins.len);
+        for (pins) |pin| try expect.equalSlices(u8, &key, &pin);
     }
 }
 
@@ -129,12 +130,12 @@ test "a key file is its DER, or the PEM block in it, and an unreadable one match
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "inline.pem", .data = "x-----BEGIN PUBLIC KEY-----\nMAMCAQc=\n-----END PUBLIC KEY-----\n" });
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const der_pins = try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "key.der" }));
-    try testing.expectEqual(@as(usize, 1), der_pins.len);
-    try testing.expectEqualSlices(u8, &digest(der), &der_pins[0]);
+    try expect.equal(@as(usize, 1), der_pins.len);
+    try expect.equalSlices(u8, &digest(der), &der_pins[0]);
     const pem_pins = try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "key.pem" }));
-    try testing.expectEqual(@as(usize, 2), pem_pins.len);
-    try testing.expectEqualSlices(u8, &digest(der), &pem_pins[1]);
+    try expect.equal(@as(usize, 2), pem_pins.len);
+    try expect.equalSlices(u8, &digest(der), &pem_pins[1]);
     // A block not at the start of a line is no PEM key to curl.
-    try testing.expectEqual(@as(usize, 1), (try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "inline.pem" }))).len);
-    try testing.expectEqual(@as(usize, 0), (try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "missing" }))).len);
+    try expect.equal(@as(usize, 1), (try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "inline.pem" }))).len);
+    try expect.equal(@as(usize, 0), (try read(arena, testing.io, try std.Io.Dir.path.join(arena, &.{ base, "missing" }))).len);
 }

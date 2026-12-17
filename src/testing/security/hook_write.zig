@@ -7,6 +7,7 @@
 //! none, and takes the person's `core.hooksPath` as git does.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 
 const clone_mod = @import("../../transport/clone.zig");
@@ -56,6 +57,6 @@ test "git 2.39.4 defense-in-depth (reverted in 2.39.5 and 2.45.2), t5601-clone '
         var clone = try clone_mod.clone(gpa, io, path, target, .{ .who = who, .config = &config, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         clone.deinit(io);
         try target.access(io, "a", .{});
-        try std.testing.expectError(error.FileNotFound, owner.dir.access(io, "ran", .{}));
+        try expect.failure(error.FileNotFound, owner.dir.access(io, "ran", .{}));
     }
 }

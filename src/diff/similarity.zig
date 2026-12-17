@@ -15,6 +15,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 
 const attributes = @import("../patterns.zig").attributes;
@@ -220,9 +221,9 @@ test "scores are the ones git's rename detection prints" {
 
 test "sizes too far apart score zero unread, and an empty destination scores zero" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(u32, 0), try score(gpa, "a\n", "a\nb\nc\nd\n", default_minimum));
-    try std.testing.expectEqual(@as(u32, 0), try score(gpa, "", "", default_minimum));
-    try std.testing.expectEqual(max_score, try score(gpa, "same\n", "same\n", default_minimum));
+    try expect.equal(@as(u32, 0), try score(gpa, "a\n", "a\nb\nc\nd\n", default_minimum));
+    try expect.equal(@as(u32, 0), try score(gpa, "", "", default_minimum));
+    try expect.equal(max_score, try score(gpa, "same\n", "same\n", default_minimum));
     // A carriage return before a newline is not material in text.
     try std.testing.expect(try score(gpa, "one\r\ntwo\r\n", "one\ntwo\n", 0) > default_minimum);
 }

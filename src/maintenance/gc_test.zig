@@ -2,6 +2,7 @@
 //! twice, git's command run in one and relic's in the other, and what each
 //! left compared.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const date = @import("../text.zig").date;
 const testgit = @import("../testing/git.zig");
 const gc = @import("gc.zig");
@@ -195,8 +196,8 @@ test "a deletion holds packed-refs.lock to its end even when the ref is only loo
     try tx.prepare(io);
     try repo.dir.access(io, ".git/packed-refs.lock", .{});
     try tx.commit(io, null);
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, ".git/packed-refs.lock", .{}));
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, ".git/packed-refs", .{}));
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/packed-refs.lock", .{}));
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/packed-refs", .{}));
 }
 
 /// Logs with entries on both sides of the expiries: a branch moved back
@@ -328,10 +329,10 @@ test "an expiry git dies on is refused" {
     try commitAt(&repo, 1_700_000_000, "one");
     try repo.setConfig(io, "gc.reflogExpire", "not a date at all");
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "reflog", "expire", "--all" }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "reflog", "expire", "--all" }));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.InvalidExpiryDate, gc.expireReflogs(gpa, io, &native, .{ .clock = .{ .now = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) } }));
+    try expect.failure(error.InvalidExpiryDate, gc.expireReflogs(gpa, io, &native, .{ .clock = .{ .now = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) } }));
 }
 
 fn worktreeLogsInFormat(format: testgit.RefFormat) !void {

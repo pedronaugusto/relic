@@ -11,6 +11,7 @@
 //! branch --contains` answers.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
@@ -201,8 +202,8 @@ test "a chain of replacements is followed four deep and refused at five, and a r
 
     try replaceRef(gpa, io, &git, "refs/replace/", blobs[4], blobs[5]);
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "cat-file", "-p", blobs[0].hex(&hex) }));
-    try std.testing.expectError(error.ReplaceDepthTooHigh, readBlob(gpa, io, &git, blobs[0]));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "cat-file", "-p", blobs[0].hex(&hex) }));
+    try expect.failure(error.ReplaceDepthTooHigh, readBlob(gpa, io, &git, blobs[0]));
     // One link short of git's limit reads again.
     const four = try readBlob(gpa, io, &git, blobs[1]);
     defer gpa.free(four);
@@ -210,8 +211,8 @@ test "a chain of replacements is followed four deep and refused at five, and a r
 
     // Two refs for one object: git dies at the first read, as relic stops.
     try replaceRef(gpa, io, &git, "refs/replace/twice/", blobs[1], blobs[3]);
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "cat-file", "-p", blobs[5].hex(&hex) }));
-    try std.testing.expectError(error.DuplicateReplaceRef, readBlob(gpa, io, &git, blobs[5]));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "cat-file", "-p", blobs[5].hex(&hex) }));
+    try expect.failure(error.DuplicateReplaceRef, readBlob(gpa, io, &git, blobs[5]));
 }
 
 test "what git runs with replace refs off reads the stored objects: the commit-graph aside, repack and prune keeping the stored history, upload-pack serving it" {
@@ -314,8 +315,8 @@ test "an ancestry a replacement makes loop: git tag --contains dies on it as git
     var hex: [hash.max_hex_len]u8 = undefined;
 
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "tag", "--contains", elsewhere.hex(&hex) }));
-    try std.testing.expectError(error.CommitAncestryCycle, listContaining(gpa, io, &git, true, elsewhere));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "tag", "--contains", elsewhere.hex(&hex) }));
+    try expect.failure(error.CommitAncestryCycle, listContaining(gpa, io, &git, true, elsewhere));
     git.report_failures = true;
 
     const theirs = try git.run(io, &.{ "branch", "--contains", elsewhere.hex(&hex) });

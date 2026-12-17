@@ -9,6 +9,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 
@@ -300,7 +301,7 @@ test "a warning is kept as a value and read as git words it" {
     try note(&w, .{ .ignored_for_local = &option });
     option[2] = 'x';
     try note(null, .filter_not_supported);
-    try std.testing.expectEqual(@as(usize, 1), w.items.items.len);
+    try expect.equal(@as(usize, 1), w.items.items.len);
     const text = try w.items.items[0].message(w.arena.allocator());
     try std.testing.expectEqualStrings("--depth is ignored in local clones; use file:// instead.", text);
 }

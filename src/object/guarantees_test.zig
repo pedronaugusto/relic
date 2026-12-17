@@ -9,6 +9,7 @@
 //! a built tree holds its entries once each, sorted by git's key.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const object = @import("object.zig");
 const hash = @import("../hash/hash.zig");
@@ -61,11 +62,11 @@ fn anyHeader(_: void, case: *shakedown.Case) !void {
     const input = pieced(case.source, &buffer, &header_pieces, 8);
     const nul = std.mem.findScalar(u8, input, 0);
     const parsed = object.parseHeader(input) catch |err| {
-        if (nul) |at| try testing.expect(!isSpelling(input[0..at])) else try testing.expectEqual(error.MissingHeaderTerminator, err);
+        if (nul) |at| try testing.expect(!isSpelling(input[0..at])) else try expect.equal(error.MissingHeaderTerminator, err);
         return;
     };
     // What it took is the one spelling of what it read, up to the first NUL.
-    try testing.expectEqual(nul.? + 1, parsed.len);
+    try expect.equal(nul.? + 1, parsed.len);
     try testing.expect(isSpelling(input[0..nul.?]));
     var spelled: [48]u8 = undefined;
     const want = try std.mem.print(&spelled, "{s} {d}\x00", .{ parsed.header.type.name(), parsed.header.size });
@@ -100,7 +101,7 @@ fn anyMode(_: void, case: *shakedown.Case) !void {
     var octal = text.len != 0;
     for (text) |c| octal = octal and c >= '0' and c <= '7';
     const mode = Mode.parse(text) catch |err| {
-        try testing.expectEqual(error.InvalidMode, err);
+        try expect.equal(error.InvalidMode, err);
         try testing.expect(!octal);
         return;
     };
@@ -108,15 +109,15 @@ fn anyMode(_: void, case: *shakedown.Case) !void {
     // The value modulo 2^32: digits before the last eleven add multiples of 8^11 = 2^33.
     const tail = text[text.len - @min(text.len, 11) ..];
     const value: u32 = @truncate(try std.fmt.parseInt(u64, tail, 8));
-    try testing.expectEqual(canonMode(value), mode);
+    try expect.equal(canonMode(value), mode);
 
     // Each mode's text has no leading zero and reads back as itself.
     const m = gen.enumValue(case.source, Mode);
     var text_buffer: [6]u8 = undefined;
     const written = m.text(&text_buffer);
     try testing.expect(written[0] != '0');
-    try testing.expectEqual(@as(u64, m.raw()), try std.fmt.parseInt(u64, written, 8));
-    try testing.expectEqual(m, try Mode.parse(written));
+    try expect.equal(@as(u64, m.raw()), try std.fmt.parseInt(u64, written, 8));
+    try expect.equal(m, try Mode.parse(written));
 }
 
 test "property: a tree mode reads as git's get_mode and canon_mode, and each mode's text reads back" {
@@ -155,7 +156,7 @@ fn anyIdentLine(_: void, case: *shakedown.Case) !void {
     const lt = std.mem.findScalar(u8, line, '<');
     const gt = if (lt) |at| std.mem.findScalarPos(u8, line, at, '>') else null;
     const sig = Signature.parse(line) catch |err| {
-        try testing.expectEqual(error.MalformedSignature, err);
+        try expect.equal(error.MalformedSignature, err);
         try testing.expect(lt == null or gt == null);
         return;
     };
@@ -166,16 +167,16 @@ fn anyIdentLine(_: void, case: *shakedown.Case) !void {
     try testing.expectEqualStrings(line[lt.? + 1 .. gt.?], sig.email);
     if (dated) {
         // The date after the last `>` is the one appended.
-        try testing.expectEqual(secs, sig.when_secs);
-        try testing.expectEqual(minutes, sig.offset_minutes);
+        try expect.equal(secs, sig.when_secs);
+        try expect.equal(minutes, sig.offset_minutes);
     } else if (std.mem.findScalarLast(u8, line, '>')) |last| {
         // No digits after the last `>`: a person with no date.
         var at = last + 1;
         while (at < line.len and space(line[at])) at += 1;
         if (at < line.len and line[at] == '-') at += 1;
         if (at == line.len or !std.ascii.isDigit(line[at])) {
-            try testing.expectEqual(@as(i64, 0), sig.when_secs);
-            try testing.expectEqual(@as(i16, 0), sig.offset_minutes);
+            try expect.equal(@as(i64, 0), sig.when_secs);
+            try expect.equal(@as(i16, 0), sig.offset_minutes);
         }
     }
 }
@@ -234,9 +235,9 @@ fn anySignatureWritten(_: void, case: *shakedown.Case) !void {
     var out: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
     sig.write(&w, strictness) catch |err| {
-        try testing.expectEqual(error.InvalidSignature, err);
-        try testing.expectEqual(Signature.Strictness.strict, strictness);
-        try testing.expectEqual(@as(usize, 0), name.len);
+        try expect.equal(error.InvalidSignature, err);
+        try expect.equal(Signature.Strictness.strict, strictness);
+        try expect.equal(@as(usize, 0), name.len);
         return;
     };
     if (strictness == .strict) try testing.expect(name.len != 0);
@@ -246,8 +247,8 @@ fn anySignatureWritten(_: void, case: *shakedown.Case) !void {
     const back = try Signature.parse(w.buffered());
     try testing.expectEqualStrings(name, back.name);
     try testing.expectEqualStrings(email, back.email);
-    try testing.expectEqual(if (sig.when_secs == std.math.minInt(i64)) 0 else sig.when_secs, back.when_secs);
-    try testing.expectEqual(sig.offset_minutes, back.offset_minutes);
+    try expect.equal(if (sig.when_secs == std.math.minInt(i64)) 0 else sig.when_secs, back.when_secs);
+    try expect.equal(sig.offset_minutes, back.offset_minutes);
 }
 
 test "property: an ident is written as git's fmt_ident writes it, refused only where git's strict ident is, and reads back stripped" {
@@ -291,7 +292,7 @@ fn anyIdentAsGit(git: *GitIdent, case: *shakedown.Case) !void {
     const made = git.repo.run(io, &.{ "commit-tree", git.tree, "-m", "m" }) catch |err| switch (err) {
         error.GitFailed => {
             // git refused the ident; so does write.
-            try testing.expectEqual(@as(?[]const u8, null), ours);
+            try expect.equal(@as(?[]const u8, null), ours);
             return;
         },
         else => |e| return e,
@@ -323,7 +324,7 @@ test "property: an ident's bytes are git's, for the same name and email" {
     try shakedown.check(testing.allocator, &git, anyIdentAsGit, .{ .cases = 300, .seed = 0x0b5 });
     // No case touched the environment the test made.
     try testing.expect(repo.environ == null);
-    try testing.expectEqual(before, env.array_hash_map.capacity());
+    try expect.equal(before, env.array_hash_map.capacity());
     try testing.expect(!env.contains("GIT_AUTHOR_NAME"));
     try testing.expect(!env.contains("GIT_AUTHOR_EMAIL"));
 }
@@ -376,17 +377,17 @@ fn anyTree(_: void, case: *shakedown.Case) !void {
         if (d.end > cut) {
             // An entry cut short is refused; with a good mode and name, as truncated.
             const err = if (it.next()) |_| return error.TestUnexpectedResult else |e| e;
-            if (d.mode != null and d.name.len != 0) try testing.expectEqual(error.TruncatedTree, err);
+            if (d.mode != null and d.name.len != 0) try expect.equal(error.TruncatedTree, err);
             return;
         }
-        if (d.mode == null) return testing.expectError(error.InvalidMode, it.next());
-        if (d.name.len == 0) return testing.expectError(error.InvalidEntryName, it.next());
+        if (d.mode == null) return expect.failure(error.InvalidMode, it.next());
+        if (d.name.len == 0) return expect.failure(error.InvalidEntryName, it.next());
         const entry = (try it.next()).?;
-        try testing.expectEqual(d.mode.?, entry.mode);
+        try expect.equal(d.mode.?, entry.mode);
         try testing.expectEqualStrings(d.name, entry.name);
-        try testing.expectEqualSlices(u8, d.raw, entry.oid.raw());
+        try expect.equalSlices(u8, d.raw, entry.oid.raw());
     }
-    try testing.expectEqual(null, try it.next());
+    try expect.equal(null, try it.next());
 }
 
 test "property: a tree's entries come back in the object's order, and a cut entry is refused after the whole ones" {
@@ -423,7 +424,7 @@ fn anyBuiltTree(_: void, case: *shakedown.Case) !void {
         for (added[0..count]) |e| duplicate = duplicate or std.mem.eql(u8, e.name, name);
         const bad = name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
         builder.add(mode, name, oid) catch |err| {
-            try testing.expectEqual(if (bad) error.InvalidEntryName else error.DuplicateEntry, err);
+            try expect.equal(if (bad) error.InvalidEntryName else error.DuplicateEntry, err);
             try testing.expect(bad or duplicate);
             continue;
         };
@@ -435,10 +436,10 @@ fn anyBuiltTree(_: void, case: *shakedown.Case) !void {
     defer gpa.free(bytes);
     const tree = Tree.parse(kind, bytes);
     // Each added entry once, and found by its name.
-    try testing.expectEqual(count, try tree.count());
+    try expect.equal(count, try tree.count());
     for (added[0..count]) |e| {
         const found = (try tree.find(e.name)).?;
-        try testing.expectEqual(e.mode, found.mode);
+        try expect.equal(e.mode, found.mode);
         try testing.expect(found.oid.eql(e.oid));
     }
     // In git's order, strictly: no two keys equal.
@@ -448,7 +449,7 @@ fn anyBuiltTree(_: void, case: *shakedown.Case) !void {
     while (try it.next()) |entry| {
         var key_buffer: [24]u8 = undefined;
         const key = sortKey(entry, &key_buffer);
-        if (previous_len) |l| try testing.expectEqual(std.math.Order.lt, std.mem.order(u8, previous[0..l], key));
+        if (previous_len) |l| try expect.equal(std.math.Order.lt, std.mem.order(u8, previous[0..l], key));
         @memcpy(previous[0..key.len], key);
         previous_len = key.len;
     }

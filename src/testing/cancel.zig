@@ -17,6 +17,7 @@
 //! `Io`.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const reactor = @import("reactor");
@@ -91,7 +92,7 @@ pub fn expectCanceled(io: Io, at: u64, after: u64, function: anytype, args: anyt
     if (result) |_| {
         std.debug.print("the computation stopped at point {d} was canceled and finished all the same\n", .{at});
         return error.TestUnexpectedResult;
-    } else |err| try testing.expectEqual(error.Canceled, err);
+    } else |err| try expect.equal(error.Canceled, err);
     try testing.expect(counter.state.after_stop.load(.monotonic) <= after);
 }
 
@@ -133,12 +134,12 @@ fn spinNoPoints(io: Io, steps: u64) Io.Cancelable!u64 {
 
 fn selfTest(_: void, io: Io) !void {
     var counter = counted(io);
-    try testing.expectEqual(@as(u64, 1000), try spin(counter.io(), 1000));
-    try testing.expectEqual(@as(u64, 1000), points(&counter));
+    try expect.equal(@as(u64, 1000), try spin(counter.io(), 1000));
+    try expect.equal(@as(u64, 1000), points(&counter));
     try expectCanceled(io, 500, 0, spin, .{1000});
     // A loop that ends before the point asked for, and one with none.
-    try testing.expectError(error.TestUnexpectedResult, expectCanceled(io, 2000, 0, spin, .{1000}));
-    try testing.expectError(error.TestUnexpectedResult, expectCanceled(io, 1, 0, spinNoPoints, .{1000}));
+    try expect.failure(error.TestUnexpectedResult, expectCanceled(io, 2000, 0, spin, .{1000}));
+    try expect.failure(error.TestUnexpectedResult, expectCanceled(io, 1, 0, spinNoPoints, .{1000}));
 }
 
 test "a loop with a point per step is canceled at the step asked for, and one that ends first or has no point fails, on each backend" {

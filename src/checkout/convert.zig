@@ -21,6 +21,7 @@
 const ErrorNamespace = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const assert = aegis.assert;
@@ -1103,7 +1104,7 @@ test "conversion cleanup passes its supplied Io to the native owner once" {
     var session: Session = .open(std.testing.allocator, io, .{ .wt = .of(Io.Dir.cwd()), .kind = .sha1 });
     session.native_session = .{ .context = &probe, .vtable = &Probe.vtable };
     session.deinit(cleanup_io);
-    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try expect.equal(@as(usize, 1), probe.calls);
     try std.testing.expect(probe.received.?.vtable == cleanup_io.vtable);
     try std.testing.expect(probe.received.?.userdata == cleanup_io.userdata);
     try std.testing.expect(probe.received.?.vtable != io.vtable);

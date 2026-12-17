@@ -3,6 +3,7 @@
 //! relic the other.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -110,7 +111,7 @@ test "a file whose indexed version has CRLF endings keeps them where the content
         const porcelain = try twin.ours.run(io, &.{ "status", "--porcelain", "--untracked-files=no" });
         defer gpa.free(porcelain);
         const git_says_touched = std.mem.find(u8, porcelain, "touched.txt") != null;
-        try testing.expectEqual(git_says_touched, result.find("touched.txt") != null);
+        try expect.equal(git_says_touched, result.find("touched.txt") != null);
 
         try twin.theirs.exec(io, &.{ "add", "-A" });
         const ours_tree = try ft.relicAdd(gpa, io, twin.ours.dir, .{});

@@ -15,6 +15,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -440,7 +441,7 @@ test "an appended entry reads back" {
 
     var log = try read(gpa, io, tmp.dir, "refs/heads/main", .sha1);
     defer log.deinit();
-    try std.testing.expectEqual(@as(usize, 2), log.entries.len);
+    try expect.equal(@as(usize, 2), log.entries.len);
     try std.testing.expect(log.entries[1].new.eql(two));
     try std.testing.expectEqualStrings("commit: second", log.entries[1].message);
 
@@ -465,9 +466,9 @@ test "a malformed line leaves the other entries readable, as git skips it" {
         one ++ " " ++ two ++ " A <a@b> 2 +0000\tsecond\n" });
     var log = try read(gpa, io, tmp.dir, "refs/heads/main", .sha1);
     defer log.deinit();
-    try std.testing.expectEqual(@as(usize, 2), log.entries.len);
+    try expect.equal(@as(usize, 2), log.entries.len);
     try std.testing.expectEqualStrings("second", log.entries[1].message);
-    try std.testing.expectEqual(@as(u32, 1), log.skipped);
+    try expect.equal(@as(u32, 1), log.skipped);
 }
 
 test "a log line reads as git's show_one_reflog_ent reads it, and one it skips is skipped" {
@@ -490,14 +491,14 @@ test "a log line reads as git's show_one_reflog_ent reads it, and one it skips i
     var log = try read(gpa, io, tmp.dir, "refs/heads/main", .sha1);
     defer log.deinit();
     // The spaces `strtoumax` skips before a number are skipped.
-    try std.testing.expectEqual(@as(usize, 3), log.entries.len);
+    try expect.equal(@as(usize, 3), log.entries.len);
     try std.testing.expectEqualStrings("tab", log.entries[0].message);
-    try std.testing.expectEqual(@as(i16, 90), log.entries[0].who.offset_minutes);
+    try expect.equal(@as(i16, 90), log.entries[0].who.offset_minutes);
     try std.testing.expectEqualStrings("A", log.entries[0].who.name);
     try std.testing.expectEqualStrings(" no tab", log.entries[1].message);
-    try std.testing.expectEqual(@as(i16, -120), log.entries[1].who.offset_minutes);
+    try expect.equal(@as(i16, -120), log.entries[1].who.offset_minutes);
     try std.testing.expectEqualStrings("two spaces", log.entries[2].message);
-    try std.testing.expectEqual(@as(i64, 9), log.entries[2].who.when_secs);
+    try expect.equal(@as(i64, 9), log.entries[2].who.when_secs);
 }
 
 test "the policy decides which refs get a log" {

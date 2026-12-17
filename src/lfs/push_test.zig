@@ -8,6 +8,7 @@
 //! own home directory. Nothing of the person running the suite is reached.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 
@@ -65,9 +66,9 @@ test "a push uploads the LFS objects its commits point at, and only those the se
         defer outcome.deinit();
         try testing.expect(!outcome.anyRejected());
         try testing.expect(report.ran);
-        try testing.expectEqual(@as(usize, 2), report.uploads.len);
+        try expect.equal(@as(usize, 2), report.uploads.len);
     }
-    try testing.expectEqual(@as(usize, 2), fx.server.objectCount());
+    try expect.equal(@as(usize, 2), fx.server.objectCount());
 
     // A second commit sends only its own object.
     const more = try lt.noise(gpa, 50 * 1024, 12);
@@ -82,11 +83,11 @@ test "a push uploads the LFS objects its commits point at, and only those the se
         var outcome = try relicPush(fx, ours, &report);
         defer outcome.deinit();
         try testing.expect(!outcome.anyRejected());
-        try testing.expectEqual(@as(usize, 1), report.uploads.len);
+        try expect.equal(@as(usize, 1), report.uploads.len);
     }
     const seen = try fx.server.requests(gpa);
     defer gpa.free(seen);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, seen, "PUT /objects/"));
+    try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "PUT /objects/"));
 
     // git and git-lfs get it all back.
     var theirs = try fx.cloneRepo("theirs", ada);
@@ -95,7 +96,7 @@ test "a push uploads the LFS objects its commits point at, and only those the se
     for ([_][2][]const u8{ .{ "big.bin", big }, .{ "small.bin", "small\n" }, .{ "more.bin", more } }) |f| {
         const have = try theirs.readFileAlloc(io, f[0], gpa, .unlimited);
         defer gpa.free(have);
-        try testing.expectEqualSlices(u8, f[1], have);
+        try expect.equalSlices(u8, f[1], have);
     }
 }
 
@@ -146,11 +147,11 @@ test "a push changing a file someone else has locked is refused or reported, as 
     {
         var report: lfspush.Report = .init(gpa);
         defer report.deinit();
-        try testing.expectError(error.LfsLockedByOthers, relicPush(fx, clones[0], &report));
-        try testing.expectEqual(@as(usize, 1), report.locked_by_others.len);
+        try expect.failure(error.LfsLockedByOthers, relicPush(fx, clones[0], &report));
+        try expect.equal(@as(usize, 1), report.locked_by_others.len);
         try testing.expectEqualStrings("y.bin", report.locked_by_others[0].path);
         try testing.expectEqualStrings("bob", report.locked_by_others[0].owner.?);
-        try testing.expectEqual(@as(usize, 0), report.uploads.len);
+        try expect.equal(@as(usize, 0), report.uploads.len);
     }
     if (testlfs.git(gpa, io, clones[1], &fx.env, &.{ "push", "-q", "origin", "main" }, false)) |out| {
         gpa.free(out);
@@ -169,7 +170,7 @@ test "a push changing a file someone else has locked is refused or reported, as 
         var outcome = try relicPush(fx, clones[0], &report);
         defer outcome.deinit();
         try testing.expect(!outcome.anyRejected());
-        try testing.expectEqual(lfspush.LockCheck.verified, report.locks);
+        try expect.equal(lfspush.LockCheck.verified, report.locks);
         try testing.expectEqualStrings("bob", report.locked_by_others[0].owner.?);
     }
     try fx.gitIn(clones[1], &.{ "pull", "-q", "--no-rebase", "-X", "theirs", "origin", "main" });
@@ -200,7 +201,7 @@ test "a server without a locking API is remembered under git-lfs's key, as git-l
         var outcome = try relicPush(fx, dirs[0], &report);
         defer outcome.deinit();
         try testing.expect(!outcome.anyRejected());
-        try testing.expectEqual(lfspush.LockCheck.unsupported, report.locks);
+        try expect.equal(lfspush.LockCheck.unsupported, report.locks);
     }
     try fx.gitIn(dirs[1], &.{ "push", "-q", "--force", "origin", "main" });
     const ours = try fx.gitOut(dirs[0], &.{ "config", "--get-regexp", "locksverify" });

@@ -3,6 +3,7 @@
 //! under `transfer.bundleURI` over http.
 
 const std = @import("std");
+const expect = @import("../../testing/expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 
@@ -39,21 +40,21 @@ test "a bundle list's keys as git's bundle_list_update reads them" {
         \\    uri = file:///srv/three.bundle
         \\
     );
-    try testing.expectEqual(bundle_uri.Mode.any, list.mode);
-    try testing.expectEqual(bundle_uri.Heuristic.creation_token, list.heuristic);
+    try expect.equal(bundle_uri.Mode.any, list.mode);
+    try expect.equal(bundle_uri.Heuristic.creation_token, list.heuristic);
     try testing.expectEqualStrings("https://example.com/lists/one.bundle", list.bundles.items[0].uri.?);
-    try testing.expectEqual(@as(u64, 7), list.bundles.items[0].creation_token);
+    try expect.equal(@as(u64, 7), list.bundles.items[0].creation_token);
     try testing.expectEqualStrings("https://example.com/two.bundle", list.bundles.items[1].uri.?);
     try testing.expectEqualStrings("file:///srv/three.bundle", list.bundles.items[2].uri.?);
 
     for ([_][]const u8{ "[bundle]\n\tversion = 2\n", "[bundle]\n\tmode = some\n", "[core]\n\tbare = true\n", "[bundle \"a\"]\n\turi = x\n\turi = y\n", "[bundle \"a\"]\n\tcreationToken = 1\n" }) |text| {
         var bad: bundle_uri.List = .{ .arena = arena_state.allocator() };
-        try testing.expectError(error.InvalidBundleList, bad.parseConfig("/srv/list", text));
+        try expect.failure(error.InvalidBundleList, bad.parseConfig("/srv/list", text));
     }
     var line: bundle_uri.List = .{ .arena = arena_state.allocator() };
     try line.parseLine("bundle.version=1");
-    try testing.expectError(error.InvalidBundleList, line.parseLine("bundle.mode="));
-    try testing.expectError(error.InvalidBundleList, line.parseLine("=all"));
+    try expect.failure(error.InvalidBundleList, line.parseLine("bundle.mode="));
+    try expect.failure(error.InvalidBundleList, line.parseLine("=all"));
 }
 
 /// What git says of a clone's refs and its settings for bundles.
@@ -216,12 +217,12 @@ test "git 2.56, a server's bundle-uri list under transfer.bundleURI as git takes
                 var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = test_who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .warnings = &said });
                 cloned.deinit(io);
                 if (in_error) {
-                    try testing.expectEqual(@as(usize, 2), said.items.items.len);
+                    try expect.equal(@as(usize, 2), said.items.items.len);
                     try testing.expectEqualStrings("error on bundle-uri response line 9: bundle.mode=none", said.items.items[0].bundle_uri);
                     try testing.expectEqualStrings("could not retrieve server-advertised bundle-uri list", said.items.items[1].bundle_uri);
                 } else {
                     for (said.items.items) |w| std.debug.print("{s}: {s}\n", .{ name, try w.message(arena) });
-                    try testing.expectEqual(@as(usize, 0), said.items.items.len);
+                    try expect.equal(@as(usize, 0), said.items.items.len);
                 }
             }
             const got = try describe(&src, io, path);

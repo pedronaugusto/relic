@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("../../../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1297,13 +1298,13 @@ test "the geometric rule merges what git's merges" {
     // there each older table is smaller than twice what came after it, so
     // it reaches the oldest.
     const tail = suggest(&.{ 64, 32, 16, 8, 4, 3, 1 }, 2).?;
-    try std.testing.expectEqual(@as(usize, 0), tail.start);
-    try std.testing.expectEqual(@as(usize, 6), tail.end);
+    try expect.equal(@as(usize, 0), tail.start);
+    try expect.equal(@as(usize, 6), tail.end);
     const deep = suggest(&.{ 128, 32, 16, 8, 4, 3, 1 }, 2).?;
-    try std.testing.expectEqual(@as(usize, 1), deep.start);
-    try std.testing.expectEqual(@as(usize, 6), deep.end);
+    try expect.equal(@as(usize, 1), deep.start);
+    try expect.equal(@as(usize, 6), deep.end);
     try std.testing.expect(suggest(&.{5}, 2) == null);
     const pair = suggest(&.{ 10, 10 }, 2).?;
-    try std.testing.expectEqual(@as(usize, 0), pair.start);
-    try std.testing.expectEqual(@as(usize, 2), pair.end);
+    try expect.equal(@as(usize, 0), pair.start);
+    try expect.equal(@as(usize, 2), pair.end);
 }

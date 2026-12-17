@@ -15,6 +15,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const cloak = @import("cloak");
@@ -166,12 +167,12 @@ test "a certificate and key are read from one file or two, and each refusal has 
     opened.deinit();
     try testing.expect(try keyIsEncrypted(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "enc.pem") }));
 
-    try testing.expectError(error.SslClientKeyPassphraseRequired, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "enc.pem") }, .{ .passphrase = null }));
-    try testing.expectError(error.SslClientKeyPassphraseWrong, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "enc.pem") }, .{ .passphrase = "nope" }));
-    try testing.expectError(error.SslClientKeyMismatch, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "other.pem") }, .{ .passphrase = null }));
-    try testing.expectError(error.SslClientKeyUnreadable, load(gpa, io, .{ .cert = at(arena, base, "cert.pem") }, .{ .passphrase = null }));
-    try testing.expectError(error.SslClientCertificateUnreadable, load(gpa, io, .{ .cert = at(arena, base, "nothere.pem") }, .{ .passphrase = null }));
-    try testing.expectError(error.SslCertTypeUnsupported, Format.parse("P12"));
-    try testing.expectEqual(Format.der, try Format.parse("der"));
-    try testing.expectError(error.SslClientCertificateUnreadable, load(gpa, io, .{ .cert = at(arena, base, "both.pem"), .cert_format = .der }, .{ .passphrase = null }));
+    try expect.failure(error.SslClientKeyPassphraseRequired, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "enc.pem") }, .{ .passphrase = null }));
+    try expect.failure(error.SslClientKeyPassphraseWrong, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "enc.pem") }, .{ .passphrase = "nope" }));
+    try expect.failure(error.SslClientKeyMismatch, load(gpa, io, .{ .cert = at(arena, base, "cert.pem"), .key = at(arena, base, "other.pem") }, .{ .passphrase = null }));
+    try expect.failure(error.SslClientKeyUnreadable, load(gpa, io, .{ .cert = at(arena, base, "cert.pem") }, .{ .passphrase = null }));
+    try expect.failure(error.SslClientCertificateUnreadable, load(gpa, io, .{ .cert = at(arena, base, "nothere.pem") }, .{ .passphrase = null }));
+    try expect.failure(error.SslCertTypeUnsupported, Format.parse("P12"));
+    try expect.equal(Format.der, try Format.parse("der"));
+    try expect.failure(error.SslClientCertificateUnreadable, load(gpa, io, .{ .cert = at(arena, base, "both.pem"), .cert_format = .der }, .{ .passphrase = null }));
 }

@@ -13,6 +13,7 @@
 //! letters git prints for them.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -220,18 +221,18 @@ fn bothWays(format: signing.Format, init_args: []const []const u8) !void {
     var hex: [hash.max_hex_len]u8 = undefined;
     const mine_hex = mine.hex(&hex);
     try k.repo.exec(io, &.{ "verify-commit", mine_hex });
-    try testing.expectEqual(@as(u8, 'G'), try k.letter(io, mine_hex));
+    try expect.equal(@as(u8, 'G'), try k.letter(io, mine_hex));
     const raw = try k.repo.run(io, &.{ "cat-file", "commit", mine_hex });
     defer gpa.free(raw);
 
     // And this accepts what git signed, with git's letter.
     var theirs = try verifyHere(k, io, "HEAD", false);
     defer theirs.deinit();
-    try testing.expectEqual(try k.letter(io, "HEAD"), theirs.letter());
+    try expect.equal(try k.letter(io, "HEAD"), theirs.letter());
     try testing.expect(theirs.verified(.undefined));
     var own = try verifyHere(k, io, mine_hex, false);
     defer own.deinit();
-    try testing.expectEqual(@as(u8, 'G'), own.letter());
+    try expect.equal(@as(u8, 'G'), own.letter());
 
     // Tags, both ways.
     {
@@ -253,7 +254,7 @@ fn bothWays(format: signing.Format, init_args: []const []const u8) !void {
     try k.repo.exec(io, &.{ "-c", "tag.gpgSign=true", "tag", "-m", "tagged by git", "v-git" });
     var tagged = try verifyHere(k, io, "v-git", true);
     defer tagged.deinit();
-    try testing.expectEqual(@as(u8, 'G'), tagged.letter());
+    try expect.equal(@as(u8, 'G'), tagged.letter());
     try testing.expect(tagged.verified(.undefined));
 
     // A tampered commit is bad to both.
@@ -264,8 +265,8 @@ fn bothWays(format: signing.Format, init_args: []const []const u8) !void {
     defer gpa.free(tampered);
     var bad = try verifyHere(k, io, tampered, false);
     defer bad.deinit();
-    try testing.expectEqual(try k.letter(io, tampered), bad.letter());
-    try testing.expectEqual(@as(u8, 'B'), bad.letter());
+    try expect.equal(try k.letter(io, tampered), bad.letter());
+    try expect.equal(@as(u8, 'B'), bad.letter());
     try testing.expect(!bad.verified(.undefined));
 }
 
@@ -313,11 +314,11 @@ test "export-subst's signature placeholders check the commit as git archive does
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .programs = k.programs() });
-    try testing.expectEqualSlices(u8, theirs, out.written());
+    try expect.equalSlices(u8, theirs, out.written());
     // without the programs, a signed commit's signature cannot be checked
     var none: Io.Writer.Allocating = .init(gpa);
     defer none.deinit();
-    try testing.expectError(error.SignatureNeedsSigner, archive_mod.archive(gpa, io, &none.writer, .{ .repo = &repo, .treeish = head }, .{}));
+    try expect.failure(error.SignatureNeedsSigner, archive_mod.archive(gpa, io, &none.writer, .{ .repo = &repo, .treeish = head }, .{}));
 }
 
 test "openpgp signatures made here verify in git, and git's verify here" {
@@ -344,11 +345,11 @@ test "a key no allowed signer names is untrusted to both, and not verified" {
     try k.repo.writeFile(io, "keys/allowed", allowed);
     var verdict = try verifyHere(k, io, "HEAD", false);
     defer verdict.deinit();
-    try testing.expectEqual(try k.letter(io, "HEAD"), verdict.letter());
-    try testing.expectEqual(@as(u8, 'U'), verdict.letter());
+    try expect.equal(try k.letter(io, "HEAD"), verdict.letter());
+    try expect.equal(@as(u8, 'U'), verdict.letter());
     try testing.expect(!verdict.verified(.undefined));
     k.repo.report_failures = false;
-    try testing.expectError(error.GitFailed, k.repo.exec(io, &.{ "verify-commit", "HEAD" }));
+    try expect.failure(error.GitFailed, k.repo.exec(io, &.{ "verify-commit", "HEAD" }));
 }
 
 test "signing configured with no programs is refused by name, never written unsigned" {
@@ -363,14 +364,14 @@ test "signing configured with no programs is refused by name, never written unsi
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     const empty = hash.Hasher.object(.sha1, "tree", "");
-    try testing.expectError(error.SigningRequiresPrograms, repo.writeCommit(io, .{
+    try expect.failure(error.SigningRequiresPrograms, repo.writeCommit(io, .{
         .tree = empty,
         .author = who,
         .committer = who,
         .message = "m\n",
     }, .{ .diagnostic = &diagnostic }));
     try testing.expectEqualStrings("commit.gpgSign", diagnostic.unsupported_setting);
-    try testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, .{
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, .{
         .target = empty,
         .target_type = .tree,
         .name = "t",
@@ -415,7 +416,7 @@ test "a signing setting git dies on is refused wherever it stands, a good one af
         defer repo.deinit(io);
         var environ: std.process.Environ.Map = .init(gpa);
         defer environ.deinit();
-        try testing.expectError(case.err, signing.Signer.init(gpa, io, repo.configuration(), repo.topDirectory(), .{ .environ = &environ }));
+        try expect.failure(case.err, signing.Signer.init(gpa, io, repo.configuration(), repo.topDirectory(), .{ .environ = &environ }));
     }
     // The last good value decides, a lower-case trust level included.
     var config = try @import("../config/config.zig").Config.parseText(gpa, "[gpg]\n\tformat = x509\n\tformat = ssh\n\tminTrustLevel = marginal\n[gpg \"ssh\"]\n\tprogram = /a/ssh-keygen\n[user]\n\tsigningKey = ~/key\n", .local);
@@ -424,7 +425,7 @@ test "a signing setting git dies on is refused wherever it stands, a good one af
     defer environ.deinit();
     var signer = try signing.Signer.init(gpa, io, &config, Io.Dir.cwd(), .{ .environ = &environ });
     defer signer.deinit();
-    try testing.expectEqual(signing.Format.ssh, signer.format);
+    try expect.equal(signing.Format.ssh, signer.format);
     try testing.expectEqualStrings("/a/ssh-keygen", signer.program);
     // kept as written; an SSH key file's `~` is expanded as it is signed with
     try testing.expectEqualStrings("~/key", signer.signing_key.?);
@@ -440,7 +441,7 @@ test "the commit porcelain signs as commit.gpgSign says" {
     try k.repo.exec(io, &.{ "add", "a.txt" });
     var repo = try k.open(io);
     defer repo.deinit(io);
-    try testing.expectError(error.SigningRequiresPrograms, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{}));
+    try expect.failure(error.SigningRequiresPrograms, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{}));
     _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .signing = .{ .programs = k.programs() } });
     try k.repo.exec(io, &.{ "verify-commit", "HEAD" });
 }
@@ -465,7 +466,7 @@ test "a signing program is one path, spaces and all, as git runs it" {
     try k.repo.exec(io, &.{ "verify-commit", mine.hex(&hex) });
     var theirs = try verifyHere(k, io, "HEAD", false);
     defer theirs.deinit();
-    try testing.expectEqual(@as(u8, 'G'), theirs.letter());
+    try expect.equal(@as(u8, 'G'), theirs.letter());
 
     // git signed, git verified, relic signed and relic verified, each through
     // the wrapper.
@@ -493,7 +494,7 @@ test "a signature verifies through its own format's program, a relative revocati
     try k.config(io, "gpg.format", "openpgp");
     // Relative, as git takes it: not found from here, so not passed.
     try k.config(io, "gpg.ssh.revocationFile", "revoked-keys");
-    try testing.expectEqual(@as(u8, 'G'), try k.letter(io, "HEAD"));
+    try expect.equal(@as(u8, 'G'), try k.letter(io, "HEAD"));
     // A temporary directory named from where this process runs.
     if (builtin.target.os.tag != .windows) {
         const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
@@ -504,7 +505,7 @@ test "a signature verifies through its own format's program, a relative revocati
     }
     var verdict = try verifyHere(k, io, "HEAD", false);
     defer verdict.deinit();
-    try testing.expectEqual(@as(u8, 'G'), verdict.letter());
+    try expect.equal(@as(u8, 'G'), verdict.letter());
     const log = try k.repo.readFile(io, "keys/tools/log");
     defer gpa.free(log);
     // git signed, git verified, and relic verified, each through the wrapper.
@@ -535,27 +536,27 @@ test "history writes leave signing refusals in caller-owned diagnostics" {
         if (comptime std.mem.eql(u8, operation, "commit")) {
             var options: commit_mod.Options = .{ .allow_empty = true };
             options.diagnostic = &diagnostic;
-            try testing.expectError(error.SigningRequiresPrograms, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, options));
+            try expect.failure(error.SigningRequiresPrograms, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, options));
         } else if (comptime std.mem.eql(u8, operation, "merge")) {
             var options: merging.Options = .{ .who = who };
             options.diagnostic = &diagnostic;
-            try testing.expectError(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, try merging.resolve(gpa, io, &repo, "topic"), options));
+            try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, try merging.resolve(gpa, io, &repo, "topic"), options));
         } else if (comptime std.mem.eql(u8, operation, "conclude")) {
             var outcome = try merging.start(gpa, io, &repo, try merging.resolve(gpa, io, &repo, "topic"), .{ .who = who, .commit = false });
             defer outcome.deinit();
             var options: merging.ConcludeOptions = .{ .who = who };
             options.diagnostic = &diagnostic;
-            try testing.expectError(error.SigningRequiresPrograms, merging.conclude(gpa, io, &repo, options));
+            try expect.failure(error.SigningRequiresPrograms, merging.conclude(gpa, io, &repo, options));
         } else if (comptime std.mem.eql(u8, operation, "pick")) {
             const target = try merging.resolve(gpa, io, &repo, "topic");
             var options: sequencer.Options = .{ .who = who };
             options.diagnostic = &diagnostic;
-            try testing.expectError(error.SigningRequiresPrograms, sequencer.pick(gpa, io, &repo, &.{target.oid}, options));
+            try expect.failure(error.SigningRequiresPrograms, sequencer.pick(gpa, io, &repo, &.{target.oid}, options));
         } else {
             const target = try merging.resolve(gpa, io, &repo, "main");
             var options: rebase.Options = .{ .who = who, .force = true };
             options.diagnostic = &diagnostic;
-            try testing.expectError(error.SigningRequiresPrograms, rebase.start(gpa, io, &repo, target.oid, options));
+            try expect.failure(error.SigningRequiresPrograms, rebase.start(gpa, io, &repo, target.oid, options));
         }
         try testing.expectEqualStrings("commit.gpgSign", diagnostic.unsupported_setting);
     }
@@ -588,7 +589,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
             try repo.editConfig(io, &.{.{ .name = "gpg.program", .value = executable }}, .{});
             const tree = hash.Hasher.object(.sha1, "tree", "");
             if (comptime std.mem.eql(u8, target, "commit")) {
-                try testing.expectError(error.SigningFailed, repo.writeCommit(io, .{
+                try expect.failure(error.SigningFailed, repo.writeCommit(io, .{
                     .tree = tree,
                     .author = who,
                     .committer = who,
@@ -596,7 +597,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
                     .signing = .{ .sign = .always, .programs = programs },
                 }, .{ .diagnostic = &diagnostic }));
             } else {
-                try testing.expectError(error.SigningFailed, repo.writeTag(io, .{
+                try expect.failure(error.SigningFailed, repo.writeTag(io, .{
                     .target = tree,
                     .target_type = .tree,
                     .name = "t",
@@ -612,7 +613,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
         // An unrelated failed open clears the previous signer output.
         var not_repo = testing.tmpDir(.{});
         defer not_repo.cleanup();
-        try testing.expectError(error.NotARepository, Repository.open(gpa, io, not_repo.dir, .{ .discover = false, .diagnostic = &diagnostic }));
+        try expect.failure(error.NotARepository, Repository.open(gpa, io, not_repo.dir, .{ .discover = false, .diagnostic = &diagnostic }));
         try testing.expectEqualStrings("", Output.stderr(&diagnostic));
         try tmp.dir.deleteTree(io, ".git");
     }
@@ -629,7 +630,7 @@ test "a history refusal before writing clears an earlier diagnostic" {
         try repo.editConfig(io, &.{.{ .name = "commit.gpgSign", .value = "true" }}, .{});
         var diagnostic = repo_mod.Diagnostic.init(gpa);
         defer diagnostic.deinit();
-        try testing.expectError(error.SigningRequiresPrograms, repo.writeCommit(io, .{
+        try expect.failure(error.SigningRequiresPrograms, repo.writeCommit(io, .{
             .tree = hash.Hasher.object(.sha1, "tree", ""),
             .author = who,
             .committer = who,
@@ -637,17 +638,17 @@ test "a history refusal before writing clears an earlier diagnostic" {
         }, .{ .diagnostic = &diagnostic }));
         diagnostic.signing_stderr = try gpa.dupe(u8, "earlier signer failure");
         if (comptime std.mem.eql(u8, operation, "commit")) {
-            try testing.expectError(error.NothingToCommit, commit_mod.commit(io, &repo, .{
+            try expect.failure(error.NothingToCommit, commit_mod.commit(io, &repo, .{
                 .author = who,
                 .committer = who,
                 .message = "m",
             }, .{ .diagnostic = &diagnostic }));
         } else if (comptime std.mem.eql(u8, operation, "merge")) {
-            try testing.expectError(error.NoMergeInProgress, merging.conclude(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
+            try expect.failure(error.NoMergeInProgress, merging.conclude(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
         } else if (comptime std.mem.eql(u8, operation, "sequencer")) {
-            try testing.expectError(error.NoSequencerInProgress, sequencer.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
+            try expect.failure(error.NoSequencerInProgress, sequencer.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
         } else {
-            try testing.expectError(error.NoRebaseInProgress, rebase.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
+            try expect.failure(error.NoRebaseInProgress, rebase.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic }));
         }
         try testing.expectEqualStrings("", diagnostic.unsupported_setting);
         try testing.expectEqualStrings("", diagnostic.signing_stderr);

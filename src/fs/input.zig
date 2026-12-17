@@ -5,6 +5,7 @@
 //! bytes these hand back parses them as the input they are.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -182,7 +183,7 @@ test "a sized read gives the whole file whatever the size said" {
     defer gpa.free(empty);
     try std.testing.expectEqualStrings("twelve bytes", empty);
 
-    try std.testing.expectError(error.StreamTooLong, readFileSized(gpa, io, dir, "f", .{ .size = 12, .max_bytes = 4 }));
+    try expect.failure(error.StreamTooLong, readFileSized(gpa, io, dir, "f", .{ .size = 12, .max_bytes = 4 }));
 }
 
 test "a secret file is read whole into its owner, and refused past its limit as readFileAlloc refuses it" {
@@ -206,9 +207,9 @@ test "a secret file is read whole into its owner, and refused past its limit as 
 
     var empty = (try readSecretFile(gpa, io, dir, "empty", 1 << 20)).?;
     defer empty.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 0), empty.len());
+    try expect.equal(@as(usize, 0), empty.len());
 
-    try std.testing.expectError(error.StreamTooLong, readSecretFile(gpa, io, dir, "f", 4));
+    try expect.failure(error.StreamTooLong, readSecretFile(gpa, io, dir, "f", 4));
     try std.testing.expect(try readSecretFile(gpa, io, dir, "missing", 1 << 20) == null);
     try std.testing.expect(try readSecretFile(gpa, io, dir, "d", 1 << 20) == null);
 }
@@ -260,5 +261,5 @@ test "sized read releases its hint allocation when a grown file exceeds the limi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "grown", .data = "twelve bytes" });
-    try std.testing.expectError(error.StreamTooLong, readFileSized(std.testing.allocator, std.testing.io, tmp.dir, "grown", .{ .size = 1, .max_bytes = 4 }));
+    try expect.failure(error.StreamTooLong, readFileSized(std.testing.allocator, std.testing.io, tmp.dir, "grown", .{ .size = 1, .max_bytes = 4 }));
 }

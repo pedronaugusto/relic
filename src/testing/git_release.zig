@@ -10,6 +10,7 @@
 //! program in `PREFLIGHT_GIT`.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 
@@ -108,10 +109,10 @@ test "the job's git is PREFLIGHT_GIT's path, else git, and a hosted job runs it 
     try std.testing.expectEqualStrings("git", programNamed(null));
     try std.testing.expectEqualStrings("git", programNamed(""));
     try std.testing.expectEqualStrings("/tools/git/bin/git", programNamed("/tools/git/bin/git"));
-    try std.testing.expectEqual(Hosted.release, hostedGit(""));
-    try std.testing.expectEqual(Hosted.release, hostedGit("anything"));
-    try std.testing.expectEqual(Hosted.release, hostedGit("old"));
-    try std.testing.expectEqual(Hosted.master, hostedGit("master"));
+    try expect.equal(Hosted.release, hostedGit(""));
+    try expect.equal(Hosted.release, hostedGit("anything"));
+    try expect.equal(Hosted.release, hostedGit("old"));
+    try expect.equal(Hosted.master, hostedGit("master"));
 }
 
 test "a release is read from what every build of git prints" {
@@ -125,7 +126,7 @@ test "a release is read from what every build of git prints" {
     };
     for (cases) |case| {
         const found = parse(case[0]);
-        try std.testing.expectEqual(case[1] == null, found == null);
+        try expect.equal(case[1] == null, found == null);
         if (case[1]) |expected| try std.testing.expect(expected.eql(found.?));
     }
 }

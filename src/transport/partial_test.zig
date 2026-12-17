@@ -5,6 +5,7 @@
 //! `rev-list --missing=print` finds present and promised.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -226,13 +227,13 @@ test "git's partial clone is checked out by relic, which fetches what it reads f
         const text = try git(gpa, io, lone, &.{ "rev-parse", "HEAD:big.txt" });
         defer gpa.free(text);
         const blob = try Oid.parse(repo.objectFormat(), std.mem.trimEnd(u8, text, "\n"));
-        try testing.expectError(error.ObjectNotFound, repo.objectDatabase().read(io, blob));
+        try expect.failure(error.ObjectNotFound, repo.objectDatabase().read(io, blob));
         var lazy: partial.Lazy = .init(gpa, &repo, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         defer lazy.deinit();
         lazy.install();
         const found = try repo.objectDatabase().read(io, blob);
         gpa.free(found.bytes);
-        try testing.expectEqual(@as(u32, 1), lazy.fetches);
+        try expect.equal(@as(u32, 1), lazy.fetches);
     }
 
     // A checkout fetches its files in one request first, as git's does.
@@ -241,14 +242,14 @@ test "git's partial clone is checked out by relic, which fetches what it reads f
     const head = (try repo.headTree(io)).?;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    try testing.expectError(error.ObjectNotFound, worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = head }, .{ .rules = try repo.worktreeRules() }));
+    try expect.failure(error.ObjectNotFound, worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = head }, .{ .rules = try repo.worktreeRules() }));
     var lazy: partial.Lazy = .init(gpa, &repo, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
     defer lazy.deinit();
     lazy.install();
     try lazy.prefetchTree(io, head);
     _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = head }, .{ .rules = try repo.worktreeRules() });
     try index.write(io, repo.gitDirectory(), "index", .{});
-    try testing.expectEqual(@as(u32, 1), lazy.fetches);
+    try expect.equal(@as(u32, 1), lazy.fetches);
     try expectSame(gpa, io, twins.by_git, twins.by_relic, true);
 }
 
@@ -341,7 +342,7 @@ test "a filter the server does not know is left off with a warning and everythin
         repo.deinit(io);
         // Marked partial and its pack a promisor's, with nothing left out.
         try expectSame(gpa, io, twins.by_git, twins.by_relic, true);
-        try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(@as(usize, 1), warnings.items.items.len);
         try testing.expect(warnings.items.items[0] == .filter_not_supported);
     }
 }
@@ -420,7 +421,7 @@ test "a promised object is fetched from the next promisor remote when one fails,
     gpa.free(set);
     try repo.editConfig(io, &.{.{ .name = "remote.mirror.url", .value = "file:///nowhere/mirror.git" }}, .{});
     const missing = try Oid.parse(repo.objectFormat(), "1111111111111111111111111111111111111111");
-    try testing.expectError(error.PromisorFetchFailed, repo.objectDatabase().read(io, missing));
+    try expect.failure(error.PromisorFetchFailed, repo.objectDatabase().read(io, missing));
 }
 
 test "a lazy fetch writes the filter it registers, and leaves another process's settings and none of memory's" {

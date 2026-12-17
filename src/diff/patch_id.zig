@@ -15,6 +15,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
@@ -302,7 +303,7 @@ test "a file the attributes call binary, or past core.bigFileThreshold, is hashe
         const cherry = try repo.run(io, &.{ "cherry", "main", "topic" });
         defer gpa.free(cherry);
         const git_equal = cherry[0] == '-';
-        try std.testing.expectEqual(kind == .text, git_equal);
+        try expect.equal(kind == .text, git_equal);
         var config = try config_mod.Config.parseText(gpa, if (kind == .big) "[core]\n\tbigFileThreshold = 100\n" else "", .local);
         defer config.deinit();
 
@@ -320,6 +321,6 @@ test "a file the attributes call binary, or past core.bigFileThreshold, is hashe
         defer gpa.free(topic_text);
         const upstream_id = (try ofCommit(gpa, io, &db, try Oid.parse(.sha1, upstream_text), rule)).?;
         const topic_id = (try ofCommit(gpa, io, &db, try Oid.parse(.sha1, topic_text), rule)).?;
-        try std.testing.expectEqual(git_equal, upstream_id.eql(topic_id));
+        try expect.equal(git_equal, upstream_id.eql(topic_id));
     }
 }

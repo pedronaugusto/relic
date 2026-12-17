@@ -10,6 +10,7 @@ const sha1 = @import("sha1.zig");
 const sha1dc = @import("sha1dc.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 
 /// A repository's hash function.
@@ -398,8 +399,8 @@ test "oid parse and format round trip" {
     try std.testing.expectEqualStrings(hex, oid.hex(&buf));
     try std.testing.expect(!oid.isZero());
     try std.testing.expect(Oid.zero(.sha1).isZero());
-    try std.testing.expectError(error.InvalidLength, Oid.parse(.sha256, hex));
-    try std.testing.expectError(error.InvalidCharacter, Oid.parse(.sha1, &@as([40]u8, @splat('z'))));
+    try expect.failure(error.InvalidLength, Oid.parse(.sha256, hex));
+    try expect.failure(error.InvalidCharacter, Oid.parse(.sha1, &@as([40]u8, @splat('z'))));
 }
 
 test "the empty blob has the name git gives it" {
@@ -452,7 +453,7 @@ test "the collision check is a hasher option, and the object header moves the me
     try std.testing.expect(a_name.eql(b_name));
     try std.testing.expect(ha.collisionAttack());
     try std.testing.expect(hb.collisionAttack());
-    try std.testing.expectEqual(Kind.sha1, ha.kind());
+    try expect.equal(Kind.sha1, ha.kind());
 
     // The same two as git objects are two objects. `"blob 320\0"` goes in
     // front, which moves every block of the message, so the pair is no
@@ -472,7 +473,7 @@ test "the collision check is a hasher option, and the object header moves the me
 
     // SHA-256 has no such attack and ignores the option.
     const wide = Hasher.nameObject(.sha256, .{ .detect_collisions = true }, "blob", a);
-    try std.testing.expectEqual(Kind.sha256, wide.oid.kind);
+    try expect.equal(Kind.sha256, wide.oid.kind);
     try std.testing.expect(!wide.collision_attack);
 }
 

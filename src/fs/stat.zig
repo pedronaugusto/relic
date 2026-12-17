@@ -25,6 +25,7 @@
 //! is git's here is how its fields are taken.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const airlock = @import("airlock");
@@ -171,7 +172,7 @@ test "the three fields are reported where the platform has them" {
     try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "x" });
     const found = full(io, tmp.dir, "a").found;
     if (builtin.target.os.tag == .windows) {
-        try std.testing.expectEqual(@as(u32, 0), found.extra.dev);
+        try expect.equal(@as(u32, 0), found.extra.dev);
     } else {
         // A real file on a real filesystem has a device; uid and gid may
         // legitimately be zero when the test runs as root.

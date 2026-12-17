@@ -9,6 +9,7 @@
 //! `command_line`). Within a level the last matching line wins.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const sweep = @import("sweep");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -99,7 +100,7 @@ test "the global levels rank below every directory's, info/exclude above core.ex
     // A base the tree does not hold, or that is a file, adds nothing.
     try addDirectory(&rules, io, wt, "absent");
     try addDirectory(&rules, io, wt, "sub/.gitignore");
-    try std.testing.expectEqual(before, rules.mark());
+    try expect.equal(before, rules.mark());
 }
 
 test "core.ignoreCase folds ASCII letters, and an unreadable file counts as absent" {
@@ -114,7 +115,7 @@ test "core.ignoreCase folds ASCII letters, and an unreadable file counts as abse
     try folding.addText("*.LOG\n", .{ .group = .directory, .source = ".gitignore" });
     try std.testing.expect(folding.match("a.log", .file).excluded);
     try addDirectory(&folding, io, tmp.dir, "sub");
-    try std.testing.expectEqual(1, folding.skipped().len);
+    try expect.equal(1, folding.skipped().len);
     var exact = init(gpa, .{});
     defer exact.deinit();
     try exact.addText("*.LOG\n", .{ .group = .directory, .source = ".gitignore" });

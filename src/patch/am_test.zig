@@ -3,6 +3,7 @@
 //! session either tool stopped is finished by the other.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -200,7 +201,7 @@ test "a mailbox git format-patch wrote becomes the commits git am makes" {
             var p = try Pair.init(gpa, io, format);
             defer p.deinit();
             try setupPair(&p, io);
-            try std.testing.expectEqual(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
+            try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
             try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer })) == null);
             try expectSame(gpa, io, &p);
         }
@@ -221,7 +222,7 @@ test "a malformed am.keepcr, am.threeway, am.messageid or mailinfo.scissors is r
             std.debug.print("git am took {s} = maybe\n", .{key});
             return err;
         };
-        std.testing.expectError(error.NotABoolean, oursAm(gpa, io, &p, mbox, .{ .committer = committer })) catch |err| {
+        expect.failure(error.NotABoolean, oursAm(gpa, io, &p, mbox, .{ .committer = committer })) catch |err| {
             std.debug.print("{s} = maybe\n", .{key});
             return err;
         };
@@ -246,7 +247,7 @@ test "keep, keep-non-patch, sign-off and message ids shape the commits as git's 
                 var p = try Pair.init(gpa, io, format);
                 defer p.deinit();
                 try setupPair(&p, io);
-                try std.testing.expectEqual(@as(u8, 0), try gitAm(gpa, io, &p, v.args, mbox));
+                try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, v.args, mbox));
                 try std.testing.expect((try oursAm(gpa, io, &p, mbox, v.options)) == null);
                 expectSame(gpa, io, &p) catch |err| {
                     std.debug.print("git am {any}\n", .{v.args});
@@ -273,8 +274,8 @@ test "a patch that does not apply stops both at the same mail with the same stat
                 try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
                 try std.testing.expect(try gitAm(gpa, io, &p, &.{}, mbox) != 0);
                 const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer })).?;
-                try std.testing.expectEqual(@as(usize, 3), stop.number);
-                try std.testing.expectEqual(am.StopReason.does_not_apply, stop.reason);
+                try expect.equal(@as(usize, 3), stop.number);
+                try expect.equal(am.StopReason.does_not_apply, stop.reason);
                 try expectSame(gpa, io, &p);
 
                 // resolve by hand, the same way on both sides
@@ -358,7 +359,7 @@ test "a session git am started with -p in any of git's spellings is finished by 
         var git_side = try Repository.open(gpa, io, p.git.dir, .{});
         defer git_side.deinit(io);
         if (!spelling.ok) {
-            try std.testing.expectError(error.UnsupportedApplyOption, am.proceed(gpa, io, &git_side, .{ .committer = committer }));
+            try expect.failure(error.UnsupportedApplyOption, am.proceed(gpa, io, &git_side, .{ .committer = committer }));
             continue;
         }
         var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer });
@@ -390,7 +391,7 @@ test "a session whose next or last is no count git wrote is refused, where it ra
         try p.write(io, ".git/rebase-apply/last", state.last);
         var git_side = try Repository.open(gpa, io, p.git.dir, .{});
         defer git_side.deinit(io);
-        try std.testing.expectError(error.MalformedState, am.skip(gpa, io, &git_side, .{ .committer = committer }));
+        try expect.failure(error.MalformedState, am.skip(gpa, io, &git_side, .{ .committer = committer }));
     }
 }
 
@@ -409,7 +410,7 @@ test "the three-way fallback leaves git's conflict, and skip and abort put thing
                 try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
                 try std.testing.expect(try gitAm(gpa, io, &p, &.{"--3way"}, mbox) != 0);
                 const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true })).?;
-                try std.testing.expectEqual(am.StopReason.conflicts, stop.reason);
+                try expect.equal(am.StopReason.conflicts, stop.reason);
                 try expectSame(gpa, io, &p);
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
@@ -444,7 +445,7 @@ test "the three-way fallback reads the patch under --directory as the apply did,
             try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
             try std.testing.expect(try gitAm(gpa, io, &p, &.{ "--3way", "--directory=sub" }, mbox) != 0);
             const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .apply = .{ .directory = "sub" } })).?;
-            try std.testing.expectEqual(am.StopReason.conflicts, stop.reason);
+            try expect.equal(am.StopReason.conflicts, stop.reason);
             try expectSame(gpa, io, &p);
             try p.git.exec(io, &.{ "am", "--abort" });
             {
@@ -460,8 +461,8 @@ test "the three-way fallback reads the patch under --directory as the apply did,
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
                 if (std.mem.eql(u8, how, "--abort")) try am.abort(gpa, io, &ours, committer) else try am.quit(io, &ours);
-                try std.testing.expectError(error.FileNotFound, p.ours.dir.statFile(io, ".git/rebase-apply", .{}));
-                try std.testing.expectError(error.NoAmInProgress, am.quit(io, &ours));
+                try expect.failure(error.FileNotFound, p.ours.dir.statFile(io, ".git/rebase-apply", .{}));
+                try expect.failure(error.NoAmInProgress, am.quit(io, &ours));
             }
         }
     }.inFormat);
@@ -514,7 +515,7 @@ test "mails in quoted-printable, base64, Latin-1, flowed and multipart text, wit
                     std.debug.print("mail {d}: {s} (git am exit {d})\n", .{ i, @errorName(err), code });
                     return err;
                 };
-                std.testing.expectEqual(code == 0, stop == null) catch |err| {
+                expect.equal(code == 0, stop == null) catch |err| {
                     std.debug.print("mail {d}: git am exit {d}\n", .{ i, code });
                     return err;
                 };

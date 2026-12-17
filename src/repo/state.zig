@@ -5,6 +5,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -138,7 +139,7 @@ test "an author script reads as git's read_author_script reads it, and is refuse
         "GIT_AUTHOR_NAME='A'\nGIT_AUTHOR_EMAIL='a@b'\nGIT_AUTHOR_DATE='@1 +0000'\n\n",
         "GIT_AUTHOR_NAME=A\nGIT_AUTHOR_EMAIL='a@b'\nGIT_AUTHOR_DATE='@1 +0000'\n",
         "GIT_AUTHOR_NAME='A' \nGIT_AUTHOR_EMAIL='a@b'\nGIT_AUTHOR_DATE='@1 +0000'\n",
-    }) |bad| try std.testing.expectError(error.MalformedState, AuthorScript.parse(a, bad));
+    }) |bad| try expect.failure(error.MalformedState, AuthorScript.parse(a, bad));
 }
 
 test "fuzz: any bytes are an author script or a named error" {

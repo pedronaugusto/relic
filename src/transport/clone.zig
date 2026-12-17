@@ -23,6 +23,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const gitdate = @import("../text.zig").date;
 const httpsettings_mod = @import("../wire.zig").http_settings;
 const io_mod = @import("../testing/io.zig");
@@ -1689,7 +1690,7 @@ test "a local clone writes its pack on the tasks pack.threads asks for, as git's
     var serial_tasks: io_mod.Tasks = .init(io, .{});
     var serial = try clone(gpa, serial_tasks.io(), source_path, serial_target.dir.borrow().*, .{ .means = .none, .who = test_who, .checkout = false, .user_config = .{ .pairs = &.{.{ .name = "pack.threads", .value = "1" }} } });
     defer serial.deinit(io);
-    try serial_tasks.state.expect(0, 0);
+    try serial_tasks.state.expectSettled(0, 0);
     var serial_packs = try serial.gitDirectory().openDir(io, "objects/pack", .{ .iterate = true });
     defer serial_packs.close(io);
     const serial_name = try PackFile.only(gpa, io, serial_packs);
@@ -1719,7 +1720,7 @@ test "a local clone writes its pack on the tasks pack.threads asks for, as git's
             // then deflation on all tasks, each including the caller.
             const readers: usize = @min(case.workers, 6);
             const spawned = if (case.workers == 1) 0 else 2 * (readers - 1) + case.workers - 1;
-            try tasks.state.expect(spawned, 0);
+            try tasks.state.expectSettled(spawned, 0);
             var packs = try repo.gitDirectory().openDir(io, "objects/pack", .{ .iterate = true });
             defer packs.close(io);
             const name = try PackFile.only(gpa, io, packs);
@@ -1727,7 +1728,7 @@ test "a local clone writes its pack on the tasks pack.threads asks for, as git's
             try testing.expectEqualStrings(serial_name, name);
             const bytes = try packs.readFileAlloc(io, name, gpa, .unlimited);
             defer gpa.free(bytes);
-            try testing.expectEqualSlices(u8, serial_bytes, bytes);
+            try expect.equalSlices(u8, serial_bytes, bytes);
         }
     }
 }
@@ -1820,10 +1821,10 @@ test "a destination that is not empty and a filter git does not have are refused
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "occupied", .data = "x" });
-    try testing.expectError(error.DestinationNotEmpty, clone(gpa, io, "/nowhere", tmp.dir, .{ .means = .none, .who = test_who }));
+    try expect.failure(error.DestinationNotEmpty, clone(gpa, io, "/nowhere", tmp.dir, .{ .means = .none, .who = test_who }));
     var empty = testing.tmpDir(.{ .iterate = true });
     defer empty.cleanup();
-    try testing.expectError(error.InvalidFilter, clone(gpa, io, "/nowhere", empty.dir, .{ .means = .none, .who = test_who, .filter = "blob:some" }));
+    try expect.failure(error.InvalidFilter, clone(gpa, io, "/nowhere", empty.dir, .{ .means = .none, .who = test_who, .filter = "blob:some" }));
 }
 
 test "clone.defaultRemoteName names the remote unless the clone does, and clone.rejectShallow refuses a shallow source, as git's clone reads them" {
@@ -1916,7 +1917,7 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
             error.GitFailed => false,
             else => return err,
         };
-        try testing.expectEqual(!case.refused, by_git_ok);
+        try expect.equal(!case.refused, by_git_ok);
 
         const text = try gpa.print("[core]\nsshCommand = {s}\n[protocol]\nversion = {s}\n[clone]\nrejectShallow = true\n", .{ fake, case.version });
         defer gpa.free(text);
@@ -1930,7 +1931,7 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
             .reject_shallow = case.reject,
         });
         if (case.refused) {
-            try testing.expectError(error.ShallowSourceRefused, made);
+            try expect.failure(error.ShallowSourceRefused, made);
             continue;
         }
         var repo = try made;
@@ -2018,7 +2019,7 @@ test "a clone copies its template and reads the template's configuration, as git
             }
             defer for (said) |o| gpa.free(o);
             try testing.expectEqualStrings(said[0], said[1]);
-            if (Io.File.Permissions.has_executable_bit) try testing.expectEqual(mode[0], mode[1]);
+            if (Io.File.Permissions.has_executable_bit) try expect.equal(mode[0], mode[1]);
         }
         const settings = [_][]const u8{ "config", "--local", "--get-regexp", "^(clone|url|core\\.logallrefupdates)" };
         const theirs = try gitOrEmpty(gpa, io, &env, by_git.dir.borrow().*, &settings);
@@ -2089,10 +2090,10 @@ test "a clone runs post-checkout from its template after the checkout, as git cl
             .hook_failure = &failure,
         });
         if (case.status != 0) {
-            try testing.expectError(error.GitFailed, by_git_out);
-            try testing.expectError(error.HookRejected, cloned);
+            try expect.failure(error.GitFailed, by_git_out);
+            try expect.failure(error.HookRejected, cloned);
             try testing.expectEqualStrings("post-checkout", failure.event());
-            try testing.expectEqual(@as(?u32, case.status), failure.status());
+            try expect.equal(@as(?u32, case.status), failure.status());
         } else {
             gpa.free(try by_git_out);
             var repo = try cloned;
@@ -2110,7 +2111,7 @@ test "a clone runs post-checkout from its template after the checkout, as git cl
         defer for (said) |o| gpa.free(o);
         if (case.hooks) {
             try testing.expectEqualStrings(said[0], said[1]);
-            try testing.expectEqual(case.bare, std.mem.eql(u8, said[1], "(none)"));
+            try expect.equal(case.bare, std.mem.eql(u8, said[1], "(none)"));
             // The clone, kept whether the hook failed or not.
             try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
         } else {
@@ -2272,7 +2273,7 @@ test "submodules cloned and fetched from a remote are what git submodule update 
         defer repo.deinit(io);
         _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .who = test_who });
     }
-    try testing.expectEqual(@as(u32, 2), t.take(io).clones);
+    try expect.equal(@as(u32, 2), t.take(io).clones);
     try expectSameSubmodules(gpa, io, by_git, by_relic);
 
     // New commits below: `inner` moves on, once on its branch and once to a
@@ -2333,18 +2334,18 @@ test "a submodule URL naming a repository on this machine is refused unless prot
     var env = try testremote.environ(gpa);
     defer env.deinit();
     try env.put("GIT_PROTOCOL_FROM_USER", "0");
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, scratch.dir, &env, &.{ "-c", "protocol.file.allow=user", "clone", "-q", source_path, "by-git" }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, scratch.dir, &env, &.{ "-c", "protocol.file.allow=user", "clone", "-q", source_path, "by-git" }, "", false));
 
     try scratch.dir.createDirPath(io, "refused");
     var refused_dir = try scratch.dir.openDir(io, "refused", .{ .iterate = true });
     defer refused_dir.close(io);
     var refused: SubmoduleTransport = .init(.{ .means = .none, .who = test_who });
     defer refused.deinit();
-    try testing.expectError(error.TransportFailed, refused.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(refused_dir) }));
+    try expect.failure(error.TransportFailed, refused.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(refused_dir) }));
     var kept = refused.take(io);
     defer kept.auth_failure.deinit();
-    try testing.expectEqual(@as(?SubmoduleTransport.Error, error.TransportNotAllowed), kept.failure);
-    try testing.expectEqual(@as(u32, 0), kept.clones);
+    try expect.equal(@as(?SubmoduleTransport.Error, error.TransportNotAllowed), kept.failure);
+    try expect.equal(@as(u32, 0), kept.clones);
 
     var config = try config_mod.Config.parseText(gpa, "[protocol \"file\"]\n\tallow = always\n", .global);
     defer config.deinit();
@@ -2354,7 +2355,7 @@ test "a submodule URL naming a repository on this machine is refused unless prot
     var allowed: SubmoduleTransport = .init(.{ .means = .none, .who = test_who, .config = &config });
     defer allowed.deinit();
     try allowed.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(allowed_dir) });
-    try testing.expectEqual(@as(u32, 1), allowed.take(io).clones);
+    try expect.equal(@as(u32, 1), allowed.take(io).clones);
 }
 
 test "a clone borrows from --reference and --reference-if-able as git's does, and --dissociate copies the borrowed objects in" {
@@ -2435,8 +2436,8 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         defer warnings.deinit();
         const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .warnings = &warnings });
         if (case.refused) |err| {
-            try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false));
-            try testing.expectError(err, made);
+            try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false));
+            try expect.failure(err, made);
             continue;
         }
         const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv.items);
@@ -2458,8 +2459,8 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         try testing.expectEqualStrings(alternates_theirs, alternates_ours);
         const theirs = try objectsHeld(gpa, io, &env, by_git.dir.borrow().*);
         const ours = try objectsHeld(gpa, io, &env, by_relic.dir.borrow().*);
-        try testing.expectEqual(.{ number, theirs }, .{ number, ours });
-        if (case.references.len > 1) try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+        try expect.equal(.{ number, theirs }, .{ number, ours });
+        if (case.references.len > 1) try expect.equal(@as(usize, 1), warnings.items.items.len);
     }
 }
 

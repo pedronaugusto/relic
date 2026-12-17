@@ -17,6 +17,7 @@
 const ErrorNamespace = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const airlock = @import("airlock");
@@ -150,20 +151,20 @@ test "a scan describes every entry as a stat of its name does" {
         var seen: usize = 0;
         while (try scan.next()) |item| {
             const want = (try fs.statAt(io, dir, item.name)).?;
-            try std.testing.expectEqual(want.kind, item.entry.kind);
-            try std.testing.expectEqual(want.executable, item.entry.executable);
-            try std.testing.expectEqual(want.stat.mtime_sec, item.entry.stat.mtime_sec);
-            try std.testing.expectEqual(want.stat.mtime_nsec, item.entry.stat.mtime_nsec);
-            try std.testing.expectEqual(want.stat.ctime_sec, item.entry.stat.ctime_sec);
-            try std.testing.expectEqual(want.stat.ctime_nsec, item.entry.stat.ctime_nsec);
-            try std.testing.expectEqual(want.stat.ino, item.entry.stat.ino);
-            try std.testing.expectEqual(want.stat.dev, item.entry.stat.dev);
-            try std.testing.expectEqual(want.stat.uid, item.entry.stat.uid);
-            try std.testing.expectEqual(want.stat.gid, item.entry.stat.gid);
-            if (want.kind != .directory) try std.testing.expectEqual(want.stat.size, item.entry.stat.size);
+            try expect.equal(want.kind, item.entry.kind);
+            try expect.equal(want.executable, item.entry.executable);
+            try expect.equal(want.stat.mtime_sec, item.entry.stat.mtime_sec);
+            try expect.equal(want.stat.mtime_nsec, item.entry.stat.mtime_nsec);
+            try expect.equal(want.stat.ctime_sec, item.entry.stat.ctime_sec);
+            try expect.equal(want.stat.ctime_nsec, item.entry.stat.ctime_nsec);
+            try expect.equal(want.stat.ino, item.entry.stat.ino);
+            try expect.equal(want.stat.dev, item.entry.stat.dev);
+            try expect.equal(want.stat.uid, item.entry.stat.uid);
+            try expect.equal(want.stat.gid, item.entry.stat.gid);
+            if (want.kind != .directory) try expect.equal(want.stat.size, item.entry.stat.size);
             seen += 1;
         }
-        try std.testing.expectEqual(@as(usize, if (has_link) 6 else 5), seen);
+        try expect.equal(@as(usize, if (has_link) 6 else 5), seen);
         if (plain) try std.testing.expect(!scan.isBulk());
     }
 }
@@ -192,8 +193,8 @@ test "both arms give a decomposed name composed when asked, and as spelled when 
             const item = (try scan.next()) orelse return error.TestUnexpectedResult;
             // the composition is what was asked for; the stat is the file's
             try std.testing.expectEqualStrings(if (precompose) "caf\u{e9}" else "cafe\u{301}", item.name);
-            try std.testing.expectEqual(@as(u32, 1), item.entry.stat.size);
-            try std.testing.expectEqual(null, try scan.next());
+            try expect.equal(@as(u32, 1), item.entry.stat.size);
+            try expect.equal(null, try scan.next());
         }
     }
 }

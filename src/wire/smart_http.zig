@@ -52,6 +52,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1755,14 +1756,14 @@ test "an https proxy is checked against http.proxySSLCAInfo, or the system's, wh
         }
         const configured = try h.configure(url);
         const proxy = configured.client.proxy.fixed;
-        try testing.expectEqual(uplink.Proxy.Kind.https, proxy.kind);
+        try expect.equal(uplink.Proxy.Kind.https, proxy.kind);
         // `http.sslVerify` is the server's alone.
-        try testing.expectEqual(uplink.tls.ClientOptions.Verify.none, configured.client.tls.verify);
+        try expect.equal(uplink.tls.ClientOptions.Verify.none, configured.client.tls.verify);
         switch (proxy.tls.trust) {
-            .own => |own| try testing.expectEqual(with_files, own != null),
+            .own => |own| try expect.equal(with_files, own != null),
             .as_target => return error.TestUnexpectedResult,
         }
-        try testing.expectEqual(with_files, proxy.tls.client_auth != null);
+        try expect.equal(with_files, proxy.tls.client_auth != null);
     }
 }
 

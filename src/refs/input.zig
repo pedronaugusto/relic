@@ -4,6 +4,7 @@
 //! happen here and nowhere else in the ref store; what reads the bytes they hand back parses
 //! them as the format they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -83,6 +84,6 @@ test "each read is the file's bytes, no more than its limit takes" {
     defer gpa.free(read);
     try std.testing.expectEqualStrings(bytes, read);
     var head: [4]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 4), try table(io, .of(opened_file), &head, 5));
+    try expect.equal(@as(usize, 4), try table(io, .of(opened_file), &head, 5));
     try std.testing.expectEqualStrings("refs", &head);
 }

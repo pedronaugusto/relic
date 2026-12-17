@@ -17,6 +17,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const percent = @import("../text.zig").percent;
@@ -271,15 +272,15 @@ test "a filter is read, and refused, where git's own reading reads and refuses i
             error.InvalidFilter => false,
             else => return err,
         };
-        testing.expectEqual(theirs, ours) catch |err| {
+        expect.equal(theirs, ours) catch |err| {
             std.debug.print("{s}: git {s}, relic {s}\n", .{ text, if (theirs) "reads it" else "refuses it", if (ours) "reads it" else "refuses it" });
             return err;
         };
     }
     try testing.expectEqualStrings("blob:limit=1024", try sendForm(arena, "blob:limit=1k"));
     try testing.expectEqualStrings("combine:blob:limit=1k+tree:1", try sendForm(arena, "combine:blob:limit=1k+tree:1"));
-    try testing.expectEqual(@as(u64, 16), (try parse(arena, "tree:0x10")).tree_depth);
-    try testing.expectEqual(@as(u64, 8), (try parse(arena, "tree:010")).tree_depth);
+    try expect.equal(@as(u64, 16), (try parse(arena, "tree:0x10")).tree_depth);
+    try expect.equal(@as(u64, 8), (try parse(arena, "tree:010")).tree_depth);
 }
 
 test "fuzz: any filter is read or refused by name" {

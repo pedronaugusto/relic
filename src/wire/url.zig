@@ -11,6 +11,7 @@
 
 const Self = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const decimal = @import("../text.zig").decimal;
 const percent = @import("../text.zig").percent;
@@ -505,20 +506,20 @@ const testing = std.testing;
 test "each shape of URL is read as git reads it" {
     {
         const url = try Url.parse("ssh://ada@example.com:2222/srv/repo.git");
-        try testing.expectEqual(Scheme.ssh, url.scheme);
+        try expect.equal(Scheme.ssh, url.scheme);
         try testing.expectEqualStrings("ada", url.user.?);
         try testing.expectEqualStrings("example.com", url.host);
-        try testing.expectEqual(@as(?u16, 2222), url.port);
+        try expect.equal(@as(?u16, 2222), url.port);
         try testing.expectEqualStrings("/srv/repo.git", url.path);
     }
     {
         const url = try Url.parse("git+ssh://example.com/~ada/repo");
-        try testing.expectEqual(Scheme.ssh, url.scheme);
+        try expect.equal(Scheme.ssh, url.scheme);
         try testing.expectEqualStrings("~ada/repo", url.path);
     }
     {
         const url = try Url.parse("ada@example.com:work/repo.git");
-        try testing.expectEqual(Scheme.ssh, url.scheme);
+        try expect.equal(Scheme.ssh, url.scheme);
         try testing.expectEqualStrings("ada", url.user.?);
         try testing.expectEqualStrings("example.com", url.host);
         try testing.expectEqualStrings("work/repo.git", url.path);
@@ -526,51 +527,51 @@ test "each shape of URL is read as git reads it" {
     {
         const url = try Url.parse("[example.com:2200]:repo");
         try testing.expectEqualStrings("example.com", url.host);
-        try testing.expectEqual(@as(?u16, 2200), url.port);
+        try expect.equal(@as(?u16, 2200), url.port);
         try testing.expectEqualStrings("repo", url.path);
     }
     {
         const url = try Url.parse("https://ada:secret@example.com/org/repo.git");
-        try testing.expectEqual(Scheme.https, url.scheme);
+        try expect.equal(Scheme.https, url.scheme);
         try testing.expectEqualStrings("secret", url.password.?);
         try testing.expectEqualStrings("/org/repo.git", url.path);
     }
     {
         const url = try Url.parse("http://[::1]:8080/repo");
         try testing.expectEqualStrings("::1", url.host);
-        try testing.expectEqual(@as(?u16, 8080), url.port);
+        try expect.equal(@as(?u16, 8080), url.port);
     }
-    try testing.expectEqual(Scheme.local, (try Url.parse("../other/repo")).scheme);
-    try testing.expectEqual(Scheme.local, (try Url.parse("/srv/a:b")).scheme);
-    try testing.expectEqual(if (builtin.target.os.tag == .windows) Scheme.local else Scheme.ssh, (try Url.parse("C:\\repos\\x")).scheme);
+    try expect.equal(Scheme.local, (try Url.parse("../other/repo")).scheme);
+    try expect.equal(Scheme.local, (try Url.parse("/srv/a:b")).scheme);
+    try expect.equal(if (builtin.target.os.tag == .windows) Scheme.local else Scheme.ssh, (try Url.parse("C:\\repos\\x")).scheme);
     {
         const url = try Url.parse("file:///srv/repo.git");
-        try testing.expectEqual(Scheme.file, url.scheme);
+        try expect.equal(Scheme.file, url.scheme);
         try testing.expectEqualStrings("/srv/repo.git", url.path);
     }
     if (builtin.target.os.tag == .windows) {
         const url = try Url.parse("file://C:\\srv/repo.git");
-        try testing.expectEqual(Scheme.file, url.scheme);
+        try expect.equal(Scheme.file, url.scheme);
         try testing.expectEqualStrings("C:\\srv/repo.git", url.path);
     }
 }
 
 test "a transport relic does not have is refused by name" {
-    try testing.expectError(error.UnsupportedTransport, Url.parse("rsync://example.com/repo"));
-    try testing.expectError(error.UnsupportedTransport, Url.parse("ext::ssh -i key host %S repo"));
-    try testing.expectError(error.UnsupportedTransport, Url.parse("rsync:host"));
-    try testing.expectError(error.UnsupportedTransport, Url.parse("SSH://example.com/repo"));
-    try testing.expectError(error.MalformedUrl, Url.parse("https:///repo"));
-    try testing.expectError(error.MalformedUrl, Url.parse("https://host:port/repo"));
-    try testing.expectError(error.MalformedUrl, Url.parse("ssh://host"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("rsync://example.com/repo"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("ext::ssh -i key host %S repo"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("rsync:host"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("SSH://example.com/repo"));
+    try expect.failure(error.MalformedUrl, Url.parse("https:///repo"));
+    try expect.failure(error.MalformedUrl, Url.parse("https://host:port/repo"));
+    try expect.failure(error.MalformedUrl, Url.parse("ssh://host"));
 }
 
 test "an ssh port is what strtol reads, and anything else stays in the host" {
     // git's get_host_and_port: ssh is handed `example.com:port` as the host.
     const named = try Url.parse("ssh://example.com:port/repo");
     try testing.expectEqualStrings("example.com:port", named.host);
-    try testing.expectEqual(@as(?u16, null), named.port);
-    try testing.expectEqual(@as(?u16, 22), (try Url.parse("ssh://host:+22/repo")).port);
+    try expect.equal(@as(?u16, null), named.port);
+    try expect.equal(@as(?u16, 22), (try Url.parse("ssh://host:+22/repo")).port);
     try testing.expectEqualStrings("host:65536", (try Url.parse("ssh://host:65536/repo")).host);
     // A colon at the end is dropped; an empty scp path is git's too.
     try testing.expectEqualStrings("host", (try Url.parse("ssh://host:/repo")).host);
@@ -644,7 +645,7 @@ test "relative urls resolve exactly as git's own table says" {
             return err;
         };
     }
-    try testing.expectError(error.CannotStripComponent, relative(gpa, "./foo", "../../x", null));
+    try expect.failure(error.CannotStripComponent, relative(gpa, "./foo", "../../x", null));
     // A bundle list's entry with no `./` resolves as one with it: below the
     // base, which only `../` climbs out of.
     const bare = try relative(gpa, "https://h/list", "b.bundle", null);
@@ -666,7 +667,7 @@ fn fuzzParse(_: void, case: *shakedown.Case) anyerror!void {
     // Resolved against a remote, any bytes are a url or more `../` than it has.
     if (relative(testing.allocator, "https://example.com/a/b", input, "../")) |resolved| {
         testing.allocator.free(resolved);
-    } else |err| try testing.expectEqual(error.CannotStripComponent, err);
+    } else |err| try expect.equal(error.CannotStripComponent, err);
     // Text that is no url is refused, by one of the two names.
     const url = Url.parse(input) catch |err| return testing.expect(err == error.UnsupportedTransport or err == error.MalformedUrl);
     // Every part is a view of the input.
@@ -702,25 +703,25 @@ test "bracketed remote identities follow git t5601 clone URLs" {
     };
     for (cases) |case| {
         const parsed = try Url.parse(case.text);
-        try testing.expectEqual(Scheme.ssh, parsed.scheme);
+        try expect.equal(Scheme.ssh, parsed.scheme);
         if (case.user) |user| try testing.expectEqualStrings(user, parsed.user.?) else try testing.expect(parsed.user == null);
         try testing.expectEqualStrings(case.host, parsed.host);
-        try testing.expectEqual(case.port, parsed.port);
+        try expect.equal(case.port, parsed.port);
         try testing.expectEqualStrings(case.path, parsed.path);
     }
     for ([_][]const u8{ "foo/bar:baz", "[foo]bar/baz:qux", "[foo/bar]:baz", "./ext::repo" }) |path| {
         const parsed = try Url.parse(path);
-        try testing.expectEqual(Scheme.local, parsed.scheme);
+        try expect.equal(Scheme.local, parsed.scheme);
         try testing.expectEqualStrings(path, parsed.path);
     }
-    try testing.expectError(error.UnsupportedTransport, Url.parse("ext::ssh host repo"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("ext::ssh host repo"));
     // Double colons in the address do not make its host a helper.
     try testing.expectEqualStrings("a::b", (try Url.parse("host:a::b")).path);
 }
 
 test "file and local URL identities follow git path and scheme boundaries" {
     const remote_file = try Url.parse("file://server/share/repo.git");
-    try testing.expectEqual(Scheme.file, remote_file.scheme);
+    try expect.equal(Scheme.file, remote_file.scheme);
     try testing.expectEqualStrings(if (builtin.target.os.tag == .windows) "server" else "", remote_file.host);
     try testing.expectEqualStrings(if (builtin.target.os.tag == .windows) "//server/share/repo.git" else "/share/repo.git", remote_file.path);
     const local_file = try Url.parse("file://localhost/srv/repo.git");
@@ -730,17 +731,17 @@ test "file and local URL identities follow git path and scheme boundaries" {
     // there is none.
     if (builtin.target.os.tag == .windows) {
         try testing.expectEqualStrings("//[a???//]:2-a@", (try Url.parse("file://[a???//]:2-a@")).path);
-    } else try testing.expectError(error.MalformedUrl, Url.parse("file://[a???//]:2-a@"));
+    } else try expect.failure(error.MalformedUrl, Url.parse("file://[a???//]:2-a@"));
     // git's `parse_connect_url` reads a scheme before any `://`.
-    try testing.expectError(error.UnsupportedTransport, Url.parse("./folder/ssh://host/repo"));
+    try expect.failure(error.UnsupportedTransport, Url.parse("./folder/ssh://host/repo"));
     const helper_path = try Url.parse("./ext::repo");
-    try testing.expectEqual(Scheme.local, helper_path.scheme);
+    try expect.equal(Scheme.local, helper_path.scheme);
 }
 
 test "local URL classification follows the platform and survives display" {
     // t5601: c:temp is SSH on Unix and a drive-relative path on Windows.
     const drive = try Url.parse("c:temp");
-    try testing.expectEqual(if (builtin.target.os.tag == .windows) Scheme.local else Scheme.ssh, drive.scheme);
+    try expect.equal(if (builtin.target.os.tag == .windows) Scheme.local else Scheme.ssh, drive.scheme);
     if (builtin.target.os.tag != .windows) {
         try testing.expectEqualStrings("c", drive.host);
         try testing.expectEqualStrings("temp", drive.path);
@@ -795,7 +796,7 @@ test "decoded URL identities own their text and follow Git percent rules" {
                 if (identity.url.scheme == .ssh and identity.url.port != null) {
                     try testing.expectEqualStrings("ada@example", identity.url.user.?);
                     try testing.expectEqualStrings("::1", identity.url.host);
-                    try testing.expectEqual(@as(?u16, 2222), identity.url.port);
+                    try expect.equal(@as(?u16, 2222), identity.url.port);
                 }
             }
         }

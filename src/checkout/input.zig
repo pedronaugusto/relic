@@ -4,6 +4,7 @@
 //! fsmonitor daemon's connection are made here and nowhere else in `src/checkout`; what reads
 //! the bytes these hand back parses them as the input they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -74,7 +75,7 @@ test "a read past its limit fails, and a link's target is the link's" {
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "long", .data = big });
-    try std.testing.expectError(error.StreamTooLong, file(io, tmp.dir, "long", std.testing.allocator, .gitdir));
+    try expect.failure(error.StreamTooLong, file(io, tmp.dir, "long", std.testing.allocator, .gitdir));
     if (@import("builtin").target.os.tag == .windows) return;
     try tmp.dir.symLink(io, "gitdir", "pointer", .{});
     var buffer: [max_link_len]u8 = undefined;

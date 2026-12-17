@@ -16,6 +16,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const decimal = @import("../text.zig").decimal;
 const encoding = @import("../text.zig").encoding;
 const airlock_mod = @import("airlock.testing");
@@ -259,21 +260,21 @@ test "core.fsync is read as git reads it" {
     try testing.expect(Fsync.parseComponents("all,-loose-object").eql(.full));
     try testing.expect(Fsync.parseComponents("-commit-graph,index").eql(set(&.{ .pack, .pack_metadata, .index })));
     try testing.expect(Fsync.parseComponents("bogus").eql(Fsync.git_default.components));
-    try testing.expectEqual(Fsync.Method.writeout_only, Fsync.parseMethod("writeout-only").?);
-    try testing.expectEqual(@as(?Fsync.Method, null), Fsync.parseMethod("Fsync"));
+    try expect.equal(Fsync.Method.writeout_only, Fsync.parseMethod("writeout-only").?);
+    try expect.equal(@as(?Fsync.Method, null), Fsync.parseMethod("Fsync"));
     const batch: Fsync = .{ .components = set(&.{ .loose_object, .reference }), .method = .batch };
-    try testing.expectEqual(Sync.batch, batch.sync(.loose_object));
-    try testing.expectEqual(Sync.per_file, batch.sync(.reference));
-    try testing.expectEqual(Sync.none, batch.sync(.index));
-    try testing.expectEqual(Sync.ordered, (Fsync{ .components = set(&.{.pack}), .method = .writeout_only }).sync(.pack));
+    try expect.equal(Sync.batch, batch.sync(.loose_object));
+    try expect.equal(Sync.per_file, batch.sync(.reference));
+    try expect.equal(Sync.none, batch.sync(.index));
+    try expect.equal(Sync.ordered, (Fsync{ .components = set(&.{.pack}), .method = .writeout_only }).sync(.pack));
     // core.fsyncObjectFiles syncs loose objects by the method, batched only
     // when core.fsync names them, as git's close_loose_object does.
     const objects: Fsync = .{ .components = Fsync.git_default.components, .object_files = true };
-    try testing.expectEqual(Sync.per_file, objects.sync(.loose_object));
-    try testing.expectEqual(Sync.ordered, (Fsync{ .components = objects.components, .method = .writeout_only, .object_files = true }).sync(.loose_object));
-    try testing.expectEqual(Sync.per_file, (Fsync{ .components = objects.components, .method = .batch, .object_files = true }).sync(.loose_object));
-    try testing.expectEqual(Sync.batch, (Fsync{ .components = set(&.{.loose_object}), .method = .batch, .object_files = true }).sync(.loose_object));
-    try testing.expectEqual(Sync.none, (Fsync{ .components = .empty, .method = .batch, .object_files = true }).sync(.index));
+    try expect.equal(Sync.per_file, objects.sync(.loose_object));
+    try expect.equal(Sync.ordered, (Fsync{ .components = objects.components, .method = .writeout_only, .object_files = true }).sync(.loose_object));
+    try expect.equal(Sync.per_file, (Fsync{ .components = objects.components, .method = .batch, .object_files = true }).sync(.loose_object));
+    try expect.equal(Sync.batch, (Fsync{ .components = set(&.{.loose_object}), .method = .batch, .object_files = true }).sync(.loose_object));
+    try expect.equal(Sync.none, (Fsync{ .components = .empty, .method = .batch, .object_files = true }).sync(.index));
 }
 
 /// The nanoseconds in a second, which is the coarsest `Resolution` and what
@@ -1609,14 +1610,14 @@ pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
 test "a time is split as git's index keeps it: its seconds modulo 2^32, none before 1970, and its nanoseconds within the second" {
     const ns_per_s = std.time.ns_per_s;
     const past_wrap: Io.Timestamp = .{ .nanoseconds = ((1 << 32) + 7) * ns_per_s + 123 };
-    try std.testing.expectEqual(@as(u32, 7), Stat.splitSec(past_wrap));
-    try std.testing.expectEqual(@as(u32, 123), Stat.splitNsec(past_wrap));
+    try expect.equal(@as(u32, 7), Stat.splitSec(past_wrap));
+    try expect.equal(@as(u32, 123), Stat.splitNsec(past_wrap));
     const last: Io.Timestamp = .{ .nanoseconds = ((1 << 32) - 1) * ns_per_s + ns_per_s - 1 };
-    try std.testing.expectEqual(@as(u32, (1 << 32) - 1), Stat.splitSec(last));
-    try std.testing.expectEqual(@as(u32, ns_per_s - 1), Stat.splitNsec(last));
+    try expect.equal(@as(u32, (1 << 32) - 1), Stat.splitSec(last));
+    try expect.equal(@as(u32, ns_per_s - 1), Stat.splitNsec(last));
     const before_epoch: Io.Timestamp = .{ .nanoseconds = -5 * ns_per_s + 250 };
-    try std.testing.expectEqual(@as(u32, 0), Stat.splitSec(before_epoch));
-    try std.testing.expectEqual(@as(u32, 250), Stat.splitNsec(before_epoch));
+    try expect.equal(@as(u32, 0), Stat.splitSec(before_epoch));
+    try expect.equal(@as(u32, 250), Stat.splitNsec(before_epoch));
 }
 
 test "the filesystem's timestamp resolution is measured, not assumed" {
@@ -1631,8 +1632,8 @@ test "the filesystem's timestamp resolution is measured, not assumed" {
     try std.testing.expect(measured.ns <= std.time.ns_per_s);
     var unit: u64 = 1;
     while (unit < measured.ns) unit *= 10;
-    try std.testing.expectEqual(unit, measured.ns);
-    try std.testing.expectEqual(measured.ns < std.time.ns_per_s, measured.hasSubsecond());
+    try expect.equal(unit, measured.ns);
+    try expect.equal(measured.ns < std.time.ns_per_s, measured.hasSubsecond());
 
     // The probe leaves nothing behind.
     var dir = try tmp.parent_dir.openDir(io, &tmp.sub_path, .{ .iterate = true });
@@ -1692,13 +1693,13 @@ test "a stat describes a path as std.Io's stat does, where both report it" {
             .kind = s.kind,
             .executable = isExecutable(s.permissions),
         };
-        try std.testing.expectEqual(two.kind, one.kind);
-        try std.testing.expectEqual(two.executable, one.executable);
-        try std.testing.expectEqual(two.stat.size, one.stat.size);
-        try std.testing.expectEqual(two.size, one.size);
-        try std.testing.expectEqual(two.stat.ino, one.stat.ino);
-        try std.testing.expectEqual(two.stat.mtime_sec, one.stat.mtime_sec);
-        try std.testing.expectEqual(two.stat.mtime_nsec, one.stat.mtime_nsec);
+        try expect.equal(two.kind, one.kind);
+        try expect.equal(two.executable, one.executable);
+        try expect.equal(two.stat.size, one.stat.size);
+        try expect.equal(two.size, one.size);
+        try expect.equal(two.stat.ino, one.stat.ino);
+        try expect.equal(two.stat.mtime_sec, one.stat.mtime_sec);
+        try expect.equal(two.stat.mtime_nsec, one.stat.mtime_nsec);
     }
     try std.testing.expect((try statAt(io, dir, "not-there")) == null);
 }
@@ -1713,12 +1714,12 @@ test "on Windows a stat is git for Windows' own: no inode, the creation time, th
     try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "more bytes, and more\n" });
     const ours = (try statAt(io, tmp.dir, "f")).?.stat;
-    try std.testing.expectEqual(@as(u32, 0), ours.ino);
-    try std.testing.expectEqual(@as(u32, 21), ours.size);
+    try expect.equal(@as(u32, 0), ours.ino);
+    try expect.equal(@as(u32, 21), ours.size);
     // The change time git keeps is the creation, which a write leaves; the
     // last change, which `std.Io` reports, moved with the write.
-    try std.testing.expectEqual(created.ctime_sec, ours.ctime_sec);
-    try std.testing.expectEqual(created.ctime_nsec, ours.ctime_nsec);
+    try expect.equal(created.ctime_sec, ours.ctime_sec);
+    try expect.equal(created.ctime_nsec, ours.ctime_nsec);
     const changed = Stat.fromIo(try tmp.dir.statFile(io, "f", .{ .follow_symlinks = false }), .{});
     try std.testing.expect(changed.ctime_sec != ours.ctime_sec or changed.ctime_nsec != ours.ctime_nsec);
 
@@ -1738,8 +1739,8 @@ test "on Windows a stat is git for Windows' own: no inode, the creation time, th
         else => |e| return e,
     };
     const link = (try statAt(io, tmp.dir, "link")).?;
-    try std.testing.expectEqual(Io.File.Kind.sym_link, link.kind);
-    try std.testing.expectEqual(@as(u32, 1), link.stat.size);
+    try expect.equal(Io.File.Kind.sym_link, link.kind);
+    try expect.equal(@as(u32, 1), link.stat.size);
     try std.testing.expect(!link.executable);
 }
 
@@ -1758,7 +1759,7 @@ test "a link to a directory is removed as a link, and what it points at stays" {
     try std.testing.expect((try statAt(io, tmp.dir, "link")) == null);
     try tmp.dir.access(io, "target/keep", .{});
     // A directory itself is still refused, as a file removal must.
-    if (builtin.target.os.tag == .windows) try std.testing.expectError(error.IsDir, deleteFile(io, tmp.dir, "target"));
+    if (builtin.target.os.tag == .windows) try expect.failure(error.IsDir, deleteFile(io, tmp.dir, "target"));
 }
 
 test "a lock is refused, not broken, and says who holds it" {
@@ -1775,13 +1776,13 @@ test "a lock is refused, not broken, and says who holds it" {
     defer lock.deinit(io);
 
     var buf2: [64]u8 = undefined;
-    try std.testing.expectError(
+    try expect.failure(
         error.LockHeld,
         LockFile.open(gpa, io, dir, .{ .sub_path = "thing", .buffer = &buf2 }, .{ .sync = .none }),
     );
     const report = try staleReport(io, dir, "thing");
     try std.testing.expect(report.held);
-    if (builtin.target.os.tag != .wasi) try std.testing.expectEqual(@as(?u32, currentPid()), report.pid);
+    if (builtin.target.os.tag != .wasi) try expect.equal(@as(?u32, currentPid()), report.pid);
     if (report.holder_alive) |alive| try std.testing.expect(alive);
 
     try lock.writer().writeAll("new\n");
@@ -1809,7 +1810,7 @@ test "a lock names its holder in ~pid.lock beside it only when asked, as git's c
         var it = dir.iterate();
         while (try it.next(io)) |entry| if (!std.mem.eql(u8, entry.name, "thing")) try names.append(gpa, try gpa.dupe(u8, entry.name));
         order.bytes([]u8, names.items);
-        try std.testing.expectEqual(@as(usize, if (write_pid) 2 else 1), names.items.len);
+        try expect.equal(@as(usize, if (write_pid) 2 else 1), names.items.len);
         try std.testing.expectEqualStrings("thing.lock", names.items[0]);
         if (write_pid) {
             try std.testing.expectEqualStrings("thing~pid.lock", names.items[1]);
@@ -1822,8 +1823,8 @@ test "a lock names its holder in ~pid.lock beside it only when asked, as git's c
             try lock.commit(io);
         }
         lock.deinit(io);
-        try std.testing.expectError(error.FileNotFound, dir.access(io, "thing~pid.lock", .{}));
-        try std.testing.expectError(error.FileNotFound, dir.access(io, "thing.lock", .{}));
+        try expect.failure(error.FileNotFound, dir.access(io, "thing~pid.lock", .{}));
+        try expect.failure(error.FileNotFound, dir.access(io, "thing.lock", .{}));
     };
 }
 
@@ -1846,11 +1847,11 @@ test "a lock syncs the target's directory after rename only when asked" {
                 defer lock.deinit(io);
                 try lock.writer().writeAll("new\n");
                 try lock.commit(io);
-                try std.testing.expectEqual(@as(u32, @intFromBool(sync_directory)), h.count(.sync_dir));
+                try expect.equal(@as(u32, @intFromBool(sync_directory)), h.count(.sync_dir));
                 const ordered = policy == .batch or policy == .ordered;
                 const file_call: seam.Call = if (ordered and builtin.target.os.tag.isDarwin()) .sync_barrier else seam.data_sync;
-                try std.testing.expectEqual(@as(u32, @intFromBool(policy != .none)), h.count(file_call));
-                try std.testing.expectEqual(@as(u32, @intFromBool(policy != .none) + @as(u32, @intFromBool(sync_directory))), h.syncs());
+                try expect.equal(@as(u32, @intFromBool(policy != .none)), h.count(file_call));
+                try expect.equal(@as(u32, @intFromBool(policy != .none) + @as(u32, @intFromBool(sync_directory))), h.syncs());
                 var read_buf: [16]u8 = undefined;
                 try std.testing.expectEqualStrings("new\n", try tmp.dir.readFile(io, target, &read_buf));
                 try std.testing.expect(!try lockHeld(io, tmp.dir, target));
@@ -1876,13 +1877,13 @@ test "airlock file failure prevents lock publication and directory failure is ex
             var lock = try LockFile.open(gpa, io, tmp.dir, .{ .sub_path = "thing", .buffer = &buffer }, .{ .sync = .per_file, .sync_directory = true });
             defer lock.deinit(io);
             try lock.writer().writeAll("new\n");
-            try std.testing.expectError(error.InputOutput, lock.commit(io));
+            try expect.failure(error.InputOutput, lock.commit(io));
             var read_buf: [16]u8 = undefined;
             try std.testing.expectEqualStrings(if (directory_failure) "new\n" else "old\n", try tmp.dir.readFile(io, "thing", &read_buf));
-            try std.testing.expectEqual(!directory_failure, try lockHeld(io, tmp.dir, "thing"));
+            try expect.equal(!directory_failure, try lockHeld(io, tmp.dir, "thing"));
         }
         try std.testing.expect(!try lockHeld(io, tmp.dir, "thing"));
-        try std.testing.expectEqual(@as(u32, 1), h.count(if (directory_failure) .sync_dir else seam.data_sync));
+        try expect.equal(@as(u32, 1), h.count(if (directory_failure) .sync_dir else seam.data_sync));
     }
 }
 
@@ -1900,7 +1901,7 @@ test "airlock refused durability never publishes weaker file data" {
     var lock = try LockFile.open(std.testing.allocator, io, tmp.dir, .{ .sub_path = "thing", .buffer = &buffer }, .{ .sync = .per_file });
     defer lock.deinit(io);
     try lock.writer().writeAll("new\n");
-    try std.testing.expectError(error.LevelUnavailable, lock.commit(io));
+    try expect.failure(error.LevelUnavailable, lock.commit(io));
     var read_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("old\n", try tmp.dir.readFile(io, "thing", &read_buf));
 }
@@ -1935,10 +1936,10 @@ test "a failed lock rename removes the closed lock file" {
     var buf: [64]u8 = undefined;
     var lock = try LockFile.open(gpa, io, dir, .{ .sub_path = "thing", .buffer = &buf }, .{ .sync = .per_file });
     try lock.writer().writeAll("cannot replace a directory\n");
-    try std.testing.expectError(error.IsDir, lock.commit(io));
+    try expect.failure(error.IsDir, lock.commit(io));
     lock.deinit(io);
 
-    try std.testing.expectError(error.FileNotFound, dir.access(io, "thing.lock", .{}));
+    try expect.failure(error.FileNotFound, dir.access(io, "thing.lock", .{}));
 }
 
 test "an allocation failure abandons no lock" {
@@ -1948,12 +1949,12 @@ test "an allocation failure abandons no lock" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var buf: [64]u8 = undefined;
 
-    try std.testing.expectError(
+    try expect.failure(
         error.OutOfMemory,
         LockFile.open(failing.allocator(), io, tmp.dir, .{ .sub_path = "thing", .buffer = &buf }, .{ .sync = .per_file }),
     );
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "thing.lock", .{}));
-    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "thing.lock", .{}));
+    try expect.equal(failing.allocated_bytes, failing.freed_bytes);
 }
 
 test "waiting for a lock gives up with the same named error" {
@@ -1968,7 +1969,7 @@ test "waiting for a lock gives up with the same named error" {
     defer lock.deinit(io);
 
     var buf2: [64]u8 = undefined;
-    try std.testing.expectError(
+    try expect.failure(
         error.LockHeld,
         LockFile.open(gpa, io, dir, .{ .sub_path = "thing", .buffer = &buf2 }, .{ .sync = .none, .on_contention = .{ .wait = .fromMilliseconds(5) } }),
     );
@@ -1986,11 +1987,11 @@ test "a lock waited for backs off on the caller's Io before it gives up, and one
         const faults = try shakedown.FaultIo.init(gpa, io, .{});
         defer faults.deinit();
         var buf2: [64]u8 = undefined;
-        try std.testing.expectError(
+        try expect.failure(
             error.LockHeld,
             LockFile.open(gpa, faults.io(), tmp.dir, .{ .sub_path = "thing", .buffer = &buf2 }, .{ .sync = .none, .on_contention = on_contention }),
         );
-        try std.testing.expectEqual(on_contention == .wait, faults.count(.sleep) > 0);
+        try expect.equal(on_contention == .wait, faults.count(.sleep) > 0);
     }
 }
 
@@ -2004,7 +2005,7 @@ test "a lock's holder file is given core.sharedRepository's permissions, as the 
     defer lock.deinit(io);
     for ([_][]const u8{ "thing.lock", "thing~pid.lock" }) |name| {
         const stat = try tmp.dir.statFile(io, name, .{});
-        try std.testing.expectEqual(@as(u32, 0o640), stat.permissions.toMode() & 0o777);
+        try expect.equal(@as(u32, 0o640), stat.permissions.toMode() & 0o777);
     }
 }
 
@@ -2021,12 +2022,12 @@ test "a holder file that cannot be made leaves the lock taken, as git's" {
     defer lock.deinit(io);
     // What stands where the holder file would be is not relic's: its
     // permissions are left as they were.
-    try std.testing.expectEqual(before.permissions, (try tmp.dir.statFile(io, "thing~pid.lock", .{})).permissions);
+    try expect.equal(before.permissions, (try tmp.dir.statFile(io, "thing~pid.lock", .{})).permissions);
     try lock.writer().writeAll("new");
     try lock.commit(io);
     var out: [8]u8 = undefined;
     try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "thing", &out));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "thing.lock", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "thing.lock", .{}));
 }
 
 test "a replacement keeps the permissions of the file it replaces only when asked" {
@@ -2042,9 +2043,9 @@ test "a replacement keeps the permissions of the file it replaces only when aske
     const kept = try tmp.dir.statFile(io, "kept", .{});
     const fresh = try tmp.dir.statFile(io, "fresh", .{});
     const plain = try tmp.dir.statFile(io, "plain", .{});
-    try std.testing.expectEqual(@as(u32, 0o600), kept.permissions.toMode() & 0o777);
+    try expect.equal(@as(u32, 0o600), kept.permissions.toMode() & 0o777);
     // A new file has the umask's say, as one made beside it.
-    try std.testing.expectEqual(plain.permissions.toMode() & 0o777, fresh.permissions.toMode() & 0o777);
+    try expect.equal(plain.permissions.toMode() & 0o777, fresh.permissions.toMode() & 0o777);
     var buf: [8]u8 = undefined;
     try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "kept", &buf));
 }
@@ -2069,14 +2070,14 @@ test "files and directories are made durable together, and a missing one is the 
     // Linux syncs each file with a data sync of its own; elsewhere the batch writes each file and
     // directory out and flushes the volume once.
     if (builtin.target.os.tag == .linux) {
-        try std.testing.expectEqual(@as(u32, 2), h.count(.sync_data));
+        try expect.equal(@as(u32, 2), h.count(.sync_data));
     } else {
         try std.testing.expect(h.count(.sync_writeout) >= 2);
     }
     h.reset();
     try syncAll(std.testing.allocator, io, &.{}, &.{});
-    try std.testing.expectEqual(@as(u32, 0), h.syncs());
-    try std.testing.expectError(error.FileNotFound, syncAll(std.testing.allocator, io, &.{.{ .dir = .of(tmp.dir), .sub_path = "missing" }}, &.{}));
+    try expect.equal(@as(u32, 0), h.syncs());
+    try expect.failure(error.FileNotFound, syncAll(std.testing.allocator, io, &.{.{ .dir = .of(tmp.dir), .sub_path = "missing" }}, &.{}));
 }
 
 test "a read-only file is replaced and removed, as a lockable one nobody holds must be" {
@@ -2093,7 +2094,7 @@ test "a read-only file is replaced and removed, as a lockable one nobody holds m
     const again = try tmp.dir.statFile(io, "locked.bin", .{});
     try setFilePermissions(io, tmp.dir, "locked.bin", withReadOnly(again.permissions, true));
     try deleteFile(io, tmp.dir, "locked.bin");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "locked.bin", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "locked.bin", .{}));
 }
 
 /// All errors reported by this namespace.
@@ -2117,8 +2118,8 @@ test "an entry past 4 GiB gives its length in full, the index's stat modulo 2^32
     defer file.close(io);
     try file.setLength(io, length);
     const found = (try statAt(io, tmp.dir, "big")).?;
-    try std.testing.expectEqual(length, found.size);
-    try std.testing.expectEqual(@as(u32, 21), found.stat.size);
+    try expect.equal(length, found.size);
+    try expect.equal(@as(u32, 21), found.stat.size);
 }
 
 test "a cancel that lands in removing a leftover is put back for the task, not lost" {
@@ -2147,7 +2148,7 @@ test "a cancel that lands in removing a leftover is put back for the task, not l
     var opener = try io.concurrent(Open.run, .{ io, &gate });
     const outcome = task.cancel(io);
     try opener.await(io);
-    try std.testing.expectError(error.Canceled, outcome);
+    try expect.failure(error.Canceled, outcome);
     // The cancel landed at the removal, which left the file.
     try tmp.dir.access(io, "left.lock", .{});
 }

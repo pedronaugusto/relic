@@ -17,6 +17,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("../text.zig").ctype;
 const encoding = @import("../text.zig").encoding;
 const shakedown = @import("shakedown");
@@ -1003,7 +1004,7 @@ test "a mailbox is cut at its From lines, with CR LF made LF" {
     const mbox = "From abc Mon Sep 17 00:00:00 2001\r\nSubject: one\r\n\r\nbody\r\nFrom def Mon Sep 17 00:00:00 2001\nSubject: two\n\nFrom here is not a separator\n";
     var box = try split(gpa, mbox, .{});
     defer box.deinit();
-    try std.testing.expectEqual(@as(usize, 2), box.messages.len);
+    try expect.equal(@as(usize, 2), box.messages.len);
     try std.testing.expectEqualStrings("From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n", box.messages[0]);
     try std.testing.expect(isFromLine("From e6807f3efca28b30decfecb1732a56c7db1137ee Mon Sep 17 00:00:00 2001\n"));
     try std.testing.expect(!isFromLine("From here is not a separator\n"));

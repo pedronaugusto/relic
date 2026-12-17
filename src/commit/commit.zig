@@ -32,6 +32,7 @@ const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const seam = @import("input.zig");
 const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
@@ -534,14 +535,14 @@ test "a refusing pre-commit or commit-msg hook writes nothing, and --no-verify s
     var runner = try repo.hookRunner(io, .{ .environ = &twin.environ }, .{ .output = .ignore });
     defer runner.deinit();
     const request: Request = .{ .author = Twin.who, .committer = Twin.who, .message = "a\n" };
-    try testing.expectError(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
+    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
     try testing.expectEqualStrings("pre-commit", runner.failure.event());
     try testing.expect((try repo.head(io)) == null);
 
     try twin.fixtureHook(io, "pre-commit", "status", "0\n");
     try twin.fixtureHook(io, "commit-msg", "status", "5\n");
-    try testing.expectError(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
-    try testing.expectEqual(@as(?u32, 5), runner.failure.status());
+    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
+    try expect.equal(@as(?u32, 5), runner.failure.status());
     try testing.expect((try repo.head(io)) == null);
 
     try twin.fixtureHook(io, "pre-commit", "status", "1\n");
@@ -592,13 +593,13 @@ test "an unchanged tree, an empty message and a merge in progress are refused by
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     const who = Twin.who;
-    try testing.expectError(error.NothingToCommit, commit(io, &repo, .{ .author = who, .committer = who, .message = "again" }, .{}));
-    try testing.expectError(error.EmptyMessage, commit(io, &repo, .{ .author = who, .committer = who, .message = " \n\n" }, .{ .allow_empty = true }));
+    try expect.failure(error.NothingToCommit, commit(io, &repo, .{ .author = who, .committer = who, .message = "again" }, .{}));
+    try expect.failure(error.EmptyMessage, commit(io, &repo, .{ .author = who, .committer = who, .message = " \n\n" }, .{ .allow_empty = true }));
     const made = try commit(io, &repo, .{ .author = who, .committer = who, .message = "empty on purpose" }, .{ .allow_empty = true });
     try testing.expect(made.previous != null);
 
     try fixture.writeFile(io, ".git/MERGE_HEAD", "0000000000000000000000000000000000000000\n");
-    try testing.expectError(error.OperationInProgress, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));
+    try expect.failure(error.OperationInProgress, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));
 }
 
 test "the comment string is whichever of core.commentChar and core.commentString was set last, and auto chooses against the message, as git commit does" {
@@ -659,7 +660,7 @@ test "a comment string git dies on, or an auto with every candidate taken, is re
         errdefer std.debug.print("{s}: git {d}: {s}\n", .{ case.config, theirs.code, theirs.stderr });
         try testing.expect(theirs.code != 0);
         try testing.expect(std.mem.find(u8, theirs.stderr, case.says) != null);
-        try testing.expectError(case.err, twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .cleanup = .strip }));
+        try expect.failure(case.err, twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .cleanup = .strip }));
     }
 }
 
@@ -696,7 +697,7 @@ test "a message that is commit.template unedited is refused, as git commit refus
             const edited_message = if (signoff) template_text ++ "\nSigned-off-by: Fixture <fixture@example.com>\n" else template_text;
             try twin.relic.setConfig(io, "commit.cleanup", cleanup);
             _ = try repo.refreshConfig(io, .{});
-            try testing.expectError(error.TemplateUntouched, commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = edited_message }, .{ .template = text }));
+            try expect.failure(error.TemplateUntouched, commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = edited_message }, .{ .template = text }));
         }
     }
     // an edited one is committed, and a message given outright never asks

@@ -12,6 +12,7 @@
 //! command-line settings, never the repository's own file.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -150,8 +151,8 @@ test "safe.bareRepository takes git's two values, quoted or not, and refuses any
         var config = try config_mod.Config.parseText(gpa, case.text, .global);
         defer config.deinit();
         if (case.want) |want| {
-            try std.testing.expectEqual(want, try bareRepositories(&config));
-        } else try std.testing.expectError(error.InvalidSafeBareRepository, bareRepositories(&config));
+            try expect.equal(want, try bareRepositories(&config));
+        } else try expect.failure(error.InvalidSafeBareRepository, bareRepositories(&config));
     }
 }
 

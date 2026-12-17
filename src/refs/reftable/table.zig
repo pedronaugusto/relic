@@ -26,6 +26,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const warp = @import("warp");
@@ -1404,10 +1405,10 @@ test "a table written is a table read, record for record" {
     while (try it.nextRef()) |got| : (n += 1) {
         const want = refs.items[n];
         try std.testing.expectEqualStrings(want.name, got.name);
-        try std.testing.expectEqual(want.update_index, got.update_index);
-        try std.testing.expectEqual(std.meta.activeTag(want.value), std.meta.activeTag(got.value));
+        try expect.equal(want.update_index, got.update_index);
+        try expect.equal(std.meta.activeTag(want.value), std.meta.activeTag(got.value));
     }
-    try std.testing.expectEqual(refs.items.len, n);
+    try expect.equal(refs.items.len, n);
 
     // Every ref is found by a seek through the index.
     for (refs.items) |want| {
@@ -1424,8 +1425,8 @@ test "a table written is a table read, record for record" {
     defer logs_it.deinit();
     const newest = (try logs_it.nextLog()).?;
     try std.testing.expectEqualStrings("HEAD", newest.name);
-    try std.testing.expectEqual(@as(u64, 7), newest.update_index);
-    try std.testing.expectEqual(@as(i16, -130), newest.value.update.tz_offset);
+    try expect.equal(@as(u64, 7), newest.update_index);
+    try expect.equal(@as(i16, -130), newest.value.update.tz_offset);
     try std.testing.expectEqualStrings("commit: second\n", newest.value.update.message);
     try std.testing.expect((try logs_it.nextLog()).?.value == .deletion);
     try std.testing.expectEqualStrings("refs/heads/main", (try logs_it.nextLog()).?.name);
@@ -1473,7 +1474,7 @@ test "a table read from its file a block at a time reads what its bytes read" {
         const x = (try a.nextRef()).?;
         const y = (try b.nextRef()).?;
         try std.testing.expectEqualStrings(x.name, y.name);
-        try std.testing.expectEqual(std.meta.activeTag(x.value), std.meta.activeTag(y.value));
+        try expect.equal(std.meta.activeTag(x.value), std.meta.activeTag(y.value));
     }
     var log_it = try on_disk.iterate(gpa, .log);
     defer log_it.deinit();
@@ -1484,7 +1485,7 @@ test "an empty table is a header and a footer" {
     const gpa = std.testing.allocator;
     const bytes = try write(gpa, .sha1, .{ .updates = .one(1), .refs = &.{}, .logs = &.{} }, .{});
     defer gpa.free(bytes);
-    try std.testing.expectEqual(headerSize(1) + footerSize(1), bytes.len);
+    try expect.equal(headerSize(1) + footerSize(1), bytes.len);
     const table = try Table.parse(bytes, .sha1);
     try std.testing.expect(!table.has_refs and !table.has_logs);
     var it = try table.iterate(gpa, .ref);
@@ -1493,18 +1494,18 @@ test "an empty table is a header and a footer" {
 
     const wide = try write(gpa, .sha256, .{ .updates = .one(1), .refs = &.{}, .logs = &.{} }, .{});
     defer gpa.free(wide);
-    try std.testing.expectEqual(headerSize(2) + footerSize(2), wide.len);
+    try expect.equal(headerSize(2) + footerSize(2), wide.len);
     _ = try Table.parse(wide, .sha256);
-    try std.testing.expectError(error.HashMismatch, Table.parse(wide, .sha1));
+    try expect.failure(error.HashMismatch, Table.parse(wide, .sha1));
 }
 
 test "records out of order are refused" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.UnsortedRecords, write(gpa, .sha1, .{ .updates = .one(1), .refs = &.{
+    try expect.failure(error.UnsortedRecords, write(gpa, .sha1, .{ .updates = .one(1), .refs = &.{
         .{ .name = "refs/heads/b", .update_index = 1, .value = .deletion },
         .{ .name = "refs/heads/a", .update_index = 1, .value = .deletion },
     }, .logs = &.{} }, .{}));
-    try std.testing.expectError(error.UpdateIndexOutOfRange, write(gpa, .sha1, .{ .updates = .one(2), .refs = &.{
+    try expect.failure(error.UpdateIndexOutOfRange, write(gpa, .sha1, .{ .updates = .one(2), .refs = &.{
         .{ .name = "refs/heads/a", .update_index = 1, .value = .deletion },
     }, .logs = &.{} }, .{}));
 }
@@ -1537,7 +1538,7 @@ test "a log block claiming more than its bytes inflate to is refused before its 
     var buffer: [1 << 16]u8 = undefined;
     for ([_]Table{ try Table.parse(bytes, .sha1), try Table.open(io, file, .sha1) }) |table| {
         var limited: std.heap.FixedBufferAllocator = .init(&buffer);
-        try std.testing.expectError(error.CorruptBlock, table.iterate(limited.allocator(), .log));
+        try expect.failure(error.CorruptBlock, table.iterate(limited.allocator(), .log));
     }
 }
 
@@ -1548,10 +1549,10 @@ test "a damaged footer is a named error" {
     }, .logs = &.{} }, .{});
     defer gpa.free(bytes);
     bytes[bytes.len - 1] ^= 1;
-    try std.testing.expectError(error.FooterChecksumMismatch, Table.parse(bytes, .sha1));
+    try expect.failure(error.FooterChecksumMismatch, Table.parse(bytes, .sha1));
     bytes[bytes.len - 1] ^= 1;
     bytes[0] = 'X';
-    try std.testing.expectError(error.NotAReftable, Table.parse(bytes, .sha1));
+    try expect.failure(error.NotAReftable, Table.parse(bytes, .sha1));
 }
 
 test "fuzz: any bytes are a table or a named error, and every record reads or is refused" {
@@ -1791,11 +1792,11 @@ test "a table git wrote is read record for record, and written back byte for byt
     const ours = try write(gpa, .sha1, .{ .updates = table.updates, .refs = refs.items, .logs = logs.items }, .{});
     defer gpa.free(ours);
     const mine = try Table.parse(ours, .sha1);
-    try std.testing.expectEqual(table.log_offset, mine.log_offset);
-    try std.testing.expectEqualSlices(u8, bytes[0..@intCast(table.log_offset)], ours[0..@intCast(mine.log_offset)]);
+    try expect.equal(table.log_offset, mine.log_offset);
+    try expect.equalSlices(u8, bytes[0..@intCast(table.log_offset)], ours[0..@intCast(mine.log_offset)]);
     try expectSameLogBlocks(gpa, &table, &mine);
     const footer_head = footerSize(1) - 12;
-    try std.testing.expectEqualSlices(u8, bytes[table.size..][0 .. footer_head - 8], ours[mine.size..][0 .. footer_head - 8]);
+    try expect.equalSlices(u8, bytes[table.size..][0 .. footer_head - 8], ours[mine.size..][0 .. footer_head - 8]);
 }
 
 /// The log blocks of two tables, block for block, inflated.
@@ -1812,7 +1813,7 @@ fn expectSameLogBlocks(gpa: Allocator, a: *const Table, b: *const Table) !void {
             try std.testing.expect(block_b.typ != 'g');
             break;
         }
-        try std.testing.expectEqualSlices(u8, block_a.data, block_b.data);
+        try expect.equalSlices(u8, block_a.data, block_b.data);
         at_a = try block_a.next(at_a);
         at_b = try block_b.next(at_b);
     }

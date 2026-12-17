@@ -5,6 +5,7 @@
 //! nothing more; what git makes of it is `fs.zig`'s.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const windows = std.os.windows;
@@ -53,7 +54,7 @@ test "currentPid uses the host process API" {
         .wasi => 0,
         else => @intCast(std.posix.system.getpid()),
     };
-    try std.testing.expectEqual(expected, currentPid());
+    try expect.equal(expected, currentPid());
 }
 
 /// Win32's `CreateHardLinkW`: `new_path` made a name of `old_path`'s file,

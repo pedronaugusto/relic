@@ -6,6 +6,7 @@
 //! tests' compile wait on every one of them.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testgit = @import("git.zig");
@@ -71,7 +72,7 @@ test "each helper's path is absolute and names the program the build made for it
         const program = @field(Program, name);
         const absolute_path = path(program);
         try std.testing.expect(std.Io.Dir.path.isAbsolute(absolute_path));
-        try std.testing.expectEqual(absolute_path.ptr, path(program).ptr);
+        try expect.equal(absolute_path.ptr, path(program).ptr);
         try std.Io.Dir.cwd().access(std.testing.io, absolute_path, .{});
     }
     try std.testing.expectEqualStrings("RELIC_LOCK_HELPER", variable(.lock_helper));

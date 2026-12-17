@@ -7,6 +7,7 @@
 //! trusted or not.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -161,10 +162,10 @@ test "an external diff's exit status: 0 alone untrusted, 0 or 1 trusted, anythin
     defer gpa.free(one);
     try setBoth(io, &pair, "diff.external", one);
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.run(io, &.{ "diff", "--ext-diff", "HEAD~1", "HEAD" }));
+    try expect.failure(error.GitFailed, pair.git.run(io, &.{ "diff", "--ext-diff", "HEAD~1", "HEAD" }));
     var sink: Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
-    try std.testing.expectError(error.ExternalDiffFailed, ours(gpa, io, &pair, false, &sink.writer));
+    try expect.failure(error.ExternalDiffFailed, ours(gpa, io, &pair, false, &sink.writer));
     pair.git.report_failures = true;
 
     try setBoth(io, &pair, "diff.trustExitCode", "true");
@@ -174,7 +175,7 @@ test "an external diff's exit status: 0 alone untrusted, 0 or 1 trusted, anythin
     defer gpa.free(two);
     try setBoth(io, &pair, "diff.external", two);
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.run(io, &.{ "diff", "--ext-diff", "HEAD~1", "HEAD" }));
+    try expect.failure(error.GitFailed, pair.git.run(io, &.{ "diff", "--ext-diff", "HEAD~1", "HEAD" }));
     sink.clearRetainingCapacity();
-    try std.testing.expectError(error.ExternalDiffFailed, ours(gpa, io, &pair, false, &sink.writer));
+    try expect.failure(error.ExternalDiffFailed, ours(gpa, io, &pair, false, &sink.writer));
 }

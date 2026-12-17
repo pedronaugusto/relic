@@ -4,6 +4,7 @@
 //! invalidates are git's, so that git's next status stays right.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -87,7 +88,7 @@ test "an untracked cache git filled is read and written back byte for byte" {
     try std.testing.expect(index.untracked.?.root != null);
     const written = try index.toBytes(.{});
     defer gpa.free(written);
-    try std.testing.expectEqualSlices(u8, original, written);
+    try expect.equalSlices(u8, original, written);
 }
 
 test "core.untrackedCache=true gives the index git's new cache, and false takes it away" {
@@ -111,7 +112,7 @@ test "core.untrackedCache=true gives the index git's new cache, and false takes 
     }
     const ours = try indexBytes(&repo);
     defer gpa.free(ours);
-    try std.testing.expectEqualSlices(u8, rawExtension(theirs, "UNTR").?, rawExtension(ours, "UNTR").?);
+    try expect.equalSlices(u8, rawExtension(theirs, "UNTR").?, rawExtension(ours, "UNTR").?);
 
     // git fills it; `false` drops what git filled.
     try repo.exec(io, &.{ "status", "--porcelain" });

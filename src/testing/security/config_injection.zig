@@ -6,6 +6,7 @@
 //! edits the lines it parsed rather than reading them again.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 
 const gitmodules = @import("../../config/gitmodules.zig");
 const submodule = @import("../../submodule/submodule.zig");
@@ -18,9 +19,9 @@ test "CVE-2019-19604, t7406-submodule-update 'submodule update - command in .git
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const text = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tupdate = !touch pwned\n";
-    try std.testing.expectError(error.InvalidUpdate, gitmodules.Gitmodules.parse(gpa, text));
+    try expect.failure(error.InvalidUpdate, gitmodules.Gitmodules.parse(gpa, text));
     const finding = (try fsck.checkBlob(gpa, &fsck.baseline, .{ .oid = .zero(.sha1), .as = .modules, .bytes = text }, .{ .sink = null })).?;
-    try std.testing.expectEqual(fsck.Problem.gitmodules_update, finding.problem.?);
+    try expect.equal(fsck.Problem.gitmodules_update, finding.problem.?);
 
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
@@ -37,14 +38,14 @@ test "CVE-2019-19604, t7406-submodule-update 'submodule update - command in .git
     defer repo.deinit(io);
     var env = try testgit.programEnviron(gpa);
     defer env.deinit();
-    try std.testing.expectError(error.InvalidUpdate, submodule.init(gpa, io, &repo, .{}));
-    try std.testing.expectError(error.InvalidUpdate, submodule.update(gpa, io, &repo, .{ .init = true, .programs = .{ .environ = &env } }));
+    try expect.failure(error.InvalidUpdate, submodule.init(gpa, io, &repo, .{}));
+    try expect.failure(error.InvalidUpdate, submodule.update(gpa, io, &repo, .{ .init = true, .programs = .{ .environ = &env } }));
     const config = try git.readFile(io, ".git/config");
     defer gpa.free(config);
     try std.testing.expect(std.mem.find(u8, config, "[submodule") == null);
     try std.testing.expect(std.mem.find(u8, config, "pwned") == null);
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "pwned", .{}));
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "sub/pwned", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "pwned", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "sub/pwned", .{}));
 }
 
 test "CVE-2023-29007, t1300-config 'renaming a section with a long line' and 'renaming an embedded section with a long line': a value's [section] text never becomes a header" {

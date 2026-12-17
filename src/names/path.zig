@@ -17,6 +17,7 @@
 //! kernel's tree holds `aux.c`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
@@ -474,8 +475,8 @@ test "the git directory is refused in every spelling" {
 test "device names are refused with and without an extension where Windows opens them" {
     for ([_][]const u8{ "con", "CON", "aux", "nul.txt", "com1", "LPT9.tar.gz", "prn" }) |name| {
         if (builtin.target.os.tag == .windows) {
-            try std.testing.expectEqual(Reason.device_name, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }).?);
-        } else try std.testing.expectEqual(null, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }));
+            try expect.equal(Reason.device_name, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }).?);
+        } else try expect.equal(null, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }));
     }
     try std.testing.expect(checkComponent("console", .worktree, .{ .ntfs = true, .hfs = true }) == null);
     try std.testing.expect(checkComponent("com0", .worktree, .{ .ntfs = true, .hfs = true }) == null);
@@ -483,15 +484,15 @@ test "device names are refused with and without an extension where Windows opens
 }
 
 test "traversal and separators are refused" {
-    try std.testing.expectEqual(Reason.dot_component, check("a/../b", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
-    try std.testing.expectEqual(Reason.dot_component, check("./a", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
-    try std.testing.expectEqual(Reason.absolute, check("/etc/passwd", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
-    try std.testing.expectEqual(Reason.control_character, checkComponent("a\x00b", .stored, .{ .ntfs = true, .hfs = true }).?);
+    try expect.equal(Reason.dot_component, check("a/../b", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
+    try expect.equal(Reason.dot_component, check("./a", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
+    try expect.equal(Reason.absolute, check("/etc/passwd", .stored, .{ .ntfs = true, .hfs = true }).?.reason);
+    try expect.equal(Reason.control_character, checkComponent("a\x00b", .stored, .{ .ntfs = true, .hfs = true }).?);
     try std.testing.expect(check("a/b/c.txt", .worktree, .{ .ntfs = true, .hfs = true }) == null);
     for ([_]Use{ .stored, .worktree }) |use| {
         if (builtin.target.os.tag == .windows) {
-            try std.testing.expectEqual(Reason.absolute, check("C:/Windows", use, .{ .ntfs = true, .hfs = true }).?.reason);
-            try std.testing.expectEqual(Reason.separator_inside_component, checkComponent("a\\b", use, .{ .ntfs = true, .hfs = true }).?);
+            try expect.equal(Reason.absolute, check("C:/Windows", use, .{ .ntfs = true, .hfs = true }).?.reason);
+            try expect.equal(Reason.separator_inside_component, checkComponent("a\\b", use, .{ .ntfs = true, .hfs = true }).?);
         } else {
             try std.testing.expect(check("C:/Windows", use, .{ .ntfs = true, .hfs = true }) == null);
             try std.testing.expect(checkComponent("a\\b", use, .{ .ntfs = true, .hfs = true }) == null);
@@ -503,10 +504,10 @@ test "a path refuses what git's verify_path refuses on this platform, and no mor
     // Names only Windows cannot create, which a Linux or macOS tree holds
     // and git writes there.
     for ([_][]const u8{ "d/aux.c", "a\tb", "t.", "x ", "con", "ab:c", "v1." }) |path| {
-        try std.testing.expectEqual(null, check(path, .stored, .{ .ntfs = true, .hfs = true }));
+        try expect.equal(null, check(path, .stored, .{ .ntfs = true, .hfs = true }));
         if (builtin.target.os.tag == .windows) {
             try std.testing.expect(check(path, .worktree, .{ .ntfs = true, .hfs = true }) != null);
-        } else try std.testing.expectEqual(null, check(path, .worktree, .{ .ntfs = true, .hfs = true }));
+        } else try expect.equal(null, check(path, .worktree, .{ .ntfs = true, .hfs = true }));
     }
     for ([_][]const u8{ ".git", "a/.GIT/b", ".git.", ".git ", "git~1", ".git:x", ".git::$INDEX_ALLOCATION", ".g\u{200c}it", "../a", "" }) |path| {
         try std.testing.expect(check(path, .stored, .{ .ntfs = true, .hfs = true }) != null);
@@ -517,19 +518,19 @@ test "a path refuses what git's verify_path refuses on this platform, and no mor
 test "trailing dots and spaces are refused where Windows strips them" {
     for ([_][]const u8{ "x.", "x " }) |name| {
         if (builtin.target.os.tag == .windows) {
-            try std.testing.expectEqual(Reason.trailing_dot_or_space, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }).?);
-        } else try std.testing.expectEqual(null, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }));
+            try expect.equal(Reason.trailing_dot_or_space, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }).?);
+        } else try expect.equal(null, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }));
     }
     try std.testing.expect(checkComponent(".x", .worktree, .{ .ntfs = true, .hfs = true }) == null);
 }
 
 test "a symbolic link may not be .gitmodules in any spelling, and a file may" {
     for ([_][]const u8{ ".gitmodules", ".GitModules", "sub/.gitmodules", "gitmod~1", "GI7EBA~1", ".git\u{200c}modules" }) |path| {
-        try std.testing.expectEqual(Reason.symlinked_gitmodules, checkEntry(path, .worktree, true, .{ .ntfs = true, .hfs = true }).?.reason);
-        try std.testing.expectEqual(null, checkEntry(path, .stored, false, .{ .ntfs = true, .hfs = true }));
+        try expect.equal(Reason.symlinked_gitmodules, checkEntry(path, .worktree, true, .{ .ntfs = true, .hfs = true }).?.reason);
+        try expect.equal(null, checkEntry(path, .stored, false, .{ .ntfs = true, .hfs = true }));
     }
     for ([_][]const u8{ ".gitmodulesx", "gitmodules", ".gitattributes" }) |path| {
-        try std.testing.expectEqual(null, checkEntry(path, .worktree, true, .{ .ntfs = true, .hfs = true }));
+        try expect.equal(null, checkEntry(path, .worktree, true, .{ .ntfs = true, .hfs = true }));
     }
 }
 

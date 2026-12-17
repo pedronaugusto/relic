@@ -2,6 +2,7 @@
 //! repositories on this machine.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -79,7 +80,7 @@ test "a repository on this machine lists what git ls-remote lists of it, hidden 
         }
         sortLines(&theirs);
         sortLines(&ours);
-        try testing.expectEqual(theirs.items.len, ours.items.len);
+        try expect.equal(theirs.items.len, ours.items.len);
         for (theirs.items, ours.items) |a, b| try testing.expectEqualStrings(a, b);
         var saw_shown = false;
         for (ours.items) |l| {
@@ -123,8 +124,8 @@ test "a hidden ref's tip is a v0 want only where git's upload-pack allows a tip"
             o.deinit();
             break :blk true;
         } else |_| false;
-        try testing.expectEqual(allow_tip, git_ok);
-        try testing.expectEqual(git_ok, relic_ok);
+        try expect.equal(allow_tip, git_ok);
+        try expect.equal(git_ok, relic_ok);
     }
 }
 
@@ -151,10 +152,10 @@ test "a push to a hidden ref is refused as git's receive-pack refuses it" {
     defer repo.deinit(io);
     var outcome = try push_mod.push(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .refspecs = &.{"work:refs/heads/locked"} });
     defer outcome.deinit();
-    try testing.expectEqual(push_mod.RefResult.Status.rejected_by_remote, outcome.refs[0].status);
+    try expect.equal(push_mod.RefResult.Status.rejected_by_remote, outcome.refs[0].status);
     try testing.expectEqualStrings("deny updating a hidden ref", outcome.refs[0].message.?);
     // An unhidden ref is pushed.
     var other = try push_mod.push(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .refspecs = &.{"work:refs/heads/open"} });
     defer other.deinit();
-    try testing.expectEqual(push_mod.RefResult.Status.ok, other.refs[0].status);
+    try expect.equal(push_mod.RefResult.Status.ok, other.refs[0].status);
 }

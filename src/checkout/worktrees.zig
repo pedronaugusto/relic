@@ -17,6 +17,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -753,7 +754,7 @@ test "every entry point refuses a worktree id that is not one name under worktre
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "..", ".", "a/b", "../escape", "" }) |id| {
-        try std.testing.expectError(error.InvalidWorktreeName, lock(io, tmp.dir, id, ""));
-        try std.testing.expectError(error.InvalidWorktreeName, unlock(io, tmp.dir, id));
+        try expect.failure(error.InvalidWorktreeName, lock(io, tmp.dir, id, ""));
+        try expect.failure(error.InvalidWorktreeName, unlock(io, tmp.dir, id));
     }
 }

@@ -8,6 +8,7 @@
 //! reads what git reads.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -79,7 +80,7 @@ test "an include that appears later and a worktree file the extension turns on a
     try git.exec(io, &.{ "config", "--worktree", "fixture.scoped", "here" });
     try testing.expect(try repo.refreshConfig(io, .{}));
     try expectValue(&repo, "fixture.scoped", "here");
-    try testing.expectEqual(.worktree, repo.configuration().origin("fixture.scoped").?.level);
+    try expect.equal(.worktree, repo.configuration().origin("fixture.scoped").?.level);
 
     // A file the extension brought in is watched like the others.
     try git.exec(io, &.{ "config", "--worktree", "fixture.scoped", "there" });
@@ -128,13 +129,13 @@ test "a configuration the repository can no longer be opened with is refused, an
     try git.exec(io, &.{ "config", "-f", ".git/config", "core.repositoryformatversion", "1" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "extensions.somethingNew", "true" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "user.name", "Grace" });
-    try testing.expectError(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try testing.expectEqualStrings("somethingnew", diagnostic.unsupported_setting);
     try expectValue(&repo, "user.name", "Ada");
 
     try git.exec(io, &.{ "config", "-f", ".git/config", "--unset", "extensions.somethingNew" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "extensions.objectFormat", "sha256" });
-    try testing.expectError(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try expectValue(&repo, "user.name", "Ada");
 
     try git.exec(io, &.{ "config", "-f", ".git/config", "--unset", "extensions.objectFormat" });
@@ -198,7 +199,7 @@ test "includeIf hasconfig:remote.*.url: holds for the URLs of every file, as it 
     // the whole read, and so does this.
     try home_tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig-main", .data = "[remote \"sneaky\"]\n\turl = https://elsewhere.org/x\n" });
     try testing.expect(try gitWithHome(gpa, io, proj, home, &.{ "config", "--get", "test.work" }) == null);
-    try testing.expectError(error.RemoteUrlInConditionalInclude, repo.refreshConfig(io, .{}));
+    try expect.failure(error.RemoteUrlInConditionalInclude, repo.refreshConfig(io, .{}));
 }
 
 /// `git` run in `cwd` with `home` as its `HOME` and no system file, so the
@@ -394,7 +395,7 @@ test "a value set in memory stays through a refresh and a write, and never reach
     try expectValue(&repo, "fixture.memory", "again");
     const values = try repo.configuration().all("fixture.memory");
     defer gpa.free(values);
-    try testing.expectEqual(@as(usize, 2), values.len);
+    try expect.equal(@as(usize, 2), values.len);
     try testing.expectEqualStrings("file", values[0]);
     try testing.expectEqualStrings("again", values[1]);
     _ = try repo.writeConfig(io, .local, &.{.{ .set = .{ .name = "fixture.written", .value = "yes" } }}, .{});
@@ -434,7 +435,7 @@ test "a worktree write falls back to the shared file while extensions.worktreeCo
     var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
     defer repo.deinit(io);
     _ = try repo.writeConfig(io, .worktree, &.{.{ .set = .{ .name = "fixture.where", .value = "shared" } }}, .{});
-    try testing.expectError(error.FileNotFound, git.dir.access(io, ".git/config.worktree", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/config.worktree", .{}));
     const shared = try git.run(io, &.{ "config", "--file", ".git/config", "fixture.where" });
     defer gpa.free(shared);
     try testing.expectEqualStrings("shared\n", shared);

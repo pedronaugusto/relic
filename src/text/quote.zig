@@ -3,6 +3,7 @@
 //! `BISECT_NAMES`, `GIT_CONFIG_PARAMETERS`, `am`'s saved options.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const ctype = @import("ctype.zig");
 
@@ -121,7 +122,7 @@ test "single quotes round trip, a quote and a bang backslashed outside them" {
     try std.testing.expect(try sqDequote(a, "'a' 'b'") == null);
     try std.testing.expect(try sqDequote(a, "'open") == null);
     const words = (try sqDequoteWords(a, "'a' \t'b c'")).?;
-    try std.testing.expectEqual(@as(usize, 2), words.len);
+    try expect.equal(@as(usize, 2), words.len);
     try std.testing.expectEqualStrings("b c", words[1]);
     try std.testing.expect(try sqDequoteWords(a, "'a''b'") == null);
 }

@@ -6,6 +6,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const fs = @import("../fs/fs.zig");
 const discover_input = @import("input.zig");
@@ -93,7 +94,7 @@ test "a commondir that is there but cannot be read is an error, never a reposito
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "commondir");
-    try std.testing.expectError(error.BrokenCommonDir, openCommon(io, tmp.dir));
+    try expect.failure(error.BrokenCommonDir, openCommon(io, tmp.dir));
     try tmp.dir.deleteDir(io, "commondir");
     try std.testing.expect((try openCommon(io, tmp.dir)) == null);
 }

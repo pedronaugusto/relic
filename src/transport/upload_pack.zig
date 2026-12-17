@@ -19,6 +19,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const decimal = @import("../text.zig").decimal;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -1791,7 +1792,7 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
     var server: Server = try .init(gpa, io, &remote, .v2, .{});
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.NotABoolean, server.advertise(&out.writer));
+    try expect.failure(error.NotABoolean, server.advertise(&out.writer));
 }
 
 test "fuzz: whatever a client sends is answered or refused, in v2 and v0" {
@@ -1844,6 +1845,6 @@ test "upload-pack reads preserve transport resource failures" {
         var buf: [pkt_line.max_line]u8 = undefined;
         @memcpy(buf[0..buffered.len], buffered);
         var reader: Io.Reader = .{ .vtable = &.{ .stream = Broken.stream }, .buffer = &buf, .seek = 0, .end = buffered.len };
-        try std.testing.expectError(error.ReadFailed, server.commandV2(&reader, &writer.writer));
+        try expect.failure(error.ReadFailed, server.commandV2(&reader, &writer.writer));
     }
 }

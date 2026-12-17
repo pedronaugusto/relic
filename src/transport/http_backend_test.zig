@@ -4,6 +4,7 @@
 //! it, and ends where it ends against the same repositories on disk.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -149,7 +150,7 @@ test "git clones, fetches and pushes over HTTP against relic's server, in v2 and
 
     // Pushing is refused where the repository does not take it.
     try git(gpa, io, served_dir, &env, &.{ "config", "http.receivepack", "false" });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, behind, &env, &.{ "push", "-q", "origin", "HEAD:refs/heads/refused" }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, behind, &env, &.{ "push", "-q", "origin", "HEAD:refs/heads/refused" }, "", false));
 }
 
 test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a plain connection, and fetch over HTTP/2" {
@@ -194,7 +195,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     defer by_relic.deinit();
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
     try git(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" });
-    try testing.expectEqual(@as(u32, 0), served.h2.load(.monotonic));
+    try expect.equal(@as(u32, 0), served.h2.load(.monotonic));
     // `HTTP/2`: the first request asks to upgrade, the server switches, and
     // the conversation goes on in HTTP/2, for git as for relic.
     for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.setConfig(io, "http.version", "HTTP/2");
@@ -305,8 +306,8 @@ test "git clones and fetches over the dumb protocol from relic's server, its pac
     try git(gpa, io, served_dir, &env, &.{ "config", "http.getanyfile", "false" });
     const refused_path = try gpa.print("{s}/refused", .{root_path});
     defer gpa.free(refused_path);
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, refused_path }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, refused_path }, "", false));
     // Nor with it malformed, which git's http-backend dies on.
     try git(gpa, io, served_dir, &env, &.{ "config", "http.getanyfile", "maybe" });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, refused_path }, "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, refused_path }, "", false));
 }

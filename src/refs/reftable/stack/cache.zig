@@ -30,6 +30,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../../../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -586,7 +587,7 @@ test "a tables.list whose last name has no newline is refused, as git's parse_na
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = "0x000000000001-0x000000000001-01234567.ref" });
-    try std.testing.expectError(error.MalformedTablesList, Stack.load(gpa, io, tmp.dir, .sha1));
+    try expect.failure(error.MalformedTablesList, Stack.load(gpa, io, tmp.dir, .sha1));
     // Empty is an empty stack.
     try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = "" });
     var empty = try Stack.load(gpa, io, tmp.dir, .sha1);

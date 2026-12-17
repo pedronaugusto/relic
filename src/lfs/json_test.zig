@@ -15,6 +15,7 @@
 //! entries sorted.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -55,7 +56,7 @@ test "LFS answers are read as git-lfs's Go reads them" {
         };
         cases += 1;
     }
-    try testing.expectEqual(@as(usize, 600), cases);
+    try expect.equal(@as(usize, 600), cases);
 }
 
 fn dump(a: Allocator, w: *Io.Writer, kind: []const u8, input: []const u8) !void {
@@ -237,8 +238,8 @@ test "a server's batch answer is written as git-lfs's Go writes tq.BatchResponse
     defer arena.deinit();
     const back = try transfer.parseBatch(arena.allocator(), .init(out.written()));
     try testing.expectEqualStrings("http://h/o", back.objects[0].action(.download).?.href);
-    try testing.expectEqual(@as(i64, 900), back.objects[1].action(.upload).?.expires_in);
-    try testing.expectEqual(@as(i64, 404), back.objects[3].@"error".?.code);
+    try expect.equal(@as(i64, 900), back.objects[1].action(.upload).?.expires_in);
+    try expect.equal(@as(i64, 404), back.objects[3].@"error".?.code);
 }
 
 test "a batch request is read as a server's Go reads tq.batchRequest" {
@@ -251,10 +252,10 @@ test "a batch request is read as a server's Go reads tq.batchRequest" {
     const read = try transfer.parseBatchRequest(arena.allocator(), .init(out.written()));
     try testing.expectEqualStrings("upload", read.operation);
     try testing.expectEqualStrings("refs/heads/main", read.ref.?.name);
-    try testing.expectEqual(@as(usize, 2), read.transfers.len);
+    try expect.equal(@as(usize, 2), read.transfers.len);
     try testing.expectEqualStrings(&oid_e, read.objects[0].oid);
-    try testing.expectEqual(@as(i64, 7), read.objects[0].size);
-    try testing.expectError(error.MalformedResponse, transfer.parseBatchRequest(arena.allocator(), .init("{\"objects\":[null]}")));
+    try expect.equal(@as(i64, 7), read.objects[0].size);
+    try expect.failure(error.MalformedResponse, transfer.parseBatchRequest(arena.allocator(), .init("{\"objects\":[null]}")));
 }
 
 const strand_pair = @typeInfo(@FieldType(lfsapi.HeaderMap, "items")).pointer.child;

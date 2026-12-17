@@ -14,6 +14,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.config.<name>`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const shakedown = @import("shakedown");
@@ -2415,36 +2416,36 @@ test "values read with the last one winning" {
 
     const values = try config.all("core.autocrlf");
     defer gpa.free(values);
-    try std.testing.expectEqual(@as(usize, 2), values.len);
+    try expect.equal(@as(usize, 2), values.len);
     try std.testing.expectEqualStrings("input", values[0]);
 
     const subs = try config.subsections(gpa, "remote");
     defer gpa.free(subs);
-    try std.testing.expectEqual(@as(usize, 1), subs.len);
+    try expect.equal(@as(usize, 1), subs.len);
     try std.testing.expectEqualStrings("origin", subs[0]);
 }
 
 test "an unsigned value reads as git_parse_unsigned reads it" {
-    try std.testing.expectEqual(@as(u32, 3), try parseInteger(u32, "3"));
-    try std.testing.expectEqual(@as(u32, 16), try parseInteger(u32, "0x10"));
-    try std.testing.expectEqual(@as(u32, 8), try parseInteger(u32, "010"));
-    try std.testing.expectEqual(@as(u32, 2048), try parseInteger(u32, " +2k"));
-    try std.testing.expectEqual(@as(u32, 1 << 30), try parseInteger(u32, "1g"));
-    try std.testing.expectError(error.OutOfRange, parseInteger(u32, "4g"));
-    try std.testing.expectError(error.NotAnInteger, parseInteger(u32, "-0"));
-    try std.testing.expectError(error.NotAnInteger, parseInteger(u32, ""));
-    try std.testing.expectError(error.NotAnInteger, parseInteger(u32, "3x"));
+    try expect.equal(@as(u32, 3), try parseInteger(u32, "3"));
+    try expect.equal(@as(u32, 16), try parseInteger(u32, "0x10"));
+    try expect.equal(@as(u32, 8), try parseInteger(u32, "010"));
+    try expect.equal(@as(u32, 2048), try parseInteger(u32, " +2k"));
+    try expect.equal(@as(u32, 1 << 30), try parseInteger(u32, "1g"));
+    try expect.failure(error.OutOfRange, parseInteger(u32, "4g"));
+    try expect.failure(error.NotAnInteger, parseInteger(u32, "-0"));
+    try expect.failure(error.NotAnInteger, parseInteger(u32, ""));
+    try expect.failure(error.NotAnInteger, parseInteger(u32, "3x"));
 }
 
 test "a boolean or a count reads as git_config_bool_or_int reads it" {
-    try std.testing.expectEqual(BoolOrInt{ .boolean = true }, try parseBoolOrInt(null));
-    try std.testing.expectEqual(BoolOrInt{ .boolean = false }, try parseBoolOrInt(""));
-    try std.testing.expectEqual(BoolOrInt{ .boolean = true }, try parseBoolOrInt("Yes"));
-    try std.testing.expectEqual(BoolOrInt{ .integer = 1 }, try parseBoolOrInt("1"));
-    try std.testing.expectEqual(BoolOrInt{ .integer = 2048 }, try parseBoolOrInt("2k"));
-    try std.testing.expectEqual(BoolOrInt{ .integer = -3 }, try parseBoolOrInt("-3"));
-    try std.testing.expectError(error.OutOfRange, parseBoolOrInt("2g"));
-    try std.testing.expectError(error.NotAnInteger, parseBoolOrInt("maybe"));
+    try expect.equal(BoolOrInt{ .boolean = true }, try parseBoolOrInt(null));
+    try expect.equal(BoolOrInt{ .boolean = false }, try parseBoolOrInt(""));
+    try expect.equal(BoolOrInt{ .boolean = true }, try parseBoolOrInt("Yes"));
+    try expect.equal(BoolOrInt{ .integer = 1 }, try parseBoolOrInt("1"));
+    try expect.equal(BoolOrInt{ .integer = 2048 }, try parseBoolOrInt("2k"));
+    try expect.equal(BoolOrInt{ .integer = -3 }, try parseBoolOrInt("-3"));
+    try expect.failure(error.OutOfRange, parseBoolOrInt("2g"));
+    try expect.failure(error.NotAnInteger, parseBoolOrInt("maybe"));
 }
 
 test "an iteration over names read as one setting meets every entry of either, in order" {
@@ -2518,7 +2519,7 @@ test "get hands back the value git reads, quotes and escapes undone once, and an
             var ours = try parsed;
             defer ours.deinit();
             try std.testing.expectEqualStrings(value[0 .. value.len - 1], ours.get("a.x").?);
-        } else |_| try std.testing.expectError(error.MalformedValue, parsed);
+        } else |_| try expect.failure(error.MalformedValue, parsed);
     }
 }
 
@@ -2562,7 +2563,7 @@ test "path settings read as git config --type=path reads them" {
                 try std.testing.expect(std.mem.endsWith(u8, theirs.stdout, "\n"));
                 try std.testing.expectEqualStrings(theirs.stdout[0 .. theirs.stdout.len - 1], (try ours).?);
             },
-            1 => try std.testing.expectEqual(@as(?[]u8, null), try ours),
+            1 => try expect.equal(@as(?[]u8, null), try ours),
             else => try std.testing.expect(std.meta.isError(ours)),
         }
     }
@@ -2604,15 +2605,15 @@ test "integers and booleans read as git config --type reads them" {
 }
 
 test "integers take git's size suffixes" {
-    try std.testing.expectEqual(@as(i64, 1024), try parseInteger(i64, "1k"));
-    try std.testing.expectEqual(@as(i64, 5 * 1024 * 1024), try parseInteger(i64, "5M"));
-    try std.testing.expectEqual(@as(i64, -7), try parseInteger(i64, "-7"));
-    try std.testing.expectError(error.NotAnInteger, parseInteger(i64, "x"));
+    try expect.equal(@as(i64, 1024), try parseInteger(i64, "1k"));
+    try expect.equal(@as(i64, 5 * 1024 * 1024), try parseInteger(i64, "5M"));
+    try expect.equal(@as(i64, -7), try parseInteger(i64, "-7"));
+    try expect.failure(error.NotAnInteger, parseInteger(i64, "x"));
     // git's `int` stops at its range, as `git_parse_signed` does.
-    try std.testing.expectEqual(@as(c_int, std.math.maxInt(c_int)), try parseInteger(c_int, "2147483647"));
-    try std.testing.expectError(error.OutOfRange, parseInteger(c_int, "2g"));
-    try std.testing.expectError(error.OutOfRange, parseInteger(c_int, "-2147483649"));
-    try std.testing.expectError(error.OutOfRange, parseInteger(i64, "9223372036854775808"));
+    try expect.equal(@as(c_int, std.math.maxInt(c_int)), try parseInteger(c_int, "2147483647"));
+    try expect.failure(error.OutOfRange, parseInteger(c_int, "2g"));
+    try expect.failure(error.OutOfRange, parseInteger(c_int, "-2147483649"));
+    try expect.failure(error.OutOfRange, parseInteger(i64, "9223372036854775808"));
 }
 
 test "typed getters unquote values before parsing them" {
@@ -2625,7 +2626,7 @@ test "typed getters unquote values before parsing them" {
     config.context.home = "/home/ada";
 
     try std.testing.expect(try config.getBool("typed.flag", false));
-    try std.testing.expectEqual(@as(i64, 5 * 1024), try config.getInt(i64, "typed.size", 0));
+    try expect.equal(@as(i64, 5 * 1024), try config.getInt(i64, "typed.size", 0));
     const path = (try config.getPath(gpa, std.testing.io, Io.Dir.cwd(), "typed.path")).?;
     defer gpa.free(path);
     try std.testing.expectEqualStrings("/home/ada/a b", path);
@@ -2664,8 +2665,8 @@ test "path settings read as git_config_pathname: :(optional), bare names, a stat
         } else |_| {};
         if (case[1]) |want| {
             const path = try got;
-            if (want) |w| try std.testing.expectEqualStrings(w, path.?) else try std.testing.expectEqual(@as(?[]u8, null), path);
-        } else |err| try std.testing.expectError(err, got);
+            if (want) |w| try std.testing.expectEqualStrings(w, path.?) else try expect.equal(@as(?[]u8, null), path);
+        } else |err| try expect.failure(err, got);
     }
 
     // A stat failing other than ENOENT is a setting git dies on: a
@@ -2684,7 +2685,7 @@ test "path settings read as git_config_pathname: :(optional), bare names, a stat
     for (unstatable.items) |text| {
         var config = try Config.parseText(gpa, text, .local);
         defer config.deinit();
-        try std.testing.expectError(error.UnstatablePath, config.getPath(gpa, io, tmp.dir, "p.v"));
+        try expect.failure(error.UnstatablePath, config.getPath(gpa, io, tmp.dir, "p.v"));
     }
 }
 
@@ -2722,7 +2723,7 @@ test "an include is read as git's handle_path_include reads it: a missing file s
         const home = try tmp.dir.realPathFileAlloc(io, "cfg", gpa);
         defer gpa.free(home);
         var config = Config.openFile(gpa, io, .{ .dir = .of(tmp.dir), .sub_path = "cfg/main" }, .local, .{ .home = home }) catch |err| {
-            try std.testing.expectEqual(case.err.?, err);
+            try expect.equal(case.err.?, err);
             continue;
         };
         defer config.deinit();
@@ -2730,8 +2731,8 @@ test "an include is read as git's handle_path_include reads it: a missing file s
         try std.testing.expectEqualStrings(case.want.?, config.get("fixture.value").?);
     }
     // From the command line, a relative path names no file.
-    try std.testing.expectError(error.RelativeIncludeOutsideFile, Config.open(gpa, io, .{ .pairs = &.{.{ .name = "include.path", .value = "child" }} }, .{}));
-    try std.testing.expectError(error.RelativeIncludeOutsideFile, Config.open(gpa, io, .{ .pairs = &.{.{ .name = "includeIf.gitdir:./x/.path", .value = "/child" }} }, .{}));
+    try expect.failure(error.RelativeIncludeOutsideFile, Config.open(gpa, io, .{ .pairs = &.{.{ .name = "include.path", .value = "child" }} }, .{}));
+    try expect.failure(error.RelativeIncludeOutsideFile, Config.open(gpa, io, .{ .pairs = &.{.{ .name = "includeIf.gitdir:./x/.path", .value = "/child" }} }, .{}));
 }
 
 test "a full name splits at the first dot and the last" {
@@ -2910,7 +2911,7 @@ test "a value set at one level lands in that level's file, not the last writable
 
     try config.unsetIn(.local, "submodule.lib.url");
     try std.testing.expect(config.get("submodule.lib.url") == null);
-    try std.testing.expectError(error.NoWritableSource, config.setIn(.global, "user.name", "x"));
+    try expect.failure(error.NoWritableSource, config.setIn(.global, "user.name", "x"));
 }
 
 test "removing a section takes its header and every line up to the next one, as git does" {
@@ -2977,7 +2978,7 @@ test "a section is renamed and copied as git renames and copies it" {
         var config = try Config.parseText(gpa, text, .local);
         defer config.deinit();
         config.files.items[0].writable = true;
-        try std.testing.expectEqual(@as(usize, 0), try config.renameSectionIn(.local, "branch.none", "branch.still"));
+        try expect.equal(@as(usize, 0), try config.renameSectionIn(.local, "branch.none", "branch.still"));
         const ours = try config.renderWritable();
         defer gpa.free(ours);
         try std.testing.expectEqualStrings(text, ours);
@@ -3000,14 +3001,14 @@ test "a section is renamed and copied as git renames and copies it" {
     var config = try Config.parseText(gpa, before, .local);
     defer config.deinit();
     config.files.items[0].writable = true;
-    try std.testing.expectEqual(@as(usize, 4), try config.copySectionIn(.local, "branch.topic", "branch.copied"));
+    try expect.equal(@as(usize, 4), try config.copySectionIn(.local, "branch.topic", "branch.copied"));
     const ours = try config.renderWritable();
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
     try std.testing.expectEqualStrings("origin", config.get("branch.copied.remote").?);
 
-    try std.testing.expectError(error.InvalidSectionName, config.renameSectionIn(.local, "branch.copied", "bad name.x"));
-    try std.testing.expectError(error.InvalidSectionName, config.copySectionIn(.local, "branch.copied", ""));
+    try expect.failure(error.InvalidSectionName, config.renameSectionIn(.local, "branch.copied", "bad name.x"));
+    try expect.failure(error.InvalidSectionName, config.copySectionIn(.local, "branch.copied", ""));
 }
 
 test "a header reads as git reads it, and a header git refuses is refused" {
@@ -3265,7 +3266,7 @@ test "a section is removed and a value unset as git config matches them" {
         const removed = try config.removeSectionIn(.local, removal.section, removal.subsection);
         const ours = try config.renderWritable();
         defer gpa.free(ours);
-        std.testing.expectEqual(git_removed, removed) catch |err| {
+        expect.equal(git_removed, removed) catch |err| {
             std.debug.print("--remove-section {s}\n", .{removal.full});
             return err;
         };
@@ -3307,7 +3308,7 @@ test "a value given on the command line is taken as it is, under any subsection"
     defer gpa.free(value);
     try std.testing.expectEqualStrings("semi;colon # not a comment", value);
     try std.testing.expect(try config.getBool("core.bare", false));
-    try std.testing.expectError(error.InvalidKey, Config.open(gpa, io, .{ .command = &.{"core_x.y=1"} }, .{}));
+    try expect.failure(error.InvalidKey, Config.open(gpa, io, .{ .command = &.{"core_x.y=1"} }, .{}));
 }
 
 test "a variable's name reads lower-cased, as git config --list prints it" {

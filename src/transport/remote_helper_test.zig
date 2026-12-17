@@ -5,6 +5,7 @@
 //! helper's private refs and its marks agree.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
@@ -216,8 +217,8 @@ test "clone, fetch and push through a helper's import and export as git does, it
     if (push_mod.push(gpa, canceled, &repo, "origin", .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/main"} })) |stood| {
         var again = stood;
         again.deinit();
-        try std.testing.expectError(error.Canceled, canceled.sleep(.fromMilliseconds(1), .awake));
-    } else |err| try std.testing.expectEqual(error.Canceled, err);
+        try expect.failure(error.Canceled, canceled.sleep(.fromMilliseconds(1), .awake));
+    } else |err| try expect.equal(error.Canceled, err);
 }
 
 test "clone and push through a helper's fetch and push, and a connect helper's conversation" {
@@ -287,10 +288,10 @@ test "a helper that is not there, or not allowed, is refused by name" {
     defer scratch.deinit();
     var helpers = try Helpers.init(gpa, io, &scratch);
     defer helpers.deinit();
-    try std.testing.expectError(error.HelperNotFound, transport.Session.open(gpa, io, "nosuchhelper::x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
-    try std.testing.expectError(error.HelperNotFound, transport.Session.open(gpa, io, "nosuchscheme://host/x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
-    try std.testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, "ext::git %s /x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
-    try std.testing.expectError(error.ProgramsNotGranted, transport.Session.open(gpa, io, "testgit::/x", .{ .service = .upload_pack, .kind = null }, .{ .means = .none }));
+    try expect.failure(error.HelperNotFound, transport.Session.open(gpa, io, "nosuchhelper::x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
+    try expect.failure(error.HelperNotFound, transport.Session.open(gpa, io, "nosuchscheme://host/x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, "ext::git %s /x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = helpers.programs(), .network = &testnet.network } }));
+    try expect.failure(error.ProgramsNotGranted, transport.Session.open(gpa, io, "testgit::/x", .{ .service = .upload_pack, .kind = null }, .{ .means = .none }));
 }
 
 /// A helper's answers given by a script, to git and to relic in the same
@@ -401,7 +402,7 @@ test "a helper's ref list is read as git reads it: values, symrefs, `?`, `unchan
             break :blk out.items;
         };
         errdefer std.debug.print("list:\n{s}\ngit ({d}):\n{s}{s}\nrelic:\n{?s}\n", .{ list, theirs.code, theirs.stdout, theirs.stderr, ours });
-        try std.testing.expectEqual(theirs.code == 0, ours != null);
+        try expect.equal(theirs.code == 0, ours != null);
         if (ours) |text| try std.testing.expectEqualStrings(theirs.stdout, text);
         try std.testing.expectEqualStrings(try Scripted.gitWarnings(arena, theirs.stderr), try Scripted.relicWarnings(arena, &warnings));
     }
@@ -501,7 +502,7 @@ test "a helper's push answers are read as git reads them: the states its reasons
         const their_lines = try porcelain(arena, theirs.stdout);
         errdefer std.debug.print("answer:\n{s}\ngit ({d}):\n{s}{s}\nrelic:\n{?s}\n", .{ answer, theirs.code, theirs.stdout, theirs.stderr, ours });
         // git dies on an answer it cannot read, after `To <url>` at most.
-        try std.testing.expectEqual(theirs.code == 128, ours == null);
+        try expect.equal(theirs.code == 128, ours == null);
         // git prints the refs in its remote list's order; the states are
         // compared by ref.
         if (ours) |text| try std.testing.expectEqualStrings(try sortedLines(arena, their_lines), try sortedLines(arena, text));

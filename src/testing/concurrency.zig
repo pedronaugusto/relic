@@ -4,6 +4,7 @@
 //! processes and a single-process test of one proves nothing.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const suite = @import("helpers.zig");
 const Io = std.Io;
 const testgit = @import("git.zig");
@@ -78,12 +79,12 @@ test "a lock a second process holds is refused, and left exactly as it was" {
     // way the other writer expects. The refusal is expected, so it is not
     // reported.
     repo.report_failures = false;
-    try std.testing.expectError(
+    try expect.failure(
         error.GitFailed,
         repo.exec(io, &.{ "add", "-A" }),
     );
     repo.report_failures = true;
-    try std.testing.expectError(
+    try expect.failure(
         error.LockHeld,
         index.write(io, git_dir, "index", .{}),
     );
@@ -97,7 +98,7 @@ test "a lock a second process holds is refused, and left exactly as it was" {
     try git_dir.access(io, "index.lock", .{});
     var buf: [16]u8 = undefined;
     const contents = try git_dir.readFile(io, "index.lock", &buf);
-    try std.testing.expectEqual(@as(usize, 0), contents.len);
+    try expect.equal(@as(usize, 0), contents.len);
 
     holder.release(io);
     // With the holder gone, the write goes through.
@@ -120,11 +121,11 @@ test "a stale lock is reported and never broken" {
 
     const report = try fs.staleReport(io, tmp.dir, "thing");
     try std.testing.expect(report.held);
-    try std.testing.expectEqual(@as(?u32, 4294967294), report.pid);
+    try expect.equal(@as(?u32, 4294967294), report.pid);
     if (report.holder_alive) |alive| try std.testing.expect(!alive);
 
     var buffer: [64]u8 = undefined;
-    try std.testing.expectError(
+    try expect.failure(
         error.LockHeld,
         fs.LockFile.open(gpa, io, tmp.dir, .{ .sub_path = "thing", .buffer = &buffer }, .{ .sync = .none }),
     );
@@ -285,9 +286,9 @@ test "concurrent reflog appends preserve every complete line" {
     for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, ThreadContext.run, .{&context});
     start.set(io);
     for (threads) |thread| thread.join();
-    try std.testing.expectEqual(false, failed.load(.acquire));
+    try expect.equal(false, failed.load(.acquire));
 
     var log = try store.readLog(gpa, io, "refs/heads/main");
     defer log.deinit();
-    try std.testing.expectEqual(@as(usize, 800), log.entries.len);
+    try expect.equal(@as(usize, 800), log.entries.len);
 }

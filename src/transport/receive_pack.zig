@@ -33,6 +33,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const shakedown = @import("shakedown");
@@ -1768,10 +1769,10 @@ pub const Server = struct {
         const stamp = decimal.strtoul(theirs, 10, 64);
         if (stamp.end == 0 or stamp.end >= theirs.len or theirs[stamp.end] != '-') return bad;
         if (stamp.value > std.math.maxInt(i64)) return bad;
-        const expect = try certNonce(arena, s.kind(), s.options.service_dir, s.settings.cert_nonce_seed.?, @intCast(stamp.value));
-        if (expect.len != theirs.len) return bad;
+        const issued_nonce = try certNonce(arena, s.kind(), s.options.service_dir, s.settings.cert_nonce_seed.?, @intCast(stamp.value));
+        if (issued_nonce.len != theirs.len) return bad;
         var differ: u8 = 0;
-        for (expect, theirs) |a, b| differ |= a ^ b;
+        for (issued_nonce, theirs) |a, b| differ |= a ^ b;
         if (differ != 0) return bad;
         const issued = decimal.strtoul(ours, 10, 64).value;
         const slop: i64 = @as(i64, @intCast(issued)) - @as(i64, @intCast(stamp.value));
@@ -2208,8 +2209,8 @@ test "a certificate's nonce is judged as git's check_nonce judges it: by its HMA
         };
         for (cases) |case| {
             const got = try server.checkNonce(arena, case.payload);
-            try std.testing.expectEqual(case.status, got.status);
-            try std.testing.expectEqual(case.slop, got.slop);
+            try expect.equal(case.status, got.status);
+            try expect.equal(case.slop, got.slop);
             try std.testing.expectEqualStrings(case.reported, got.reported);
         }
     }
@@ -2266,8 +2267,8 @@ test "a pack's header is read as git's parse_pack_header reads it, and left for 
         switch (try packHeader(&in)) {
             .count => |n| {
                 try std.testing.expect(case.refused == null);
-                try std.testing.expectEqual(case.count, n);
-                try std.testing.expectEqual(@as(usize, 0), in.seek);
+                try expect.equal(case.count, n);
+                try expect.equal(@as(usize, 0), in.seek);
             },
             .refused => |why| try std.testing.expectEqualStrings(case.refused.?, why),
         }
@@ -2370,5 +2371,5 @@ test "a read that fails where the pack's header is is returned for its reader's 
     var in: Then = .{ .rest = commands.written(), .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
+    try expect.failure(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
 }

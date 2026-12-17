@@ -3,6 +3,7 @@
 //! back by `fast_import` makes the objects git's fast-import makes of it.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -196,7 +197,7 @@ test "every ref exports as git exports it, and imports back to the same objects"
     var input: Io.Reader = .fixed(stream);
     var report = try fast_import.import(gpa, io, &repo, &input, .{ .who = who });
     defer report.deinit();
-    try std.testing.expectEqual(@as(usize, 0), report.rejected.len);
+    try expect.equal(@as(usize, 0), report.rejected.len);
     const a = try back_git.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
     defer gpa.free(a);
     const b = try back.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
@@ -275,8 +276,8 @@ test "options shape the stream as git's do" {
 
     // What git refuses by default is refused by name.
     var sink: Io.Writer.Discarding = .init(&.{});
-    try std.testing.expectError(error.EncodedCommit, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips }));
-    try std.testing.expectError(error.SignedObject, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips, .reencode = .no, .signed_commits = .abort }));
+    try expect.failure(error.EncodedCommit, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips }));
+    try expect.failure(error.SignedObject, fast_export.write(gpa, io, &sink.writer, &repo, .{ .tips = &tips, .reencode = .no, .signed_commits = .abort }));
 }
 
 test "marks carry an export on from where the last one stopped" {

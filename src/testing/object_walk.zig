@@ -1,5 +1,6 @@
 //! Object-walk integration against repositories produced by Git.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const Oid = @import("../hash/hash.zig").Oid;
 const object_walk = @import("../walk/object/walk.zig");
@@ -74,7 +75,7 @@ test "what is missing is what git rev-list --objects lists" {
 
         var ours = try object_walk.missing(gpa, io, opened.objectDatabase(), include.items, .{ .exclude = exclude.items });
         defer ours.deinit();
-        try testing.expectEqual(theirs.count(), ours.entries.len);
+        try expect.equal(theirs.count(), ours.entries.len);
         for (ours.entries) |entry| try testing.expect(theirs.contains(entry.oid));
     }
 }
@@ -101,6 +102,6 @@ test "a tip with an object missing below it is refused, and names the object" {
     defer gpa.free(path);
     try repo.dir.deleteFile(io, path);
     var gone: Oid = undefined;
-    try testing.expectError(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .fresh = null, .missing_out = &gone }));
+    try expect.failure(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .fresh = null, .missing_out = &gone }));
     try testing.expect(gone.eql(try Oid.parse(.sha1, blob_hex)));
 }

@@ -13,6 +13,7 @@
 //! test owns. Nothing reaches the person's own keychain, agent or files.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -205,7 +206,7 @@ test "credential stand-ins keep Git's other executables on PATH without copying 
     var entries = shadow.iterate();
     var count: usize = 0;
     while (try entries.next(io)) |_| count += 1;
-    try testing.expectEqual(@as(usize, 2), count);
+    try expect.equal(@as(usize, 2), count);
 }
 
 /// A bare repository at `<root>/<name>` for the server, with one commit.
@@ -312,13 +313,13 @@ test "with only the person's environment, relic asks the helpers git asks: gh's 
             // with no prompt there is nothing more — git stops at its
             // disabled terminal prompt, relic says why.
             try testing.expect(!theirs_outcome.succeeded());
-            try testing.expectError(error.CredentialsUnavailable, result);
-            try testing.expectEqual(auth.Failure.Reason.no_credential, failure.reason);
-            try testing.expectEqual(@as(usize, 1), failure.helpers.len);
+            try expect.failure(error.CredentialsUnavailable, result);
+            try expect.equal(auth.Failure.Reason.no_credential, failure.reason);
+            try expect.equal(@as(usize, 1), failure.helpers.len);
             try testing.expectEqualStrings("osxkeychain", failure.helpers[0].command);
-            try testing.expectEqual(auth.Failure.Answer.nothing, failure.helpers[0].answer);
+            try expect.equal(auth.Failure.Answer.nothing, failure.helpers[0].answer);
             try testing.expect(!failure.prompt_available);
-            try testing.expectEqual(@as(?u16, 401), failure.status);
+            try expect.equal(@as(?u16, 401), failure.status);
             try testing.expectEqualStrings(url, failure.url);
             try testing.expectEqualStrings("Basic realm=\"relic\"", failure.challenges[0]);
         }
@@ -388,7 +389,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
             if (who == 0) {
                 var o = try person.git(io, r.dir, &.{ "fetch", "-q", "origin" });
                 defer o.deinit(gpa);
-                try testing.expectEqual(std.mem.eql(u8, password, "secret"), o.succeeded());
+                try expect.equal(std.mem.eql(u8, password, "secret"), o.succeeded());
             } else {
                 var locations: user_config.Locations = undefined;
                 var repo = try person.open(io, r.dir, &locations);
@@ -399,7 +400,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
                     outcome.deinit();
                     try testing.expectEqualStrings("secret", password);
                 } else |err| {
-                    try testing.expectEqual(error.AuthenticationFailed, err);
+                    try expect.equal(error.AuthenticationFailed, err);
                     try testing.expectEqualStrings("wrong", password);
                 }
             }
@@ -499,24 +500,24 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
         defer locations.deinit();
         var failure: auth.Failure = .{};
         defer failure.deinit();
-        try testing.expectError(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+        try expect.failure(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .auth_failure = &failure,
         }));
-        try testing.expectEqual(case.reason, failure.reason);
-        try testing.expectEqual(url_mod.Scheme.http, failure.scheme);
+        try expect.equal(case.reason, failure.reason);
+        try expect.equal(url_mod.Scheme.http, failure.scheme);
         try testing.expectEqualStrings(url, failure.url);
-        try testing.expectEqual(@as(usize, 1), failure.helpers.len);
+        try expect.equal(@as(usize, 1), failure.helpers.len);
         try testing.expectEqualStrings(helper, failure.helpers[0].command);
-        try testing.expectEqual(case.helper, failure.helpers[0].answer);
+        try expect.equal(case.helper, failure.helpers[0].answer);
         try testing.expect(!failure.prompt_available);
-        try testing.expectEqual(@as(?u16, 401), failure.status);
+        try expect.equal(@as(?u16, 401), failure.status);
         if (case.reason == .refused) {
             // The username refused, never the password; and the server's
             // own words, which git shows as `remote:` lines.
             try testing.expectEqualStrings("ada", failure.username.?);
-            try testing.expectEqual(auth.Failure.Source.helper, failure.source);
+            try expect.equal(auth.Failure.Source.helper, failure.source);
             const shown = try remoteLines(gpa, theirs.stderr);
             defer gpa.free(shown);
             try testing.expectEqualStrings(shown, failure.server_message);
@@ -535,9 +536,9 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
     defer locations.deinit();
     var failure: auth.Failure = .{};
     defer failure.deinit();
-    try testing.expectError(error.ProgramsNotGranted, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .auth_failure = &failure }));
-    try testing.expectEqual(auth.Failure.Reason.programs_not_granted, failure.reason);
-    try testing.expectEqual(auth.Failure.Answer.failed, failure.helpers[0].answer);
+    try expect.failure(error.ProgramsNotGranted, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .auth_failure = &failure }));
+    try expect.equal(auth.Failure.Reason.programs_not_granted, failure.reason);
+    try expect.equal(auth.Failure.Answer.failed, failure.helpers[0].answer);
 }
 
 test "a helper's bearer token is sent as git sends it, and handed back with its state" {
@@ -642,13 +643,13 @@ test "a helper that says continue=1 is asked again with its state and the server
     var repo = try person.open(io, by_relic.dir, &locations);
     defer repo.deinit(io);
     defer locations.deinit();
-    try testing.expectError(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } }));
+    try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } }));
     const ours = try person.log(io, "helper");
     defer gpa.free(ours);
     try testing.expectEqualStrings(theirs, ours);
     // Asked twice, the second time with the round's authtype and state;
     // nothing was erased.
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ours, "== get"));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, ours, "== get"));
     try testing.expect(std.mem.find(u8, ours, "authtype=Bearer\n") != null);
     try testing.expect(std.mem.find(u8, ours, "state[]=helper:round\n") != null);
     try testing.expect(std.mem.find(u8, ours, "== erase") == null);
@@ -818,7 +819,7 @@ test "ssh's refusal is named once ssh has ended, while something it started stil
     defer releaseHeld(io, release);
     var failure: auth.Failure = .{};
     defer failure.deinit();
-    try testing.expectError(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+    try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{
         .who = test_who,
         .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
         .auth_failure = &failure,
@@ -942,13 +943,13 @@ test "ssh's refusal of a key or a host is named, with what ssh said" {
         defer locations.deinit();
         var failure: auth.Failure = .{};
         defer failure.deinit();
-        try testing.expectError(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+        try expect.failure(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .auth_failure = &failure,
         }));
-        try testing.expectEqual(case.reason, failure.reason);
-        try testing.expectEqual(url_mod.Scheme.ssh, failure.scheme);
+        try expect.equal(case.reason, failure.reason);
+        try expect.equal(url_mod.Scheme.ssh, failure.scheme);
         try testing.expectEqualStrings("work-github:org/repo.git", failure.url);
         try testing.expectEqualStrings(case.said, failure.server_message);
         try testing.expectEqualStrings("git", failure.username.?);

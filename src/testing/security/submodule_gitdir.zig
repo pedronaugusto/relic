@@ -7,6 +7,7 @@
 //! one another.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 
 const submodule = @import("../../submodule/submodule.zig");
@@ -28,8 +29,8 @@ test "CVE-2019-1349, t7450-bad-git-dotfiles 'prevent git~1 squatting on Windows'
     // On Windows the squatting paths themselves are refused: `d\a` is a
     // path and `d.` is `d`.
     if (builtin.target.os.tag == .windows) {
-        try std.testing.expectEqual(safe_path.Reason.separator_inside_component, refusedFor("d\\a", .worktree, false, .{}).?);
-        try std.testing.expectEqual(safe_path.Reason.trailing_dot_or_space, refusedFor("d./a/x", .worktree, false, .{}).?);
+        try expect.equal(safe_path.Reason.separator_inside_component, refusedFor("d\\a", .worktree, false, .{}).?);
+        try expect.equal(safe_path.Reason.trailing_dot_or_space, refusedFor("d./a/x", .worktree, false, .{}).?);
     }
     // Everywhere: files already in the submodule's path, as the aliased
     // checkout leaves them, keep the clone out.
@@ -58,9 +59,9 @@ test "CVE-2019-1349, t7450-bad-git-dotfiles 'prevent git~1 squatting on Windows'
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &c };
     var refusal: submodule.Refusal = .{};
-    try std.testing.expectError(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal }));
+    try expect.failure(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal }));
     try std.testing.expectEqualStrings("d/a", refusal.path());
-    try std.testing.expectEqual(@as(u32, 0), t.clones);
-    try std.testing.expectError(error.FileNotFound, c.dir.access(io, "d/a/.git", .{}));
-    try std.testing.expectError(error.FileNotFound, c.dir.access(io, ".git/modules/d/a", .{}));
+    try expect.equal(@as(u32, 0), t.clones);
+    try expect.failure(error.FileNotFound, c.dir.access(io, "d/a/.git", .{}));
+    try expect.failure(error.FileNotFound, c.dir.access(io, ".git/modules/d/a", .{}));
 }

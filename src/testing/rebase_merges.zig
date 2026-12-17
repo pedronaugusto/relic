@@ -8,6 +8,7 @@
 //! octopus, and a commit upstream already has by patch id.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -117,7 +118,7 @@ test "rebase_merges writes git's sheet, labels and resets and merges, and makes 
                 };
                 var outcome = try rebase.start(gpa, io, &repo, main, .{ .who = who, .onto_name = "main", .interactive = true, .rebase_merges = case.mode });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
                 try expectSame(&pair, io);
             }
         }
@@ -142,7 +143,7 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
         defer repo.deinit(io);
         var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .rebase_merges = case.given });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
         try expectSame(&pair, io);
     }
 
@@ -151,9 +152,9 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
     defer pair.deinit();
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "rebase.rebaseMerges", "cousins");
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "rebase", "--rebase-merges", "main" }));
+    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "rebase", "--rebase-merges", "main" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try std.testing.expectError(error.InvalidRebaseMergesSetting, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .rebase_merges = .no_rebase_cousins }));
+    try expect.failure(error.InvalidRebaseMergesSetting, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .rebase_merges = .no_rebase_cousins }));
     try expectSame(&pair, io);
 }

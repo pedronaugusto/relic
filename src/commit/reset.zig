@@ -13,6 +13,7 @@
 //! Neither moves `HEAD`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const git_mod = @import("../testing/git.zig");
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
@@ -325,5 +326,5 @@ test "reset writes through the target tree's attributes as git reset hard does" 
     try toTree(gpa, io, &repo, .{ .index = &idx, .tree = tree, .mode = .hard, .blocked = null });
     const actual = try fixture.dir.readFileAlloc(io, "file", gpa, .limited(100));
     defer gpa.free(actual);
-    try std.testing.expectEqualSlices(u8, expected, actual);
+    try expect.equalSlices(u8, expected, actual);
 }

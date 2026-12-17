@@ -8,6 +8,7 @@
 //! no bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const side_band = @import("side_band.zig");
 const pkt_line = @import("../codec.zig").pkt_line;
@@ -94,14 +95,14 @@ fn anyBand(_: void, case: *shakedown.Case) !void {
     defer out.deinit();
     const result = demux.interface.streamRemaining(&out.writer);
     // Channel 1's bytes, as sent, up to what ends the stream.
-    try testing.expectEqualSlices(u8, data.items, out.written());
+    try expect.equalSlices(u8, data.items, out.written());
     if (outcome) |err| {
-        try testing.expectError(error.ReadFailed, result);
-        try testing.expectEqual(err, demux.err.?);
+        try expect.failure(error.ReadFailed, result);
+        try expect.equal(err, demux.err.?);
         if (err == error.RemoteError) try testing.expectEqualStrings(message[0..message_len], demux.message());
     } else {
         _ = try result;
-        try testing.expectEqual(null, demux.err);
+        try expect.equal(null, demux.err);
     }
 }
 
@@ -137,12 +138,12 @@ fn anySend(_: void, case: *shakedown.Case) !void {
     while (rest.len != 0) {
         const size = try std.fmt.parseUnsigned(usize, rest[0..4], 16);
         try testing.expect(size >= 6 and size - 5 <= room);
-        try testing.expectEqual(channel, rest[4]);
+        try expect.equal(channel, rest[4]);
         try joined.appendSlice(gpa, rest[5..size]);
         rest = rest[size..];
-        if (rest.len != 0) try testing.expectEqual(room, size - 5);
+        if (rest.len != 0) try expect.equal(room, size - 5);
     }
-    try testing.expectEqualSlices(u8, bytes, joined.items);
+    try expect.equalSlices(u8, bytes, joined.items);
 }
 
 test "property: send cuts bytes into packets of the band's length on the channel asked, and writes nothing for none" {

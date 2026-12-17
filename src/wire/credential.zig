@@ -32,6 +32,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const SecretBytes = aegis.SecretBytes;
 const decimal = @import("../text.zig").decimal;
@@ -1429,7 +1430,7 @@ test "credential sections match as git's urlmatch and partial match have them" {
         var both = try configuredFor(text, case.url);
         defer both.config.deinit();
         defer both.session.deinit();
-        testing.expectEqual(case.applies, both.session.settings.?.helpers.len == 1) catch |err| {
+        expect.equal(case.applies, both.session.settings.?.helpers.len == 1) catch |err| {
             std.debug.print("pattern {s}, url {s}\n", .{ case.pattern, case.url });
             return err;
         };
@@ -1453,7 +1454,7 @@ test "a helper list follows git's rule that an empty value clears it" {
     defer both.config.deinit();
     defer both.session.deinit();
     const settings = both.session.settings.?;
-    try testing.expectEqual(@as(usize, 2), settings.helpers.len);
+    try expect.equal(@as(usize, 2), settings.helpers.len);
     try testing.expectEqualStrings("!second --flag", settings.helpers[0]);
     try testing.expectEqualStrings("third", settings.helpers[1]);
     try testing.expectEqualStrings("ada", both.session.username.?);
@@ -1472,7 +1473,7 @@ test "a credential setting git dies on is refused" {
         defer config.deinit();
         var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
         defer session.deinit();
-        try testing.expectError(error.InvalidCredentialSetting, session.fill(testing.io, .{ .config = &config }));
+        try expect.failure(error.InvalidCredentialSetting, session.fill(testing.io, .{ .config = &config }));
     }
 }
 
@@ -1491,8 +1492,8 @@ test "a URL's parts are read as git's credential_from_url reads them" {
     try testing.expect(!empty.username_from_url);
     try testing.expectEqualStrings("h%00x", empty.host.?);
     try testing.expect(empty.path == null);
-    try testing.expectError(error.NoScheme, UrlParts.read(gpa, "h/r", false));
-    try testing.expectError(error.CredentialValueUnsafe, UrlParts.read(gpa, "https://h/a%0a", false));
+    try expect.failure(error.NoScheme, UrlParts.read(gpa, "h/r", false));
+    try expect.failure(error.CredentialValueUnsafe, UrlParts.read(gpa, "https://h/a%0a", false));
     var partial = try UrlParts.read(gpa, "u@/p", true);
     defer partial.deinit(gpa);
     try testing.expect(partial.host == null and partial.protocol == null);
@@ -1510,10 +1511,10 @@ test "a URL whose user decodes to a newline is refused before any helper is aske
         defer session.deinit();
         // No programs are granted: a helper reached would be
         // `ProgramsNotGranted`.
-        try testing.expectError(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
-        try testing.expectError(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
+        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
+        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
         try testing.expect(session.authorization() == null);
-        try testing.expectEqual(@as(usize, 0), session.asked.items.len);
+        try expect.equal(@as(usize, 0), session.asked.items.len);
     }
 }
 
@@ -1538,7 +1539,7 @@ test "a value with a newline is never written to a helper, nor one with a carria
             if (with != null and case.cr) {
                 try session.write(&out.writer, .helper);
             } else {
-                try testing.expectError(error.CredentialValueUnsafe, session.write(&out.writer, .helper));
+                try expect.failure(error.CredentialValueUnsafe, session.write(&out.writer, .helper));
             }
         }
     }
@@ -1550,7 +1551,7 @@ test "a refused credential is forgotten even when a helper cannot be told" {
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://ada:secret@example.com/r.git") };
     defer session.deinit();
     try testing.expect(session.hasInitial());
-    try testing.expectError(error.ProgramsNotGranted, session.reject(testing.io, .{ .config = &config }));
+    try expect.failure(error.ProgramsNotGranted, session.reject(testing.io, .{ .config = &config }));
     try testing.expect(session.password == null);
     try testing.expect(session.username == null);
     try testing.expectEqualStrings("ada", session.refused_username.?);
@@ -1564,13 +1565,13 @@ test "a helper's answer is read a line at a time, to an empty line or one with n
     try testing.expectEqualStrings("a", session.username.?);
     try testing.expectEqualStrings("p\r", session.exposePassword().?);
     try testing.expectEqualStrings("h", session.host.?);
-    try testing.expectError(error.InvalidCredentialAnswer, session.readAnswer(.init("quit=maybe\n")));
+    try expect.failure(error.InvalidCredentialAnswer, session.readAnswer(.init("quit=maybe\n")));
     _ = try session.readAnswer(.init("password_expiry_utc=-1\n"));
-    try testing.expectEqual(no_expiry, session.password_expiry_utc);
+    try expect.equal(no_expiry, session.password_expiry_utc);
     _ = try session.readAnswer(.init("password_expiry_utc= 12x\n"));
-    try testing.expectEqual(@as(u64, 12), session.password_expiry_utc);
+    try expect.equal(@as(u64, 12), session.password_expiry_utc);
     _ = try session.readAnswer(.init("password_expiry_utc=99999999999999999999\n"));
-    try testing.expectEqual(no_expiry, session.password_expiry_utc);
+    try expect.equal(no_expiry, session.password_expiry_utc);
 }
 
 test "fuzz: a helper's answer is read or ignored, never trusted into a crash" {

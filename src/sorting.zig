@@ -13,6 +13,7 @@
 //! `std.sort.insertion`, itself stable and a few hundred instructions.
 
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const Allocator = std.mem.Allocator;
 
 /// Sorts `items` by `lessThan` as `std.mem.sort` does: rising, and equal items in the
@@ -74,7 +75,7 @@ test "equal items keep the order they had, as std.mem.sort keeps them" {
     var want = items;
     std.mem.sort(Pair, &want, {}, byKey);
     try stable(Pair, testing.allocator, &items, {}, byKey);
-    try testing.expectEqualSlices(Pair, &want, &items);
+    try expect.equalSlices(Pair, &want, &items);
 }
 
 test "any list sorts as std.mem.sort sorts it, ties and all" {
@@ -87,7 +88,7 @@ test "any list sorts as std.mem.sort sorts it, ties and all" {
         var want = items;
         std.mem.sort(Pair, want[0..n], {}, byKey);
         try stable(Pair, testing.allocator, items[0..n], {}, byKey);
-        try testing.expectEqualSlices(Pair, want[0..n], items[0..n]);
+        try expect.equalSlices(Pair, want[0..n], items[0..n]);
     }
 }
 
@@ -99,10 +100,10 @@ test "a comparator's context is the caller's, and an allocation that fails leave
     };
     var items = [_]Pair{ .{ .key = 1, .at = 0 }, .{ .key = 3, .at = 1 }, .{ .key = 2, .at = 2 } };
     try stable(Pair, testing.allocator, &items, true, Descending.less);
-    try testing.expectEqualSlices(u8, &.{ 3, 2, 1 }, &.{ items[0].key, items[1].key, items[2].key });
+    try expect.equalSlices(u8, &.{ 3, 2, 1 }, &.{ items[0].key, items[1].key, items[2].key });
 
     var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
     const before = items;
-    try testing.expectError(error.OutOfMemory, stable(Pair, failing.allocator(), &items, false, Descending.less));
-    try testing.expectEqualSlices(Pair, &before, &items);
+    try expect.failure(error.OutOfMemory, stable(Pair, failing.allocator(), &items, false, Descending.less));
+    try expect.equalSlices(Pair, &before, &items);
 }

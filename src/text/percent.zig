@@ -4,6 +4,7 @@
 //! same pair of digits.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 
@@ -70,13 +71,13 @@ pub fn decodeInto(out: []u8, text: []const u8, nul: Nul) usize {
 
 test "escapes are read as git reads them" {
     const testing = std.testing;
-    try testing.expectEqual(@as(?u8, 0x41), hexPair('4', '1'));
-    try testing.expectEqual(@as(?u8, 0xff), hexPair('F', 'f'));
+    try expect.equal(@as(?u8, 0x41), hexPair('4', '1'));
+    try expect.equal(@as(?u8, 0xff), hexPair('F', 'f'));
     // A sign is not a digit, as Zig's integer parser would take it.
-    try testing.expectEqual(@as(?u8, null), hexPair('+', '1'));
-    try testing.expectEqual(@as(?u8, null), hexPair(' ', '1'));
-    try testing.expectEqual(@as(?u8, null), escapeAt("%4", 0));
-    try testing.expectEqual(@as(?u8, '\n'), escapeAt("a%0a", 1));
+    try expect.equal(@as(?u8, null), hexPair('+', '1'));
+    try expect.equal(@as(?u8, null), hexPair(' ', '1'));
+    try expect.equal(@as(?u8, null), escapeAt("%4", 0));
+    try expect.equal(@as(?u8, '\n'), escapeAt("a%0a", 1));
 
     const gpa = testing.allocator;
     const plain = try decode(gpa, "a%20b%2%zz%+1%41", .decode);

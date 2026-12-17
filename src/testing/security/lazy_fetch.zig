@@ -10,6 +10,7 @@ const suite = @import("../helpers.zig");
 const object = @import("../../object/object.zig");
 const testgit = @import("../git.zig");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 
 const clone_mod = @import("../../transport/clone.zig");
@@ -58,6 +59,6 @@ test "CVE-2024-32465, t0411-clone-from-partial 'local clone must not fetch from 
             var repo = opened;
             repo.deinit(io);
         } else |_| {}
-        try std.testing.expectError(error.FileNotFound, owner.dir.access(io, "script-executed", .{}));
+        try expect.failure(error.FileNotFound, owner.dir.access(io, "script-executed", .{}));
     }
 }

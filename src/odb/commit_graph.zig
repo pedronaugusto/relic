@@ -15,6 +15,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -437,7 +438,7 @@ pub const Graph = struct {
 test "a graph that is not one is refused by name" {
     const gpa = std.testing.allocator;
     const bytes = try gpa.dupe(u8, "not a graph at all");
-    try std.testing.expectError(error.NotACommitGraph, Graph.parse(gpa, .sha1, bytes));
+    try expect.failure(error.NotACommitGraph, Graph.parse(gpa, .sha1, bytes));
 }
 
 test "a non-monotonic commit-graph fanout is corrupt" {
@@ -462,7 +463,7 @@ test "a non-monotonic commit-graph fanout is corrupt" {
     std.mem.writeInt(u32, bytes[fanout_at + 255 * 4 ..][0..4], 1, .big);
 
     var graph = Graph.parse(gpa, .sha1, bytes) catch |err| {
-        try std.testing.expectEqual(error.CorruptCommitGraph, err);
+        try expect.equal(error.CorruptCommitGraph, err);
         return;
     };
     graph.deinit();
@@ -485,7 +486,7 @@ fn fuzzGraph(_: void, case: *shakedown.Case) anyerror!void {
     var i: u32 = 0;
     while (i < @min(graph.count, 64)) : (i += 1) {
         // A graph that parsed refuses a row past its tables by name.
-        if (graph.commitAt(i)) |_| {} else |err| try std.testing.expectEqual(error.CorruptCommitGraph, err);
+        if (graph.commitAt(i)) |_| {} else |err| try expect.equal(error.CorruptCommitGraph, err);
         if (graph.parentsOf(gpa, i)) |parents| gpa.free(parents) else |err| try std.testing.expect(Graph.refuses(err));
     }
 }
@@ -506,12 +507,12 @@ test "a position past a commit graph's tables is refused, not read past" {
     defer graph.deinit();
     const parents = try graph.parentsOf(gpa, 3);
     defer gpa.free(parents);
-    try std.testing.expectEqual(@as(usize, 3), parents.len);
+    try expect.equal(@as(usize, 3), parents.len);
     for (names[0..3], parents) |want, got| try std.testing.expect(want.eql(got));
-    try std.testing.expectEqual(@as(?u64, 20 + 0x9000_0000), (try graph.commitAt(3)).generation);
-    try std.testing.expectEqual(@as(?u32, 3), try graph.find(names[3]));
-    try std.testing.expectError(error.CorruptCommitGraph, graph.nameAt(4));
-    try std.testing.expectError(error.CorruptCommitGraph, graph.commitAt(4));
+    try expect.equal(@as(?u64, 20 + 0x9000_0000), (try graph.commitAt(3)).generation);
+    try expect.equal(@as(?u32, 3), try graph.find(names[3]));
+    try expect.failure(error.CorruptCommitGraph, graph.nameAt(4));
+    try expect.failure(error.CorruptCommitGraph, graph.commitAt(4));
 }
 
 test "a refused on-disk commit graph releases its bytes once" {
@@ -521,7 +522,7 @@ test "a refused on-disk commit graph releases its bytes once" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "info");
     try tmp.dir.writeFile(io, .{ .sub_path = "info/commit-graph", .data = "nope" });
-    try std.testing.expectError(error.NotACommitGraph, Graph.open(gpa, io, tmp.dir, .sha1));
+    try expect.failure(error.NotACommitGraph, Graph.open(gpa, io, tmp.dir, .sha1));
 }
 
 test "commit graph chain discovery preserves filesystem refusals" {
@@ -534,7 +535,7 @@ test "commit graph chain discovery preserves filesystem refusals" {
     for ([_]Io.Dir.AccessError{ error.AccessDenied, error.InputOutput, error.Canceled }) |err| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = 1 } }, .fault = .{ .fail = err }, .times = 0 }};
         try faults.setPlan(&plan);
-        try std.testing.expectError(err, Graph.open(std.testing.allocator, io, tmp.dir, .sha1));
+        try expect.failure(err, Graph.open(std.testing.allocator, io, tmp.dir, .sha1));
     }
 }
 

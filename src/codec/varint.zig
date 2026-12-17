@@ -7,6 +7,7 @@
 //! other is the classic way to read a pack slightly wrong.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 
 /// Errors from reading a varint.
 pub const Error = error{
@@ -60,12 +61,12 @@ test "offset varints round trip and have one spelling each" {
     for ([_]u64{ 0, 1, 127, 128, 129, 255, 16_383, 16_384, 1 << 40 }) |value| {
         const written = writeOffset(&buf, value);
         const read = try readOffset(written);
-        try std.testing.expectEqual(value, read.value);
-        try std.testing.expectEqual(written.len, read.len);
+        try expect.equal(value, read.value);
+        try expect.equal(written.len, read.len);
     }
 }
 
 test "a truncated offset varint is a named error" {
-    try std.testing.expectError(error.Truncated, readOffset(&.{}));
-    try std.testing.expectError(error.Truncated, readOffset(&.{0x80}));
+    try expect.failure(error.Truncated, readOffset(&.{}));
+    try expect.failure(error.Truncated, readOffset(&.{0x80}));
 }

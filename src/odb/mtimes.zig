@@ -12,6 +12,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -138,19 +139,19 @@ test "parse takes git's layout and refuses what git refuses" {
     std.mem.writeInt(u32, bytes[16..20], 7, .big);
     const times = try parse(gpa, &bytes, 2);
     defer gpa.free(times);
-    try std.testing.expectEqualSlices(u32, &.{ 1700000000, 7 }, times);
+    try expect.equalSlices(u32, &.{ 1700000000, 7 }, times);
 
-    try std.testing.expectError(error.InvalidMtimes, parse(gpa, &bytes, 3));
-    try std.testing.expectError(error.InvalidMtimes, parse(gpa, bytes[0..11], 0));
+    try expect.failure(error.InvalidMtimes, parse(gpa, &bytes, 3));
+    try expect.failure(error.InvalidMtimes, parse(gpa, bytes[0..11], 0));
     var other = bytes;
     std.mem.writeInt(u32, other[4..8], 2, .big);
-    try std.testing.expectError(error.InvalidMtimes, parse(gpa, &other, 2));
+    try expect.failure(error.InvalidMtimes, parse(gpa, &other, 2));
     other = bytes;
     std.mem.writeInt(u32, other[8..12], 3, .big);
-    try std.testing.expectError(error.InvalidMtimes, parse(gpa, &other, 2));
+    try expect.failure(error.InvalidMtimes, parse(gpa, &other, 2));
     other = bytes;
     other[0] = 'X';
-    try std.testing.expectError(error.InvalidMtimes, parse(gpa, &other, 2));
+    try expect.failure(error.InvalidMtimes, parse(gpa, &other, 2));
 }
 
 test {

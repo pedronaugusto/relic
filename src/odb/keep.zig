@@ -2,6 +2,7 @@
 //! share it under the marker's lock. A foreign marker is never removed.
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown_mod = @import("shakedown");
 const Io = std.Io;
@@ -136,7 +137,7 @@ test "keep tokens retain shared and foreign markers" {
     a.deinit(io);
     try tmp.dir.access(io, name, .{});
     b.deinit(io);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, name, .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, name, .{}));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "external keep\n" });
     var c = try Token.open(gpa, io, tmp.dir, oid);
     c.deinit(io);
@@ -157,8 +158,8 @@ test "keep acquisition allocation failures abandon no lock or marker" {
             // Isolate acquisition failures; cleanup has its own conservative-failure contract.
             token.listing.?.gpa = std.testing.allocator;
             token.deinit(io);
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep", .{}));
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep.lock", .{}));
+            try expect.failure(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep", .{}));
+            try expect.failure(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep.lock", .{}));
         }
     }.exercise, .{});
 }
@@ -183,9 +184,9 @@ test "keep cleanup survives cancellation of its owner" {
     defer _ = worker.cancel(io) catch {};
     try ready.wait(io);
     try tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep", .{});
-    try std.testing.expectError(error.Canceled, worker.cancel(io));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep.lock", .{}));
+    try expect.failure(error.Canceled, worker.cancel(io));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "pack-1111111111111111111111111111111111111111.keep.lock", .{}));
 }
 
 test "keep cleanup failure preserves the marker rather than exposing objects" {
@@ -205,7 +206,7 @@ test "keep cleanup failure preserves the marker rather than exposing objects" {
     std.testing.log_level = level;
     const marker = "pack-1111111111111111111111111111111111111111.keep";
     try tmp.dir.access(io, marker, .{});
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, marker ++ ".lock", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, marker ++ ".lock", .{}));
     const bytes = try tmp.dir.readFileAlloc(io, marker, gpa, .unlimited);
     defer gpa.free(bytes);
     try std.testing.expect(std.mem.startsWith(u8, bytes, Token.header));
@@ -225,7 +226,7 @@ test "a token over a foreign marker holds no entry, and finishing it changes not
     defer warnings.deinit();
     try token.finish(io, &warnings);
     token.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), warnings.items.items.len);
+    try expect.equal(@as(usize, 0), warnings.items.items.len);
     const bytes = try tmp.dir.readFileAlloc(io, marker, gpa, .unlimited);
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("external keep\n", bytes);
@@ -264,8 +265,8 @@ test "a finish whose release fails keeps the marker and records a warning, the o
     defer warnings.deinit();
     try token.finish(io, &warnings);
     token.deinit(io);
-    try std.testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+    try expect.equal(@as(usize, 1), warnings.items.items.len);
     try std.testing.expectEqualStrings(marker, warnings.items.items[0].keep_left.path);
     try tmp.dir.access(io, marker, .{});
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, marker ++ ".lock", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, marker ++ ".lock", .{}));
 }

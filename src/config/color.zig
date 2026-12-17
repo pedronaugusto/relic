@@ -5,6 +5,7 @@
 //! here; what it paints with them is the writer's.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const config_mod = @import("config.zig");
 const decimal = @import("../text.zig").decimal;
@@ -357,16 +358,16 @@ test "colour values are the sequences git's color_parse writes" {
         try std.testing.expectEqualStrings(case[1], got.bytes());
     }
     for ([_][]const u8{ "red blue green", "Bold", "-2", "256", "1_0", "#ggg", "#ff00", "nope" }) |bad| {
-        try std.testing.expectError(error.InvalidColor, parse(bad));
+        try expect.failure(error.InvalidColor, parse(bad));
     }
 }
 
 test "colour settings as git_config_colorbool reads them, color.ui beneath the writer's own" {
-    try std.testing.expectEqual(When.auto, try parseWhen(null));
-    try std.testing.expectEqual(When.always, try parseWhen("Always"));
-    try std.testing.expectEqual(When.never, try parseWhen("false"));
-    try std.testing.expectEqual(When.auto, try parseWhen("1"));
-    try std.testing.expectError(error.InvalidColorSetting, parseWhen("sometimes"));
+    try expect.equal(When.auto, try parseWhen(null));
+    try expect.equal(When.always, try parseWhen("Always"));
+    try expect.equal(When.never, try parseWhen("false"));
+    try expect.equal(When.auto, try parseWhen("1"));
+    try expect.failure(error.InvalidColorSetting, parseWhen("sometimes"));
 
     const gpa = std.testing.allocator;
     var config = try config_mod.Config.parseText(gpa, "[color]\n\tui = always\n\tdiff = auto\n", .local);

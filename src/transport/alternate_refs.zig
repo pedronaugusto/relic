@@ -9,6 +9,7 @@
 //! so what an alternate holds is not sent again.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -162,6 +163,6 @@ test "a cancel that lands in finding an alternate's refs is returned, not taken 
         if (read(gpa, faults.io(), &repo, null, null)) |tips| {
             gpa.free(tips);
             return error.TestUnexpectedResult;
-        } else |err| try std.testing.expectEqual(error.Canceled, err);
+        } else |err| try expect.equal(error.Canceled, err);
     }
 }

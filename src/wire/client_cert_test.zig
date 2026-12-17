@@ -7,6 +7,7 @@ const client_cert = @import("client_cert.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fetch_mod = @import("../transport/fetch.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
@@ -139,7 +140,7 @@ test "the certificates relic reads answer OpenSSL's demand for one in TLS 1.3 an
         }
         // No certificate, and one from an authority the server does not
         // trust, are refused by the server, and named for what they are.
-        try testing.expectError(error.ClientCertificateRejected, relicGet(gpa, io, pki, server.port, null));
+        try expect.failure(error.ClientCertificateRejected, relicGet(gpa, io, pki, server.port, null));
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const strange = try pki.path("p256.stranger.pem");
@@ -148,7 +149,7 @@ test "the certificates relic reads answer OpenSSL's demand for one in TLS 1.3 an
         defer gpa.free(strange_key);
         const stranger = try client_cert.load(gpa, io, .{ .cert = strange, .key = strange_key }, .{ .passphrase = null });
         defer stranger.deinit();
-        try testing.expectError(error.ClientCertificateRejected, relicGet(gpa, io, pki, server.port, stranger));
+        try expect.failure(error.ClientCertificateRejected, relicGet(gpa, io, pki, server.port, stranger));
     }
 }
 
@@ -291,7 +292,7 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
 
     const relic_result = relicFetch(gpa, io, by_relic.dir, &env);
     if (case.refused) |want| {
-        try testing.expectError(want, relic_result);
+        try expect.failure(want, relic_result);
     } else try relic_result;
     if (case.relic_only) return;
 
@@ -357,7 +358,7 @@ fn sideBySideWithout(gpa: Allocator, io: Io, front: *testremote.TlsFront, url: [
     try by_git.addRemote(io, "origin", url);
     try by_git.setConfig(io, "http.sslCAInfo", front.cert_path);
     if (try testgit.offersSslBackend(gpa, io, "openssl")) try by_git.setConfig(io, "http.sslBackend", "openssl");
-    try testing.expectError(error.ClientCertificateRejected, relicFetch(gpa, io, by_git.dir, &env));
+    try expect.failure(error.ClientCertificateRejected, relicFetch(gpa, io, by_git.dir, &env));
     if (testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", false)) |out| {
         gpa.free(out);
         return error.TestUnexpectedResult;

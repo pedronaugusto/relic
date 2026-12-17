@@ -4,6 +4,7 @@
 //! canceled gives the answer it gives without the wrapper.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -93,7 +94,7 @@ fn scans(s: *const Scan, io: Io) !void {
     inline for (.{ statusCount, addCount, grepCount, checkoutCount }) |op| {
         const expected = try op(std.testing.io, s);
         var counter = cancel.counted(io);
-        try std.testing.expectEqual(expected, try asTask(counter.io(), op, s));
+        try expect.equal(expected, try asTask(counter.io(), op, s));
         try std.testing.expect(cancel.points(&counter) >= files);
         try cancel.expectCanceled(io, files / 2, 0, op, .{s});
     }

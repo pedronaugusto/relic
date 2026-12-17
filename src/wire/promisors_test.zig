@@ -4,6 +4,7 @@
 const local = @import("../transport/local.zig");
 const clone_mod = @import("../transport/clone.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -152,7 +153,7 @@ test "a fetch takes and stores what a server advertises as git fetch does" {
     for (warnings.items.items) |w| {
         if (w == .promisor_stored) stored += 1;
     }
-    try testing.expectEqual(@as(usize, 2), stored);
+    try expect.equal(@as(usize, 2), stored);
 }
 
 test "a clone with the filter auto takes it from the promisor remotes taken, as git clone does" {
@@ -245,7 +246,7 @@ test "git 2.56, a request naming promisor-remote with no value ends the conversa
     var in = fixed.limited(.unlimited, &buffer);
     var answer: Io.Writer.Allocating = .init(gpa);
     defer answer.deinit();
-    try testing.expectError(error.ProtocolError, s.serveRequest(&answer.writer, &in.interface));
+    try expect.failure(error.ProtocolError, s.serveRequest(&answer.writer, &in.interface));
     try testing.expectEqualStrings("", answer.written());
 }
 

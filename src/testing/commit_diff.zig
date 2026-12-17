@@ -6,6 +6,7 @@
 //! what `-m` shows under `log.diffMerges`, as `git log -m -p` writes it.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -209,7 +210,7 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
     defer sink.deinit();
     for ([_][]const u8{ "main", "octopus" }) |rev| {
         const commit = try oidOf(gpa, io, &git, rev);
-        try std.testing.expectError(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{}));
+        try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{}));
     }
 }
 
@@ -251,6 +252,6 @@ test "-m shows what log.diffMerges names, as git log -m -p writes it" {
     try git.exec(io, &.{ "config", "--replace-all", "log.diffMerges", "bogus" });
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectError(error.InvalidDiffMergesSetting, commit_diff.configured(repo.configuration()));
-    try std.testing.expectEqual(null, commit_diff.Merges.parse("Separate", .separate));
+    try expect.failure(error.InvalidDiffMergesSetting, commit_diff.configured(repo.configuration()));
+    try expect.equal(null, commit_diff.Merges.parse("Separate", .separate));
 }

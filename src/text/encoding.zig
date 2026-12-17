@@ -33,6 +33,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const xenoglyph = @import("xenoglyph");
@@ -482,11 +483,11 @@ fn appendInt(comptime T: type, a: Allocator, out: *std.ArrayList(u8), value: T, 
 const testing = std.testing;
 
 test "names are read as git compares them" {
-    try testing.expectEqual(Encoding.utf16le, Encoding.fromName("UTF-16LE").?);
-    try testing.expectEqual(Encoding.utf16le, Encoding.fromName("utf16le").?);
-    try testing.expectEqual(Encoding.utf16be, Encoding.fromName("utf16be").?);
-    try testing.expectEqual(Encoding.utf16be_bom, Encoding.fromName("UTF-16BE-BOM").?);
-    try testing.expectEqual(Encoding.utf32, Encoding.fromName("Utf-32").?);
+    try expect.equal(Encoding.utf16le, Encoding.fromName("UTF-16LE").?);
+    try expect.equal(Encoding.utf16le, Encoding.fromName("utf16le").?);
+    try expect.equal(Encoding.utf16be, Encoding.fromName("utf16be").?);
+    try expect.equal(Encoding.utf16be_bom, Encoding.fromName("UTF-16BE-BOM").?);
+    try expect.equal(Encoding.utf32, Encoding.fromName("Utf-32").?);
     try testing.expect(Encoding.fromName("SHIFT-JIS") == null);
     try testing.expect(Encoding.fromName("UTF-16-LE") == null);
     try testing.expect(isUtf8("utf8") and isUtf8("UTF-8") and !isUtf8("UTF-16"));
@@ -496,22 +497,22 @@ test "the byte order mark is required, prohibited or written as git says" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectError(error.BomRequired, toUtf8(a, .utf16, "a\x00"));
-    try testing.expectError(error.BomProhibited, toUtf8(a, .utf16le, "\xff\xfea\x00"));
-    try testing.expectError(error.BomProhibited, toUtf8(a, .utf32be, "\x00\x00\xfe\xff\x00\x00\x00a"));
+    try expect.failure(error.BomRequired, toUtf8(a, .utf16, "a\x00"));
+    try expect.failure(error.BomProhibited, toUtf8(a, .utf16le, "\xff\xfea\x00"));
+    try expect.failure(error.BomProhibited, toUtf8(a, .utf32be, "\x00\x00\xfe\xff\x00\x00\x00a"));
     try testing.expectEqualStrings("a\xc3\xa9", try toUtf8(a, .utf16, "\xff\xfea\x00\xe9\x00"));
     try testing.expectEqualStrings("a", try toUtf8(a, .utf16, "\xfe\xff\x00a"));
     try testing.expectEqualStrings("\xf0\x9f\x98\x80", try toUtf8(a, .utf16be, "\xd8\x3d\xde\x00"));
     try testing.expectEqualStrings("", try toUtf8(a, .utf16, ""));
-    try testing.expectError(error.InvalidContent, toUtf8(a, .utf16le, "a\x00b"));
-    try testing.expectError(error.InvalidContent, toUtf8(a, .utf16le, "\x00\xd8a\x00"));
-    try testing.expectError(error.InvalidContent, toUtf8(a, .utf32le, "\x00\x00\x11\x00"));
+    try expect.failure(error.InvalidContent, toUtf8(a, .utf16le, "a\x00b"));
+    try expect.failure(error.InvalidContent, toUtf8(a, .utf16le, "\x00\xd8a\x00"));
+    try expect.failure(error.InvalidContent, toUtf8(a, .utf32le, "\x00\x00\x11\x00"));
 
     try testing.expectEqualStrings("\xff\xfea\x00", try fromUtf8(a, .utf16le_bom, "a"));
     try testing.expectEqualStrings("\x00a", try fromUtf8(a, .utf16be, "a"));
     try testing.expectEqualStrings("\x3d\xd8\x00\xde", try fromUtf8(a, .utf16le, "\xf0\x9f\x98\x80"));
     try testing.expectEqualStrings("", try fromUtf8(a, .utf32, ""));
-    try testing.expectError(error.InvalidContent, fromUtf8(a, .utf16le, "\xff"));
+    try expect.failure(error.InvalidContent, fromUtf8(a, .utf16le, "\xff"));
 }
 
 test "fuzz: any bytes convert in and back out to themselves, or are refused" {
@@ -525,7 +526,7 @@ test "fuzz: any bytes convert in and back out to themselves, or are refused" {
             const a = arena.allocator();
             for ([_]Encoding{ .utf16le, .utf16be, .utf32le, .utf32be }) |e| {
                 const utf8 = toUtf8(a, e, buf[0..len]) catch continue;
-                try testing.expectEqualSlices(u8, buf[0..len], try fromUtf8(a, e, utf8));
+                try expect.equalSlices(u8, buf[0..len], try fromUtf8(a, e, utf8));
             }
         }
     }.one, .{});
@@ -543,8 +544,8 @@ test "text is reencoded as iconv converts it, and stops where iconv stops" {
     try testing.expect(try reencode(a, "caf\xc3", "ISO-8859-1", "UTF-8") == null);
     try testing.expect(try reencode(a, "\xed\xa0\x80", "ISO-8859-1", "UTF-8") == null);
     try testing.expect(try reencode(a, "caf\xe9", "UTF-8", "US-ASCII") == null);
-    try testing.expectError(error.UnsupportedEncoding, reencode(a, "x", "UTF-8", "x-euc-jp"));
-    try testing.expectError(error.UnsupportedEncoding, reencode(a, "x", "UTF-16", "UTF-8"));
+    try expect.failure(error.UnsupportedEncoding, reencode(a, "x", "UTF-8", "x-euc-jp"));
+    try expect.failure(error.UnsupportedEncoding, reencode(a, "x", "UTF-16", "UTF-8"));
     try testing.expect(same(null, "utf8") and same("UTF-8", "utf-8") and same("latin1", "LATIN1"));
     try testing.expect(!same("latin1", "ISO-8859-1") and !same(null, "ISO-8859-1"));
 }
@@ -648,10 +649,10 @@ test "fuzz: Latin-1 converts to UTF-8 and back to itself" {
             const a = arena.allocator();
             const utf8 = (try reencode(a, buf[0..len], "UTF-8", "ISO-8859-1")).?;
             try testing.expect(std.unicode.utf8ValidateSlice(utf8));
-            try testing.expectEqualSlices(u8, buf[0..len], (try reencode(a, utf8, "ISO-8859-1", "UTF-8")).?);
+            try expect.equalSlices(u8, buf[0..len], (try reencode(a, utf8, "ISO-8859-1", "UTF-8")).?);
             // any bytes as UTF-8: converted only where they are UTF-8
             if (try reencode(a, buf[0..len], "UTF-8", "UTF-8")) |same_bytes| {
-                try testing.expectEqualSlices(u8, buf[0..len], same_bytes);
+                try expect.equalSlices(u8, buf[0..len], same_bytes);
             } else try testing.expect(!std.unicode.utf8ValidateSlice(buf[0..len]));
         }
     }.one, .{});
@@ -687,7 +688,7 @@ test "a decomposed name is composed as macOS's iconv composes it for git" {
         const got = precompose(case.in, &buffer);
         if (case.want) |want| {
             try testing.expectEqualStrings(want, got orelse return error.TestExpectedEqual);
-        } else try testing.expectEqual(null, got);
+        } else try expect.equal(null, got);
     }
 }
 
@@ -710,7 +711,7 @@ test "fuzz: a composed name is never longer and composes to itself" {
             // `a` and U+0323 are three bytes, and so is U+1EA1
             try testing.expect(once.len <= len);
             var again: [128]u8 = undefined;
-            try testing.expectEqual(null, precompose(once, again[0..once.len]));
+            try expect.equal(null, precompose(once, again[0..once.len]));
         }
     }.one, .{});
 }

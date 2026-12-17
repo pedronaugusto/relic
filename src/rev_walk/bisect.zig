@@ -30,6 +30,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const walk_input = @import("input.zig");
 const ctype = @import("../text.zig").ctype;
@@ -1398,13 +1399,13 @@ fn verifyGood(c: *Ctx, t: Terms, line: []const u8, run_options: RunOptions) Erro
 }
 
 test "git's pseudo-random step and integer square root" {
-    try std.testing.expectEqual(@as(i32, 181), sqrti(32768));
-    try std.testing.expectEqual(@as(i32, 0), sqrti(0));
-    try std.testing.expectEqual(@as(i32, 3), sqrti(9));
-    try std.testing.expectEqual(@as(i64, 0), estimateSteps(2));
-    try std.testing.expectEqual(@as(i64, 2), estimateSteps(7));
-    try std.testing.expectEqual(@as(i64, 2), estimateSteps(9));
-    try std.testing.expectEqual(@as(i64, 3), estimateSteps(12));
+    try expect.equal(@as(i32, 181), sqrti(32768));
+    try expect.equal(@as(i32, 0), sqrti(0));
+    try expect.equal(@as(i32, 3), sqrti(9));
+    try expect.equal(@as(i64, 0), estimateSteps(2));
+    try expect.equal(@as(i64, 2), estimateSteps(7));
+    try expect.equal(@as(i64, 2), estimateSteps(9));
+    try expect.equal(@as(i64, 3), estimateSteps(12));
 }
 
 test "fuzz: any log text replays to a value or a named error, and quoting round-trips" {
@@ -1428,7 +1429,7 @@ fn fuzzQuote(_: void, case: *shakedown.Case) anyerror!void {
         try expected.append(a, w);
     }
     const back = (try quote.sqDequoteWords(a, quoted.written())).?;
-    try std.testing.expectEqual(expected.items.len, back.len);
+    try expect.equal(expected.items.len, back.len);
     for (expected.items, back) |x, y| try std.testing.expectEqualStrings(x, y);
 }
 
@@ -1799,9 +1800,9 @@ test "bisect refuses what git refuses" {
             var u: Twin = undefined;
             try Twin.init(gpa, io, &u, format, 0);
             defer u.deinit(io);
-            try std.testing.expectError(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, .{ .who = test_who }));
-            try std.testing.expectError(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, .{ .who = test_who }));
-            try std.testing.expectError(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, .{ .who = test_who }));
+            try expect.failure(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, .{ .who = test_who }));
+            try expect.failure(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, .{ .who = test_who }));
+            try expect.failure(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, .{ .who = test_who }));
         }
     }.inFormat);
 }
@@ -1818,7 +1819,7 @@ test "bisect waits for good and bad commits, and skips a range, as git does" {
             // Waiting for both, then for a good commit.
             try expectReport(&t, io, &.{"start"}, start(gpa, io, &t.repo, &.{}, .{ .who = test_who }));
             try expectReport(&t, io, &.{ "bad", "HEAD" }, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{"HEAD"} }, .{ .who = test_who }));
-            try std.testing.expectError(error.TooManyBadRevisions, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{ "HEAD", "HEAD~1" } }, .{ .who = test_who }));
+            try expect.failure(error.TooManyBadRevisions, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{ "HEAD", "HEAD~1" } }, .{ .who = test_who }));
             try expectReport(&t, io, &.{ "good", "HEAD~4", "HEAD~6" }, mark(gpa, io, &t.repo, .{ .state = "good", .revs = &.{ "HEAD~4", "HEAD~6" } }, .{ .who = test_who }));
             try expectReport(&t, io, &.{ "skip", "HEAD~3..HEAD~1" }, mark(gpa, io, &t.repo, .{ .state = "skip", .revs = &.{"HEAD~3..HEAD~1"} }, .{ .who = test_who }));
         }
@@ -1841,8 +1842,8 @@ test "a reset when found is refused without a checkout and to nowhere" {
             var t: Twin = undefined;
             try Twin.init(gpa, io, &t, format, 0);
             defer t.deinit(io);
-            try std.testing.expectError(error.ResetWhenFoundWithoutCheckout, start(gpa, io, &t.repo, &.{ "--reset-when-found", "--no-checkout", "HEAD" }, .{ .who = test_who }));
-            try std.testing.expectError(error.InvalidResetWhenFound, start(gpa, io, &t.repo, &.{"--reset-when-found=elsewhere"}, .{ .who = test_who }));
+            try expect.failure(error.ResetWhenFoundWithoutCheckout, start(gpa, io, &t.repo, &.{ "--reset-when-found", "--no-checkout", "HEAD" }, .{ .who = test_who }));
+            try expect.failure(error.InvalidResetWhenFound, start(gpa, io, &t.repo, &.{"--reset-when-found=elsewhere"}, .{ .who = test_who }));
         }
     }.inFormat);
 }

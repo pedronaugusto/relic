@@ -4,6 +4,7 @@
 //! and nowhere else in the diff layer; what reads the bytes these hand back
 //! parses them as the input they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 
@@ -46,5 +47,5 @@ test "a read past its limit fails, and one within it is the file's bytes" {
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big", .data = big });
-    try std.testing.expectError(error.StreamTooLong, file(std.testing.io, tmp.dir, "big", std.testing.allocator, .order_file));
+    try expect.failure(error.StreamTooLong, file(std.testing.io, tmp.dir, "big", std.testing.allocator, .order_file));
 }

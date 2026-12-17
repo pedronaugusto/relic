@@ -2,6 +2,7 @@
 //! objects or the same refusal.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -187,8 +188,8 @@ test "@{-N} reads the branch a checkout left as a name or an object name, never 
     defer gpa.free(looped);
     try r.writeFile(io, ".git/logs/HEAD", looped);
     r.report_failures = false;
-    try testing.expectError(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "-q", "@{-1}" }));
-    try testing.expectError(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "@{-1}"));
+    try expect.failure(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "-q", "@{-1}" }));
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "@{-1}"));
 }
 
 test "a reflog entry chosen by a date is the one git rev-parse chooses" {
@@ -250,8 +251,8 @@ test "a reflog entry chosen by a date is the one git rev-parse chooses" {
     }
     // Words that mean nothing are no date, for git and here.
     r.report_failures = false;
-    try testing.expectError(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "--quiet", "main@{whenever}" }));
-    try testing.expectError(error.BadRevision, rev_parse.resolveAt(gpa, io, repo.revisionSource(), "main@{whenever}", .{ .now = gitdate.timestamp(now) }));
+    try expect.failure(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "--quiet", "main@{whenever}" }));
+    try expect.failure(error.BadRevision, rev_parse.resolveAt(gpa, io, repo.revisionSource(), "main@{whenever}", .{ .now = gitdate.timestamp(now) }));
     // Without a clock the `Io`'s is read.
     _ = try rev_parse.resolve(gpa, io, repo.revisionSource(), "main@{yesterday}");
 }
@@ -298,8 +299,8 @@ test "revision parsing preserves I/O and cancellation resource failures" {
     for ([_]Io.File.ReadPositionalError{ error.InputOutput, error.Canceled }) |failure| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = failure }, .times = 0 }};
         try faults.setPlan(&plan);
-        try std.testing.expectError(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "HEAD"));
-        try std.testing.expectError(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "@{0}"));
+        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "HEAD"));
+        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "@{0}"));
     }
 }
 

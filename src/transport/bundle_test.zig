@@ -4,6 +4,7 @@
 //! git does.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -141,9 +142,9 @@ test "a bundle's header is git's byte for byte, and its pack unbundles in git to
     // Nothing to write is refused by name, where git refuses it.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectError(error.EmptyBundle, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .exclude = &.{"main"} }));
-    try std.testing.expectError(error.EmptyBundle, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main~1"} }));
-    try std.testing.expectError(error.VersionTooLow, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "blob:none", .version = .v2 }));
+    try expect.failure(error.EmptyBundle, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .exclude = &.{"main"} }));
+    try expect.failure(error.EmptyBundle, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main~1"} }));
+    try expect.failure(error.VersionTooLow, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "blob:none", .version = .v2 }));
 }
 
 /// The names of the objects in the pack after a bundle's header, sorted,
@@ -220,8 +221,8 @@ test "a bundle filtered by sparse:oid= holds the objects git's holds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     src.report_failures = false;
-    try std.testing.expectError(error.GitFailed, src.run(io, &.{ "bundle", "create", "-q", "x.bundle", "--filter=sparse:oid=main:nothing", "main" }));
-    try std.testing.expectError(error.SparseBlobMissing, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "sparse:oid=main:nothing" }));
+    try expect.failure(error.GitFailed, src.run(io, &.{ "bundle", "create", "-q", "x.bundle", "--filter=sparse:oid=main:nothing", "main" }));
+    try expect.failure(error.SparseBlobMissing, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "sparse:oid=main:nothing" }));
 }
 
 test "a bundle's repeated @filter= lines are one combine: filter, as git verifies it" {
@@ -321,9 +322,9 @@ test "git's bundles are read, verified, listed, unbundled and fetched from as gi
         defer empty_repo.deinit(io);
         var f = try File.open(gpa, io, tmp.dir, "inc.bundle");
         defer f.deinit(io);
-        try std.testing.expectError(error.MissingPrerequisites, unbundle(gpa, io, &empty_repo, f, .{}));
+        try expect.failure(error.MissingPrerequisites, unbundle(gpa, io, &empty_repo, f, .{}));
         empty.report_failures = false;
-        try std.testing.expectError(error.GitFailed, empty.exec(io, &.{ "bundle", "verify", "-q", path }));
+        try expect.failure(error.GitFailed, empty.exec(io, &.{ "bundle", "verify", "-q", path }));
     }
 
     // Fetched from, as a path: refs, FETCH_HEAD and logs as git's.

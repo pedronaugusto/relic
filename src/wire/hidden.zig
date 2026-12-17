@@ -14,6 +14,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 
 const config_mod = @import("../config/config.zig");
@@ -134,7 +135,7 @@ test "the last pattern that matches decides, by prefix up to a slash" {
 
     var bare = try config_mod.Config.parseText(gpa, "[transfer]\n\thideRefs\n", .local);
     defer bare.deinit();
-    try testing.expectError(error.MalformedValue, Refs.load(gpa, &bare, .upload_pack));
+    try expect.failure(error.MalformedValue, Refs.load(gpa, &bare, .upload_pack));
 }
 
 /// All errors reported by this namespace.

@@ -27,6 +27,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const decimal = @import("../text.zig").decimal;
 const shakedown = @import("shakedown");
@@ -772,7 +773,7 @@ test "drivers are read from the configuration, the last value winning" {
     try testing.expectEqualStrings("cat -u", a.smudge.?);
     try testing.expect(a.required);
     try testing.expect(drivers.find("lfs").?.clean == null);
-    try testing.expectEqual(Drivers.Resolved.none, drivers.resolve("absent"));
+    try expect.equal(Drivers.Resolved.none, drivers.resolve("absent"));
     // Without an LFS of relic's own, `lfs` is an ordinary driver.
     try testing.expect(drivers.resolve("lfs") == .program);
 }
@@ -827,20 +828,20 @@ test "a status after the content overrides the one before it" {
     s.init("0013status=success\n0000" ++ "0009HELLO0000" ++ "0011status=abort\n0000");
     defer s.deinit();
     const reply = try s.protocol.request(testing.allocator, .{ .command = .smudge, .path = "a", .content = "" });
-    try testing.expectEqual(Protocol.Reply.aborted, reply);
+    try expect.equal(Protocol.Reply.aborted, reply);
 }
 
 test "a delayed file is a reply of its own only where delay was offered" {
     var s: Scripted = undefined;
     s.init("0013status=delayed\n0000" ++ "0013status=delayed\n0000");
     defer s.deinit();
-    try testing.expectEqual(Protocol.Reply.delayed, try s.protocol.request(testing.allocator, .{
+    try expect.equal(Protocol.Reply.delayed, try s.protocol.request(testing.allocator, .{
         .command = .smudge,
         .path = "a",
         .content = "x",
         .can_delay = true,
     }));
-    try testing.expectEqual(Protocol.Reply.broken, try s.protocol.request(testing.allocator, .{
+    try expect.equal(Protocol.Reply.broken, try s.protocol.request(testing.allocator, .{
         .command = .smudge,
         .path = "a",
         .content = "x",
@@ -858,7 +859,7 @@ test "a malformed or truncated reply is a named error" {
         var s: Scripted = undefined;
         s.init(case[0]);
         defer s.deinit();
-        try testing.expectError(case[1], s.protocol.request(testing.allocator, .{ .command = .clean, .path = "a", .content = "x" }));
+        try expect.failure(case[1], s.protocol.request(testing.allocator, .{ .command = .clean, .path = "a", .content = "x" }));
     }
     const handshakes = [_]struct { []const u8, ProtocolError }{
         .{ "0015git-filter-hello\n000eversion=2\n0000", error.FilterHandshake },
@@ -869,7 +870,7 @@ test "a malformed or truncated reply is a named error" {
         var s: Scripted = undefined;
         s.init(case[0]);
         defer s.deinit();
-        try testing.expectError(case[1], s.protocol.handshake());
+        try expect.failure(case[1], s.protocol.handshake());
     }
 }
 

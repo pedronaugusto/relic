@@ -6,6 +6,7 @@
 //! `Options.max_object_bytes`, which `read` refuses.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const warp = @import("warp");
@@ -63,7 +64,7 @@ fn nameRead(gpa: Allocator, s: *Odb.Stream, chunk: usize) !Oid {
             got += n;
         }
     }
-    try std.testing.expectEqual(s.size, got);
+    try expect.equal(s.size, got);
     return h.final();
 }
 
@@ -92,14 +93,14 @@ fn checkAll(gpa: Allocator, io: Io, git: *testgit.Repo, options: odb_mod.Options
         const s = try db.stream(io, oid);
         defer s.close(io);
         const header = try db.readHeader(io, oid);
-        try std.testing.expectEqual(header.type, s.type);
-        try std.testing.expectEqual(header.size, s.size);
+        try expect.equal(header.type, s.type);
+        try expect.equal(header.size, s.size);
         const chunks = [_]usize{ 0, 1, 997, 64 * 1024 };
         const named = try nameRead(gpa, s, chunks[i % chunks.len]);
         try std.testing.expect(named.eql(oid));
         // Past the end, nothing more.
         var one: [1]u8 = undefined;
-        try std.testing.expectEqual(@as(usize, 0), try s.reader().readSliceShort(&one));
+        try expect.equal(@as(usize, 0), try s.reader().readSliceShort(&one));
     }
     return .{ .deltas = deltas, .objects = oids.items.len };
 }
@@ -126,12 +127,12 @@ test "a stream reads every object git wrote as its name says: loose, packed whol
     try git.exec(io, &.{ "commit", "-q", "-am", "two" });
 
     const loose = try checkAll(gpa, io, &git, .{});
-    try std.testing.expectEqual(@as(usize, 0), loose.deltas);
+    try expect.equal(@as(usize, 0), loose.deltas);
 
     try git.exec(io, &.{ "repack", "-adq", "--window=10", "--depth=10" });
     for ([_]bool{ false, true }) |map| {
         const packed_counts = try checkAll(gpa, io, &git, .{ .map_packs = map });
-        try std.testing.expectEqual(loose.objects, packed_counts.objects);
+        try expect.equal(loose.objects, packed_counts.objects);
         try std.testing.expect(packed_counts.deltas > 0);
     }
 }
@@ -186,11 +187,11 @@ test "a loose object that cannot give its header's bytes fails a stream as it fa
     for (cases, 0..) |bytes, i| {
         try objects.deleteFile(io, path);
         try objects.writeFile(io, .{ .sub_path = path, .data = bytes });
-        std.testing.expectError(error.CorruptLooseObject, db.read(io, oid)) catch |err| {
+        expect.failure(error.CorruptLooseObject, db.read(io, oid)) catch |err| {
             std.debug.print("case {d}, read\n", .{i});
             return err;
         };
-        std.testing.expectError(error.CorruptLooseObject, streamFailure(gpa, io, &db, oid)) catch |err| {
+        expect.failure(error.CorruptLooseObject, streamFailure(gpa, io, &db, oid)) catch |err| {
             std.debug.print("case {d}, stream\n", .{i});
             return err;
         };
@@ -227,8 +228,8 @@ test "a pack entry that does not inflate to its header's bytes fails a stream, m
     for ([_]bool{ false, true }) |map| {
         var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .map_packs = map });
         defer db.deinit(io);
-        try std.testing.expectError(error.CorruptPackEntry, streamFailure(gpa, io, &db, oid));
-        try std.testing.expectError(error.CorruptPackEntry, db.read(io, oid));
+        try expect.failure(error.CorruptPackEntry, streamFailure(gpa, io, &db, oid));
+        try expect.failure(error.CorruptPackEntry, db.read(io, oid));
     }
 }
 
@@ -268,7 +269,7 @@ test "a streamed object holds no more than the stream's buffers, past the length
         var counting: shakedown.alloc.Counting = .init(gpa);
         var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .map_packs = round == 2, .max_object_bytes = .fromRaw(ceiling) });
         defer db.deinit(io);
-        try std.testing.expectError(error.ObjectTooLarge, db.read(io, big_oid));
+        try expect.failure(error.ObjectTooLarge, db.read(io, big_oid));
         // Found and opened, the pack's index read: what is held from here
         // on is the stream's.
         (try db.stream(io, big_oid)).close(io);
@@ -291,6 +292,6 @@ test "a streamed object holds no more than the stream's buffers, past the length
         // A delta is made whole first, and only within the limit.
         var small = try Odb.open(gpa, io, git_dir, .sha1, .{ .map_packs = round == 2, .max_object_bytes = .fromRaw(two.len - 1) });
         defer small.deinit(io);
-        try std.testing.expectError(error.ObjectTooLarge, small.stream(io, delta_oid));
+        try expect.failure(error.ObjectTooLarge, small.stream(io, delta_oid));
     }
 }

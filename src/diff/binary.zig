@@ -18,6 +18,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const repeat = shakedown.corpus.repeat;
@@ -203,8 +204,8 @@ test "base 85 round-trips and matches git's alphabet" {
     try std.testing.expectEqualStrings("|NsC0", w.buffered());
     var back: [4]u8 = undefined;
     try decode85(&back, w.buffered());
-    try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff", &back);
-    try std.testing.expectError(error.InvalidBase85, decode85(&back, "\"\"\"\"\""));
+    try expect.equalSlices(u8, "\xff\xff\xff\xff", &back);
+    try expect.failure(error.InvalidBase85, decode85(&back, "\"\"\"\"\""));
 }
 
 test "a binary patch's hunks inflate to both sides" {
@@ -221,8 +222,8 @@ test "a hunk that states a size past what a delta may make is refused before it 
     const gpa = std.testing.allocator;
     const deflated = try deflate(gpa, "x");
     defer gpa.free(deflated);
-    try std.testing.expectError(error.CorruptBinaryPatch, inflate(gpa, deflated, 8_000_000_000));
-    try std.testing.expectError(error.CorruptBinaryPatch, inflate(gpa, deflated, std.math.maxInt(usize)));
+    try expect.failure(error.CorruptBinaryPatch, inflate(gpa, deflated, 8_000_000_000));
+    try expect.failure(error.CorruptBinaryPatch, inflate(gpa, deflated, std.math.maxInt(usize)));
     const out = try inflate(gpa, deflated, 1);
     defer gpa.free(out);
     try std.testing.expectEqualStrings("x", out);
@@ -248,7 +249,7 @@ test "fuzz: any base 85 line and any deflated hunk decode or are refused by name
                 error.CorruptBinaryPatch => return,
             };
             defer gpa.free(out);
-            try std.testing.expectEqual(@as(usize, size), out.len);
+            try expect.equal(@as(usize, size), out.len);
         }
     }.one, .{});
 }

@@ -4,6 +4,7 @@
 //! generations ordering the walk.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -131,7 +132,7 @@ test "last_modified walks by generation, and places every path where the clock a
     defer repo.deinit();
     // By date, git walks `4` before `5` and stops on its own bug.
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "last-modified", "-r" }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "last-modified", "-r" }));
     repo.report_failures = true;
     var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer opened.deinit(io);
@@ -140,7 +141,7 @@ test "last_modified walks by generation, and places every path where the clock a
         defer result.deinit();
         const files = try repo.run(io, &.{ "ls-tree", "-r", "--name-only", "-z", "HEAD" });
         defer gpa.free(files);
-        try std.testing.expectEqual(std.mem.count(u8, files, "\x00"), result.entries.len);
+        try expect.equal(std.mem.count(u8, files, "\x00"), result.entries.len);
     }
     try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
     {
@@ -160,12 +161,12 @@ test "last_modified refuses a wildcard pathspec with a depth, as git does" {
     var repo = try history(gpa, io, false);
     defer repo.deinit();
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{ "last-modified", "--", "*.c" }));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "last-modified", "--", "*.c" }));
     var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer opened.deinit(io);
     var spec = try pathspec.parse(gpa, &.{"*.c"});
     defer spec.deinit();
-    try std.testing.expectError(error.MaxDepthWithWildcard, last_modified.lastModified(gpa, io, &opened, .{}, .{ .paths = &spec }));
+    try expect.failure(error.MaxDepthWithWildcard, last_modified.lastModified(gpa, io, &opened, .{}, .{ .paths = &spec }));
 }
 
 test "diff.tree lists what git diff-tree lists at each depth, with subtrees and under a pathspec" {

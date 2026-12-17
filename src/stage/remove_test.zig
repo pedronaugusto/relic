@@ -3,6 +3,7 @@
 //! whether it refused.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const remove_mod = @import("remove.zig");
@@ -106,7 +107,7 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
         defer outcome.deinit();
         break :blk outcome.refused() or outcome.sparse_only.len != 0;
     };
-    std.testing.expectEqual(ran.code != 0, refused) catch |err| {
+    expect.equal(ran.code != 0, refused) catch |err| {
         std.debug.print("rm case {d}: git exited {d}: {s}\n", .{ n, ran.code, ran.stderr });
         return err;
     };

@@ -8,6 +8,7 @@
 //! and `patch/apply.zig`.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const diff = @import("../../diff/diff.zig");
@@ -36,11 +37,11 @@ test "git 2.3.10 (MAX_XDIFF_SIZE, no t/ test): a text too large for the line dif
     defer out.deinit();
     // A line is numbered with a `u32`, so a side of 4 GiB is refused.
     const huge = unread(u8, @as(usize, std.math.maxInt(u32)) + 1);
-    try std.testing.expectError(error.InputTooLarge, diff.unifiedBody(gpa, std.testing.io, &out.writer, .{ .old = huge, .new = "" }, .{}));
-    try std.testing.expectError(error.InputTooLarge, diff.unifiedBody(gpa, std.testing.io, &out.writer, .{ .old = "", .new = huge }, .{}));
+    try expect.failure(error.InputTooLarge, diff.unifiedBody(gpa, std.testing.io, &out.writer, .{ .old = huge, .new = "" }, .{}));
+    try expect.failure(error.InputTooLarge, diff.unifiedBody(gpa, std.testing.io, &out.writer, .{ .old = "", .new = huge }, .{}));
     // A merge takes a side larger than MAX_XDIFF_SIZE as binary, as git's
     // `ll_merge` does.
-    try std.testing.expectError(error.BinaryBlob, blob_merge.blobs(gpa, std.testing.io, .{ .ancestor = "a", .ours = unread(u8, blob_merge.max_text_size + 1), .theirs = "" }, .{}));
+    try expect.failure(error.BinaryBlob, blob_merge.blobs(gpa, std.testing.io, .{ .ancestor = "a", .ours = unread(u8, blob_merge.max_text_size + 1), .theirs = "" }, .{}));
     // And an ordinary diff is unchanged by the checks.
     try diff.unifiedBody(gpa, std.testing.io, &out.writer, .{ .old = "a\nb\n", .new = "a\nc\n" }, .{});
     try std.testing.expect(out.written().len != 0);
@@ -59,7 +60,7 @@ test "CVE-2016-2324 (with CVE-2016-2315, no t/ test): an object walk names every
     defer collected.deinit();
     var longest: usize = 0;
     for (collected.entries) |entry| longest = @max(longest, entry.hint.len);
-    try std.testing.expectEqual(@as(usize, depth * name.len + depth - 1), longest);
+    try expect.equal(@as(usize, depth * name.len + depth - 1), longest);
 }
 
 test "CVE-2022-41903, t4205-log-pretty-formats 'log --pretty with overflowing wrapping directive' and '...padding directive': a wrap past git's limit is written as it stands, a padding refused by name, in a format and in export-subst" {
@@ -96,11 +97,11 @@ test "CVE-2022-41903, t4205-log-pretty-formats 'log --pretty with overflowing wr
         "%B%<(1)%x30",
     }) |format| {
         var out: std.ArrayList(u8) = .empty;
-        try std.testing.expectError(error.UnsupportedPlaceholder, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = commit, .format = format }, &out, .{}));
+        try expect.failure(error.UnsupportedPlaceholder, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = commit, .format = format }, &out, .{}));
     }
     var sink: Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
-    try std.testing.expectError(error.UnsupportedPlaceholder, archive.archive(gpa, io, &sink.writer, .{ .repo = &repo, .treeish = commit }, .{}));
+    try expect.failure(error.UnsupportedPlaceholder, archive.archive(gpa, io, &sink.writer, .{ .repo = &repo, .treeish = commit }, .{}));
 }
 
 test "CVE-2022-23521, t0003-attributes 'large attributes line ignored in tree' and '...ignores trailing content': a line of 2048 bytes or more is passed over whole" {
@@ -118,10 +119,10 @@ test "CVE-2022-23521, t0003-attributes 'large attributes line ignored in tree' a
     try attrs.addText(text.items, .{ .base = "", .source = ".gitattributes", .precedence = 1 });
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try std.testing.expectEqual(@as(usize, 0), (try attrs.lookup(arena.allocator(), "path", .file)).items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try attrs.lookup(arena.allocator(), "trailing", .file)).items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try attrs.lookup(arena.allocator(), "a", .file)).items.len);
-    try std.testing.expectEqual(@as(usize, 1), (try attrs.lookup(arena.allocator(), "kept", .file)).items.len);
+    try expect.equal(@as(usize, 0), (try attrs.lookup(arena.allocator(), "path", .file)).items.len);
+    try expect.equal(@as(usize, 0), (try attrs.lookup(arena.allocator(), "trailing", .file)).items.len);
+    try expect.equal(@as(usize, 0), (try attrs.lookup(arena.allocator(), "a", .file)).items.len);
+    try expect.equal(@as(usize, 1), (try attrs.lookup(arena.allocator(), "kept", .file)).items.len);
 }
 
 test "git 2.39.0 apply input cap, t4141-apply-too-large 'git apply rejects patches that are too large': a patch of 1023 MiB or more is refused before it is read" {
@@ -132,6 +133,6 @@ test "git 2.39.0 apply input cap, t4141-apply-too-large 'git apply rejects patch
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     const huge = unread(u8, apply.max_patch_size);
-    try std.testing.expectError(error.PatchTooLarge, apply.apply(gpa, io, &repo, huge, .{}));
-    try std.testing.expectError(error.PatchTooLarge, apply.keptFiles(gpa, .sha1, huge, .{}));
+    try expect.failure(error.PatchTooLarge, apply.apply(gpa, io, &repo, huge, .{}));
+    try expect.failure(error.PatchTooLarge, apply.keptFiles(gpa, .sha1, huge, .{}));
 }

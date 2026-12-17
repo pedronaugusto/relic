@@ -25,6 +25,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const input = @import("input.zig");
 const ctype = @import("../text.zig").ctype;
@@ -2008,7 +2009,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     var outcome = try apply(gpa, io, &f.repo, patch, .{ .target = .index });
     defer outcome.deinit();
     try std.testing.expect(outcome.clean());
-    try std.testing.expectEqual(@as(usize, 4), outcome.files.len);
+    try expect.equal(@as(usize, 4), outcome.files.len);
     const tree = try f.git.run(io, &.{"write-tree"});
     defer gpa.free(tree);
     const listed = try f.git.run(io, &.{ "ls-tree", "-r", std.mem.trimEnd(u8, tree, "\n") });
@@ -2021,7 +2022,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     // the same patch again does not apply, and nothing moves
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try std.testing.expectError(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostic = &diag }));
+    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostic = &diag }));
     try std.testing.expect(diag.failures.items.len >= 1);
     const after = try f.git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(after);

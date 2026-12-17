@@ -2,6 +2,7 @@
 //! object directory and `.git/shallow` compared.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const date = @import("../text.zig").date;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
@@ -211,10 +212,10 @@ test "precious objects are never pruned" {
     try commitAt(&repo, testgit.fixture_date, "one");
     try repo.exec(io, &.{ "config", "extensions.preciousObjects", "true" });
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{"prune"}));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.PreciousObjects, prune_mod.prune(gpa, io, &native, .{}));
+    try expect.failure(error.PreciousObjects, prune_mod.prune(gpa, io, &native, .{}));
 }
 
 test "gc.pruneExpire as git's gc reads it" {
@@ -223,11 +224,11 @@ test "gc.pruneExpire as git's gc reads it" {
     const clock: @import("../text.zig").date.Context = .{ .now = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s) };
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectEqual(@as(?date.Expiry, .fromRaw(1_700_000_000 - 14 * day)), try prune_mod.pruneExpiry(&native, clock));
+    try expect.equal(@as(?date.Expiry, .fromRaw(1_700_000_000 - 14 * day)), try prune_mod.pruneExpiry(&native, clock));
     try native.editConfig(io, &.{.{ .name = "gc.pruneExpire", .value = "never" }}, .{});
-    try std.testing.expectEqual(@as(?date.Expiry, null), try prune_mod.pruneExpiry(&native, clock));
+    try expect.equal(@as(?date.Expiry, null), try prune_mod.pruneExpiry(&native, clock));
     try native.editConfig(io, &.{.{ .name = "gc.pruneExpire", .value = "now" }}, .{});
-    try std.testing.expectEqual(@as(?date.Expiry, date.expire_all), try prune_mod.pruneExpiry(&native, clock));
+    try expect.equal(@as(?date.Expiry, date.expire_all), try prune_mod.pruneExpiry(&native, clock));
 }
 
 /// A blob's name as `hash-object` gives it, the blob not written.
@@ -302,7 +303,7 @@ test "gc.recentObjectsHook: each command's object names are recent with what the
         var options = case.options;
         options.programs = .{ .environ = &sides[1].repo.isolated.? };
         const report = try prune_mod.prune(gpa, io, &native, options);
-        try std.testing.expectEqual(@as(u32, 1), report.objects.pruned);
+        try expect.equal(@as(u32, 1), report.objects.pruned);
         const expected = try state(&sides[0].repo);
         defer gpa.free(expected);
         const actual = try state(&sides[1].repo);
@@ -331,13 +332,13 @@ test "gc.recentObjectsHook failures stop prune where git's dies, and run only wh
         const before = try state(repo);
         defer gpa.free(before);
         repo.report_failures = false;
-        try std.testing.expectError(error.GitFailed, repo.exec(io, &.{"prune"}));
+        try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
         // `--expire=never` asks for no recent objects, and runs no hook.
         try repo.exec(io, &.{ "prune", "--expire=never" });
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
-        try std.testing.expectError(failure.err, prune_mod.prune(gpa, io, &native, .{ .programs = .{ .environ = &repo.isolated.? } }));
-        try std.testing.expectError(error.ProgramsNotGranted, prune_mod.prune(gpa, io, &native, .{}));
+        try expect.failure(failure.err, prune_mod.prune(gpa, io, &native, .{ .programs = .{ .environ = &repo.isolated.? } }));
+        try expect.failure(error.ProgramsNotGranted, prune_mod.prune(gpa, io, &native, .{}));
         _ = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(0) });
         const after = try state(repo);
         defer gpa.free(after);
@@ -350,7 +351,7 @@ test "gc.recentObjectsHook failures stop prune where git's dies, and run only wh
     try repo.exec(io, &.{ "config", "include.path", "config.extra" });
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.MissingValue, prune_mod.prune(gpa, io, &native, .{ .programs = .{ .environ = &repo.isolated.? } }));
+    try expect.failure(error.MissingValue, prune_mod.prune(gpa, io, &native, .{ .programs = .{ .environ = &repo.isolated.? } }));
 }
 
 /// A cruft pack git wrote, of two commits nothing names, one old and one
@@ -386,7 +387,7 @@ test "a cruft pack's objects are recent each by its own time in .mtimes, as git'
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
     const report = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(now - 14 * day) });
-    try std.testing.expectEqual(@as(u32, 1), report.objects.pruned);
+    try expect.equal(@as(u32, 1), report.objects.pruned);
     const expected = try state(&theirs);
     defer gpa.free(expected);
     const actual = try state(&ours);
@@ -407,8 +408,8 @@ test "an .mtimes that is not git's stops prune, as git dies on it" {
         try pack_dir.writeFile(io, .{ .sub_path = entry.name, .data = "MTME" });
     };
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.exec(io, &.{"prune"}));
+    try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.InvalidMtimes, prune_mod.prune(gpa, io, &native, .{}));
+    try expect.failure(error.InvalidMtimes, prune_mod.prune(gpa, io, &native, .{}));
 }

@@ -8,6 +8,7 @@
 
 const transport = @import("../../transport/transport.zig");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");
 
@@ -41,17 +42,17 @@ test "CVE-2017-1000117, t5813-proto-disable-ssh 'hostnames starting with dash ar
         .{ .url = "ssh://-user@remote/repo.git", .refused = error.SuspiciousHostname },
         .{ .url = "remote:-repo.git", .refused = error.SuspiciousPathname },
     }) |case| {
-        try std.testing.expectError(case.refused, transport.Session.open(gpa, io, case.url, .{ .service = .upload_pack, .kind = .sha1 }, .{
+        try expect.failure(case.refused, transport.Session.open(gpa, io, case.url, .{ .service = .upload_pack, .kind = .sha1 }, .{
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
         }));
     }
     // t5532-fetch-proxy 'funny hostnames are rejected before running
     // proxy': the proxy would read the host as an option.
     try env.put("GIT_PROXY_COMMAND", ssh);
-    try std.testing.expectError(error.SuspiciousHostname, transport.Session.open(gpa, io, "git://-remote/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{
+    try expect.failure(error.SuspiciousHostname, transport.Session.open(gpa, io, "git://-remote/repo.git", .{ .service = .upload_pack, .kind = .sha1 }, .{
         .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
     }));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ran", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "ran", .{}));
 }
 
 test "CVE-2018-17456, t7416-submodule-dash-url and t7417-submodule-path-url: a .gitmodules url or path beginning with a dash is dropped and fsck names it" {
@@ -61,17 +62,17 @@ test "CVE-2018-17456, t7416-submodule-dash-url and t7417-submodule-path-url: a .
         "[submodule \"fine\"]\n\tpath = ok\n\turl = \" --should-not-be-an-option\"\n";
     var parsed = try gitmodules.Gitmodules.parse(gpa, text);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.refused.len);
-    for (parsed.refused) |r| try std.testing.expectEqual(gitmodules.Reason.option_like_value, r.reason);
-    try std.testing.expectEqual(null, parsed.byName("url").?.url);
-    try std.testing.expectEqual(null, parsed.byName("path").?.path);
+    try expect.equal(@as(usize, 2), parsed.refused.len);
+    for (parsed.refused) |r| try expect.equal(gitmodules.Reason.option_like_value, r.reason);
+    try expect.equal(null, parsed.byName("url").?.url);
+    try expect.equal(null, parsed.byName("path").?.path);
 
     for ([_]struct { text: []const u8, problem: fsck.Problem }{
         .{ .text = "[submodule \"x\"]\n\tpath = sub\n\turl = -oProxyCommand=touch pwned\n", .problem = .gitmodules_url },
         .{ .text = "[submodule \"x\"]\n\tpath = -sub\n\turl = https://example.com/r.git\n", .problem = .gitmodules_path },
     }) |case| {
         const finding = (try fsck.checkBlob(gpa, &fsck.baseline, .{ .oid = .zero(.sha1), .as = .modules, .bytes = case.text }, .{ .sink = null })).?;
-        try std.testing.expectEqual(case.problem, finding.problem.?);
+        try expect.equal(case.problem, finding.problem.?);
     }
 }
 

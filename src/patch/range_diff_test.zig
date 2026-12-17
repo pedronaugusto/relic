@@ -2,6 +2,7 @@
 //! the same bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -278,8 +279,8 @@ test "a cost matrix past the limit is refused, as git refuses it" {
     defer out.deinit();
     const old = try range(gpa, io, &git, "base", "old");
     const new = try range(gpa, io, &git, "base", "new");
-    try std.testing.expectError(error.RangeDiffTooLarge, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{ .max_memory = .fromRaw(100) }));
-    try std.testing.expectError(error.LeftAndRightOnly, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{ .left_only = true, .right_only = true }));
+    try expect.failure(error.RangeDiffTooLarge, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{ .max_memory = .fromRaw(100) }));
+    try expect.failure(error.LeftAndRightOnly, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{ .left_only = true, .right_only = true }));
 }
 
 test "a malformed log.showroot or log.mailmap is refused, as git dies on it, where the default was taken" {
@@ -299,7 +300,7 @@ test "a malformed log.showroot or log.mailmap is refused, as git dies on it, whe
         defer repo.deinit(io);
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        std.testing.expectError(error.NotABoolean, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{})) catch |err| {
+        expect.failure(error.NotABoolean, range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, .{})) catch |err| {
             std.debug.print("{s} = maybe\n", .{key});
             return err;
         };

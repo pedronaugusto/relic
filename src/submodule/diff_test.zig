@@ -5,6 +5,7 @@
 //! without, and by `diff.submodule`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -71,7 +72,7 @@ test "a submodule's change is git diff --submodule's: its log, or its own diff, 
             var base: diff.Options = .{ .colors = if (mode.color) &colors else null };
             if (!mode.by_config) base.submodule = mode.format;
             const options = try diff.configured(repo.configuration(), base);
-            try std.testing.expectEqual(mode.format, options.submodule);
+            try expect.equal(mode.format, options.submodule);
             var writer = try submodule_diff.DiffWriter.init(gpa, &repo, null);
             var ours: Io.Writer.Allocating = .init(gpa);
             defer ours.deinit();
@@ -88,10 +89,10 @@ test "diff.submodule is read as git reads it: a format it does not know keeps th
     const config_mod = @import("../config/config.zig");
     var config = try config_mod.Config.parseText(gpa, "[diff]\n\tsubmodule = log\n\tsubmodule = nonsense\n", .local);
     defer config.deinit();
-    try std.testing.expectEqual(diff.SubmoduleFormat.log, (try diff.configured(&config, .{})).submodule);
+    try expect.equal(diff.SubmoduleFormat.log, (try diff.configured(&config, .{})).submodule);
     var bare = try config_mod.Config.parseText(gpa, "[diff]\n\tsubmodule\n", .local);
     defer bare.deinit();
-    try std.testing.expectError(error.InvalidDiffSetting, diff.configured(&bare, .{}));
+    try expect.failure(error.InvalidDiffSetting, diff.configured(&bare, .{}));
 }
 
 test "a submodule's log or diff with no writer is refused by name" {
@@ -103,7 +104,7 @@ test "a submodule's log or diff with no writer is refused by name" {
     defer changes.deinit();
     var ours: Io.Writer.Allocating = .init(gpa);
     defer ours.deinit();
-    try std.testing.expectError(error.NoSubmoduleWriter, diff.unified(gpa, io, &ours.writer, .{ .db = repo.objectDatabase(), .changes = changes.items }, .{ .submodule = .log }));
+    try expect.failure(error.NoSubmoduleWriter, diff.unified(gpa, io, &ours.writer, .{ .db = repo.objectDatabase(), .changes = changes.items }, .{ .submodule = .log }));
 }
 
 test "a cancel that lands in writing a submodule's log is returned, not written as a submodule that is not there" {

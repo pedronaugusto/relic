@@ -7,6 +7,7 @@
 //! package too").
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const index_mod = @import("index.zig");
 const hash = @import("../hash/hash.zig");
@@ -195,25 +196,25 @@ fn anyIndex(_: void, case: *shakedown.Case) !void {
     try bytes.appendSlice(gpa, sum[0..raw_len]);
 
     var index = Index.parse(gpa, kind, bytes.items) catch |err| {
-        if (expect_unsorted) return testing.expectEqual(error.UnsortedIndex, err);
+        if (expect_unsorted) return expect.equal(error.UnsortedIndex, err);
         return err;
     };
     defer index.deinit();
     try testing.expect(!expect_unsorted);
-    try testing.expectEqual(version, index.version);
+    try expect.equal(version, index.version);
     const items = index.items();
-    try testing.expectEqual(count, items.len);
+    try expect.equal(count, items.len);
     for (entries[0..count], items) |want, got| {
         try testing.expectEqualStrings(want.path, got.path);
-        try testing.expectEqualSlices(u8, want.oid[0..raw_len], got.oid.raw());
-        try testing.expectEqual(want.stage, got.stage);
-        try testing.expectEqual(want.mode, got.mode);
-        try testing.expectEqual(if (want.raw_mode == want.mode.raw()) null else @as(?u32, want.raw_mode), got.raw_mode);
-        try testing.expectEqual(want.assume_valid, got.assume_valid);
-        try testing.expectEqual(want.skip_worktree, got.skip_worktree);
-        try testing.expectEqual(want.intent_to_add, got.intent_to_add);
+        try expect.equalSlices(u8, want.oid[0..raw_len], got.oid.raw());
+        try expect.equal(want.stage, got.stage);
+        try expect.equal(want.mode, got.mode);
+        try expect.equal(if (want.raw_mode == want.mode.raw()) null else @as(?u32, want.raw_mode), got.raw_mode);
+        try expect.equal(want.assume_valid, got.assume_valid);
+        try expect.equal(want.skip_worktree, got.skip_worktree);
+        try expect.equal(want.intent_to_add, got.intent_to_add);
         const s = got.stat;
-        try testing.expectEqualSlices(u32, &want.stat, &.{ s.ctime_sec, s.ctime_nsec, s.mtime_sec, s.mtime_nsec, s.dev, s.ino, s.uid, s.gid, s.size });
+        try expect.equalSlices(u32, &want.stat, &.{ s.ctime_sec, s.ctime_nsec, s.mtime_sec, s.mtime_nsec, s.dev, s.ino, s.uid, s.gid, s.size });
         try testing.expect(index.findStage(want.path, want.stage) != null);
     }
 }

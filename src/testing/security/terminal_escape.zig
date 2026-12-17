@@ -7,6 +7,7 @@
 
 const pkt_line = @import("../../codec.zig").pkt_line;
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const credential = @import("../../wire.zig").credential;
@@ -83,7 +84,7 @@ fn heard(gpa: std.mem.Allocator, control: progress.Control, messages: []const []
     var in = fixed.limited(.unlimited, &buffer);
     var demux: side_band.Demux = .init(&in.interface, &.{}, .{ .reporter = &sink.interface, .remote_control = control });
     var out: [16]u8 = undefined;
-    try std.testing.expectError(error.ReadFailed, demux.interface.readSliceShort(&out));
+    try expect.failure(error.ReadFailed, demux.interface.readSliceShort(&out));
     return .{ .progress = try sink.shown.toOwnedSlice(gpa), .message = try gpa.dupe(u8, demux.message()) };
 }
 
@@ -139,7 +140,7 @@ test "sideband.allowControlCharacters is read as git 2.55 reads it, the sideband
         var config = try config_mod.Config.parseText(gpa, case.config, .local);
         defer config.deinit();
         if (case.want) |want| {
-            try std.testing.expectEqual(want, try side_band.allowedControl(gpa, &config, case.url));
-        } else try std.testing.expectError(error.InvalidControlSetting, side_band.allowedControl(gpa, &config, case.url));
+            try expect.equal(want, try side_band.allowedControl(gpa, &config, case.url));
+        } else try expect.failure(error.InvalidControlSetting, side_band.allowedControl(gpa, &config, case.url));
     }
 }

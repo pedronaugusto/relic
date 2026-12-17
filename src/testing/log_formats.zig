@@ -6,6 +6,7 @@
 //! a `pretty.<name>` alias.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -192,9 +193,9 @@ test "a log's format is read as git's get_commit_format reads --pretty and forma
             return err;
         };
     }
-    try std.testing.expectError(error.AliasLoop, log.parse(a, &config, "loop"));
-    try std.testing.expectError(error.UnknownFormat, log.parse(a, &config, "bad"));
-    try std.testing.expectError(error.UnknownFormat, log.parse(a, &config, "nonesuch"));
-    try std.testing.expectError(error.MailFormat, log.parse(a, &config, "email"));
+    try expect.failure(error.AliasLoop, log.parse(a, &config, "loop"));
+    try expect.failure(error.UnknownFormat, log.parse(a, &config, "bad"));
+    try expect.failure(error.UnknownFormat, log.parse(a, &config, "nonesuch"));
+    try expect.failure(error.MailFormat, log.parse(a, &config, "email"));
     try std.testing.expectEqualDeep(log.Choice{ .format = .{ .user = "%h" }, .terminator = true }, try log.configured(a, &config));
 }

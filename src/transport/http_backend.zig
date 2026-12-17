@@ -25,6 +25,7 @@
 //! kept for a year.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -489,7 +490,7 @@ test "a malformed http.uploadpack or http.receivepack is refused, as git's http_
         try git.setConfig(io, case[0], "maybe");
         var remote = try local.Remote.open(gpa, io, path, .{});
         defer remote.deinit(io);
-        try std.testing.expectError(error.NotABoolean, case[1].enabled(&remote, "someone"));
+        try expect.failure(error.NotABoolean, case[1].enabled(&remote, "someone"));
         try git.exec(io, &.{ "config", "--unset", case[0] });
     }
 }

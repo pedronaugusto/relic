@@ -2,6 +2,7 @@
 //! repository, the same colour settings, the same bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 
 const pretty = @import("pretty.zig");
@@ -122,11 +123,11 @@ test "a colour that does not parse is refused where git dies, and passed over wh
     defer arena.deinit();
     const colors: pretty.Colors = .{};
     var out: std.ArrayList(u8) = .empty;
-    try std.testing.expectError(error.InvalidColor, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = head, .format = "%C(bogus)x" }, &out, .{ .colors = &colors }));
-    try std.testing.expectError(error.InvalidColor, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = head, .format = "%C(always,bogus)x" }, &out, .{}));
+    try expect.failure(error.InvalidColor, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = head, .format = "%C(bogus)x" }, &out, .{ .colors = &colors }));
+    try expect.failure(error.InvalidColor, pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = head, .format = "%C(always,bogus)x" }, &out, .{}));
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "log", "-1", "--color=always", "--format=%C(bogus)x" }));
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "log", "-1", "--no-color", "--format=%C(always,bogus)x" }));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "log", "-1", "--color=always", "--format=%C(bogus)x" }));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "log", "-1", "--no-color", "--format=%C(always,bogus)x" }));
     git.report_failures = true;
 
     out.clearRetainingCapacity();
@@ -272,7 +273,7 @@ test "log.date and log.decorate shape a log format as they shape git log --forma
     }
     var bad = try config_mod.Config.parseText(gpa, "[log]\n\tdate = nonsense\n", .local);
     defer bad.deinit();
-    try std.testing.expectError(error.InvalidDateFormat, pretty.configuredDateMode(&bad));
+    try expect.failure(error.InvalidDateFormat, pretty.configuredDateMode(&bad));
 }
 
 test "%w wraps what follows it as git log --format wraps it, and a malformed one is no placeholder" {

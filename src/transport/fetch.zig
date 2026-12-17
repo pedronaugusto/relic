@@ -22,6 +22,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const gitdate = @import("../text.zig").date;
 const httpsettings_mod = @import("../wire.zig").http_settings;
 const keep_mod = @import("../odb/keep.zig");
@@ -2428,7 +2429,7 @@ const Twins = struct {
         opts.who = test_who;
         var outcome = try fetch(gpa, io, &repo, "origin", opts);
         errdefer outcome.deinit();
-        try testing.expectEqual(git_failed, outcome.anyRejected());
+        try expect.equal(git_failed, outcome.anyRejected());
 
         try expectSameRefs(gpa, io, &t.by_git, &t.by_relic);
         const theirs = t.by_git.readFile(io, ".git/FETCH_HEAD") catch try gpa.dupe(u8, "");
@@ -2485,11 +2486,11 @@ test "a malformed feature.experimental or unpack limit is refused, as git dies o
     const gpa = testing.allocator;
     var experimental = try config_mod.Config.parseText(gpa, "[feature]\n\texperimental = maybe\n", .local);
     defer experimental.deinit();
-    try testing.expectError(error.NotABoolean, negotiationAlgorithm(&experimental));
+    try expect.failure(error.NotABoolean, negotiationAlgorithm(&experimental));
     for ([_][]const u8{ "[fetch]\n\tunpackLimit = lots\n", "[transfer]\n\tunpackLimit = lots\n" }) |text| {
         var config = try config_mod.Config.parseText(gpa, text, .local);
         defer config.deinit();
-        try testing.expectError(error.NotAnInteger, unpackLimit(&config));
+        try expect.failure(error.NotAnInteger, unpackLimit(&config));
     }
 }
 
@@ -2524,7 +2525,7 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
     // Nothing new: nothing fetched, and FETCH_HEAD still written.
     var third = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
     defer third.deinit();
-    try testing.expectEqual(@as(u32, 0), third.objects);
+    try expect.equal(@as(u32, 0), third.objects);
 }
 
 test "git 2.56, followRemoteHEAD and fetch.followRemoteHEAD do with refs/remotes/origin/HEAD what git fetch does, and say what it says" {
@@ -2634,7 +2635,7 @@ test "named refspecs, pruning and every tag are what git makes of them" {
         .reflog_action = "fetch --prune --tags origin",
     });
     defer pruned.deinit();
-    try testing.expectEqual(@as(usize, 1), pruned.pruned.len);
+    try expect.equal(@as(usize, 1), pruned.pruned.len);
     try testing.expectEqualStrings("refs/remotes/origin/gone", pruned.pruned[0]);
 
     // All or none, each ref with its own log line.
@@ -2701,14 +2702,14 @@ test "the branch a working tree has checked out is not fetched into" {
     try twins.by_relic.exec(io, &.{ "commit", "-q", "-m", "local" });
     var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
     defer repo.deinit(io);
-    try testing.expectError(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", .{
+    try expect.failure(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", .{
         .means = .none,
         .who = test_who,
         .refspecs = &.{"+main:main"},
     }));
     // git refuses the same.
     twins.by_relic.report_failures = false;
-    try testing.expectError(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
+    try expect.failure(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
 }
 
 test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git fetch" {
@@ -2725,11 +2726,11 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.setConfig(io, "fetch.fsckObjects", "true");
 
     twins.by_git.report_failures = false;
-    try testing.expectError(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin" }));
+    try expect.failure(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin" }));
     {
         var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
         defer repo.deinit(io);
-        try testing.expectError(error.MalformedBlob, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who }));
+        try expect.failure(error.MalformedBlob, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who }));
     }
 
     // Lowered to a warning, it comes in for both, and is said.
@@ -2761,8 +2762,8 @@ test "unshallowing a whole repository and a filtered fetch are refused by name" 
     defer tmp.cleanup();
     var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer repo.deinit(io);
-    try testing.expectError(error.NotShallow, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .unshallow = true }));
-    try testing.expectError(error.NotAPromisorRemote, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .filter = "blob:none" }));
+    try expect.failure(error.NotShallow, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .unshallow = true }));
+    try expect.failure(error.NotAPromisorRemote, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .filter = "blob:none" }));
 }
 
 test "a linked reftable fetch sees the main worktree branch through its backend" {

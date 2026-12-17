@@ -9,6 +9,7 @@
 //! remote-tracking branch.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -134,7 +135,7 @@ test "a pull fast-forwards, merges, and refuses diverged branches it was not tol
             {
                 var outcome = try c.pullHere(io, null, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.fast_forward, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.fast_forward, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
             try c.both(io, &.{ "commit", "-q", "-m", "new" });
@@ -143,13 +144,13 @@ test "a pull fast-forwards, merges, and refuses diverged branches it was not tol
             try c.upstreamCommit(io, "b", "up\n", "up b");
             try c.localCommit(io, "c", "mine\n", "mine c");
             try gitMayFail(io, &c.pair.git, &.{"pull"});
-            try std.testing.expectError(error.DivergentBranches, c.pullHere(io, null, .{}));
+            try expect.failure(error.DivergentBranches, c.pullHere(io, null, .{}));
             try c.expectSame(io);
 
             // `pull.ff=only` refuses it too, unless a rebase is asked for.
             try c.both(io, &.{ "config", "pull.ff", "only" });
             try gitMayFail(io, &c.pair.git, &.{"pull"});
-            try std.testing.expectError(error.NotFastForward, c.pullHere(io, null, .{}));
+            try expect.failure(error.NotFastForward, c.pullHere(io, null, .{}));
             try c.expectSame(io);
             try c.both(io, &.{ "config", "--unset", "pull.ff" });
 
@@ -160,7 +161,7 @@ test "a pull fast-forwards, merges, and refuses diverged branches it was not tol
             {
                 var outcome = try c.pullHere(io, null, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
 
@@ -171,7 +172,7 @@ test "a pull fast-forwards, merges, and refuses diverged branches it was not tol
             {
                 var outcome = try c.pullHere(io, null, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
         }
@@ -193,7 +194,7 @@ test "a pull rebases onto what it fetched, from where the branch forked when the
             {
                 var outcome = try c.pullHere(io, null, .{ .mode = .rebase, .action = "pull --rebase" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result.?.rebased.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result.?.rebased.result);
             }
             try c.expectSame(io);
 
@@ -207,7 +208,7 @@ test "a pull rebases onto what it fetched, from where the branch forked when the
             {
                 var outcome = try c.pullHere(io, null, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result.?.rebased.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result.?.rebased.result);
             }
             try c.expectSame(io);
 
@@ -218,7 +219,7 @@ test "a pull rebases onto what it fetched, from where the branch forked when the
             {
                 var outcome = try c.pullHere(io, null, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.fast_forward, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.fast_forward, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
 
@@ -259,7 +260,7 @@ test "a pull of named branches merges each as git pull does, and an unborn branc
             {
                 var outcome = try c.pullHere(io, "origin", .{ .refspecs = &.{"topic"} });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
 
@@ -269,7 +270,7 @@ test "a pull of named branches merges each as git pull does, and an unborn branc
             {
                 var outcome = try c.pullHere(io, "origin", .{ .refspecs = &.{ "topic", "other" } });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
 
@@ -280,14 +281,14 @@ test "a pull of named branches merges each as git pull does, and an unborn branc
             {
                 var outcome = try c.pullHere(io, c.url, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
 
             // Another remote with no branch named: nothing to merge.
             try c.both(io, &.{ "remote", "add", "second", c.url });
             try gitMayFail(io, &c.pair.git, &.{ "pull", "second" });
-            try std.testing.expectError(error.BranchNotGiven, c.pullHere(io, "second", .{}));
+            try expect.failure(error.BranchNotGiven, c.pullHere(io, "second", .{}));
             try c.expectSame(io);
         }
     }.inFormat);
@@ -327,7 +328,7 @@ test "a pull whose fetch moves the branch checked out brings the working tree al
                 var outcome = try c.pullHere(io, "origin", .{ .refspecs = &.{"main:main"} });
                 defer outcome.deinit();
                 try std.testing.expect(outcome.moved_from != null);
-                try std.testing.expectEqual(merging.Outcome.Result.up_to_date, outcome.result.?.merged.result);
+                try expect.equal(merging.Outcome.Result.up_to_date, outcome.result.?.merged.result);
             }
             try c.expectSame(io);
         }

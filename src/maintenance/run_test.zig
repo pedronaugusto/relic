@@ -4,6 +4,7 @@
 //! it.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const shared = @import("repack_test.zig");
@@ -279,14 +280,14 @@ test "the tasks a run takes, as git's initialize_task_config chooses them" {
         if (case.config) |kv| try git.setConfig(io, kv[0], kv[1]);
         _ = try native.refreshConfig(io, .{});
         const selection = try run_mod.selectTasks(&native, &.{}, case.schedule);
-        try std.testing.expectEqualSlices(run_mod.Task, case.tasks, selection.slice());
+        try expect.equalSlices(run_mod.Task, case.tasks, selection.slice());
     }
     try git.setConfig(io, "maintenance.strategy", "nightly");
     _ = try native.refreshConfig(io, .{});
-    try std.testing.expectError(error.UnknownMaintenanceStrategy, run_mod.selectTasks(&native, &.{}, null));
-    try std.testing.expectError(error.TaskSelectedTwice, run_mod.selectTasks(&native, &.{ .gc, .gc }, null));
-    try std.testing.expectError(error.IncompatibleOptions, run_mod.selectTasks(&native, &.{.gc}, .daily));
-    try std.testing.expectEqual(run_mod.Task.loose_objects, run_mod.Task.parse("Loose-Objects").?);
+    try expect.failure(error.UnknownMaintenanceStrategy, run_mod.selectTasks(&native, &.{}, null));
+    try expect.failure(error.TaskSelectedTwice, run_mod.selectTasks(&native, &.{ .gc, .gc }, null));
+    try expect.failure(error.IncompatibleOptions, run_mod.selectTasks(&native, &.{.gc}, .daily));
+    try expect.equal(run_mod.Task.loose_objects, run_mod.Task.parse("Loose-Objects").?);
 }
 
 const schedule = @import("schedule.zig");
@@ -364,8 +365,8 @@ test "the crontab region and the schtasks tasks are git's" {
     try std.testing.expectEqualStrings("Git Maintenance (weekly)", reg.entries[2].path);
     try std.testing.expect(std.mem.find(u8, reg.entries[2].contents, "<StartBoundary>2020-01-01T00:07:00</StartBoundary>\n<Enabled>true</Enabled>\n<ScheduleByWeek>\n<DaysOfWeek>\n<Sunday />") != null);
     try std.testing.expect(std.mem.find(u8, reg.entries[0].contents, "<Command>\"C:/Program Files/Git/mingw64/libexec/git-core\\headless-git.exe\"</Command>\n<Arguments>--exec-path=\"C:/Program Files/Git/mingw64/libexec/git-core\" -c credential.interactive=false -c core.askPass=true  for-each-repo --keep-going --config=maintenance.repo maintenance run --schedule=hourly</Arguments>") != null);
-    try std.testing.expectError(error.NotFiles, schedule.registration(gpa, .cron, .{ .exec_path = "", .minute = 0 }));
-    try std.testing.expectEqual(schedule.Scheduler.systemd_timer, schedule.Scheduler.parse("Systemd").?);
+    try expect.failure(error.NotFiles, schedule.registration(gpa, .cron, .{ .exec_path = "", .minute = 0 }));
+    try expect.equal(schedule.Scheduler.systemd_timer, schedule.Scheduler.parse("Systemd").?);
 }
 
 test "maintenance register and unregister write what git's write" {
@@ -414,7 +415,7 @@ test "maintenance register and unregister write what git's write" {
     const ours_after = try ours.readFile(io, "global");
     defer gpa.free(ours_after);
     try std.testing.expectEqualStrings(theirs_after, ours_after);
-    try std.testing.expectError(error.NotRegistered, run_mod.unregister(gpa, io, &native, .{ .dir = .of(ours.dir), .sub_path = "global" }));
+    try expect.failure(error.NotRegistered, run_mod.unregister(gpa, io, &native, .{ .dir = .of(ours.dir), .sub_path = "global" }));
     try run_mod.unregister(gpa, io, &native, .{ .dir = .of(ours.dir), .sub_path = "global", .force = true });
 }
 

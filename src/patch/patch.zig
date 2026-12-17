@@ -20,6 +20,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const shakedown = @import("shakedown");
@@ -1046,23 +1047,23 @@ test "a git patch reads as its files, names, modes and hunks" {
     ;
     var patch = try parse(gpa, text, .{});
     defer patch.deinit();
-    try std.testing.expectEqual(@as(usize, 3), patch.files.len);
+    try expect.equal(@as(usize, 3), patch.files.len);
     const first = patch.files[0];
     try std.testing.expectEqualStrings("a.txt", first.old_name.?);
     try std.testing.expectEqualStrings("a.txt", first.new_name.?);
-    try std.testing.expectEqual(mode_file, first.old_mode);
+    try expect.equal(mode_file, first.old_mode);
     try std.testing.expectEqualStrings("1111111", first.old_oid_prefix);
-    try std.testing.expectEqual(@as(usize, 1), first.fragments.len);
-    try std.testing.expectEqual(@as(usize, 1), first.fragments[0].leading);
-    try std.testing.expectEqual(@as(usize, 1), first.fragments[0].trailing);
-    try std.testing.expectEqual(@as(usize, 1), first.lines_added);
+    try expect.equal(@as(usize, 1), first.fragments.len);
+    try expect.equal(@as(usize, 1), first.fragments[0].leading);
+    try expect.equal(@as(usize, 1), first.fragments[0].trailing);
+    try expect.equal(@as(usize, 1), first.lines_added);
     const second = patch.files[1];
     try std.testing.expect(second.is_rename);
-    try std.testing.expectEqual(@as(u8, 90), second.score);
+    try expect.equal(@as(u8, 90), second.score);
     try std.testing.expectEqualStrings("old", second.old_name.?);
     try std.testing.expectEqualStrings("new", second.new_name.?);
     const third = patch.files[2];
-    try std.testing.expectEqual(mode_exec, third.new_mode);
+    try expect.equal(mode_exec, third.new_mode);
     try std.testing.expectEqualStrings("x.sh", third.new_name.?);
 }
 
@@ -1081,7 +1082,7 @@ test "a traditional patch guesses its strip count and reads GNU timestamps" {
     ;
     var patch = try parse(gpa, text, .{});
     defer patch.deinit();
-    try std.testing.expectEqual(@as(usize, 2), patch.files.len);
+    try expect.equal(@as(usize, 2), patch.files.len);
     try std.testing.expectEqualStrings("file.c", patch.files[0].new_name.?);
     try std.testing.expectEqualStrings("dir/new.c", patch.files[1].new_name.?);
     try std.testing.expect(patch.files[1].is_new == .yes);
@@ -1091,9 +1092,9 @@ test "a hunk whose counts do not add up is a corrupt patch, at its line" {
     const gpa = std.testing.allocator;
     var diag: Diagnostic = .{};
     const text = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n";
-    try std.testing.expectError(error.CorruptPatch, parse(gpa, text, .{ .diagnostic = &diag }));
+    try expect.failure(error.CorruptPatch, parse(gpa, text, .{ .diagnostic = &diag }));
     try std.testing.expect(diag.line != 0);
-    try std.testing.expectError(error.FragmentWithoutHeader, parse(gpa, "@@ -1 +1 @@\n-a\n+b\n", .{}));
+    try expect.failure(error.FragmentWithoutHeader, parse(gpa, "@@ -1 +1 @@\n-a\n+b\n", .{}));
 }
 
 test "a quoted name in a git header is unquoted" {

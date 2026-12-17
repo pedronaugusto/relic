@@ -47,6 +47,7 @@ comptime {
     for (@typeInfo(@This()).@"struct".decl_names) |name| if (!@hasDecl(core, name)) @compileError("src/tests.zig's `" ++ name ++ "` is not core's");
 }
 const std = @import("std");
+const expect = @import("testing/expect.zig");
 const builtin = @import("builtin");
 const relic = @import("relic.zig");
 
@@ -81,7 +82,7 @@ test "every test stands at its file's top level, where the suite compiled in par
         if (tests != 0) std.debug.print("src/{s}: {d} tests inside a container, which no part of the suite would hold (build.zig, testParts)\n", .{ entry.path, tests });
         inside += tests;
     }
-    try std.testing.expectEqual(0, inside);
+    try expect.equal(0, inside);
 }
 
 // relic_lfs's tests.
@@ -134,6 +135,7 @@ test {
         _ = @import("text/ctype.zig");
         _ = @import("text/order.zig");
         _ = @import("sorting.zig");
+        _ = @import("testing/expect.zig");
         _ = @import("text/quote.zig");
         _ = @import("fs/stat.zig");
         _ = @import("config/write.zig");

@@ -15,6 +15,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1112,7 +1113,7 @@ test "a merge reads the trees it changes, not the whole tree" {
     defer outcome.deinit();
     const reads = repo.objectDatabase().stats.pack_scans - before;
     try std.testing.expect(outcome.isClean());
-    try std.testing.expectEqual(@as(u32, 1), outcome.written);
+    try expect.equal(@as(u32, 1), outcome.written);
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("theirs\n", try r.dir.readFile(io, "d005/f", &buf));
     try std.testing.expectEqualStrings("ours\n", try r.dir.readFile(io, "d250/f", &buf));

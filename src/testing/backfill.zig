@@ -12,6 +12,7 @@
 //! `d/f` alone -- unless a cone takes in `z` and not `d`.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -394,12 +395,12 @@ test "backfill refuses what git refuses: a blob size limit, a filter the path wa
         defer argv.deinit(gpa);
         try argv.append(gpa, "backfill");
         try argv.appendSlice(gpa, case[0].args);
-        try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, twins.by_git, &server.env, argv.items, "", false));
+        try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, twins.by_git, &server.env, argv.items, "", false));
         var repo = try repo_mod.Repository.open(gpa, io, twins.by_relic, .{});
         defer repo.deinit(io);
         var options = case[0].options;
         options.lazy.means = .{ .programs = .{ .environ = &server.env }, .network = &testnet.network };
-        try testing.expectError(case[1], backfill.backfill(gpa, io, &repo, case[0].inputs, options));
+        try expect.failure(case[1], backfill.backfill(gpa, io, &repo, case[0].inputs, options));
         try expectSame(gpa, io, &server, &twins);
     }
 }

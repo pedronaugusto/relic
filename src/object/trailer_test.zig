@@ -5,6 +5,7 @@
 
 const object = @import("object.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -214,14 +215,14 @@ test "in-place editing replaces the file as git's does, and keeps it as it was o
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try trailer.processFile(gpa, io, f.git.dir, "msg-relic", .{ .new = &.{.{ .text = "Acked-by: Ann" }}, .in_place = true, .out = &out.writer });
-    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try expect.equal(@as(usize, 0), out.written().len);
     const theirs = try f.git.readFile(io, "msg-git");
     defer gpa.free(theirs);
     const ours = try f.git.readFile(io, "msg-relic");
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
     // a command needs the programs to run it
-    try std.testing.expectError(error.TrailerCommandNeedsPrograms, trailer.process(gpa, io, &out.writer, "s\n", .{ .settings = .{ .rules = &.{.{ .name = "x", .command = "true", .where = .end, .if_exists = .add, .if_missing = .add }} }, .commands = null, .formatting = .{}, .new = &.{} }));
+    try expect.failure(error.TrailerCommandNeedsPrograms, trailer.process(gpa, io, &out.writer, "s\n", .{ .settings = .{ .rules = &.{.{ .name = "x", .command = "true", .where = .end, .if_exists = .add, .if_missing = .add }} }, .commands = null, .formatting = .{}, .new = &.{} }));
 }
 
 /// A repository whose commits carry trailers of every shape.
@@ -319,7 +320,7 @@ test "%(trailers) and %(contents:trailers) in a ref format write what git for-ea
     }
     var l = refs_filter.Listing.init(gpa, io, &repo, .{});
     defer l.deinit();
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(trailers:nonsense)", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(trailers:nonsense)", .none));
 }
 
 test "a shortlog by trailer reads them as the repository's trailer rules say" {
@@ -382,5 +383,5 @@ test "commit --trailer adds trailers as git commit does" {
     const ours = try b.git.run(io, &.{ "log", "-1", "--format=%B" });
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
-    try std.testing.expectError(error.InvalidTrailer, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "x\n" }, .{ .allow_empty = true, .trailers = &.{":no key"} }));
+    try expect.failure(error.InvalidTrailer, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "x\n" }, .{ .allow_empty = true, .trailers = &.{":no key"} }));
 }

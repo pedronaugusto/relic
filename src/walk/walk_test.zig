@@ -4,6 +4,7 @@
 //! and a clock that ran backwards — with and without a commit-graph.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 
@@ -95,8 +96,8 @@ test "ancestry answers what git merge-base --is-ancestor answers, for every pair
             gpa.free(out);
             break :blk true;
         } else |_| false;
-        try testing.expectEqual(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{}));
-        try testing.expectEqual(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{ .graph = &graph }));
+        try expect.equal(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{}));
+        try expect.equal(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{ .graph = &graph }));
     };
 }
 
@@ -134,7 +135,7 @@ test "a walk with hidden commits lists what git rev-list lists, for every pair" 
             _ = commit.oid.hex(&hex);
             try walked.append(gpa, hex);
         }
-        try testing.expectEqual(listed.items.len, walked.items.len);
+        try expect.equal(listed.items.len, walked.items.len);
         for (walked.items) |*hex| {
             const text = hex[0..40];
             const found = for (listed.items) |line| {
@@ -339,20 +340,20 @@ const CancelFixture = struct {
         // and there is a point for each commit popped, each handed out by
         // `next`, and each the topological sorts take.
         for ([_]rev_walk.Sort{ .date, .topological, .date_order }) |sort| {
-            try testing.expectEqual(@as(usize, f.length + 1), try walkAll(io, gpa, &db, f.main, null, sort));
+            try expect.equal(@as(usize, f.length + 1), try walkAll(io, gpa, &db, f.main, null, sort));
             counter = cancel.counted(io);
-            try testing.expectEqual(@as(usize, f.length + 1), try walkAll(counter.io(), gpa, &db, f.main, null, sort));
+            try expect.equal(@as(usize, f.length + 1), try walkAll(counter.io(), gpa, &db, f.main, null, sort));
             try testing.expect(cancel.points(&counter) >= @as(u64, if (sort == .date) 2 else 3) * (f.length + 1));
         }
         counter = cancel.counted(io);
-        try testing.expectEqual(@as(usize, f.length), try walkAll(counter.io(), gpa, &db, f.main, f.side, .date));
+        try expect.equal(@as(usize, f.length), try walkAll(counter.io(), gpa, &db, f.main, f.side, .date));
         try testing.expect(cancel.points(&counter) >= f.length);
         // Limited to the ancestry path: two passes over the list as well.
         counter = cancel.counted(io);
-        try testing.expectEqual(@as(usize, f.length), try ancestry(counter.io(), gpa, &db, f.main, f.root));
+        try expect.equal(@as(usize, f.length), try ancestry(counter.io(), gpa, &db, f.main, f.root));
         try testing.expect(cancel.points(&counter) >= 4 * f.length);
         counter = cancel.counted(io);
-        try testing.expectEqual(@as(usize, 1), try bases(counter.io(), gpa, &db, f.main, f.side));
+        try expect.equal(@as(usize, 1), try bases(counter.io(), gpa, &db, f.main, f.side));
         try testing.expect(cancel.points(&counter) >= all);
         counter = cancel.counted(io);
         try testing.expect(!try reach(counter.io(), gpa, &db, f.main, f.side));
@@ -361,17 +362,17 @@ const CancelFixture = struct {
         // listed, filtered or not, and for each object checked present.
         const commits = f.length + 1;
         counter = cancel.counted(io);
-        try testing.expectEqual(try objects(io, gpa, &db, f.main, .none), try objects(counter.io(), gpa, &db, f.main, .none));
+        try expect.equal(try objects(io, gpa, &db, f.main, .none), try objects(counter.io(), gpa, &db, f.main, .none));
         try testing.expect(cancel.points(&counter) >= 2 * commits);
         counter = cancel.counted(io);
-        try testing.expectEqual(try objects(io, gpa, &db, f.main, .blob_none), try objects(counter.io(), gpa, &db, f.main, .blob_none));
+        try expect.equal(try objects(io, gpa, &db, f.main, .blob_none), try objects(counter.io(), gpa, &db, f.main, .blob_none));
         try testing.expect(cancel.points(&counter) >= 2 * commits);
         // `late`, taken last for its date, reaches every commit taken as
         // wanted: a point for each marked had after all, and for each of
         // their trees.
-        try testing.expectEqual(@as(usize, 0), try objectsPast(io, gpa, &db, f.main, f.late));
+        try expect.equal(@as(usize, 0), try objectsPast(io, gpa, &db, f.main, f.late));
         counter = cancel.counted(io);
-        try testing.expectEqual(@as(usize, 0), try objectsPast(counter.io(), gpa, &db, f.main, f.late));
+        try expect.equal(@as(usize, 0), try objectsPast(counter.io(), gpa, &db, f.main, f.late));
         try testing.expect(cancel.points(&counter) >= 3 * commits);
         counter = cancel.counted(io);
         try connected(counter.io(), gpa, &db, f.main);

@@ -13,6 +13,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
@@ -966,11 +967,11 @@ test "the assignment of least cost is found, and a single column takes the first
     var column2row: [3]i32 = undefined;
     var row2column: [3]i32 = undefined;
     try computeAssignment(gpa, 3, 3, &cost, &column2row, &row2column);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 0, 2 }, &column2row);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 0, 2 }, &row2column);
+    try expect.equalSlices(i32, &.{ 1, 0, 2 }, &column2row);
+    try expect.equalSlices(i32, &.{ 1, 0, 2 }, &row2column);
 
     var one: [1]i32 = undefined;
     var other: [1]i32 = undefined;
     try computeAssignment(gpa, 1, 1, &.{7}, &one, &other);
-    try std.testing.expectEqual(0, one[0]);
+    try expect.equal(0, one[0]);
 }

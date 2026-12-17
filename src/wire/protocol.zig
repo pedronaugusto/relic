@@ -14,6 +14,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -600,16 +601,16 @@ test "a v0 advertisement reads its refs, peels and symbolic refs" {
     var fake: Fake = .init(wire.written());
     var adv = try readAdvertisement(gpa, &fake.connection, .sha1);
     defer adv.deinit();
-    try testing.expectEqual(Version.v0, adv.version);
+    try expect.equal(Version.v0, adv.version);
     try testing.expect(adv.has("side-band-64k"));
     try testing.expectEqualStrings("git/2", adv.value("agent").?);
-    try testing.expectEqual(@as(usize, 3), adv.refs.len);
+    try expect.equal(@as(usize, 3), adv.refs.len);
     try testing.expectEqualStrings("refs/heads/main", adv.refs[0].symref_target orelse adv.refs[0].name);
     try testing.expect(adv.refs[2].peeled.?.eql(try Oid.parse(.sha1, a)));
 
     var list = try listRefs(gpa, &fake.connection, &adv, .{ .prefixes = &.{"refs/tags/"} });
     defer list.deinit();
-    try testing.expectEqual(@as(usize, 1), list.refs.len);
+    try expect.equal(@as(usize, 1), list.refs.len);
 }
 
 test "an empty v0 repository advertises capabilities and no refs" {
@@ -621,7 +622,7 @@ test "an empty v0 repository advertises capabilities and no refs" {
     var fake: Fake = .init(wire.written());
     var adv = try readAdvertisement(gpa, &fake.connection, .sha1);
     defer adv.deinit();
-    try testing.expectEqual(@as(usize, 0), adv.refs.len);
+    try expect.equal(@as(usize, 0), adv.refs.len);
     try testing.expect(adv.has("delete-refs"));
 }
 
@@ -632,7 +633,7 @@ test "a server's error and a mismatched hash are refused by name" {
         defer wire.deinit();
         try pkt_line.write(&wire.writer, "ERR access denied\n");
         var fake: Fake = .init(wire.written());
-        try testing.expectError(error.RemoteError, readAdvertisement(gpa, &fake.connection, .sha1));
+        try expect.failure(error.RemoteError, readAdvertisement(gpa, &fake.connection, .sha1));
         try testing.expectEqualStrings("access denied", fake.connection.message());
     }
     {
@@ -642,7 +643,7 @@ test "a server's error and a mismatched hash are refused by name" {
         try pkt_line.write(&wire.writer, "object-format=sha256\n");
         try pkt_line.flush(&wire.writer);
         var fake: Fake = .init(wire.written());
-        try testing.expectError(error.ObjectFormatMismatch, readAdvertisement(gpa, &fake.connection, .sha1));
+        try expect.failure(error.ObjectFormatMismatch, readAdvertisement(gpa, &fake.connection, .sha1));
     }
 }
 
@@ -657,7 +658,7 @@ test "an ls-refs line carries its symbolic target, its peel, or its unborn state
     try testing.expect(tag.peeled != null);
     const unborn = try parseLsRefsLine(arena, .sha1, "unborn HEAD symref-target:refs/heads/main");
     try testing.expect(unborn.unborn);
-    try testing.expectError(error.ProtocolError, parseLsRefsLine(arena, .sha1, "xyz refs/heads/a"));
+    try expect.failure(error.ProtocolError, parseLsRefsLine(arena, .sha1, "xyz refs/heads/a"));
 }
 
 test "fuzz: any advertisement is refs or a named error" {

@@ -34,6 +34,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const message = @import("message.zig");
 const shakedown = @import("shakedown");
@@ -1045,50 +1046,50 @@ test "gpg's status lines read as git reads them" {
         \\
     ;
     parseGpgStatus(&v);
-    try testing.expectEqual(@as(u8, 'G'), v.letter());
+    try expect.equal(@as(u8, 'G'), v.letter());
     try testing.expectEqualStrings("B945CF259336F221", v.key.?);
     try testing.expectEqualStrings("Relic Test <relic@example.com>", v.signer.?);
     try testing.expectEqualStrings("F5E3", v.fingerprint.?);
     try testing.expectEqualStrings("A1B2", v.primary_fingerprint.?);
-    try testing.expectEqual(Trust.ultimate, v.trust);
+    try expect.equal(Trust.ultimate, v.trust);
 
     var untrusted: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     untrusted.status = "[GNUPG:] GOODSIG AB Someone\n[GNUPG:] TRUST_UNDEFINED 0 pgp\n";
     untrusted.accepted = true;
     parseGpgStatus(&untrusted);
-    try testing.expectEqual(@as(u8, 'U'), untrusted.letter());
+    try expect.equal(@as(u8, 'U'), untrusted.letter());
     try testing.expect(untrusted.verified(.undefined));
     try testing.expect(!untrusted.verified(.marginal));
 
     var twice: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     twice.status = "[GNUPG:] GOODSIG AB One\n[GNUPG:] BADSIG CD Two\n";
     parseGpgStatus(&twice);
-    try testing.expectEqual(@as(u8, 'E'), twice.letter());
+    try expect.equal(@as(u8, 'E'), twice.letter());
     try testing.expect(twice.key == null);
 
     var missing: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     missing.status = "[GNUPG:] ERRSIG B945CF259336F221 22 10 00 1790200136 9 F5E3\n[GNUPG:] NO_PUBKEY B945CF259336F221\n";
     parseGpgStatus(&missing);
-    try testing.expectEqual(@as(u8, 'E'), missing.letter());
+    try expect.equal(@as(u8, 'E'), missing.letter());
 }
 
 test "ssh-keygen's answer reads as git reads it" {
     var good: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     good.output = "Good \"git\" signature for a with b with ED25519 key SHA256:abc\n";
     parseSshOutput(&good);
-    try testing.expectEqual(@as(u8, 'G'), good.letter());
+    try expect.equal(@as(u8, 'G'), good.letter());
     try testing.expectEqualStrings("a with b", good.signer.?);
     try testing.expectEqualStrings("SHA256:abc", good.key.?);
 
     var unknown: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     unknown.output = "Good \"git\" signature with ED25519 key SHA256:abc\n";
     parseSshOutput(&unknown);
-    try testing.expectEqual(@as(u8, 'U'), unknown.letter());
+    try expect.equal(@as(u8, 'U'), unknown.letter());
 
     var bad: Verdict = .{ .gpa = testing.allocator, .arena = .{} };
     bad.output = "Signature verification failed\n";
     parseSshOutput(&bad);
-    try testing.expectEqual(@as(u8, 'B'), bad.letter());
+    try expect.equal(@as(u8, 'B'), bad.letter());
 }
 
 test "the verify time is the moment in UTC, marked so" {
@@ -1116,7 +1117,7 @@ test "a key command splits into words without a shell" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const words = try splitCommandLine(arena.allocator(), "ssh-add -L 'a b' \"c\\\"d\" e\\ f");
-    try testing.expectEqual(@as(usize, 5), words.len);
+    try expect.equal(@as(usize, 5), words.len);
     try testing.expectEqualStrings("ssh-add", words[0]);
     try testing.expectEqualStrings("a b", words[2]);
     try testing.expectEqualStrings("c\"d", words[3]);

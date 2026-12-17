@@ -5,6 +5,7 @@
 //! are.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 
 /// How much of a file a read takes: each read names the kind of file it is.
@@ -40,5 +41,5 @@ test "a read within its limit is the file's bytes" {
     const bytes = try file(std.testing.io, tmp.dir, "list", std.testing.allocator, .skip_list);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("# none\n", bytes);
-    try std.testing.expectError(error.FileNotFound, file(std.testing.io, tmp.dir, "absent", std.testing.allocator, .message));
+    try expect.failure(error.FileNotFound, file(std.testing.io, tmp.dir, "absent", std.testing.allocator, .message));
 }

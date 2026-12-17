@@ -11,6 +11,7 @@
 
 const local = @import("../../transport/local.zig");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const path_mod = @import("../../names.zig").path;
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");
@@ -72,7 +73,7 @@ test "git 2.3.3, t4139-apply-escape and t4122-apply-symlink-inside: apply writes
 
     try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{}));
     try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{ .target = .index }));
-    try std.testing.expectError(error.FileNotFound, outer.dir.access(io, "foo", .{}));
+    try expect.failure(error.FileNotFound, outer.dir.access(io, "foo", .{}));
     try outer.writeFile(io, "foo", "evil\n");
     try std.testing.expect(try refuses(gpa, io, &inside, "diff --git a/../foo b/../foo\ndeleted file mode 100644\n--- a/../foo\n+++ /dev/null\n@@ -1 +0,0 @@\n-evil\n", .{}));
     try outer.dir.access(io, "foo", .{});
@@ -84,8 +85,8 @@ test "git 2.3.3, t4139-apply-escape and t4122-apply-symlink-inside: apply writes
     defer gpa.free(absolute);
     for ([_][]const u8{ comptime symlink("tmp", "..") ++ add("tmp/foo"), absolute }) |patch| {
         try std.testing.expect(try refuses(gpa, io, &inside, patch, .{}));
-        try std.testing.expectError(error.FileNotFound, inside.dir.access(io, "tmp", .{}));
-        try std.testing.expectError(error.FileNotFound, outer.dir.access(io, "foo", .{}));
+        try expect.failure(error.FileNotFound, inside.dir.access(io, "tmp", .{}));
+        try expect.failure(error.FileNotFound, outer.dir.access(io, "foo", .{}));
     }
     // t4122: a change read from past a link in the working tree.
     try inside.writeFile(io, "elsewhere/file", "line\n");
@@ -115,7 +116,7 @@ test "CVE-2023-23946, t4115-apply-symlink 'symlink escape when creating new file
     }) |patch| {
         try std.testing.expect(try refuses(gpa, io, &git, patch, .{}));
     }
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, ".git/create-me", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/create-me", .{}));
     const modified = try git.readFile(io, ".git/modify-me");
     defer gpa.free(modified);
     try std.testing.expectEqualStrings("", modified);
@@ -138,9 +139,9 @@ test "CVE-2023-25652, t4115-apply-symlink '--reject removes .rej symlink if it e
     try git.dir.symLink(io, "foo", "file.t.rej", .{});
 
     try std.testing.expect(try refuses(gpa, io, &git, patch, .{ .reject = true }));
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "foo", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "foo", .{}));
     const rej = try git.dir.statFile(io, "file.t.rej", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(Io.File.Kind.file, rej.kind);
+    try expect.equal(Io.File.Kind.file, rej.kind);
 }
 
 test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don't write to the wrong place': a delayed file is not written through a link that took its directory's name" {
@@ -200,7 +201,7 @@ test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don
                 .rules = rules,
                 .programs = .{ .environ = &env },
             })) |_| {} else |_| {}
-            try std.testing.expectError(error.FileNotFound, git.dir.access(io, "target-dir/z", .{}));
+            try expect.failure(error.FileNotFound, git.dir.access(io, "target-dir/z", .{}));
         }
     }
 }
@@ -280,10 +281,10 @@ test "CVE-2023-22490, t5604-clone-reference 'clone repo with symlinked objects d
     var only_file = try testgit.programEnviron(gpa);
     defer only_file.deinit();
     try only_file.put("GIT_ALLOW_PROTOCOL", "file");
-    try std.testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, "http://127.0.0.1:1/dumb/sub.git", .{ .service = .upload_pack, .kind = .sha1 }, .{
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, "http://127.0.0.1:1/dumb/sub.git", .{ .service = .upload_pack, .kind = .sha1 }, .{
         .means = .{ .programs = .{ .environ = &only_file }, .network = &testnet.network },
     }));
-    try std.testing.expectError(error.NotARepository, local.Remote.open(gpa, io, "http://127.0.0.1:1/dumb/sub.git", .{}));
+    try expect.failure(error.NotARepository, local.Remote.open(gpa, io, "http://127.0.0.1:1/dumb/sub.git", .{}));
     if (!links) return;
 
     var sensitive = std.testing.tmpDir(.{});
@@ -395,8 +396,8 @@ test "CVE-2024-32002, t7423-submodule-symlinks 'git submodule update must not cr
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &super };
     var refusal: submodule.Refusal = .{};
-    try std.testing.expectError(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal }));
-    try std.testing.expectError(error.FileNotFound, super.dir.access(io, "b/sm", .{}));
+    try expect.failure(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal }));
+    try expect.failure(error.FileNotFound, super.dir.access(io, "b/sm", .{}));
 
     // t7406: a link `a` to `.git` beside a submodule at `A/modules/x`,
     // which a folding filesystem makes one directory: the checkout is
@@ -414,7 +415,7 @@ test "CVE-2024-32002, t7423-submodule-symlinks 'git submodule update must not cr
     var rules = h.worktreeRules();
     rules.ignore_case = true;
     var why: worktree.Refusal = .{};
-    try std.testing.expectError(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &why }));
-    try std.testing.expectEqual(path_mod.Reason.path_collision, why.reason.?);
-    try std.testing.expectError(error.FileNotFound, h.git_dir.access(io, "modules/x", .{}));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &why }));
+    try expect.equal(path_mod.Reason.path_collision, why.reason.?);
+    try expect.failure(error.FileNotFound, h.git_dir.access(io, "modules/x", .{}));
 }

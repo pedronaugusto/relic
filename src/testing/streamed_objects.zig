@@ -7,6 +7,7 @@
 //! and fsck in relic and in git, in the nightly's own job.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -163,7 +164,7 @@ test "index-pack names an entry past its object cap as it inflates it, keeping n
     var result = try index_pack.receive(gpa, io, repo.objectDatabase(), .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .max_object_bytes = .fromRaw(cap), .threads = 1 });
     defer result.deinit(io);
     try std.testing.expect(counting.peak_bytes - before < big_len);
-    try std.testing.expectEqual(@as(u32, 10), result.objects);
+    try expect.equal(@as(u32, 10), result.objects);
 
     const checked = try ours.run(io, &.{ "fsck", "--full", "--strict", "--no-dangling" });
     std.testing.allocator.free(checked);
@@ -235,17 +236,17 @@ test "a pack writer adds an object from a reader, named as it is deflated, takes
     try w.dropLast(io);
     in = .fixed(second);
     const kept = try w.addFrom(io, &in, .{ .type = .blob, .size = second.len, .expect = hash.Hasher.object(.sha1, "blob", second) });
-    try std.testing.expectEqual(dropped.offset, kept.offset);
+    try expect.equal(dropped.offset, kept.offset);
     // The same object again is taken back, named; named beforehand, it is
     // refused before a byte is written.
     in = .fixed(second);
     const again = try w.addFrom(io, &in, .{ .type = .blob, .size = second.len });
     try std.testing.expect(!again.new and again.oid.eql(kept.oid) and again.offset == kept.offset);
     in = .fixed(second);
-    try std.testing.expectError(error.DuplicateObject, w.addFrom(io, &in, .{ .type = .blob, .size = second.len, .expect = kept.oid }));
+    try expect.failure(error.DuplicateObject, w.addFrom(io, &in, .{ .type = .blob, .size = second.len, .expect = kept.oid }));
     var short: Io.Reader = .fixed(second[0..100]);
     const report = try w.finish(io);
-    try std.testing.expectEqual(@as(u32, 1), report.objects);
+    try expect.equal(@as(u32, 1), report.objects);
 
     var hex: [40]u8 = undefined;
     var path_buf: [80]u8 = undefined;
@@ -257,7 +258,7 @@ test "a pack writer adds an object from a reader, named as it is deflated, takes
     // A reader that ends early leaves the pack to be aborted.
     const aborted = try pack.Writer.open(gpa, io, pack_dir, .{ .kind = .sha1 }, .{});
     defer aborted.deinit(io);
-    try std.testing.expectError(error.ShortRead, aborted.addFrom(io, &short, .{ .type = .blob, .size = second.len }));
+    try expect.failure(error.ShortRead, aborted.addFrom(io, &short, .{ .type = .blob, .size = second.len }));
 }
 
 test "verify checks each object past the threshold as it reads it, loose and packed, and finds one cut short" {
@@ -291,7 +292,7 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     const before = counting.live_bytes;
     const report = try repo.objectDatabase().verify(one);
     try std.testing.expect(counting.peak_bytes - before < verified_len);
-    try std.testing.expectEqual(@as(u32, 1), report.loose);
+    try expect.equal(@as(u32, 1), report.loose);
 
     // The loose object cut short is found.
     var path_buf: [64]u8 = undefined;
@@ -301,7 +302,7 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     defer std.testing.allocator.free(whole);
     try git.dir.deleteFile(one, path);
     try git.dir.writeFile(one, .{ .sub_path = path, .data = whole[0 .. whole.len / 2] });
-    try std.testing.expectError(error.CorruptLooseObject, repo.objectDatabase().verify(one));
+    try expect.failure(error.CorruptLooseObject, repo.objectDatabase().verify(one));
 }
 
 test "git pushes objects past the threshold to relic's receive-pack and clones them from its upload-pack, each held by neither" {
@@ -464,9 +465,9 @@ fn sameArchive(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, dir:
     errdefer std.debug.print("git archive {any} and relic's alike for {d} bytes\n", .{ args, same.at });
     try archive_mod.archive(gpa, io, &same.interface, .{ .repo = repo, .treeish = head }, options);
     try same.interface.flush();
-    try std.testing.expectError(error.EndOfStream, theirs.interface.peekByte());
+    try expect.failure(error.EndOfStream, theirs.interface.peekByte());
     switch (try child.wait(io)) {
-        .exited => |code| try std.testing.expectEqual(0, code),
+        .exited => |code| try expect.equal(0, code),
         else => return error.GitFailed,
     }
 }

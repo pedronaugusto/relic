@@ -2,6 +2,7 @@
 //! checkout, and pointers left by GIT_LFS_SKIP_SMUDGE.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const transfer_test_mod = @import("transfer_test.zig");
 const lfs_mod = @import("../testing/lfs.zig");
 const lfs = @import("lfs.zig");
@@ -26,7 +27,7 @@ test "native LFS clone fetches content and skip-smudge leaves pointers" {
     try fx.gitIn(source, &.{ "push", "-q", "--no-verify", "origin", "main" });
     var uploaded = try lt.relicUploadHead(fx, source, .{ .ref = "refs/heads/main" });
     defer uploaded.deinit();
-    try testing.expectEqual(@as(usize, 0), uploaded.failures());
+    try expect.equal(@as(usize, 0), uploaded.failures());
     const url = try fx.url();
     defer gpa.free(url);
     for ([_]bool{ false, true }) |skip| {
@@ -47,7 +48,7 @@ test "native LFS clone fetches content and skip-smudge leaves pointers" {
         defer gpa.free(bytes);
         if (skip) {
             const pointer = lfs.Pointer.recognize(bytes) orelse return error.TestUnexpectedResult;
-            try testing.expectEqual(@as(u64, "native clone payload\n".len), pointer.size);
+            try expect.equal(@as(u64, "native clone payload\n".len), pointer.size);
         } else try testing.expectEqualStrings("native clone payload\n", bytes);
     }
 }

@@ -9,6 +9,7 @@
 //! is `quote_c_style` in git's `quote.c`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -189,7 +190,7 @@ test "a plain path is written bare and an odd one quoted as git quotes it" {
     const loose = try alloc(gpa, "caf\xc3\xa9", false);
     defer gpa.free(loose);
     try std.testing.expectEqualStrings("caf\xc3\xa9", loose);
-    try std.testing.expectEqual(odd.len, quotedLen("a\tb\"c\\d\x01\xc3\xa9", true));
+    try expect.equal(odd.len, quotedLen("a\tb\"c\\d\x01\xc3\xa9", true));
 }
 
 test "a quoted name reads back, and a malformed one is refused" {
@@ -197,7 +198,7 @@ test "a quoted name reads back, and a malformed one is refused" {
     const got = (try unquote(gpa, "\"a\\tb\\303\\251\" rest")).?;
     defer gpa.free(got.name);
     try std.testing.expectEqualStrings("a\tb\xc3\xa9", got.name);
-    try std.testing.expectEqual(@as(usize, 14), got.consumed);
+    try expect.equal(@as(usize, 14), got.consumed);
     try std.testing.expect((try unquote(gpa, "\"a\\q\"")) == null);
     try std.testing.expect((try unquote(gpa, "\"a\\400\"")) == null);
     try std.testing.expect((try unquote(gpa, "\"open")) == null);

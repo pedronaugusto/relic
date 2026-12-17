@@ -19,6 +19,7 @@ const Self = @This();
 const ewah = @import("../codec.zig").ewah;
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const decimal = @import("../text.zig").decimal;
 const date = @import("../text.zig").date;
@@ -2186,13 +2187,13 @@ test "an index written is an index read" {
     const bytes = try index.toBytes(.{});
     defer gpa.free(bytes);
     // One entry needs extended flags, so the version is 3.
-    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, bytes[4..8], .big));
+    try expect.equal(@as(u32, 3), std.mem.readInt(u32, bytes[4..8], .big));
 
     var back = try Index.parse(gpa, .sha1, bytes);
     defer back.deinit();
-    try std.testing.expectEqual(@as(usize, 3), back.entries.items.len);
+    try expect.equal(@as(usize, 3), back.entries.items.len);
     try std.testing.expect(back.entries.items[2].skip_worktree);
-    try std.testing.expectEqual(object.Mode.exec, back.entries.items[0].mode);
+    try expect.equal(object.Mode.exec, back.entries.items[0].mode);
     try std.testing.expect(back.find("b/c.txt") != null);
     try std.testing.expect(back.find("nope") == null);
     try std.testing.expect(back.hasDirectory("b"));
@@ -2210,7 +2211,7 @@ test "version 2 refuses entries whose extended flags would be lost" {
         .skip_worktree = true,
     });
 
-    try std.testing.expectError(
+    try expect.failure(
         error.ExtendedFlagsRequireVersion3,
         index.toBytes(.{ .version = .v2 }),
     );
@@ -2229,7 +2230,7 @@ test "a valid cache-tree root must cover every index entry" {
         .mode = .file,
     }};
     var unused_db: odb_mod.Odb = undefined;
-    try std.testing.expectError(
+    try expect.failure(
         error.CorruptCacheTree,
         tree.rebuild(std.testing.io, &entries, &unused_db),
     );
@@ -2253,15 +2254,15 @@ test "a rebuild that meets a conflict frees the directory it took out of the tre
     defer tmp.cleanup();
     var db = try odb_mod.Odb.openAt(gpa, std.testing.io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(std.testing.io);
-    try std.testing.expectError(error.CorruptCacheTree, tree.rebuild(std.testing.io, &entries, &db));
+    try expect.failure(error.CorruptCacheTree, tree.rebuild(std.testing.io, &entries, &db));
 }
 
 test "a cache tree cut short after a directory's name frees it once" {
     const gpa = std.testing.allocator;
     // the root names one subtree, which is missing
-    try std.testing.expectError(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\n"));
+    try expect.failure(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\n"));
     // the subtree is read whole but names a child of its own that is missing
-    try std.testing.expectError(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\ndir\x00-1 1\n"));
+    try expect.failure(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\ndir\x00-1 1\n"));
 }
 
 test "an index that gives its cache tree twice keeps the later one and leaks neither" {
@@ -2320,11 +2321,11 @@ test "version 4 prefix compression round trips" {
     }
     const bytes = try index.toBytes(.{ .version = .v4 });
     defer gpa.free(bytes);
-    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, bytes[4..8], .big));
+    try expect.equal(@as(u32, 4), std.mem.readInt(u32, bytes[4..8], .big));
 
     var back = try Index.parse(gpa, .sha1, bytes);
     defer back.deinit();
-    try std.testing.expectEqual(@as(usize, 4), back.entries.items.len);
+    try expect.equal(@as(usize, 4), back.entries.items.len);
     try std.testing.expectEqualStrings("dir/aaa.txt", back.entries.items[0].path);
     try std.testing.expectEqualStrings("dir/aab.txt", back.entries.items[1].path);
     try std.testing.expectEqualStrings("dir/sub/x", back.entries.items[2].path);
@@ -2350,7 +2351,7 @@ test "addMany given one path several times keeps the last, as add does, past a s
         };
     }
     try index.addMany(&entries);
-    try std.testing.expectEqual(@as(usize, 8), index.entries.items.len);
+    try expect.equal(@as(usize, 8), index.entries.items.len);
     for (0..8) |path| {
         var last: usize = 0;
         for (0..96) |i| if ((i * 5) % 8 == path) {
@@ -2358,7 +2359,7 @@ test "addMany given one path several times keeps the last, as add does, past a s
         };
         var name: [8]u8 = undefined;
         const entry = index.find(try std.mem.print(&name, "p{d}", .{path})).?;
-        try std.testing.expectEqual(@as(u8, @intCast(last)), entry.oid.raw()[19]);
+        try expect.equal(@as(u8, @intCast(last)), entry.oid.raw()[19]);
     }
 }
 
@@ -2392,39 +2393,39 @@ test "the offset caches are written on request, and kept by an index that had th
     // `EOIE` says where the extensions begin, which is where `IEOT`'s own
     // header is, and carries the hash of every extension header before it.
     const eoie = with[eoie_at + 8 ..][0..24];
-    try std.testing.expectEqual(@as(u32, @intCast(ieot_at)), std.mem.readInt(u32, eoie[0..4], .big));
+    try expect.equal(@as(u32, @intCast(ieot_at)), std.mem.readInt(u32, eoie[0..4], .big));
     const ieot_size = std.mem.readInt(u32, with[ieot_at + 4 ..][0..4], .big);
     var expected: hash.Hasher = .init(.sha1);
     expected.update("IEOT");
     var size_bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &size_bytes, ieot_size, .big);
     expected.update(&size_bytes);
-    try std.testing.expectEqualSlices(u8, expected.final().raw(), eoie[4..24]);
+    try expect.equalSlices(u8, expected.final().raw(), eoie[4..24]);
 
     // Three blocks over seven entries: three, three and one, each starting
     // where the table says.
     const table = with[ieot_at + 8 ..][0..ieot_size];
-    try std.testing.expectEqual(ieot_version, std.mem.readInt(u32, table[0..4], .big));
-    try std.testing.expectEqual(@as(usize, 3), (table.len - 4) / 8);
-    try std.testing.expectEqual(@as(u32, 12), std.mem.readInt(u32, table[4..8], .big));
-    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, table[8..12], .big));
-    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, table[16..20], .big));
-    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, table[24..28], .big));
+    try expect.equal(ieot_version, std.mem.readInt(u32, table[0..4], .big));
+    try expect.equal(@as(usize, 3), (table.len - 4) / 8);
+    try expect.equal(@as(u32, 12), std.mem.readInt(u32, table[4..8], .big));
+    try expect.equal(@as(u32, 3), std.mem.readInt(u32, table[8..12], .big));
+    try expect.equal(@as(u32, 3), std.mem.readInt(u32, table[16..20], .big));
+    try expect.equal(@as(u32, 1), std.mem.readInt(u32, table[24..28], .big));
 
     // An index read back from those bytes remembers that they were there and
     // how the table was divided, and writes them again unasked.
     var back = try Index.parse(gpa, .sha1, with);
     defer back.deinit();
     try std.testing.expect(back.had_end_of_index_entries);
-    try std.testing.expectEqual(@as(u32, 3), back.entry_offset_blocks);
+    try expect.equal(@as(u32, 3), back.entry_offset_blocks);
     const again = try back.toBytes(.{});
     defer gpa.free(again);
-    try std.testing.expectEqualSlices(u8, with, again);
+    try expect.equalSlices(u8, with, again);
 
     // And a caller that does not want them says so.
     const dropped = try back.toBytes(.{ .end_of_index_entries = false, .entry_offset_blocks = 0 });
     defer gpa.free(dropped);
-    try std.testing.expectEqualSlices(u8, plain, dropped);
+    try expect.equalSlices(u8, plain, dropped);
 }
 
 test "an unknown optional extension is read and not written back, as git drops one it does not know" {
@@ -2443,13 +2444,13 @@ test "an unknown optional extension is read and not written back, as git drops o
 
     var back = try Index.parse(gpa, .sha1, bytes.items);
     defer back.deinit();
-    try std.testing.expectEqual(@as(usize, 1), back.unknown.items.len);
+    try expect.equal(@as(usize, 1), back.unknown.items.len);
     try std.testing.expectEqualStrings("ZZZZ", &back.unknown.items[0].signature);
     try std.testing.expectEqualStrings("opaque bytes", back.unknown.items[0].data);
 
     const again = try back.toBytes(.{});
     defer gpa.free(again);
-    try std.testing.expectEqualSlices(u8, plain, again);
+    try expect.equalSlices(u8, plain, again);
 }
 
 test "an unknown mandatory extension is refused by name" {
@@ -2465,7 +2466,7 @@ test "an unknown mandatory extension is refused by name" {
     var hasher: hash.Hasher = .init(.sha1);
     hasher.update(bytes.items);
     try bytes.appendSlice(gpa, hasher.final().raw());
-    try std.testing.expectError(error.UnsupportedExtension, Index.parse(gpa, .sha1, bytes.items));
+    try expect.failure(error.UnsupportedExtension, Index.parse(gpa, .sha1, bytes.items));
 }
 
 test "a sparse directory entry reads and writes back, and needs sdir" {
@@ -2486,13 +2487,13 @@ test "a sparse directory entry reads and writes back, and needs sdir" {
     try std.testing.expect(back.find("out/").?.isSparseDirectory());
     const again = try back.toBytes(.{});
     defer gpa.free(again);
-    try std.testing.expectEqualSlices(u8, bytes, again);
+    try expect.equalSlices(u8, bytes, again);
 
     // Without the extension the same entry is a corrupt index.
     index.sparse = false;
     const bare = try index.toBytes(.{});
     defer gpa.free(bare);
-    try std.testing.expectError(error.InvalidSparseDirectory, Index.parse(gpa, .sha1, bare));
+    try expect.failure(error.InvalidSparseDirectory, Index.parse(gpa, .sha1, bare));
 }
 
 test "an index cut short anywhere is refused or read whole, never read past" {
@@ -2516,7 +2517,7 @@ test "an index cut short anywhere is refused or read whole, never read past" {
             @memset(cut[len..], 0);
             var back = Index.parse(gpa, .sha1, cut) catch continue;
             defer back.deinit();
-            try std.testing.expectEqual(index.entries.items.len, back.entries.items.len);
+            try expect.equal(index.entries.items.len, back.entries.items.len);
         }
     }
 }
@@ -2528,7 +2529,7 @@ test "a bad checksum is a named error" {
     const bytes = try index.toBytes(.{});
     defer gpa.free(bytes);
     bytes[bytes.len - 1] ^= 0xff;
-    try std.testing.expectError(error.ChecksumMismatch, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.ChecksumMismatch, Index.parse(gpa, .sha1, bytes));
 }
 
 test "the racy rule uses the resolution the filesystem was measured to have" {
@@ -2599,9 +2600,9 @@ test "index read options preserve a measured resolution for both object formats"
         const measured: fs.Resolution = .{ .ns = 100_000_000, .measured = true };
         var loaded = try Index.read(gpa, io, tmp.dir, "index", .{ .kind = kind, .timestamp_resolution = measured });
         defer loaded.deinit();
-        try std.testing.expectEqual(kind, loaded.kind);
-        try std.testing.expectEqual(measured, loaded.timestamp_resolution);
-        try std.testing.expectEqual(@as(usize, 0), loaded.entries.items.len);
+        try expect.equal(kind, loaded.kind);
+        try expect.equal(measured, loaded.timestamp_resolution);
+        try expect.equal(@as(usize, 0), loaded.entries.items.len);
     }
 }
 
@@ -2694,7 +2695,7 @@ test "a split index is checked once merged: no empty name, no name twice, and th
         const linked = try withLink(gpa, plain, base);
         defer gpa.free(linked);
         try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = linked });
-        try std.testing.expectError(case.err, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+        try expect.failure(case.err, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
     }
 
     // A shared file under a name its checksum is not.
@@ -2709,7 +2710,7 @@ test "a split index is checked once merged: no empty name, no name twice, and th
     const linked = try withLink(gpa, plain, other);
     defer gpa.free(linked);
     try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = linked });
-    try std.testing.expectError(error.ChecksumMismatch, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+    try expect.failure(error.ChecksumMismatch, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
 }
 
 test "a split index's link is held to its shared index as git's merge_base_index holds it" {
@@ -2775,7 +2776,7 @@ test "a split index's link is held to its shared index as git's merge_base_index
         try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = out.items });
 
         const want = case.want orelse {
-            try std.testing.expectError(error.CorruptLinkExtension, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+            try expect.failure(error.CorruptLinkExtension, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
             continue;
         };
         var index = try Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 });
@@ -2798,7 +2799,7 @@ test "entries out of order are refused on the way out, not asserted" {
     const oid = try Oid.parse(.sha1, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
     try index.entries.append(gpa, .{ .path = try gpa.dupe(u8, "b"), .oid = oid, .mode = .file });
     try index.entries.append(gpa, .{ .path = try gpa.dupe(u8, "a"), .oid = oid, .mode = .file });
-    try std.testing.expectError(error.UnsortedIndex, index.toBytes(.{}));
+    try expect.failure(error.UnsortedIndex, index.toBytes(.{}));
 }
 
 test "a cache tree nested past any tree, claiming more subtrees than it holds, or not the whole tree, is dropped without a crash, as git drops one it cannot read" {
@@ -2839,15 +2840,15 @@ test "a cache tree nested past any tree, claiming more subtrees than it holds, o
 
 test "a cache tree's counts are read as git's parse_int reads them" {
     var offset: usize = 0;
-    try std.testing.expectEqual(@as(i32, -1), try CacheTree.treeInt("-1 ", &offset, ' '));
+    try expect.equal(@as(i32, -1), try CacheTree.treeInt("-1 ", &offset, ' '));
     offset = 0;
-    try std.testing.expectEqual(@as(i32, 5), try CacheTree.treeInt("--5\n", &offset, '\n'));
+    try expect.equal(@as(i32, 5), try CacheTree.treeInt("--5\n", &offset, '\n'));
     offset = 0;
     // A minus alone is a number, zero.
-    try std.testing.expectEqual(@as(i32, 0), try CacheTree.treeInt("- ", &offset, ' '));
+    try expect.equal(@as(i32, 0), try CacheTree.treeInt("- ", &offset, ' '));
     for ([_][]const u8{ "+1 ", " 1 ", "1x ", "", "1" }) |text| {
         offset = 0;
-        try std.testing.expectError(error.CorruptCacheTree, CacheTree.treeInt(text, &offset, ' '));
+        try expect.failure(error.CorruptCacheTree, CacheTree.treeInt(text, &offset, ' '));
     }
 }
 
@@ -2874,7 +2875,7 @@ test "an entry's extended flags are read in any version, and a bit git does not 
     hasher = .init(.sha1);
     hasher.update(bytes[0 .. bytes.len - 20]);
     @memcpy(bytes[bytes.len - 20 ..], hasher.final().raw());
-    try std.testing.expectError(error.UnknownEntryFlags, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.UnknownEntryFlags, Index.parse(gpa, .sha1, bytes));
 }
 
 test "an entry's mode is read as git reads it, any bits, and written back as it was spelled" {
@@ -2896,18 +2897,18 @@ test "an entry's mode is read as git reads it, any bits, and written back as it 
     @memcpy(bytes[bytes.len - 20 ..], hasher.final().raw());
     var read = try Index.parse(gpa, .sha1, bytes);
     defer read.deinit();
-    try std.testing.expectEqual(object.Mode.file, read.entries.items[0].mode);
-    try std.testing.expectEqual(object.Mode.symlink, read.entries.items[1].mode);
-    try std.testing.expectEqual(object.Mode.gitlink, read.entries.items[2].mode);
+    try expect.equal(object.Mode.file, read.entries.items[0].mode);
+    try expect.equal(object.Mode.symlink, read.entries.items[1].mode);
+    try expect.equal(object.Mode.gitlink, read.entries.items[2].mode);
     // unchanged, each is written back as it was spelled
     const again = try read.toBytes(.{});
     defer gpa.free(again);
-    try std.testing.expectEqualSlices(u8, bytes, again);
+    try expect.equalSlices(u8, bytes, again);
     // a mode changed here is written as itself
     read.entries.items[0].mode = .exec;
     const changed = try read.toBytes(.{});
     defer gpa.free(changed);
-    try std.testing.expectEqual(@as(u32, 0o100755), std.mem.readInt(u32, changed[12 + 24 ..][0..4], .big));
+    try expect.equal(@as(u32, 0o100755), std.mem.readInt(u32, changed[12 + 24 ..][0..4], .big));
 }
 
 test "fuzz: any bytes are an index or a named error" {
@@ -2941,7 +2942,7 @@ test "entries removed by the paths they hold themselves all go, and the rest sta
         if (!std.mem.eql(u8, e.path, "b") and !std.mem.eql(u8, e.path, "d")) try gone.append(gpa, e.path);
     }
     index.removeMany(gone.items);
-    try std.testing.expectEqual(@as(usize, 2), index.entries.items.len);
+    try expect.equal(@as(usize, 2), index.entries.items.len);
     try std.testing.expectEqualStrings("b", index.entries.items[0].path);
     try std.testing.expectEqualStrings("d", index.entries.items[1].path);
 }
@@ -2956,21 +2957,21 @@ test "a conflict's stages leave with their resolution remembered, in path order"
         try index.add(.{ .path = p, .oid = one, .mode = .file, .stage = 1 });
         try index.add(.{ .path = p, .oid = two, .mode = .exec, .stage = 3 });
     }
-    try std.testing.expectEqual(@as(usize, 2), try index.resolveStages("z"));
-    try std.testing.expectEqual(@as(usize, 2), try index.resolveStages("m"));
-    try std.testing.expectEqual(@as(usize, 0), index.entries.items.len);
+    try expect.equal(@as(usize, 2), try index.resolveStages("z"));
+    try expect.equal(@as(usize, 2), try index.resolveStages("m"));
+    try expect.equal(@as(usize, 0), index.entries.items.len);
     const undo = index.resolve_undo.?;
-    try std.testing.expectEqual(@as(usize, 2), undo.entries.items.len);
+    try expect.equal(@as(usize, 2), undo.entries.items.len);
     try std.testing.expectEqualStrings("m", undo.entries.items[0].path);
     try std.testing.expectEqualStrings("z", undo.entries.items[1].path);
-    try std.testing.expectEqual([3]u32{ 0o100644, 0, 0o100755 }, undo.entries.items[1].modes);
+    try expect.equal([3]u32{ 0o100644, 0, 0o100755 }, undo.entries.items[1].modes);
     try std.testing.expect(undo.entries.items[1].oids[1] == null);
     // Written and read back as git writes the extension.
     const bytes = try index.toBytes(.{});
     defer gpa.free(bytes);
     var back = try Index.parse(gpa, .sha1, bytes);
     defer back.deinit();
-    try std.testing.expectEqual(@as(usize, 2), back.resolve_undo.?.entries.items.len);
+    try expect.equal(@as(usize, 2), back.resolve_undo.?.entries.items.len);
     index.dropResolveUndo();
     try std.testing.expect(index.resolve_undo == null);
 }
@@ -2991,7 +2992,7 @@ test "an entry added many at once replaces the one already there, whatever the c
     // In reverse, so that a sort has to move every one of them.
     std.mem.reverse(Entry, &batch);
     try index.addMany(&batch);
-    try std.testing.expectEqual(@as(usize, 300), index.entries.items.len);
+    try expect.equal(@as(usize, 300), index.entries.items.len);
     for (index.entries.items) |entry| try std.testing.expect(entry.oid.eql(new));
 }
 

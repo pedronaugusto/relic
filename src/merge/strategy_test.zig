@@ -6,6 +6,7 @@
 //! conflicted stages have to be the same.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -90,7 +91,7 @@ fn expectSameMerges(
     const out = try repo.runInput(io, args.items, input.items);
     defer gpa.free(out);
     const expected = try splitMerges(arena, out);
-    try std.testing.expectEqual(cases.len, expected.len);
+    try expect.equal(cases.len, expected.len);
 
     var settings: strategy.Settings = .{};
     for (words) |word| try settings.apply(word);

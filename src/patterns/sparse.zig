@@ -19,6 +19,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown_mod = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -468,15 +469,15 @@ test "a cone file reads as its directories, and a path is answered by lookups" {
     try std.testing.expect(cone.isParent("A"));
     try std.testing.expect(cone.isRecursive("A/B"));
     try std.testing.expect(cone.isRecursive("g[1]"));
-    try std.testing.expectEqual(ConeMatch.inside, cone.match("top.txt", .file));
-    try std.testing.expectEqual(ConeMatch.inside, cone.match("A/a.txt", .file));
-    try std.testing.expectEqual(ConeMatch.recursive, cone.match("A/B/C/c.txt", .file));
-    try std.testing.expectEqual(ConeMatch.outside, cone.match("A/X/x.txt", .file));
-    try std.testing.expectEqual(ConeMatch.outside, cone.match("D/d.txt", .file));
+    try expect.equal(ConeMatch.inside, cone.match("top.txt", .file));
+    try expect.equal(ConeMatch.inside, cone.match("A/a.txt", .file));
+    try expect.equal(ConeMatch.recursive, cone.match("A/B/C/c.txt", .file));
+    try expect.equal(ConeMatch.outside, cone.match("A/X/x.txt", .file));
+    try expect.equal(ConeMatch.outside, cone.match("D/d.txt", .file));
     // A directory is answered for the files directly in it.
-    try std.testing.expectEqual(ConeMatch.inside, cone.match("A", .dir));
-    try std.testing.expectEqual(ConeMatch.recursive, cone.match("A/B", .dir));
-    try std.testing.expectEqual(ConeMatch.outside, cone.match("D", .dir));
+    try expect.equal(ConeMatch.inside, cone.match("A", .dir));
+    try expect.equal(ConeMatch.recursive, cone.match("A/B", .dir));
+    try expect.equal(ConeMatch.outside, cone.match("D", .dir));
 }
 
 test "a file without the cone's shape is not a cone" {
@@ -495,8 +496,8 @@ test "a file without the cone's shape is not a cone" {
     var empty = (try Cone.parse(gpa, "", .{ .arena = arena.allocator(), .case_fold = false })).?;
     defer empty.deinit(gpa);
     // Files at the root are in whatever the cone says.
-    try std.testing.expectEqual(ConeMatch.inside, empty.match("README", .file));
-    try std.testing.expectEqual(ConeMatch.outside, empty.match("src/main.zig", .file));
+    try expect.equal(ConeMatch.inside, empty.match("README", .file));
+    try expect.equal(ConeMatch.outside, empty.match("src/main.zig", .file));
 }
 
 test "a cone compares without case when the filesystem folds it" {

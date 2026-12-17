@@ -11,6 +11,7 @@ const testremote = @import("../testing/remote.zig");
 const core = @import("relic_core");
 const object_walk = core.walk.object.walk;
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const build_options_mod = @import("build_options");
 const lfs_mod = @import("lfs.zig");
 const shakedown_mod = @import("shakedown");
@@ -284,14 +285,14 @@ test "lfs.sshtransfer=always is the pure-ssh protocol or nothing, and never is g
             const refused = std.mem.eql(u8, mode, "always");
             if (i == 0) {
                 const run = testlfs.git(gpa, io, d, &s.fx.env, &.{ "lfs", "fetch" }, false);
-                if (refused) try testing.expectError(error.GitFailed, run) else gpa.free(try run);
+                if (refused) try expect.failure(error.GitFailed, run) else gpa.free(try run);
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, d, .{});
                 defer repo.deinit(io);
                 const server = try t.openServer(s.fx, &repo);
                 defer server.deinit(io);
                 if (refused) {
-                    try testing.expectError(error.LfsAuthenticateDisabled, lfstransfer.fetch(io, server, &repo, .{}));
+                    try expect.failure(error.LfsAuthenticateDisabled, lfstransfer.fetch(io, server, &repo, .{}));
                     const said = try server.client.message(io, gpa);
                     defer gpa.free(said);
                     try testing.expect(std.mem.startsWith(u8, said, "git-lfs-authenticate has been disabled by request (lfs.sshtransfer=always)"));
@@ -327,7 +328,7 @@ test "locks are taken, listed, verified and given back over git-lfs-transfer, as
             try s.fx.gitIn(d, &.{ "lfs", "lock", "a.bin" });
             try s.fx.gitIn(d, &.{ "lfs", "locks" });
             try s.fx.gitIn(d, &.{ "lfs", "locks", "--verify" });
-            try testing.expectError(error.GitFailed, testlfs.git(gpa, io, d, &s.fx.env, &.{ "lfs", "lock", "b.bin" }, false));
+            try expect.failure(error.GitFailed, testlfs.git(gpa, io, d, &s.fx.env, &.{ "lfs", "lock", "b.bin" }, false));
             try s.fx.gitIn(d, &.{ "lfs", "unlock", "a.bin" });
         } else {
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -346,14 +347,14 @@ test "locks are taken, listed, verified and given back over git-lfs-transfer, as
                 defer server.deinit(io);
                 var listed = try lfslocks.list(io, server, &repo, .{}, .{});
                 defer listed.deinit();
-                try testing.expectEqual(@as(usize, 2), listed.locks.len);
+                try expect.equal(@as(usize, 2), listed.locks.len);
             }
             {
                 const server = try t.openServer(s.fx, &repo);
                 defer server.deinit(io);
                 var verified = try lfslocks.verify(io, server, &repo, .{});
                 defer verified.deinit();
-                try testing.expectEqual(@as(usize, 1), verified.ours.len);
+                try expect.equal(@as(usize, 1), verified.ours.len);
                 try testing.expectEqualStrings("b.bin", verified.theirs[0].path);
             }
             {
@@ -416,7 +417,7 @@ test "each transfer worker has its own git-lfs-transfer, sharing the first's ssh
             var fetched = try lfstransfer.fetch(io, server, &repo, .{});
             defer fetched.deinit();
             try t.expectNoFailures(&fetched);
-            try testing.expectEqual(@as(usize, 6), fetched.results.len);
+            try expect.equal(@as(usize, 6), fetched.results.len);
         }
         listings[i] = try t.storeListing(s.fx, d);
         const taken = try s.take();
@@ -425,9 +426,9 @@ test "each transfer worker has its own git-lfs-transfer, sharing the first's ssh
     }
     try testing.expectEqualStrings(listings[0], listings[1]);
     // The first connection is the master; any other shares its socket.
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ssh_log, "[-oControlMaster=yes]"));
+    try expect.equal(@as(usize, 1), std.mem.count(u8, ssh_log, "[-oControlMaster=yes]"));
     const lines = std.mem.count(u8, ssh_log, "\n");
-    try testing.expectEqual(lines - 1, std.mem.count(u8, ssh_log, "[-oControlMaster=no]"));
+    try expect.equal(lines - 1, std.mem.count(u8, ssh_log, "[-oControlMaster=no]"));
 }
 
 test "against a real git-lfs-transfer server, what git-lfs puts there relic gets, what relic puts there git-lfs gets, and the locks are shared" {
@@ -523,7 +524,7 @@ test "against a real git-lfs-transfer server, what git-lfs puts there relic gets
         defer server.close();
         var verified = try lfslocks.verify(io, server, &repo, .{});
         defer verified.deinit();
-        try testing.expectEqual(@as(usize, 2), verified.ours.len);
+        try expect.equal(@as(usize, 2), verified.ours.len);
     }
     {
         const server = try t.openServer(fx, &repo);
@@ -536,7 +537,7 @@ test "against a real git-lfs-transfer server, what git-lfs puts there relic gets
         defer server.close();
         var none = try lfslocks.list(io, server, &repo, .{}, .{});
         defer none.deinit();
-        try testing.expectEqual(@as(usize, 0), none.locks.len);
+        try expect.equal(@as(usize, 0), none.locks.len);
     }
 }
 
@@ -567,14 +568,14 @@ test "LFS SSH pagination ends or explicitly refuses a repeated cursor" {
             }
             if (verify) {
                 if (i >= 4) {
-                    try testing.expectError(error.MalformedResponse, lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" }));
+                    try expect.failure(error.MalformedResponse, lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" }));
                 } else {
                     var result = try lfslocks.verify(std.testing.io, server, &repo, .{ .ref = "refs/heads/main" });
                     result.deinit();
                 }
             } else {
                 if (i >= 4) {
-                    try testing.expectError(error.MalformedResponse, lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
+                    try expect.failure(error.MalformedResponse, lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" }));
                 } else {
                     var result = try lfslocks.list(std.testing.io, server, &repo, .{}, .{ .ref = "refs/heads/main" });
                     result.deinit();
@@ -583,7 +584,7 @@ test "LFS SSH pagination ends or explicitly refuses a repeated cursor" {
             const store: lfs_mod.Store = .{ .base = .of(repo.commonDirectory()), .root = "lfs" };
             var cached = try lfslocks.Table.cached(testing.allocator, testing.io, &store, "refs/heads/main");
             defer cached.deinit();
-            try testing.expectEqual(i < 4, cached.find("a.bin") != null);
+            try expect.equal(i < 4, cached.find("a.bin") != null);
             if (i >= 4) {
                 try testing.expect(cached.find("old.bin") != null);
                 for ([_][2][]const u8{ .{ "remote", remote_bytes }, .{ "verifiable", verify_bytes } }) |file| {
@@ -615,7 +616,7 @@ test "cached SSH lock connection uses the request Io for pipe reads and writes" 
     defer faults.deinit();
     var result = try lfslocks.list(faults.io(), server, &repo, .{}, .{});
     defer result.deinit();
-    try testing.expectEqual(@as(usize, 0), result.locks.len);
+    try expect.equal(@as(usize, 0), result.locks.len);
     try testing.expect(faults.count(.file_read_streaming) > 0);
     try testing.expect(faults.count(.file_write_streaming) > 0);
 }
@@ -647,7 +648,7 @@ test "cached SSH lock connection refuses pipe failure and cancellation without r
         const plan = [_]shakedown.FaultIo.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = case.call, .n = 1 } }, .fault = .{ .fail = case.fault } }};
         const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
         defer faults.deinit();
-        try testing.expectError(case.expected, lfslocks.list(faults.io(), server, &repo, .{}, .{ .ref = "refs/heads/main" }));
+        try expect.failure(case.expected, lfslocks.list(faults.io(), server, &repo, .{}, .{ .ref = "refs/heads/main" }));
         try testing.expect(faults.count(case.call) > 0);
         const after = try repo.commonDirectory().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(after);

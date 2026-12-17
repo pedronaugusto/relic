@@ -4,6 +4,7 @@
 //! --check` read lines through it.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("ctype.zig");
 const decimal = @import("decimal.zig");
 const Allocator = std.mem.Allocator;
@@ -354,14 +355,14 @@ pub fn fixCopy(w: *std.Io.Writer, src_in: []const u8, rule: Rule) std.Io.Writer.
 }
 
 test "rules parse as git's do and errors are found and fixed" {
-    try std.testing.expectEqual(default_rule, try parse(""));
-    try std.testing.expectEqual(default_rule | indent_with_non_tab, try parse("indent-with-non-tab"));
+    try expect.equal(default_rule, try parse(""));
+    try expect.equal(default_rule | indent_with_non_tab, try parse("indent-with-non-tab"));
     const four = try parse("tabwidth=4,-blank-at-eof");
-    try std.testing.expectEqual(@as(u32, 4), tabWidth(four));
-    try std.testing.expectEqual(@as(u32, 0), four & blank_at_eof);
-    try std.testing.expectError(error.ConflictingWhitespaceRules, parse("tab-in-indent,indent-with-non-tab"));
-    try std.testing.expectEqual(blank_at_eol, check("a  \n", default_rule));
-    try std.testing.expectEqual(space_before_tab, check(" \tx\n", default_rule));
+    try expect.equal(@as(u32, 4), tabWidth(four));
+    try expect.equal(@as(u32, 0), four & blank_at_eof);
+    try expect.failure(error.ConflictingWhitespaceRules, parse("tab-in-indent,indent-with-non-tab"));
+    try expect.equal(blank_at_eol, check("a  \n", default_rule));
+    try expect.equal(space_before_tab, check(" \tx\n", default_rule));
     const gpa = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();

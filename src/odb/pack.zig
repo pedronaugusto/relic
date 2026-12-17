@@ -13,6 +13,7 @@ const Self = @This();
 const retention = @import("keep.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const io_mod = @import("../testing/io.zig");
@@ -1407,7 +1408,7 @@ test "the delta cache is byte-bounded and least recently used" {
     try std.testing.expectEqualStrings("aa", cache.get(0, 10).?.bytes);
     try std.testing.expectEqualStrings("cc", cache.get(0, 30).?.bytes);
     try std.testing.expectEqualStrings("dd", cache.get(0, 40).?.bytes);
-    try std.testing.expectEqual(@as(usize, 6), cache.bytes);
+    try expect.equal(@as(usize, 6), cache.bytes);
 }
 
 test "an index with no magic is read as version 1, and a version past 2 is refused by name" {
@@ -1419,18 +1420,18 @@ test "an index with no magic is read as version 1, and a version past 2 is refus
     hasher.update(bytes[0 .. 1024 + 20]);
     @memcpy(bytes[1024 + 20 ..], hasher.final().raw());
     var empty = try Index.parse(gpa, .sha1, bytes);
-    try std.testing.expectEqual(@as(u32, 1), empty.version);
-    try std.testing.expectEqual(@as(u32, 0), empty.count);
+    try expect.equal(@as(u32, 1), empty.version);
+    try expect.equal(@as(u32, 0), empty.count);
     empty.deinit();
     // One byte more than its count asks for.
     bytes = try gpa.alloc(u8, 1024 + 41);
     @memset(bytes, 0);
-    try std.testing.expectError(error.TruncatedIndex, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.TruncatedIndex, Index.parse(gpa, .sha1, bytes));
     bytes = try gpa.alloc(u8, 8 + 1024 + 40);
     @memset(bytes, 0);
     @memcpy(bytes[0..4], idx_magic);
     std.mem.writeInt(u32, bytes[4..8], 7, .big);
-    try std.testing.expectError(error.UnknownIndexVersion, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.UnknownIndexVersion, Index.parse(gpa, .sha1, bytes));
 }
 
 test "a pack index with a bad trailing checksum is refused" {
@@ -1446,7 +1447,7 @@ test "a pack index with a bad trailing checksum is refused" {
     @memcpy(bytes[bytes.len - raw_len ..], checksum.raw());
     bytes[bytes.len - raw_len - 1] ^= 1;
 
-    try std.testing.expectError(error.ChecksumMismatch, Index.parse(gpa, .sha1, bytes));
+    try expect.failure(error.ChecksumMismatch, Index.parse(gpa, .sha1, bytes));
 }
 
 test "fuzz: any bytes are an index or a named error" {
@@ -1717,7 +1718,7 @@ test "two reference deltas naming each other are a named error, not a hang" {
 
     var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "cycle", .kind = .sha1 }, .{});
     defer p.deinit(io);
-    try std.testing.expectError(error.DeltaCycle, p.readAt(io, a_at, .{}));
+    try expect.failure(error.DeltaCycle, p.readAt(io, a_at, .{}));
 }
 
 test "a chain deeper than the cap is refused, and one inside it resolves" {
@@ -1757,7 +1758,7 @@ test "a chain deeper than the cap is refused, and one inside it resolves" {
         // the work.
         var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "deep", .kind = .sha1 }, .{ .max_depth = 16 });
         defer p.deinit(io);
-        try std.testing.expectError(error.DeltaChainTooDeep, p.readAt(io, last, .{}));
+        try expect.failure(error.DeltaChainTooDeep, p.readAt(io, last, .{}));
     }
 }
 
@@ -1778,7 +1779,7 @@ test "an offset delta pointing forwards is refused" {
 
     var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "forward", .kind = .sha1 }, .{});
     defer p.deinit(io);
-    try std.testing.expectError(error.BadDeltaOffset, p.readAt(io, at, .{}));
+    try expect.failure(error.BadDeltaOffset, p.readAt(io, at, .{}));
 }
 
 //=====================================================================
@@ -2803,7 +2804,7 @@ test "a writer refuses a prefix longer than its file names hold, and names files
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try std.testing.expectError(error.PrefixTooLong, Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 0 }, .{ .prefix = &@as([WriteOptions.max_prefix + 1]u8, @splat('a')) }));
+    try expect.failure(error.PrefixTooLong, Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 0 }, .{ .prefix = &@as([WriteOptions.max_prefix + 1]u8, @splat('a')) }));
     var buf: [file_name_len]u8 = undefined;
     const longest: [WriteOptions.max_prefix]u8 = @splat('p');
     const hex: [hash.max_hex_len]u8 = @splat('f');
@@ -2845,8 +2846,8 @@ test "a written pack and its index read back, entry kind for entry kind" {
     _ = try w.addRefDelta(ref_oid, blob_oid, ref_delta_bytes);
     const report = try w.finish(io);
 
-    try std.testing.expectEqual(@as(u32, 5), report.objects);
-    try std.testing.expectEqual(@as(u32, 2), report.deltas);
+    try expect.equal(@as(u32, 5), report.objects);
+    try expect.equal(@as(u32, 2), report.deltas);
 
     var hex: [hash.max_hex_len]u8 = undefined;
     var base_buf: [64]u8 = undefined;
@@ -2854,8 +2855,8 @@ test "a written pack and its index read back, entry kind for entry kind" {
 
     var p = try Pack.open(gpa, io, tmp.dir, .{ .base = base, .kind = .sha1 }, .{});
     defer p.deinit(io);
-    try std.testing.expectEqual(@as(u32, 5), p.index.count);
-    try std.testing.expectEqual(@as(u32, 5), p.count);
+    try expect.equal(@as(u32, 5), p.index.count);
+    try expect.equal(@as(u32, 5), p.count);
     try std.testing.expect(p.index.pack_checksum.eql(report.name));
 
     // Every name the index carries resolves, and every object comes back as
@@ -2871,14 +2872,14 @@ test "a written pack and its index read back, entry kind for entry kind" {
         const found = (try p.index.find(want.oid)).?;
         const got = try p.readAt(io, found.offset, .{});
         defer gpa.free(got.bytes);
-        try std.testing.expectEqual(want.t, got.type);
-        try std.testing.expectEqualSlices(u8, want.bytes, got.bytes);
+        try expect.equal(want.t, got.type);
+        try expect.equalSlices(u8, want.bytes, got.bytes);
     }
 
     // And the pack checks out against its own trailer and every CRC.
     try p.verifyChecksum(io);
     const checked = try p.verify(io, .{});
-    try std.testing.expectEqual(@as(u32, 5), checked.objects);
+    try expect.equal(@as(u32, 5), checked.objects);
 }
 
 test "fuzz: a pack this writes is a pack this reads" {
@@ -2981,7 +2982,7 @@ test "a pack written to a stream is byte for byte the pack written to a file" {
     const pack_name = try std.mem.print(&name_buf, "pack-{s}.pack", .{written.name.hex(&hex)});
     const on_disk = try tmp.dir.readFileAlloc(io, pack_name, gpa, .unlimited);
     defer gpa.free(on_disk);
-    try std.testing.expectEqualSlices(u8, on_disk, stream.written());
+    try expect.equalSlices(u8, on_disk, stream.written());
 }
 
 test "a pack with no objects is still a pack, under either name format" {
@@ -2994,14 +2995,14 @@ test "a pack with no objects is still a pack, under either name format" {
         var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = kind, .object_count = 0 }, .{});
         defer w.deinit(io);
         const report = try w.finish(io);
-        try std.testing.expectEqual(@as(u32, 0), report.objects);
-        try std.testing.expectEqual(@as(u64, 12 + kind.rawLen()), report.pack_bytes);
+        try expect.equal(@as(u32, 0), report.objects);
+        try expect.equal(@as(u64, 12 + kind.rawLen()), report.pack_bytes);
 
         var hex: [hash.max_hex_len]u8 = undefined;
         var base_buf: [hash.max_hex_len + 8]u8 = undefined;
         var p = try Pack.open(gpa, io, tmp.dir, .{ .base = try std.mem.print(&base_buf, "pack-{s}", .{report.name.hex(&hex)}), .kind = kind }, .{});
         defer p.deinit(io);
-        try std.testing.expectEqual(@as(u32, 0), p.index.count);
+        try expect.equal(@as(u32, 0), p.index.count);
     }
 }
 
@@ -3013,16 +3014,16 @@ test "a writer that is given the wrong count refuses rather than lying in the he
 
     var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 1 }, .{});
     defer w.deinit(io);
-    try std.testing.expectError(error.ObjectCountMismatch, w.finish(io));
+    try expect.failure(error.ObjectCountMismatch, w.finish(io));
     _ = try w.add(testName(1), .blob, "x");
-    try std.testing.expectError(error.ObjectCountMismatch, w.add(testName(2), .blob, "y"));
+    try expect.failure(error.ObjectCountMismatch, w.add(testName(2), .blob, "y"));
 
     // An offset delta may only point backwards.
     var w2 = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 1 }, .{});
     defer w2.deinit(io);
     const identity = try identityDelta(gpa, 1);
     defer gpa.free(identity);
-    try std.testing.expectError(error.DeltaBaseNotWritten, w2.addOfsDelta(testName(3), 1 << 20, identity));
+    try expect.failure(error.DeltaBaseNotWritten, w2.addOfsDelta(testName(3), 1 << 20, identity));
 }
 
 test "an aborted pack leaves the directory as it was" {
@@ -3171,14 +3172,14 @@ test "pack inflates preserve I/O and cancellation resource failures" {
         // The header's block is read; the rest of the body, through the
         // blocks or streamed, fails.
         const spanning = try p.entryHeaderAt(io, fixture.spanning);
-        try std.testing.expectError(failure, p.inflateAt(failing_io, spanning.data_at, spanning.size));
+        try expect.failure(failure, p.inflateAt(failing_io, spanning.data_at, spanning.size));
         const large = try p.entryHeaderAt(io, fixture.large);
-        try std.testing.expectError(failure, p.inflateAt(failing_io, large.data_at, large.size));
+        try expect.failure(failure, p.inflateAt(failing_io, large.data_at, large.size));
         // And with nothing read yet, the first block fails.
         var fresh = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{});
         defer fresh.deinit(io);
-        try std.testing.expectError(failure, fresh.inflateAt(failing_io, spanning.data_at, spanning.size));
-        try std.testing.expectError(failure, fresh.inflateHead(failing_io, spanning.data_at, spanning.size));
+        try expect.failure(failure, fresh.inflateAt(failing_io, spanning.data_at, spanning.size));
+        try expect.failure(failure, fresh.inflateHead(failing_io, spanning.data_at, spanning.size));
         // The failed blocks were not kept: the same reads succeed after.
         const got = try fresh.readAt(io, fixture.spanning, .{});
         gpa.free(got.bytes);
@@ -3201,29 +3202,29 @@ test "the block reader serves every std reader call across block boundaries" {
     for (1..5) |boundary| {
         const at = boundary * read_block_bytes - 3;
         const r = try p.blockReaderAt(io, at);
-        try std.testing.expectEqual(std.mem.readInt(u32, file[at..][0..4], .big), try r.takeInt(u32, .big));
-        try std.testing.expectEqualSlices(u8, file[at + 4 ..][0..16], try r.peek(16));
+        try expect.equal(std.mem.readInt(u32, file[at..][0..4], .big), try r.takeInt(u32, .big));
+        try expect.equalSlices(u8, file[at + 4 ..][0..16], try r.peek(16));
         r.toss(5);
         // Giving bytes back, as the decoder does with the bits it loaded.
         r.seek -= 2;
         var run: [3 * read_block_bytes]u8 = undefined;
         try r.readSliceAll(&run);
-        try std.testing.expectEqualSlices(u8, file[at + 7 ..][0..run.len], &run);
+        try expect.equalSlices(u8, file[at + 7 ..][0..run.len], &run);
         try r.discardAll(100);
-        try std.testing.expectEqual(file[at + 7 + run.len + 100], try r.takeByte());
+        try expect.equal(file[at + 7 + run.len + 100], try r.takeByte());
     }
     // And through the end of the file to the end of the stream.
     const tail = file.len - 10;
     const r = try p.blockReaderAt(io, tail);
     var rest: [10]u8 = undefined;
     try r.readSliceAll(&rest);
-    try std.testing.expectEqualSlices(u8, file[tail..], &rest);
-    try std.testing.expectError(error.EndOfStream, r.takeByte());
+    try expect.equalSlices(u8, file[tail..], &rest);
+    try expect.failure(error.EndOfStream, r.takeByte());
 }
 
 test "pack inflate distinguishes policy resource failures from malformed lengths" {
     var p: Pack = undefined;
-    try std.testing.expectError(error.StreamTooLong, p.inflateAt(std.testing.io, 0, delta.max_result_bytes + 1));
+    try expect.failure(error.StreamTooLong, p.inflateAt(std.testing.io, 0, delta.max_result_bytes + 1));
 }
 
 test "pack header reads preserve I/O and cancellation resource failures" {
@@ -3239,9 +3240,9 @@ test "pack header reads preserve I/O and cancellation resource failures" {
         try faults.setPlan(&plan);
         var p = try Pack.open(gpa, io, fixture.dir(), .{ .base = fixture.name(), .kind = .sha1 }, .{});
         defer p.deinit(io);
-        try std.testing.expectError(failure, p.entryHeaderAt(failing_io, fixture.small));
-        try std.testing.expectError(failure, p.headerAt(failing_io, fixture.small));
-        try std.testing.expectError(failure, p.readAt(failing_io, fixture.large, .{}));
+        try expect.failure(failure, p.entryHeaderAt(failing_io, fixture.small));
+        try expect.failure(failure, p.headerAt(failing_io, fixture.small));
+        try expect.failure(failure, p.readAt(failing_io, fixture.large, .{}));
     }
 }
 
@@ -3251,7 +3252,7 @@ test "a refused on-disk pack index releases its bytes once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.idx", .data = "x" });
-    try std.testing.expectError(error.TruncatedIndex, Index.open(gpa, io, tmp.dir, "bad.idx", .{ .kind = .sha1, .max_bytes = 1024 }));
+    try expect.failure(error.TruncatedIndex, Index.open(gpa, io, tmp.dir, "bad.idx", .{ .kind = .sha1, .max_bytes = 1024 }));
 }
 
 test "a pass whose delta-base cache holds more reads no more of the pack" {
@@ -3337,7 +3338,7 @@ test "a pass whose delta-base cache holds more reads no more of the pack" {
             for (order) |k| {
                 const got = try p.readAt(counted, offsets.items[k], .{ .cache = &cache });
                 defer gpa.free(got.bytes);
-                try std.testing.expectEqualSlices(u8, contents.items[k], got.bytes);
+                try expect.equalSlices(u8, contents.items[k], got.bytes);
             }
             pass.* = .{ .calls = faults.count(.fileReadPositional), .bytes = io_mod.moved(faults, .fileReadPositional) };
         }
@@ -3422,7 +3423,7 @@ test "a pack the default block cache holds is read once in any order, and holds 
     {
         const got = try p.readAt(counted, offsets[0], .{});
         defer live.allocator().free(got.bytes);
-        try std.testing.expectEqualSlices(u8, &contents[0], got.bytes);
+        try expect.equalSlices(u8, &contents[0], got.bytes);
     }
     try std.testing.expect(faults.count(.fileReadPositional) != 0);
     const held = live.live - opened;
@@ -3440,7 +3441,7 @@ test "a pack the default block cache holds is read once in any order, and holds 
         for (order) |k| {
             const got = try p.readAt(counted, offsets[k], .{});
             defer live.allocator().free(got.bytes);
-            try std.testing.expectEqualSlices(u8, &contents[k], got.bytes);
+            try expect.equalSlices(u8, &contents[k], got.bytes);
         }
     }
     if (faults.count(.fileReadPositional) > blocks) {
@@ -3491,7 +3492,7 @@ test "a reused deflater makes the stream a fresh one makes, wherever it goes" {
                 defer gpa.free(room);
                 var out: Io.Writer = .fixed(room);
                 try reused.deflate(&out, payload, level);
-                try std.testing.expectEqualSlices(u8, expected.written(), out.buffered());
+                try expect.equalSlices(u8, expected.written(), out.buffered());
             }
         }
     }
@@ -3537,14 +3538,14 @@ test "small random packed reads keep large sequential reads buffered" {
     }) |want| {
         const got = try p.readAt(counted, want.at, .{});
         defer gpa.free(got.bytes);
-        try std.testing.expectEqualSlices(u8, want.bytes, got.bytes);
+        try expect.equalSlices(u8, want.bytes, got.bytes);
     }
     try std.testing.expect(widest.state <= 8 * 1024);
     widest.state = 0;
     const got = try p.readAt(counted, middle, .{});
     defer gpa.free(got.bytes);
-    try std.testing.expectEqualSlices(u8, large, got.bytes);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), widest.state);
+    try expect.equalSlices(u8, large, got.bytes);
+    try expect.equal(@as(usize, 64 * 1024), widest.state);
 }
 
 test "a packed entry header survives a short positional read" {
@@ -3570,7 +3571,7 @@ test "a packed entry header survives a short positional read" {
     const short = faults.io();
     const got = try p.readAt(short, at, .{});
     defer gpa.free(got.bytes);
-    try std.testing.expectEqualSlices(u8, bytes, got.bytes);
+    try expect.equalSlices(u8, bytes, got.bytes);
 }
 
 test "pack decode scratch does not relax the stated object size" {
@@ -3586,5 +3587,5 @@ test "pack decode scratch does not relax the stated object size" {
     try builder.write(io, tmp.dir, "short");
     var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "short", .kind = .sha1 }, .{});
     defer p.deinit(io);
-    try std.testing.expectError(error.CorruptPackEntry, p.readAt(io, at, .{}));
+    try expect.failure(error.CorruptPackEntry, p.readAt(io, at, .{}));
 }

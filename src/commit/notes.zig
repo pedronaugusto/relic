@@ -27,6 +27,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const seam = @import("input.zig");
 const shakedown = @import("shakedown");
@@ -1920,7 +1921,7 @@ test "notes added, appended, copied and removed are git's commits, trees and log
             try t.git.exec(io, &.{ "notes", "add", "-f", "-m", "  ", hexOf(objects[7], &hex) });
             _ = try add(gpa, io, &repo, objects[7], .{ .who = fixture_who, .force = true, .contents = &.{.{ .text = "  " }} });
             try t.expectSameState(io, &.{"refs/notes/commits"});
-            try std.testing.expectError(error.NoteExists, add(gpa, io, &repo, objects[8], .{ .who = fixture_who, .contents = &.{.{ .text = "z" }} }));
+            try expect.failure(error.NoteExists, add(gpa, io, &repo, objects[8], .{ .who = fixture_who, .contents = &.{.{ .text = "z" }} }));
 
             // Copy, onto a note and not.
             try t.git.exec(io, &.{ "notes", "copy", "-f", hexOf(objects[1], &hex2), hexOf(objects[2], &hex) });
@@ -1948,7 +1949,7 @@ test "notes added, appended, copied and removed are git's commits, trees and log
             try t.git.exec(io, args.items);
             _ = try remove(gpa, io, &repo, removing.items, .{ .who = fixture_who, .ignore_missing = true });
             try t.expectSameState(io, &.{"refs/notes/commits"});
-            try std.testing.expectError(error.NoteNotFound, remove(gpa, io, &repo, &.{objects[0]}, .{ .who = fixture_who }));
+            try expect.failure(error.NoteNotFound, remove(gpa, io, &repo, &.{objects[0]}, .{ .who = fixture_who }));
 
             // Under another ref, and shown as git log shows it.
             try t.git.exec(io, &.{ "notes", "--ref=other", "add", "-m", "line one\nline two", "HEAD" });
@@ -2039,8 +2040,8 @@ test "a fanout subtree that cannot be read is a named error, and nothing read be
     if (Notes.open(gpa, io, &repo, "refs/notes/commits", .concatenate)) |opened| {
         var notes = opened;
         defer notes.deinit();
-        try std.testing.expectError(error.ObjectNotFound, notes.get(io, try Oid.parse(.sha1, "ab" ++ @as([38]u8, @splat('c')))));
-    } else |err| try std.testing.expectEqual(error.ObjectNotFound, err);
+        try expect.failure(error.ObjectNotFound, notes.get(io, try Oid.parse(.sha1, "ab" ++ @as([38]u8, @splat('c')))));
+    } else |err| try expect.equal(error.ObjectNotFound, err);
 }
 
 test "notes merge under every strategy leaves what git notes merge leaves, and a manual one finishes the same" {
@@ -2123,7 +2124,7 @@ test "fuzz: any tree reads as notes or a named error, and edits keep exactly the
         defer repo.deinit(io);
         try shakedown.check(std.testing.allocator, &repo, fuzzNotes, .{});
     }
-    try std.testing.expectEqual(0, repo_gpa.deinit());
+    try expect.equal(0, repo_gpa.deinit());
 }
 
 /// A fuzzed notes tree may be refused only as one git cannot read: bytes that are no tree, a
@@ -2182,7 +2183,7 @@ fn fuzzNotes(repo: *Repository, case: *shakedown.Case) anyerror!void {
     try back.loadSubtree(io, &leaf, back.root, 0);
     const entries = try back.list(gpa, io);
     defer gpa.free(entries);
-    try std.testing.expectEqual(model.count(), entries.len);
+    try expect.equal(model.count(), entries.len);
     for (entries) |e| try std.testing.expect(model.get(e.object).?.eql(e.note));
 }
 

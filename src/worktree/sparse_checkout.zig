@@ -20,6 +20,7 @@ const index_mod = @import("../index/index.zig");
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const assert = aegis.assert;
 const Allocator = std.mem.Allocator;
@@ -707,7 +708,7 @@ const Twin = struct {
 };
 
 fn expectOptional(a: ?[]const u8, b: ?[]const u8) !void {
-    if (a == null or b == null) return std.testing.expectEqual(a == null, b == null);
+    if (a == null or b == null) return expect.equal(a == null, b == null);
     try std.testing.expectEqualStrings(a.?, b.?);
 }
 
@@ -858,7 +859,7 @@ test "reapply takes out an excluded file a checkout brought back, as git does" {
             var repo = try twin.open(io);
             defer repo.deinit(io);
             const out = try reapply(io, &repo, .{ .cone = case.cone, .sparse_index = case.sparse_index });
-            try std.testing.expectEqual(@as(u32, 2), out.unmarked);
+            try expect.equal(@as(u32, 2), out.unmarked);
         }
         try twin.expectSame(io);
     }
@@ -908,12 +909,12 @@ test "a list is git's list, in both modes" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        try std.testing.expectError(error.NotSparse, list(io, &repo));
+        try expect.failure(error.NotSparse, list(io, &repo));
         _ = try set(io, &repo, &.{ "E/F", "A" }, .{});
         var listing = try list(io, &repo);
         defer listing.deinit();
         try std.testing.expect(listing.cone);
-        try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
+        try expect.equal(@as(usize, 2), listing.entries.len);
         try std.testing.expectEqualStrings("A", listing.entries[0]);
         try std.testing.expectEqualStrings("E/F", listing.entries[1]);
     }
@@ -928,7 +929,7 @@ test "a list is git's list, in both modes" {
         var listing = try list(io, &repo);
         defer listing.deinit();
         try std.testing.expect(!listing.cone);
-        try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
+        try expect.equal(@as(usize, 2), listing.entries.len);
         try std.testing.expectEqualStrings("!D/", listing.entries[1]);
     }
     const git_patterns = try twin.ours.run(io, &.{ "sparse-checkout", "list" });
@@ -950,7 +951,7 @@ test "a dirty file stays, and a file in the way is not written over" {
         var repo = try twin.open(io);
         defer repo.deinit(io);
         const out = try set(io, &repo, &.{"A"}, .{});
-        try std.testing.expectEqual(@as(u32, 1), out.update.kept_dirty);
+        try expect.equal(@as(u32, 1), out.update.kept_dirty);
     }
     try twin.expectSame(io);
 
@@ -962,8 +963,8 @@ test "a dirty file stays, and a file in the way is not written over" {
         var repo = try twin.open(io);
         defer repo.deinit(io);
         const out = try add(io, &repo, &.{"E"}, .{});
-        try std.testing.expectEqual(@as(u32, 1), out.unmarked);
-        try std.testing.expectEqual(@as(u32, 0), out.update.already_present);
+        try expect.equal(@as(u32, 1), out.unmarked);
+        try expect.equal(@as(u32, 0), out.update.already_present);
     }
     try twin.expectSame(io);
 }
@@ -977,12 +978,12 @@ test "cone-mode paths that are patterns or files are refused unless checks are s
 
     var repo = try Repository.open(gpa, io, repo_git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectError(error.NotSparse, add(io, &repo, &.{"A"}, .{}));
-    try std.testing.expectError(error.PathIsAFile, set(io, &repo, &.{"top.txt"}, .{}));
-    try std.testing.expectError(error.PatternNotADirectory, set(io, &repo, &.{"A*"}, .{}));
-    try std.testing.expectError(error.PatternNotADirectory, set(io, &repo, &.{"/A"}, .{}));
-    try std.testing.expectError(error.PatternNotADirectory, set(io, &repo, &.{"!A"}, .{}));
-    try std.testing.expectError(error.PathOutsideWorktree, set(io, &repo, &.{"../A"}, .{}));
+    try expect.failure(error.NotSparse, add(io, &repo, &.{"A"}, .{}));
+    try expect.failure(error.PathIsAFile, set(io, &repo, &.{"top.txt"}, .{}));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"A*"}, .{}));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"/A"}, .{}));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"!A"}, .{}));
+    try expect.failure(error.PathOutsideWorktree, set(io, &repo, &.{"../A"}, .{}));
     _ = try set(io, &repo, &.{"top.txt"}, .{ .skip_checks = true });
     const text = try repo_git.readFile(io, ".git/info/sparse-checkout");
     defer gpa.free(text);
@@ -1094,17 +1095,17 @@ fn expectSameIndex(gpa: Allocator, io: Io, t: *Twin) !void {
     defer a.deinit();
     var b = try index_mod.Index.parse(gpa, .sha1, b_bytes);
     defer b.deinit();
-    try std.testing.expectEqual(a.sparse, b.sparse);
-    try std.testing.expectEqual(a.entries.items.len, b.entries.items.len);
+    try expect.equal(a.sparse, b.sparse);
+    try expect.equal(a.entries.items.len, b.entries.items.len);
     for (a.entries.items, b.entries.items) |x, y| {
         errdefer std.log.err("at {s}", .{x.path});
         try std.testing.expectEqualStrings(x.path, y.path);
         try std.testing.expect(x.oid.eql(y.oid));
-        try std.testing.expectEqual(x.mode, y.mode);
-        try std.testing.expectEqual(x.skip_worktree, y.skip_worktree);
-        if (x.skip_worktree) try std.testing.expectEqual(x.stat, y.stat);
+        try expect.equal(x.mode, y.mode);
+        try expect.equal(x.skip_worktree, y.skip_worktree);
+        if (x.skip_worktree) try expect.equal(x.stat, y.stat);
     }
-    try std.testing.expectEqual(a.cache_tree != null, b.cache_tree != null);
+    try expect.equal(a.cache_tree != null, b.cache_tree != null);
 }
 
 test "a sparse index is written where git writes one, and made full where git makes it full" {

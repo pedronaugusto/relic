@@ -2,6 +2,7 @@
 //! what the filters write goes to the snapshot's private store.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testing = std.testing;
 const core = @import("relic_core");
 const snapshot = core.worktree.snapshot;
@@ -29,7 +30,7 @@ test "snapshot keeps native LFS writes inside the private store" {
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
     const captured = try store.capture(io, .{ .repository = &r }, .{ .native_provider = filter_mod.provider(&.{}) });
-    try testing.expectError(error.FileNotFound, source.dir.access(io, "external-lfs", .{}));
+    try expect.failure(error.FileNotFound, source.dir.access(io, "external-lfs", .{}));
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
     _ = try store.restore(io, captured.snapshot, dest.dir, .{});

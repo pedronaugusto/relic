@@ -10,6 +10,7 @@
 //! suite is reached.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -123,7 +124,7 @@ const Bench = struct {
 fn expectFile(io: Io, dir: Io.Dir, name: []const u8, want: []const u8) !void {
     const got = try dir.readFileAlloc(io, name, testing.allocator, .limited(1 << 24));
     defer testing.allocator.free(got);
-    try testing.expectEqualSlices(u8, want, got);
+    try expect.equalSlices(u8, want, got);
 }
 
 fn expectStored(io: Io, store: Io.Dir, bytes: []const u8) !void {
@@ -478,7 +479,7 @@ test "git-lfs moves objects through URLs S3-compatible storage signed for relic'
     const oid = testlfs.sha256Hex(big);
     const key = try gpa.print("/objects/lfs/repo.git/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
     defer gpa.free(key);
-    try testing.expectEqualSlices(u8, big, fake.objects.get(key).?);
+    try expect.equalSlices(u8, big, fake.objects.get(key).?);
     // Asked again, the storage has it and nothing is sent.
     try b.git(ada, &.{ "lfs", "push", "origin", "main" });
 

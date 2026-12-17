@@ -2,6 +2,7 @@
 //! the same bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const repeat = @import("shakedown").corpus.repeat;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -273,7 +274,7 @@ test "a setting that needs the committer asks for one, and bad format.* values a
         defer git.exec(io, &.{ "config", "--unset", kv[0] }) catch {};
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
-        try std.testing.expectError(error.NoIdentity, formatpatch.format(gpa, io, &repo, range, .{}));
+        try expect.failure(error.NoIdentity, formatpatch.format(gpa, io, &repo, range, .{}));
     }
     for ([_][2][]const u8{
         .{ "format.numbered", "maybe" },         .{ "format.thread", "sideways" },
@@ -284,11 +285,11 @@ test "a setting that needs the committer asks for one, and bad format.* values a
         defer git.exec(io, &.{ "config", "--unset", kv[0] }) catch {};
         // git dies on each
         git.report_failures = false;
-        try std.testing.expectError(error.GitFailed, git.exec(io, &.{ "format-patch", "--stdout", "base..HEAD" }));
+        try expect.failure(error.GitFailed, git.exec(io, &.{ "format-patch", "--stdout", "base..HEAD" }));
         git.report_failures = true;
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
-        try std.testing.expectError(error.InvalidFormatSetting, formatpatch.format(gpa, io, &repo, range, .{ .who = fixture }));
+        try expect.failure(error.InvalidFormatSetting, formatpatch.format(gpa, io, &repo, range, .{ .who = fixture }));
     }
 }
 

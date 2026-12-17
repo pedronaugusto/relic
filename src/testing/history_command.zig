@@ -9,6 +9,7 @@
 //! input, and this package is handed the tree that leaves.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -121,8 +122,8 @@ test "history reword rewrites a message and moves the branches on and above it, 
             defer branches.deinit();
             try expectSame(&pair, io);
 
-            try std.testing.expectError(error.NotAncestorOfHead, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .update_refs = .head }));
-            try std.testing.expectError(error.EmptyMessage, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = "# only a comment\n\n" }, .{ .who = who }));
+            try expect.failure(error.NotAncestorOfHead, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .update_refs = .head }));
+            try expect.failure(error.EmptyMessage, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = "# only a comment\n\n" }, .{ .who = who }));
         }
     }.f);
 }
@@ -140,7 +141,7 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
             defer repo.deinit(io);
             const both = [_]*testgit.Repo{ &pair.git, &pair.ours };
 
-            try std.testing.expectError(error.NothingStaged, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+            try expect.failure(error.NothingStaged, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
 
             // `b`'s first line, which `two` did not touch, fixed in `two`,
             // with the message edited.
@@ -169,9 +170,9 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
                 try r.writeFile(io, "c", "see\n");
                 try r.exec(io, &.{ "add", "c" });
             }
-            try std.testing.expectError(error.FixupConflicts, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+            try expect.failure(error.FixupConflicts, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
             pair.git.report_failures = false;
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "history", "fixup", "main~1" }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "fixup", "main~1" }));
         }
     }.f);
 }
@@ -202,7 +203,7 @@ test "history split makes a commit two, the picked changes first" {
                 const hex = try pair.ours.run(io, &.{ "rev-parse", case[0] });
                 defer gpa.free(hex);
                 const tree = try hash.Oid.parse(.sha1, std.mem.trimEnd(u8, hex, "\n"));
-                try std.testing.expectError(case[1], rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = tree, .messages = .{ message, message } }, .{ .who = who }));
+                try expect.failure(case[1], rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = tree, .messages = .{ message, message } }, .{ .who = who }));
             }
             var split = try rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = first, .messages = .{ message, message } }, .{ .who = who });
             defer split.deinit();
@@ -223,9 +224,9 @@ test "history refuses a merge among what it would replay" {
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "side" });
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            try std.testing.expectError(error.MergeCommit, rewrite.reword(gpa, io, &repo, .{ .commit = "main~2", .message = message }, .{ .who = who }));
+            try expect.failure(error.MergeCommit, rewrite.reword(gpa, io, &repo, .{ .commit = "main~2", .message = message }, .{ .who = who }));
             pair.git.report_failures = false;
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "history", "reword", "main~2" }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "reword", "main~2" }));
             try expectSame(&pair, io);
         }
     }.f);
@@ -246,7 +247,7 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             // A change in the way of the working tree's move refuses it
             // all, before any ref moves.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.writeFile(io, "a", "1\n2\nthree, edited\n");
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~1" }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~1" }));
             if (rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who })) |refused| {
                 var outcome = refused;
                 outcome.deinit();
@@ -256,8 +257,8 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "--", "a" });
 
             // A root has no parent to replay onto; a merge is refused.
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~2" }));
-            try std.testing.expectError(error.CannotDropRoot, rewrite.drop(gpa, io, &repo, .{ .commit = "main~2" }, .{ .who = who }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~2" }));
+            try expect.failure(error.CannotDropRoot, rewrite.drop(gpa, io, &repo, .{ .commit = "main~2" }, .{ .who = who }));
 
             // A dry run prints what would move and moves nothing.
             const want = try pair.git.run(io, &.{ "history", "drop", "--dry-run", "main~1" });
@@ -278,8 +279,8 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             for ([_][]const u8{ "a", "b", "c" }) |path| try same(&pair, io, &.{ "hash-object", path });
 
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "side" });
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main" }));
-            try std.testing.expectError(error.MergeCommit, rewrite.drop(gpa, io, &repo, .{ .commit = "main" }, .{ .who = who }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main" }));
+            try expect.failure(error.MergeCommit, rewrite.drop(gpa, io, &repo, .{ .commit = "main" }, .{ .who = who }));
         }
     }.f);
 }

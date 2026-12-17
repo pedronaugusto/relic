@@ -7,6 +7,7 @@
 //! the parser above it, which holds each read to its own bound (a pkt-line's
 //! length, a request's most, a credential's).
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 
@@ -66,5 +67,5 @@ test "a whole file past its limit is refused, and one within it is its bytes" {
     defer gpa.free(big);
     @memset(big, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "big", .data = big });
-    try std.testing.expectError(error.StreamTooLong, wholeFile(io, tmp.dir, "big", gpa, .pinned_key));
+    try expect.failure(error.StreamTooLong, wholeFile(io, tmp.dir, "big", gpa, .pinned_key));
 }

@@ -15,6 +15,7 @@
 //! for in the whole parent file, where it must share ten pairs or more.
 
 const std = @import("std");
+const expect = @import("../../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const ctype = @import("../../text.zig").ctype;
 
@@ -280,8 +281,8 @@ test "a fingerprint is the line's lowercased byte pairs, and similarity their co
     const a = arena_state.allocator();
     const cat = try fingerprint(a, "cat mat");
     const father = try fingerprint(a, "father rather");
-    try std.testing.expectEqual(@as(i32, 2), similarity(&cat, &father));
+    try expect.equal(@as(i32, 2), similarity(&cat, &father));
     const tim = try fingerprint(a, "tim");
     const mit = try fingerprint(a, "mit");
-    try std.testing.expectEqual(@as(i32, 0), similarity(&tim, &mit));
+    try expect.equal(@as(i32, 0), similarity(&tim, &mit));
 }

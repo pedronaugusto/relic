@@ -25,6 +25,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const decimal = @import("../text.zig").decimal;
 const shakedown = @import("shakedown");
@@ -1169,7 +1170,7 @@ test "each broken commit is named as git names it" {
         .{ .bytes = "tree " ++ zero_hex ++ "\x00\n", .problem = .nul_in_header },
     };
     for (cases) |case| {
-        try testing.expectEqual(@as(?Problem, case.problem), try baselineProblem(.commit, case.bytes));
+        try expect.equal(@as(?Problem, case.problem), try baselineProblem(.commit, case.bytes));
     }
 }
 
@@ -1184,7 +1185,7 @@ test "each broken tag is named as git names it" {
         .{ .bytes = "object " ++ zero_hex ++ "\ntype commit\ntag v1\ntagger A <a@b> 1 +00\n", .problem = .bad_timezone },
     };
     for (cases) |case| {
-        try testing.expectEqual(@as(?Problem, case.problem), try baselineProblem(.tag, case.bytes));
+        try expect.equal(@as(?Problem, case.problem), try baselineProblem(.tag, case.bytes));
     }
     // A tag with no tagger is old, not broken.
     try testing.expect(try baselineProblem(.tag, "object " ++ zero_hex ++ "\ntype commit\ntag v1\n\nold\n") == null);
@@ -1192,24 +1193,24 @@ test "each broken tag is named as git names it" {
 
 test "a tree out of order, with a twin, or naming .git is refused by name" {
     const oid = &@as([20]u8, @splat(0x01));
-    try testing.expectEqual(@as(?Problem, .tree_not_sorted), try baselineProblem(.tree, "100644 b\x00" ++ oid ++ "100644 a\x00" ++ oid));
-    try testing.expectEqual(@as(?Problem, .duplicate_entries), try baselineProblem(.tree, "100644 a\x00" ++ oid ++ "100644 a\x00" ++ oid));
+    try expect.equal(@as(?Problem, .tree_not_sorted), try baselineProblem(.tree, "100644 b\x00" ++ oid ++ "100644 a\x00" ++ oid));
+    try expect.equal(@as(?Problem, .duplicate_entries), try baselineProblem(.tree, "100644 a\x00" ++ oid ++ "100644 a\x00" ++ oid));
     // The blob `a` and the tree `a` sort apart, with `a.c` between them.
-    try testing.expectEqual(@as(?Problem, .duplicate_entries), try baselineProblem(.tree, "100644 a\x00" ++ oid ++ "100644 a.c\x00" ++ oid ++ "40000 a\x00" ++ oid));
+    try expect.equal(@as(?Problem, .duplicate_entries), try baselineProblem(.tree, "100644 a\x00" ++ oid ++ "100644 a.c\x00" ++ oid ++ "40000 a\x00" ++ oid));
     for ([_][]const u8{ ".git", ".GIT", "git~1", ".git. ", ".g\u{200c}it", ".git::$INDEX_ALLOCATION" }) |name| {
         var buf: [64]u8 = undefined;
         const tree = try std.mem.print(&buf, "40000 {s}\x00{s}", .{ name, oid });
-        try testing.expectEqual(@as(?Problem, .has_dotgit), try baselineProblem(.tree, tree));
+        try expect.equal(@as(?Problem, .has_dotgit), try baselineProblem(.tree, tree));
     }
-    try testing.expectEqual(@as(?Problem, .has_dotdot), try baselineProblem(.tree, "40000 ..\x00" ++ oid));
-    try testing.expectEqual(@as(?Problem, .has_dot), try baselineProblem(.tree, "40000 .\x00" ++ oid));
-    try testing.expectEqual(@as(?Problem, .bad_tree), try baselineProblem(.tree, "100644 a\x00" ++ @as([3]u8, @splat(0x01))));
-    try testing.expectEqual(@as(?Problem, .bad_tree), try baselineProblem(.tree, "999999 a\x00" ++ oid));
+    try expect.equal(@as(?Problem, .has_dotdot), try baselineProblem(.tree, "40000 ..\x00" ++ oid));
+    try expect.equal(@as(?Problem, .has_dot), try baselineProblem(.tree, "40000 .\x00" ++ oid));
+    try expect.equal(@as(?Problem, .bad_tree), try baselineProblem(.tree, "100644 a\x00" ++ @as([3]u8, @splat(0x01))));
+    try expect.equal(@as(?Problem, .bad_tree), try baselineProblem(.tree, "999999 a\x00" ++ oid));
     // A style warning is not an error unless strict.
     const padded = "040000 a\x00" ++ oid;
     try testing.expect(try baselineProblem(.tree, padded) == null);
     const strict: Rules = .{ .strict = true };
-    try testing.expectEqual(@as(?Problem, .zero_padded_filemode), try firstProblem(&strict, .tree, padded));
+    try expect.equal(@as(?Problem, .zero_padded_filemode), try firstProblem(&strict, .tree, padded));
     // `100664` is information, an error only when raised.
     try testing.expect(try firstProblem(&strict, .tree, "100664 a\x00" ++ oid) == null);
 }
@@ -1227,8 +1228,8 @@ test "the found .gitmodules and .gitattributes are read as git reads them" {
     try testing.expect(found.modules.contains(try Oid.fromRaw(.sha1, m)));
     try testing.expect(found.attributes.contains(try Oid.fromRaw(.sha1, a)));
     // A symbolic `.mailmap` is information: a warning, never an error.
-    try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
-    try testing.expectEqual(Problem.mailmap_symlink, warnings.items.items[0]);
+    try expect.equal(@as(usize, 1), warnings.items.items.len);
+    try expect.equal(Problem.mailmap_symlink, warnings.items.items[0]);
 
     const strict: Rules = .{ .strict = true };
     const oid: Oid = .zero(.sha1);
@@ -1243,12 +1244,12 @@ test "the found .gitmodules and .gitattributes are read as git reads them" {
         .{ .text = "[submodule \"a\"]\n\turl = -u/x\n[broken\n", .problem = .gitmodules_url },
     }) |case| {
         const finding = try checkBlob(gpa, &strict, .{ .oid = oid, .as = .modules, .bytes = case.text }, .{ .sink = null });
-        try testing.expectEqual(case.problem, if (finding) |f| f.problem else null);
+        try expect.equal(case.problem, if (finding) |f| f.problem else null);
     }
     // An unparsable file is information.
     try testing.expect(try checkBlob(gpa, &strict, .{ .oid = oid, .as = .modules, .bytes = "[broken\n" }, .{ .sink = null }) == null);
     const long = @as([2048]u8, @splat('a')) ++ " text\n";
-    try testing.expectEqual(@as(?Problem, .gitattributes_line_length), (try checkBlob(gpa, &strict, .{ .oid = oid, .as = .attributes, .bytes = long }, .{ .sink = null })).?.problem);
+    try expect.equal(@as(?Problem, .gitattributes_line_length), (try checkBlob(gpa, &strict, .{ .oid = oid, .as = .attributes, .bytes = long }, .{ .sink = null })).?.problem);
     try testing.expect(try checkBlob(gpa, &strict, .{ .oid = oid, .as = .attributes, .bytes = "*.c text\n" }, .{ .sink = null }) == null);
 }
 
@@ -1309,13 +1310,13 @@ test "levels and skip lists come from the scope's own settings" {
     defer collected.deinit();
     var rules = try Rules.load(gpa, io, &config, .{ .kind = .sha1, .scope = .fetch, .strict = true, .sink = collected.sink() });
     defer rules.deinit(gpa);
-    try testing.expectEqual(Level.warn, rules.level(.bad_timezone));
-    try testing.expectEqual(Level.ignore, rules.level(.zero_padded_filemode));
+    try expect.equal(Level.warn, rules.level(.bad_timezone));
+    try expect.equal(Level.ignore, rules.level(.zero_padded_filemode));
     // `fsck.` does not reach a fetch, and strict raises the warnings.
-    try testing.expectEqual(Level.@"error", rules.level(.missing_email));
-    try testing.expectEqual(Level.@"error", rules.level(.null_sha1));
-    try testing.expectEqual(Level.info, rules.level(.bad_filemode));
-    try testing.expectEqual(@as(usize, 1), collected.unknown.items.len);
+    try expect.equal(Level.@"error", rules.level(.missing_email));
+    try expect.equal(Level.@"error", rules.level(.null_sha1));
+    try expect.equal(Level.info, rules.level(.bad_filemode));
+    try expect.equal(@as(usize, 1), collected.unknown.items.len);
     try testing.expectEqualStrings("nosuchmessage", collected.unknown.items[0]);
     try testing.expect(rules.skips(try Oid.parse(.sha1, skipped)));
 
@@ -1323,30 +1324,30 @@ test "levels and skip lists come from the scope's own settings" {
     const bad_tz = "tree " ++ zero_hex ++ "\nauthor A <a@b> 1 0000\ncommitter " ++ good_ident ++ "\n\n";
     try testing.expect(try checkObject(gpa, &rules, .{ .kind = .sha1, .oid = try Oid.parse(.sha1, skipped), .type = .commit, .bytes = "tree 1\n" }, .{ .found = null, .sink = null }) == null);
     try testing.expect(try checkObject(gpa, &rules, .{ .kind = .sha1, .oid = .zero(.sha1), .type = .commit, .bytes = bad_tz }, .{ .found = null, .sink = collected.sink() }) == null);
-    try testing.expectEqual(Problem.bad_timezone, collected.items.items[0]);
+    try expect.equal(Problem.bad_timezone, collected.items.items[0]);
 
     // git's own `fsck.` refuses a name it does not know, and lowering a
     // fatal problem.
     var fsck_config = try config_mod.Config.parseText(gpa, "[fsck]\n\tnoSuchMessage = ignore\n", .local);
     defer fsck_config.deinit();
-    try testing.expectError(error.UnknownFsckMessage, Rules.load(gpa, io, &fsck_config, .{ .kind = .sha1 }));
+    try expect.failure(error.UnknownFsckMessage, Rules.load(gpa, io, &fsck_config, .{ .kind = .sha1 }));
     var r: Rules = .{};
-    try testing.expectError(error.FsckFatalLowered, r.set("nulinheader", "warn"));
+    try expect.failure(error.FsckFatalLowered, r.set("nulinheader", "warn"));
     try r.set("nulinheader", "error");
-    try testing.expectError(error.UnknownFsckLevel, r.set("baddate", "loud"));
+    try expect.failure(error.UnknownFsckLevel, r.set("baddate", "loud"));
     try r.set("largepathname", "error:10");
-    try testing.expectEqual(@as(usize, 10), r.max_entry_len);
+    try expect.equal(@as(usize, 10), r.max_entry_len);
 }
 
 test "fetch.fsckObjects falls back on transfer.fsckObjects" {
     const gpa = testing.allocator;
     var none = try config_mod.Config.parseText(gpa, "", .local);
     defer none.deinit();
-    try testing.expectEqual(@as(?bool, null), try wanted(&none, .fetch));
+    try expect.equal(@as(?bool, null), try wanted(&none, .fetch));
     var transfer = try config_mod.Config.parseText(gpa, "[transfer]\n\tfsckObjects = true\n[receive]\n\tfsckObjects = false\n", .local);
     defer transfer.deinit();
-    try testing.expectEqual(@as(?bool, true), try wanted(&transfer, .fetch));
-    try testing.expectEqual(@as(?bool, false), try wanted(&transfer, .receive));
+    try expect.equal(@as(?bool, true), try wanted(&transfer, .fetch));
+    try expect.equal(@as(?bool, false), try wanted(&transfer, .receive));
 }
 
 test "every message id is git's" {
@@ -1371,7 +1372,7 @@ test "every message id is git's" {
         listed += 1;
     }
     // The ids about refs came with later versions; this one's are all.
-    try testing.expectEqual(@as(usize, Problem.count), listed);
+    try expect.equal(@as(usize, Problem.count), listed);
 }
 
 test "git refuses the same objects and names the same problem" {
@@ -1394,7 +1395,7 @@ test "git refuses the same objects and names the same problem" {
         .{ .t = .tree, .bytes = "40000 .git\x00" ++ oid, .problem = .has_dotgit },
     };
     for (cases) |case| {
-        try testing.expectEqual(@as(?Problem, case.problem), try baselineProblem(case.t, case.bytes));
+        try expect.equal(@as(?Problem, case.problem), try baselineProblem(case.t, case.bytes));
         // `hash-object` without `--literally` runs git's fsck checks and
         // refuses, naming the message id on standard error.
         try repo.writeFile(io, "object", case.bytes);

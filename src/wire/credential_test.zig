@@ -13,6 +13,7 @@
 //! path and the home is the test's.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -374,7 +375,7 @@ test "credential-store run in process keeps the file git's keeps and answers as 
     }
     if (builtin.target.os.tag != .windows) {
         const st = try tmp.dir.statFile(io, "by-relic", .{});
-        try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+        try expect.equal(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     }
 }
 
@@ -465,7 +466,7 @@ test "a store helper with words a shell hands over as written runs in process: q
         // left but a prompt there is none of.
         const filled = session.fill(io, .{ .config = &config, .programs = .{ .environ = &env } });
         if (case.username.len == 0) {
-            try testing.expectError(error.CredentialsUnavailable, filled);
+            try expect.failure(error.CredentialsUnavailable, filled);
             continue;
         }
         try testing.expect(try filled);
@@ -563,18 +564,18 @@ test "credential-cache's daemon run in process answers git's client as git's dae
 
     // `exit` ends the daemon, its socket gone before the client is let go.
     gpa.free(try gitCache(gpa, io, tmp.dir, &env, ours, &.{"exit"}, ""));
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, ours, .{}));
+    try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, ours, .{}));
     // A daemon's directory is its owner's alone, and refused when looser.
     if (builtin.target.os.tag != .windows) {
         const st = try tmp.dir.statFile(io, "relic", .{});
-        try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+        try expect.equal(@as(u32, 0o700), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
         try tmp.dir.createDirPath(io, "open");
         try tmp.dir.setFilePermissions(io, "open", .fromMode(0o755), .{});
         const open_socket = try gpa.print("{s}/open/socket", .{root});
         defer gpa.free(open_socket);
-        try testing.expectError(error.SocketDirectoryTooOpen, cache_daemon.Daemon.listen(gpa, io, open_socket));
+        try expect.failure(error.SocketDirectoryTooOpen, cache_daemon.Daemon.listen(gpa, io, open_socket));
     }
-    try testing.expectError(error.SocketPathNotAbsolute, cache_daemon.Daemon.listen(gpa, io, "relative/socket"));
+    try expect.failure(error.SocketPathNotAbsolute, cache_daemon.Daemon.listen(gpa, io, "relative/socket"));
 }
 
 test "credential-cache's daemon takes a request of the most a request may be, passes over one a byte longer, and goes on serving" {
@@ -668,7 +669,7 @@ test "credential-cache's daemon lets a credential go when its time is up, and en
     try clock.awaitArmed(1, .none);
     clock.advance(.fromSeconds(30));
     try running.await(clock_io);
-    try testing.expectEqual(null, try ask(gpa, socket, .get, 0, held));
+    try expect.equal(null, try ask(gpa, socket, .get, 0, held));
 }
 
 test "the cache helper runs in process against git's daemon and relic's, and a store with no daemon starts the caller's, else git's as git does" {

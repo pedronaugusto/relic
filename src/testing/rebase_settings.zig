@@ -7,6 +7,7 @@
 //! the upstream is the branch's own.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -220,7 +221,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
         defer repo.deinit(io);
         var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = short });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Stop.missing_commits, outcome.stopped.?);
+        try expect.equal(rebase.Stop.missing_commits, outcome.stopped.?);
     }
     try expectSameSettings(&pair, io);
 
@@ -232,7 +233,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
         defer repo.deinit(io);
         var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Stop.missing_commits, outcome.stopped.?);
+        try expect.equal(rebase.Stop.missing_commits, outcome.stopped.?);
     }
     try expectSameSettings(&pair, io);
     const corrected = try gpa.print("{s}drop {s} # fixup! first\n", .{ short, hex[2][0..] });
@@ -244,7 +245,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
         defer repo.deinit(io);
         var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
     }
     try expectSameSettings(&pair, io);
 }
@@ -358,7 +359,7 @@ test "a fixup or squash that fails and is skipped leaves the chain as git 2.56's
             defer repo.deinit(io);
             var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet, .messages = &messages });
             defer outcome.deinit();
-            try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+            try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
         }
         {
             var repo = try pair.open(io);

@@ -8,6 +8,7 @@
 //! of the refs that move are compared.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -214,8 +215,8 @@ test "replay moves a detached HEAD, and drops a commit left empty unless asked t
 
             var stopped = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .abort });
             defer stopped.deinit();
-            try std.testing.expectEqual(replay.Stop.Why.became_empty, stopped.stopped.?.why);
-            try std.testing.expectEqual(@as(usize, 0), stopped.updates.len);
+            try expect.equal(replay.Stop.Why.became_empty, stopped.stopped.?.why);
+            try expect.equal(@as(usize, 0), stopped.updates.len);
 
             try pair.ours.setConfig(io, "replay.refAction", "print");
             var kept = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .keep });
@@ -238,7 +239,7 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
             try gitMayFail(io, &pair.git, &.{ "replay", "--onto", "main", "main..topic" });
             var conflicted = try run(&pair, io, topic_range, .{ .who = who });
             defer conflicted.deinit();
-            try std.testing.expectEqual(replay.Stop.Why.conflicted, conflicted.stopped.?.why);
+            try expect.equal(replay.Stop.Why.conflicted, conflicted.stopped.?.why);
             try std.testing.expect(!conflicted.updated);
             const four = try pair.ours.run(io, &.{ "rev-parse", "topic" });
             defer gpa.free(four);
@@ -247,16 +248,16 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
             try expectSame(&pair, io, &logs);
 
             const onto: replay.Target = .{ .onto = .{ .revision = "main" } };
-            try std.testing.expectError(error.NoCommitsToReplay, run(&pair, io, .{ .include = &.{}, .target = onto }, .{ .who = who }));
-            try std.testing.expectError(error.NotAReference, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main~1" } }, .{ .who = who }));
-            try std.testing.expectError(error.MultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "mid" }, .exclude = &.{"main"}, .target = .{ .revert = "main" } }, .{ .who = who }));
-            try std.testing.expectError(error.RefWithMultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "again" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .ref = "refs/heads/x" }));
-            try std.testing.expectError(error.InvalidRefName, run(&pair, io, topic_range, .{ .who = who, .ref = "heads/x" }));
-            try std.testing.expectError(error.RefWithContained, run(&pair, io, .{ .include = &.{"topic"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .ref = "refs/heads/x" }));
+            try expect.failure(error.NoCommitsToReplay, run(&pair, io, .{ .include = &.{}, .target = onto }, .{ .who = who }));
+            try expect.failure(error.NotAReference, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main~1" } }, .{ .who = who }));
+            try expect.failure(error.MultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "mid" }, .exclude = &.{"main"}, .target = .{ .revert = "main" } }, .{ .who = who }));
+            try expect.failure(error.RefWithMultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "again" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .ref = "refs/heads/x" }));
+            try expect.failure(error.InvalidRefName, run(&pair, io, topic_range, .{ .who = who, .ref = "heads/x" }));
+            try expect.failure(error.RefWithContained, run(&pair, io, .{ .include = &.{"topic"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .ref = "refs/heads/x" }));
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "mid" });
-            try std.testing.expectError(error.MergeCommit, run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~1"}, .target = .{ .onto = .{ .revision = "main~1" } } }, .{ .who = who }));
+            try expect.failure(error.MergeCommit, run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~1"}, .target = .{ .onto = .{ .revision = "main~1" } } }, .{ .who = who }));
             try pair.ours.setConfig(io, "replay.refAction", "move");
-            try std.testing.expectError(error.InvalidRefAction, run(&pair, io, topic_range, .{ .who = who }));
+            try expect.failure(error.InvalidRefAction, run(&pair, io, topic_range, .{ .who = who }));
             // git refuses each of these too.
             pair.git.report_failures = false;
             for ([_][]const []const u8{
@@ -265,7 +266,7 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
                 &.{ "replay", "--onto", "main", "--ref", "refs/heads/x", "main..topic", "again" },
                 &.{ "replay", "--onto", "main", "--ref", "heads/x", "main..topic" },
                 &.{ "replay", "--onto", "main~1", "main~1..main" },
-            }) |args| try std.testing.expectError(error.GitFailed, pair.git.exec(io, args));
+            }) |args| try expect.failure(error.GitFailed, pair.git.exec(io, args));
         }
     }.f);
 }
@@ -279,15 +280,15 @@ test "replay --linearize drops the merges and lays the rest out in a line, its b
             try Pair.init(gpa, io, &pair, format, mergeScript);
             defer pair.deinit();
             const onto: replay.Target = .{ .onto = .{ .revision = "main" } };
-            try std.testing.expectError(error.MergeCommit, run(&pair, io, topic_range, .{ .who = who }));
-            try std.testing.expectError(error.LinearizeWithContained, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .linearize = true }));
-            try std.testing.expectError(error.LinearizeWithMultipleBranches, run(&pair, io, .{ .include = &.{ "topic", "side" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .linearize = true }));
+            try expect.failure(error.MergeCommit, run(&pair, io, topic_range, .{ .who = who }));
+            try expect.failure(error.LinearizeWithContained, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .linearize = true }));
+            try expect.failure(error.LinearizeWithMultipleBranches, run(&pair, io, .{ .include = &.{ "topic", "side" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .linearize = true }));
             pair.git.report_failures = false;
             for ([_][]const []const u8{
                 &.{ "replay", "--onto", "main", "main..topic" },
                 &.{ "replay", "--linearize", "--contained", "--onto", "main", "main..topic" },
                 &.{ "replay", "--linearize", "--onto", "main", "main..topic", "main..side" },
-            }) |args| try std.testing.expectError(error.GitFailed, pair.git.exec(io, args));
+            }) |args| try expect.failure(error.GitFailed, pair.git.exec(io, args));
             pair.git.report_failures = true;
 
             try pair.git.exec(io, &.{ "replay", "--linearize", "--onto", "main", "main..topic" });

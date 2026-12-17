@@ -12,6 +12,7 @@
 //! connection, and relic only parses.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
@@ -148,7 +149,7 @@ fn expectAsGit(gpa: Allocator, io: Io, fixture: *testgit.Repo, text: []const u8)
     if (choice == .strange_path) {
         var identity = try url_mod.Identity.parse(gpa, text);
         defer identity.deinit();
-        try testing.expectEqual(url_mod.Scheme.ssh, identity.url.scheme);
+        try expect.equal(url_mod.Scheme.ssh, identity.url.scheme);
         try testing.expect(identity.url.path[0] == '-');
         return;
     }
@@ -189,7 +190,7 @@ fn expectSplitAsGit(gpa: Allocator, io: Io, fixture: *testgit.Repo, text: []cons
         try testing.expectEqualStrings(diagField(diag, "userandhost").?, target);
         const port_text = diagField(diag, "port").?;
         const port: ?u16 = if (std.mem.eql(u8, port_text, "NONE")) null else @intCast(decimal.strtol(port_text, 10, 64).value);
-        try testing.expectEqual(port, url.port);
+        try expect.equal(port, url.port);
     } else try testing.expectEqualStrings("file", protocol);
     const path = diagField(diag, "path").?;
     if (url.scheme == .local and !std.mem.eql(u8, path, url.path)) {

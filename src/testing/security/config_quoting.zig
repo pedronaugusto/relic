@@ -6,6 +6,7 @@
 //! what is written reads back as itself.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 
 const config_mod = @import("../../config/config.zig");
@@ -89,11 +90,11 @@ test "CVE-2025-48384, t7450-bad-git-dotfiles 'submodule must not checkout into d
         else => return err,
     };
     // Wherever the submodule went, its hook did not go into `hooks`.
-    try std.testing.expectError(error.FileNotFound, target.access(io, ".git/modules/sub/hooks/post-checkout", .{}));
-    try std.testing.expectError(error.FileNotFound, owner.dir.access(io, "foo", .{}));
+    try expect.failure(error.FileNotFound, target.access(io, ".git/modules/sub/hooks/post-checkout", .{}));
+    try expect.failure(error.FileNotFound, owner.dir.access(io, "foo", .{}));
     if (target.access(io, "sub\r/post-checkout", .{})) {} else |_| {
         // Refused outright is as good: nothing was written through the link.
-        try std.testing.expectError(error.FileNotFound, target.access(io, "sub/post-checkout", .{}));
+        try expect.failure(error.FileNotFound, target.access(io, "sub/post-checkout", .{}));
     }
     // The submodule's own configuration, where there is one, still says
     // where it is.

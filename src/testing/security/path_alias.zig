@@ -5,6 +5,7 @@
 //! the index and fsck all ask it.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const builtin = @import("builtin");
 
 const hostile = @import("hostile.zig");
@@ -65,8 +66,8 @@ test "CVE-2014-9390, t1014-read-tree-confusing: a path that is .git in another s
         try std.testing.expect(try fsckProblem(gpa, "40000", path) != null);
     }
     try h.repo.dir.access(io, ".git/config", .{});
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, ".git/file", .{}));
-    try std.testing.expectError(error.FileNotFound, h.git_dir.access(io, "foobar", .{}));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, ".git/file", .{}));
+    try expect.failure(error.FileNotFound, h.git_dir.access(io, "foobar", .{}));
 }
 
 test "CVE-2018-11233, t0060-path-utils 'match .gitmodules': the NTFS and HFS+ matchers agree with git's vectors and read nothing past a name" {
@@ -118,17 +119,17 @@ test "CVE-2018-11233, t0060-path-utils 'match .gitmodules': the NTFS and HFS+ ma
 }
 
 test "CVE-2019-1351, t0060-path-utils (MINGW): a drive named by any character subst allows is absolute where Windows opens it" {
-    try std.testing.expectEqual(@as(usize, 2), safe_path.dosDrivePrefixLen("C:\\git"));
-    try std.testing.expectEqual(@as(usize, 2), safe_path.dosDrivePrefixLen("1:/escape"));
-    try std.testing.expectEqual(@as(usize, 3), safe_path.dosDrivePrefixLen("\u{e4}:x"));
-    try std.testing.expectEqual(@as(usize, 3), safe_path.dosDrivePrefixLen("\u{58d}:x"));
-    try std.testing.expectEqual(@as(usize, 0), safe_path.dosDrivePrefixLen("ab:c"));
-    try std.testing.expectEqual(@as(usize, 0), safe_path.dosDrivePrefixLen("1"));
+    try expect.equal(@as(usize, 2), safe_path.dosDrivePrefixLen("C:\\git"));
+    try expect.equal(@as(usize, 2), safe_path.dosDrivePrefixLen("1:/escape"));
+    try expect.equal(@as(usize, 3), safe_path.dosDrivePrefixLen("\u{e4}:x"));
+    try expect.equal(@as(usize, 3), safe_path.dosDrivePrefixLen("\u{58d}:x"));
+    try expect.equal(@as(usize, 0), safe_path.dosDrivePrefixLen("ab:c"));
+    try expect.equal(@as(usize, 0), safe_path.dosDrivePrefixLen("1"));
     for ([_][]const u8{ "1:/escape", "\u{e4}:x", "C:x" }) |path| {
         for ([_]safe_path.Use{ .stored, .worktree }) |use| {
             if (windows) {
-                try std.testing.expectEqual(safe_path.Reason.absolute, refusedFor(path, use, false, .{ .ntfs = true, .hfs = true }).?);
-            } else if (use == .stored) try std.testing.expectEqual(null, refusedFor(path, use, false, .{ .ntfs = true, .hfs = true }));
+                try expect.equal(safe_path.Reason.absolute, refusedFor(path, use, false, .{ .ntfs = true, .hfs = true }).?);
+            } else if (use == .stored) try expect.equal(null, refusedFor(path, use, false, .{ .ntfs = true, .hfs = true }));
         }
     }
 }
@@ -142,8 +143,8 @@ test "CVE-2019-1352, t1014-read-tree-confusing (protectNTFS): .git with an alter
     const config = try h.writeTree(gpa, io, &.{.{ .mode = "100644", .name = "config", .oid = blob }});
     for ([_][]const u8{ ".git::$INDEX_ALLOCATION", ".git:$DATA", "git~1::$INDEX_ALLOCATION", ".GIT...:x" }) |name| {
         const tree = try h.writeTree(gpa, io, &.{.{ .mode = "40000", .name = name, .oid = config }});
-        try std.testing.expectEqual(safe_path.Reason.git_directory, (try h.checkout(gpa, io, tree)).?);
-        try std.testing.expectEqual(fsck.Problem.has_dotgit, (try fsckProblem(gpa, "40000", name)).?);
+        try expect.equal(safe_path.Reason.git_directory, (try h.checkout(gpa, io, tree)).?);
+        try expect.equal(fsck.Problem.has_dotgit, (try fsckProblem(gpa, "40000", name)).?);
     }
     var buf: [64]u8 = undefined;
     try std.testing.expect(std.mem.find(u8, try h.git_dir.readFile(io, "config", &buf), "hooksPath") == null);
@@ -169,12 +170,12 @@ test "CVE-2019-1353, t1014-read-tree-confusing and t0060-path-utils (MINGW): the
             .{ .mode = "100644", .name = "conout$", .oid = blob },
             .{ .mode = "100644", .name = "t.", .oid = blob },
         });
-        try std.testing.expectEqual(null, try h.checkout(gpa, io, tree));
+        try expect.equal(null, try h.checkout(gpa, io, tree));
     }
     // git's `is_valid_win32_path` vectors, asked of the rule on every
     // platform so that it is proved where it is not applied too.
     for ([_][]const u8{ "win32", "win32 x", "../hello.txt", "C:\\git", "comm", "conout.c", "com0.c", "lptN" }) |path| {
-        try std.testing.expectEqual(null, safe_path.win32PathReason(path));
+        try expect.equal(null, safe_path.win32PathReason(path));
     }
     for ([_][]const u8{
         "win32 ",                 "win32 /x ", "win32.", "win32 . .", ".../hello.txt", "colon:test", "AUX.c",
@@ -191,7 +192,7 @@ test "a tree entry whose name holds a slash reads, and is checked out as the pat
     defer h.deinit(io);
     const blob = try h.blob(io, "x\n");
     const tree = try h.writeTree(gpa, io, &.{.{ .mode = "100644", .name = "a/b", .oid = blob }});
-    try std.testing.expectEqual(null, try h.checkout(gpa, io, tree));
+    try expect.equal(null, try h.checkout(gpa, io, tree));
     try h.repo.dir.access(io, "a/b", .{});
     // Through the name, never past what the path rules allow.
     const up = try h.writeTree(gpa, io, &.{.{ .mode = "100644", .name = "../escape", .oid = blob }});
@@ -208,10 +209,10 @@ test "CVE-2019-1354, verify_path under protectNTFS: a name holding a backslash i
     const blob = try h.blob(io, "x\n");
     const tree = try h.writeTree(gpa, io, &.{.{ .mode = "100644", .name = "a\\b", .oid = blob }});
     if (windows) {
-        try std.testing.expectEqual(safe_path.Reason.separator_inside_component, (try h.checkout(gpa, io, tree)).?);
-        try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "a/b", .{}));
+        try expect.equal(safe_path.Reason.separator_inside_component, (try h.checkout(gpa, io, tree)).?);
+        try expect.failure(error.FileNotFound, h.repo.dir.access(io, "a/b", .{}));
     } else {
-        try std.testing.expectEqual(null, try h.checkout(gpa, io, tree));
+        try expect.equal(null, try h.checkout(gpa, io, tree));
         try h.repo.dir.access(io, "a\\b", .{});
     }
 }

@@ -6,6 +6,7 @@
 
 const config_mod = @import("../../config/config.zig");
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const policy = @import("../../wire.zig").policy;
@@ -47,15 +48,15 @@ test "CVE-2015-7545, t5812..t5815-proto-disable: ext:: is never allowed, file://
     defer programs_env.deinit();
     const url = try gpa.print("ext::sh -c touch% {s}/pwned", .{dir});
     defer gpa.free(url);
-    try std.testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{
         .means = .{ .programs = .{ .environ = &programs_env }, .network = &testnet.network },
     }));
     // A path on this machine that the person did not name.
-    try std.testing.expectError(error.TransportNotAllowed, transport.Session.open(gpa, io, dir, .{ .service = .upload_pack, .kind = .sha1 }, .{
+    try expect.failure(error.TransportNotAllowed, transport.Session.open(gpa, io, dir, .{ .service = .upload_pack, .kind = .sha1 }, .{
         .means = testnet.means(null),
         .from_user = false,
     }));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pwned", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "pwned", .{}));
 }
 
 test "CVE-2015-7545, t5815-submodule-protos: a .gitmodules URL is not the person's, so ext:: and a path on this machine are refused" {
@@ -76,11 +77,11 @@ test "CVE-2015-7545, t5815-submodule-protos: a .gitmodules URL is not the person
         var t = clone_mod.SubmoduleTransport.init(.{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         defer t.deinit();
         const seam = t.transport();
-        try std.testing.expectError(error.TransportFailed, seam.clone(gpa, io, .{ .url = url, .git_dir = .of(tmp.dir) }));
+        try expect.failure(error.TransportFailed, seam.clone(gpa, io, .{ .url = url, .git_dir = .of(tmp.dir) }));
         var kept = t.take(io);
         defer kept.auth_failure.deinit();
-        try std.testing.expectEqual(error.TransportNotAllowed, kept.failure.?);
-        try std.testing.expectEqual(@as(u32, 0), kept.clones);
+        try expect.equal(error.TransportNotAllowed, kept.failure.?);
+        try expect.equal(@as(u32, 0), kept.clones);
     }
 }
 
@@ -124,7 +125,7 @@ test "git 2.11.1, t5812-proto-disable-http 'curl limits redirects' and t5550-htt
     defer gpa.free(url);
     var never = try config_mod.Config.parseText(gpa, "[http]\n\tfollowRedirects = false\n", .local);
     defer never.deinit();
-    try std.testing.expectError(error.HttpStatus, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &never }));
+    try expect.failure(error.HttpStatus, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &never }));
     var session = try transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null) });
     defer session.deinit(io);
     var refs = try session.listRefs(gpa, io, &.{"refs/heads/"});

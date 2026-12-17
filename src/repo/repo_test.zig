@@ -4,6 +4,7 @@
 const builtin = @import("builtin");
 const config_mod = @import("../config/config.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const fs_mod = @import("../fs/fs.zig");
 const shakedown = @import("shakedown");
 const Io = std.Io;
@@ -52,7 +53,7 @@ test "peeling refuses an annotated tag chain beyond the limit" {
         target_type = .tag;
     }
 
-    try std.testing.expectError(error.TagDepthExceeded, repo.peel(io, target));
+    try expect.failure(error.TagDepthExceeded, repo.peel(io, target));
 }
 
 test "a repository this creates is one git uses" {
@@ -64,7 +65,7 @@ test "a repository this creates is one git uses" {
 
     var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer repo.deinit(io);
-    try std.testing.expectEqual(hash.Kind.sha1, repo.objectFormat());
+    try expect.equal(hash.Kind.sha1, repo.objectFormat());
     try std.testing.expect(!repo.isBare());
 
     var git: testgit.Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir };
@@ -170,7 +171,7 @@ test "a sha256 repository this creates is one git uses" {
         else => return err,
     };
     defer repo.deinit(io);
-    try std.testing.expectEqual(hash.Kind.sha256, repo.objectFormat());
+    try expect.equal(hash.Kind.sha256, repo.objectFormat());
 
     var git: testgit.Repo = .{ .gpa = gpa, .tmp = tmp, .dir = tmp.dir };
     const format = git.line(io, &.{ "rev-parse", "--show-object-format" }) catch return error.SkipZigTest;
@@ -229,7 +230,7 @@ test "discovery finds the repository from a subdirectory" {
 
     var shallow = try tmp.dir.openDir(io, "a", .{ .iterate = true });
     defer shallow.close(io);
-    try std.testing.expectError(
+    try expect.failure(
         error.NotARepository,
         repo_mod.Repository.open(gpa, io, shallow, .{ .discover = false }),
     );
@@ -251,7 +252,7 @@ test "an unknown ref storage and an unknown extension are refused by name" {
             .sub_path = ".git/config",
             .data = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = lmdb\n",
         });
-        try std.testing.expectError(
+        try expect.failure(
             error.UnsupportedRefStorage,
             repo_mod.Repository.open(gpa, io, tmp.dir, .{}),
         );
@@ -267,7 +268,7 @@ test "an unknown ref storage and an unknown extension are refused by name" {
             .sub_path = ".git/config",
             .data = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tsomethingNew = 1\n",
         });
-        try std.testing.expectError(
+        try expect.failure(
             error.UnsupportedExtension,
             repo_mod.Repository.open(gpa, io, tmp.dir, .{}),
         );
@@ -283,7 +284,7 @@ test "an unknown ref storage and an unknown extension are refused by name" {
             .sub_path = ".git/config",
             .data = "[core]\n\trepositoryformatversion = 9\n",
         });
-        try std.testing.expectError(
+        try expect.failure(
             error.UnsupportedRepositoryVersion,
             repo_mod.Repository.open(gpa, io, tmp.dir, .{}),
         );
@@ -311,13 +312,13 @@ test "failed opens leave the full refused setting in caller-owned diagnostics" {
     };
     inline for (cases) |case| {
         try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = case[0] });
-        try std.testing.expectError(case[1], repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic }));
+        try expect.failure(case[1], repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic }));
         try std.testing.expectEqualStrings(case[2], diagnostic.unsupported_setting);
     }
     try tmp.dir.createDir(io, "empty", .default_dir);
     var empty = try tmp.dir.openDir(io, "empty", .{});
     defer empty.close(io);
-    try std.testing.expectError(error.NotARepository, repo_mod.Repository.open(gpa, io, empty, .{ .discover = false, .diagnostic = &diagnostic }));
+    try expect.failure(error.NotARepository, repo_mod.Repository.open(gpa, io, empty, .{ .discover = false, .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[core]\nrepositoryformatversion = 0\n" });
     var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic });
@@ -370,7 +371,7 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
     // And this sees it too.
     var ours = try repo.listWorktrees(io);
     defer ours.deinit();
-    try std.testing.expectEqual(@as(usize, 1), ours.entries.len);
+    try expect.equal(@as(usize, 1), ours.entries.len);
     try std.testing.expectEqualStrings("one", ours.entries[0].name);
     try std.testing.expect(ours.entries[0].head.?.eql(commit));
     try std.testing.expect(!ours.entries[0].prunable);
@@ -405,18 +406,18 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
     }
     var skipped = try repo.pruneWorktrees(io, .{});
     defer skipped.deinit();
-    try std.testing.expectEqual(@as(usize, 0), skipped.pruned.len);
-    try std.testing.expectEqual(@as(u32, 1), skipped.skipped_locked);
+    try expect.equal(@as(usize, 0), skipped.pruned.len);
+    try expect.equal(@as(u32, 1), skipped.skipped_locked);
 
     try worktrees.unlock(io, repo.commonDirectory(), "one");
     var pruned = try repo.pruneWorktrees(io, .{});
     defer pruned.deinit();
-    try std.testing.expectEqual(@as(usize, 1), pruned.pruned.len);
-    try std.testing.expectEqual(worktrees.PruneReason.gone, pruned.pruned[0].reason);
+    try expect.equal(@as(usize, 1), pruned.pruned.len);
+    try expect.equal(worktrees.PruneReason.gone, pruned.pruned[0].reason);
 
     var after = try repo.listWorktrees(io);
     defer after.deinit();
-    try std.testing.expectEqual(@as(usize, 0), after.entries.len);
+    try expect.equal(@as(usize, 0), after.entries.len);
     const after_git = try git.run(io, &.{ "worktree", "list", "--porcelain" });
     defer gpa.free(after_git);
     try std.testing.expect(std.mem.find(u8, after_git, "trees/one") == null);
@@ -512,7 +513,7 @@ test "worktree prune takes away what git's takes, --expire and -n included" {
             std.debug.print("worktree prune case {d}\n", .{n});
             return err;
         };
-        try std.testing.expectEqual(@as(u32, 1), outcome.skipped_locked);
+        try expect.equal(@as(u32, 1), outcome.skipped_locked);
     }
 }
 
@@ -542,7 +543,7 @@ test "worktree remove takes the tree and the admin directory with it" {
     dest.close(io);
 
     try worktrees.remove(gpa, io, repo.commonDirectory(), "two", .{});
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "trees/two", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "trees/two", .{}));
     const listed = try git.run(io, &.{ "worktree", "list", "--porcelain" });
     defer gpa.free(listed);
     try std.testing.expect(std.mem.find(u8, listed, "trees/two") == null);
@@ -582,11 +583,11 @@ test "a worktree git added with relative paths lists and removes, and remove tou
     var other_admin = try git.dir.openDir(io, ".git/worktrees/other", .{});
     try other_admin.writeFile(io, .{ .sub_path = "gitdir", .data = "../../../victim/.git\n" });
     other_admin.close(io);
-    try std.testing.expectError(error.CorruptWorktree, worktrees.remove(gpa, io, repo.commonDirectory(), "other", .{}));
+    try expect.failure(error.CorruptWorktree, worktrees.remove(gpa, io, repo.commonDirectory(), "other", .{}));
     try git.dir.access(io, "victim/keep", .{});
 
     try worktrees.remove(gpa, io, repo.commonDirectory(), "linked", .{});
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "linked", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "linked", .{}));
     const listed = try git.run(io, &.{ "worktree", "list", "--porcelain" });
     defer gpa.free(listed);
     try std.testing.expect(std.mem.find(u8, listed, "/linked\n") == null);
@@ -602,7 +603,7 @@ test "worktree add refuses a destination with something in it and a branch git w
     try git.writeFile(io, "full/.git", "gitdir: elsewhere\n");
     var full = try git.dir.openDir(io, "full", .{ .iterate = true });
     defer full.close(io);
-    try std.testing.expectError(error.DestinationNotEmpty, worktrees.add(gpa, io, repo.refStore(), .{ .name = "full", .dest_dir = .of(full) }, .{ .branch = "main" }));
+    try expect.failure(error.DestinationNotEmpty, worktrees.add(gpa, io, repo.refStore(), .{ .name = "full", .dest_dir = .of(full) }, .{ .branch = "main" }));
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("gitdir: elsewhere\n", try full.readFile(io, ".git", &buf));
 
@@ -610,7 +611,7 @@ test "worktree add refuses a destination with something in it and a branch git w
     var empty = try git.dir.openDir(io, "empty", .{ .iterate = true });
     defer empty.close(io);
     for ([_][]const u8{ "a\nb", "a..b", "bad.lock" }) |branch| {
-        try std.testing.expectError(error.InvalidBranchName, worktrees.add(gpa, io, repo.refStore(), .{ .name = "empty", .dest_dir = .of(empty) }, .{ .branch = branch }));
+        try expect.failure(error.InvalidBranchName, worktrees.add(gpa, io, repo.refStore(), .{ .name = "empty", .dest_dir = .of(empty) }, .{ .branch = branch }));
     }
 }
 
@@ -644,7 +645,7 @@ test "the repository's format is its own config file's alone, as git reads it" {
     {
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .global_config = .{ .dir = .of(git.dir), .sub_path = "global.config" } });
         defer repo.deinit(io);
-        try std.testing.expectEqual(hash.Kind.sha1, repo.objectFormat());
+        try expect.equal(hash.Kind.sha1, repo.objectFormat());
     }
     // A v1-only extension at version 0 is refused, as git refuses it.
     try git.exec(io, &.{ "config", "--unset", "include.path" });
@@ -652,7 +653,7 @@ test "the repository's format is its own config file's alone, as git reads it" {
     var said = try git.capture(io, &.{ "status", "--porcelain" });
     defer said.deinit(gpa);
     try std.testing.expect(said.code != 0);
-    try std.testing.expectError(error.UnsupportedExtension, repo_mod.Repository.open(gpa, io, git.dir, .{}));
+    try expect.failure(error.UnsupportedExtension, repo_mod.Repository.open(gpa, io, git.dir, .{}));
 }
 
 test "discovery stops at a damaged .git file, passes over a .git that is no repository, and keeps below a ceiling, as git's does" {
@@ -666,10 +667,10 @@ test "discovery stops at a damaged .git file, passes over a .git that is no repo
     for ([_][]const u8{ "garbage\n", "gitdir:nospace\n", "gitdir: nowhere\n", "gitdir: .\n", "gitdir: \n" }) |text| {
         try git.writeFile(io, "sub/.git", text);
         try git.dir.createDirPath(io, "sub/inner");
-        try std.testing.expectError(error.GitFailed, git.run(io, &.{ "-C", "sub/inner", "rev-parse", "--git-dir" }));
+        try expect.failure(error.GitFailed, git.run(io, &.{ "-C", "sub/inner", "rev-parse", "--git-dir" }));
         var inner = try git.dir.openDir(io, "sub/inner", .{});
         defer inner.close(io);
-        try std.testing.expectError(error.BrokenGitFile, repo_mod.Repository.open(gpa, io, inner, .{}));
+        try expect.failure(error.BrokenGitFile, repo_mod.Repository.open(gpa, io, inner, .{}));
     }
     try git.dir.deleteTree(io, "sub");
 
@@ -696,10 +697,10 @@ test "discovery stops at a damaged .git file, passes over a .git that is no repo
     defer gpa.free(ceiling);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, ceiling, '\\', '/');
     try git.isolated.?.put("GIT_CEILING_DIRECTORIES", ceiling);
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "-C", "a/b", "rev-parse", "--git-dir" }));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "-C", "a/b", "rev-parse", "--git-dir" }));
     var b_dir = try git.dir.openDir(io, "a/b", .{});
     defer b_dir.close(io);
-    try std.testing.expectError(error.NotARepository, repo_mod.Repository.open(gpa, io, b_dir, .{ .ceiling_directories = &.{ceiling} }));
+    try expect.failure(error.NotARepository, repo_mod.Repository.open(gpa, io, b_dir, .{ .ceiling_directories = &.{ceiling} }));
     // Without the ceiling the walk finds it.
     var from_a = try repo_mod.Repository.open(gpa, io, b_dir, .{});
     from_a.deinit(io);
@@ -824,7 +825,7 @@ test "a config refresh keeps only its own refused setting" {
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\nsomethingNew = true\n" });
-    try std.testing.expectError(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("somethingnew", diagnostic.unsupported_setting);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 0\n" });
     try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
@@ -832,7 +833,7 @@ test "a config refresh keeps only its own refused setting" {
     try std.testing.expect(!try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n" });
-    try std.testing.expectError(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.objectFormat", diagnostic.unsupported_setting);
 }
 
@@ -855,18 +856,18 @@ test "opening uses the format validated before worktree settings are read" {
     });
     var opened = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
     defer opened.deinit(io);
-    try std.testing.expectEqual(refs_mod.Format.reftable, opened.refStore().refFormat());
+    try expect.equal(refs_mod.Format.reftable, opened.refStore().refFormat());
     try opened.editConfig(io, &.{.{ .name = "fixture.edited", .value = "shared" }}, .{});
     try std.testing.expectEqualStrings("shared", opened.configuration().get("fixture.edited").?);
-    try std.testing.expectEqual(refs_mod.Format.reftable, opened.refStore().refFormat());
-    try std.testing.expectError(error.FormatEditInMemory, opened.editConfig(io, &.{.{ .name = "extensions.refstorage", .value = "files" }}, .{}));
+    try expect.equal(refs_mod.Format.reftable, opened.refStore().refFormat());
+    try expect.failure(error.FormatEditInMemory, opened.editConfig(io, &.{.{ .name = "extensions.refstorage", .value = "files" }}, .{}));
     const before = try tmp.dir.readFileAlloc(io, ".git/config", gpa, .limited(4096));
     defer gpa.free(before);
-    try std.testing.expectError(error.RefStorageChanged, opened.writeConfig(io, .local, &.{.{ .set = .{ .name = "extensions.refstorage", .value = "files" } }}, .{}));
+    try expect.failure(error.RefStorageChanged, opened.writeConfig(io, .local, &.{.{ .set = .{ .name = "extensions.refstorage", .value = "files" } }}, .{}));
     const after = try tmp.dir.readFileAlloc(io, ".git/config", gpa, .limited(4096));
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/config.lock", .{}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, ".git/config.lock", .{}));
 }
 
 test "opening refuses a repository version that is not an integer" {
@@ -884,7 +885,7 @@ test "opening refuses a repository version that is not an integer" {
         opened.deinit(io);
         return error.TestUnexpectedResult;
     } else |err| {
-        try std.testing.expectEqual(error.NotAnInteger, err);
+        try expect.equal(error.NotAnInteger, err);
     }
 }
 
@@ -900,7 +901,7 @@ test "a refresh preserves a refused extension beyond sixty-four bytes" {
         var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
         defer repo.deinit(io);
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\n" ++ name ++ " = true\n" });
-        try std.testing.expectError(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     }
     try std.testing.expectEqualStrings(name, diagnostic.unsupported_setting);
 }
@@ -921,17 +922,17 @@ test "a signing write keeps only its own refused setting" {
         .name = "t",
         .message = "m",
     };
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("tag.gpgSign", diagnostic.unsupported_setting);
     _ = try repo.writeTag(io, fields, .{ .signing = .{ .sign = .never }, .diagnostic = &diagnostic });
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .signing = .{ .sign = .always }, .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .signing = .{ .sign = .always }, .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
     var invalid = fields;
     invalid.target = hash.Hasher.object(.sha256, "tree", "");
-    try std.testing.expectError(error.MixedHashKinds, repo.writeTag(io, invalid, .{ .signing = .{ .sign = .never }, .diagnostic = &diagnostic }));
+    try expect.failure(error.MixedHashKinds, repo.writeTag(io, invalid, .{ .signing = .{ .sign = .never }, .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
 
@@ -946,10 +947,10 @@ test "a refusal preserves the diagnostic allocator's resource failure" {
     var diagnostic = repo_mod.Diagnostic.init(failing.allocator());
     defer diagnostic.deinit();
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 9\n" });
-    try std.testing.expectError(error.OutOfMemory, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.OutOfMemory, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try std.testing.expectEqual(@as(c_int, 0), try repo.configuration().getInt(c_int, "core.repositoryformatversion", -1));
-    try std.testing.expectError(error.UnsupportedRepositoryVersion, repo.refreshConfig(io, .{}));
+    try expect.equal(@as(c_int, 0), try repo.configuration().getInt(c_int, "core.repositoryformatversion", -1));
+    try expect.failure(error.UnsupportedRepositoryVersion, repo.refreshConfig(io, .{}));
     try repo.editConfig(io, &.{.{ .name = "tag.gpgSign", .value = "true" }}, .{});
     const fields: object.Tag.Fields = .{
         .target = hash.Hasher.object(.sha1, "tree", ""),
@@ -957,8 +958,8 @@ test "a refusal preserves the diagnostic allocator's resource failure" {
         .name = "t",
         .message = "m",
     };
-    try std.testing.expectError(error.OutOfMemory, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = null }));
+    try expect.failure(error.OutOfMemory, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = null }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
 
@@ -978,13 +979,13 @@ test "a refresh changing the ref backend requires reopening and keeps the old st
         else
             "[core]\nrepositoryformatversion = 1\n[extensions]\nrefStorage = files\n[user]\nname = changed\n";
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = replacement });
-        try std.testing.expectError(error.RefStorageChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.RefStorageChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
         try std.testing.expectEqualStrings("extensions.refStorage", diagnostic.unsupported_setting);
-        try std.testing.expectEqual(format, repo.refStore().refFormat());
-        try std.testing.expectEqual(cache, repo.refStore().state.cache);
+        try expect.equal(format, repo.refStore().refFormat());
+        try expect.equal(cache, repo.refStore().state.cache);
         try std.testing.expect(repo.configuration().get("user.name") == null);
         // A refused refresh did not acknowledge the new file.
-        try std.testing.expectError(error.RefStorageChanged, repo.refreshConfig(io, .{}));
+        try expect.failure(error.RefStorageChanged, repo.refreshConfig(io, .{}));
         const restored = if (format == .files)
             "[core]\nrepositoryformatversion = 1\n[extensions]\nrefStorage = files\n[user]\nname = accepted\n"
         else
@@ -993,7 +994,7 @@ test "a refresh changing the ref backend requires reopening and keeps the old st
         try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
         try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
         try std.testing.expectEqualStrings("accepted", repo.configuration().get("user.name").?);
-        try std.testing.expectEqual(cache, repo.refStore().state.cache);
+        try expect.equal(cache, repo.refStore().state.cache);
     }
 }
 
@@ -1007,7 +1008,7 @@ test "a signing refusal names the tag setting that required it" {
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     try repo.editConfig(io, &.{.{ .name = "tag.forceSignAnnotated", .value = "true" }}, .{});
-    try std.testing.expectError(error.SigningRequiresPrograms, repo.writeTag(io, .{
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, .{
         .target = hash.Hasher.object(.sha1, "tree", ""),
         .target_type = .tree,
         .name = "t",
@@ -1029,20 +1030,20 @@ test "a refresh updates reftable write settings together with the configuration"
         "blockSize = 8192\nrestartInterval = 32\nindexObjects = false\ngeometricFactor = 4\nlockTimeout = 0\n" });
     try std.testing.expect(try repo.refreshConfig(io, .{}));
     const options = repo.refStore().reftableOptions();
-    try std.testing.expectEqual(@as(u32, 8192), options.write.block_size);
-    try std.testing.expectEqual(@as(u16, 32), options.write.restart_interval);
+    try expect.equal(@as(u32, 8192), options.write.block_size);
+    try expect.equal(@as(u16, 32), options.write.restart_interval);
     try std.testing.expect(!options.write.index_objects);
-    try std.testing.expectEqual(@as(u8, 4), options.geometric_factor);
-    try std.testing.expectEqual(fs_mod.OnContention.fail, options.lock);
-    try std.testing.expectEqual(cache, repo.refStore().state.cache);
+    try expect.equal(@as(u8, 4), options.geometric_factor);
+    try expect.equal(fs_mod.OnContention.fail, options.lock);
+    try expect.equal(cache, repo.refStore().state.cache);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = prefix ++ "blockSize = invalid\n" });
-    try std.testing.expectError(error.NotAnInteger, repo.refreshConfig(io, .{}));
+    try expect.failure(error.NotAnInteger, repo.refreshConfig(io, .{}));
     try std.testing.expectEqualDeep(options, repo.refStore().reftableOptions());
     try std.testing.expectEqualStrings("8192", repo.configuration().get("reftable.blocksize").?);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = prefix ++ "lockTimeout = 200\n" });
     try std.testing.expect(try repo.refreshConfig(io, .{}));
     try std.testing.expectEqualDeep(reftable_stack.Options{ .lock = .{ .wait = .fromMilliseconds(200) } }, repo.refStore().reftableOptions());
-    try std.testing.expectEqual(cache, repo.refStore().state.cache);
+    try expect.equal(cache, repo.refStore().state.cache);
 }
 
 test "a reftable HEAD read failure does not become a detached branch" {
@@ -1062,14 +1063,14 @@ test "a reftable HEAD read failure does not become a detached branch" {
         };
         inline for (cases) |case| {
             try repo.gitDirectory().writeFile(io, .{ .sub_path = "reftable/tables.list", .data = case[0] });
-            try std.testing.expectError(case[1], repo.refreshConfig(io, .{}));
+            try expect.failure(case[1], repo.refreshConfig(io, .{}));
             try std.testing.expectEqualStrings("main", repo.configuration().context.branch.?);
             if (repo_mod.Repository.open(gpa, io, tmp.dir, .{})) |opened| {
                 var unexpected = opened;
                 unexpected.deinit(io);
                 return error.TestExpectedError;
             } else |err| {
-                try std.testing.expectEqual(case[1], err);
+                try expect.equal(case[1], err);
             }
         }
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "reftable/tables.list", .data = before });
@@ -1091,14 +1092,14 @@ test "a malformed signing policy is refused before an unsigned object is written
         try repo.editConfig(io, &.{.{ .name = setting, .value = "maybe" }}, .{});
         const tree = hash.Hasher.object(.sha1, "tree", "");
         if (comptime std.mem.startsWith(u8, setting, "commit.")) {
-            try std.testing.expectError(error.NotABoolean, repo.writeCommit(io, .{
+            try expect.failure(error.NotABoolean, repo.writeCommit(io, .{
                 .tree = tree,
                 .author = fixture_who,
                 .committer = fixture_who,
                 .message = "m",
             }, .{ .diagnostic = &diagnostic }));
         } else {
-            try std.testing.expectError(error.NotABoolean, repo.writeTag(io, .{
+            try expect.failure(error.NotABoolean, repo.writeTag(io, .{
                 .target = tree,
                 .target_type = .tree,
                 .name = "t",
@@ -1149,8 +1150,8 @@ test "discovery closes its git directory when the worktree handle cannot be open
     var recorder: Recorder.Layer = .init(io, .{});
     // Clean up even while this test is proving an unfixed leak.
     defer if (recorder.state.opened) |dir| dir.close(io);
-    try std.testing.expectError(error.ProcessFdQuotaExceeded, repo_mod.Repository.open(std.testing.allocator, recorder.io(), tmp.dir, .{ .discover = false }));
-    try std.testing.expectEqual(@as(usize, 1), recorder.state.closed);
+    try expect.failure(error.ProcessFdQuotaExceeded, repo_mod.Repository.open(std.testing.allocator, recorder.io(), tmp.dir, .{ .discover = false }));
+    try expect.equal(@as(usize, 1), recorder.state.closed);
 }
 
 test "a commondir that cannot be opened is not replaced by the worktree directory" {
@@ -1186,7 +1187,7 @@ test "a commondir that cannot be opened is not replaced by the worktree director
             } else |err| {
                 // Through the `.git` file the git directory it names is
                 // what is broken.
-                try std.testing.expectEqual(if (dir.handle == linked.handle) error.BrokenGitFile else case[1], err);
+                try expect.equal(if (dir.handle == linked.handle) error.BrokenGitFile else case[1], err);
             }
         }
     }
@@ -1209,7 +1210,7 @@ test "a signer configuration refusal names its setting in caller-owned output" {
         .{ "gpg.minTrustLevel", "new-level", error.UnknownTrustLevel, "undefined" },
     }) |case| {
         try repo.editConfig(io, &.{.{ .name = case[0], .value = case[1] }}, .{});
-        try std.testing.expectError(case[2], repo.writeTag(io, .{
+        try expect.failure(case[2], repo.writeTag(io, .{
             .target = hash.Hasher.object(.sha1, "tree", ""),
             .target_type = .tree,
             .name = "t",
@@ -1232,7 +1233,7 @@ test "a malformed worktree configuration policy is refused instead of disabling 
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config.worktree", .data = "[user]\nname = worktree\n" });
     const shared = "[core]\nrepositoryformatversion = 1\n[extensions]\nworktreeConfig = ";
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = shared ++ "maybe\n" });
-    try std.testing.expectError(error.NotABoolean, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.NotABoolean, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.worktreeConfig", diagnostic.unsupported_setting);
     try std.testing.expect(repo.configuration().get("user.name") == null);
     if (repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic })) |opened| {
@@ -1240,7 +1241,7 @@ test "a malformed worktree configuration policy is refused instead of disabling 
         unexpected.deinit(io);
         return error.TestExpectedError;
     } else |err| {
-        try std.testing.expectEqual(error.NotABoolean, err);
+        try expect.equal(error.NotABoolean, err);
         try std.testing.expectEqualStrings("extensions.worktreeConfig", diagnostic.unsupported_setting);
     }
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = shared ++ "true\n" });
@@ -1261,26 +1262,26 @@ test "repository writes preserve signature and hash refusals" {
     // all crud: what git's strict ident refuses, where a newline inside a
     // name it only leaves out
     invalid.name = " ,;<\n> ";
-    try std.testing.expectError(error.InvalidSignature, repo.writeCommit(io, .{
+    try expect.failure(error.InvalidSignature, repo.writeCommit(io, .{
         .tree = tree,
         .author = invalid,
         .committer = fixture_who,
         .message = "m",
     }, .{}));
-    try std.testing.expectError(error.MixedHashKinds, repo.writeCommit(io, .{
+    try expect.failure(error.MixedHashKinds, repo.writeCommit(io, .{
         .tree = hash.Hasher.object(.sha256, "tree", ""),
         .author = fixture_who,
         .committer = fixture_who,
         .message = "m",
     }, .{}));
-    try std.testing.expectError(error.InvalidSignature, repo.writeTag(io, .{
+    try expect.failure(error.InvalidSignature, repo.writeTag(io, .{
         .target = tree,
         .target_type = .tree,
         .name = "t",
         .tagger = invalid,
         .message = "m",
     }, .{ .diagnostic = null }));
-    try std.testing.expectError(error.MixedHashKinds, repo.writeTag(io, .{
+    try expect.failure(error.MixedHashKinds, repo.writeTag(io, .{
         .target = hash.Hasher.object(.sha256, "tree", ""),
         .target_type = .tree,
         .name = "t",
@@ -1311,7 +1312,7 @@ test "required filter discovery refuses malformed required policy" {
     var r = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer r.deinit(io);
     try r.editConfig(io, &.{.{ .name = "filter.needed.required", .value = "maybe" }}, .{});
-    try std.testing.expectError(error.NotABoolean, Read.run(&r));
+    try expect.failure(error.NotABoolean, Read.run(&r));
 }
 
 test "object backend and repository configuration have opaque owners" {
@@ -1331,28 +1332,28 @@ test "repository configuration edits publish policy only after validating the wh
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     // The format is the repository's own file's to say: never memory's.
-    try std.testing.expectError(error.FormatEditInMemory, r.editConfig(io, &.{
+    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{
         .{ .name = "fixture.value", .value = "discard" },
         .{ .name = "extensions.objectformat", .value = "sha256" },
     }, .{ .diagnostic = &diagnostic }));
     try std.testing.expect(r.configuration().get("fixture.value") == null);
     try std.testing.expectEqualStrings("extensions.objectformat", diagnostic.unsupported_setting);
-    try std.testing.expectError(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "core.repositoryFormatVersion", .value = "1" }}, .{ .diagnostic = &diagnostic }));
-    try std.testing.expectError(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "extensions.worktreeconfig", .value = "true" }}, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "core.repositoryFormatVersion", .value = "1" }}, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "extensions.worktreeconfig", .value = "true" }}, .{ .diagnostic = &diagnostic }));
     try std.testing.expect(r.configuration().sources.worktree == null);
     // A write of the format is checked before it lands, and refused.
-    try std.testing.expectError(error.ObjectFormatChanged, r.writeConfig(io, .local, &.{
+    try expect.failure(error.ObjectFormatChanged, r.writeConfig(io, .local, &.{
         .{ .set = .{ .name = "fixture.value", .value = "discard" } },
         .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
         .{ .set = .{ .name = "extensions.objectformat", .value = "sha256" } },
     }, .{ .diagnostic = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.objectFormat", diagnostic.unsupported_setting);
-    try std.testing.expectError(error.RefStorageChanged, r.writeConfig(io, .local, &.{
+    try expect.failure(error.RefStorageChanged, r.writeConfig(io, .local, &.{
         .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
         .{ .set = .{ .name = "extensions.refstorage", .value = "reftable" } },
     }, .{ .diagnostic = &diagnostic }));
-    try std.testing.expectEqual(hash.Kind.sha1, r.objectDatabase().objectFormat());
-    try std.testing.expectEqual(refs_mod.Format.files, r.refStore().refFormat());
+    try expect.equal(hash.Kind.sha1, r.objectDatabase().objectFormat());
+    try expect.equal(refs_mod.Format.files, r.refStore().refFormat());
     var reopened = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
     defer reopened.deinit(io);
     try std.testing.expect(reopened.configuration().get("fixture.value") == null);
@@ -1375,11 +1376,11 @@ test "repository configuration edits keep their owners when allocation stops" {
                 .{ .name = "reftable.blocksize", .value = "8192" },
             }, .{}) catch |err| {
                 try std.testing.expectEqualStrings("before", r.configuration().get("fixture.kept").?);
-                try std.testing.expectEqual(@as(u32, 4096), r.refStore().reftableOptions().write.block_size);
+                try expect.equal(@as(u32, 4096), r.refStore().reftableOptions().write.block_size);
                 return err;
             };
             try std.testing.expectEqualStrings("yes", r.configuration().get("fixture.kept").?);
-            try std.testing.expectEqual(@as(usize, 8192), r.refStore().reftableOptions().write.block_size);
+            try expect.equal(@as(usize, 8192), r.refStore().reftableOptions().write.block_size);
             _ = r.writeConfig(io, .local, &.{.{ .set = .{ .name = "fixture.written", .value = "on disk" } }}, .{}) catch |err| {
                 try std.testing.expectEqualStrings("yes", r.configuration().get("fixture.kept").?);
                 return err;
@@ -1473,7 +1474,7 @@ test "the git directory of a working tree is found without opening the repositor
     }
     var plain = try git.dir.openDir(io, "plain", .{});
     defer plain.close(io);
-    try std.testing.expectError(error.NotARepository, repo_mod.Repository.gitDirOf(gpa, io, plain));
+    try expect.failure(error.NotARepository, repo_mod.Repository.gitDirOf(gpa, io, plain));
 }
 
 /// What `git init` decided about the file system, read from what it wrote,
@@ -1573,7 +1574,7 @@ fn compareInit(gpa: std.mem.Allocator, io: Io, scratch: *testgit.Repo, template:
         if (!Io.File.Permissions.has_executable_bit) continue;
         const a = (try theirs_dir.statFile(io, path, .{ .follow_symlinks = false })).permissions;
         const b = (try ours_dir.statFile(io, path, .{ .follow_symlinks = false })).permissions;
-        std.testing.expectEqual(a, b) catch |err| {
+        expect.equal(a, b) catch |err| {
             std.debug.print("{s}: {s} has other permissions\n", .{ template, path });
             return err;
         };
@@ -1645,7 +1646,7 @@ test "init.templateDir names the template git init copies" {
         defer c.deinit();
         const got = try repo_mod.templateDir(gpa, std.testing.io, tmp.dir, &c);
         defer if (got) |g| gpa.free(g);
-        if (case[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expectEqual(@as(?[]u8, null), got);
+        if (case[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try expect.equal(@as(?[]u8, null), got);
     }
 }
 
@@ -1677,7 +1678,7 @@ test "a detached HEAD opens with no branch for onbranch:, and a HEAD that names 
     var said = try git.capture(io, &.{ "rev-parse", "--git-dir" });
     defer said.deinit(gpa);
     try std.testing.expect(said.code != 0);
-    try std.testing.expectError(error.NotARepository, repo_mod.Repository.open(gpa, io, git.dir, .{ .discover = false }));
+    try expect.failure(error.NotARepository, repo_mod.Repository.open(gpa, io, git.dir, .{ .discover = false }));
 }
 
 test "an index writer holds index.lock from its read to its write: git and relic wait their turn and no change is lost" {
@@ -1694,7 +1695,7 @@ test "an index writer holds index.lock from its read to its write: git and relic
         _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{});
         // While relic holds the index, a second writer is refused, relic
         // or git, and changes nothing.
-        try std.testing.expectError(error.LockHeld, repo.lockIndex(io));
+        try expect.failure(error.LockHeld, repo.lockIndex(io));
         try git.writeFile(io, "b.txt", "b\n");
         var refused = try git.capture(io, &.{ "add", "b.txt" });
         defer refused.deinit(gpa);
@@ -1713,7 +1714,7 @@ test "an index writer holds index.lock from its read to its write: git and relic
     }
     // A lock git holds refuses relic in turn.
     try git.writeFile(io, ".git/index.lock", "");
-    try std.testing.expectError(error.LockHeld, repo.lockIndex(io));
+    try expect.failure(error.LockHeld, repo.lockIndex(io));
 }
 
 test "a linked worktree's split index is read with the shared index beside it, in its own git directory" {
@@ -1777,7 +1778,7 @@ test "a directory is taken for a git directory exactly where git's rev-parse tak
         var said = try r.capture(io, &.{ "-C", layout.name, "rev-parse", "--git-dir" });
         defer said.deinit(gpa);
         const git_takes_it = said.code == 0;
-        try std.testing.expectEqual(git_takes_it, try discover_directory.isGitDirectory(io, git_dir));
+        try expect.equal(git_takes_it, try discover_directory.isGitDirectory(io, git_dir));
     }
 }
 
@@ -1907,7 +1908,7 @@ test "refs migrate moves the refs and their logs into the other format as git's 
         {
             var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
             defer repo.deinit(io);
-            try std.testing.expectError(error.SameRefFormat, migrate_refs(gpa, io, &repo, .{ .format = if (from == .files) .files else .reftable }));
+            try expect.failure(error.SameRefFormat, migrate_refs(gpa, io, &repo, .{ .format = if (from == .files) .files else .reftable }));
             _ = try migrate_refs(gpa, io, &repo, .{ .format = to });
         }
         const expected = try migrationState(&theirs);
@@ -1922,7 +1923,7 @@ test "refs migrate moves the refs and their logs into the other format as git's 
         // relic reads what it wrote.
         var reopened = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer reopened.deinit(io);
-        try std.testing.expectEqual(to, reopened.refStore().refFormat());
+        try expect.equal(to, reopened.refStore().refFormat());
     }
 }
 
@@ -2016,11 +2017,11 @@ test "the index is written in the version, trailer and offset extensions git's s
         const theirs = &read[0];
         const ours = &read[1];
         errdefer std.debug.print("index case {d}\n", .{n});
-        try std.testing.expectEqual(theirs.version, ours.version);
-        try std.testing.expectEqual(theirs.hash_was_skipped, ours.hash_was_skipped);
-        try std.testing.expectEqual(theirs.had_end_of_index_entries, ours.had_end_of_index_entries);
-        try std.testing.expectEqual(theirs.entry_offset_blocks, ours.entry_offset_blocks);
-        try std.testing.expectEqual(theirs.entries.items.len, ours.entries.items.len);
+        try expect.equal(theirs.version, ours.version);
+        try expect.equal(theirs.hash_was_skipped, ours.hash_was_skipped);
+        try expect.equal(theirs.had_end_of_index_entries, ours.had_end_of_index_entries);
+        try expect.equal(theirs.entry_offset_blocks, ours.entry_offset_blocks);
+        try expect.equal(theirs.entries.items.len, ours.entries.items.len);
     }
 }
 
@@ -2123,8 +2124,8 @@ test "init takes its branch, object format and ref format from the user's config
             repo.deinit(io);
         } else |err| {
             errdefer std.debug.print("init case {d}: relic {t}\n", .{ n, err });
-            try std.testing.expectError(error.GitFailed, git_init);
-            try std.testing.expectEqual(error.InvalidBranchName, err);
+            try expect.failure(error.GitFailed, git_init);
+            try expect.equal(error.InvalidBranchName, err);
             continue;
         }
         _ = git_init catch |err| {
@@ -2170,7 +2171,7 @@ test "core.lockfilePid: a lock relic holds names relic to git, as git's own do" 
         try std.testing.expect(ran.code != 0);
         var want: [64]u8 = undefined;
         const named = try std.mem.print(&want, "held by process {d}", .{fs_mod.currentPid()});
-        try std.testing.expectEqual(on, std.mem.find(u8, ran.stderr, named) != null);
+        try expect.equal(on, std.mem.find(u8, ran.stderr, named) != null);
     }
 }
 
@@ -2205,7 +2206,7 @@ test "core.filesRefLockTimeout: how long a loose ref's lock is waited for, as gi
         defer tx.deinit(io);
         try tx.update("refs/heads/held", .{ .direct = oid }, .any);
         const started = std.Io.Clock.awake.now(io);
-        try std.testing.expectError(error.LockHeld, tx.commit(io, null));
+        try expect.failure(error.LockHeld, tx.commit(io, null));
         const waited = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         std.testing.expect(waited >= case.at_least_ms and waited <= case.at_most_ms) catch |err| {
             std.debug.print("filesRefLockTimeout {?s}: waited {d} ms\n", .{ case.setting, waited });
@@ -2237,7 +2238,7 @@ test "core.configLockTimeout: how long a configuration file's lock is waited for
         // Held by another writer, which never lets go.
         try repo.writeFile(io, ".git/config.lock", "");
         const started = std.Io.Clock.awake.now(io);
-        try std.testing.expectError(error.LockHeld, native.writeConfig(io, .local, &.{.{ .set = .{ .name = "fixture.held", .value = "yes" } }}, .{}));
+        try expect.failure(error.LockHeld, native.writeConfig(io, .local, &.{.{ .set = .{ .name = "fixture.held", .value = "yes" } }}, .{}));
         const waited = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
         std.testing.expect(waited >= case.at_least_ms and waited <= case.at_most_ms) catch |err| {
             std.debug.print("configLockTimeout {?s}: waited {d} ms\n", .{ case.setting, waited });
@@ -2264,7 +2265,7 @@ test "core.hideDotFiles and core.unsetenvvars, read on Windows as git for Window
         var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .config_overrides = overrides.items });
         defer repo.deinit(io);
         const found = (try fs_mod.permissionsAt(io, tmp.dir, ".git")).?;
-        try std.testing.expectEqual(case.hidden, @as(u32, @backingInt(found.permissions)) & 0x2 != 0);
+        try expect.equal(case.hidden, @as(u32, @backingInt(found.permissions)) & 0x2 != 0);
     }
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2273,7 +2274,7 @@ test "core.hideDotFiles and core.unsetenvvars, read on Windows as git for Window
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     const with = repo.programsWith(.{ .environ = &env });
-    try std.testing.expectEqual(@as(usize, 1), with.unset.len);
+    try expect.equal(@as(usize, 1), with.unset.len);
     try std.testing.expectEqualStrings("PERL5LIB", with.unset[0]);
 }
 
@@ -2309,7 +2310,7 @@ test "core.preferSymlinkRefs: a symbolic ref written as a link, and one git link
         var buf: [256]u8 = undefined;
         const len = try repo.dir.readLink(io, ".git/HEAD", &buf);
         linked[side] = try gpa.dupe(u8, buf[0..len]);
-        try std.testing.expectError(error.FileNotFound, repo.dir.access(io, ".git/HEAD.lock", .{}));
+        try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/HEAD.lock", .{}));
         const status = try repo.run(io, &.{ "symbolic-ref", "HEAD" });
         defer gpa.free(status);
         try std.testing.expectEqualStrings("refs/heads/other\n", status);
@@ -2340,7 +2341,7 @@ test "core.createObject: what relic writes under either mode git reads, and a mo
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try repo.exec(io, &.{ "config", "core.createObject", "copy" });
-    try std.testing.expectError(error.MalformedValue, repo_mod.Repository.open(gpa, io, repo.dir, .{}));
+    try expect.failure(error.MalformedValue, repo_mod.Repository.open(gpa, io, repo.dir, .{}));
 }
 
 test "a cancel that lands in finding a repository is returned, never taken for no repository there" {

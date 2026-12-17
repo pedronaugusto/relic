@@ -3,6 +3,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testgit = @import("git.zig");
 const hash = @import("../hash/hash.zig");
@@ -57,13 +58,13 @@ test "every object of a packed repository reads back, both delta kinds" {
         const expected_size = try std.fmt.parseInt(u64, size_text, 10);
 
         const header = try db.readHeader(io, oid);
-        try std.testing.expectEqual(expected_type, header.type);
-        try std.testing.expectEqual(expected_size, header.size);
+        try expect.equal(expected_type, header.type);
+        try expect.equal(expected_size, header.size);
 
         const found = try db.read(io, oid);
         defer gpa.free(found.bytes);
-        try std.testing.expectEqual(expected_type, found.type);
-        try std.testing.expectEqual(expected_size, found.bytes.len);
+        try expect.equal(expected_type, found.type);
+        try expect.equal(expected_size, found.bytes.len);
         const rehashed = hash.Hasher.object(.sha1, found.type.name(), found.bytes);
         try std.testing.expect(rehashed.eql(oid));
         count += 1;
@@ -163,7 +164,7 @@ test "a sha256 repository reads end to end" {
         const expected_type = try object.Type.parse(fields.next().?);
         const found = try db.read(io, oid);
         defer gpa.free(found.bytes);
-        try std.testing.expectEqual(expected_type, found.type);
+        try expect.equal(expected_type, found.type);
         try std.testing.expect(hash.Hasher.object(.sha256, found.type.name(), found.bytes).eql(oid));
         seen += 1;
     }
@@ -247,7 +248,7 @@ fn expectIndexRoundTrip(
 
     const written = try index.toBytes(.{ .version = version, .skip_hash = skip_hash });
     defer gpa.free(written);
-    try std.testing.expectEqualSlices(u8, original, written);
+    try expect.equalSlices(u8, original, written);
 }
 
 test "an index git wrote with the offset caches is written back byte for byte" {
@@ -273,7 +274,7 @@ test "an index git wrote with the offset caches is written back byte for byte" {
         var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
         defer index.deinit();
         try std.testing.expect(index.had_end_of_index_entries);
-        try std.testing.expectEqual(@as(u32, 4), index.entry_offset_blocks);
+        try expect.equal(@as(u32, 4), index.entry_offset_blocks);
     }
     try expectIndexRoundTrip(gpa, io, &repo, .sha1, .auto, false);
 
@@ -287,7 +288,7 @@ test "an index git wrote with the offset caches is written back byte for byte" {
         defer index.deinit();
         try std.testing.expect(index.cache_tree != null);
         try std.testing.expect(index.had_end_of_index_entries);
-        try std.testing.expectEqual(@as(u32, 4), index.entry_offset_blocks);
+        try expect.equal(@as(u32, 4), index.entry_offset_blocks);
     }
     try expectIndexRoundTrip(gpa, io, &repo, .sha1, .auto, false);
 
@@ -325,7 +326,7 @@ test "a version 2 index git wrote is written back byte for byte" {
     try std.testing.expect(index.cache_tree != null);
     const root = index.cache_tree.?.get("").?;
     try std.testing.expect(root.isValid());
-    try std.testing.expectEqual(@as(i64, 13), root.entry_count);
+    try expect.equal(@as(i64, 13), root.entry_count);
 
     // And the cache tree's root is the tree git wrote.
     const tree_text = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
@@ -350,7 +351,7 @@ test "a version 3 index git wrote is written back byte for byte" {
     defer git_dir.close(io);
     var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
     defer index.deinit();
-    try std.testing.expectEqual(@as(u32, 3), index.version);
+    try expect.equal(@as(u32, 3), index.version);
     try std.testing.expect(index.find("b.txt").?.skip_worktree);
 }
 
@@ -373,7 +374,7 @@ test "a version 4 index git wrote is written back byte for byte" {
     defer git_dir.close(io);
     var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
     defer index.deinit();
-    try std.testing.expectEqual(@as(u32, 4), index.version);
+    try expect.equal(@as(u32, 4), index.version);
     try expectIndexRoundTrip(gpa, io, &repo, .sha1, .v4, false);
 
     // Every path git lists is a path this read, in the same order.
@@ -386,7 +387,7 @@ test "a version 4 index git wrote is written back byte for byte" {
         try std.testing.expectEqualStrings(path, index.entries.items[i].path);
         i += 1;
     }
-    try std.testing.expectEqual(i, index.entries.items.len);
+    try expect.equal(i, index.entries.items.len);
 }
 
 test "an index written with index.skipHash round trips" {
@@ -454,8 +455,8 @@ test "a split index is read whole and loses no entry" {
         try std.testing.expectEqualStrings(oid_text, entry.oid.hex(&hex));
         seen += 1;
     }
-    try std.testing.expectEqual(seen, index.entries.items.len);
-    try std.testing.expectEqual(@as(usize, 2), seen);
+    try expect.equal(seen, index.entries.items.len);
+    try expect.equal(@as(usize, 2), seen);
 
     // Written back as one complete index, which git reads as the same set.
     var write_dir = try repo.gitDir(io);
@@ -635,8 +636,8 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
     defer patterns.deinit();
 
     const out = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &patterns }, .{});
-    try std.testing.expectEqual(@as(u32, 1), out.skipped);
-    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, "docs/page.md", .{}));
+    try expect.equal(@as(u32, 1), out.skipped);
+    try expect.failure(error.FileNotFound, repo.dir.access(io, "docs/page.md", .{}));
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("main\n", try repo.dir.readFile(io, "src/main.zig", &buf));
     try std.testing.expect(index.find("docs/page.md").?.skip_worktree);
@@ -654,7 +655,7 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
     var wider = (try sparse_mod.Patterns.load(gpa, io, git_dir, .{ .case_fold = false })).?;
     defer wider.deinit();
     const back = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &wider }, .{});
-    try std.testing.expectEqual(@as(u32, 1), back.restored);
+    try expect.equal(@as(u32, 1), back.restored);
     try std.testing.expectEqualStrings("docs\n", try repo.dir.readFile(io, "docs/page.md", &buf));
     try std.testing.expect(!index.find("docs/page.md").?.skip_worktree);
 }
@@ -719,12 +720,12 @@ test "the commit-graph and the multi-pack index read what git wrote" {
         defer gpa.free(found.bytes);
         var commit = try object.Commit.parse(gpa, .sha1, found.bytes);
         defer commit.deinit();
-        try std.testing.expectEqual(commit.parents.len, from_graph.len);
+        try expect.equal(commit.parents.len, from_graph.len);
         for (commit.parents, from_graph) |a, b| try std.testing.expect(a.eql(b));
 
         const entry = (try graph.commitAt(position));
         try std.testing.expect(entry.tree.eql(commit.tree));
-        try std.testing.expectEqual(commit.committer.when_secs, entry.time);
+        try expect.equal(commit.committer.when_secs, entry.time);
         count += 1;
     }
     try std.testing.expect(count >= 12);
@@ -847,9 +848,9 @@ test "a conflicting three-way merge leaves stages 1, 2 and 3" {
     defer result.deinit();
 
     try std.testing.expect(!result.isClean());
-    try std.testing.expectEqual(@as(usize, 1), result.conflicts.len);
+    try expect.equal(@as(usize, 1), result.conflicts.len);
     try std.testing.expectEqualStrings("both.txt", result.conflicts[0].path);
-    try std.testing.expectEqual(merge_mod.Conflict.Kind.both_modified, result.conflicts[0].kind);
+    try expect.equal(merge_mod.Conflict.Kind.both_modified, result.conflicts[0].kind);
 
     // The index carries the three sides, exactly where git puts them.
     try std.testing.expect(result.index.find("both.txt") == null);
@@ -864,13 +865,13 @@ test "a conflicting three-way merge leaves stages 1, 2 and 3" {
         };
         try std.testing.expectEqualStrings(expected, found.bytes);
     }
-    try std.testing.expectError(error.MergeConflict, merge_mod.tree(io, &db, &result));
+    try expect.failure(error.MergeConflict, merge_mod.tree(io, &db, &result));
 
     // And git writes an index with the same three stages, which this reads
     // back to the same entries.
     try repo.exec(io, &.{ "checkout", "-q", ours_text });
     repo.report_failures = false;
-    try std.testing.expectError(error.GitFailed, repo.run(io, &.{ "merge", "--no-edit", theirs_text }));
+    try expect.failure(error.GitFailed, repo.run(io, &.{ "merge", "--no-edit", theirs_text }));
     repo.report_failures = true;
     var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
     defer index.deinit();
@@ -928,8 +929,8 @@ test "a tree merge resolves independent text edits when asked" {
     const entry = result.index.find("both.txt").?;
     const found = try db.read(io, entry.oid);
     defer gpa.free(found.bytes);
-    try std.testing.expectEqual(object.Type.blob, found.type);
-    try std.testing.expectEqualSlices(u8, expected, found.bytes);
+    try expect.equal(object.Type.blob, found.type);
+    try expect.equalSlices(u8, expected, found.bytes);
 }
 
 test "a worktree that moved is repaired and git follows it" {
@@ -961,7 +962,7 @@ test "a worktree that moved is repaired and git follows it" {
     defer parent.close(io);
     try worktrees_mod.move(gpa, io, repo.commonDirectory(), .{ .name = "moving", .new_parent = .of(parent), .new_name = "after" });
 
-    try std.testing.expectError(error.FileNotFound, git.dir.access(io, "trees/before", .{}));
+    try expect.failure(error.FileNotFound, git.dir.access(io, "trees/before", .{}));
     var moved = try git.dir.openDir(io, "trees/after", .{ .iterate = true });
     defer moved.close(io);
 
@@ -1031,8 +1032,8 @@ test "a walk with the commit-graph answers what a walk without it answers" {
     while (try plain.next(io)) |a| {
         const b = (try accelerated.next(io)).?;
         try std.testing.expectEqualStrings(a.oid.hex(&hex), b.oid.hex(&other_hex));
-        try std.testing.expectEqual(a.time, b.time);
-        try std.testing.expectEqual(a.parents.len, b.parents.len);
+        try expect.equal(a.time, b.time);
+        try expect.equal(a.parents.len, b.parents.len);
     }
     try std.testing.expect((try accelerated.next(io)) == null);
 
@@ -1045,7 +1046,7 @@ test "a walk with the commit-graph answers what a walk without it answers" {
         if (line.len != 0) expected += 1;
     }
     plain.reset();
-    try std.testing.expectEqual(expected, try plain.count(io));
+    try expect.equal(expected, try plain.count(io));
 }
 
 test "with the collision check on, nothing git wrote is flagged" {
@@ -1201,14 +1202,14 @@ test "a repository with a multi-pack index looks objects up through it" {
         const before = db.stats.midx_hits;
         const found = try db.read(io, oid);
         defer gpa.free(found.bytes);
-        try std.testing.expectEqual(expected_type, found.type);
-        try std.testing.expectEqual(expected_size, found.bytes.len);
+        try expect.equal(expected_type, found.type);
+        try expect.equal(expected_size, found.bytes.len);
         try std.testing.expect(hash.Hasher.object(.sha1, found.type.name(), found.bytes).eql(oid));
         if (db.stats.midx_hits != before) packed_objects += 1;
 
         // The header and the existence check go the same way.
         const header = try db.readHeader(io, oid);
-        try std.testing.expectEqual(expected_type, header.type);
+        try expect.equal(expected_type, header.type);
         try std.testing.expect(try db.exists(io, oid));
     }
 
@@ -1231,7 +1232,7 @@ test "a repository with a multi-pack index looks objects up through it" {
 
     var plain = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer plain.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), plain.multiPackIndexCount());
+    try expect.equal(@as(usize, 0), plain.multiPackIndexCount());
 
     lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |line| {
@@ -1242,7 +1243,7 @@ test "a repository with a multi-pack index looks objects up through it" {
         defer gpa.free(found.bytes);
         try std.testing.expect(hash.Hasher.object(.sha1, found.type.name(), found.bytes).eql(oid));
     }
-    try std.testing.expectEqual(@as(u64, 0), plain.stats.midx_hits);
+    try expect.equal(@as(u64, 0), plain.stats.midx_hits);
 }
 
 test "a pack this wrote is a pack git verifies, object for object" {
@@ -1288,7 +1289,7 @@ test "a pack this wrote is a pack git verifies, object for object" {
         _ = try w.add(oid.*, found.type, found.bytes);
     }
     const report = try w.finish(io);
-    try std.testing.expectEqual(@as(u32, @intCast(names.count())), report.objects);
+    try expect.equal(@as(u32, @intCast(names.count())), report.objects);
 
     var hex: [hash.max_hex_len]u8 = undefined;
     const text = report.name.hex(&hex);
@@ -1313,7 +1314,7 @@ test "a pack this wrote is a pack git verifies, object for object" {
         defer gpa.free(shown);
         const found = try db.read(io, oid.*);
         defer gpa.free(found.bytes);
-        try std.testing.expectEqual(found.bytes.len, try std.fmt.parseInt(usize, shown, 10));
+        try expect.equal(found.bytes.len, try std.fmt.parseInt(usize, shown, 10));
     }
 
     // And with the loose objects taken away, the pack is the only copy and
@@ -1342,7 +1343,7 @@ test "a pack this wrote is a pack git verifies, object for object" {
     try repo.exec(io, &.{ "fsck", "--no-progress", "--no-dangling" });
     const head_tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(head_tree);
-    try std.testing.expectEqual(@as(usize, 40), head_tree.len);
+    try expect.equal(@as(usize, 40), head_tree.len);
 }
 
 test "a deltified pack is read back by git and by this, object for object" {
@@ -1388,7 +1389,7 @@ test "a deltified pack is read back by git and by this, object for object" {
     defer pack_dir.close(io);
 
     const report = try db.writePack(io, pack_dir, entries.items, .{});
-    try std.testing.expectEqual(@as(u32, @intCast(entries.items.len)), report.objects);
+    try expect.equal(@as(u32, @intCast(entries.items.len)), report.objects);
     // The blobs here are each other's neighbours a line apart, so the window
     // must find something.
     try std.testing.expect(report.deltas > 0);
@@ -1397,9 +1398,9 @@ test "a deltified pack is read back by git and by this, object for object" {
     // consumed in the same order and therefore produce the same bytes.
     const parallel = try db.writePack(io, pack_dir, entries.items, .{ .threads = 4 });
     try std.testing.expect(parallel.name.eql(report.name));
-    try std.testing.expectEqual(report.pack_bytes, parallel.pack_bytes);
-    try std.testing.expectEqual(report.index_bytes, parallel.index_bytes);
-    try std.testing.expectEqual(report.deltas, parallel.deltas);
+    try expect.equal(report.pack_bytes, parallel.pack_bytes);
+    try expect.equal(report.index_bytes, parallel.index_bytes);
+    try expect.equal(report.deltas, parallel.deltas);
 
     // Retaining loose bodies changes only how many times they are opened and
     // inflated, never the bytes selected for the pack.
@@ -1425,7 +1426,7 @@ test "a deltified pack is read back by git and by this, object for object" {
         var p = try pack.Pack.open(gpa, io, pack_dir, .{ .base = base, .kind = .sha1 }, .{});
         defer p.deinit(io);
         const checked = try p.verify(io, .{});
-        try std.testing.expectEqual(report.objects, checked.objects);
+        try expect.equal(report.objects, checked.objects);
     }
 
     // A pack written with reference deltas holds the same objects.
@@ -1438,12 +1439,12 @@ test "a deltified pack is read back by git and by this, object for object" {
         var p = try pack.Pack.open(gpa, io, pack_dir, .{ .base = ref_base, .kind = .sha1 }, .{});
         defer p.deinit(io);
         const checked = try p.verify(io, .{});
-        try std.testing.expectEqual(ref_report.objects, checked.objects);
+        try expect.equal(ref_report.objects, checked.objects);
     }
 
     // A pack written with no deltas at all holds them too, and is larger.
     const whole = try db.writePack(io, pack_dir, entries.items, .{ .delta = .none });
-    try std.testing.expectEqual(@as(u32, 0), whole.deltas);
+    try expect.equal(@as(u32, 0), whole.deltas);
     try std.testing.expect(whole.pack_bytes > report.pack_bytes);
 
     // Every object still reads back through git, from whichever copy it
@@ -1505,7 +1506,7 @@ test "reachability from the tips is the object set git lists" {
     }
     // `rev-list --objects` does not list the tag object itself, so it is the
     // one name this has and that does not.
-    try std.testing.expectEqual(theirs.count(), mine.count());
+    try expect.equal(theirs.count(), mine.count());
     var it = theirs.keyIterator();
     while (it.next()) |oid| try std.testing.expect(mine.contains(oid.*));
     // The tag object itself, which `rev-list --objects --all` also lists.
@@ -1535,7 +1536,7 @@ test "reachability from the tips is the object set git lists" {
 
     var incremental = try packed_db.collectReachable(io, &tips, .{ .exclude_packs = pack_names.items });
     defer incremental.deinit();
-    try std.testing.expectEqual(@as(usize, 0), incremental.entries.len);
+    try expect.equal(@as(usize, 0), incremental.entries.len);
 }
 
 test "loose objects move into a pack and the pack is the only copy" {
@@ -1568,27 +1569,27 @@ test "loose objects move into a pack and the pack is the only copy" {
 
     const report = try db.packLoose(io, .{});
     try std.testing.expect(report.written != null);
-    try std.testing.expectEqual(before.count(), report.written.?.objects);
-    try std.testing.expectEqual(@as(u32, @intCast(before.count())), report.loose_removed);
+    try expect.equal(before.count(), report.written.?.objects);
+    try expect.equal(@as(u32, @intCast(before.count())), report.loose_removed);
 
     // Nothing is loose any more, and every name still reads -- through the
     // same database, which had the loose files taken from under it.
     var after = try db.listObjects(io);
     defer after.deinit(gpa);
-    try std.testing.expectEqual(before.count(), after.count());
+    try expect.equal(before.count(), after.count());
     var it = before.keyIterator();
     while (it.next()) |oid| {
         try std.testing.expect(after.contains(oid.*));
         const found = try db.read(io, oid.*);
         gpa.free(found.bytes);
     }
-    try std.testing.expectEqual(@as(usize, 1), db.packCount());
+    try expect.equal(@as(usize, 1), db.packCount());
 
     // git agrees the repository is whole.
     try repo.exec(io, &.{ "fsck", "--no-progress", "--no-dangling" });
     const shown = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(shown);
-    try std.testing.expectEqual(@as(usize, 40), shown.len);
+    try expect.equal(@as(usize, 40), shown.len);
 
     // A second call has nothing to do.
     const again = try db.packLoose(io, .{});
@@ -1600,8 +1601,8 @@ test "loose objects move into a pack and the pack is the only copy" {
     const same = try db.repack(io, .{ .remove_packs = true });
     try std.testing.expect(same.written != null);
     try std.testing.expect(same.written.?.name.eql(report.written.?.name));
-    try std.testing.expectEqual(@as(u32, 0), same.packs_removed);
-    try std.testing.expectEqual(@as(usize, 1), db.packCount());
+    try expect.equal(@as(u32, 0), same.packs_removed);
+    try expect.equal(@as(usize, 1), db.packCount());
 
     // A repack that writes different bytes is a different pack, and that one
     // does replace the pack it was built from.
@@ -1610,13 +1611,13 @@ test "loose objects move into a pack and the pack is the only copy" {
         .pack = .{ .delta = .none },
     });
     try std.testing.expect(repacked.written != null);
-    try std.testing.expectEqual(before.count(), repacked.written.?.objects);
-    try std.testing.expectEqual(@as(u32, 1), repacked.packs_removed);
-    try std.testing.expectEqual(@as(usize, 1), db.packCount());
+    try expect.equal(before.count(), repacked.written.?.objects);
+    try expect.equal(@as(u32, 1), repacked.packs_removed);
+    try expect.equal(@as(usize, 1), db.packCount());
 
     var final = try db.listObjects(io);
     defer final.deinit(gpa);
-    try std.testing.expectEqual(before.count(), final.count());
+    try expect.equal(before.count(), final.count());
     var check = before.keyIterator();
     while (check.next()) |oid| {
         try std.testing.expect(final.contains(oid.*));
@@ -1662,13 +1663,13 @@ test "a staging pass that writes a pack stages what one that writes loose object
             .rules = wt_rules,
             .new_blobs = where,
         });
-        try std.testing.expectEqual(@as(u32, 42), outcome.added);
+        try expect.equal(@as(u32, 42), outcome.added);
         if (where == .pack) {
             try std.testing.expect(outcome.pack != null);
             // Forty-one distinct blobs: the two identical files are one
             // object, and a pack cannot hold a name twice.
-            try std.testing.expectEqual(@as(u32, 41), outcome.pack.?.objects);
-            try std.testing.expectEqual(@as(usize, 1), repo.objectDatabase().packCount());
+            try expect.equal(@as(u32, 41), outcome.pack.?.objects);
+            try expect.equal(@as(usize, 1), repo.objectDatabase().packCount());
         } else {
             try std.testing.expect(outcome.pack == null);
         }

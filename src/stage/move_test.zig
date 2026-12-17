@@ -4,6 +4,7 @@
 //! and whether it refused.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const move_mod = @import("move.zig");
@@ -46,7 +47,7 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
         defer outcome.deinit();
         break :blk outcome.refused();
     };
-    std.testing.expectEqual(ran.code != 0, refused) catch |err| {
+    expect.equal(ran.code != 0, refused) catch |err| {
         std.debug.print("mv case {d}: git exited {d}: {s}\n", .{ n, ran.code, ran.stderr });
         return err;
     };
@@ -148,7 +149,7 @@ test "mv takes a submodule's .gitmodules path and .git file along as git's does"
     defer ours.deinit();
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    try std.testing.expectError(error.GitmodulesNotStaged, move_mod.move(gpa, io, &native, .{ .sources = &.{"other"}, .destination = "elsewhere" }));
+    try expect.failure(error.GitmodulesNotStaged, move_mod.move(gpa, io, &native, .{ .sources = &.{"other"}, .destination = "elsewhere" }));
     theirs.report_failures = false;
     var ran = try theirs.capture(io, &.{ "mv", "other", "elsewhere" });
     defer ran.deinit(gpa);

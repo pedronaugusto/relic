@@ -3,6 +3,7 @@
 //! a symbolic link's target are read here and nowhere else in the layer; what takes the bytes
 //! these hand back parses them as the input they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 
 const Io = std.Io;
@@ -45,5 +46,5 @@ test "a read past its limit fails, and one within it is the file's bytes" {
     const bytes = try file(io, tmp.dir, "COMMIT_EDITMSG", gpa, .message);
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("subject\n", bytes);
-    try std.testing.expectError(error.FileNotFound, file(io, tmp.dir, "missing", gpa, .note));
+    try expect.failure(error.FileNotFound, file(io, tmp.dir, "missing", gpa, .note));
 }

@@ -6,6 +6,7 @@
 
 const config_mod = @import("../config/config.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -303,7 +304,7 @@ test "relic clones and fetches over file:// through its own upload-pack, and ign
     defer warnings.deinit();
     var repo = try clone_mod.clone(gpa, io, bare, tmp.dir, .{ .means = testnet.means(null), .who = test_who, .depth = 1, .warnings = &warnings });
     repo.deinit(io);
-    try testing.expectEqual(@as(usize, 1), warnings.items.items.len);
+    try expect.equal(@as(usize, 1), warnings.items.items.len);
     const text = try warnings.items.items[0].message(warnings.arena.allocator());
     try testing.expectEqualStrings("--depth is ignored in local clones; use file:// instead.", text);
     const shallow = try git(gpa, io, tmp.dir, &env, &.{ "rev-parse", "--is-shallow-repository" });
@@ -408,7 +409,7 @@ test "git 2.56, relic's upload-pack answers bundle-uri as git's under uploadpack
     // Neither setting without a value is sent; each is said, as git's
     // upload-pack says it on its standard error.
     try testing.expect(std.mem.find(u8, theirs, "bare") == null and std.mem.find(u8, theirs, "empty") == null);
-    try testing.expectEqual(@as(usize, 2), said.items.items.len);
+    try expect.equal(@as(usize, 2), said.items.items.len);
     try testing.expectEqualStrings("config 'bundle.bare' has no value", said.items.items[0].bundle_uri);
     try testing.expectEqualStrings("config 'bundle.One.B.empty' has no value", said.items.items[1].bundle_uri);
 
@@ -466,7 +467,7 @@ test "uploadpack.allowRefInWant and uploadpackfilter.* are held to as git's uplo
             outcomes[i] = testremote.gitInputEnv(gpa, io, tmp.dir, &env, args.items, "", false) catch null;
         }
         defer for (outcomes) |o| if (o) |text| gpa.free(text);
-        try testing.expectEqual(outcomes[0] == null, outcomes[1] == null);
+        try expect.equal(outcomes[0] == null, outcomes[1] == null);
         if (outcomes[0] == null) continue;
         var a = try tmp.dir.openDir(io, "by-git", .{});
         defer a.close(io);
@@ -680,7 +681,7 @@ test "git 2.56, uploadpack.packObjectsHook makes the pack as git's upload-pack h
         defer b.close(io);
         try expectSame(gpa, io, &env, a, b);
     };
-    try testing.expectError(error.FileNotFound, root.dir.access(io, "evil-ran", .{}));
+    try expect.failure(error.FileNotFound, root.dir.access(io, "evil-ran", .{}));
 
     // A hook slow to start: the client hears keepalives meanwhile.
     try env.put("SLOW_HOOK", "1");

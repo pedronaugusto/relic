@@ -9,6 +9,7 @@
 //! the other started.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -381,8 +382,8 @@ test "a conflicted merge stops exactly where git's does" {
                     const target = try merging.resolve(gpa, io, &repo, "topic");
                     var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
-                    try std.testing.expectEqual(@as(usize, 1), outcome.conflicts.len);
+                    try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
+                    try expect.equal(@as(usize, 1), outcome.conflicts.len);
                     try std.testing.expectEqualStrings("f", outcome.conflicts[0].path);
                 }
                 try expectSameState(&pair, io, &merge_state, &main_logs);
@@ -416,7 +417,7 @@ test "a clean merge commits what git commits, and a fast-forward moves as git's 
                 const target = try merging.resolve(gpa, io, &repo, "clean");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
 
@@ -429,7 +430,7 @@ test "a clean merge commits what git commits, and a fast-forward moves as git's 
                 const target = try merging.resolve(gpa, io, &repo, "main");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.fast_forward, outcome.result);
+                try expect.equal(merging.Outcome.Result.fast_forward, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/behind" });
 
@@ -441,7 +442,7 @@ test "a clean merge commits what git commits, and a fast-forward moves as git's 
                 const target = try merging.resolve(gpa, io, &repo, "main");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.up_to_date, outcome.result);
+                try expect.equal(merging.Outcome.Result.up_to_date, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/behind" });
 
@@ -458,7 +459,7 @@ test "a clean merge commits what git commits, and a fast-forward moves as git's 
                 const target = try merging.resolve(gpa, io, &repo, "early");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .fast_forward = .never });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/feature" });
         }
@@ -498,7 +499,7 @@ test "a merge setting git dies on refuses the merge where git's does, and leaves
             var repo = try pair.open(io);
             defer repo.deinit(io);
             const target = try merging.resolve(gpa, io, &repo, branch);
-            try std.testing.expectError(case.err, merging.start(gpa, io, &repo, target, .{ .who = who }));
+            try expect.failure(case.err, merging.start(gpa, io, &repo, target, .{ .who = who }));
         }
         try expectSameState(&pair, io, &merge_state, &main_logs);
     };
@@ -602,7 +603,7 @@ test "a merge that would overwrite a local change is refused, and one it does no
                 defer repo.deinit(io);
                 const target = try merging.resolve(gpa, io, &repo, "clean");
                 var blocked: three_way.Blocked = .{};
-                try std.testing.expectError(error.LocalChangesWouldBeOverwritten, merging.start(gpa, io, &repo, target, .{ .who = who, .blocked = &blocked }));
+                try expect.failure(error.LocalChangesWouldBeOverwritten, merging.start(gpa, io, &repo, target, .{ .who = who, .blocked = &blocked }));
                 try std.testing.expectEqualStrings("shared", blocked.path());
             }
             const kept = try pair.ours.readFile(io, "shared");
@@ -668,7 +669,7 @@ test "a criss-cross merge folds its two bases into one, as git does" {
                 const target = try merging.resolve(gpa, io, &repo, "side");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
             const marked = try pair.ours.readFile(io, "f");
@@ -694,7 +695,7 @@ test "a signed-off merge with its own message, and one stopped before committing
                 const target = try merging.resolve(gpa, io, &repo, "clean");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .commit = false });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.staged, outcome.result);
+                try expect.equal(merging.Outcome.Result.staged, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
             try pair.git.exec(io, &.{ "merge", "--abort" });
@@ -769,8 +770,8 @@ test "a cherry-pick sequence stops where git's does, and each side continues the
                 defer gpa.free(commits);
                 var outcome = try sequencer.pick(gpa, io, &repo, commits, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(sequencer.Stop.conflict, outcome.stopped.?);
-                try std.testing.expectEqual(@as(usize, 1), outcome.made.len);
+                try expect.equal(sequencer.Stop.conflict, outcome.stopped.?);
+                try expect.equal(@as(usize, 1), outcome.made.len);
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
 
@@ -821,18 +822,18 @@ test "a stopped sequence's opts, head and abort-safety are read as git reads the
         pair.git.report_failures = false;
         var theirs = try pair.git.capture(io, if (case.abort) &.{ "cherry-pick", "--abort" } else &.{ "cherry-pick", "--continue" });
         defer theirs.deinit(gpa);
-        try std.testing.expectEqual(case.ok, theirs.code == 0);
+        try expect.equal(case.ok, theirs.code == 0);
         var repo = try pair.open(io);
         defer repo.deinit(io);
         if (case.abort) {
-            try std.testing.expectError(error.MalformedState, sequencer.abort(gpa, io, &repo, who, null));
+            try expect.failure(error.MalformedState, sequencer.abort(gpa, io, &repo, who, null));
         } else if (case.ok) {
             var outcome = try sequencer.proceed(gpa, io, &repo, .{ .who = who });
             defer outcome.deinit();
             try std.testing.expect(outcome.stopped == null);
             try expectSameState(&pair, io, &pick_state, &main_logs);
         } else {
-            try std.testing.expectError(error.MalformedState, sequencer.proceed(gpa, io, &repo, .{ .who = who }));
+            try expect.failure(error.MalformedState, sequencer.proceed(gpa, io, &repo, .{ .who = who }));
         }
     }
 }
@@ -895,7 +896,7 @@ test "a single pick and a revert sequence stop, abort and skip as git's do" {
                 defer repo.deinit(io);
                 var outcome = try sequencer.pick(gpa, io, &repo, &.{try oidOf(gpa, io, &pair.ours, "topic~1")}, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(sequencer.Stop.conflict, outcome.stopped.?);
+                try expect.equal(sequencer.Stop.conflict, outcome.stopped.?);
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
             try pair.git.exec(io, &.{ "cherry-pick", "--abort" });
@@ -988,7 +989,7 @@ test "picked messages take -x and sign-off lines by git's trailer rules" {
                 });
                 defer outcome.deinit();
                 try std.testing.expect(outcome.stopped == null);
-                try std.testing.expectEqual(commits.len, outcome.made.len);
+                try expect.equal(commits.len, outcome.made.len);
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
             try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "log", "--format=%H%n%B", "main~8..main" });
@@ -1058,7 +1059,7 @@ test "-x and --signoff clean a picked message as commit.cleanup or --cleanup say
                 .cleanup = if (cleanup) |c| message_mod.Cleanup.parse(c).? else null,
             });
             defer outcome.deinit();
-            try std.testing.expectEqual(sequencer.Stop.conflict, outcome.stopped.?);
+            try expect.equal(sequencer.Stop.conflict, outcome.stopped.?);
         }
         errdefer std.debug.print("commit.cleanup {any}, -x {any}, -s {any}, --cleanup {any}\n", .{ setting, flags.x, flags.s, cleanup });
         try expectSameState(&pair, io, &pick_state, &main_logs);
@@ -1089,7 +1090,7 @@ test "a pick that becomes empty stops, and is dropped or kept when asked, as git
                     defer repo.deinit(io);
                     var outcome = try sequencer.pick(gpa, io, &repo, &.{try oidOf(gpa, io, &pair.ours, "side~7")}, .{ .who = who, .empty = mode.empty });
                     defer outcome.deinit();
-                    if (mode.empty == .stop) try std.testing.expectEqual(sequencer.Stop.empty, outcome.stopped.?);
+                    if (mode.empty == .stop) try expect.equal(sequencer.Stop.empty, outcome.stopped.?);
                 }
                 try expectSameState(&pair, io, &pick_state, &main_logs);
                 if (mode.empty == .stop) {
@@ -1137,7 +1138,7 @@ test "a merge commit is picked and reverted against the mainline parent it is gi
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                try std.testing.expectError(error.MergeWithoutMainline, sequencer.pick(gpa, io, &repo, &.{try oidOf(gpa, io, &pair.ours, "side")}, .{ .who = who }));
+                try expect.failure(error.MergeWithoutMainline, sequencer.pick(gpa, io, &repo, &.{try oidOf(gpa, io, &pair.ours, "side")}, .{ .who = who }));
             }
             try pair.git.exec(io, &.{ "cherry-pick", "-m", "1", "side" });
             try pair.git.exec(io, &.{ "revert", "--no-edit", "-m", "1", "HEAD" });
@@ -1330,7 +1331,7 @@ fn expectMergesRefused(cases: []const DyingSetting) !void {
             var repo = try pair.open(io);
             defer repo.deinit(io);
             const target = try merging.resolve(gpa, io, &repo, "a");
-            try std.testing.expectError(case.err, merging.start(gpa, io, &repo, target, .{ .who = who }));
+            try expect.failure(case.err, merging.start(gpa, io, &repo, target, .{ .who = who }));
         }
         try expectSameState(&pair, io, &merge_state, &main_logs);
     }
@@ -1425,19 +1426,19 @@ test "a cherry-pick and a rebase refuse what git's sequencer dies on as it begin
         pair.git.report_failures = false;
         var theirs = try pair.git.capture(io, &.{ "cherry-pick", "topic~2" });
         defer theirs.deinit(gpa);
-        try std.testing.expectEqual(case.want != null, theirs.code != 0);
+        try expect.equal(case.want != null, theirs.code != 0);
         {
             var repo = try pair.open(io);
             defer repo.deinit(io);
             const one = try oidOf(gpa, io, &pair.ours, "topic~2");
             if (case.want) |want| {
                 try std.testing.expect(std.mem.find(u8, theirs.stderr, case.says) != null);
-                try std.testing.expectError(want, sequencer.pick(gpa, io, &repo, &.{one}, .{ .who = who }));
+                try expect.failure(want, sequencer.pick(gpa, io, &repo, &.{one}, .{ .who = who }));
                 // `--abort` reads them first too, before it finds nothing to abort.
                 var aborted = try pair.git.capture(io, &.{ "cherry-pick", "--abort" });
                 defer aborted.deinit(gpa);
                 try std.testing.expect(std.mem.find(u8, aborted.stderr, case.says) != null);
-                try std.testing.expectError(want, sequencer.abort(gpa, io, &repo, who, null));
+                try expect.failure(want, sequencer.abort(gpa, io, &repo, who, null));
             } else {
                 var outcome = try sequencer.pick(gpa, io, &repo, &.{one}, .{ .who = who });
                 outcome.deinit();
@@ -1453,7 +1454,7 @@ test "a cherry-pick and a rebase refuse what git's sequencer dies on as it begin
         try std.testing.expect(rebased.code != 0);
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        try std.testing.expectError(want, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" }));
+        try expect.failure(want, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" }));
     }
 }
 
@@ -1512,7 +1513,7 @@ test "an octopus merges and commits as git's does" {
                     .commit = !case.no_commit,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(case.result, outcome.result);
+                try expect.equal(case.result, outcome.result);
                 try expectSameState(&pair, io, &merge_state, &main_logs);
             }
         }
@@ -1538,8 +1539,8 @@ test "an octopus stops at its last head's conflict as git's does, and each side 
                 {
                     var outcome = try octopusHere(&pair, io, names, .{ .who = who });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
-                    try std.testing.expectEqual(@as(usize, 1), outcome.conflicts.len);
+                    try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
+                    try expect.equal(@as(usize, 1), outcome.conflicts.len);
                 }
                 try sameTemporaryNames(&pair, io, "f");
                 try expectSameState(&pair, io, &merge_state, &main_logs);
@@ -1573,7 +1574,7 @@ test "an octopus whose head before the last conflicts fails as git's does" {
             defer pair.deinit();
 
             try gitMayFail(io, &pair.git, &.{ "merge", "b1", "b2", "b3" });
-            try std.testing.expectError(error.OctopusFailed, octopusHere(&pair, io, &.{ "b1", "b2", "b3" }, .{ .who = who }));
+            try expect.failure(error.OctopusFailed, octopusHere(&pair, io, &.{ "b1", "b2", "b3" }, .{ .who = who }));
             try expectSameState(&pair, io, &merge_state, &main_logs);
             // Something staged is refused before anything is merged. git stashes
             // it, resets and applies the stash again, which leaves an `AUTO_MERGE`
@@ -1583,7 +1584,7 @@ test "an octopus whose head before the last conflicts fails as git's does" {
                 try r.exec(io, &.{ "add", "g" });
             }
             try gitMayFail(io, &pair.git, &.{ "merge", "b3", "b4" });
-            try std.testing.expectError(error.DirtyIndex, octopusHere(&pair, io, &.{ "b3", "b4" }, .{ .who = who }));
+            try expect.failure(error.DirtyIndex, octopusHere(&pair, io, &.{ "b3", "b4" }, .{ .who = who }));
             try expectSameState(&pair, io, merge_state[0..4], &.{});
         }
     }.inFormat);
@@ -1613,10 +1614,10 @@ test "a pick's pseudo-refs are found and removed in a reftable repository, as gi
 
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectEqual(sequencer.Action.pick, (try sequencer.inProgress(io, &repo)).?);
+    try expect.equal(sequencer.Action.pick, (try sequencer.inProgress(io, &repo)).?);
     try sequencer.abort(gpa, io, &repo, who, null);
     r.report_failures = false;
-    try std.testing.expectError(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD" }));
+    try expect.failure(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD" }));
 
     const head = try r.run(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
@@ -1624,7 +1625,7 @@ test "a pick's pseudo-refs are found and removed in a reftable repository, as gi
     gpa.free(try r.run(io, &.{ "rev-parse", "--verify", "-q", "REBASE_HEAD" }));
     try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
     try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
-    try std.testing.expectError(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "REBASE_HEAD" }));
+    try expect.failure(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "REBASE_HEAD" }));
 }
 
 const rebase = @import("../rebase/rebase.zig");
@@ -1676,7 +1677,7 @@ test "a rebase that stops on a conflict leaves git's state, and either side fini
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+                try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
             }
             try expectSameSheet(&pair, io, ".git/rebase-merge/git-rebase-todo.backup");
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -1692,8 +1693,8 @@ test "a rebase that stops on a conflict leaves git's state, and either side fini
                 defer repo.deinit(io);
                 var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
-                try std.testing.expectEqual(@as(usize, 3), outcome.rewritten.len);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(@as(usize, 3), outcome.rewritten.len);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
         }
@@ -1728,7 +1729,7 @@ test "a stopped rebase's author-script is read as git reads it: its date in any 
             defer repo.deinit(io);
             var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
             defer outcome.deinit();
-            try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
         } else {
             pair.git.report_failures = false;
             var theirs = try pair.git.capture(io, &.{ "rebase", "--continue" });
@@ -1736,7 +1737,7 @@ test "a stopped rebase's author-script is read as git reads it: its date in any 
             try std.testing.expect(theirs.code != 0);
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            try std.testing.expectError(error.MalformedState, rebase.proceed(gpa, io, &repo, .{ .who = who }));
+            try expect.failure(error.MalformedState, rebase.proceed(gpa, io, &repo, .{ .who = who }));
         }
         try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
     }
@@ -1758,7 +1759,7 @@ test "a clean rebase, an up-to-date one, and one onto another base land where gi
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean" });
 
@@ -1769,7 +1770,7 @@ test "a clean rebase, an up-to-date one, and one onto another base land where gi
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.up_to_date, outcome.result);
+                try expect.equal(rebase.Outcome.Result.up_to_date, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean" });
 
@@ -1884,7 +1885,7 @@ test "an interactive rebase driven by a sheet does what git's does, line for lin
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
         }
@@ -1914,7 +1915,7 @@ test "an edit and a break stop where git's do, and each side continues the other
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.edit, outcome.stopped.?);
+                try expect.equal(rebase.Stop.edit, outcome.stopped.?);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
             try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{"status"});
@@ -1930,7 +1931,7 @@ test "an edit and a break stop where git's do, and each side continues the other
                 defer repo.deinit(io);
                 var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.@"break", outcome.stopped.?);
+                try expect.equal(rebase.Stop.@"break", outcome.stopped.?);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
             try pair.git.exec(io, &.{ "rebase", "--continue" });
@@ -1939,7 +1940,7 @@ test "an edit and a break stop where git's do, and each side continues the other
                 defer repo.deinit(io);
                 var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
         }
@@ -1990,8 +1991,8 @@ test "commits already upstream are left out by patch id, text, binary and mode a
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
-                try std.testing.expectEqual(@as(usize, 1), outcome.rewritten.len);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(@as(usize, 1), outcome.rewritten.len);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
         }
@@ -2023,7 +2024,7 @@ test "a rebase cleans picked messages as commit.cleanup says, --signoff followin
             defer repo.deinit(io);
             var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .signoff = signoff });
             defer outcome.deinit();
-            try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+            try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
         }
         try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -2036,7 +2037,7 @@ test "a rebase cleans picked messages as commit.cleanup says, --signoff followin
             defer repo.deinit(io);
             var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
             defer outcome.deinit();
-            try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
         }
         try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
     };
@@ -2150,7 +2151,7 @@ test "autosquash moves fixup and squash commits where git's does" {
                     .autosquash = true,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
         }
@@ -2178,7 +2179,7 @@ test "an exec line runs only through the programs the caller hands in" {
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                try std.testing.expectError(error.ExecNotPermitted, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet }));
+                try expect.failure(error.ExecNotPermitted, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet }));
                 try std.testing.expect(!(try rebase.inProgress(io, &repo)));
             }
             for ([_]*testgit.Repo{&pair.git}) |r| try r.writeFile(io, ".git/info/exclude", "exec-log\n");
@@ -2194,7 +2195,7 @@ test "an exec line runs only through the programs the caller hands in" {
                     .programs = .{ .environ = &pair.env },
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.exec_failed, outcome.stopped.?);
+                try expect.equal(rebase.Stop.exec_failed, outcome.stopped.?);
                 try std.testing.expectEqualStrings("false", outcome.exec.?);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
@@ -2232,7 +2233,7 @@ test "labels, resets and merges rebuild a merge as git's does" {
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
             try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "for-each-ref", "refs/rewritten" });
@@ -2289,7 +2290,7 @@ test "an octopus merge line merges as git's sequencer does, and an unchanged one
                     defer repo.deinit(io);
                     var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, plan.onto), .{ .who = who, .onto_name = plan.onto, .todo = sheet });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                    try expect.equal(rebase.Outcome.Result.done, outcome.result);
                 }
                 try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
             }
@@ -2327,7 +2328,7 @@ test "update-refs moves the other branches with the commits they point at, and n
                 try std.testing.expect(std.mem.find(u8, sheet, "# Ref refs/heads/held checked out at '") != null);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .update_refs = true });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean", "refs/heads/part", "refs/heads/zpart", "refs/heads/held" });
             try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "for-each-ref", "refs/heads" });
@@ -2350,7 +2351,7 @@ test "a branch named to rebase is switched to first, and a detached HEAD rebases
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .branch = "clean" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean", "refs/heads/main" });
 
@@ -2414,11 +2415,11 @@ test "the messages a person would edit come from the caller, and land as an edit
                     .messages = &editor.interface,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
-            try std.testing.expectEqual(@as(usize, 2), editor.count);
-            try std.testing.expectEqual(rebase.MessageKind.reword, editor.seen[0]);
-            try std.testing.expectEqual(rebase.MessageKind.squash, editor.seen[1]);
+            try expect.equal(@as(usize, 2), editor.count);
+            try expect.equal(rebase.MessageKind.reword, editor.seen[0]);
+            try expect.equal(rebase.MessageKind.squash, editor.seen[1]);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
         }
     }.inFormat);
@@ -2461,7 +2462,7 @@ test "a merge carries one side's edit across the other side's rename, as git's d
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
@@ -2486,7 +2487,7 @@ test "with renames off the same merge conflicts as git's does" {
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
@@ -2519,7 +2520,7 @@ test "a pick refused for an untracked file goes back on the sheet, and continues
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 var blocked: three_way.Blocked = .{};
-                try std.testing.expectError(error.UntrackedWouldBeOverwritten, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .blocked = &blocked }));
+                try expect.failure(error.UntrackedWouldBeOverwritten, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .blocked = &blocked }));
                 try std.testing.expectEqualStrings("tmp", blocked.path());
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/gone" });
@@ -2532,7 +2533,7 @@ test "a pick refused for an untracked file goes back on the sheet, and continues
                 defer repo.deinit(io);
                 var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/gone" });
         }
@@ -2555,7 +2556,7 @@ test "a cherry-pick sequence refused for an untracked file leaves what git's lea
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 const commits = [_]Oid{ try oidOf(gpa, io, &pair.ours, "gone~1"), try oidOf(gpa, io, &pair.ours, "gone") };
-                try std.testing.expectError(error.UntrackedWouldBeOverwritten, sequencer.pick(gpa, io, &repo, &commits, .{ .who = who }));
+                try expect.failure(error.UntrackedWouldBeOverwritten, sequencer.pick(gpa, io, &repo, &commits, .{ .who = who }));
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
 
@@ -2628,7 +2629,7 @@ fn expectMergeStopsAlike(format: testgit.RefFormat, script: *const fn (Io, *test
         const target = try merging.resolve(gpa, io, &repo, "topic");
         var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
         defer outcome.deinit();
-        try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+        try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
     }
     try expectSameState(&pair, io, &merge_state, &main_logs);
 
@@ -2759,7 +2760,7 @@ test "cherry-picks and a rebase follow a moved directory as git's do" {
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
         }
@@ -2807,7 +2808,7 @@ test "a submodule both sides moved forward is fast-forwarded as git's merge does
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result);
+                try expect.equal(merging.Outcome.Result.merged, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
@@ -2861,8 +2862,8 @@ test "a submodule the two sides took different ways is a conflict as git's merge
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
-                try std.testing.expectEqual(ort.MessageKind.submodule_possible_resolution, outcome.messages[0].kind);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
+                try expect.equal(ort.MessageKind.submodule_possible_resolution, outcome.messages[0].kind);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
@@ -2932,7 +2933,7 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
             try expectSameRerere(&pair, io);
@@ -2965,7 +2966,7 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
                     const target = try merging.resolve(gpa, io, &repo, "topic");
                     var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(@as(usize, 1), outcome.reused.len);
+                    try expect.equal(@as(usize, 1), outcome.reused.len);
                 }
                 try expectSameState(&pair, io, &merge_state, &main_logs);
                 try expectSameRerere(&pair, io);
@@ -3119,7 +3120,7 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
                     const target = try merging.resolve(gpa, io, &repo, "topic");
                     var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .strategy_options = variant.words });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+                    try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
                 }
                 try expectSameState(&pair, io, &merge_state, &main_logs);
                 try pair.git.exec(io, &.{ "merge", "--abort" });
@@ -3160,7 +3161,7 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
                     defer repo.deinit(io);
                     var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .strategy_options = variant.words });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+                    try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
                 }
                 try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -3173,7 +3174,7 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
                     defer repo.deinit(io);
                     var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+                    try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
                 }
                 try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -3307,7 +3308,7 @@ test "rerere's status, remaining, diff, forget and gc answer as git's do" {
                 defer index.deinit();
                 var outcome = try rerere.run(gpa, io, &repo, &index, .{});
                 defer outcome.deinit();
-                try std.testing.expectEqual(@as(usize, 1), outcome.recorded_resolution.len);
+                try expect.equal(@as(usize, 1), outcome.recorded_resolution.len);
             }
             try expectSameRerere(&pair, io);
 
@@ -3383,12 +3384,12 @@ test "rerere refuses a forged MERGE_RR and variant, and a replay keeps its resol
                 try r.writeFile(io, ".git/MERGE_RR", forged);
             }
             pair.git.report_failures = false;
-            try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "rerere", "clear" }));
+            try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "rerere", "clear" }));
             pair.git.report_failures = true;
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                try std.testing.expectError(error.MalformedMergeRr, rerere.clear(gpa, io, &repo));
+                try expect.failure(error.MalformedMergeRr, rerere.clear(gpa, io, &repo));
             }
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                 const kept = try r.readFile(io, victim);
@@ -3420,7 +3421,7 @@ test "rerere refuses a forged MERGE_RR and variant, and a replay keeps its resol
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(@as(usize, 1), outcome.reused.len);
+                try expect.equal(@as(usize, 1), outcome.reused.len);
             }
             // Put back by force: what is compared is rr-cache, not the merge.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
@@ -3617,7 +3618,7 @@ test "a merge renormalizes when asked and writes its files through their attribu
                     const target = try merging.resolve(gpa, io, &repo, "topic");
                     var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .strategy_options = variant.words });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(variant.clean, outcome.result != .conflicted);
+                    try expect.equal(variant.clean, outcome.result != .conflicted);
                 }
                 try expectSameState(&pair, io, &merge_state, &main_logs);
                 // The id file went out with its $Id$ expanded, on both sides.
@@ -3698,7 +3699,7 @@ test "a merge runs git merge's hooks, and a stopped one git commit's, as git's d
                     const target = try merging.resolve(gpa, io, &repo, "clean");
                     var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .hooks = &runner, .verify = verify });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(merging.Outcome.Result.merged, outcome.result);
+                    try expect.equal(merging.Outcome.Result.merged, outcome.result);
                 }
                 try expectSameHooks(&pair, io);
                 try expectSameState(&pair, io, &merge_state, &main_logs);
@@ -3719,7 +3720,7 @@ test "a merge runs git merge's hooks, and a stopped one git commit's, as git's d
                 const target = try merging.resolve(gpa, io, &repo, "main");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .hooks = &runner });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.fast_forward, outcome.result);
+                try expect.equal(merging.Outcome.Result.fast_forward, outcome.result);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/behind" });
@@ -3739,7 +3740,7 @@ test "a merge runs git merge's hooks, and a stopped one git commit's, as git's d
                 const target = try merging.resolve(gpa, io, &repo, "topic");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .hooks = &runner });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.conflicted, outcome.result);
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
             }
             try expectSameHooks(&pair, io);
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -3837,7 +3838,7 @@ test "a rebase runs git rebase's hooks, stopped, continued and finished, as git'
                 defer runner.deinit();
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .upstream_name = "main", .hooks = &runner });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+                try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -3854,7 +3855,7 @@ test "a rebase runs git rebase's hooks, stopped, continued and finished, as git'
                 defer runner.deinit();
                 var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .hooks = &runner });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -3927,7 +3928,7 @@ test "a rebase's fixup runs the hooks of the amend it makes, as git's does" {
                     .hooks = &runner,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -3967,7 +3968,7 @@ test "a rebase's squash and reword run the hooks of the commits git makes for th
                     .hooks = &runner,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -4001,7 +4002,7 @@ test "a rebase's squash and reword run the hooks of the commits git makes for th
                     .hooks = &runner,
                 });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameHooks(&pair, io);
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
@@ -4107,7 +4108,7 @@ fn unsigned(pair: *Pair, io: Io, repo: *testgit.Repo, rev: []const u8) ![]u8 {
 
 fn expectSignedAlike(pair: *Pair, io: Io, rev: []const u8) !void {
     try pair.ours.exec(io, &.{ "verify-commit", rev });
-    try std.testing.expectEqual(@as(u8, 'G'), try signatureLetter(pair, io, rev));
+    try expect.equal(@as(u8, 'G'), try signatureLetter(pair, io, rev));
     const a = try unsigned(pair, io, &pair.git, rev);
     defer pair.gpa.free(a);
     const b = try unsigned(pair, io, &pair.ours, rev);
@@ -4227,7 +4228,7 @@ fn unsignedPick(pair: *Pair, io: Io, programs: program.Programs) !void {
         var picked = try sequencer.pick(gpa, io, &repo, &.{try oidOf(gpa, io, &pair.ours, "topic~2")}, .{ .who = who, .signing = .{ .sign = .never, .programs = programs } });
         picked.deinit();
     }
-    try std.testing.expectEqual(@as(u8, 'N'), try signatureLetter(pair, io, "HEAD"));
+    try expect.equal(@as(u8, 'N'), try signatureLetter(pair, io, "HEAD"));
 }
 
 /// A rebase signs every commit it makes, and keeps -S in its state.
@@ -4243,7 +4244,7 @@ fn signedRebase(pair: *Pair, io: Io, programs: program.Programs) !void {
         defer repo.deinit(io);
         var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .signing = .{ .programs = programs } });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+        try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
     }
     // The commits already made carry signatures of their own moment, so
     // what is compared is the recorded decision.
@@ -4259,7 +4260,7 @@ fn signedRebase(pair: *Pair, io: Io, programs: program.Programs) !void {
         defer repo.deinit(io);
         var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .signing = .{ .programs = programs } });
         defer outcome.deinit();
-        try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
     }
     for ([_][]const u8{ "HEAD", "HEAD~1", "HEAD~2" }) |rev| try expectSignedAlike(pair, io, rev);
 }
@@ -4351,12 +4352,12 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
                     var unverified: merging.Unverified = .{};
                     const options: merging.Options = .{ .who = who, .verify_signatures = true, .signing = .{ .programs = programs }, .unverified = &unverified };
                     if (case.refused) |err| {
-                        try std.testing.expectError(err, merging.start(gpa, io, &repo, target, options));
+                        try expect.failure(err, merging.start(gpa, io, &repo, target, options));
                         try std.testing.expect(unverified.commit.?.eql(target.oid));
                     } else {
                         var outcome = try merging.start(gpa, io, &repo, target, options);
                         defer outcome.deinit();
-                        try std.testing.expectEqual(@as(usize, 1), outcome.signatures.len);
+                        try expect.equal(@as(usize, 1), outcome.signatures.len);
                         try std.testing.expectEqualStrings("fixture@example.com", outcome.signatures[0].signer);
                     }
                 }
@@ -4373,15 +4374,15 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
                 const target = try merging.resolve(gpa, io, &repo, "clean");
                 var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
                 defer outcome.deinit();
-                try std.testing.expectEqual(merging.Outcome.Result.up_to_date, outcome.result);
+                try expect.equal(merging.Outcome.Result.up_to_date, outcome.result);
             }
             try gitMayFail(io, &pair.git, &.{ "merge", "--no-edit", "unsigned" });
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 const target = try merging.resolve(gpa, io, &repo, "unsigned");
-                try std.testing.expectError(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, target, .{ .who = who }));
-                try std.testing.expectError(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs } }));
+                try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, target, .{ .who = who }));
+                try expect.failure(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs } }));
             }
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
@@ -4465,7 +4466,7 @@ test "a merge with no commit named merges the branch's upstream, as git merge do
                 defer repo.deinit(io);
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
-                try std.testing.expectError(error.NoMergeTarget, merging.upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
+                try expect.failure(error.NoMergeTarget, merging.upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
             }
             {
                 try pair.ours.exec(io, &.{ "config", "--unset", "merge.defaultToUpstream" });
@@ -4474,7 +4475,7 @@ test "a merge with no commit named merges the branch's upstream, as git merge do
                 defer repo.deinit(io);
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
-                try std.testing.expectError(error.NoDefaultUpstream, merging.upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
+                try expect.failure(error.NoDefaultUpstream, merging.upstreams(gpa, io, &repo, .{ .arena = arena.allocator() }));
             }
         }
     }.inFormat);
@@ -4639,7 +4640,7 @@ test "a merge line under strategy options merges as the git merge git's rebase r
                     defer repo.deinit(io);
                     var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
                     defer outcome.deinit();
-                    try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                    try expect.equal(rebase.Outcome.Result.done, outcome.result);
                 }
                 try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
             }
@@ -4767,7 +4768,7 @@ test "notes follow rewritten commits as notes.rewriteRef says: a rebase with its
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .interactive = true, .autosquash = true });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
             }
             try expectSameState(&pair, io, &rebase_state, &notes_refs);
             const shown = try pair.ours.run(io, &.{ "notes", "show", "HEAD~2" });

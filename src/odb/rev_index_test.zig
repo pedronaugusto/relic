@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const hash = @import("../hash/hash.zig");
 const testing = std.testing;
 const testremote = @import("../testing/remote.zig");
@@ -34,7 +35,7 @@ test "a pack relic writes has the reverse index git's index-pack writes for it" 
     defer gpa.free(ours);
     const theirs = try tmp.dir.readFileAlloc(io, "check.rev", gpa, .unlimited);
     defer gpa.free(theirs);
-    try testing.expectEqualSlices(u8, theirs, ours);
+    try expect.equalSlices(u8, theirs, ours);
 }
 
 test "pack.writeReverseIndex that is no boolean is refused, as git dies on it" {
@@ -43,6 +44,6 @@ test "pack.writeReverseIndex that is no boolean is refused, as git dies on it" {
         \\    writeReverseIndex = sometimes
     , .local);
     defer config.deinit();
-    try testing.expectError(error.NotABoolean, rev_index.wanted(&config));
+    try expect.failure(error.NotABoolean, rev_index.wanted(&config));
     try testing.expect(try rev_index.wanted(null));
 }

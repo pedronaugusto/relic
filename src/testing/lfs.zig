@@ -16,6 +16,7 @@
 //! directory of its own, no system configuration, no terminal prompt.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const warp = @import("warp");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
@@ -1114,7 +1115,7 @@ test "the test server answers a batch, a transfer and a lock as the API says" {
     const s = try Server.start(gpa, io, .{});
     defer s.stop();
     try s.putObject(&sha256Hex("hello\n"), "hello\n");
-    try std.testing.expectEqual(@as(usize, 1), s.objectCount());
+    try expect.equal(@as(usize, 1), s.objectCount());
     try s.addLock("a.bin", "bob");
     const listing = try s.lockListing(gpa);
     defer gpa.free(listing);
@@ -1153,7 +1154,7 @@ test "stopping the test server ends a connection whose request never finishes" {
     // The server's end of the held connection is closed by now, so it reads
     // as ended at once, where a connection left to its task waits forever.
     var fds = [_]std.posix.pollfd{.{ .fd = held.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 10_000));
+    try expect.equal(@as(usize, 1), try std.posix.poll(&fds, 10_000));
     var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), std.posix.read(held.socket.handle, &byte) catch 0);
+    try expect.equal(@as(usize, 0), std.posix.read(held.socket.handle, &byte) catch 0);
 }

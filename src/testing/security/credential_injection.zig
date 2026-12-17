@@ -6,6 +6,7 @@
 //! into a request in one place.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");
 
@@ -77,15 +78,15 @@ test "CVE-2020-5260, t0300-credentials 'url parser rejects embedded newlines': n
     }) |text| {
         var asked = try fill(gpa, io, text, "");
         defer asked.deinit();
-        try std.testing.expectError(error.CredentialValueUnsafe, asked.result);
-        try std.testing.expectEqual(null, asked.sent);
+        try expect.failure(error.CredentialValueUnsafe, asked.result);
+        try expect.equal(null, asked.sent);
     }
     // git's own vector puts the line break after a `?`, which ends the
     // host and begins the path; the path is decoded too, and refused.
     var asked = try fill(gpa, io, "https://one.example.com?%0ahost=two.example.com/", "");
     defer asked.deinit();
-    try std.testing.expectError(error.CredentialValueUnsafe, asked.result);
-    try std.testing.expectEqual(null, asked.sent);
+    try expect.failure(error.CredentialValueUnsafe, asked.result);
+    try expect.equal(null, asked.sent);
 }
 
 test "CVE-2020-11008, t0300-credentials 'credential system refuses to work with missing host': a URL with no host or no scheme describes no credential" {
@@ -102,8 +103,8 @@ test "CVE-2020-11008, t0300-credentials 'credential system refuses to work with 
     // A request always names the protocol and the host.
     var asked = try fill(gpa, io, "https://example.com/repo.git", "");
     defer asked.deinit();
-    try std.testing.expectEqual(@as(usize, 1), asked.lines("protocol=https"));
-    try std.testing.expectEqual(@as(usize, 1), asked.lines("host=example.com"));
+    try expect.equal(@as(usize, 1), asked.lines("protocol=https"));
+    try expect.equal(@as(usize, 1), asked.lines("host=example.com"));
 }
 
 test "CVE-2024-52006, t0300-credentials 'url parser rejects embedded carriage returns': a carriage return reaches a helper only under credential.protectProtocol=false" {
@@ -111,8 +112,8 @@ test "CVE-2024-52006, t0300-credentials 'url parser rejects embedded carriage re
     const io = std.testing.io;
     var refused = try fill(gpa, io, "https://u%0d@example.com/r.git", "");
     defer refused.deinit();
-    try std.testing.expectError(error.CredentialValueUnsafe, refused.result);
-    try std.testing.expectEqual(null, refused.sent);
+    try expect.failure(error.CredentialValueUnsafe, refused.result);
+    try expect.equal(null, refused.sent);
 
     var allowed = try fill(gpa, io, "https://u%0d@example.com/r.git", "\tprotectProtocol = false\n");
     defer allowed.deinit();
@@ -123,8 +124,8 @@ test "CVE-2024-52006, t0300-credentials 'url parser rejects embedded carriage re
     // refused the same way, and handed over under the same setting.
     var host = try fill(gpa, io, "https://example.com%0d/", "");
     defer host.deinit();
-    try std.testing.expectError(error.CredentialValueUnsafe, host.result);
-    try std.testing.expectEqual(null, host.sent);
+    try expect.failure(error.CredentialValueUnsafe, host.result);
+    try expect.equal(null, host.sent);
     var host_allowed = try fill(gpa, io, "https://example.com%0d/", "\tprotectProtocol = false\n");
     defer host_allowed.deinit();
     try std.testing.expect(std.mem.find(u8, host_allowed.sent.?, "host=example.com\r\n") != null);

@@ -3,6 +3,7 @@
 //! may be used.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -81,7 +82,7 @@ fn expectSame(gpa: Allocator, io: Io, home: *const Home, dir: Io.Dir, assume_dif
     for (overrides) |o| try args.appendSlice(gpa, &.{ "-c", o });
     const theirs = try gitUses(gpa, io, home, dir, assume_different, args.items);
     const ours = try relicUses(gpa, io, home, dir, assume_different, overrides, false);
-    std.testing.expectEqual(theirs, ours) catch |err| {
+    expect.equal(theirs, ours) catch |err| {
         for (overrides) |o| std.debug.print("-c {s} ", .{o});
         std.debug.print("(assume different: {})\n", .{assume_different});
         return err;
@@ -167,7 +168,7 @@ test "safe.bareRepository=explicit refuses a bare repository found by discovery,
     try std.testing.expect(try relicUses(gpa, io, &home, bare, false, &.{}, true));
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
-    try std.testing.expectError(error.ImplicitBareRepository, Repository.open(gpa, io, bare, .{
+    try expect.failure(error.ImplicitBareRepository, Repository.open(gpa, io, bare, .{
         .global_config = .{ .dir = .of(home.tmp.dir), .sub_path = ".gitconfig" },
         .home = home.path,
         .diagnostic = &diagnostic,

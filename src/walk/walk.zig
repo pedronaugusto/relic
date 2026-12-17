@@ -20,6 +20,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.rev_walk.<name>`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const object_depth = @import("../object/object.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -962,7 +963,7 @@ test "ancestry reports a missing commit instead of a negative answer" {
 
     const ancestor = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
     const missing = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
-    try std.testing.expectError(error.ObjectNotFound, isAncestor(gpa, io, &db, .{ .ancestor = ancestor, .descendant = missing }, .{}));
+    try expect.failure(error.ObjectNotFound, isAncestor(gpa, io, &db, .{ .ancestor = ancestor, .descendant = missing }, .{}));
 }
 
 const testgit = @import("../testing/git.zig");
@@ -1392,7 +1393,7 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
                     try got.append(gpa, '\n');
                 }
                 try std.testing.expectEqualStrings(expected, got.items);
-                try std.testing.expectEqual(ancestor, try isAncestor(gpa, io, &db, .{ .ancestor = xo, .descendant = yo }, .{ .graph = g }));
+                try expect.equal(ancestor, try isAncestor(gpa, io, &db, .{ .ancestor = xo, .descendant = yo }, .{ .graph = g }));
             }
         }
     }

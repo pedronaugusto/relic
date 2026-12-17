@@ -10,6 +10,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const Rows = @import("rows.zig").Rows;
 const Allocator = std.mem.Allocator;
@@ -125,8 +126,8 @@ test "an empty bitmap reads as no bits" {
     };
     var result = try read(gpa, &bytes);
     defer result.bits.deinit();
-    try std.testing.expectEqual(@as(usize, 0), result.bits.positions.len);
-    try std.testing.expectEqual(@as(usize, 20), result.len);
+    try expect.equal(@as(usize, 0), result.bits.positions.len);
+    try expect.equal(@as(usize, 20), result.len);
 }
 
 test "a literal word yields its set bits" {
@@ -139,7 +140,7 @@ test "a literal word yields its set bits" {
     std.mem.writeInt(u64, bytes[16..24], 0b1010, .big);
     var result = try read(gpa, &bytes);
     defer result.bits.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, result.bits.positions);
+    try expect.equalSlices(u32, &.{ 1, 3 }, result.bits.positions);
 }
 
 test "fuzz: any bytes are a bitmap or a named error" {
@@ -207,7 +208,7 @@ test "a compressed clean run may describe more bits than its encoded words" {
     const bytes = [_]u8{ 0, 0, 0x19, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 0 };
     var result = try read(std.testing.allocator, &bytes);
     defer result.bits.deinit();
-    try std.testing.expectEqual(@as(usize, 0), result.bits.positions.len);
+    try expect.equal(@as(usize, 0), result.bits.positions.len);
 }
 
 /// The most words a bitmap holds: its bit count is 32 bits wide.
@@ -268,7 +269,7 @@ test "a bitmap of positions reads back as them" {
         defer gpa.free(bytes);
         var back = try read(gpa, bytes);
         defer back.bits.deinit();
-        try std.testing.expectEqualSlices(u32, positions, back.bits.positions);
-        try std.testing.expectEqual(bytes.len, back.len);
+        try expect.equalSlices(u32, positions, back.bits.positions);
+        try expect.equal(bytes.len, back.len);
     }
 }

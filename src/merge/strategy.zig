@@ -12,6 +12,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const text_quote = @import("../text.zig").quote;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -191,53 +192,53 @@ test "strategy options set what git's parse_merge_opt sets, the later word winni
     var s: Settings = .{};
     try s.apply("theirs");
     try s.apply("diff-algorithm=minimal");
-    try std.testing.expectEqual(blob_merge.Resolve.theirs, s.resolve);
-    try std.testing.expectEqual(parallax.Algorithm.myers, s.algorithm);
+    try expect.equal(blob_merge.Resolve.theirs, s.resolve);
+    try expect.equal(parallax.Algorithm.myers, s.algorithm);
     try std.testing.expect(s.minimal);
     // `patience` and `histogram` replace the algorithm mask, `minimal`
     // with it (git's `DIFF_WITH_ALG`), as `diff-algorithm=` does.
     try s.apply("patience");
-    try std.testing.expectEqual(parallax.Algorithm.patience, s.algorithm);
+    try expect.equal(parallax.Algorithm.patience, s.algorithm);
     try std.testing.expect(!s.minimal);
     try s.apply("diff-algorithm=minimal");
     try s.apply("histogram");
-    try std.testing.expectEqual(parallax.Algorithm.histogram, s.algorithm);
+    try expect.equal(parallax.Algorithm.histogram, s.algorithm);
     try std.testing.expect(!s.minimal);
     try s.apply("diff-algorithm=minimal");
     try s.apply("diff-algorithm=Histogram");
     try std.testing.expect(!s.minimal);
-    try std.testing.expectEqual(parallax.Algorithm.histogram, s.algorithm);
+    try expect.equal(parallax.Algorithm.histogram, s.algorithm);
     try s.apply("no-renames");
     try std.testing.expect(!s.renames);
     try s.apply("find-renames=40%");
     try std.testing.expect(s.renames);
-    try std.testing.expectEqual(@as(u32, 24000), s.rename_score);
+    try expect.equal(@as(u32, 24000), s.rename_score);
     try s.apply("rename-threshold=.5");
-    try std.testing.expectEqual(@as(u32, 30000), s.rename_score);
-    try std.testing.expectError(error.UnknownStrategyOption, s.apply("find-renames=40%x"));
-    try std.testing.expectError(error.UnknownStrategyOption, s.apply("diff-algorithm=fast"));
-    try std.testing.expectError(error.UnknownStrategyOption, s.apply("frobnicate"));
+    try expect.equal(@as(u32, 30000), s.rename_score);
+    try expect.failure(error.UnknownStrategyOption, s.apply("find-renames=40%x"));
+    try expect.failure(error.UnknownStrategyOption, s.apply("diff-algorithm=fast"));
+    try expect.failure(error.UnknownStrategyOption, s.apply("frobnicate"));
     // The whitespace words add up; none takes another back.
     try s.apply("ignore-space-change");
     try s.apply("ignore-cr-at-eol");
-    try std.testing.expectEqual(parallax.Whitespace{ .change = true, .cr_at_eol = true }, s.whitespace);
-    try std.testing.expectEqual(@as(?[]const u8, null), s.subtree_shift);
+    try expect.equal(parallax.Whitespace{ .change = true, .cr_at_eol = true }, s.whitespace);
+    try expect.equal(@as(?[]const u8, null), s.subtree_shift);
     try s.apply("subtree=lib/vendored");
     try std.testing.expectEqualStrings("lib/vendored", s.subtree_shift.?);
     try s.apply("subtree");
     try std.testing.expectEqualStrings("", s.subtree_shift.?);
     try s.apply("subtree=");
     try std.testing.expectEqualStrings("", s.subtree_shift.?);
-    try std.testing.expectError(error.UnknownStrategyOption, s.apply("subtrees"));
-    try std.testing.expectError(error.UnknownStrategyOption, s.apply("ignore-space"));
+    try expect.failure(error.UnknownStrategyOption, s.apply("subtrees"));
+    try expect.failure(error.UnknownStrategyOption, s.apply("ignore-space"));
 }
 
 test "a rename score is read as git reads one" {
-    try std.testing.expectEqual(@as(u32, 30000), parseRenameScore("50").score);
-    try std.testing.expectEqual(@as(u32, 30000), parseRenameScore("5").score);
-    try std.testing.expectEqual(@as(u32, 30000), parseRenameScore("50%").score);
-    try std.testing.expectEqual(@as(u32, 6000), parseRenameScore("10%").score);
-    try std.testing.expectEqual(@as(u32, 60000), parseRenameScore("100%").score);
+    try expect.equal(@as(u32, 30000), parseRenameScore("50").score);
+    try expect.equal(@as(u32, 30000), parseRenameScore("5").score);
+    try expect.equal(@as(u32, 30000), parseRenameScore("50%").score);
+    try expect.equal(@as(u32, 6000), parseRenameScore("10%").score);
+    try expect.equal(@as(u32, 60000), parseRenameScore("100%").score);
     try std.testing.expectEqualStrings("x", parseRenameScore("40x").rest);
 }
 
@@ -249,13 +250,13 @@ test "strategy options quote and split back as git's rebase keeps them" {
     const line = try quote(arena, &words);
     try std.testing.expectEqualStrings("\"diff-algorithm=patience\" \"find-renames=40%\" \"odd \\\"word\\\\\"", line);
     const back = try split(arena, line);
-    try std.testing.expectEqual(words.len, back.len);
+    try expect.equal(words.len, back.len);
     for (words, back) |want, got| try std.testing.expectEqualStrings(want, got);
     // What an older git wrote.
     const old = try split(arena, " --ours --diff-algorithm=minimal");
     try std.testing.expectEqualStrings("ours", old[0]);
     try std.testing.expectEqualStrings("diff-algorithm=minimal", old[1]);
-    try std.testing.expectError(error.MalformedStrategyOptions, split(arena, "\"open"));
+    try expect.failure(error.MalformedStrategyOptions, split(arena, "\"open"));
 }
 
 fn fuzzSplit(_: void, case: *shakedown.Case) anyerror!void {
@@ -272,7 +273,7 @@ fn fuzzSplit(_: void, case: *shakedown.Case) anyerror!void {
     // unless a word began with the `--` the reader drops.
     for (words) |w| if (std.mem.startsWith(u8, w, "--")) return;
     const again = try split(arena_state.allocator(), try quote(arena_state.allocator(), words));
-    try std.testing.expectEqual(words.len, again.len);
+    try expect.equal(words.len, again.len);
     for (words, again) |a, b| try std.testing.expectEqualStrings(a, b);
 }
 

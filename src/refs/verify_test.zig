@@ -2,6 +2,7 @@
 //! lines, in both ref formats and in a linked worktree.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -35,7 +36,7 @@ fn expectSameLines(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository
     const ours_sorted = try sortedLines(gpa, ours.items);
     defer gpa.free(ours_sorted);
     try std.testing.expectEqualStrings(theirs_sorted, ours_sorted);
-    try std.testing.expectEqual(c.code != 0, report.failed());
+    try expect.equal(c.code != 0, report.failed());
 }
 
 /// The lines of `text`, each a message that may itself hold newlines up

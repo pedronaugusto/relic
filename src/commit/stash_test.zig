@@ -8,6 +8,7 @@
 //! the files themselves — is compared with what git left in the other twin.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ref_mod = @import("../names.zig").ref;
 const suite = @import("../testing/helpers.zig");
 const Allocator = std.mem.Allocator;
@@ -84,13 +85,13 @@ const Twin = struct {
                 defer by_git.deinit();
                 var by_relic = try b.readLog(io, ref_mod.stash);
                 defer by_relic.deinit();
-                try testing.expectEqual(by_git.entries.len, by_relic.entries.len);
+                try expect.equal(by_git.entries.len, by_relic.entries.len);
                 for (by_git.entries, by_relic.entries) |x, y| {
                     try testing.expect(x.old.eql(y.old));
                     try testing.expect(x.new.eql(y.new));
                     try testing.expectEqualStrings(x.who.name, y.who.name);
                     try testing.expectEqualStrings(x.who.email, y.who.email);
-                    try testing.expectEqual(x.who.when_secs, y.who.when_secs);
+                    try expect.equal(x.who.when_secs, y.who.when_secs);
                     try testing.expectEqualStrings(x.message, y.message);
                 }
             },
@@ -101,11 +102,11 @@ const Twin = struct {
     fn expectNoStash(t: *Twin, io: Io) !void {
         t.relic.report_failures = false;
         defer t.relic.report_failures = true;
-        try testing.expectError(error.GitFailed, t.relic.exec(io, &.{ "rev-parse", "-q", "--verify", "refs/stash" }));
+        try expect.failure(error.GitFailed, t.relic.exec(io, &.{ "rev-parse", "-q", "--verify", "refs/stash" }));
         var captured = try t.relic.capture(io, &.{ "reflog", "exists", "refs/stash" });
         defer captured.deinit(t.relic.gpa);
         try testing.expect(captured.code != 0);
-        try testing.expectError(error.FileNotFound, t.relic.readFile(io, ".git/logs/refs/stash"));
+        try expect.failure(error.FileNotFound, t.relic.readFile(io, ".git/logs/refs/stash"));
     }
 
     fn destroy(t: *Twin, gpa: Allocator) void {
@@ -145,7 +146,7 @@ const Twin = struct {
     fn expectSameFile(t: *Twin, io: Io, path: []const u8) !void {
         const a = t.git.readFile(io, path) catch |err| switch (err) {
             error.FileNotFound => {
-                try testing.expectError(error.FileNotFound, t.relic.readFile(io, path));
+                try expect.failure(error.FileNotFound, t.relic.readFile(io, path));
                 return;
             },
             else => |e| return e,
@@ -253,7 +254,7 @@ test "nothing to stash is no stash" {
         defer repo.deinit(io);
         try testing.expect((try stash.push(io, &repo, .{ .who = who })) == null);
         var refusal: stash.Refusal = .{};
-        try testing.expectError(error.PathspecMatchesNothing, stash.push(io, &repo, .{ .who = who, .paths = &.{"missing"}, .refusal = &refusal }));
+        try expect.failure(error.PathspecMatchesNothing, stash.push(io, &repo, .{ .who = who, .paths = &.{"missing"}, .refusal = &refusal }));
         try testing.expectEqualStrings("missing", refusal.path());
     }
 }
@@ -283,7 +284,7 @@ test "git's stash is applied and popped here as git applies and pops it" {
                 var applied = try stash.apply(io, &repo, 0, .{ .index = with_index });
                 defer applied.deinit();
                 try testing.expect(applied.isClean());
-                try testing.expectEqual(with_index, applied.index_restored);
+                try expect.equal(with_index, applied.index_restored);
             }
             try twin.expectSameState(io, &(files ++ [_][]const u8{".gitignore"}));
             try twin.expectSame(io, &.{"diff"});
@@ -322,10 +323,10 @@ test "an index git cannot restore as a patch is not restored here either" {
         try twin.both(io, &.{ "commit", "-q", "-am", "near" });
 
         twin.git.report_failures = false;
-        try testing.expectError(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q", "--index" }));
+        try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q", "--index" }));
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        try testing.expectError(error.IndexConflict, stash.apply(io, &repo, 0, .{ .index = true }));
+        try expect.failure(error.IndexConflict, stash.apply(io, &repo, 0, .{ .index = true }));
         try twin.expectSameState(io, &files);
 
         // Without the index, both merge it.
@@ -349,14 +350,14 @@ test "a conflicting stash leaves git's stages and markers, and pop keeps it" {
         try twin.both(io, &.{ "commit", "-q", "-am", "the same lines" });
 
         twin.git.report_failures = false;
-        try testing.expectError(error.GitFailed, twin.git.exec(io, &.{ "stash", "pop", "-q" }));
+        try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "pop", "-q" }));
         {
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
             var popped = try stash.pop(io, &repo, 0, .{});
             defer popped.deinit();
             try testing.expect(!popped.dropped);
-            try testing.expectEqual(@as(usize, 2), popped.conflicts.len);
+            try expect.equal(@as(usize, 2), popped.conflicts.len);
             try testing.expectEqualStrings("a.txt", popped.conflicts[0]);
         }
         try twin.expectSameState(io, &files);
@@ -385,7 +386,7 @@ test "a stash whose directory rename splits stays, unclean with nothing conflict
         try twin.both(io, &.{ "commit", "-q", "-m", "adds" });
 
         twin.git.report_failures = false;
-        try testing.expectError(error.GitFailed, twin.git.exec(io, &.{ "stash", "pop", "-q" }));
+        try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "pop", "-q" }));
         {
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
@@ -393,7 +394,7 @@ test "a stash whose directory rename splits stays, unclean with nothing conflict
             defer popped.deinit();
             try testing.expect(!popped.dropped);
             try testing.expect(!popped.isClean());
-            try testing.expectEqual(@as(usize, 0), popped.conflicts.len);
+            try expect.equal(@as(usize, 0), popped.conflicts.len);
         }
         try twin.expectSameState(io, &.{ "dir/a", "dir/b", "dir/c", "x/a", "y/b" });
         try twin.expectSame(io, &.{ "stash", "list" });
@@ -413,17 +414,17 @@ test "a stash that would overwrite local changes or untracked files is refused a
 
         twin.git.report_failures = false;
         try twin.write(io, "b.txt", "bee, local\n");
-        try testing.expectError(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q" }));
+        try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q" }));
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
         var refusal: stash.Refusal = .{};
-        try testing.expectError(error.LocalChangesWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal }));
+        try expect.failure(error.LocalChangesWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal }));
         try testing.expectEqualStrings("b.txt", refusal.path());
         try twin.expectSameState(io, &files);
 
         try twin.both(io, &.{ "checkout", "b.txt" });
         try twin.write(io, "new.txt", "in the way\n");
-        try testing.expectError(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal }));
+        try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal }));
         try testing.expectEqualStrings("new.txt", refusal.path());
         const kept = try twin.relic.readFile(io, "new.txt");
         defer gpa.free(kept);
@@ -449,7 +450,7 @@ test "dropping and clearing leave git's list" {
         {
             var l = try stash.list(io, &repo);
             defer l.deinit();
-            try testing.expectEqual(@as(usize, 3), l.entries.len);
+            try expect.equal(@as(usize, 3), l.entries.len);
             try testing.expectEqualStrings("On main: third", l.entries[0].message);
         }
 
@@ -484,7 +485,7 @@ test "dropping and clearing leave git's list" {
         try stash.clear(io, &repo, .{});
         try twin.expectSame(io, &.{ "stash", "list" });
         try twin.expectNoStash(io);
-        try testing.expectError(error.NoSuchStash, stash.drop(io, &repo, 0, .{}));
+        try expect.failure(error.NoSuchStash, stash.drop(io, &repo, 0, .{}));
     }
 }
 
@@ -524,7 +525,7 @@ test "stashes pushed and dropped here are git's list: two pushes keep both, the 
         try twin.expectNoStash(io);
         var l = try stash.list(io, &repo);
         defer l.deinit();
-        try testing.expectEqual(@as(usize, 0), l.entries.len);
+        try expect.equal(@as(usize, 0), l.entries.len);
     }
 }
 
@@ -557,7 +558,7 @@ test "a stash goes through the clean and smudge filters as git's does" {
         defer drivers.deinit(io);
         const programs: program.Programs = .{ .environ = &twin.environ };
         // Without the permission to run the required filter, nothing is stashed.
-        try testing.expectError(error.UnsupportedAttribute, stash.push(io, &repo, .{ .who = who, .untracked = .include }));
+        try expect.failure(error.UnsupportedAttribute, stash.push(io, &repo, .{ .who = who, .untracked = .include }));
         _ = try stash.push(io, &repo, .{ .who = who, .untracked = .include, .filters = &drivers, .programs = programs });
         try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2", "stash^3" });
         try twin.expectSameState(io, &.{ "a.up", "b.up" });

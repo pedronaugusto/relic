@@ -6,6 +6,7 @@
 const ErrorNamespace = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -80,10 +81,10 @@ test "a .git file is read as git reads it" {
     // The path keeps every byte but the line ending, spaces included.
     try testing.expectEqualStrings(" spaced ", target("gitdir:  spaced \n").?);
     // git requires the space after the colon and nothing before the word.
-    try testing.expectEqual(@as(?[]const u8, null), target("gitdir:../x\n"));
-    try testing.expectEqual(@as(?[]const u8, null), target(" gitdir: ../x\n"));
-    try testing.expectEqual(@as(?[]const u8, null), target("gitdir: \n"));
-    try testing.expectEqual(@as(?[]const u8, null), target("ref: refs/heads/main\n"));
+    try expect.equal(@as(?[]const u8, null), target("gitdir:../x\n"));
+    try expect.equal(@as(?[]const u8, null), target(" gitdir: ../x\n"));
+    try expect.equal(@as(?[]const u8, null), target("gitdir: \n"));
+    try expect.equal(@as(?[]const u8, null), target("ref: refs/heads/main\n"));
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -93,7 +94,7 @@ test "a .git file is read as git reads it" {
     const read_back = (try read(gpa, io, tmp.dir, ".git")).?;
     defer gpa.free(read_back);
     try testing.expectEqualStrings("inner", read_back);
-    try testing.expectEqual(@as(?[]u8, null), try read(gpa, io, tmp.dir, "missing"));
+    try expect.equal(@as(?[]u8, null), try read(gpa, io, tmp.dir, "missing"));
     try tmp.dir.createDirPath(io, "inner");
     var opened = try open(io, tmp.dir, read_back, .{});
     opened.deinit(io);

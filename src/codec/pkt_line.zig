@@ -15,6 +15,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Io = std.Io;
@@ -157,12 +158,12 @@ test "a message written is the message read" {
     var fixed: Io.Reader = .fixed(out.written());
     var in = fixed.limited(.unlimited, &buffer);
     try testing.expectEqualStrings("command=ls-refs\n", (try read(&in.interface)).data.readForParse());
-    try testing.expectEqual(Packet.delim, try read(&in.interface));
+    try expect.equal(Packet.delim, try read(&in.interface));
     try testing.expectEqualStrings("ref-prefix refs/heads/\n", (try read(&in.interface)).data.readForParse());
     try testing.expectEqualStrings("", (try read(&in.interface)).data.readForParse());
-    try testing.expectEqual(Packet.flush, try read(&in.interface));
-    try testing.expectEqual(Packet.response_end, try read(&in.interface));
-    try testing.expectError(error.EndOfStream, read(&in.interface));
+    try expect.equal(Packet.flush, try read(&in.interface));
+    try expect.equal(Packet.response_end, try read(&in.interface));
+    try expect.failure(error.EndOfStream, read(&in.interface));
 }
 
 test "a length that is not a line is refused by name" {
@@ -170,10 +171,10 @@ test "a length that is not a line is refused by name" {
         var padded: [max_line]u8 = @splat('x');
         @memcpy(padded[0..4], bytes);
         var in: Io.Reader = .fixed(&padded);
-        try testing.expectError(error.BadPacket, read(&in));
+        try expect.failure(error.BadPacket, read(&in));
     }
-    try testing.expectEqual(@as(?usize, 0xfff0), parseLength("FFF0"));
-    try testing.expectEqual(@as(?usize, max_line), parseLength("fff0"));
+    try expect.equal(@as(?usize, 0xfff0), parseLength("FFF0"));
+    try expect.equal(@as(?usize, max_line), parseLength("fff0"));
 }
 
 test "data past the longest line is refused before a byte is written" {
@@ -182,8 +183,8 @@ test "data past the longest line is refused before a byte is written" {
     const long = try testing.allocator.alloc(u8, max_data + 1);
     defer testing.allocator.free(long);
     @memset(long, 'a');
-    try testing.expectError(error.PacketTooLong, write(&out.writer, long));
-    try testing.expectEqual(@as(usize, 0), out.written().len);
+    try expect.failure(error.PacketTooLong, write(&out.writer, long));
+    try expect.equal(@as(usize, 0), out.written().len);
     try write(&out.writer, long[0..max_data]);
     try testing.expectEqualStrings("fff0", out.written()[0..4]);
 }
@@ -224,8 +225,8 @@ test "git's own advertisement reads as lines, then a flush" {
             else => return error.TestUnexpectedResult,
         }
     }
-    try testing.expectError(error.EndOfStream, read(&in.interface));
-    try testing.expectEqual(@as(usize, 3), names.items.len);
+    try expect.failure(error.EndOfStream, read(&in.interface));
+    try expect.equal(@as(usize, 3), names.items.len);
     try testing.expectEqualStrings("HEAD", names.items[0]);
     try testing.expectEqualStrings("refs/heads/main", names.items[1]);
     try testing.expectEqualStrings("refs/tags/v1", names.items[2]);

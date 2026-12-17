@@ -3,6 +3,7 @@
 //! diffstat, a wrapped line and a padded name are measured with these.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 
 /// A closed range of code points.
 const Interval = struct { first: u21, last: u21 };
@@ -599,23 +600,23 @@ test "the tables are sorted and a lookup finds both ends of a range" {
 }
 
 test "wide, combining and control characters take git's columns" {
-    try std.testing.expectEqual(@as(i8, 1), width('a'));
-    try std.testing.expectEqual(@as(i8, -1), width('\t'));
-    try std.testing.expectEqual(@as(i8, 0), width(0));
-    try std.testing.expectEqual(@as(i8, -1), width(0x7f));
-    try std.testing.expectEqual(@as(i8, -1), width(0x9f));
-    try std.testing.expectEqual(@as(i8, 1), width(0xa0));
-    try std.testing.expectEqual(@as(i8, 0), width(0x0301));
-    try std.testing.expectEqual(@as(i8, 2), width(0x4e2d));
+    try expect.equal(@as(i8, 1), width('a'));
+    try expect.equal(@as(i8, -1), width('\t'));
+    try expect.equal(@as(i8, 0), width(0));
+    try expect.equal(@as(i8, -1), width(0x7f));
+    try expect.equal(@as(i8, -1), width(0x9f));
+    try expect.equal(@as(i8, 1), width(0xa0));
+    try expect.equal(@as(i8, 0), width(0x0301));
+    try expect.equal(@as(i8, 2), width(0x4e2d));
     try std.testing.expect(decode("\xed\xa0\x80") == null);
-    try std.testing.expectEqual(@as(u21, 0x4e2d), decode("\xe4\xb8\xad").?.char);
+    try expect.equal(@as(u21, 0x4e2d), decode("\xe4\xb8\xad").?.char);
 }
 
 test "string columns ignore controls and fall back to bytes for invalid UTF-8" {
-    try std.testing.expectEqual(@as(usize, 0), strWidth(""));
-    try std.testing.expectEqual(@as(usize, 4), strWidth("a中e\u{0301}\u{200b}\t\x7f\u{0085}"));
+    try expect.equal(@as(usize, 0), strWidth(""));
+    try expect.equal(@as(usize, 4), strWidth("a中e\u{0301}\u{200b}\t\x7f\u{0085}"));
     // Git 2.55's tables include recent combining marks and wide symbols.
-    try std.testing.expectEqual(@as(usize, 2), strWidth("\u{1ae0}\u{1faea}"));
+    try expect.equal(@as(usize, 2), strWidth("\u{1ae0}\u{1faea}"));
     for ([_][]const u8{
         "\x80",         "\xc0\xaf",     "\xe4\xb8",         "\xed\xa0\x80",
         "\xef\xbf\xbe", "\xef\xbf\xbf", "\xf4\x90\x80\x80",
@@ -623,7 +624,7 @@ test "string columns ignore controls and fall back to bytes for invalid UTF-8" {
         try std.testing.expect(decode(invalid) == null);
         var buf: [16]u8 = undefined;
         const text = try std.mem.print(&buf, "中{s}", .{invalid});
-        try std.testing.expectEqual(text.len, strWidth(text));
+        try expect.equal(text.len, strWidth(text));
     }
 }
 

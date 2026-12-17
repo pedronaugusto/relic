@@ -10,6 +10,7 @@
 //! (`legacy_disputes.zig`, designs/relic.md §14).
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -132,7 +133,7 @@ test "UTF-16 and UTF-32 files are stored as UTF-8 and checked out as git checks 
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const ours = try twin.ours.dir.readFileAlloc(io, file[0], arena.allocator(), .limited(1 << 20));
-            try testing.expectEqualSlices(u8, try encoding.fromUtf8(arena.allocator(), e, text), ours);
+            try expect.equalSlices(u8, try encoding.fromUtf8(arena.allocator(), e, text), ours);
             try testing.expect(std.mem.startsWith(u8, ours, "\xff\xfe"));
             continue;
         };
@@ -158,8 +159,8 @@ test "a file that breaks git's byte order mark rules is refused when it is store
         var twin = try ft.Twin.init(gpa, io, &.{}, &.{ .{ ".gitattributes", attributes }, case });
         defer twin.deinit();
         twin.theirs.report_failures = false;
-        try testing.expectError(error.GitFailed, twin.theirs.run(io, &.{ "add", "-A" }));
-        testing.expectError(error.WorkingTreeEncodingFailed, ft.relicAdd(gpa, io, twin.ours.dir, .{})) catch |err| {
+        try expect.failure(error.GitFailed, twin.theirs.run(io, &.{ "add", "-A" }));
+        expect.failure(error.WorkingTreeEncodingFailed, ft.relicAdd(gpa, io, twin.ours.dir, .{})) catch |err| {
             std.debug.print("{s} was stored\n", .{case[0]});
             return err;
         };
@@ -177,7 +178,7 @@ test "an encoding other than UTF-8, UTF-16 and UTF-32 is refused by name, and tr
     for (cases) |case| {
         var twin = try ft.Twin.init(gpa, io, &.{}, &.{ .{ ".gitattributes", case.attrs }, .{ "a.txt", "plain\n" } });
         defer twin.deinit();
-        try testing.expectError(case.err, ft.relicAdd(gpa, io, twin.ours.dir, .{}));
+        try expect.failure(case.err, ft.relicAdd(gpa, io, twin.ours.dir, .{}));
     }
     // git dies over true and false too.
     var r = try testgit.Repo.init(gpa, io, &.{});
@@ -185,7 +186,7 @@ test "an encoding other than UTF-8, UTF-16 and UTF-32 is refused by name, and tr
     try r.writeFile(io, ".gitattributes", "*.txt working-tree-encoding\n");
     try r.writeFile(io, "a.txt", "plain\n");
     r.report_failures = false;
-    try testing.expectError(error.GitFailed, r.run(io, &.{ "add", "-A" }));
+    try expect.failure(error.GitFailed, r.run(io, &.{ "add", "-A" }));
 }
 
 /// Write `bytes` as an object of `kind` and return its name.
@@ -590,8 +591,8 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
     const mingw = try heldIconv(a, "C:/Program Files/Git/mingw64/libexec/git-core");
     try testing.expectEqualStrings("C:/Program Files/Git", mingw.tree);
     try testing.expectEqualStrings("mingw64/bin/libiconv-2.dll", mingw.dll);
-    try testing.expectError(error.NotAGitExecPath, heldIconv(a, "/usr/lib/git"));
-    try testing.expectError(error.NotAGitExecPath, heldIconv(a, "D:/Git/ucrt64/bin"));
+    try expect.failure(error.NotAGitExecPath, heldIconv(a, "/usr/lib/git"));
+    try expect.failure(error.NotAGitExecPath, heldIconv(a, "D:/Git/ucrt64/bin"));
 }
 
 /// The iconv the host's git converts through: Apple's on macOS, Git for
@@ -663,12 +664,12 @@ fn hostOf(os: std.Target.Os.Tag, abi: std.Target.Abi) Host {
 
 test "the C library a git links is read from its program's interpreter: musl's loader or none is musl's, glibc's is glibc's" {
     var buffer: [256]u8 = undefined;
-    try testing.expectEqual(Host.musl, libcOf(elfWith(&buffer, "/lib/ld-musl-riscv64.so.1\x00")));
-    try testing.expectEqual(Host.glibc, libcOf(elfWith(&buffer, "/lib64/ld-linux-x86-64.so.2\x00")));
-    try testing.expectEqual(Host.glibc, libcOf(elfWith(&buffer, "/lib/ld-linux-aarch64.so.1\x00")));
-    try testing.expectEqual(Host.musl, libcOf(elfWith(&buffer, null)));
-    try testing.expectEqual(Host.other, libcOf(elfWith(&buffer, "/libexec/ld-elf.so.1\x00")));
-    try testing.expectEqual(Host.other, libcOf("#!/bin/sh\nexec git \"$@\"\n"));
+    try expect.equal(Host.musl, libcOf(elfWith(&buffer, "/lib/ld-musl-riscv64.so.1\x00")));
+    try expect.equal(Host.glibc, libcOf(elfWith(&buffer, "/lib64/ld-linux-x86-64.so.2\x00")));
+    try expect.equal(Host.glibc, libcOf(elfWith(&buffer, "/lib/ld-linux-aarch64.so.1\x00")));
+    try expect.equal(Host.musl, libcOf(elfWith(&buffer, null)));
+    try expect.equal(Host.other, libcOf(elfWith(&buffer, "/libexec/ld-elf.so.1\x00")));
+    try expect.equal(Host.other, libcOf("#!/bin/sh\nexec git \"$@\"\n"));
 }
 
 /// An x86_64 ELF program's start with one program header: its interpreter, or a load
@@ -732,33 +733,33 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
         .{ .len = 1, .first = 0x90, .last = 0x90, .apple = true, .glibc = false, .musl = true, .windows = false },
         .{ .len = 1, .first = 0x91, .last = 0x91, .apple = false, .glibc = true, .musl = false, .windows = false },
     };
-    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x80));
-    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x8f));
-    for ([_]Host{ .apple, .glibc, .windows, .other }) |on| try testing.expectEqual(Verdict.agrees, verdictOn(on, &ranges, 1, 0x85));
-    try testing.expectEqual(Verdict.standard, verdictOn(.musl, &ranges, 1, 0x90));
-    try testing.expectEqual(Verdict.standard, verdictOn(.apple, &ranges, 1, 0x90));
-    try testing.expectEqual(Verdict.standard, verdictOn(.other, &ranges, 1, 0x90));
-    try testing.expectEqual(Verdict.agrees, verdictOn(.glibc, &ranges, 1, 0x90));
-    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x91));
-    try testing.expectEqual(Verdict.standard, verdictOn(.glibc, &ranges, 1, 0x91));
+    try expect.equal(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x80));
+    try expect.equal(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x8f));
+    for ([_]Host{ .apple, .glibc, .windows, .other }) |on| try expect.equal(Verdict.agrees, verdictOn(on, &ranges, 1, 0x85));
+    try expect.equal(Verdict.standard, verdictOn(.musl, &ranges, 1, 0x90));
+    try expect.equal(Verdict.standard, verdictOn(.apple, &ranges, 1, 0x90));
+    try expect.equal(Verdict.standard, verdictOn(.other, &ranges, 1, 0x90));
+    try expect.equal(Verdict.agrees, verdictOn(.glibc, &ranges, 1, 0x90));
+    try expect.equal(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x91));
+    try expect.equal(Verdict.standard, verdictOn(.glibc, &ranges, 1, 0x91));
     // Another length, or a key past every range, is no range's.
-    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 2, 0x80));
-    try testing.expectEqual(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x92));
+    try expect.equal(Verdict.agrees, verdictOn(.musl, &ranges, 2, 0x80));
+    try expect.equal(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x92));
 
-    try testing.expectEqual(Host.musl, hostOf(.linux, .musl));
-    try testing.expectEqual(Host.musl, hostOf(.linux, .musleabihf));
-    try testing.expectEqual(Host.glibc, hostOf(.linux, .gnu));
-    try testing.expectEqual(Host.apple, hostOf(.macos, .none));
-    try testing.expectEqual(Host.windows, hostOf(.windows, .gnu));
-    try testing.expectEqual(Host.other, hostOf(.freebsd, .none));
+    try expect.equal(Host.musl, hostOf(.linux, .musl));
+    try expect.equal(Host.musl, hostOf(.linux, .musleabihf));
+    try expect.equal(Host.glibc, hostOf(.linux, .gnu));
+    try expect.equal(Host.apple, hostOf(.macos, .none));
+    try expect.equal(Host.windows, hostOf(.windows, .gnu));
+    try expect.equal(Host.other, hostOf(.freebsd, .none));
 
     // The record names musl's own: musl's iconv takes no "866", the name
     // relic's IBM866 is first listed under, so a musl git keeps every byte
     // in it where the three convert, and relic is held to the three.
     const ibm866 = disputesOf(&legacy_tables.ibm866);
-    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, ibm866.reads, 1, 0x80));
-    try testing.expectEqual(Verdict.agrees, verdictOn(.apple, ibm866.reads, 1, 0x80));
-    try testing.expectEqual(Verdict.meaning, verdictOn(.musl, ibm866.writes, 0, 0x410));
+    try expect.equal(Verdict.meaning, verdictOn(.musl, ibm866.reads, 1, 0x80));
+    try expect.equal(Verdict.agrees, verdictOn(.apple, ibm866.reads, 1, 0x80));
+    try expect.equal(Verdict.meaning, verdictOn(.musl, ibm866.writes, 0, 0x410));
 
     // musl's iconv writes a euro Latin-1 lacks as `*`, where the three
     // refuse it and git keeps the text: relic is held to keeping it.
@@ -784,7 +785,7 @@ fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21
     var i: usize = 0;
     var want: [2]u21 = undefined;
     const n = legacy.decodeAt(&standard, seq, &i, &want) orelse return error.TestUnexpectedResult;
-    testing.expectEqualSlices(u21, want[0..n], cps) catch |err| {
+    expect.equalSlices(u21, want[0..n], cps) catch |err| {
         std.debug.print("{x} in {s}: relic reads it otherwise than the standard\n", .{ seq, @tagName(l.encoding) });
         return err;
     };
@@ -803,7 +804,7 @@ fn heldToStandardWrite(l: *const legacy.Legacy, cp: u21, bytes: []const u8) !boo
     var i: usize = 0;
     var want: [4]u8 = undefined;
     const n = legacy.encodeAt(&standard, &.{cp}, &i, &want) orelse return error.TestUnexpectedResult;
-    testing.expectEqualSlices(u8, want[0..n], bytes) catch |err| {
+    expect.equalSlices(u8, want[0..n], bytes) catch |err| {
         std.debug.print("U+{X:0>4} in {s}: relic writes it otherwise than the standard\n", .{ cp, @tagName(l.encoding) });
         return err;
     };
@@ -937,9 +938,9 @@ test "core.checkRoundtripEncoding converts a stored file back and refuses one th
             error.WorkingTreeEncodingRoundtrip => null,
             else => |e| return e,
         };
-        if (builtin.target.os.tag == .linux) try testing.expectEqual(case.linux, ours_tree != null);
+        if (builtin.target.os.tag == .linux) try expect.equal(case.linux, ours_tree != null);
         if ((try host()) == .musl and theirs_ok != case.linux) continue;
-        testing.expectEqual(theirs_ok, ours_tree != null) catch |err| {
+        expect.equal(theirs_ok, ours_tree != null) catch |err| {
             std.debug.print("{?s} with {s}: git {s} it\n", .{ case.list, case.file[0], if (theirs_ok) "stored" else "refused" });
             return err;
         };

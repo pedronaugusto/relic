@@ -11,6 +11,7 @@
 
 const testgit = @import("../testing/git.zig");
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
@@ -370,7 +371,7 @@ test "a ref name is checked as git check-ref-format checks it, under every flag"
             for (combination.args, 1..) |arg, i| argv[i] = arg;
             argv[combination.args.len + 1] = name;
             const theirs = if (repo.exec(io, argv[0 .. combination.args.len + 2])) true else |_| false;
-            testing.expectEqual(theirs, checkFormat(name, combination.flags)) catch |err| {
+            expect.equal(theirs, checkFormat(name, combination.flags)) catch |err| {
                 std.debug.print("check-ref-format (onelevel {}, pattern {}) {s}\n", .{ combination.flags.allow_onelevel, combination.flags.pattern, name });
                 return err;
             };
@@ -401,7 +402,7 @@ test "root refs and special refs are told apart as git tells them" {
         try testing.expect(checkFormat(root.name(), .{ .allow_onelevel = true }));
     }
     inline for (comptime std.enums.values(Special)) |special| {
-        try testing.expectEqual(special, Special.of(special.name()).?);
+        try expect.equal(special, Special.of(special.name()).?);
     }
 }
 
@@ -423,7 +424,7 @@ test "a worktree-qualified name reaches the worktree git's parse_worktree_ref na
     };
     for (cases) |case| {
         const parsed = parseWorktreeRef(case.name);
-        try testing.expectEqual(case.owner, parsed.owner);
+        try expect.equal(case.owner, parsed.owner);
         try testing.expectEqualStrings(case.id, parsed.id);
         try testing.expectEqualStrings(case.bare, parsed.bare);
     }

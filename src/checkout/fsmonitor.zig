@@ -27,6 +27,7 @@
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -561,7 +562,7 @@ test "an answer's paths and a directory's entries are taken out of what is vouch
     // In index order: a, d.txt, d/x, d/y/z, e.
     var got: [5]bool = undefined;
     for (index.entries.items, &got) |e, *g| g.* = e.fsmonitor_valid;
-    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, true }, &got);
+    try expect.equalSlices(bool, &.{ false, true, false, false, true }, &got);
     try std.testing.expect((try splitPaths(gpa, "/")) == null);
 }
 
@@ -594,7 +595,7 @@ test "a git directory on another machine's volume has its socket in fsmonitor.so
     }
     var bare = try config_mod.Config.parseText(gpa, "[fsmonitor]\n\tsocketDir\n", .local);
     defer bare.deinit();
-    try std.testing.expectError(error.MissingPath, movedSocket(arena, io, &bare, dirs));
+    try expect.failure(error.MissingPath, movedSocket(arena, io, &bare, dirs));
 }
 
 test "a working tree whose volume cannot be asked has no monitor, and a local one has its socket in the git directory" {
@@ -615,8 +616,8 @@ test "a working tree whose volume cannot be asked has no monitor, and a local on
         defer config.deinit();
         const h = try airlock_testing.Seam.create(gpa, std.testing.io, .{ .plan = &.{airlock_testing.always(.statfs, airlock_testing.io_error)} });
         defer h.destroy();
-        try std.testing.expectEqual(null, try configured(arena, h.io(), &config, dirs, programs));
+        try expect.equal(null, try configured(arena, h.io(), &config, dirs, programs));
         const source = (try configured(arena, std.testing.io, &config, dirs, programs)).?;
-        if (source == .daemon) try std.testing.expectEqual(null, source.daemon.socket);
+        if (source == .daemon) try expect.equal(null, source.daemon.socket);
     }
 }

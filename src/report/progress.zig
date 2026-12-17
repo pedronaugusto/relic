@@ -6,6 +6,7 @@
 //! passes no `Progress` hears nothing and loses nothing.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 
 /// Something worth telling the caller.
 pub const Event = union(enum) {
@@ -165,7 +166,7 @@ test "a remote's control characters are shown, colour kept by default, as git 2.
     var buf: [64]u8 = undefined;
     const text = "\x1b[31mred\x1b[m \x1b]0;title\x07 \x1b[2J\x1b[3G\x7f\tok\r\n";
     var got = sanitize(text, .{}, &buf);
-    try std.testing.expectEqual(text.len, got.read);
+    try expect.equal(text.len, got.read);
     try std.testing.expectEqualStrings("\x1b[31mred\x1b[m ^[]0;title^G ^[[2J^[[3G^?\tok^M\n", buf[0..got.written]);
     got = sanitize(text, .none, &buf);
     try std.testing.expectEqualStrings("^[[31mred^[[m ^[]0;title^G ^[[2J^[[3G^?\tok^M\n", buf[0..got.written]);
@@ -203,7 +204,7 @@ test "no progress is heard and nothing breaks" {
     const p: Progress = .{ .reporter = &seen.interface };
     Progress.emit(p, .{ .received = 41 });
     Progress.emit(p, .{ .received = 1 });
-    try std.testing.expectEqual(@as(u64, 42), seen.count);
+    try expect.equal(@as(u64, 42), seen.count);
 }
 
 /// All errors reported by this namespace.

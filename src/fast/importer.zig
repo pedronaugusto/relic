@@ -27,6 +27,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const fast_input = @import("input.zig");
 const config_mod = @import("../config/config.zig");
@@ -1881,9 +1882,9 @@ fn fanoutPath(hex: []const u8, fanout: u8, buf: []u8) []const u8 {
 }
 
 test "a tree's entries sort as git sorts them, a directory as its name and a slash" {
-    try std.testing.expectEqual(std.math.Order.lt, baseNameCompare("a.c", 0o100644, "a", dir_mode));
-    try std.testing.expectEqual(std.math.Order.gt, baseNameCompare("a0", 0o100644, "a", dir_mode));
-    try std.testing.expectEqual(std.math.Order.lt, baseNameCompare("a", 0o100644, "a.c", 0o100644));
+    try expect.equal(std.math.Order.lt, baseNameCompare("a.c", 0o100644, "a", dir_mode));
+    try expect.equal(std.math.Order.gt, baseNameCompare("a0", 0o100644, "a", dir_mode));
+    try expect.equal(std.math.Order.lt, baseNameCompare("a", 0o100644, "a.c", 0o100644));
 }
 
 test "a note's path splits a byte off per level of fanout" {
@@ -1892,9 +1893,9 @@ test "a note's path splits a byte off per level of fanout" {
     try std.testing.expectEqualStrings(hex, fanoutPath(hex, 0, &buf));
     try std.testing.expectEqualStrings("01/23456789abcdef0123456789abcdef01234567", fanoutPath(hex, 1, &buf));
     try std.testing.expectEqualStrings("01/23/456789abcdef0123456789abcdef01234567", fanoutPath(hex, 2, &buf));
-    try std.testing.expectEqual(@as(u8, 0), fanoutFor(255));
-    try std.testing.expectEqual(@as(u8, 1), fanoutFor(256));
-    try std.testing.expectEqual(@as(u8, 2), fanoutFor(65536));
+    try expect.equal(@as(u8, 0), fanoutFor(255));
+    try expect.equal(@as(u8, 1), fanoutFor(256));
+    try expect.equal(@as(u8, 2), fanoutFor(65536));
 }
 
 test "a raw date is seconds and a zone, the zone no more than fourteen hours unless permissive" {

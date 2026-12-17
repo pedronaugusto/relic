@@ -12,6 +12,7 @@
 //! git asks the C library's local time for.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const ctype = @import("ctype.zig");
 const shakedown = @import("shakedown");
@@ -592,12 +593,12 @@ pub fn parseExpiry(value: []const u8, clock: Context) ?Expiry {
 test "the expiry words git reads" {
     const clock: Context = .{ .now = timestamp(1_700_000_000) };
     const day = 24 * 60 * 60;
-    try std.testing.expectEqual(@as(?Expiry, .fromRaw(0)), parseExpiry("never", clock));
-    try std.testing.expectEqual(@as(?Expiry, .fromRaw(0)), parseExpiry("false", clock));
-    try std.testing.expectEqual(@as(?Expiry, expire_all), parseExpiry("now", clock));
-    try std.testing.expectEqual(@as(?Expiry, expire_all), parseExpiry("all", clock));
-    try std.testing.expectEqual(@as(?Expiry, .fromRaw(1_700_000_000 - 2 * day)), parseExpiry("2.days.ago", clock));
-    try std.testing.expectEqual(@as(?Expiry, null), parseExpiry("not a date at all", clock));
+    try expect.equal(@as(?Expiry, .fromRaw(0)), parseExpiry("never", clock));
+    try expect.equal(@as(?Expiry, .fromRaw(0)), parseExpiry("false", clock));
+    try expect.equal(@as(?Expiry, expire_all), parseExpiry("now", clock));
+    try expect.equal(@as(?Expiry, expire_all), parseExpiry("all", clock));
+    try expect.equal(@as(?Expiry, .fromRaw(1_700_000_000 - 2 * day)), parseExpiry("2.days.ago", clock));
+    try expect.equal(@as(?Expiry, null), parseExpiry("not a date at all", clock));
 }
 
 /// `approxidate_str`'s state: the date being built, the time now, a
@@ -1313,33 +1314,33 @@ test "a calendar's moment is the time it was made from, and a day that does not 
     const times = [_]i64{ 0, -1, 86399, 86400, 951782400, 951868799, 1_700_000_000, -62167219200, -62167219201, 253402300799, -62135596800, std.math.maxInt(i64), std.math.minInt(i64) + 86400 * 366 };
     for (times) |t| {
         const cal = calendarOf(t);
-        try std.testing.expectEqual(t, cal.moment().?);
+        try expect.equal(t, cal.moment().?);
         if (cal.year >= 0 and cal.year <= 9999) {
             const read = Calendar.fromFields(@intCast(cal.year), @as(u32, cal.month) + 1, cal.day, cal.hour, cal.minute, cal.second).?;
-            try std.testing.expectEqual(cal, read);
+            try expect.equal(cal, read);
         }
     }
     var prng: std.Random.DefaultPrng = .init(0x5eed);
     for (0..10_000) |_| {
         const t = prng.random().intRangeAtMost(i64, -62167219200, 253402300799);
         const cal = calendarOf(t);
-        try std.testing.expectEqual(t, cal.moment().?);
-        try std.testing.expectEqual(cal, Calendar.fromFields(@intCast(cal.year), @as(u32, cal.month) + 1, cal.day, cal.hour, cal.minute, cal.second).?);
+        try expect.equal(t, cal.moment().?);
+        try expect.equal(cal, Calendar.fromFields(@intCast(cal.year), @as(u32, cal.month) + 1, cal.day, cal.hour, cal.minute, cal.second).?);
     }
-    try std.testing.expectEqual(null, Calendar.fromFields(2023, 2, 29, 0, 0, 0));
+    try expect.equal(null, Calendar.fromFields(2023, 2, 29, 0, 0, 0));
     try std.testing.expect(Calendar.fromFields(2024, 2, 29, 0, 0, 0) != null);
-    try std.testing.expectEqual(null, Calendar.fromFields(1900, 2, 29, 0, 0, 0));
+    try expect.equal(null, Calendar.fromFields(1900, 2, 29, 0, 0, 0));
     try std.testing.expect(Calendar.fromFields(2000, 2, 29, 0, 0, 0) != null);
-    try std.testing.expectEqual(null, Calendar.fromFields(2023, 4, 31, 0, 0, 0));
-    try std.testing.expectEqual(null, Calendar.fromFields(2023, 13, 1, 0, 0, 0));
-    try std.testing.expectEqual(null, Calendar.fromFields(2023, 1, 1, 24, 0, 0));
-    try std.testing.expectEqual(null, Calendar.fromFields(10000, 1, 1, 0, 0, 0));
+    try expect.equal(null, Calendar.fromFields(2023, 4, 31, 0, 0, 0));
+    try expect.equal(null, Calendar.fromFields(2023, 13, 1, 0, 0, 0));
+    try expect.equal(null, Calendar.fromFields(2023, 1, 1, 24, 0, 0));
+    try expect.equal(null, Calendar.fromFields(10000, 1, 1, 0, 0, 0));
     // A calendar no timestamp holds has no moment.
     var far = calendarOf(0);
     far.year = std.math.maxInt(i64);
-    try std.testing.expectEqual(null, far.moment());
+    try expect.equal(null, far.moment());
     far.year = std.math.minInt(i64);
-    try std.testing.expectEqual(null, far.moment());
+    try expect.equal(null, far.moment());
 }
 
 test "a fixed form is shown as show shows it, and asks no clock" {
@@ -1372,10 +1373,10 @@ test "an approximate date past what 64 bits of seconds hold is no date" {
     const ctx: Context = .{ .now = timestamp(1_700_000_000) };
     // A clock at the last second 64 bits hold, an hour east of UTC: its local time is past them.
     const end: Context = .{ .now = timestamp(std.math.maxInt(i64)), .local_offset_minutes = 60 };
-    try std.testing.expectEqual(@as(?i64, null), approximate("yesterday", end));
-    try std.testing.expectEqual(@as(?i64, null), approximate("3 days ago", end));
+    try expect.equal(@as(?i64, null), approximate("yesterday", end));
+    try expect.equal(@as(?i64, null), approximate("3 days ago", end));
     // A day before the time now is a date.
-    try std.testing.expectEqual(@as(?i64, 1_700_000_000 - 24 * 60 * 60), approximate("yesterday", ctx));
+    try expect.equal(@as(?i64, 1_700_000_000 - 24 * 60 * 60), approximate("yesterday", ctx));
 }
 
 test "locale date year width changes percent x without changing percent D" {
@@ -1502,10 +1503,10 @@ test "fuzz: any text is an approximate date or none, never a crash" {
 
 test "mail dates read as git reads them" {
     const ctx: Context = .{ .now = timestamp(1_800_000_000) };
-    try std.testing.expectEqual(Parsed{ .secs = 1700000000, .offset_minutes = 60 }, parse("Tue, 14 Nov 2023 23:13:20 +0100", ctx).?);
-    try std.testing.expectEqual(Parsed{ .secs = 1700000000, .offset_minutes = 0 }, parse("14 Nov 2023 22:13:20 GMT", ctx).?);
-    try std.testing.expectEqual(Parsed{ .secs = 1700000000, .offset_minutes = -300 }, parse("2023-11-14 17:13:20 -0500", ctx).?);
-    try std.testing.expectEqual(Parsed{ .secs = 1700000000, .offset_minutes = 120 }, parse("@1700000000 +0200", ctx).?);
+    try expect.equal(Parsed{ .secs = 1700000000, .offset_minutes = 60 }, parse("Tue, 14 Nov 2023 23:13:20 +0100", ctx).?);
+    try expect.equal(Parsed{ .secs = 1700000000, .offset_minutes = 0 }, parse("14 Nov 2023 22:13:20 GMT", ctx).?);
+    try expect.equal(Parsed{ .secs = 1700000000, .offset_minutes = -300 }, parse("2023-11-14 17:13:20 -0500", ctx).?);
+    try expect.equal(Parsed{ .secs = 1700000000, .offset_minutes = 120 }, parse("@1700000000 +0200", ctx).?);
     try std.testing.expect(parse("not a date", ctx) == null);
     // A stamp past a time's range is not a stamp, as git's `TIME_MAX` is
     // not: the text goes on to the general reader, as in git.

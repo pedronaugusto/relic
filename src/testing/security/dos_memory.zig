@@ -4,6 +4,7 @@
 //! each object a client has is kept once, whatever its type.
 
 const std = @import("std");
+const expect = @import("../expect.zig");
 const Io = std.Io;
 
 const local = @import("../../transport/local.zig");
@@ -65,11 +66,11 @@ fn acks(gpa: std.mem.Allocator, io: Io, version: protocol.Version, repeat: usize
 }
 
 test "git 2.51.1, t5530-upload-pack-error 'upload-pack ACKs repeated non-commit objects repeatedly (protocol v0)': a repeated have is kept once and acknowledged each time" {
-    try std.testing.expectEqual(@as(usize, 2), try acks(std.testing.allocator, std.testing.io, .v0, 2));
-    try std.testing.expectEqual(@as(usize, 500), try acks(std.testing.allocator, std.testing.io, .v0, 500));
+    try expect.equal(@as(usize, 2), try acks(std.testing.allocator, std.testing.io, .v0, 2));
+    try expect.equal(@as(usize, 500), try acks(std.testing.allocator, std.testing.io, .v0, 500));
 }
 
 test "git 2.51.1, t5530-upload-pack-error 'upload-pack ACKs repeated non-commit objects once only (protocol v2)': a repeated have is kept and acknowledged once" {
-    try std.testing.expectEqual(@as(usize, 1), try acks(std.testing.allocator, std.testing.io, .v2, 2));
-    try std.testing.expectEqual(@as(usize, 1), try acks(std.testing.allocator, std.testing.io, .v2, 500));
+    try expect.equal(@as(usize, 1), try acks(std.testing.allocator, std.testing.io, .v2, 2));
+    try expect.equal(@as(usize, 1), try acks(std.testing.allocator, std.testing.io, .v2, 500));
 }

@@ -7,6 +7,7 @@
 //! compiles and hands the tests when they run (`testing/helpers.zig`).
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -82,9 +83,9 @@ test "command-line filters store what git stores and check out what git checks o
     const ours_tree = try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env }, .report = &report });
     try testing.expect(ours_tree.eql(theirs_tree));
     // The broken filter was passed over, and said so.
-    try testing.expectEqual(@as(u32, 1), report.passed_over);
+    try expect.equal(@as(u32, 1), report.passed_over);
     try testing.expectEqualStrings("b.broken", report.failure.?.path);
-    try testing.expectEqual(filter.Reason.exited, report.failure.?.reason);
+    try expect.equal(filter.Reason.exited, report.failure.?.reason);
 
     const blob = try twin.theirs.run(io, &.{ "cat-file", "blob", ":dir/it's a file.tag" });
     defer gpa.free(blob);
@@ -98,14 +99,14 @@ test "command-line filters store what git stores and check out what git checks o
     var out_report: filter.Report = .init(gpa);
     defer out_report.deinit();
     const written = try relicCheckout(gpa, io, twin.ours.dir, ours_tree, .{ .programs = .{ .environ = &env }, .report = &out_report });
-    try testing.expectEqual(@as(u32, 7), written.written);
+    try expect.equal(@as(u32, 7), written.written);
     for ([_][]const u8{ "a.up", "dir/it's a file.tag", "x.crlf", "id.txt", "b.broken", "c.none", ".gitattributes" }) |path| {
         try expectSameFile(gpa, io, &twin.ours, &twin.theirs, path);
     }
     const crlf = try twin.ours.readFile(io, "x.crlf");
     defer gpa.free(crlf);
     try testing.expectEqualStrings("one\r\ntwo\r\n", crlf);
-    try testing.expectEqual(@as(u32, 1), out_report.passed_over);
+    try expect.equal(@as(u32, 1), out_report.passed_over);
 
     // And git finds nothing to stage between relic's index and relic's
     // working tree, which it asks through the same filters.
@@ -236,8 +237,8 @@ fn processFilterAdd(racy: bool) !void {
     // process to check racily clean entries before it writes the index.
     var git_logs = try helperLogs(gpa, io, git_logs_tmp.dir);
     defer freeLogs(gpa, &git_logs);
-    try testing.expectEqual(@as(usize, 1), git_logs.items.len);
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, git_logs.items[0], "clean "));
+    try expect.equal(@as(usize, 1), git_logs.items.len);
+    try expect.equal(@as(usize, 3), std.mem.count(u8, git_logs.items[0], "clean "));
     const theirs_tree = try treeOf(gpa, io, &twin.theirs);
     const blob = try twin.theirs.run(io, &.{ "cat-file", "blob", ":a.r" });
     defer gpa.free(blob);
@@ -246,10 +247,10 @@ fn processFilterAdd(racy: bool) !void {
     if (racy) {
         var after = try helperLogs(gpa, io, git_logs_tmp.dir);
         defer freeLogs(gpa, &after);
-        try testing.expectEqual(@as(usize, 2), after.items.len);
+        try expect.equal(@as(usize, 2), after.items.len);
         var requests: usize = 0;
         for (after.items) |l| requests += std.mem.count(u8, l, "clean ");
-        try testing.expectEqual(@as(usize, 4), requests);
+        try expect.equal(@as(usize, 4), requests);
     }
 
     const ours_tree = try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } });
@@ -257,8 +258,8 @@ fn processFilterAdd(racy: bool) !void {
 
     var logs = try helperLogs(gpa, io, relic_logs_tmp.dir);
     defer freeLogs(gpa, &logs);
-    try testing.expectEqual(@as(usize, 1), logs.items.len);
-    for (logs.items) |l| try testing.expectEqual(@as(usize, 3), std.mem.count(u8, l, "clean "));
+    try expect.equal(@as(usize, 1), logs.items.len);
+    for (logs.items) |l| try expect.equal(@as(usize, 3), std.mem.count(u8, l, "clean "));
 }
 
 test "a delayed smudge is written after the rest, as git writes it" {
@@ -298,7 +299,7 @@ test "a delayed smudge is written after the rest, as git writes it" {
     freeLogs(gpa, &existing);
 
     const outcome = try relicCheckout(gpa, io, twin.ours.dir, ours_tree, .{ .programs = .{ .environ = &env } });
-    try testing.expectEqual(@as(u32, 5), outcome.written);
+    try expect.equal(@as(u32, 5), outcome.written);
     for ([_][]const u8{ "a.r", "sub/b.r", "c.r", "plain.txt" }) |path| {
         try expectSameFile(gpa, io, &twin.ours, &twin.theirs, path);
     }
@@ -309,7 +310,7 @@ test "a delayed smudge is written after the rest, as git writes it" {
     // Each file was delayed, then asked for one at a time.
     var logs = try helperLogs(gpa, io, log_tmp.dir);
     defer freeLogs(gpa, &logs);
-    try testing.expectEqual(processes_before + 1, logs.items.len);
+    try expect.equal(processes_before + 1, logs.items.len);
     // Two checkouts ran the filter, git's and relic's, and each asked the
     // same way.
     var checkouts: usize = 0;
@@ -318,9 +319,9 @@ test "a delayed smudge is written after the rest, as git writes it" {
         if (std.mem.find(u8, l, "clean ") != null) continue;
         checkouts += 1;
         try testing.expect(std.mem.count(u8, l, "list_available_blobs") >= 4);
-        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, l, " can-delay"));
+        try expect.equal(@as(usize, 3), std.mem.count(u8, l, " can-delay"));
     }
-    try testing.expectEqual(@as(usize, 2), checkouts);
+    try expect.equal(@as(usize, 2), checkouts);
 
     // The index relic wrote describes files git calls unmodified.
     const status = try twin.ours.run(io, &.{ "diff", "--stat" });
@@ -347,24 +348,24 @@ test "a failing required filter stops the add by name, as it stops git" {
     defer twin.deinit();
 
     twin.theirs.report_failures = false;
-    try testing.expectError(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
+    try expect.failure(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
 
     var report: filter.Report = .init(gpa);
     defer report.deinit();
-    try testing.expectError(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{
+    try expect.failure(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{
         .programs = .{ .environ = &env },
         .report = &report,
     }));
     const failure = report.failure.?;
     try testing.expectEqualStrings("a.m", failure.path);
     try testing.expectEqualStrings("must", failure.driver);
-    try testing.expectEqual(filter.Reason.exited, failure.reason);
+    try expect.equal(filter.Reason.exited, failure.reason);
     try testing.expectEqualStrings("nope\n", failure.detail);
 
     // A required driver with nothing to run for the direction fails too.
     try twin.ours.exec(io, &.{ "config", "--unset", "filter.must.clean" });
     try twin.ours.setConfig(io, "filter.must.smudge", copy);
-    try testing.expectError(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
+    try expect.failure(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
 }
 
 test "without programs a required filter is refused by name and any other is passed over" {
@@ -383,15 +384,15 @@ test "without programs a required filter is refused by name and any other is pas
     var report: filter.Report = .init(gpa);
     defer report.deinit();
     const tree = try relicAdd(gpa, io, twin.ours.dir, .{ .report = &report });
-    try testing.expectEqual(@as(u32, 1), report.passed_over);
-    try testing.expectEqual(filter.Reason.needs_program, report.failure.?.reason);
+    try expect.equal(@as(u32, 1), report.passed_over);
+    try expect.equal(filter.Reason.needs_program, report.failure.?.reason);
     // Stored as it is on the disk, the filter not run.
     try twin.theirs.exec(io, &.{ "-c", "filter.may.clean=", "add", "-A" });
     try testing.expect(tree.eql(try treeOf(gpa, io, &twin.theirs)));
 
     try twin.ours.writeFile(io, ".gitattributes", "*.may filter=must\n");
     try twin.ours.writeFile(io, "a.may", "changed content\n");
-    try testing.expectError(error.UnsupportedAttribute, relicAdd(gpa, io, twin.ours.dir, .{ .report = &report }));
+    try expect.failure(error.UnsupportedAttribute, relicAdd(gpa, io, twin.ours.dir, .{ .report = &report }));
     try testing.expectEqualStrings("must", report.failure.?.driver);
 }
 
@@ -414,7 +415,7 @@ test "a process filter's error passes one file over and its abort stops the comm
     defer report.deinit();
     try testing.expect((try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env }, .report = &report }))
         .eql(try treeOf(gpa, io, &twin.theirs)));
-    try testing.expectEqual(filter.Reason.status_error, report.failure.?.reason);
+    try expect.equal(filter.Reason.status_error, report.failure.?.reason);
     try testing.expectEqualStrings("b.r", report.failure.?.path);
 
     const aborting = try helperCommand(gpa, "--abort");
@@ -442,8 +443,8 @@ test "a process filter that does not speak pkt-line is a named error, as it is f
     });
     defer twin.deinit();
     twin.theirs.report_failures = false;
-    try testing.expectError(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
-    try testing.expectError(error.FilterReply, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
+    try expect.failure(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
+    try expect.failure(error.FilterReply, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
 
     // A filter that will not start is passed over, which is what git does
     // when the greeting never comes.
@@ -453,7 +454,7 @@ test "a process filter that does not speak pkt-line is a named error, as it is f
     var report: filter.Report = .init(gpa);
     defer report.deinit();
     _ = try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env }, .report = &report });
-    try testing.expectEqual(filter.Reason.not_started, report.failure.?.reason);
+    try expect.equal(filter.Reason.not_started, report.failure.?.reason);
 }
 
 test "status compares a filtered file through what it would be stored as" {
@@ -497,7 +498,7 @@ test "status compares a filtered file through what it would be stored as" {
     });
     defer result.deinit();
     try testing.expect(result.find("same.r") == null);
-    try testing.expectEqual(worktree.Change.modified, result.find("changed.r").?.unstaged);
+    try expect.equal(worktree.Change.modified, result.find("changed.r").?.unstaged);
 
     const porcelain = try r.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(porcelain);
@@ -527,7 +528,7 @@ test "a cancel that stops a read or write of a process filter's pipes is Cancele
             const clean = try p.protocol.request(gpa, .{ .command = .clean, .path = "a.r", .content = "Hello\n" });
             try testing.expect(clean == .content);
             gpa.free(clean.content);
-            try testing.expectEqual(filter.Protocol.Reply.delayed, try p.protocol.request(gpa, .{ .command = .smudge, .path = "b.r", .content = "Uryyb\n", .can_delay = true }));
+            try expect.equal(filter.Protocol.Reply.delayed, try p.protocol.request(gpa, .{ .command = .smudge, .path = "b.r", .content = "Uryyb\n", .can_delay = true }));
             const available = try p.protocol.listAvailable(gpa);
             defer {
                 for (available.paths) |path| gpa.free(path);

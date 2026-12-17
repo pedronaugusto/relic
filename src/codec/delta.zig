@@ -7,6 +7,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -502,7 +503,7 @@ test "a delta this writes is a delta this applies" {
         defer gpa.free(written);
         const back = try apply(gpa, base, written);
         defer gpa.free(back);
-        try std.testing.expectEqualSlices(u8, target.items, back);
+        try expect.equalSlices(u8, target.items, back);
 
         // The cases that share anything must actually be shorter than the
         // object they stand in for, or there would be no reason to write one.
@@ -529,11 +530,11 @@ test "a delta longer than the limit is given up on" {
     defer gpa.free(unlimited);
     const exact = (try encode(gpa, base, target, .{ .max_bytes = unlimited.len })).?;
     defer gpa.free(exact);
-    try std.testing.expectEqualSlices(u8, unlimited, exact);
+    try expect.equalSlices(u8, unlimited, exact);
     try std.testing.expect((try encode(gpa, base, target, .{ .max_bytes = unlimited.len - 1 })) == null);
     const back = try apply(gpa, base, unlimited);
     defer gpa.free(back);
-    try std.testing.expectEqualSlices(u8, target, back);
+    try expect.equalSlices(u8, target, back);
 }
 
 test "the delta index hash rolls one byte at a time" {
@@ -541,7 +542,7 @@ test "the delta index hash rolls one byte at a time" {
     var rolled = Index.hashWindow(bytes[0..match_len]);
     for (1..bytes.len - match_len + 1) |at| {
         rolled = Index.rollWindow(rolled, bytes[at - 1], bytes[at + match_len - 1]);
-        try std.testing.expectEqual(Index.hashWindow(bytes[at..][0..match_len]), rolled);
+        try expect.equal(Index.hashWindow(bytes[at..][0..match_len]), rolled);
     }
 }
 
@@ -558,7 +559,7 @@ test "a copy longer than one command is split into several" {
     defer gpa.free(written);
     const back = try apply(gpa, base, written);
     defer gpa.free(back);
-    try std.testing.expectEqualSlices(u8, base, back);
+    try expect.equalSlices(u8, base, back);
 }
 
 test "fuzz: a delta this writes decodes back to what it was written from" {
@@ -602,7 +603,7 @@ test "a copy size of zero means 0x10000" {
     const delta = [_]u8{ 0x80, 0x80, 0x04, 0x80, 0x80, 0x04, 0x80 };
     const out = try apply(gpa, base, &delta);
     defer gpa.free(out);
-    try std.testing.expectEqual(@as(usize, 0x10000), out.len);
+    try expect.equal(@as(usize, 0x10000), out.len);
     try std.testing.expect(std.mem.allEqual(u8, out, 'x'));
 }
 
@@ -618,14 +619,14 @@ test "insert and copy together" {
 
 test "a lying delta is a named error" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.DeltaBaseSizeMismatch, apply(gpa, "abc", &[_]u8{ 9, 1, 1, 'x' }));
-    try std.testing.expectError(error.InvalidDeltaCommand, apply(gpa, "abc", &[_]u8{ 3, 1, 0 }));
-    try std.testing.expectError(error.TruncatedDelta, apply(gpa, "abc", &[_]u8{ 3, 4, 4, 'x' }));
-    try std.testing.expectError(
+    try expect.failure(error.DeltaBaseSizeMismatch, apply(gpa, "abc", &[_]u8{ 9, 1, 1, 'x' }));
+    try expect.failure(error.InvalidDeltaCommand, apply(gpa, "abc", &[_]u8{ 3, 1, 0 }));
+    try expect.failure(error.TruncatedDelta, apply(gpa, "abc", &[_]u8{ 3, 4, 4, 'x' }));
+    try expect.failure(
         error.DeltaCopyOutOfRange,
         apply(gpa, "abc", &[_]u8{ 3, 9, 0x80 | 0x01 | 0x10, 2, 9 }),
     );
-    try std.testing.expectError(error.DeltaResultSizeMismatch, apply(gpa, "abc", &[_]u8{ 3, 9, 1, 'x' }));
+    try expect.failure(error.DeltaResultSizeMismatch, apply(gpa, "abc", &[_]u8{ 3, 9, 1, 'x' }));
 }
 
 test "fuzz: any bytes are a value or a named error" {
@@ -657,11 +658,11 @@ test "a delta reserves what its commands can produce, not what its header claims
     // A header claiming a gigabyte, over a base of three bytes, with one
     // inserted byte to follow: two bytes of commands produce six at most.
     const delta = [_]u8{ 3, 0x80, 0x80, 0x80, 0x80, 0x04, 1, 'x' };
-    try std.testing.expectEqual(@as(u64, 1 << 30), (try header(&delta)).target);
+    try expect.equal(@as(u64, 1 << 30), (try header(&delta)).target);
     var counting = shakedown.alloc.Counting.init(std.testing.allocator);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(counting.allocator());
-    try std.testing.expectError(error.DeltaResultSizeMismatch, applyTo(counting.allocator(), &out, "abc", &delta));
+    try expect.failure(error.DeltaResultSizeMismatch, applyTo(counting.allocator(), &out, "abc", &delta));
     try std.testing.expect(counting.peak_bytes < 4096);
 }
 
@@ -672,22 +673,22 @@ test "a valid delta over the result limit is not a size overflow" {
     const delta = [_]u8{ 0x80, 0x80, 0x04, 0x81, 0x80, 0x80, 0x80, 0x10 } ++
         (@as([0x10000]u8, @splat(0x80))) ++ [_]u8{ 1, 'x' };
     const sizes = try header(&delta);
-    try std.testing.expectEqual(max_result_bytes + 1, sizes.target);
+    try expect.equal(max_result_bytes + 1, sizes.target);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try out.appendSlice(gpa, "prefix");
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try std.testing.expectError(error.DeltaSizeLimitExceeded, applyTo(failing.allocator(), &out, &base, &delta));
+    try expect.failure(error.DeltaSizeLimitExceeded, applyTo(failing.allocator(), &out, &base, &delta));
     try std.testing.expectEqualStrings("prefix", out.items);
-    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
-    try std.testing.expectError(error.DeltaSizeLimitExceeded, apply(gpa, &base, &delta));
+    try expect.equal(@as(usize, 0), failing.alloc_index);
+    try expect.failure(error.DeltaSizeLimitExceeded, apply(gpa, &base, &delta));
     // At the policy limit, a failure to reserve the result is a resource failure.
     const at_limit = [_]u8{ 0x80, 0x80, 0x04, 0x80, 0x80, 0x80, 0x80, 0x10 } ++
         (@as([0x10000]u8, @splat(0x80)));
     var empty: std.ArrayList(u8) = .empty;
-    try std.testing.expectError(if (@sizeOf(usize) > 4) error.OutOfMemory else error.DeltaSizeLimitExceeded, applyTo(failing.allocator(), &empty, &base, &at_limit));
+    try expect.failure(if (@sizeOf(usize) > 4) error.OutOfMemory else error.DeltaSizeLimitExceeded, applyTo(failing.allocator(), &empty, &base, &at_limit));
     // A size that does not fit the wire's u64 is still malformed input.
-    try std.testing.expectError(error.DeltaSizeOverflow, readSize(&(@as([9]u8, @splat(0xff)) ++ [_]u8{2})));
+    try expect.failure(error.DeltaSizeOverflow, readSize(&(@as([9]u8, @splat(0xff)) ++ [_]u8{2})));
 }
 
 test "delta matches stop at each byte of an unaligned word and at the tail" {
@@ -702,8 +703,8 @@ test "delta matches stop at each byte of an unaligned word and at the tail" {
             @memcpy(target[start..][0..base.len], &base);
             if (end < base.len) target[start + end] ^= 1;
             const found = index.longestAt(&base, target[0 .. start + base.len], start, Index.hashWindow(target[start..][0..match_len]));
-            try std.testing.expectEqual(@as(usize, 0), found.at);
-            try std.testing.expectEqual(end, found.len);
+            try expect.equal(@as(usize, 0), found.at);
+            try expect.equal(end, found.len);
         }
     }
 }

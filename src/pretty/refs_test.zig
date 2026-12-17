@@ -3,6 +3,7 @@
 
 const repeat = @import("shakedown").corpus.repeat;
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -640,10 +641,10 @@ test "colour comes out as git's for-each-ref, branch and tag write it: %(color:.
     defer repo.deinit(io);
     var l = filter.Listing.init(gpa, io, &repo, .{});
     defer l.deinit();
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(color:bogus)", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(color:bogus)", .none));
     git.report_failures = false;
     defer git.report_failures = true;
-    try std.testing.expectError(error.GitFailed, git.run(io, &.{ "for-each-ref", "--format=%(color:bogus)" }));
+    try expect.failure(error.GitFailed, git.run(io, &.{ "for-each-ref", "--format=%(color:bogus)" }));
 }
 
 test "ahead-behind and is-base answer as git's do" {
@@ -666,23 +667,23 @@ test "a format git refuses is refused by name" {
     defer repo.deinit(io);
     var l = filter.Listing.init(gpa, io, &repo, .{});
     defer l.deinit();
-    try std.testing.expectError(error.UnknownField, l.parseFormat("%(nothing)", .none));
-    try std.testing.expectError(error.MalformedFormat, l.parseFormat("%(refname", .none));
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(refname:long)", .none));
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(objecttype:x)", .none));
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(align)", .none));
-    try std.testing.expectError(error.BadFieldArgument, l.parseFormat("%(color:nonsense)", .none));
-    try std.testing.expectError(error.RawNeedsBinarySafeQuote, l.parseFormat("%(raw)", .shell));
-    try std.testing.expectError(error.RejectedField, l.parseFormat("%(rest)", .none));
-    try std.testing.expectError(error.UnknownDateFormat, l.parseFormat("%(authordate:sometime)", .none));
-    try std.testing.expectError(error.UnknownCommit, l.parseFormat("%(ahead-behind:nowhere)", .none));
+    try expect.failure(error.UnknownField, l.parseFormat("%(nothing)", .none));
+    try expect.failure(error.MalformedFormat, l.parseFormat("%(refname", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(refname:long)", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(objecttype:x)", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(align)", .none));
+    try expect.failure(error.BadFieldArgument, l.parseFormat("%(color:nonsense)", .none));
+    try expect.failure(error.RawNeedsBinarySafeQuote, l.parseFormat("%(raw)", .shell));
+    try expect.failure(error.RejectedField, l.parseFormat("%(rest)", .none));
+    try expect.failure(error.UnknownDateFormat, l.parseFormat("%(authordate:sometime)", .none));
+    try expect.failure(error.UnknownCommit, l.parseFormat("%(ahead-behind:nowhere)", .none));
     try l.collect(.{});
     const unbalanced = try l.parseFormat("%(if)%(refname)", .none);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.UnbalancedBlock, l.formatItem(gpa, &out.writer, 0, unbalanced));
+    try expect.failure(error.UnbalancedBlock, l.formatItem(gpa, &out.writer, 0, unbalanced));
     const stray = try l.parseFormat("%(end)", .none);
-    try std.testing.expectError(error.UnbalancedBlock, l.formatItem(gpa, &out.writer, 0, stray));
+    try expect.failure(error.UnbalancedBlock, l.formatItem(gpa, &out.writer, 0, stray));
 }
 
 test "for-each-ref from a linked worktree lists what git's lists, in both ref formats" {
@@ -768,10 +769,10 @@ test "--forked lists the branches git 2.56's does: an upstream named whole, by a
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "nope" }));
-    try std.testing.expectEqual(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "nope"));
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "nope" }));
+    try expect.equal(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "nope"));
     // a tag is neither a branch nor a remote-tracking one
     try git.exec(io, &.{ "tag", "v1" });
-    try std.testing.expectError(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "v1" }));
-    try std.testing.expectEqual(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "v1"));
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "v1" }));
+    try expect.equal(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "v1"));
 }

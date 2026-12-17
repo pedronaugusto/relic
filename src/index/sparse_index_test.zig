@@ -1,4 +1,5 @@
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const sparseindex_mod = @import("sparse_index.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -30,18 +31,18 @@ fn readIndexBytes(io: Io, repo: *testgit.Repo) ![]u8 {
 }
 
 fn expectSameEntries(want: *const index_mod.Index, got: *const index_mod.Index) !void {
-    try std.testing.expectEqual(want.entries.items.len, got.entries.items.len);
+    try expect.equal(want.entries.items.len, got.entries.items.len);
     for (want.entries.items, got.entries.items) |a, b| {
         errdefer std.debug.print("at {s}\n", .{a.path});
         try std.testing.expectEqualStrings(a.path, b.path);
         try std.testing.expect(a.oid.eql(b.oid));
-        try std.testing.expectEqual(a.mode, b.mode);
-        try std.testing.expectEqual(a.stage, b.stage);
-        try std.testing.expectEqual(a.skip_worktree, b.skip_worktree);
-        try std.testing.expectEqual(a.intent_to_add, b.intent_to_add);
-        if (a.skip_worktree) try std.testing.expectEqual(a.stat, b.stat);
+        try expect.equal(a.mode, b.mode);
+        try expect.equal(a.stage, b.stage);
+        try expect.equal(a.skip_worktree, b.skip_worktree);
+        try expect.equal(a.intent_to_add, b.intent_to_add);
+        if (a.skip_worktree) try expect.equal(a.stat, b.stat);
     }
-    try std.testing.expectEqual(want.sparse, got.sparse);
+    try expect.equal(want.sparse, got.sparse);
 }
 
 /// The two cache trees node for node: name, count, object name, and the
@@ -49,10 +50,10 @@ fn expectSameEntries(want: *const index_mod.Index, got: *const index_mod.Index) 
 /// extension's bytes the same.
 fn expectSameNode(want: *const index_mod.CacheTreeNode, got: *const index_mod.CacheTreeNode) !void {
     try std.testing.expectEqualStrings(want.name, got.name);
-    try std.testing.expectEqual(want.entry_count, got.entry_count);
-    try std.testing.expectEqual(want.oid == null, got.oid == null);
+    try expect.equal(want.entry_count, got.entry_count);
+    try expect.equal(want.oid == null, got.oid == null);
     if (want.oid) |oid| try std.testing.expect(oid.eql(got.oid.?));
-    try std.testing.expectEqual(want.children.items.len, got.children.items.len);
+    try expect.equal(want.children.items.len, got.children.items.len);
     for (want.children.items, got.children.items) |*a, *b| try expectSameNode(a, b);
 }
 
@@ -84,7 +85,7 @@ test "an index git wrote sparse is read and written back byte for byte" {
 
     const again = try index.toBytes(.{});
     defer gpa.free(again);
-    try std.testing.expectEqualSlices(u8, bytes, again);
+    try expect.equalSlices(u8, bytes, again);
 }
 
 test "expanding is what git's ensure_full_index writes, and collapsing is what it collapses" {

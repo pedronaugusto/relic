@@ -6,6 +6,7 @@
 //! gives without the wrapper.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -76,7 +77,7 @@ fn asTask(io: Io, comptime op: anytype, context: anytype) !usize {
 fn halfway(io: Io, comptime op: anytype, context: anytype, least: u64) !void {
     const expected = try op(std.testing.io, context);
     var counter = cancel.counted(io);
-    try std.testing.expectEqual(expected, try asTask(counter.io(), op, context));
+    try expect.equal(expected, try asTask(counter.io(), op, context));
     const points = cancel.points(&counter);
     try std.testing.expect(points >= least);
     try cancel.expectCanceled(io, points / 2, 0, op, .{context});

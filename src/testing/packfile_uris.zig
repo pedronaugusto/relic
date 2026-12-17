@@ -7,6 +7,7 @@
 //! `fsck_finish` checks it; a pack that is not the one named is refused.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -167,7 +168,7 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
         defer gpa.free(ours);
         try testing.expectEqualStrings(theirs, ours);
         try testing.expect(std.mem.find(u8, ours, first_pack) != null);
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ours, "\n"));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, ours, "\n"));
         try src.exec(io, &.{ "-C", by_relic, "fsck", "--no-progress" });
     }
 
@@ -195,7 +196,7 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
         try testing.expect(std.mem.find(u8, ours, second_pack) != null);
         try testing.expect(std.mem.find(u8, fetched_main, second_pack) == null and std.mem.find(u8, fetched_main, first_pack) == null);
         try testing.expect(std.mem.find(u8, ours, fetched_main) != null);
-        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, ours, "\n"));
+        try expect.equal(@as(usize, 4), std.mem.count(u8, ours, "\n"));
         const refs_theirs = try src.run(io, &.{ "-C", by_git, "for-each-ref", "--format=%(refname) %(objectname)" });
         defer gpa.free(refs_theirs);
         const refs_ours = try src.run(io, &.{ "-C", by_relic, "for-each-ref", "--format=%(refname) %(objectname)" });
@@ -207,7 +208,7 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
     defer gpa.free(seen);
     for ([_][]const u8{ first_pack, second_pack }) |pack_hash| {
         const get = try std.mem.concat(arena, u8, &.{ "-", pack_hash, ".pack" });
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, seen, get));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, seen, get));
     }
 
     // A pack named by a checksum it does not have: git's clone dies, and
@@ -219,11 +220,11 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
     const third_pack = try offerByUri(gpa, io, &src, bare, served, server, "third.bin", "third", first_pack);
     defer gpa.free(third_pack);
     const refused_by_git = try std.Io.Dir.path.join(arena, &.{ outside, "refused-by-git" });
-    try testing.expectError(error.GitFailed, testremote.gitInputEnv(gpa, io, out.dir, &env, &(settings ++ [_][]const u8{ "clone", "-q", "--no-checkout", url, refused_by_git }), "", false));
+    try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, out.dir, &env, &(settings ++ [_][]const u8{ "clone", "-q", "--no-checkout", url, refused_by_git }), "", false));
     try out.dir.createDirPath(io, "refused");
     var refused = try out.dir.openDir(io, "refused", .{});
     defer refused.close(io);
-    try testing.expectError(error.PackfileUriMismatch, clone_mod.clone(gpa, io, url, refused, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config }));
+    try expect.failure(error.PackfileUriMismatch, clone_mod.clone(gpa, io, url, refused, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config }));
 }
 
 test "packfile URIs in a partial clone: the packs named by URI are promisor packs, as git 2.56 marks them, in a clone, a fetch and a lazy fetch" {
@@ -316,7 +317,7 @@ test "packfile URIs in a partial clone: the packs named by URI are promisor pack
         const base = try std.Io.Dir.path.join(arena, &.{ lazy_git, ".git", "objects", "pack", empty });
         const pack = try Io.Dir.cwd().readFileAlloc(io, try std.mem.concat(arena, u8, &.{ base, ".pack" }), arena, .unlimited);
         try testing.expectEqualStrings("PACK", pack[0..4]);
-        try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, pack[8..12], .big));
+        try expect.equal(@as(u32, 0), std.mem.readInt(u32, pack[8..12], .big));
         for ([_][]const u8{ ".pack", ".idx", ".rev", ".promisor" }) |ext| {
             Io.Dir.cwd().deleteFile(io, try std.mem.concat(arena, u8, &.{ base, ext })) catch |err| switch (err) {
                 error.FileNotFound => {},
@@ -332,7 +333,7 @@ test "packfile URIs in a partial clone: the packs named by URI are promisor pack
         lazy.install();
         const found = try repo.objectDatabase().read(io, try hash_mod.Oid.parse(repo.objectFormat(), blob_text));
         gpa.free(found.bytes);
-        try testing.expectEqual(@as(u32, 1), lazy.fetches);
+        try expect.equal(@as(u32, 1), lazy.fetches);
     }
     try expectSamePacks(gpa, io, &src, lazy_git, lazy_relic, &.{first_pack}, 4);
 }
@@ -346,7 +347,7 @@ fn expectSamePacks(gpa: Allocator, io: Io, src: *testgit.Repo, theirs: []const u
     defer gpa.free(packs_ours);
     try testing.expectEqualStrings(packs_theirs, packs_ours);
     for (named) |n| try testing.expect(std.mem.find(u8, packs_ours, n) != null);
-    try testing.expectEqual(lines, std.mem.count(u8, packs_ours, "\n"));
+    try expect.equal(lines, std.mem.count(u8, packs_ours, "\n"));
     const marks_theirs = try promisorsOf(gpa, io, theirs);
     defer gpa.free(marks_theirs);
     const marks_ours = try promisorsOf(gpa, io, ours);
@@ -449,7 +450,7 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
         defer gpa.free(packs);
         try testing.expect(std.mem.find(u8, packs, uri_pack) != null);
         try testing.expect(std.mem.find(u8, packs, packed_pack) == null);
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, packs, "\n"));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, packs, "\n"));
         try src.exec(io, &.{ "-C", path, "fsck", "--no-progress" });
     }
     try testing.expectEqualStrings(sections[0], sections[1]);
@@ -468,8 +469,8 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
     }
     const seen = try server.requests(gpa);
     defer gpa.free(seen);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, seen, try std.mem.concat(arena, u8, &.{ "-", uri_pack, ".pack" })));
-    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, seen, try std.mem.concat(arena, u8, &.{ "-", packed_pack, ".pack" })));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, seen, try std.mem.concat(arena, u8, &.{ "-", uri_pack, ".pack" })));
+    try expect.equal(@as(usize, 0), std.mem.count(u8, seen, try std.mem.concat(arena, u8, &.{ "-", packed_pack, ".pack" })));
 
     // relic's client from relic's upload-pack, in process for `file://`.
     {
@@ -483,7 +484,7 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
         const packs = try packsOf(gpa, io, try std.Io.Dir.path.join(arena, &.{ outside, "relic-both" }));
         defer gpa.free(packs);
         try testing.expect(std.mem.find(u8, packs, uri_pack) != null);
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, packs, "\n"));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, packs, "\n"));
     }
 
     // A client of another protocol is sent every object in the pack.
@@ -496,7 +497,7 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
         gpa.free(try testremote.gitInputEnv(gpa, io, out.dir, &env, args.items, "", true));
         const packs = try packsOf(gpa, io, try std.Io.Dir.path.join(arena, &.{ outside, name }));
         defer gpa.free(packs);
-        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, packs, "\n"));
+        try expect.equal(@as(usize, 1), std.mem.count(u8, packs, "\n"));
     }
 
     // A pack-objects hook is handed the protocols, and what it prints

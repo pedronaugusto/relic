@@ -9,6 +9,7 @@ const core = @import("relic_core");
 const repo_mod = core.repo;
 const worktree = core.checkout.engine;
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const filter_mod = @import("filter.zig");
 const Io = std.Io;
 
@@ -108,7 +109,7 @@ test "relic's own LFS stores what git-lfs stores, and git-lfs reads it back" {
     const oid = sha256Hex(big);
     const object = try twin.ours.readFile(io, objectPath(&path_buf, "lfs", &oid));
     defer gpa.free(object);
-    try testing.expectEqualSlices(u8, big, object);
+    try expect.equalSlices(u8, big, object);
 
     // git-lfs finds everything it needs in relic's store.
     for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| try r.exec(io, &.{ "commit", "-q", "-m", "one" });
@@ -124,7 +125,7 @@ test "relic's own LFS stores what git-lfs stores, and git-lfs reads it back" {
     try twin.ours.exec(io, &.{ "checkout", "--", "big.bin" });
     const back = try twin.ours.readFile(io, "big.bin");
     defer gpa.free(back);
-    try testing.expectEqualSlices(u8, big, back);
+    try expect.equalSlices(u8, big, back);
 }
 
 test "relic checks out what git-lfs stored, from the store, running nothing" {
@@ -146,8 +147,8 @@ test "relic checks out what git-lfs stored, from the store, running nothing" {
     var report: filter.Report = .init(gpa);
     defer report.deinit();
     const outcome = try ft.relicCheckout(gpa, io, twin.theirs.dir, tree, .{ .report = &report, .native_provider = lfs_provider });
-    try testing.expectEqual(@as(u32, 0), outcome.native_fallbacks);
-    try testing.expectEqual(@as(usize, 0), report.native_missing.items.len);
+    try expect.equal(@as(u32, 0), outcome.native_fallbacks);
+    try expect.equal(@as(usize, 0), report.native_missing.items.len);
 
     try ft.emptyWorktree(io, twin.ours.dir);
     try twin.ours.exec(io, &.{ "checkout", "--", "." });
@@ -156,7 +157,7 @@ test "relic checks out what git-lfs stored, from the store, running nothing" {
     }
     const back = try twin.theirs.readFile(io, "big.bin");
     defer gpa.free(back);
-    try testing.expectEqualSlices(u8, big, back);
+    try expect.equalSlices(u8, big, back);
     const already = try twin.theirs.readFile(io, "dir/already.bin");
     defer gpa.free(already);
     try testing.expectEqualStrings("hello\n", already);
@@ -221,11 +222,11 @@ test "an object the store lacks is left as its pointer and named, and a fetcher 
         var report: filter.Report = .init(gpa);
         defer report.deinit();
         const outcome = try ft.relicCheckout(gpa, io, r.dir, tree, .{ .report = &report, .native_provider = lfs_provider });
-        try testing.expectEqual(@as(u32, 1), outcome.native_fallbacks);
+        try expect.equal(@as(u32, 1), outcome.native_fallbacks);
         const left = try r.readFile(io, "big.bin");
         defer gpa.free(left);
         try testing.expectEqualStrings(pointer, left);
-        try testing.expectEqual(@as(usize, 1), report.native_missing.items.len);
+        try expect.equal(@as(usize, 1), report.native_missing.items.len);
         const missing = report.native_missing.items[0];
         try testing.expectEqualStrings("big.bin", missing.path);
         try testing.expectEqualStrings(&oid, missing.object.id);
@@ -241,12 +242,12 @@ test "an object the store lacks is left as its pointer and named, and a fetcher 
         var memory: MemoryFetcher = .{ .content = big };
         const fetching: filter_mod.Options = .{ .fetch = memory.fetcher() };
         const outcome = try ft.relicCheckout(gpa, io, r.dir, tree, .{ .native_provider = filter_mod.provider(&fetching) });
-        try testing.expectEqual(@as(u32, 0), outcome.native_fallbacks);
-        try testing.expectEqual(@as(u32, 1), memory.calls);
-        try testing.expectEqual(@as(usize, 1), memory.asked);
+        try expect.equal(@as(u32, 0), outcome.native_fallbacks);
+        try expect.equal(@as(u32, 1), memory.calls);
+        try expect.equal(@as(usize, 1), memory.asked);
         const back = try r.readFile(io, "big.bin");
         defer gpa.free(back);
-        try testing.expectEqualSlices(u8, big, back);
+        try expect.equalSlices(u8, big, back);
     }
     {
         // Excluded from fetching: not asked for, and named as declined.
@@ -258,7 +259,7 @@ test "an object the store lacks is left as its pointer and named, and a fetcher 
         defer report.deinit();
         const fetching: filter_mod.Options = .{ .fetch = memory.fetcher() };
         _ = try ft.relicCheckout(gpa, io, r.dir, tree, .{ .native_provider = filter_mod.provider(&fetching), .report = &report });
-        try testing.expectEqual(@as(u32, 0), memory.calls);
+        try expect.equal(@as(u32, 0), memory.calls);
         try testing.expect(report.native_missing.items[0].declined);
     }
 }
@@ -280,7 +281,7 @@ test "lfs.storage is honoured, and git-lfs finds the objects there" {
     for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| {
         const object = try r.readFile(io, objectPath(&path_buf, "elsewhere", &oid));
         defer gpa.free(object);
-        try testing.expectEqualSlices(u8, big, object);
+        try expect.equalSlices(u8, big, object);
     }
     try twin.ours.exec(io, &.{ "commit", "-q", "-m", "one" });
     try twin.ours.exec(io, &.{ "lfs", "fsck" });
@@ -347,11 +348,11 @@ test "status names an LFS file by hashing it, and stores nothing" {
     });
     defer result.deinit();
     try testing.expect(result.find("big.bin") == null);
-    try testing.expectEqual(worktree.Change.modified, result.find("small.bin").?.unstaged);
+    try expect.equal(worktree.Change.modified, result.find("small.bin").?.unstaged);
 
     var path_buf: [256]u8 = undefined;
     const changed = sha256Hex("changed\n");
-    try testing.expectError(error.FileNotFound, r.dir.access(io, objectPath(&path_buf, "lfs", &changed), .{}));
+    try expect.failure(error.FileNotFound, r.dir.access(io, objectPath(&path_buf, "lfs", &changed), .{}));
 }
 
 test "an LFS extension is refused by name rather than skipped" {
@@ -367,11 +368,11 @@ test "an LFS extension is refused by name rather than skipped" {
     try r.exec(io, &.{ "-c", "filter.lfs.clean=", "add", "-A" });
     const tree = try ft.treeOf(gpa, io, &r);
     try ft.emptyWorktree(io, r.dir);
-    try testing.expectError(error.NativeFilterExtensionUnsupported, ft.relicCheckout(gpa, io, r.dir, tree, with_lfs));
+    try expect.failure(error.NativeFilterExtensionUnsupported, ft.relicCheckout(gpa, io, r.dir, tree, with_lfs));
 
     // A configured extension would change the pointer git-lfs writes, so
     // a clean is refused too.
     try r.setConfig(io, "lfs.extension.foo.clean", "foo clean %f");
     try r.writeFile(io, "y.bin", "large\n");
-    try testing.expectError(error.NativeFilterExtensionUnsupported, ft.relicAdd(gpa, io, r.dir, with_lfs));
+    try expect.failure(error.NativeFilterExtensionUnsupported, ft.relicAdd(gpa, io, r.dir, with_lfs));
 }

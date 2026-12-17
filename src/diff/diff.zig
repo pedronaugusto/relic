@@ -13,6 +13,7 @@ const rename = @import("rename.zig");
 const similarity = @import("similarity.zig");
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const input = @import("input.zig");
 const Allocator = std.mem.Allocator;
@@ -2096,6 +2097,6 @@ test "diff refuses over Git's byte limit before binary scanning" {
     const prefix: [8000]u8 = @splat(0);
     const pointer: [*]const u8 = &prefix;
     const too_large = pointer[0 .. 1023 * 1024 * 1024 + 1];
-    try std.testing.expectError(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, too_large, "", .{}));
-    try std.testing.expectError(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, "", too_large, .{}));
+    try expect.failure(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, too_large, "", .{}));
+    try expect.failure(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, "", too_large, .{}));
 }

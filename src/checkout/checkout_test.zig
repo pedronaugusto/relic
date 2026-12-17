@@ -2,6 +2,7 @@
 //! out, and a working tree git calls clean.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const repo_mod = @import("../repo/repo.zig");
 const path_mod = @import("../names.zig").path;
 const shakedown = @import("shakedown");
@@ -177,15 +178,15 @@ test "ignore-errors reports unreadable files, keeps their entries and stages the
             .ignore_errors = true,
             .error_report = &report,
         });
-        try std.testing.expectEqual(@as(u32, 2), outcome.skipped_errors);
-        try std.testing.expectEqual(@as(u32, 2), outcome.added);
-        try std.testing.expectEqual(@as(u32, 0), outcome.removed);
-        try std.testing.expectEqual(@as(u32, 2), outcome.hashed);
-        try std.testing.expectEqual(@as(usize, 2), report.failures.items.len);
+        try expect.equal(@as(u32, 2), outcome.skipped_errors);
+        try expect.equal(@as(u32, 2), outcome.added);
+        try expect.equal(@as(u32, 0), outcome.removed);
+        try expect.equal(@as(u32, 2), outcome.hashed);
+        try expect.equal(@as(usize, 2), report.failures.items.len);
         try std.testing.expectEqualStrings("a-unreadable", report.failures.items[0].path);
-        try std.testing.expectEqual(first_error, report.failures.items[0].err);
+        try expect.equal(first_error, report.failures.items[0].err);
         try std.testing.expectEqualStrings("b/new-unreadable", report.failures.items[1].path);
-        try std.testing.expectEqual(second_error, report.failures.items[1].err);
+        try expect.equal(second_error, report.failures.items[1].err);
         try std.testing.expect(old.oid.eql(h.index.find("a-unreadable").?.oid));
         try std.testing.expectEqualDeep(old.stat, h.index.find("a-unreadable").?.stat);
         try std.testing.expect(h.index.find("b/new-unreadable") == null);
@@ -198,7 +199,7 @@ test "ignore-errors reports unreadable files, keeps their entries and stages the
         try std.testing.expectEqualStrings("after\n", blob.bytes);
 
         h.repo.report_failures = false;
-        try std.testing.expectError(error.GitFailed, h.repo.exec(io, &.{ "add", "-A", "--ignore-errors" }));
+        try expect.failure(error.GitFailed, h.repo.exec(io, &.{ "add", "-A", "--ignore-errors" }));
         const theirs = try h.repo.line(io, &.{"write-tree"});
         defer gpa.free(theirs);
         const ours = try worktree.writeTree(gpa, io, &h.index, &h.db);
@@ -220,10 +221,10 @@ test "without ignore-errors the first unreadable file stops add" {
     defer h.repo.dir.setFilePermissions(io, "a-unreadable", .default_file, .{}) catch {};
     var report: worktree.AddErrorReport = .init(gpa);
     defer report.deinit();
-    try std.testing.expectError(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
+    try expect.failure(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .error_report = &report,
     }));
-    try std.testing.expectEqual(@as(usize, 0), report.failures.items.len);
+    try expect.equal(@as(usize, 0), report.failures.items.len);
     try std.testing.expect(h.index.find("a-unreadable") == null);
     try std.testing.expect(h.index.find("z-good") == null);
 }
@@ -258,7 +259,7 @@ test "add.ignoreErrors and add.ignore-errors decide git add's default as git rea
 
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
-        try std.testing.expectEqual(listed.len != 0, try worktree.ignoreErrorsConfigured(native.configuration()));
+        try expect.equal(listed.len != 0, try worktree.ignoreErrorsConfigured(native.configuration()));
     }
 }
 
@@ -280,8 +281,8 @@ test "the stat shortcut means a warm addAll hashes nothing" {
     }
 
     const cold = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
-    try std.testing.expectEqual(@as(u32, 60), cold.added);
-    try std.testing.expectEqual(@as(u32, 60), cold.hashed);
+    try expect.equal(@as(u32, 60), cold.added);
+    try expect.equal(@as(u32, 60), cold.hashed);
 
     // Write and read back, so the index has a real modification time,
     // strictly later than the fixture files on any clock resolution.
@@ -289,10 +290,10 @@ test "the stat shortcut means a warm addAll hashes nothing" {
     try h.reload(gpa, io);
 
     const warm = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
-    try std.testing.expectEqual(@as(u32, 0), warm.added);
-    try std.testing.expectEqual(@as(u32, 0), warm.modified);
-    try std.testing.expectEqual(@as(u32, 60), warm.unchanged);
-    try std.testing.expectEqual(@as(u32, 0), warm.hashed);
+    try expect.equal(@as(u32, 0), warm.added);
+    try expect.equal(@as(u32, 0), warm.modified);
+    try expect.equal(@as(u32, 60), warm.unchanged);
+    try expect.equal(@as(u32, 0), warm.hashed);
 }
 
 test "the racy rule notices a file rewritten inside one second" {
@@ -314,7 +315,7 @@ test "the racy rule notices a file rewritten inside one second" {
     const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
     const after = h.index.find("racy.txt").?.oid;
     try std.testing.expect(!before.eql(after));
-    try std.testing.expectEqual(@as(u32, 1), outcome.modified);
+    try expect.equal(@as(u32, 1), outcome.modified);
 
     const expected = hash.Hasher.object(.sha1, "blob", "BBBB\n");
     try std.testing.expect(after.eql(expected));
@@ -344,11 +345,11 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     try h.index.write(io, h.git_dir, "index", .{ .racy = check.racy() });
     var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
     defer back.deinit();
-    try std.testing.expectEqual(@as(u64, 5), back.find("same.txt").?.stat.size);
-    try std.testing.expectEqual(@as(u64, 0), back.find("other.txt").?.stat.size);
+    try expect.equal(@as(u64, 5), back.find("same.txt").?.stat.size);
+    try expect.equal(@as(u64, 0), back.find("other.txt").?.stat.size);
     // The index just written is the cutoff now, as git's write takes it.
-    try std.testing.expectEqual(back.racy_cutoff_sec, h.index.racy_cutoff_sec);
-    try std.testing.expectEqual(back.racy_cutoff_nsec, h.index.racy_cutoff_nsec);
+    try expect.equal(back.racy_cutoff_sec, h.index.racy_cutoff_sec);
+    try expect.equal(back.racy_cutoff_nsec, h.index.racy_cutoff_nsec);
 
     // Without the check every racy entry is smudged.
     h.index.racy_cutoff_sec = same.mtime_sec;
@@ -356,7 +357,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     try h.index.write(io, h.git_dir, "index", .{});
     var all = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
     defer all.deinit();
-    try std.testing.expectEqual(@as(u64, 0), all.find("same.txt").?.stat.size);
+    try expect.equal(@as(u64, 0), all.find("same.txt").?.stat.size);
 }
 
 test "sparse checkout keeps a racily clean modified file" {
@@ -382,7 +383,7 @@ test "sparse checkout keeps a racily clean modified file" {
     defer patterns.deinit();
     const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &patterns }, .{});
 
-    try std.testing.expectEqual(@as(u32, 1), out.kept_dirty);
+    try expect.equal(@as(u32, 1), out.kept_dirty);
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("BBBB\n", try h.repo.dir.readFile(io, "outside.txt", &buf));
     try std.testing.expect(!h.index.find("outside.txt").?.skip_worktree);
@@ -402,7 +403,7 @@ test "a deletion is staged and the cache tree stays true" {
 
     try h.repo.dir.deleteFile(io, "dir/gone.txt");
     const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
-    try std.testing.expectEqual(@as(u32, 1), outcome.removed);
+    try expect.equal(@as(u32, 1), outcome.removed);
     try std.testing.expect(h.index.find("dir/gone.txt") == null);
 
     const ours = try worktree.writeTree(gpa, io, &h.index, &h.db);
@@ -452,7 +453,7 @@ test "checkout sets the tree and leaves untracked and ignored files alone" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("first\n", try h.repo.dir.readFile(io, "a.txt", &buf));
     try std.testing.expectEqualStrings("will go\n", try h.repo.dir.readFile(io, "gone.txt", &buf));
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "dir/c.txt", .{}));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "dir/c.txt", .{}));
     try std.testing.expectEqualStrings("mine\n", try h.repo.dir.readFile(io, "untracked.txt", &buf));
     try std.testing.expectEqualStrings("noise\n", try h.repo.dir.readFile(io, "build.log", &buf));
 
@@ -492,8 +493,8 @@ test "checkout replaces a tracked directory with a file" {
     try h.reload(gpa, io);
     const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{});
 
-    try std.testing.expectEqual(@as(u32, 1), out.written);
-    try std.testing.expectEqual(@as(u32, 1), out.removed);
+    try expect.equal(@as(u32, 1), out.written);
+    try expect.equal(@as(u32, 1), out.removed);
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("new file\n", try h.repo.dir.readFile(io, "a", &buf));
     try std.testing.expect(h.index.find("a/child.txt") == null);
@@ -521,7 +522,7 @@ test "checkout refuses a directory-to-file conflict before deleting tracked file
     try h.repo.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
     try h.repo.writeFile(io, "a/mine.txt", "untracked\n");
     try h.reload(gpa, io);
-    try std.testing.expectError(
+    try expect.failure(
         error.UntrackedWouldBeOverwritten,
         worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{}),
     );
@@ -565,13 +566,13 @@ test "status agrees with git on every path" {
     });
     defer result.deinit();
 
-    try std.testing.expectEqual(worktree.Change.unmodified, result.find("modified.txt").?.staged);
-    try std.testing.expectEqual(worktree.Change.modified, result.find("modified.txt").?.unstaged);
-    try std.testing.expectEqual(worktree.Change.deleted, result.find("deleted.txt").?.unstaged);
-    try std.testing.expectEqual(worktree.Change.modified, result.find("staged.txt").?.staged);
-    try std.testing.expectEqual(worktree.Change.unmodified, result.find("staged.txt").?.unstaged);
-    try std.testing.expectEqual(worktree.Change.untracked, result.find("untracked.txt").?.unstaged);
-    try std.testing.expectEqual(worktree.Change.added, result.find(".gitignore").?.staged);
+    try expect.equal(worktree.Change.unmodified, result.find("modified.txt").?.staged);
+    try expect.equal(worktree.Change.modified, result.find("modified.txt").?.unstaged);
+    try expect.equal(worktree.Change.deleted, result.find("deleted.txt").?.unstaged);
+    try expect.equal(worktree.Change.modified, result.find("staged.txt").?.staged);
+    try expect.equal(worktree.Change.unmodified, result.find("staged.txt").?.unstaged);
+    try expect.equal(worktree.Change.untracked, result.find("untracked.txt").?.unstaged);
+    try expect.equal(worktree.Change.added, result.find(".gitignore").?.staged);
     try std.testing.expect(result.find("unchanged.txt") == null);
     try std.testing.expect(result.find("noise.log") == null);
     try std.testing.expect(!result.isClean());
@@ -588,7 +589,7 @@ test "status agrees with git on every path" {
         try std.testing.expect(result.find(path) != null);
         counted += 1;
     }
-    try std.testing.expectEqual(counted, result.entries.len);
+    try expect.equal(counted, result.entries.len);
 }
 
 test "list is the index's paths plus the untracked ones" {
@@ -627,7 +628,7 @@ test "list is the index's paths plus the untracked ones" {
         }
         count += 1;
     }
-    try std.testing.expectEqual(count, listing.paths.len);
+    try expect.equal(count, listing.paths.len);
 }
 
 test "core.autocrlf with text=auto stores the blob git stores" {
@@ -693,7 +694,7 @@ test "core.safecrlf refuses irreversible staging and reports warnings" {
 
     var rules = h.worktreeRules();
     rules.core.safecrlf = .true;
-    try std.testing.expectError(
+    try expect.failure(
         error.IrreversibleConversion,
         worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules }),
     );
@@ -701,7 +702,7 @@ test "core.safecrlf refuses irreversible staging and reports warnings" {
 
     rules.core.safecrlf = .warn;
     const warned = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
-    try std.testing.expectEqual(@as(u32, 1), warned.safecrlf_warnings);
+    try expect.equal(@as(u32, 1), warned.safecrlf_warnings);
     try std.testing.expect(h.index.find("mixed.txt") != null);
 }
 
@@ -728,7 +729,7 @@ test "a tree naming .git is refused rather than written" {
     defer gpa.free(outer_bytes);
     const outer_tree = try h.db.write(io, .tree, outer_bytes);
 
-    try std.testing.expectError(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = outer_tree }, .{ .rules = h.worktreeRules() }));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = outer_tree }, .{ .rules = h.worktreeRules() }));
     // Nothing of the tree was written. On a volume that makes 8.3 names (windows-11-arm's
     // runners) `git~1` reaches `.git`, whose own config is there, so the check is that no
     // entry of that name was made and that `.git/config` is not the tree's.
@@ -759,8 +760,8 @@ test "resetIndex puts the index back and leaves the files alone" {
     _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
 
     const outcome = try worktree.resetIndex(gpa, io, &h.index, &h.db, try Oid.parse(.sha1, head_tree_text));
-    try std.testing.expectEqual(@as(u32, 1), outcome.removed);
-    try std.testing.expectEqual(@as(u32, 1), outcome.updated);
+    try expect.equal(@as(u32, 1), outcome.removed);
+    try expect.equal(@as(u32, 1), outcome.updated);
     try h.index.write(io, h.git_dir, "index", .{});
 
     // The files are exactly where they were.
@@ -820,7 +821,7 @@ test "checkout and writePaths apply every .gitattributes on the way down, as git
     // The deleted files come back, as `git checkout -- .` brings them.
     _ = try worktree.checkout(gpa, io, here.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
     // What `enter` loaded is given back.
-    try std.testing.expectEqual(@as(usize, 0), attrs.levels.items.len);
+    try expect.equal(@as(usize, 0), attrs.levels.items.len);
 
     for (files) |f| {
         const a = try git.readFile(io, f.path);
@@ -923,7 +924,7 @@ test "checkout refuses to lose local changes or untracked files, lists them as g
     defer ignore_rules.deinit();
     var obstructions: worktree.Obstructions = .init(gpa);
     defer obstructions.deinit();
-    try std.testing.expectError(error.LocalChangesWouldBeOverwritten, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{
+    try expect.failure(error.LocalChangesWouldBeOverwritten, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{
         .force = false,
         .ignore = &ignore_rules,
         .obstructions = &obstructions,
@@ -1076,7 +1077,7 @@ test "a directory that staging cannot open is not reported as deleted" {
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan, .track_paths = false });
     defer faults.deinit();
     const refused = faults.io();
-    try std.testing.expectError(error.AccessDenied, worktree.addAll(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
+    try expect.failure(error.AccessDenied, worktree.addAll(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
     try std.testing.expect(staged.find("blocked/file") != null);
 }
 
@@ -1095,9 +1096,9 @@ test "a filesystem walk that reaches its depth limit refuses a partial result" {
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
-    try std.testing.expectError(error.TreeTooDeep, worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try std.testing.expectError(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try std.testing.expectError(error.TreeTooDeep, worktree.list(gpa, io, folder.dir, &staged, .{}));
+    try expect.failure(error.TreeTooDeep, worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
+    try expect.failure(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
+    try expect.failure(error.TreeTooDeep, worktree.list(gpa, io, folder.dir, &staged, .{}));
 }
 
 test "status and listing refuse a directory they could not read" {
@@ -1119,8 +1120,8 @@ test "status and listing refuse a directory they could not read" {
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan, .track_paths = false });
     defer faults.deinit();
     const refused = faults.io();
-    try std.testing.expectError(error.AccessDenied, worktree.status(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try std.testing.expectError(error.AccessDenied, worktree.list(gpa, refused, folder.dir, &staged, .{}));
+    try expect.failure(error.AccessDenied, worktree.status(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
+    try expect.failure(error.AccessDenied, worktree.list(gpa, refused, folder.dir, &staged, .{}));
 }
 
 test "checkout writes files with git's modes, trimmed by the umask as git's are" {
@@ -1146,8 +1147,8 @@ test "checkout writes files with git's modes, trimmed by the umask as git's are"
     _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules() });
     const plain = try h.repo.dir.statFile(io, "plain.txt", .{});
     const run = try h.repo.dir.statFile(io, "run.sh", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o640), @as(std.posix.mode_t, @intCast(@backingInt(plain.permissions))) & 0o777);
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o750), @as(std.posix.mode_t, @intCast(@backingInt(run.permissions))) & 0o777);
+    try expect.equal(@as(std.posix.mode_t, 0o640), @as(std.posix.mode_t, @intCast(@backingInt(plain.permissions))) & 0o777);
+    try expect.equal(@as(std.posix.mode_t, 0o750), @as(std.posix.mode_t, @intCast(@backingInt(run.permissions))) & 0o777);
 }
 
 test "checkout writes the same files, index and error whatever the number of tasks" {
@@ -1222,7 +1223,7 @@ fn hookTree(gpa: std.mem.Allocator, io: Io, db: *odb_mod.Odb) !Oid {
 }
 
 fn expectNoHook(io: Io, h: *Harness) !void {
-    try std.testing.expectError(error.FileNotFound, h.git_dir.access(io, "hooks/post-checkout", .{}));
+    try expect.failure(error.FileNotFound, h.git_dir.access(io, "hooks/post-checkout", .{}));
 }
 
 test "a tree holding a link and a directory of one name is refused before anything is written, and git writes no hook either" {
@@ -1239,13 +1240,13 @@ test "a tree holding a link and a directory of one name is refused before anythi
         .{ .mode = "40000", .name = "a", .oid = a },
     });
     var refusal: worktree.Refusal = .{};
-    try std.testing.expectError(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{
         .rules = h.worktreeRules(),
         .refusal = &refusal,
     }));
-    try std.testing.expectEqual(path_mod.Reason.path_collision, refusal.reason.?);
+    try expect.equal(path_mod.Reason.path_collision, refusal.reason.?);
     try std.testing.expectEqualStrings("a", refusal.path());
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "a", .{}));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "a", .{}));
     try expectNoHook(io, &h);
 
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -1271,14 +1272,14 @@ test "a link and a directory whose names a folding filesystem makes one are refu
         var refusal: worktree.Refusal = .{};
         const result = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &refusal });
         if (ignore_case) {
-            try std.testing.expectError(error.UnsafePath, result);
-            try std.testing.expectEqual(path_mod.Reason.path_collision, refusal.reason.?);
+            try expect.failure(error.UnsafePath, result);
+            try expect.equal(path_mod.Reason.path_collision, refusal.reason.?);
         } else if (result) |_| {} else |err| switch (err) {
             // A filesystem that folds case anyway: the link is found on the
             // way down and the write past it refused, or, where a link
             // could not be made, the file written in its place stands in
             // the way.
-            error.UnsafePath => try std.testing.expectEqual(path_mod.Reason.beyond_symlink, refusal.reason.?),
+            error.UnsafePath => try expect.equal(path_mod.Reason.beyond_symlink, refusal.reason.?),
             error.NotDir => {},
             else => return err,
         }
@@ -1304,7 +1305,7 @@ test "an index entry no checkout would write is refused, not removed, when the t
     const blob = try h.db.write(io, .blob, "x\n");
     try h.index.entries.insert(gpa, 0, .{ .path = try gpa.dupe(u8, ".git/config"), .oid = blob, .mode = .file });
 
-    try std.testing.expectError(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = h.worktreeRules(), .force = true }));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = h.worktreeRules(), .force = true }));
     try h.repo.dir.access(io, ".git/config", .{});
 }
 
@@ -1335,11 +1336,11 @@ test "nothing is written or removed past a symbolic link in the working tree, an
     const options: worktree.CheckoutOptions = .{ .rules = h.worktreeRules(), .refusal = &refusal, .force = true };
     var unforced = options;
     unforced.force = false;
-    try std.testing.expectError(error.UnsafePath, worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = &.{
+    try expect.failure(error.UnsafePath, worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = &.{
         .{ .path = "d/f", .blob = .{ .mode = .file, .oid = (try h.db.write(io, .blob, "tracked\n")) } },
     } }, unforced));
-    try std.testing.expectEqual(path_mod.Reason.beyond_symlink, refusal.reason.?);
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "elsewhere/f", .{}));
+    try expect.equal(path_mod.Reason.beyond_symlink, refusal.reason.?);
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "elsewhere/f", .{}));
 
     // Removing `d/keep` removes nothing: it is not the working tree's.
     try worktree.removeEntry(io, h.repo.dir, "d/keep", .{});
@@ -1347,9 +1348,9 @@ test "nothing is written or removed past a symbolic link in the working tree, an
 
     _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, options);
     const d = (try fs.statAt(io, h.repo.dir, "d")).?;
-    try std.testing.expectEqual(Io.File.Kind.directory, d.kind);
+    try expect.equal(Io.File.Kind.directory, d.kind);
     try h.repo.dir.access(io, "d/f", .{});
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "elsewhere/f", .{}));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "elsewhere/f", .{}));
     try h.repo.dir.access(io, "elsewhere/keep", .{});
 }
 
@@ -1374,17 +1375,17 @@ test "a wider sparse pattern brings a link back as a link and a submodule back a
     var narrow = (try sparse.Patterns.load(gpa, io, h.git_dir, .{ .case_fold = false })).?;
     defer narrow.deinit();
     _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{});
-    try std.testing.expectError(error.FileNotFound, h.repo.dir.access(io, "dir/file", .{}));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "dir/file", .{}));
     try h.repo.dir.deleteTree(io, "dir");
 
     try h.git_dir.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n" });
     var wide = (try sparse.Patterns.load(gpa, io, h.git_dir, .{ .case_fold = false })).?;
     defer wide.deinit();
     const back = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = h.worktreeRules() });
-    try std.testing.expectEqual(@as(u32, if (links) 3 else 2), back.restored);
-    try std.testing.expectEqual(Io.File.Kind.directory, (try fs.statAt(io, h.repo.dir, "dir/sub")).?.kind);
+    try expect.equal(@as(u32, if (links) 3 else 2), back.restored);
+    try expect.equal(Io.File.Kind.directory, (try fs.statAt(io, h.repo.dir, "dir/sub")).?.kind);
     if (links) {
-        try std.testing.expectEqual(Io.File.Kind.sym_link, (try fs.statAt(io, h.repo.dir, "dir/link")).?.kind);
+        try expect.equal(Io.File.Kind.sym_link, (try fs.statAt(io, h.repo.dir, "dir/link")).?.kind);
         var buf: [16]u8 = undefined;
         try std.testing.expectEqualStrings("file", buf[0..try h.repo.dir.readLink(io, "dir/link", &buf)]);
     }
@@ -1415,7 +1416,7 @@ test "a tree with names only Windows refuses checks out elsewhere as git checks 
     try h.reload(gpa, io);
 
     const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules() });
-    try std.testing.expectEqual(@as(u32, names.len), out.written);
+    try expect.equal(@as(u32, names.len), out.written);
     try h.index.write(io, h.git_dir, "index", .{});
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
@@ -1449,7 +1450,7 @@ fn expectCheckAttr(gpa: std.mem.Allocator, io: Io, h: *Harness, path: []const u8
     }
     order.bytes([]const u8, theirs.items);
     order.bytes([]const u8, ours.items);
-    std.testing.expectEqual(theirs.items.len, ours.items.len) catch |err| {
+    expect.equal(theirs.items.len, ours.items.len) catch |err| {
         std.debug.print("{s}: git {any}, relic {any}\n", .{ path, theirs.items, ours.items });
         return err;
     };
@@ -1546,11 +1547,11 @@ test "ignore rules decide every path as git check-ignore decides it" {
         // A `!` pattern re-included the path.
         const theirs = decided != null and pattern[0] != '!';
         const ours = rules.matchPath(p[0], if (p[1]) .dir else .file);
-        std.testing.expectEqual(theirs, ours.excluded) catch |err| {
+        expect.equal(theirs, ours.excluded) catch |err| {
             std.debug.print("{s}: git line {s}, {s}\n", .{ p[0], line_text, pattern });
             return err;
         };
-        try std.testing.expectEqual(decided, if (ours.by) |by| by.line else null);
+        try expect.equal(decided, if (ours.by) |by| by.line else null);
     }
 }
 
@@ -1630,7 +1631,7 @@ test "without core.symlinks a link written as a file stays a link to status and 
     var rules = h.worktreeRules();
     rules.symlinks = false;
     const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true });
-    try std.testing.expectEqual(@as(u32, 1), out.symlinks_as_files);
+    try expect.equal(@as(u32, 1), out.symlinks_as_files);
     // Every stat stale, so the content is what decides.
     for (h.index.entries.items) |*entry| entry.stat = .none;
 
@@ -1638,8 +1639,8 @@ test "without core.symlinks a link written as a file stays a link to status and 
     defer st.deinit();
     try std.testing.expect(st.isClean());
     const added = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
-    try std.testing.expectEqual(@as(u32, 0), added.modified);
-    try std.testing.expectEqual(object.Mode.symlink, h.index.find("link").?.mode);
+    try expect.equal(@as(u32, 0), added.modified);
+    try expect.equal(object.Mode.symlink, h.index.find("link").?.mode);
 
     // git, told the same, calls it clean.
     try h.index.write(io, h.git_dir, "index", .{});
@@ -1689,7 +1690,7 @@ test "status.showUntrackedFiles lists untracked files as git status lists them u
     try git.setConfig(io, "status.showUntrackedFiles", "some");
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectError(error.InvalidUntrackedMode, worktree.StatusOptions.Untracked.configured(repo.configuration()));
+    try expect.failure(error.InvalidUntrackedMode, worktree.StatusOptions.Untracked.configured(repo.configuration()));
 }
 
 test "attr.tree reads the attributes from a tree in place of the working tree's, as git's check-attr reads them" {
@@ -1927,7 +1928,7 @@ test "add --resolved stages the resolved conflicts and nothing else, and refuses
         defer outcome.deinit();
         if (outcome.unresolved.len == 0) try locked.commit(io);
 
-        std.testing.expectEqual(ran.code != 0, outcome.unresolved.len != 0) catch |err| {
+        expect.equal(ran.code != 0, outcome.unresolved.len != 0) catch |err| {
             std.debug.print("case {d}: git exited {d}: {s}\n", .{ n, ran.code, ran.stderr });
             return err;
         };
@@ -1970,7 +1971,7 @@ test "a cancel that lands in waiting for the write tasks is returned, though eve
     // The cancel lands while the checkout waits for a write task still
     // writing, which then finishes untouched by it.
     held.state.awaiting.waitUncancelable(io);
-    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try expect.failure(error.Canceled, task.cancel(io));
 }
 
 /// An Io whose group tasks run with their cancel protection blocked and

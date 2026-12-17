@@ -25,6 +25,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const index_mod = @import("../index/index.zig");
@@ -286,8 +287,8 @@ pub const Describer = struct {
         }
         if (n.tag) |t| {
             if (!n.name_checked) {
-                const expect = if (d.options.all) n.path["tags/".len..] else n.path;
-                if (!std.mem.eql(u8, t.name, expect)) {
+                const expected_name = if (d.options.all) n.path["tags/".len..] else n.path;
+                if (!std.mem.eql(u8, t.name, expected_name)) {
                     n.misnamed = true;
                     if (d.options.warnings) |w| try w.add(.{ .tag_known_as = .{ .path = n.path, .name = t.name } });
                 }
@@ -1248,7 +1249,7 @@ test "describe names a blob after the first commit that holds it, and a dirty HE
     }
     const tree = try f.r.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(tree);
-    try std.testing.expectError(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{}));
+    try expect.failure(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{}));
 
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();

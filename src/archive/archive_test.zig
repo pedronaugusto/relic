@@ -2,6 +2,7 @@
 //! same bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const repeat = @import("shakedown").corpus.repeat;
 const warp = @import("warp");
 const builtin = @import("builtin");
@@ -105,7 +106,7 @@ test "a commit is archived as git archives it: tar with every kind of entry, att
     try compare(gpa, io, &git, &again, &.{"HEAD"}, head, .{});
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.PathspecNoMatch, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = &.{"nowhere"} }));
+    try expect.failure(error.PathspecNoMatch, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = &.{"nowhere"} }));
 }
 
 test "export-subst names people by the mailmap and commits by their refs, and tar.umask=user is the process's" {
@@ -153,7 +154,7 @@ test "export-subst names people by the mailmap and commits by their refs, and ta
     defer bad.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.InvalidTarUmask, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &bad, .treeish = head }, .{}));
+    try expect.failure(error.InvalidTarUmask, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &bad, .treeish = head }, .{}));
 }
 
 test "a stored zip is git's byte for byte, and a deflated one holds the same files" {
@@ -180,13 +181,13 @@ test "a stored zip is git's byte for byte, and a deflated one holds the same fil
     defer a_entries.deinit(gpa);
     var b_entries = try centralDirectory(gpa, mine);
     defer b_entries.deinit(gpa);
-    try std.testing.expectEqual(a_entries.items.len, b_entries.items.len);
+    try expect.equal(a_entries.items.len, b_entries.items.len);
     for (a_entries.items, b_entries.items) |x, y| {
         try std.testing.expectEqualStrings(x.name, y.name);
-        try std.testing.expectEqual(x.crc, y.crc);
-        try std.testing.expectEqual(x.size, y.size);
-        try std.testing.expectEqual(x.external, y.external);
-        try std.testing.expectEqual(x.internal, y.internal);
+        try expect.equal(x.crc, y.crc);
+        try expect.equal(x.size, y.size);
+        try expect.equal(x.external, y.external);
+        try expect.equal(x.internal, y.internal);
     }
 }
 
@@ -239,8 +240,8 @@ fn expectEntriesRead(gpa: Allocator, zip: []const u8, entries: []const CdEntry) 
             },
             else => return error.UnexpectedMethod,
         };
-        try std.testing.expectEqual(@as(usize, e.size), content.len);
-        try std.testing.expectEqual(e.crc, warp.Crc32.hash(content));
+        try expect.equal(@as(usize, e.size), content.len);
+        try expect.equal(e.crc, warp.Crc32.hash(content));
     }
 }
 
@@ -277,7 +278,7 @@ test "a commit dated before 1970 is archived as git archives it: a tar with git'
     if (builtin.target.os.tag != .windows) try std.testing.expect(zip.code != 0);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip }));
 }
 
 test "a zip of a commit whose time, in the zip's zone, is past what a timestamp or C's year holds is refused, not overflowed" {
@@ -298,8 +299,8 @@ test "a zip of a commit whose time, in the zip's zone, is past what a timestamp 
     defer repo.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try std.testing.expectError(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .zip_offset_minutes = 60 }));
-    try std.testing.expectError(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .zip_offset_minutes = 60 }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip }));
 }
 
 test "a tree deeper than sixty-four directories, and a zip of more entries than its end record counts, are git's byte for byte" {
@@ -339,7 +340,7 @@ test "a tree deeper than sixty-four directories, and a zip of more entries than 
     defer gpa.free(theirs);
     const mine = try ours(fast, io, &again, try oidOf(gpa, io, &git, "HEAD"), .{ .format = .zip, .level = 0 });
     defer fast.free(mine);
-    try std.testing.expectEqual(theirs.len, mine.len);
+    try expect.equal(theirs.len, mine.len);
     try std.testing.expect(std.mem.eql(u8, theirs, mine));
 }
 
@@ -395,7 +396,7 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     try std.testing.expect(theirs.code != 0);
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try std.testing.expectError(error.InvalidDriverBinary, ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0 }));
+    try expect.failure(error.InvalidDriverBinary, ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0 }));
 }
 
 test "a file past core.bigFileThreshold is archived as git streams it: its blob as stored, read as it is written, a zip's entry deflated with a data descriptor" {
@@ -432,18 +433,18 @@ test "a file past core.bigFileThreshold is archived as git streams it: its blob 
     defer a_entries.deinit(gpa);
     var b_entries = try centralDirectory(gpa, mine);
     defer b_entries.deinit(gpa);
-    try std.testing.expectEqual(a_entries.items.len, b_entries.items.len);
+    try expect.equal(a_entries.items.len, b_entries.items.len);
     var streamed: usize = 0;
     for (a_entries.items, b_entries.items) |x, y| {
         try std.testing.expectEqualStrings(x.name, y.name);
-        try std.testing.expectEqual(x.flags, y.flags);
-        try std.testing.expectEqual(x.method, y.method);
-        try std.testing.expectEqual(x.version_needed, y.version_needed);
-        try std.testing.expectEqual(x.crc, y.crc);
-        try std.testing.expectEqual(x.size, y.size);
-        try std.testing.expectEqual(x.internal, y.internal);
+        try expect.equal(x.flags, y.flags);
+        try expect.equal(x.method, y.method);
+        try expect.equal(x.version_needed, y.version_needed);
+        try expect.equal(x.crc, y.crc);
+        try expect.equal(x.size, y.size);
+        try expect.equal(x.internal, y.internal);
         if (x.flags & 8 != 0) streamed += 1;
     }
-    try std.testing.expectEqual(@as(usize, 3), streamed);
+    try expect.equal(@as(usize, 3), streamed);
     try expectEntriesRead(gpa, mine, b_entries.items);
 }

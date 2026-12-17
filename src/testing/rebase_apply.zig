@@ -9,6 +9,7 @@
 //! their `From <commit>` lines are read back.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -111,8 +112,8 @@ test "the apply backend rebases as git's does: patches, renames and binaries app
             defer repo.deinit(io);
             var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
             defer outcome.deinit();
-            try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
-            try std.testing.expectEqual(@as(usize, 3), outcome.rewritten.len);
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            try expect.equal(@as(usize, 3), outcome.rewritten.len);
             try expectSame(&pair, io);
         }
     }.f);
@@ -135,7 +136,7 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
                 defer repo.deinit(io);
                 var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
                 defer outcome.deinit();
-                try std.testing.expectEqual(rebase.Stop.conflict, outcome.stopped.?);
+                try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
             }
             try expectSame(&pair, io);
 
@@ -155,7 +156,7 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
                     .proceed, .skip => {
                         var outcome = try (if (then == .proceed) rebase.proceed(gpa, io, &repo, .{ .who = who }) else rebase.skip(gpa, io, &repo, .{ .who = who }));
                         defer outcome.deinit();
-                        try std.testing.expectEqual(rebase.Outcome.Result.done, outcome.result);
+                        try expect.equal(rebase.Outcome.Result.done, outcome.result);
                     },
                     .abort => _ = try rebase.abort(gpa, io, &repo, .{ .who = who }),
                 }
@@ -207,10 +208,10 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
     };
     for (refusals) |case| {
         if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config[0], case.config[1]);
-        try std.testing.expectError(error.GitFailed, pair.git.exec(io, case.args));
+        try expect.failure(error.GitFailed, pair.git.exec(io, case.args));
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        try std.testing.expectError(case.err, rebase.start(gpa, io, &repo, upstream, case.options));
+        try expect.failure(case.err, rebase.start(gpa, io, &repo, upstream, case.options));
         if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "--unset", case.config[0] });
     }
     try expectSame(&pair, io);

@@ -5,6 +5,7 @@
 //! the branches, what their logs say, and their tracking settings.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const move_test = @import("move_test.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -84,7 +85,7 @@ fn compare(n: usize, case: Case, built: *const testgit.Repo) !void {
         };
         break :blk false;
     };
-    std.testing.expectEqual(ran.code != 0, refused) catch |err| {
+    expect.equal(ran.code != 0, refused) catch |err| {
         std.debug.print("case {d}: git exited {d}: {s}\n", .{ n, ran.code, ran.stderr });
         return err;
     };
@@ -130,8 +131,8 @@ test "branch recurses only under submodule.propagateBranches" {
         var config = try config_mod.Config.parseText(gpa, case.text, .local);
         defer config.deinit();
         switch (case.want) {
-            .recurse => |want| try std.testing.expectEqual(want, try submodule.branchesRecurse(&config, case.explicit)),
-            .refused => try std.testing.expectError(error.BranchesNotPropagated, submodule.branchesRecurse(&config, case.explicit)),
+            .recurse => |want| try expect.equal(want, try submodule.branchesRecurse(&config, case.explicit)),
+            .refused => try expect.failure(error.BranchesNotPropagated, submodule.branchesRecurse(&config, case.explicit)),
         }
     }
 }

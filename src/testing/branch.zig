@@ -5,6 +5,7 @@
 //! refuses; `--set-upstream-to` likewise.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 
 const testgit = @import("git.zig");
@@ -104,9 +105,9 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
                 defer repo.deinit(io);
                 if (case.err) |want| {
                     pair.git.report_failures = false;
-                    try std.testing.expectError(error.GitFailed, pair.git.exec(io, case.args));
+                    try expect.failure(error.GitFailed, pair.git.exec(io, case.args));
                     pair.git.report_failures = true;
-                    try std.testing.expectError(want, branch.create(gpa, io, &repo, .{ .name = case.name, .start = case.start }, case.options));
+                    try expect.failure(want, branch.create(gpa, io, &repo, .{ .name = case.name, .start = case.start }, case.options));
                 } else {
                     try pair.git.exec(io, case.args);
                     var made = branch.create(gpa, io, &repo, .{ .name = case.name, .start = case.start }, case.options) catch |err| {
@@ -145,11 +146,11 @@ test "--set-upstream-to sets an existing branch's upstream as git's does, and re
         try expectSame(&pair, io);
     }
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "branch", "--set-upstream-to=v1", "topic" }));
+    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "--set-upstream-to=v1", "topic" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try std.testing.expectError(error.UpstreamNotBranch, branch.setUpstream(arena, io, &repo, "topic", "v1"));
-    try std.testing.expectError(error.NoSuchBranch, branch.setUpstream(arena, io, &repo, "nothing", "main"));
+    try expect.failure(error.UpstreamNotBranch, branch.setUpstream(arena, io, &repo, "topic", "v1"));
+    try expect.failure(error.NoSuchBranch, branch.setUpstream(arena, io, &repo, "nothing", "main"));
     try expectSame(&pair, io);
 }
 
@@ -203,7 +204,7 @@ test "branch.<name>.mergeOptions are git merge's options under the caller's, as 
                 outcome.deinit();
                 std.debug.print("{s}: merged\n", .{case.setting});
                 return error.TestExpectedError;
-            } else |err| try std.testing.expectEqual(want, err);
+            } else |err| try expect.equal(want, err);
         } else {
             var outcome = try merging.start(gpa, io, &repo, target, case.options);
             outcome.deinit();
@@ -404,7 +405,7 @@ fn expectDeletedMerged(comptime cases: []const MergedCase) !void {
                     try args.appendSlice(gpa, run.branches);
                     var ran = try pair.git.capture(io, args.items);
                     defer ran.deinit(gpa);
-                    try std.testing.expectEqual(0, ran.code);
+                    try expect.equal(0, ran.code);
                     var theirs_lines: std.ArrayList([]const u8) = .empty;
                     defer theirs_lines.deinit(gpa);
                     for ([_][]const u8{ ran.stdout, ran.stderr }) |text| {
@@ -540,10 +541,10 @@ test "delete-merged refuses a pattern that names no branch, as git 2.56's does" 
     try Pair.init(gpa, io, &pair, .files, mergedScript);
     defer pair.deinit();
     pair.git.report_failures = false;
-    try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "branch", "--delete-merged", "nope" }));
+    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "--delete-merged", "nope" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try std.testing.expectError(error.NotABranchOrPattern, branch.deleteMerged(gpa, io, &repo, .{ .upstreams = &.{"nope"} }, .{}));
+    try expect.failure(error.NotABranchOrPattern, branch.deleteMerged(gpa, io, &repo, .{ .upstreams = &.{"nope"} }, .{}));
 }
 
 fn expectSameHead(pair: *Pair, io: Io) !void {
@@ -625,16 +626,16 @@ test "a branch is renamed and copied as git 2.56's branch -m and -c move it, its
                 const ours = if (step.copy) branch.copy(gpa, io, &repo, inputs, options) else branch.rename(gpa, io, &repo, inputs, options);
                 if (step.err) |want| {
                     pair.git.report_failures = false;
-                    try std.testing.expectError(error.GitFailed, pair.git.exec(io, step.args));
+                    try expect.failure(error.GitFailed, pair.git.exec(io, step.args));
                     pair.git.report_failures = true;
-                    try std.testing.expectError(want, ours);
+                    try expect.failure(want, ours);
                 } else {
                     try pair.git.exec(io, step.args);
                     const moved = ours catch |err| {
                         std.debug.print("git {s} {s} {s}: {t}\n", .{ step.args[1], step.old, step.new, err });
                         return err;
                     };
-                    try std.testing.expectEqual(step.misnamed, moved.misnamed);
+                    try expect.equal(step.misnamed, moved.misnamed);
                     if (!std.mem.startsWith(u8, step.new, "orphan")) try expectSameLog(&pair, io, step.new);
                 }
                 expectSame(&pair, io) catch |err| {
@@ -686,9 +687,9 @@ test "a branch another worktree holds is renamed there too, from either worktree
                 try pair.git.exec(io, &.{ "branch", "-m", "topic", "t2" });
                 _ = try branch.rename(gpa, io, &repo, .{ .old = "topic", .new = "t2" }, .{ .who = who });
                 pair.git.report_failures = false;
-                try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "branch", "-M", "o", "t2" }));
+                try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "-M", "o", "t2" }));
                 pair.git.report_failures = true;
-                try std.testing.expectError(error.BranchCheckedOut, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "t2" }, .{ .who = who, .force = true }));
+                try expect.failure(error.BranchCheckedOut, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "t2" }, .{ .who = who, .force = true }));
             }
             try expectSame(&pair, io);
             for (wt_state) |args| try expectSameIn(&pair, io, args);
@@ -716,9 +717,9 @@ test "a branch another worktree holds is renamed there too, from either worktree
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 pair.git.report_failures = false;
-                try std.testing.expectError(error.GitFailed, pair.git.exec(io, &.{ "branch", "-m", "o", "o2" }));
+                try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "-m", "o", "o2" }));
                 pair.git.report_failures = true;
-                try std.testing.expectError(want, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "o2" }, .{ .who = who }));
+                try expect.failure(want, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "o2" }, .{ .who = who }));
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.dir.deleteFile(io, path);
                     try r.dir.deleteFile(io, ".git/worktrees/busy/BISECT_LOG");
@@ -792,14 +793,14 @@ test "branches are deleted as git 2.56's branch -d deletes them, with their conf
                 pair.git.report_failures = false;
                 const git_failed = if (pair.git.exec(io, step.args)) |_| false else |err| if (err == error.GitFailed) true else return err;
                 pair.git.report_failures = true;
-                try std.testing.expectEqual(step.fails, git_failed);
+                try expect.equal(step.fails, git_failed);
                 var outcome = try branch.delete(gpa, io, &repo, .{ .names = step.names, .remote = step.remote }, .{ .force = step.force });
                 defer outcome.deinit();
-                try std.testing.expectEqual(step.deleted.len, outcome.deleted.len);
+                try expect.equal(step.deleted.len, outcome.deleted.len);
                 for (step.deleted, outcome.deleted) |want, got| try std.testing.expectEqualStrings(want, got.name);
-                try std.testing.expectEqual(step.refused.len, outcome.refused.len);
-                for (step.refused, outcome.refused) |want, got| try std.testing.expectEqual(want, got.why);
-                try std.testing.expectEqual(step.warned, outcome.warnings.len);
+                try expect.equal(step.refused.len, outcome.refused.len);
+                for (step.refused, outcome.refused) |want, got| try expect.equal(want, got.why);
+                try expect.equal(step.warned, outcome.warnings.len);
                 expectSame(&pair, io) catch |err| {
                     std.debug.print("after git {s} {s}\n", .{ step.args[1], step.names[0] });
                     return err;

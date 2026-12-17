@@ -3,6 +3,7 @@
 //! `git ls-tree` for tree entries, `git cat-file -p` for a tag, and `git
 //! fsck` for whether each is refused.
 const std = @import("std");
+const expect = @import("expect.zig");
 const testing = std.testing;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -75,7 +76,7 @@ const Corpus = struct {
         };
         const rules: fsck.Rules = .{ .strict = true };
         const finding = try fsck.inspect(gpa, &rules, .{ .kind = .sha1, .oid = oid, .type = t, .bytes = found.bytes }, .{});
-        testing.expectEqual(git_refuses, finding != null) catch |err| {
+        expect.equal(git_refuses, finding != null) catch |err| {
             std.debug.print("fsck differs on {s}: git {s}, relic {s}\n", .{ found.bytes, if (git_refuses) "refuses" else "accepts", if (finding != null) "refuses" else "accepts" });
             return err;
         };
@@ -181,7 +182,7 @@ test "a tag reads as git cat-file reads it: a header line with no space kept, an
         var tag = try object.Tag.parse(gpa, .sha1, found.bytes);
         defer tag.deinit();
         try testing.expectEqualStrings("v1", tag.name);
-        try testing.expectEqual(std.mem.startsWith(u8, rest, "tagger T <"), tag.tagger != null);
+        try expect.equal(std.mem.startsWith(u8, rest, "tagger T <"), tag.tagger != null);
         try c.fsckAgrees(io, oid, .tag, &.{x_blob});
     }
 }

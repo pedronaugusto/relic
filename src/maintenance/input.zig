@@ -3,6 +3,7 @@
 //! lines and the server info files are read here and nowhere else in the layer; what takes
 //! the bytes these hand back parses them as the input they are.
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const fs = @import("../fs/fs.zig");
 
@@ -51,5 +52,5 @@ test "a read past its limit fails, and one within it is the file's bytes" {
     const bytes = try file(io, tmp.dir, "packs", gpa, .pack_list);
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("P pack-1.pack\n", bytes);
-    try std.testing.expectError(error.StreamTooLong, file(io, tmp.dir, "packs", gpa, .{ .compared = 4 }));
+    try expect.failure(error.StreamTooLong, file(io, tmp.dir, "packs", gpa, .{ .compared = 4 }));
 }

@@ -5,6 +5,7 @@
 //! it, and the operation runs on to its end as if never canceled.
 
 const std = @import("std");
+const expect = @import("expect.zig");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown");
@@ -213,7 +214,7 @@ fn sweep(op: Op, shard: shakedown.Shard) !void {
         return err;
     };
     std.debug.print("{t} ({d} of {d}): {d} steps, {d} runs, {d} cancels lost\n", .{ op, shard.index + 1, shard.count, done.steps, done.runs, s.lost });
-    try testing.expectEqual(0, s.lost);
+    try expect.equal(0, s.lost);
 }
 
 test "every cancellation point of opening a repository returns error.Canceled (design §11)" {

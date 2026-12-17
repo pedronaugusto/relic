@@ -10,6 +10,7 @@
 //! `BadLargeOffset`.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const shakedown = @import("shakedown");
 const pack = @import("pack.zig");
 const hash = @import("../hash/hash.zig");
@@ -164,13 +165,13 @@ fn expectReadBack(source: *shakedown.Source, index: *const pack.Index, kind: has
         const oid = Oid.fromCut(kind, o.name[0..raw_len]);
         const rowless = if (last_large) |at| std.mem.eql(u8, written[at].name[0..raw_len], o.name[0..raw_len]) else false;
         if (mutation == .large_missing and rowless) {
-            try testing.expectError(error.BadLargeOffset, index.find(oid));
+            try expect.failure(error.BadLargeOffset, index.find(oid));
             continue;
         }
         const found = (try index.find(oid)).?;
-        try testing.expectEqual(@as(u32, @intCast(i)), found.index);
-        try testing.expectEqual(o.offset, found.offset);
-        try testing.expectEqual(if (version == 2) @as(?u32, o.crc) else null, found.crc);
+        try expect.equal(@as(u32, @intCast(i)), found.index);
+        try expect.equal(o.offset, found.offset);
+        try expect.equal(if (version == 2) @as(?u32, o.crc) else null, found.crc);
         try testing.expect((try index.nameAt(@intCast(i))).eql(oid));
     }
     var other: [32]u8 = undefined;
@@ -178,7 +179,7 @@ fn expectReadBack(source: *shakedown.Source, index: *const pack.Index, kind: has
     const held = for (objects) |o| {
         if (std.mem.eql(u8, o.name[0..raw_len], other[0..raw_len])) break true;
     } else false;
-    if (!held) try testing.expectEqual(null, try index.find(Oid.fromCut(kind, other[0..raw_len])));
+    if (!held) try expect.equal(null, try index.find(Oid.fromCut(kind, other[0..raw_len])));
 }
 
 fn anyIndex(_: void, case: *shakedown.Case) !void {
@@ -197,7 +198,7 @@ fn anyIndex(_: void, case: *shakedown.Case) !void {
     };
     // The order the names are written in, and the fanout written.
     var written = objects;
-    var expect = corrupt(case.source, mutation, version, n, &fanout, &written);
+    var expected = corrupt(case.source, mutation, version, n, &fanout, &written);
 
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(gpa);
@@ -208,27 +209,27 @@ fn anyIndex(_: void, case: *shakedown.Case) !void {
     var sum: [32]u8 = undefined;
     digest(kind, bytes.items, &sum);
     try bytes.appendSlice(gpa, sum[0..raw_len]);
-    if (mutation == .flip_byte and expect == null) {
+    if (mutation == .flip_byte and expected == null) {
         const at = gen.intRange(case.source, usize, 0, bytes.items.len - raw_len - 1);
         // Kept out of what is refused as itself before the digest is
         // read: a version 2 magic and version, a version 1 fanout.
         if (at >= @as(usize, if (version == 2) 8 else 1024)) {
             bytes.items[at] ^= gen.intRange(case.source, u8, 1, 255);
-            expect = error.ChecksumMismatch;
+            expected = error.ChecksumMismatch;
         }
     }
 
     var index = pack.Index.parse(gpa, kind, try gpa.dupe(u8, bytes.items)) catch |err| {
-        if (expect) |want| return testing.expectEqual(want, err);
+        if (expected) |want| return expect.equal(want, err);
         return err;
     };
     defer index.deinit();
-    if (expect) |want| {
+    if (expected) |want| {
         std.debug.print("accepted an index that should be {t}\n", .{want});
         return error.TestUnexpectedResult;
     }
-    try testing.expectEqual(version, index.version);
-    try testing.expectEqual(@as(u32, @intCast(n)), index.count);
+    try expect.equal(version, index.version);
+    try expect.equal(@as(u32, @intCast(n)), index.count);
     try testing.expect(index.pack_checksum.eql(Oid.fromCut(kind, pack_name[0..raw_len])));
     try expectReadBack(case.source, &index, kind, mutation, version, objects[0..n], written[0..n], encoded.last_large);
 }

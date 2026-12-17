@@ -3,6 +3,7 @@
 //! marks and what was printed agree.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -213,13 +214,13 @@ test "a stream of every command imports to the objects and refs git makes, and a
     try pair.theirs.setConfig(io, "core.ignorecase", "false");
     var report = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .who = who, .export_marks = "marks" });
     defer report.deinit();
-    try std.testing.expectEqual(@as(usize, 0), report.rejected.len);
+    try expect.equal(@as(usize, 0), report.rejected.len);
     const a = try pair.theirs.readFile(io, "marks");
     defer gpa.free(a);
     const b = try pair.mine.readFile(io, "marks");
     defer gpa.free(b);
     try std.testing.expectEqualStrings(a, b);
-    try std.testing.expectEqual(@as(usize, 7), report.marks.map.count());
+    try expect.equal(@as(usize, 7), report.marks.map.count());
 }
 
 test "quoted tab filenames import as git imports them where NTFS protection permits them" {
@@ -233,7 +234,7 @@ test "quoted tab filenames import as git imports them where NTFS protection perm
     defer gpa.free(stream);
     var report = try pair.import(gpa, io, stream, &.{}, .{ .who = who });
     defer report.deinit();
-    try std.testing.expectEqual(@as(usize, 0), report.rejected.len);
+    try expect.equal(@as(usize, 0), report.rejected.len);
 }
 
 test "an incremental import reads the marks, continues a branch from itself, and leaves a branch that would lose commits" {
@@ -268,14 +269,14 @@ test "an incremental import reads the marks, continues a branch from itself, and
     ;
     var second = try pair.import(gpa, io, stream_two, &.{"--import-marks=marks"}, .{ .who = who, .import_marks = "marks" });
     defer second.deinit();
-    try std.testing.expectEqual(@as(usize, 1), second.rejected.len);
+    try expect.equal(@as(usize, 1), second.rejected.len);
     try std.testing.expectEqualStrings("refs/heads/side", second.rejected[0].name);
-    try std.testing.expectEqual(fast_import.Rejected.Reason.not_fast_forward, second.rejected[0].reason);
+    try expect.equal(fast_import.Rejected.Reason.not_fast_forward, second.rejected[0].reason);
 
     // With force, as git's --force, the branch moves.
     var forced = try pair.import(gpa, io, stream_two, &.{ "--import-marks=marks", "--force" }, .{ .who = who, .import_marks = "marks", .force = true });
     defer forced.deinit();
-    try std.testing.expectEqual(@as(usize, 0), forced.rejected.len);
+    try expect.equal(@as(usize, 0), forced.rejected.len);
 }
 
 test "a notes ref changes its fanout as git's does, both ways" {
@@ -355,7 +356,7 @@ test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode say
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     var input: Io.Reader = .fixed(stream);
-    try std.testing.expectError(error.SignedObject, fast_import.import(gpa, io, &repo, &input, .{ .who = who, .signed_commits = .abort }));
+    try expect.failure(error.SignedObject, fast_import.import(gpa, io, &repo, &input, .{ .who = who, .signed_commits = .abort }));
 }
 
 test "what git's fast-import refuses is refused by name" {
@@ -395,7 +396,7 @@ test "what git's fast-import refuses is refused by name" {
             report.deinit();
             std.debug.print("accepted: {s}\n", .{case.stream});
             return error.TestExpectedError;
-        } else |err| std.testing.expectEqual(case.err, err) catch |e| {
+        } else |err| expect.equal(case.err, err) catch |e| {
             std.debug.print("stream: {s}\n", .{case.stream});
             return e;
         };
@@ -432,7 +433,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     const deep = try deepStream(gpa, 10000);
     defer gpa.free(deep);
     var input: Io.Reader = .fixed(deep);
-    try std.testing.expectError(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &input, .{ .who = who }));
+    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &input, .{ .who = who }));
 
     // Each path within the limit, and `b` twenty levels deep: copying it
     // to the bottom of a path two thousand deep makes a tree past it.
@@ -444,7 +445,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     for (0..object.max_tree_depth - 10) |_| try both.appendSlice(gpa, "a/");
     try both.appendSlice(gpa, "b\n");
     var copy_input: Io.Reader = .fixed(both.items);
-    try std.testing.expectError(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .who = who }));
+    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .who = who }));
 }
 
 /// How many loose objects and packs `git count-objects -v` finds.

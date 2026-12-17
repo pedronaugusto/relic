@@ -22,6 +22,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -425,5 +426,5 @@ test "shortlog groups, sorts, counts and folds as git shortlog does" {
 
 test "shortlog refuses what it does not do by name" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.InvalidWrap, Shortlog.init(gpa, .{ .wrap = .{ .width = 6 } }));
+    try expect.failure(error.InvalidWrap, Shortlog.init(gpa, .{ .wrap = .{ .width = 6 } }));
 }

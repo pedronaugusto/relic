@@ -10,6 +10,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -191,7 +192,7 @@ test "an edit lands in the file as it is under the lock, every other line kept" 
         .{ .unset = .{ .name = "missing.value" } },
         .{ .remove_section = .{ .section = "gone", .subsection = "y" } },
     });
-    try std.testing.expectEqual(@as(usize, 1), outcome.sections_removed);
+    try expect.equal(@as(usize, 1), outcome.sections_removed);
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
         "# kept\n[core]\n\tbare = true\n[remote \"origin\"]\n\turl = /a b\n",
@@ -201,6 +202,6 @@ test "an edit lands in the file as it is under the lock, every other line kept" 
     _ = try editFile(gpa, io, tmp.dir, "config.worktree", .worktree, .{}, &.{.{ .set = .{ .name = "core.sparseCheckout", .value = "true" } }});
     try std.testing.expectEqualStrings("[core]\n\tsparseCheckout = true\n", try tmp.dir.readFile(io, "config.worktree", &buf));
     // A key git refuses is refused before the lock is taken.
-    try std.testing.expectError(error.InvalidKey, editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{.{ .set = .{ .name = "nodot", .value = "x" } }}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
+    try expect.failure(error.InvalidKey, editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{.{ .set = .{ .name = "nodot", .value = "x" } }}));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
 }

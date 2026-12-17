@@ -11,6 +11,7 @@
 //! takes arbitrary bytes.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const ctype = @import("../text.zig").ctype;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -508,8 +509,8 @@ fn fuzzMessage(_: void, case: *shakedown.Case) anyerror!void {
     // Any bytes choose a candidate or run out of them; a choice begins no
     // line of the message before its trailing comments.
     if (Comment.forMessage(.auto, text)) |chosen| {
-        try std.testing.expectEqual(@as(usize, 1), chosen.len);
-    } else |err| try std.testing.expectEqual(error.NoCommentCharacter, err);
+        try expect.equal(@as(usize, 1), chosen.len);
+    } else |err| try expect.equal(error.NoCommentCharacter, err);
 }
 
 /// All errors reported by this namespace.
