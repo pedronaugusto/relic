@@ -258,6 +258,9 @@ const testgit = @import("../testing/git.zig");
 
 /// The real git, for the bytes of an ident: `commit-tree` with the name and
 /// email in `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`, its author line read.
+/// Each case runs git in an environment of its own, copied from the one the
+/// test fixed and freed at the case's end, so a case leaves that one as it
+/// found it: never grown, and holding no case's name.
 const GitIdent = struct {
     repo: *testgit.Repo,
     tree: []const u8,
@@ -270,9 +273,12 @@ fn anyIdentAsGit(git: *GitIdent, case: *shakedown.Case) !void {
     // An environment variable holds no NUL, so neither does what is drawn.
     const name = pieced(case.source, &name_buffer, &person_pieces, 4);
     const email = pieced(case.source, &email_buffer, &person_pieces, 4);
-    const env = &git.repo.isolated.?;
+    var env = try git.repo.isolated.?.clone(gpa);
+    defer env.deinit();
     try env.put("GIT_AUTHOR_NAME", name);
     try env.put("GIT_AUTHOR_EMAIL", email);
+    git.repo.environ = &env;
+    defer git.repo.environ = null;
     const sig: Signature = .{ .name = name, .email = email, .when_secs = 1700000000, .offset_minutes = 90 };
     var out: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
@@ -314,7 +320,13 @@ test "property: an ident's bytes are git's, for the same name and email" {
     const tree = try repo.runInput(io, &.{"mktree"}, "");
     defer testing.allocator.free(tree);
     var git: GitIdent = .{ .repo = &repo, .tree = std.mem.trimEnd(u8, tree, "\n") };
+    const before = env.array_hash_map.capacity();
     try shakedown.check(testing.allocator, &git, anyIdentAsGit, .{ .cases = 300, .seed = 0x0b5 });
+    // No case touched the environment the test made.
+    try testing.expect(repo.environ == null);
+    try testing.expectEqual(before, env.array_hash_map.capacity());
+    try testing.expect(!env.contains("GIT_AUTHOR_NAME"));
+    try testing.expect(!env.contains("GIT_AUTHOR_EMAIL"));
 }
 
 // Tree.Iterator: "A walk over the entries, in the order the object holds
