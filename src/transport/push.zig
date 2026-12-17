@@ -2272,6 +2272,7 @@ test "a push goes through the proxy it is given, and past the configured one whe
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
+    testgit.withoutProxies(&twins.env);
     const server = try testremote.HttpServer.start(gpa, io, twins.root.borrow().dir, .{});
     defer server.stop();
     const proxy = try testremote.Proxy.start(gpa, io, null);

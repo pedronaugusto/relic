@@ -26,6 +26,7 @@ const lfsapi = @import("api.zig");
 const http = std.http;
 const lfstransfer = @import("transfer.zig");
 const object_walk = core.walk.object.walk;
+const testgit = @import("../testing/git.zig");
 const testlfs = @import("../testing/lfs.zig");
 const testremote = @import("../testing/remote.zig");
 const testing_io = @import("../testing/io.zig");
@@ -1357,6 +1358,7 @@ test "a proxy is chosen by git-lfs's rules, HTTP_PROXY included, and never for a
     const gpa = testing.allocator;
     const io = testing.io;
     const fx = try Fixture.init(gpa, io, .{});
+    testgit.withoutProxies(&fx.env);
     defer fx.deinit();
     const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
     defer gpa.free(nobody);
@@ -1399,6 +1401,7 @@ test "an unreadable client certificate, unreadable authorities and an unsupporte
     const gpa = testing.allocator;
     const io = testing.io;
     const fx = try Fixture.init(gpa, io, .{});
+    testgit.withoutProxies(&fx.env);
     defer fx.deinit();
     const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
     defer gpa.free(nobody);
@@ -1451,6 +1454,7 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
     const gpa = testing.allocator;
     const io = testing.io;
     const fx = try Fixture.init(gpa, io, .{});
+    testgit.withoutProxies(&fx.env);
     defer fx.deinit();
     // The objects are fetched over TLS from the front; the API, which is
     // asked with POST, stays plain.
@@ -1967,6 +1971,7 @@ test "LFS uploads and downloads through each SOCKS scheme, and downloads with TL
     const gpa = testing.allocator;
     const io = testing.io;
     const fx = try Fixture.init(gpa, io, .{});
+    testgit.withoutProxies(&fx.env);
     defer fx.deinit();
     // Secure objects come from the front, which answers only downloads.
     const front = try testremote.TlsFront.start(gpa, io, .{});

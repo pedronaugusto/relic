@@ -460,7 +460,8 @@ pub const no_home = if (builtin.target.os.tag == .windows) "C:\\relic-test-no-ho
 /// proxies a person's network goes through. Each is compared without case,
 /// as curl reads `http_proxy` and `HTTPS_PROXY` alike: left in, a fixture's
 /// fetch from its own server on 127.0.0.1 went to the person's proxy, and
-/// failed where that proxy is not there. A test of proxies sets its own.
+/// failed where that proxy is not there. `unreachableProxies` puts the
+/// tests' own in their place.
 const personal_variables = [_][]const u8{
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -482,9 +483,10 @@ const personal_variables = [_][]const u8{
 pub const fixture_date: i64 = 1_700_000_000;
 
 /// Make `map` an environment no setting of the person's reaches: every
-/// `GIT_*` variable and every entry of `personal_variables` removed, `HOME`
-/// set to `home`, the global config read from `home` alone, the system
-/// config not read at all, no terminal prompt, no repository looked for
+/// `GIT_*` variable and every entry of `personal_variables` removed, the
+/// proxies `unreachableProxies` names in their place, `HOME` set to
+/// `home`, the global config read from `home` alone, the system config not
+/// read at all, no terminal prompt, no repository looked for
 /// above `testsRoot` (`noRepositoryAboveTests`), and git's author and
 /// committer dates fixed at `fixture_date`. What else the map holds —
 /// `PATH`, the locale, a test's own additions made afterwards — stays.
@@ -505,6 +507,7 @@ pub fn isolate(map: *Environ.Map, home: []const u8) !void {
             _ = map.swapRemove(key);
         }
     }
+    try unreachableProxies(map);
     try map.put("HOME", home);
     var global_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const sep = if (builtin.target.os.tag == .windows) "\\" else "/";
@@ -513,6 +516,40 @@ pub fn isolate(map: *Environ.Map, home: []const u8) !void {
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try noRepositoryAboveTests(map);
     try setDate(map, fixture_date);
+}
+
+/// The proxy every program a test starts is given: one that is not there.
+pub const dead_proxy = "http://127.0.0.1:9";
+
+/// Where the tests' own servers are, which the programs reach directly.
+pub const loopback = "127.0.0.1,localhost,::1";
+
+/// Nothing a test starts reaches past the machine: its proxies, for http,
+/// https and everything else, are `dead_proxy`, gone around only for
+/// `loopback`. A request no test meant to send elsewhere is refused at
+/// once, naming 127.0.0.1:9, instead of reaching the world, or waiting on
+/// it. Set in lower case, which curl reads for each, and git-lfs, as Go,
+/// where the upper case is unset, as here. A test of proxies starts from
+/// `withoutProxies` and sets its own.
+pub fn unreachableProxies(map: *Environ.Map) !void {
+    withoutProxies(map);
+    for ([_][]const u8{ "http_proxy", "https_proxy", "all_proxy" }) |name| try map.put(name, dead_proxy);
+    try map.put("no_proxy", loopback);
+}
+
+/// `map` with no proxy setting at all, in either case.
+pub fn withoutProxies(map: *Environ.Map) void {
+    var i = map.count();
+    while (i > 0) {
+        i -= 1;
+        const key = map.keys()[i];
+        for ([_][]const u8{ "http_proxy", "https_proxy", "all_proxy", "no_proxy" }) |name| {
+            if (std.ascii.eqlIgnoreCase(key, name)) {
+                _ = map.swapRemove(key);
+                break;
+            }
+        }
+    }
 }
 
 /// Keep git from looking for a repository above `testsRoot`, for an
@@ -1218,7 +1255,7 @@ test "a git the harness runs reads no configuration but the harness's own" {
     try std.testing.expect(std.mem.startsWith(u8, home, scratch));
 }
 
-test "isolation takes out a person's repository variables, agents, prompts and proxies, and keeps the rest" {
+test "isolation takes out a person's repository variables, agents, prompts and proxies, puts in the tests' proxies, and keeps the rest" {
     const gpa = std.testing.allocator;
     var map: Environ.Map = .init(gpa);
     defer map.deinit();
@@ -1237,9 +1274,9 @@ test "isolation takes out a person's repository variables, agents, prompts and p
         .{ "GNUPGHOME", "/home/person/.gnupg" },
         .{ "XDG_CONFIG_HOME", "/home/person/.config" },
         .{ "HOME", "/home/person" },
-        .{ "http_proxy", "http://127.0.0.1:9" },
-        .{ "HTTPS_PROXY", "http://127.0.0.1:9" },
-        .{ "all_proxy", "socks5://127.0.0.1:9" },
+        .{ "http_proxy", "http://proxy.person.example:3128" },
+        .{ "HTTPS_PROXY", "http://proxy.person.example:3128" },
+        .{ "all_proxy", "socks5://proxy.person.example:1080" },
         .{ "no_proxy", "example.com" },
     }) |pair| try map.put(pair[0], pair[1]);
     try isolate(&map, "/scratch");
@@ -1247,14 +1284,42 @@ test "isolation takes out a person's repository variables, agents, prompts and p
     for ([_][]const u8{
         "GIT_DIR",          "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_ASKPASS",    "GIT_SSH_COMMAND",
         "GIT_CONFIG_COUNT", "SSH_AUTH_SOCK", "SSH_ASKPASS",    "GPG_AGENT_INFO", "GNUPGHOME",
-        "XDG_CONFIG_HOME",  "http_proxy",    "HTTPS_PROXY",    "all_proxy",      "no_proxy",
+        "XDG_CONFIG_HOME",
     }) |name| try std.testing.expect(map.get(name) == null);
+    // The person's proxies are gone, and in their place the tests' own,
+    // each named once, in lower case.
+    for ([_][2][]const u8{ .{ "http_proxy", dead_proxy }, .{ "https_proxy", dead_proxy }, .{ "all_proxy", dead_proxy }, .{ "no_proxy", loopback } }) |want| {
+        var named: usize = 0;
+        for (map.keys(), map.values()) |key, value| {
+            if (!std.ascii.eqlIgnoreCase(key, want[0])) continue;
+            named += 1;
+            try std.testing.expectEqualStrings(want[0], key);
+            try std.testing.expectEqualStrings(want[1], value);
+        }
+        try expect.equal(@as(usize, 1), named);
+    }
     try std.testing.expectEqualStrings("/bin", map.get("PATH").?);
     try std.testing.expectEqualStrings("C", map.get("LANG").?);
     try std.testing.expectEqualStrings("/scratch", map.get("HOME").?);
     try std.testing.expectEqualStrings("1", map.get("GIT_CONFIG_NOSYSTEM").?);
     try std.testing.expectEqualStrings("0", map.get("GIT_TERMINAL_PROMPT").?);
     try std.testing.expect(std.mem.startsWith(u8, map.get("GIT_CONFIG_GLOBAL").?, "/scratch"));
+}
+
+test "a git the harness starts reaches nothing past the machine: a request elsewhere is refused at the proxy that is not there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    var said = try repo.capture(io, &.{ "ls-remote", "http://relic-test.invalid/repo.git" });
+    defer said.deinit(gpa);
+    try expect.equal(@as(u8, 128), said.code);
+    // Refused by curl at 127.0.0.1:9. Without the dead proxy, git looks the
+    // name up and says it could not resolve it.
+    if (std.mem.find(u8, said.stderr, "127.0.0.1") == null or std.ascii.findIgnoreCase(said.stderr, "resolve") != null) {
+        std.debug.print("git ls-remote said:\n{s}\n", .{said.stderr});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "a repository variable in the environment cannot send the harness's git to another repository" {

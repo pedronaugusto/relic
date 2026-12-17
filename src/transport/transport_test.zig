@@ -784,6 +784,7 @@ test "a proxy is gone through as git goes through it: the whole URL for http, CO
         .{ .url = plain, .env = &.{.{ "http_proxy", proxy_url }}, .config = &.{.{ "http.proxy", "" }}, .through = false },
     }, 0..) |case, case_index| {
         var env = try testremote.environ(gpa);
+        testgit.withoutProxies(&env);
         defer env.deinit();
         for (case.env) |pair| try env.put(pair[0], pair[1]);
         var by_git = try testgit.Repo.init(gpa, io, &.{});
@@ -848,6 +849,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     const plain = try server.url(gpa, "repo.git");
     defer gpa.free(plain);
     var env = try testremote.environ(gpa);
+    testgit.withoutProxies(&env);
     defer env.deinit();
 
     var r = try testgit.Repo.init(gpa, io, &.{});
@@ -924,6 +926,7 @@ test "a proxy that asks is answered as curl answers for git: nothing first with 
         const proxy_url = try gpa.print("http://ada:secret@127.0.0.1:{d}", .{proxy.port});
         defer gpa.free(proxy_url);
         var env = try testremote.environ(gpa);
+        testgit.withoutProxies(&env);
         defer env.deinit();
         try env.put("http_proxy", proxy_url);
         try env.put("https_proxy", proxy_url);
@@ -1013,6 +1016,7 @@ test "a proxy's credentials come from its URL, or its user's from the helpers, a
         const proxy_url = try gpa.print("http://{s}@127.0.0.1:{d}", .{ case.proxy_user, proxy.port });
         defer gpa.free(proxy_url);
         var env = try testremote.environ(gpa);
+        testgit.withoutProxies(&env);
         defer env.deinit();
         try env.put("http_proxy", proxy_url);
         try env.put("https_proxy", proxy_url);
@@ -1740,6 +1744,7 @@ fn socksKind(scheme: []const u8) []const u8 {
 fn socksHttpsFetch(gpa: Allocator, io: Io, root: *testing.TmpDir, proxy: *testremote.SocksProxy, front: *testremote.TlsFront, scheme: []const u8) !void {
     errdefer std.debug.print("SOCKS transfer case: {s} over https\n", .{scheme});
     var env = try testremote.environ(gpa);
+    testgit.withoutProxies(&env);
     defer env.deinit();
     const proxy_url = try proxy.url(gpa, scheme, "ada:secret@");
     defer gpa.free(proxy_url);
@@ -1791,6 +1796,7 @@ test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetc
         {
             errdefer std.debug.print("SOCKS transfer case: {s} over http\n", .{scheme});
             var env = try testremote.environ(gpa);
+            testgit.withoutProxies(&env);
             defer env.deinit();
             const proxy_url = try proxy.url(gpa, scheme, "ada:secret@");
             defer gpa.free(proxy_url);

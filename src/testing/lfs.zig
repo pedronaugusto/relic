@@ -38,8 +38,9 @@ pub const network: core.transport.Network = core.wire.engines.network(lfsapi.eng
 
 /// The environment a program started by these tests sees: the test's
 /// `PATH`, `home` as its home directory, no system configuration, no
-/// terminal to prompt on, and git's dates fixed. Nothing of the person's
-/// own configuration, agents or keychain can be reached from it.
+/// terminal to prompt on, git's dates fixed, and the proxies that keep a
+/// request off the machine (`testgit.unreachableProxies`). Nothing of the
+/// person's own configuration, agents or keychain can be reached from it.
 pub fn environ(gpa: Allocator, home: []const u8) !Environ.Map {
     var map: Environ.Map = .init(gpa);
     errdefer map.deinit();
@@ -58,6 +59,7 @@ pub fn environ(gpa: Allocator, home: []const u8) !Environ.Map {
     try map.put("GIT_LFS_SKIP_PUSH", "0");
     // The dates every fixture commits with, as `testgit.isolate` fixes them.
     try testgit.setDate(&map, testgit.fixture_date);
+    try testgit.unreachableProxies(&map);
     return map;
 }
 
