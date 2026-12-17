@@ -16,6 +16,7 @@ const diff = @import("../diff/diff.zig");
 const Oid = hash.Oid;
 const revwalk_mod = @import("../walk/walk.zig");
 const odb_open = @import("../odb/open.zig");
+const sorting = @import("../sorting.zig");
 
 /// Failures leave the old accelerator published and release this writer's locks.
 pub const Error = odb.Error || graph_mod.Error || diff.Error || fs.LockError || fs.CommitError ||
@@ -74,7 +75,7 @@ fn newFilters(arena: Allocator, old: ?*const graph_mod.Graph, selected: []const 
             return a.time < b.time;
         }
     }.less;
-    std.mem.sort(GraphNode, order, options.generations, by_generation);
+    try sorting.stable(GraphNode, arena, order, options.generations, by_generation);
     var chosen: Oid.Set = .empty;
     var computed: u32 = 0;
     for (order) |node| {
@@ -566,7 +567,7 @@ const BitmapCommit = struct {
 };
 
 fn selectedCommits(arena: Allocator, candidates: []BitmapCommit) Allocator.Error![]BitmapCommit {
-    std.mem.sort(BitmapCommit, candidates, {}, BitmapCommit.newer);
+    try sorting.stable(BitmapCommit, arena, candidates, {}, BitmapCommit.newer);
     var selected: std.ArrayList(BitmapCommit) = .empty;
     if (candidates.len < 100) try selected.appendSlice(arena, candidates) else {
         var i: usize = 0;
@@ -585,7 +586,7 @@ fn selectedCommits(arena: Allocator, candidates: []BitmapCommit) Allocator.Error
             i += next + 1;
         }
     }
-    std.mem.sort(BitmapCommit, selected.items, {}, BitmapCommit.older);
+    try sorting.stable(BitmapCommit, arena, selected.items, {}, BitmapCommit.older);
     return selected.items;
 }
 

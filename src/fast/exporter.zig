@@ -37,6 +37,7 @@ const signing = @import("../object/signing.zig");
 const refspec_mod = @import("../wire.zig").refspec;
 const fast_import = @import("importer.zig");
 const fs = @import("../fs/fs.zig");
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -262,7 +263,7 @@ const Exporter = struct {
             if (!slot.found_existing) slot.value_ptr.* = name;
         }
         // `string_list_sort_u`: by name, one of each.
-        std.mem.sort(Named, ex.extra_refs.items, {}, struct {
+        try sorting.stable(Named, ex.gpa, ex.extra_refs.items, {}, struct {
             fn lessThan(_: void, a: Named, b: Named) bool {
                 return std.mem.order(u8, a.name, b.name) == .lt;
             }
@@ -439,7 +440,7 @@ const Exporter = struct {
 
     /// git's `show_filemodify`.
     fn fileChanges(ex: *Exporter, items: []diff.Change) Error!void {
-        std.mem.sort(diff.Change, items, {}, depthFirst);
+        try sorting.stable(diff.Change, ex.gpa, items, {}, depthFirst);
         var changed: std.StringHashMapUnmanaged(void) = .empty;
         defer changed.deinit(ex.gpa);
         for (items) |c| {

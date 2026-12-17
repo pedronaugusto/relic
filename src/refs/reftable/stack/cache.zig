@@ -40,6 +40,7 @@ const fs = @import("../../../fs/fs.zig");
 const reftable = @import("../table.zig");
 const reflog = @import("../../reflog.zig");
 const ref_names = @import("../../../names.zig").ref;
+const sorting = @import("../../../sorting.zig");
 
 const Kind = hash.Kind;
 
@@ -253,7 +254,7 @@ pub const Stack = struct {
                 try out.append(arena, try copyLog(arena, record));
             }
         }
-        std.mem.sort(reftable.LogRecord, out.items, {}, newerFirst);
+        try sorting.stable(reftable.LogRecord, gpa, out.items, {}, newerFirst);
         return out.items;
     }
 };
@@ -306,7 +307,7 @@ fn allLogs(gpa: Allocator, arena: Allocator, tables: []const reftable.Table, dro
             try out.append(arena, try copyLog(arena, record));
         }
     }
-    std.mem.sort(reftable.LogRecord, out.items, {}, logOrder);
+    try sorting.stable(reftable.LogRecord, gpa, out.items, {}, logOrder);
     return out.items;
 }
 

@@ -47,6 +47,7 @@ const signing = @import("../object/signing.zig");
 const safe_path = @import("../names.zig").path;
 const ref_names = @import("../names.zig").ref;
 const fs = @import("../fs/fs.zig");
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -1556,7 +1557,7 @@ const Importer = struct {
             kept += 1;
         }
         entries.shrinkRetainingCapacity(kept);
-        std.mem.sort(Entry, entries.items, {}, entryLessThan);
+        try sorting.stable(Entry, imp.gpa, entries.items, {}, entryLessThan);
         var out: Io.Writer.Allocating = .init(imp.gpa);
         defer out.deinit();
         for (entries.items) |e| {

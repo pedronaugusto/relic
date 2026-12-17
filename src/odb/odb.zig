@@ -156,6 +156,7 @@ pub const Stats = policy_mod.Stats;
 const testgit = @import("../testing/git.zig");
 const io_mod = @import("../testing/io.zig");
 const byte_order = @import("../text.zig").order;
+const sorting = @import("../sorting.zig");
 
 /// The object database.
 pub const Odb = struct {
@@ -2962,7 +2963,7 @@ pub const Odb = struct {
                 ordered_filled += 1;
             }
         }
-        std.mem.sort(Ordered, ordered, {}, beforeInPackOrder);
+        try sorting.stable(Ordered, gpa, ordered, {}, beforeInPackOrder);
         return ordered;
     }
 

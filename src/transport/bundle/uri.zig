@@ -46,6 +46,7 @@ const url_mod = @import("../../wire.zig").url;
 const fs = @import("../../fs/fs.zig");
 const decimal = @import("../../text.zig").decimal;
 const warning = @import("../../report.zig").warning;
+const sorting = @import("../../sorting.zig");
 
 const Repository = repo_mod.Repository;
 
@@ -332,7 +333,7 @@ const Run = struct {
     fn byToken(run: *Run, list: *List) Error!bool {
         const items = list.bundles.items;
         if (items.len == 0) return true;
-        std.mem.sort(Bundle, items, {}, struct {
+        try sorting.stable(Bundle, run.gpa, items, {}, struct {
             fn newer(_: void, a: Bundle, b: Bundle) bool {
                 return a.creation_token > b.creation_token;
             }

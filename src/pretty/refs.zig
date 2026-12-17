@@ -54,6 +54,7 @@ const refspec = @import("../wire.zig").refspec;
 const pretty = @import("pretty.zig");
 const trailer = @import("../object/trailer.zig");
 const message = @import("../object/message.zig");
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -1215,7 +1216,7 @@ pub const Listing = struct {
             for (indexes) |index| _ = try l.atomValue(item, index);
         }
         if (l.prereleases == null) l.prereleases = try prereleaseSuffixes(l.a(), l.repo.configuration());
-        std.mem.sort(*Item, l.items.items, l, lessItem);
+        try sorting.stable(*Item, l.gpa, l.items.items, l, lessItem);
     }
 
     fn lessItem(l: *Listing, x: *Item, y: *Item) bool {

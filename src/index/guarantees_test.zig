@@ -11,6 +11,7 @@ const shakedown = @import("shakedown");
 const index_mod = @import("index.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
+const sorting = @import("../sorting.zig");
 const testing = std.testing;
 const gen = shakedown.gen;
 const Index = index_mod.Index;
@@ -158,7 +159,7 @@ fn anyIndex(_: void, case: *shakedown.Case) !void {
         entries[n] = e;
         n += 1;
     }
-    std.mem.sort(Written, entries[0..n], {}, less);
+    try sorting.stable(Written, gpa, entries[0..n], {}, less);
     // Out of order, or one path and stage twice, now and then.
     var expect_unsorted = false;
     var count = n;

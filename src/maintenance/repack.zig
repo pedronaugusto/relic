@@ -30,6 +30,7 @@ const islands_mod = @import("islands.zig");
 const islands_odb = @import("../odb/islands.zig");
 const promisors = @import("../wire.zig").promisors;
 const in_progress = @import("../repo/in_progress.zig");
+const sorting = @import("../sorting.zig");
 const Repository = repo_mod.Repository;
 const Odb = odb_mod.Odb;
 
@@ -725,8 +726,8 @@ pub fn planGeometry(arena: Allocator, io: Io, db: *Odb, options: GeometryOptions
             return a.objects < b.objects;
         }
     }.less;
-    std.mem.sort(Odb.PackListing, packs.items, {}, by_objects);
-    std.mem.sort(Odb.PackListing, promisor.items, {}, by_objects);
+    try sorting.stable(Odb.PackListing, arena, packs.items, {}, by_objects);
+    try sorting.stable(Odb.PackListing, arena, promisor.items, {}, by_objects);
     return .{
         .packs = packs.items,
         .split = geometrySplit(packs.items, options.factor),

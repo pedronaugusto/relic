@@ -25,6 +25,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
+const sorting = @import("../sorting.zig");
 const similarity = @import("similarity.zig");
 
 const Oid = hash.Oid;
@@ -598,7 +599,7 @@ const Run = struct {
             }
             try mx.appendSlice(r.arena, &m4);
         }
-        std.mem.sort(Score, mx.items, {}, lessThanScore);
+        try sorting.stable(Score, r.arena, mx.items, {}, lessThanScore);
         _ = try r.findRenames(mx.items, minimum_score, false);
         if (r.options.copies) _ = try r.findRenames(mx.items, minimum_score, true);
     }

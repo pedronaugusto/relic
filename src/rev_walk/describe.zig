@@ -41,6 +41,7 @@ const glob_mod = @import("../text.zig").glob;
 const worktree = @import("../checkout/checkout.zig");
 const commit_graph = @import("../odb/commit_graph.zig");
 const warning = @import("../report.zig").warning;
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -897,7 +898,7 @@ const NameRev = struct {
     /// `name_tips`: the better tips first -- tags before other refs, then
     /// the older -- so worse names spread less.
     fn nameTips(nr: *NameRev, io: Io) Error!void {
-        std.sort.block(Tip, nr.tips.items, {}, struct {
+        try sorting.stable(Tip, nr.gpa, nr.tips.items, {}, struct {
             fn lessThan(_: void, a: Tip, b: Tip) bool {
                 if (a.from_tag != b.from_tag) return a.from_tag;
                 return a.taggerdate < b.taggerdate;

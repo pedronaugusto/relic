@@ -226,7 +226,7 @@ fn note(gpa: Allocator, log: *std.ArrayList(u8), req: Transfer.Request) !void {
 }
 
 fn sortStrings(items: [][]const u8) void {
-    std.mem.sort([]const u8, items, {}, struct {
+    std.sort.insertion([]const u8, items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }

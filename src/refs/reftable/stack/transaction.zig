@@ -16,6 +16,7 @@ pub const Options = @import("policy.zig").Options;
 pub const Error = @import("policy.zig").Error;
 const ref_names = @import("../../../names.zig").ref;
 const order = @import("../../../text.zig").order;
+const sorting = @import("../../../sorting.zig");
 const Stack = cache.Stack;
 const Cache = cache.Cache;
 const mergedRefs = cache.internal.mergedRefs;
@@ -211,8 +212,8 @@ pub fn list(gpa: Allocator, io: Io, store: anytype, prefix: []const u8) refs.Rea
             });
         }
     }
-    std.mem.sort(refs.Named, entries.items, {}, lessThanNamed);
-    std.mem.sort(refs.Broken, broken.items, {}, lessThanBroken);
+    try sorting.stable(refs.Named, gpa, entries.items, {}, lessThanNamed);
+    try sorting.stable(refs.Broken, gpa, broken.items, {}, lessThanBroken);
     return .{ .gpa = gpa, .arena = arena_instance.state, .entries = entries.items, .broken = broken.items };
 }
 
@@ -634,8 +635,8 @@ pub fn copyRef(gpa: Allocator, io: Io, store: anytype, inputs: CopyInputs, log: 
         try logs.append(arena, copied);
         if (inputs.delete_old) try logs.append(arena, .{ .name = inputs.old, .update_index = old_log.update_index, .value = .deletion });
     }
-    std.mem.sort(reftable.RefRecord, records.items, {}, lessThanRef);
-    std.mem.sort(reftable.LogRecord, logs.items, {}, logOrder);
+    try sorting.stable(reftable.RefRecord, gpa, records.items, {}, lessThanRef);
+    try sorting.stable(reftable.LogRecord, gpa, logs.items, {}, logOrder);
 
     const bytes = try reftable.write(gpa, kind, .{ .updates = .{ .min = deletion_index, .max = creation_index }, .refs = records.items, .logs = logs.items }, store.reftableOptions().write);
     defer gpa.free(bytes);
@@ -697,7 +698,7 @@ pub fn expireLog(
     var logs: std.ArrayList(reftable.LogRecord) = .empty;
     try logs.appendSlice(arena, rewritten);
     if (last_kept == null) try logs.append(arena, marker(store.objectFormat(), name, update_index));
-    std.mem.sort(reftable.LogRecord, logs.items, {}, logOrder);
+    try sorting.stable(reftable.LogRecord, gpa, logs.items, {}, logOrder);
 
     var ref_records: [1]reftable.RefRecord = undefined;
     var ref_count: usize = 0;
@@ -753,7 +754,7 @@ pub fn deleteLog(gpa: Allocator, io: Io, store: anytype, name: []const u8) refs.
     const update_index = try stack.nextUpdateIndex();
     const logs = try arena.alloc(reftable.LogRecord, records.len);
     for (records, logs) |r, *out| out.* = .{ .name = name, .update_index = r.update_index, .value = .deletion };
-    std.mem.sort(reftable.LogRecord, logs, {}, logOrder);
+    try sorting.stable(reftable.LogRecord, gpa, logs, {}, logOrder);
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = logs }, store.reftableOptions().write);
     defer gpa.free(bytes);
     try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
@@ -923,8 +924,8 @@ fn addTable(
         });
     }
     if (records.items.len == 0 and logs.items.len == 0) return;
-    std.mem.sort(reftable.RefRecord, records.items, {}, lessThanRef);
-    std.mem.sort(reftable.LogRecord, logs.items, {}, logOrder);
+    try sorting.stable(reftable.RefRecord, gpa, records.items, {}, lessThanRef);
+    try sorting.stable(reftable.LogRecord, gpa, logs.items, {}, logOrder);
 
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = records.items, .logs = logs.items }, store.reftableOptions().write);
     defer gpa.free(bytes);

@@ -133,6 +133,7 @@ test {
         _ = @import("text/decimal.zig");
         _ = @import("text/ctype.zig");
         _ = @import("text/order.zig");
+        _ = @import("sorting.zig");
         _ = @import("text/quote.zig");
         _ = @import("fs/stat.zig");
         _ = @import("config/write.zig");

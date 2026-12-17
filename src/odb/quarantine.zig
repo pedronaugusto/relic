@@ -24,6 +24,7 @@ const odb_mod = @import("odb.zig");
 const keep = @import("keep.zig");
 const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
+const sorting = @import("../sorting.zig");
 
 const Odb = odb_mod.Odb;
 
@@ -148,7 +149,7 @@ pub const Quarantine = struct {
                 if (std.mem.endsWith(u8, entry.name, ".keep")) continue;
                 try names.append(q.gpa, try q.gpa.dupe(u8, entry.name));
             }
-            std.mem.sort([]u8, names.items, {}, struct {
+            try sorting.stable([]u8, q.gpa, names.items, {}, struct {
                 fn lessThan(_: void, a: []u8, b: []u8) bool {
                     return priority(a) < priority(b);
                 }

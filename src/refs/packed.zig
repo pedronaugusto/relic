@@ -24,6 +24,7 @@ const aegis = @import("aegis");
 const hash = @import("../hash/hash.zig");
 const names = @import("../names.zig").ref;
 const ctype = @import("../text.zig").ctype;
+const sorting = @import("../sorting.zig");
 const ReadError = @import("value.zig").ReadError;
 const input = @import("input.zig");
 
@@ -134,7 +135,7 @@ pub fn parse(gpa: Allocator, kind: Kind, bytes: []u8) ReadError!Listing {
     }
     // A stable sort, so that of two lines naming one ref the first stays
     // first, which is the one a lookup finds.
-    if (!sorted) std.mem.sort(Entry, entries.items, {}, lessThan);
+    if (!sorted) try sorting.stable(Entry, gpa, entries.items, {}, lessThan);
     return .{
         .gpa = gpa,
         .bytes = bytes,

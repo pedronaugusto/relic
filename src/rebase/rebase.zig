@@ -72,6 +72,7 @@ const rev_parse = @import("../repo/rev_parse.zig");
 const fork_point = @import("../rev_walk/fork_point.zig");
 const am = @import("../patch/am.zig");
 const format_patch = @import("../patch/format.zig");
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -2645,7 +2646,7 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, write: bool) Error![]todo.I
         }
     }
     if (write) {
-        std.mem.sort(UpdateRef, records.items, {}, lessThanRef);
+        try sorting.stable(UpdateRef, r.gpa, records.items, {}, lessThanRef);
         try writeUpdateRefs(r, records.items);
     }
     return out.items;
@@ -2678,7 +2679,7 @@ fn filterUpdateRefs(r: *Run) Error!void {
         }
     }
     if (!updated) return;
-    std.mem.sort(UpdateRef, records.items, {}, lessThanRef);
+    try sorting.stable(UpdateRef, r.gpa, records.items, {}, lessThanRef);
     try writeUpdateRefs(r, records.items);
 }
 

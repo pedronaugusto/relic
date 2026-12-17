@@ -35,6 +35,7 @@ const pathspec = @import("../patterns.zig").pathspec;
 const whitespace = @import("../text.zig").whitespace;
 const paint = @import("paint.zig");
 const color_mod = @import("../config/color.zig");
+const sorting = @import("../sorting.zig");
 const moved = @import("moved.zig");
 const binarypatch = @import("binary.zig");
 const labels = @import("labels.zig");
@@ -260,7 +261,7 @@ pub const Order = struct {
         const Ranked = struct { rank: usize, change: Change };
         const ranked = try arena.alloc(Ranked, changes.len);
         for (changes, ranked) |c, *r| r.* = .{ .rank = try o.rank(arena, c.path()), .change = c };
-        std.sort.block(Ranked, ranked, {}, struct {
+        try sorting.stable(Ranked, arena, ranked, {}, struct {
             fn less(_: void, a: Ranked, b: Ranked) bool {
                 return a.rank < b.rank;
             }
@@ -314,11 +315,11 @@ pub fn tree(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: TreeInputs, option
     const harder = if (options.renames) |r| r.detect_copies and r.find_copies_harder else false;
     if (harder) if (old) |oid| try flatten(arena, io, db, oid, "", &old_entries, 0);
 
-    std.mem.sort(Change, changes.items, {}, lessThanChange);
+    try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
 
     if (options.renames) |rename_options| {
         try detectRenames(arena, io, db, &changes, &old_entries, rename_options, null);
-        std.mem.sort(Change, changes.items, {}, lessThanChange);
+        try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     }
     try options.order.apply(arena, changes.items);
 
@@ -382,11 +383,11 @@ pub fn index(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: IndexInputs, opti
         try changes.append(arena, change);
     }
 
-    std.mem.sort(Change, changes.items, {}, lessThanChange);
+    try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     if (options.renames) |rename_options| {
         const harder = rename_options.detect_copies and rename_options.find_copies_harder;
         try detectRenames(arena, io, db, &changes, if (harder) &old_entries else &Flat.empty, rename_options, null);
-        std.mem.sort(Change, changes.items, {}, lessThanChange);
+        try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     }
     try options.order.apply(arena, changes.items);
 
@@ -642,9 +643,9 @@ fn flatten(
 /// such as a status's, staged or in the working tree; their paths and
 /// everything allocated are `arena`'s.
 pub fn findRenames(arena: Allocator, io: Io, blobs: RenameBlobs, changes: *std.ArrayList(Change), options: RenameOptions) Self.Error!void {
-    std.mem.sort(Change, changes.items, {}, lessThanChange);
+    try sorting.stable(Change, arena, changes.items, {}, lessThanChange);
     try detectRenames(arena, io, blobs.db, changes, &Flat.empty, options, blobs.contents);
-    std.mem.sort(Change, changes.items, {}, lessThanChange);
+    try sorting.stable(Change, arena, changes.items, {}, lessThanChange);
 }
 
 fn detectRenames(
@@ -673,7 +674,7 @@ fn detectRenames(
     var all: std.ArrayList(Change) = .empty;
     try all.appendSlice(arena, changes.items);
     try all.appendSlice(arena, unchanged.items);
-    std.mem.sort(Change, all.items, {}, lessThanChange);
+    try sorting.stable(Change, arena, all.items, {}, lessThanChange);
     for (all.items) |c| {
         const one = try arena.create(rename.Spec);
         const two = try arena.create(rename.Spec);
@@ -1433,7 +1434,7 @@ fn listed(gpa: Allocator, changes: []const Change, headers: []const PathHeader) 
         } else false;
         if (!known) try out.append(gpa, .{ .headers_only = h.path });
     }
-    std.sort.block(Listed, out.items, {}, Listed.lessThan);
+    try sorting.stable(Listed, gpa, out.items, {}, Listed.lessThan);
     return out.toOwnedSlice(gpa);
 }
 

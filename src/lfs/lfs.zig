@@ -197,7 +197,7 @@ pub const Pointer = struct {
             };
             p.extension_count += 1;
         }
-        std.mem.sort(Extension, p.extensions[0..p.extension_count], {}, lowerPriority);
+        std.sort.insertion(Extension, p.extensions[0..p.extension_count], {}, lowerPriority);
         return .{ .pointer = p };
     }
 

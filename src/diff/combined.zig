@@ -29,6 +29,7 @@ const odb_mod = @import("../odb/odb.zig");
 const attributes = @import("../patterns.zig").attributes;
 const ctype = @import("../text.zig").ctype;
 const color = @import("../config/color.zig");
+const sorting = @import("../sorting.zig");
 const diff = @import("diff.zig");
 const driver_mod = @import("driver.zig");
 const textconv_mod = @import("textconv.zig");
@@ -171,7 +172,7 @@ fn applyOrder(arena: Allocator, order: diff.Order, items: []Path) Allocator.Erro
     const Ranked = struct { rank: usize, path: Path };
     const ranked = try arena.alloc(Ranked, items.len);
     for (items, ranked) |p, *r| r.* = .{ .rank = try order.rank(arena, p.path), .path = p };
-    std.sort.block(Ranked, ranked, {}, struct {
+    try sorting.stable(Ranked, arena, ranked, {}, struct {
         fn less(_: void, a: Ranked, b: Ranked) bool {
             return a.rank < b.rank;
         }

@@ -81,6 +81,7 @@ pub const Resolved = @import("value.zig").Resolved;
 /// What an edit requires the ref's current value to be.
 pub const Expected = @import("value.zig").Expected;
 const order = @import("../text.zig").order;
+const sorting = @import("../sorting.zig");
 
 /// Why a transaction that allows failure refused one of its edits.
 pub const Rejection = value_mod.Rejection;
@@ -508,8 +509,8 @@ pub const Store = struct {
 
         try store.walkLoose(arena, io, &entries, &broken, prefix);
 
-        std.mem.sort(Named, entries.items, {}, lessThanNamed);
-        std.mem.sort(Broken, broken.items, {}, lessThanBroken);
+        try sorting.stable(Named, gpa, entries.items, {}, lessThanNamed);
+        try sorting.stable(Broken, gpa, broken.items, {}, lessThanBroken);
         // A loose entry shadows the packed one beside it, and a broken one
         // shadows either.
         var deduped: std.ArrayList(Named) = .empty;
@@ -813,7 +814,7 @@ pub const Store = struct {
             if (!try anyMatches(arena, options.include, ref.name)) continue;
             try kept.append(arena, ref);
         }
-        std.mem.sort(Named, kept.items, {}, lessThanNamed);
+        try sorting.stable(Named, arena, kept.items, {}, lessThanNamed);
         return kept.items;
     }
 
@@ -1367,7 +1368,7 @@ pub const Store = struct {
         }
         const sorted = try gpa.dupe(Initial, refs);
         defer gpa.free(sorted);
-        std.mem.sort(Initial, sorted, {}, lessThanInitial);
+        try sorting.stable(Initial, gpa, sorted, {}, lessThanInitial);
         for (1..sorted.len) |i| {
             if (std.mem.eql(u8, sorted[i - 1].name, sorted[i].name)) return error.DuplicateEdit;
         }
@@ -1522,8 +1523,8 @@ pub const RootRefs = struct {
             }) orelse continue;
             try entries.append(arena, .{ .name = name, .target = target, .loose = true });
         }
-        std.mem.sort(Named, entries.items, {}, Store.lessThanNamed);
-        std.mem.sort(Broken, broken.items, {}, lessThanBroken);
+        try sorting.stable(Named, gpa, entries.items, {}, Store.lessThanNamed);
+        try sorting.stable(Broken, gpa, broken.items, {}, lessThanBroken);
         return .{ .gpa = gpa, .arena = arena_instance.state, .entries = entries.items, .broken = broken.items };
     }
 };

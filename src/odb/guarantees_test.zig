@@ -55,7 +55,7 @@ fn drawObjects(source: *shakedown.Source, kind: hash.Kind, version: u32) Drawn {
         d.objects[d.n] = o;
         d.n += 1;
     }
-    std.mem.sort(Object, d.objects[0..d.n], raw_len, nameLess);
+    std.sort.insertion(Object, d.objects[0..d.n], raw_len, nameLess);
     return d;
 }
 

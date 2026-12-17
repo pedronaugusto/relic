@@ -48,6 +48,7 @@ const convert = @import("../checkout/convert.zig");
 const parallax = @import("parallax");
 const message = @import("../object/message.zig");
 const order = @import("../text.zig").order;
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 
@@ -1668,7 +1669,7 @@ const Merge = struct {
         var combined: std.ArrayList(*Pair) = .empty;
         if (!try m.collectRenames(&combined, 1, &collisions, &m.dir_renames[2], &m.dir_renames[1])) clean = false;
         if (!try m.collectRenames(&combined, 2, &collisions, &m.dir_renames[1], &m.dir_renames[2])) clean = false;
-        std.mem.sort(*Pair, combined.items, {}, lessThanPairs);
+        try sorting.stable(*Pair, m.arena, combined.items, {}, lessThanPairs);
         if (!try m.processRenames(combined.items)) clean = false;
         return clean;
     }

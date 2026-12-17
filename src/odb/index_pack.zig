@@ -51,6 +51,7 @@ const pack_input = @import("index_pack/input.zig");
 const PackFile = pack_input.PackFile;
 const warning = @import("../report.zig").warning;
 const progress_mod = @import("../report.zig").progress;
+const sorting = @import("../sorting.zig");
 
 const Oid = hash.Oid;
 const Kind = hash.Kind;
@@ -930,8 +931,8 @@ const Indexer = struct {
                 .ref_delta => {},
             }
         }
-        std.mem.sort(OfsBase, x.ofs_bases.items, {}, OfsBase.lessThan);
-        std.mem.sort(RefBase, x.ref_bases.items, {}, RefBase.lessThan);
+        try sorting.stable(OfsBase, gpa, x.ofs_bases.items, {}, OfsBase.lessThan);
+        try sorting.stable(RefBase, gpa, x.ref_bases.items, {}, RefBase.lessThan);
     }
 
     /// The entry beginning exactly at `offset`, by bisection: the entries

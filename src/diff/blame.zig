@@ -35,6 +35,7 @@ const driver_mod = @import("driver.zig");
 const attributes = @import("../patterns.zig").attributes;
 const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
+const sorting = @import("../sorting.zig");
 const parallax = @import("parallax");
 
 const Oid = hash.Oid;
@@ -548,7 +549,7 @@ const Scoreboard = struct {
             });
             guesses = all;
         }
-        std.mem.sort(Suspect, target.suspects.items, {}, byAt);
+        try sorting.stable(Suspect, s.gpa, target.suspects.items, {}, byAt);
         var kept: usize = 0;
         var c: usize = 0;
         var offset: i64 = 0;

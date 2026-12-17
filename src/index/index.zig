@@ -34,6 +34,7 @@ const names_path = @import("../names.zig").path;
 const varint = @import("../codec.zig").varint;
 const untracked_mod = @import("untracked.zig");
 const odb_mod = @import("../odb/odb.zig");
+const sorting = @import("../sorting.zig");
 const testgit = @import("../testing/git.zig");
 
 const Oid = hash.Oid;
@@ -1163,7 +1164,7 @@ pub const Index = struct {
             merged.appendAssumeCapacity(copy);
         }
 
-        std.mem.sort(Entry, merged.items, {}, lessThan);
+        try sorting.stable(Entry, gpa, merged.items, {}, lessThan);
         // What `parse` checks of an index that is not split, now that there
         // are paths to check: an overlay's additions carry their own.
         for (merged.items) |e| {
@@ -1397,7 +1398,7 @@ pub const Index = struct {
 
         // A stable sort keeps a later duplicate after the earlier one, so
         // the last one added wins, which is what `add` does too.
-        std.mem.sort(Entry, fresh, {}, lessThan);
+        try sorting.stable(Entry, gpa, fresh, {}, lessThan);
         var kept: usize = 0;
         for (fresh, 0..) |entry, at| {
             if (at + 1 < fresh.len and Entry.order(fresh[at + 1], entry) == .eq) {

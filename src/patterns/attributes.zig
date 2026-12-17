@@ -28,6 +28,7 @@ const sweep = @import("sweep");
 const Kind = sweep.Kind;
 const encoding = @import("../text.zig").encoding;
 const fs = @import("../fs/fs.zig");
+const sorting = @import("../sorting.zig");
 
 /// Errors from loading attributes.
 pub const Error = Allocator.Error || aegis.own.ReadFileError;
@@ -478,7 +479,7 @@ pub const Attrs = struct {
             try a.alloc(*const Level, attrs.levels.items.len);
         defer if (order.ptr != &order_buffer) a.free(order);
         for (attrs.levels.items, 0..) |*level, i| order[i] = level;
-        std.mem.sort(*const Level, order, {}, higherPrecedenceFirst);
+        try sorting.stable(*const Level, a, order, {}, higherPrecedenceFirst);
 
         for (order) |level| {
             const relative = relativeTo(level.base, path) orelse continue;
