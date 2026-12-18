@@ -683,13 +683,15 @@ test "a message that is commit.template unedited is refused, as git commit refus
     try testing.expectEqualStrings(template_text, text);
     // git's editor leaving the template as it was, with and without a
     // sign-off after it; under `strip`, since with any other cleanup the
-    // status git adds below the template stays in the message
+    // status git adds below the template stays in the message. The editor
+    // is `:`, which git runs no program for: FreeBSD's machine has no `true`
+    // (relic's nightly 50201968210: "cannot run true").
     twin.git.report_failures = false;
     for ([_][]const u8{"strip"}) |cleanup| {
         for ([_]bool{ false, true }) |signoff| {
             const mode = try gpa.print("commit.cleanup={s}", .{cleanup});
             defer gpa.free(mode);
-            var theirs = try twin.git.capture(io, if (signoff) &.{ "-c", "core.editor=true", "-c", mode, "commit", "-q", "-s" } else &.{ "-c", "core.editor=true", "-c", mode, "commit", "-q" });
+            var theirs = try twin.git.capture(io, if (signoff) &.{ "-c", "core.editor=:", "-c", mode, "commit", "-q", "-s" } else &.{ "-c", "core.editor=:", "-c", mode, "commit", "-q" });
             defer theirs.deinit(gpa);
             errdefer std.debug.print("{s} {}: git {d}: {s}\n", .{ cleanup, signoff, theirs.code, theirs.stderr });
             try testing.expect(theirs.code != 0);
