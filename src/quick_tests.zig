@@ -76,11 +76,8 @@ test {
 
 test {
     // Every module the API reaches, one level down as well as at the top,
-    // so that every file under the root is compiled and its tests run.
-    std.testing.refAllDecls(relic);
-    inline for (@typeInfo(relic).@"struct".decl_names) |name| {
-        if (@TypeOf(@field(relic, name)) == type) std.testing.refAllDecls(@field(relic, name));
-    }
+    // so that every file under the root is scanned and its tests run.
+    namespaces(relic, 1);
     if (builtin.is_test) {
         // the plumbing the API keeps to itself: reached by no public name,
         // so named here for its tests to run
@@ -227,4 +224,20 @@ test {
     _ = @import("transport/remote_helper.zig");
     _ = @import("wire/policy.zig");
     _ = @import("text/encoding.zig");
+}
+
+/// Each container `T` declares, and each one those declare to `depth` levels,
+/// analysed: a file's namespace is scanned when its container is, and its
+/// tests are found then. No function is referenced, so this compiles none:
+/// a test part compiles what its tests call. Every public function is
+/// compiled once by preflight's compiled roots (check and lint), which
+/// reference each public declaration of each module the package exports and
+/// each test root, at any depth.
+fn namespaces(comptime T: type, comptime depth: u8) void {
+    inline for (@typeInfo(T).@"struct".decl_names) |name| {
+        if (@TypeOf(@field(T, name)) == type) {
+            const D = @field(T, name);
+            if (depth > 0 and @typeInfo(D) == .@"struct") namespaces(D, depth - 1);
+        }
+    }
 }

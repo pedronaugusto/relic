@@ -27,11 +27,8 @@ test "the plumbing is relic_lfs's own: no public name reaches it" {
 
 test {
     // Every module the API reaches, one level down as well as at the top,
-    // so that every file under the root is compiled and its tests run.
-    inline for (@typeInfo(root).@"struct".decl_names) |name| {
-        _ = &@field(root, name);
-        if (@TypeOf(@field(root, name)) == type and @typeInfo(@field(root, name)) == .@"struct") std.testing.refAllDecls(@field(root, name));
-    }
+    // so that every file under the root is scanned and its tests run.
+    namespaces(root, 1);
     if (builtin.is_test) {
         // the plumbing the module keeps to itself
         _ = @import("lfs/time_text.zig");
@@ -47,5 +44,21 @@ test {
         _ = @import("lfs/custom.zig");
         _ = @import("lfs/server.zig");
         _ = @import("lfs/server/transfer.zig");
+    }
+}
+
+/// Each container `T` declares, and each one those declare to `depth` levels,
+/// analysed: a file's namespace is scanned when its container is, and its
+/// tests are found then. No function is referenced, so this compiles none:
+/// a test part compiles what its tests call. Every public function is
+/// compiled once by preflight's compiled roots (check and lint), which
+/// reference each public declaration of each module the package exports and
+/// each test root, at any depth.
+fn namespaces(comptime T: type, comptime depth: u8) void {
+    inline for (@typeInfo(T).@"struct".decl_names) |name| {
+        if (@TypeOf(@field(T, name)) == type) {
+            const D = @field(T, name);
+            if (depth > 0 and @typeInfo(D) == .@"struct") namespaces(D, depth - 1);
+        }
     }
 }
