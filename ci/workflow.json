@@ -13,13 +13,22 @@
   "hardened": true,
   "sdk_targets": [],
   "compile_timeout_minutes": 19,
+  "release_legs": "one",
+  "compile_jobs": {
+    "linux": {"ReleaseFast": 2},
+    "macos": {"ReleaseSafe": 2},
+    "windows": {"ReleaseSafe": 2}
+  },
   "shards": {
     "linux": 1,
-    "macos": 2,
-    "windows": 3,
+    "macos": 1,
+    "windows": {"Debug": 2, "ReleaseSafe": 2},
     "linux_arm": 1,
-    "windows_arm": 1,
-    "tsan": 1
+    "windows_arm": 2,
+    "tsan": 1,
+    "freebsd": 2,
+    "riscv64": 2,
+    "cross": 2
   },
   "suite_args": {
     "ci": ["-Dref-formats=files", "-Dsuite=quick"]

@@ -8,8 +8,8 @@
         },
 
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit#162ae741f98727c2f2b0bf3d0c2c88e1297c283a",
-            .hash = "conduit-0.10.6-4rIA77X5FwCDBntqP7DLUZ62ytFfcqDqifPAMD3aFXhF",
+            .url = "git+https://github.com/pedronaugusto/conduit#4665025d8babdb50831b32a89b3ac4a525f35083",
+            .hash = "conduit-0.10.6-4rIA75z9FwDPHZTkQxq6cgJLwfkAko7WKHCvpKlkaYYG",
         },
 
         .sweep = .{
@@ -45,8 +45,8 @@
         },
 
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand#4506032b5c09468bc1eb89214eece1a59beb57dc",
-            .hash = "strand-0.15.0-8LNWVrAzJwCSdpPei9wqF9sYlcFq-AL6_nmCrFS43143",
+            .url = "git+https://github.com/pedronaugusto/strand#163fb149437a6503855e782e047888e4e08ad7d2",
+            .hash = "strand-0.15.0-8LNWVihxJwDfnyiFW2IAopol-E-zGg8WgTkod0NIyxDN",
             .lazy = true,
         },
         .xenoglyph = .{
@@ -75,8 +75,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#42ad50877bb0a1aaf9e1e2da552416c167341325",
-            .hash = "preflight-0.20.0-LX1Zwml6LwDxzTgPSweKXFV-YtbWm4cd4WOUxG0WDBJJ",
+            .url = "git+https://github.com/pedronaugusto/preflight#8de600647ea3a4a6b226655bf99c01e1e1405e1b",
+            .hash = "preflight-0.20.0-LX1Zwq-ZMwBsB98ruoXVJVdrexkxi_Ns3GcBRJHrivGf",
         },
 
         .shakedown = .{
@@ -86,6 +86,11 @@
         .git_lfs_riscv64 = .{
             .url = "https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-linux-riscv64-v3.8.0.tar.gz",
             .hash = "N-V-__8AAFJI0wAx2zpcdE3o2V0KQyaXInjpDYq-ietCJOAF",
+            .lazy = true,
+        },
+        .git_lfs_freebsd = .{
+            .url = "https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-freebsd-amd64-v3.8.0.tar.gz",
+            .hash = "N-V-__8AAFwI7ABWXaDNgExJuOGAHJ-y2UjpEjpeWt9cMfIs",
             .lazy = true,
         },
     },

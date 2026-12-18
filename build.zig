@@ -557,9 +557,10 @@ pub fn dev(b: *std.Build, tools: type) void {
         // which a hosted Linux job requires (`testing/git.zig`'s
         // `signersRequired`). The LFS comparisons are held to git-lfs
         // 3.8.0, which Alpine's repositories do not carry (theirs is
-        // 3.7.1): the release's own riscv64 build is a tree of its own.
+        // 3.7.1): the release's own riscv64 build is a tree of its own, and
+        // its own FreeBSD build the FreeBSD machine's, which has none.
         .vm_packages = &.{ "openssh-keygen", "gnupg" },
-        .vm_trees = lfsTree(b, target),
+        .vm_trees = .{ .riscv64 = lfsTree(b, target, .riscv64), .freebsd = lfsTree(b, target, .freebsd) },
         .test_timeout = if (large_objects) .{ .bound = .{
             .limit = .fromSeconds(40 * 60),
             .reason = "the blob past 4 GiB goes through relic and git several times over: tens of minutes, within the nightly job's 45",
@@ -691,13 +692,18 @@ fn resolvedUnder(b: *std.Build, p: *std.Build, sub_path: []const u8) std.Build.L
     return b.graph.cwdRelativePath(std.Io.Dir.path.resolveAlloc(b.allocator, &.{root}) catch @panic("out of memory"));
 }
 
-/// git-lfs's own riscv64 build of the release the LFS comparisons are held
-/// to, at `bin/git-lfs`, for the riscv64 machine (`vm_trees`). Only a
-/// build for riscv64 fetches it: relic's tiers build riscv64 for that
-/// machine alone, riscv64 being none of `ci/workflow.json`'s targets.
-fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget) []const std.Build.LazyPath {
-    if (target.result.cpu.arch != .riscv64) return &.{};
-    const release = b.dependencyLazy("git_lfs_riscv64", .{}) catch |err| switch (err) {
+/// git-lfs's own build of the release the LFS comparisons are held to, at
+/// `bin/git-lfs`, for `machine` (`vm_trees`): riscv64 Linux's or x86_64
+/// FreeBSD's. Only a build for that machine's target fetches it: relic's
+/// tiers build those targets for the machines alone, neither being one of
+/// `ci/workflow.json`'s targets.
+fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: enum { riscv64, freebsd }) []const std.Build.LazyPath {
+    const its = switch (machine) {
+        .riscv64 => target.result.cpu.arch == .riscv64,
+        .freebsd => target.result.os.tag == .freebsd,
+    };
+    if (!its) return &.{};
+    const release = b.dependencyLazy("git_lfs_" ++ @tagName(machine), .{}) catch |err| switch (err) {
         error.LazyDependencyNeeded => return &.{},
     };
     const tree = b.addWriteFiles();

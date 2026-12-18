@@ -786,7 +786,7 @@ pub const JsonFrom = enum { http, program };
 /// members passed over, a member given again merged into what the first
 /// left, names matched exactly and then by case folding, `null` keeping a
 /// value, integers only as written, and text that is not Unicode as U+FFFD.
-pub const go_json: strand.json.ParseOptions = .{
+pub const go_json: strand.json.Accept = .{
     .ignore_unknown_fields = true,
     .duplicates = .merge,
     .names = .fold_case,
@@ -803,8 +803,8 @@ pub const go_json: strand.json.ParseOptions = .{
 pub fn parseJson(comptime T: type, arena: Allocator, text: Unparsed, from: JsonFrom) (Allocator.Error || error{MalformedResponse})!T {
     const owned = try arena.dupe(u8, text.readForParse());
     const read = switch (from) {
-        .http => if (strand.json.parsePrefixLeaky(T, arena, owned, go_json)) |prefix| prefix.value else |err| err,
-        .program => strand.json.parseLeaky(T, arena, owned, go_json),
+        .http => if (strand.json.parsePrefixLeaky(T, arena, owned, go_json, .{})) |prefix| prefix.value else |err| err,
+        .program => strand.json.parseLeaky(T, arena, owned, go_json, .{}),
     };
     return read catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
