@@ -123,11 +123,18 @@ test "git grep's output for patterns, options and sources comes out byte for byt
     try compare(gpa, io, &git, &repo, &.{"nothing-matches-this"}, .{ .patterns = &.{"nothing-matches-this"} });
     // basic, extended and fixed expressions
     try compare(gpa, io, &git, &repo, &.{ "-n", "^int" }, .{ .patterns = &.{"^int"}, .line_number = true });
-    try compare(gpa, io, &git, &repo, &.{ "-o", "co*unt\\|re[a-z]*" }, .{ .patterns = &.{"co*unt\\|re[a-z]*"}, .only_matching = true });
+    // where git's basic expressions have no `\|` (`gnu_basic`), an alternation is an extended one
+    if (gnu_basic)
+        try compare(gpa, io, &git, &repo, &.{ "-o", "co*unt\\|re[a-z]*" }, .{ .patterns = &.{"co*unt\\|re[a-z]*"}, .only_matching = true })
+    else
+        try compare(gpa, io, &git, &repo, &.{ "-E", "-o", "co*unt|re[a-z]*" }, .{ .patterns = &.{"co*unt|re[a-z]*"}, .syntax = .extended, .only_matching = true });
     try compare(gpa, io, &git, &repo, &.{ "-E", "-o", "(count|return)[^;]+;" }, .{ .patterns = &.{"(count|return)[^;]+;"}, .syntax = .extended, .only_matching = true });
     try compare(gpa, io, &git, &repo, &.{ "-E", "x{1,2}|[[:upper:]]{3,}" }, .{ .patterns = &.{"x{1,2}|[[:upper:]]{3,}"}, .syntax = .extended });
     try compare(gpa, io, &git, &repo, &.{ "-F", "x * 2" }, .{ .patterns = &.{"x * 2"}, .syntax = .fixed });
-    try compare(gpa, io, &git, &repo, &.{ "-w", "-o", "\\(foo\\|bar\\)" }, .{ .patterns = &.{"\\(foo\\|bar\\)"}, .word = true, .only_matching = true });
+    if (gnu_basic)
+        try compare(gpa, io, &git, &repo, &.{ "-w", "-o", "\\(foo\\|bar\\)" }, .{ .patterns = &.{"\\(foo\\|bar\\)"}, .word = true, .only_matching = true })
+    else
+        try compare(gpa, io, &git, &repo, &.{ "-E", "-w", "-o", "(foo|bar)" }, .{ .patterns = &.{"(foo|bar)"}, .syntax = .extended, .word = true, .only_matching = true });
     try compare(gpa, io, &git, &repo, &.{"\\<count\\>"}, .{ .patterns = &.{"\\<count\\>"} });
     // pathspecs
     try compare(gpa, io, &git, &repo, &.{ "count", "--", "src" }, .{ .patterns = &.{"count"}, .pathspecs = &.{"src"} });
@@ -341,7 +348,9 @@ test "-P matches through the caller's matcher, and without one is refused by nam
 /// Whether git's basic expressions take GNU's `\|`, `\+` and `\?`: through
 /// glibc's regcomp, git's own regex and macOS's they do; through FreeBSD's,
 /// which git uses there (config.mak.uname sets no NO_REGEX for it), they are
-/// no operators, and a random basic expression there keeps to POSIX's.
+/// no operators (its libc regcomp leaves its GNU extensions to libregex and
+/// takes a branch only in an extended expression, though `\<` and `\>` it
+/// takes), and a basic expression there keeps to POSIX's.
 const gnu_basic = builtin.target.os.tag != .freebsd;
 
 fn randomAtom(a: Allocator, random: std.Random, out: *std.ArrayList(u8), depth: u32, extended: bool) !void {

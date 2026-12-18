@@ -577,6 +577,9 @@ test "git's own daemon, where git has one, answers this package as it answers gi
 test "a cancel that lands in the conversation with the daemon is returned, not taken for no answer" {
     // Windows talks to its daemon through a named pipe's file reads and writes.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    // Where git has no daemon of its own (no `FSMONITOR_DAEMON_BACKEND`, as on
+    // FreeBSD) neither git nor this asks one: there is no conversation to cancel.
+    if (builtin.target.os.tag != .linux and !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;

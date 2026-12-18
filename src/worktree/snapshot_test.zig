@@ -385,8 +385,18 @@ test "a live snapshot store reads its own objects after source packs are damaged
 const airlock_testing = @import("airlock.testing");
 
 /// The call a batch ends with whatever it wrote out: Linux's data sync of each
-/// file, and the flush of the volume elsewhere.
-const batch_sync: airlock_testing.Call = if (builtin.target.os.tag == .linux) .sync_data else .sync_full;
+/// file, the BSDs' plain fsync of each, and macOS's and Windows' flush of the
+/// volume.
+const batch_sync: airlock_testing.Call = if (builtin.target.os.tag == .linux)
+    .sync_data
+else if (builtin.target.os.tag.isDarwin() or builtin.target.os.tag == .windows)
+    .sync_full
+else
+    .sync_plain;
+
+/// Whether a batch syncs each file with a plain fsync, its full sync there:
+/// the BSDs' airlock.
+const plain_file_syncs = batch_sync == .sync_plain;
 
 /// A batch syncs `files` one by one. Linux does it with a data sync each,
 /// and the BSDs with a plain fsync each, their full sync; macOS and Windows
@@ -412,6 +422,8 @@ fn expectSyncOrder(h: *airlock_testing.Seam) !void {
         .sync_dir => directories_started = true,
         // the batch's last flush of the volume follows its directories
         .sync_data, .sync_writeout => try testing.expect(!directories_started),
+        // where each file's full sync is a plain fsync, those come first too
+        .sync_plain => if (plain_file_syncs) try testing.expect(!directories_started),
         else => {},
     };
 }
