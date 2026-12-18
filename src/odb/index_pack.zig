@@ -2553,10 +2553,15 @@ test "a pack added in front of an alternate's never reads that pack's cached del
 }
 
 /// A pack read that, once armed, parks until the task it runs on is
-/// canceled: first on a task resolving beside the calling one, then on the
-/// calling task itself, so the cancel reaches the caller while another task
-/// waits in a read. The calling task resolves too, and could take every
-/// object before another task starts: its read waits for one to park.
+/// canceled: every task resolving beside the calling one parks at its first
+/// read, and the calling task at its own once one of them has, so the cancel
+/// reaches the caller while another task waits in a read. Each task beside
+/// holds one root at most, so the calling task always has one left to read,
+/// whichever runs first: when only the first task beside parked, another
+/// could resolve every root while the calling task waited for a thread, and
+/// the calling task, with none left, never read (relic's ci 50233782314, a
+/// hosted Mac). The calling task resolves too, and could take every object
+/// before another task starts: its read waits for one to park.
 const Milliseconds = aegis.units.Duration(.millisecond, i64);
 
 const Park = struct {
@@ -2579,14 +2584,13 @@ const Park = struct {
         const s = &l.state;
         if (s.armed.load(.acquire) == .set) {
             if (std.Thread.getCurrentId() != s.caller) {
-                // Only the resolving tasks read on another thread.
-                if (s.beside.cmpxchgStrong(.unset, .set, .acq_rel, .acquire) == null) {
-                    wait(l.base) catch |err| {
-                        s.beside_canceled.store(.set, .release);
-                        return err;
-                    };
-                    return error.Unexpected;
-                }
+                // Only the resolving tasks read on another thread; each parks.
+                s.beside.store(.set, .release);
+                wait(l.base) catch |err| {
+                    s.beside_canceled.store(.set, .release);
+                    return err;
+                };
+                return error.Unexpected;
             } else if (s.on_caller.cmpxchgStrong(.unset, .set, .acq_rel, .acquire) == null) {
                 try waitBeside(s, l.base);
                 s.caller_parked.store(.set, .release);
