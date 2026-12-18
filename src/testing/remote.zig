@@ -839,15 +839,6 @@ pub const DaemonServer = struct {
         var to = stdin.writerStreaming(io, &buffer);
         copy(from, &to.interface);
     }
-
-    fn copy(from: *Io.Reader, to: *Io.Writer) void {
-        while (true) {
-            from.fillMore() catch return;
-            to.writeAll(from.buffered()) catch return;
-            from.tossBuffered();
-            to.flush() catch return;
-        }
-    }
 };
 
 /// TLS on 127.0.0.1 in front of answers a test writes beforehand:
@@ -1150,14 +1141,15 @@ pub const Pki = struct {
 /// A proxy on 127.0.0.1, as a company runs one: `CONNECT host:port` opens a
 /// tunnel, and a request with an absolute URL is passed on to its host. It
 /// notes each request's first line, so a test can say what went through it.
-/// One connection at a time; every server the suite starts closes its
-/// connections after one answer.
+/// Each connection is served on its own, and a tunnel carries either side's
+/// end to the other (`carry`).
 pub const Proxy = struct {
     gpa: Allocator,
     io: Io,
     listener: Io.net.Server,
     port: u16,
     task: Io.Future(void) = undefined,
+    handlers: Io.Group = .init,
     stopping: std.atomic.Value(bool) = .init(false),
     log: std.ArrayList(u8) = .empty,
     log_mutex: Io.Mutex = .init,
@@ -1201,6 +1193,7 @@ pub const Proxy = struct {
         if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
         p.task.await(io);
         p.listener.deinit(io);
+        p.handlers.cancel(io);
         p.log.deinit(p.gpa);
         p.auth_log.deinit(p.gpa);
         p.connects.deinit(p.gpa);
@@ -1338,10 +1331,14 @@ pub const Proxy = struct {
     fn serve(p: *Proxy) void {
         while (!p.stopping.load(.acquire)) {
             const stream = p.listener.accept(p.io) catch return;
-            defer stream.close(p.io);
-            if (p.stopping.load(.acquire)) return;
-            p.handle(stream) catch {};
+            if (p.stopping.load(.acquire)) return stream.close(p.io);
+            p.handlers.concurrent(p.io, serveConnection, .{ p, stream }) catch stream.close(p.io);
         }
+    }
+
+    fn serveConnection(p: *Proxy, stream: Io.net.Stream) void {
+        defer stream.close(p.io);
+        p.handle(stream) catch {};
     }
 
     fn handle(p: *Proxy, client: Io.net.Stream) !void {
@@ -1350,16 +1347,13 @@ pub const Proxy = struct {
         var client_write: [16 * 1024]u8 = undefined;
         var from_client = client.reader(io, &client_read);
         var to_client = client.writer(io, &client_write);
-        // The request's head.
-        var head_len: usize = 0;
-        while (true) {
+        // The request's head, which fits the buffer.
+        const head_len = while (true) {
             const seen = from_client.interface.buffered();
-            if (std.mem.find(u8, seen, "\r\n\r\n")) |end| {
-                head_len = end + 4;
-                break;
-            }
+            if (std.mem.find(u8, seen, "\r\n\r\n")) |end| break end + 4;
+            if (seen.len == from_client.interface.buffer.len) return error.HeadTooLong;
             try from_client.interface.fillMore();
-        }
+        };
         const head = from_client.interface.buffered()[0..head_len];
         const line_end = std.mem.find(u8, head, "\r\n").?;
         std.debug.assert(head_len >= 4);
@@ -1419,10 +1413,7 @@ pub const Proxy = struct {
         try to_up.interface.writeAll(from_client.interface.buffered());
         from_client.interface.tossBuffered();
         try to_up.interface.flush();
-
-        var upward = try io.concurrent(copy, .{ &from_client.interface, &to_up.interface });
-        copy(&from_up.interface, &to_client.interface);
-        upward.cancel(io);
+        try carry(io, &from_client.interface, &to_client.interface, upstream, &from_up.interface, &to_up.interface);
     }
 
     /// Log the request line, and a CONNECT's whole head with git's version
@@ -1480,16 +1471,32 @@ pub const Proxy = struct {
             return err;
         };
     }
-
-    fn copy(from: *Io.Reader, to: *Io.Writer) void {
-        while (true) {
-            from.fillMore() catch return;
-            to.writeAll(from.buffered()) catch return;
-            from.tossBuffered();
-            to.flush() catch return;
-        }
-    }
 };
+
+/// Carry a proxy's connection both ways until the upstream ends. When the
+/// client's side ends, the upstream is told so with its own end: a server
+/// that closes only once its client has, as `openssl s_server` in front of
+/// an object can, would otherwise hold the connection, and the client that
+/// comes next, forever.
+fn carry(io: Io, from_client: *Io.Reader, to_client: *Io.Writer, upstream: Io.net.Stream, from_up: *Io.Reader, to_up: *Io.Writer) !void {
+    var upward = try io.concurrent(carryUp, .{ io, from_client, to_up, upstream });
+    copy(from_up, to_client);
+    upward.cancel(io);
+}
+
+fn carryUp(io: Io, from_client: *Io.Reader, to_up: *Io.Writer, upstream: Io.net.Stream) void {
+    copy(from_client, to_up);
+    upstream.shutdown(io, .send) catch {};
+}
+
+fn copy(from: *Io.Reader, to: *Io.Writer) void {
+    while (true) {
+        from.fillMore() catch return;
+        to.writeAll(from.buffered()) catch return;
+        from.tossBuffered();
+        to.flush() catch return;
+    }
+}
 
 /// A SOCKS4/4a/5 proxy for transport tests. Names are resolved here to the
 /// fixture's loopback server; every requested address, userid and auth
@@ -1500,6 +1507,7 @@ pub const SocksProxy = struct {
     listener: Io.net.Server,
     port: u16,
     task: Io.Future(void) = undefined,
+    handlers: Io.Group = .init,
     stopping: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
     log: std.ArrayList(u8) = .empty,
@@ -1529,6 +1537,7 @@ pub const SocksProxy = struct {
         p.stopping.store(true, .release);
         p.task.cancel(p.io);
         p.listener.deinit(p.io);
+        p.handlers.cancel(p.io);
         p.log.deinit(p.gpa);
         p.gpa.destroy(p);
     }
@@ -1553,9 +1562,13 @@ pub const SocksProxy = struct {
     fn serve(p: *SocksProxy) void {
         while (!p.stopping.load(.acquire)) {
             const stream = p.listener.accept(p.io) catch return;
-            defer stream.close(p.io);
-            p.handle(stream) catch {};
+            p.handlers.concurrent(p.io, serveConnection, .{ p, stream }) catch stream.close(p.io);
         }
+    }
+
+    fn serveConnection(p: *SocksProxy, stream: Io.net.Stream) void {
+        defer stream.close(p.io);
+        p.handle(stream) catch {};
     }
 
     fn zeroString(r: *Io.Reader, buffer: []u8) ![]const u8 {
@@ -1681,17 +1694,166 @@ pub const SocksProxy = struct {
         try to_up.interface.writeAll(r.buffered());
         r.tossBuffered();
         try to_up.interface.flush();
-        var upward = try io.concurrent(copy, .{ r, &to_up.interface });
-        copy(&from_up.interface, w);
-        upward.cancel(io);
-    }
-
-    fn copy(from: *Io.Reader, to: *Io.Writer) void {
-        while (true) {
-            from.fillMore() catch return;
-            to.writeAll(from.buffered()) catch return;
-            from.tossBuffered();
-            to.flush() catch return;
-        }
+        try carry(io, r, w, upstream, &from_up.interface, &to_up.interface);
     }
 };
+
+/// A server behind a proxy in the proxies' own tests: it reads each
+/// connection to its end, and only then says how many bytes came and
+/// closes, as a server that waits for its client's end does.
+const Counter = struct {
+    io: Io,
+    listener: Io.net.Server,
+    task: Io.Future(void) = undefined,
+    connections: Io.Group = .init,
+
+    fn start(c: *Counter, io: Io) !void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        c.* = .{ .io = io, .listener = try address.listen(io, .{ .reuse_address = true }) };
+        errdefer c.listener.deinit(io);
+        c.task = io.concurrent(serve, .{c}) catch return error.SkipZigTest;
+    }
+
+    fn stop(c: *Counter) void {
+        c.task.cancel(c.io);
+        c.listener.deinit(c.io);
+        c.connections.cancel(c.io);
+    }
+
+    fn port(c: *const Counter) u16 {
+        return c.listener.socket.address.getPort();
+    }
+
+    fn serve(c: *Counter) void {
+        while (true) {
+            const stream = c.listener.accept(c.io) catch return;
+            c.connections.concurrent(c.io, answer, .{ c.io, stream }) catch stream.close(c.io);
+        }
+    }
+
+    fn answer(io: Io, stream: Io.net.Stream) void {
+        defer stream.close(io);
+        var read_buffer: [256]u8 = undefined;
+        var write_buffer: [64]u8 = undefined;
+        var from = stream.reader(io, &read_buffer);
+        var to = stream.writer(io, &write_buffer);
+        const heard = from.interface.discardRemaining() catch return;
+        to.interface.print("heard {d} bytes", .{heard}) catch return;
+        to.interface.flush() catch return;
+    }
+};
+
+/// A client's tunnel to a port on 127.0.0.1 through a proxy, opened in
+/// place: its buffers are its own.
+const Tunnel = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    read_buffer: [1024]u8,
+    write_buffer: [1024]u8,
+
+    const How = enum { connect, socks4 };
+
+    /// Ask `proxy_port` for a tunnel to `port`, with `CONNECT` or SOCKS4,
+    /// and read its yes.
+    fn open(t: *Tunnel, io: Io, how: How, proxy_port: u16, port: u16) !void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", proxy_port);
+        t.io = io;
+        t.stream = try address.connect(io, .{ .mode = .stream });
+        errdefer t.stream.close(io);
+        t.reader = t.stream.reader(io, &t.read_buffer);
+        t.writer = t.stream.writer(io, &t.write_buffer);
+        const r = &t.reader.interface;
+        const w = &t.writer.interface;
+        switch (how) {
+            .connect => {
+                try w.print("CONNECT 127.0.0.1:{d} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ port, port });
+                try w.flush();
+                try std.testing.expectEqualStrings("HTTP/1.1 200 Connection established\r\n", try r.takeDelimiterInclusive('\n'));
+                try std.testing.expectEqualStrings("\r\n", try r.takeDelimiterInclusive('\n'));
+            },
+            .socks4 => {
+                try w.writeAll(&.{ 4, 1 });
+                try w.writeInt(u16, port, .big);
+                try w.writeAll(&.{ 127, 0, 0, 1, 0 });
+                try w.flush();
+                try expect.equalSlices(u8, &.{ 0, 90, 0, 0, 0, 0, 0, 0 }, try r.takeArray(8));
+            },
+        }
+    }
+
+    /// Send `bytes`, then end the client's side and read the answer to
+    /// its end. The result is the caller's.
+    fn finish(t: *Tunnel, gpa: Allocator, bytes: []const u8) ![]u8 {
+        try t.writer.interface.writeAll(bytes);
+        try t.writer.interface.flush();
+        try t.stream.shutdown(t.io, .send);
+        return t.reader.interface.allocRemaining(gpa, .limited(64));
+    }
+};
+
+/// The test proxies, each with how a client asks it for a tunnel.
+const Proxies = struct {
+    proxy: *Proxy,
+    socks: *SocksProxy,
+
+    fn start(gpa: Allocator, io: Io) !Proxies {
+        const proxy = try Proxy.start(gpa, io, null);
+        errdefer proxy.stop();
+        return .{ .proxy = proxy, .socks = try SocksProxy.start(gpa, io, .{}) };
+    }
+
+    fn stop(p: Proxies) void {
+        p.socks.stop();
+        p.proxy.stop();
+    }
+
+    fn each(p: Proxies) [2]struct { Tunnel.How, u16 } {
+        return .{ .{ .connect, p.proxy.port }, .{ .socks4, p.socks.port } };
+    }
+};
+
+test "a tunnel through the test proxies carries the client's end to the upstream, which answers only once it has it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var counter: Counter = undefined;
+    try counter.start(io);
+    defer counter.stop();
+    const proxies = try Proxies.start(gpa, io);
+    defer proxies.stop();
+    for (proxies.each()) |via| {
+        var tunnel: Tunnel = undefined;
+        try tunnel.open(io, via[0], via[1], counter.port());
+        defer tunnel.stream.close(io);
+        const said = try tunnel.finish(gpa, "hello");
+        defer gpa.free(said);
+        try std.testing.expectEqualStrings("heard 5 bytes", said);
+    }
+}
+
+test "a tunnel the test proxies hold open keeps no client after it waiting" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var counter: Counter = undefined;
+    try counter.start(io);
+    defer counter.stop();
+    const proxies = try Proxies.start(gpa, io);
+    defer proxies.stop();
+    for (proxies.each()) |via| {
+        var held: Tunnel = undefined;
+        try held.open(io, via[0], via[1], counter.port());
+        defer held.stream.close(io);
+        try held.writer.interface.writeAll("held open");
+        try held.writer.interface.flush();
+        var next: Tunnel = undefined;
+        try next.open(io, via[0], via[1], counter.port());
+        defer next.stream.close(io);
+        const next_said = try next.finish(gpa, "next one");
+        defer gpa.free(next_said);
+        try std.testing.expectEqualStrings("heard 8 bytes", next_said);
+        const held_said = try held.finish(gpa, "");
+        defer gpa.free(held_said);
+        try std.testing.expectEqualStrings("heard 9 bytes", held_said);
+    }
+}
