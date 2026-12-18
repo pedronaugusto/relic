@@ -2077,12 +2077,15 @@ test "files and directories are made durable together, and a missing one is the 
         .{ .dir = .of(tmp.dir), .sub_path = "a/b" },
         .{ .dir = .of(tmp.dir), .sub_path = "." },
     });
-    // Linux syncs each file with a data sync of its own; elsewhere the batch writes each file and
-    // directory out and flushes the volume once.
-    if (builtin.target.os.tag == .linux) {
+    // Linux syncs each file with a data sync of its own, and the BSDs with a plain fsync, their
+    // full sync; macOS and Windows write each file and directory out and flush the volume once.
+    const tag = builtin.target.os.tag;
+    if (tag == .linux) {
         try expect.equal(@as(u32, 2), h.count(.sync_data));
-    } else {
+    } else if (tag.isDarwin() or tag == .windows) {
         try std.testing.expect(h.count(.sync_writeout) >= 2);
+    } else {
+        try expect.equal(@as(u32, 2), h.count(.sync_plain));
     }
     h.reset();
     try syncAll(std.testing.allocator, io, &.{}, &.{});

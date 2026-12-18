@@ -388,14 +388,18 @@ const airlock_testing = @import("airlock.testing");
 /// file, and the flush of the volume elsewhere.
 const batch_sync: airlock_testing.Call = if (builtin.target.os.tag == .linux) .sync_data else .sync_full;
 
-/// A batch syncs `files` one by one. Linux does it with a data sync each;
-/// macOS and Windows write each file and directory out and flush the volume
-/// once, so they show at least as many writeouts as files.
+/// A batch syncs `files` one by one. Linux does it with a data sync each,
+/// and the BSDs with a plain fsync each, their full sync; macOS and Windows
+/// write each file and directory out and flush the volume once, so they
+/// show at least as many writeouts as files.
 fn expectFileSyncs(h: *airlock_testing.Seam, files: usize) !void {
-    if (builtin.target.os.tag == .linux) {
+    const tag = builtin.target.os.tag;
+    if (tag == .linux) {
         try expect.equal(files, h.count(.sync_data));
-    } else {
+    } else if (tag.isDarwin() or tag == .windows) {
         try testing.expect(h.count(.sync_writeout) >= files);
+    } else {
+        try expect.equal(files, h.count(.sync_plain));
     }
 }
 
