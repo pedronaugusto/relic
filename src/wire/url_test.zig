@@ -61,6 +61,16 @@ test "every listed address names the transport and the target git names" {
     for (listed) |text| try expectAsGit(gpa, io, &fixture, text);
 }
 
+test "an scp-like address with nothing after its colon names an empty path" {
+    // `~]:` is the random case git 2.56.1 named `path=~U` on Linux.
+    for ([_][]const u8{ "~]:", "host:", "u@h:" }) |text| {
+        const url = try url_mod.Url.parse(text);
+        try expect.equal(url_mod.Scheme.ssh, url.scheme);
+        try testing.expectEqualStrings("", url.path);
+    }
+    try testing.expectEqualStrings("~]", (try url_mod.Url.parse("~]:")).host);
+}
+
 test "random addresses over the grammar's characters name what git names" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -192,6 +202,8 @@ fn expectSplitAsGit(gpa: Allocator, io: Io, fixture: *testgit.Repo, text: []cons
         const port: ?u16 = if (std.mem.eql(u8, port_text, "NONE")) null else @intCast(decimal.strtol(port_text, 10, 64).value);
         try expect.equal(port, url.port);
     } else try testing.expectEqualStrings("file", protocol);
+    // git 2.56.1's `parse_connect_url` reads `path[1]` past an empty scp-like path (`~]:`), so its path there is heap bytes.
+    if (url.scheme == .ssh and std.mem.find(u8, text, "://") == null and url.path.len == 0) return;
     const path = diagField(diag, "path").?;
     if (url.scheme == .local and !std.mem.eql(u8, path, url.path)) {
         // git's `git_connect` starts a local path at `host_end`, past a
