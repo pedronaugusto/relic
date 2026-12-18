@@ -106,6 +106,13 @@ pub const Invocation = struct {
     /// shell's `2>&1`: wherever standard output goes, one stream with it in
     /// the order the program wrote them.
     stderr: enum { capture, inherit, ignore, to_stdout } = .capture, // an option
+    /// A captured standard error that the caller reads on a task of its
+    /// own, cancels once the program has ended, and finishes with
+    /// `readAvailable`, as a conversation's `Tail` does: its end here takes
+    /// synchronous reads (conduit's `SpawnOptions.synchronous_reads`), so
+    /// the cancel loses no byte. Such a program is not for `run`, which
+    /// conduit refuses it.
+    stderr_on_own_task: bool = false,
     /// Where the program's standard output goes. `to_stderr` is this
     /// process's own standard error, which is where git sends most hooks'
     /// output so that it never mixes with what git itself prints; `inherit`
@@ -325,6 +332,7 @@ pub fn start(gpa: Allocator, io: Io, programs: Programs, invocation: Invocation)
                 .to_stdout => .stdout,
             },
         } },
+        .synchronous_reads = .{ .stderr = invocation.stderr == .capture and invocation.stderr_on_own_task },
     };
     const child = if (programs.spawn) |hook| try hook.start(gpa, io, options) else try Child.spawn(gpa, io, options);
     return .{ .child = child, .spawn = programs.spawn, .environ = environ, .line = line, .gpa = gpa };

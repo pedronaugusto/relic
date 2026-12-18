@@ -8,8 +8,8 @@
         },
 
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit#4665025d8babdb50831b32a89b3ac4a525f35083",
-            .hash = "conduit-0.10.6-4rIA75z9FwDPHZTkQxq6cgJLwfkAko7WKHCvpKlkaYYG",
+            .url = "git+https://github.com/pedronaugusto/conduit#a740d032fd4e2ec2a8b06e4c697bc09a7afcd6ab",
+            .hash = "conduit-0.10.6-4rIA7-cmGAA6THUh4JOXQsF7-O7z2-rVcmuFPin1vP-z",
         },
 
         .sweep = .{

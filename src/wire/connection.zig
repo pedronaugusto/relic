@@ -369,6 +369,7 @@ pub const Process = struct {
             if (io.concurrent(Tail.drain, .{ t, io })) |task| {
                 t.task = task;
                 tail = t;
+                effective.stderr_on_own_task = true;
             } else |_| {
                 gpa.destroy(t);
                 effective.stderr = .inherit;
@@ -652,6 +653,29 @@ test "a program's standard error is read from its first byte, and stays its own 
     const ended = try Process.diagnose(c, alone);
     try std.testing.expectEqualStrings("", ended.stderr);
     try expect.equal(@as(?u32, 0), ended.code);
+}
+
+test "a standard error read on a task of its own is read to its last byte once the program has ended, on every system" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    // git, the one program every system here runs, says why it refused.
+    var running = try program.start(gpa, io, .{ .environ = &env }, .{ .argv = &.{ "git", "frobnicate" }, .stderr = .capture, .stderr_on_own_task = true });
+    defer running.deinit(io);
+    var file = running.child.takeStderr().?;
+    defer file.deinit(io);
+    _ = try running.wait(io);
+    // What `Tail.finish` reads once its task is cancelled: on Windows an
+    // end for overlapped reads answered nothing, and what ssh said was lost.
+    var said: [4096]u8 = undefined;
+    var got: usize = 0;
+    while (true) {
+        const n = try program.readAvailable(io, file.borrow().*, said[got..]);
+        if (n == 0) break;
+        got += n;
+    }
+    try std.testing.expect(std.mem.find(u8, said[0..got], "frobnicate") != null);
 }
 
 fn closeThenSleep(io: Io, c: *Connection) Io.Cancelable!void {
