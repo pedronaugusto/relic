@@ -39,13 +39,14 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository, args: 
 
 /// An empty pattern, which matches every line. git matches a pattern with no
 /// special character as a fixed string through PCRE2 when it is built with
-/// it, and otherwise compiles it with the platform's regcomp. macOS's refuses
-/// an empty expression (REG_EMPTY), so a git built there without PCRE2, as
-/// the held git is, dies on `-e ''` where every other build matches every
-/// line; against it relic's answer is held to `-e ^`'s, every line too.
+/// it, and otherwise compiles it with the platform's regcomp. macOS's and
+/// FreeBSD's refuse an empty expression (REG_EMPTY), so a git built there
+/// without PCRE2, as the held git is, dies on `-e ''` where every other build
+/// matches every line; against it relic's answer is held to `-e ^`'s, every
+/// line too.
 fn compareEmpty(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *Repository) !void {
     const options: grep_mod.Options = .{ .patterns = &.{""} };
-    if (builtin.target.os.tag == .macos) {
+    if (builtin.target.os.tag == .macos or builtin.target.os.tag == .freebsd) {
         var c = try git.capture(io, &.{ "grep", "-e", "" });
         defer c.deinit(gpa);
         if (c.code == 128 and std.mem.find(u8, c.stderr, "-e option, '': empty (sub)expression") != null)
@@ -154,9 +155,10 @@ test "back-references match where git grep's matcher matches" {
     try compare(gpa, io, &git, &repo, &.{ "-w", "-o", "\\([a-z]*\\) \\1" }, .{ .patterns = &.{"\\([a-z]*\\) \\1"}, .word = true, .only_matching = true });
     try compare(gpa, io, &git, &repo, &.{ "-c", "\\(.\\)\\1" }, .{ .patterns = &.{"\\(.\\)\\1"}, .show = .count });
     try compare(gpa, io, &git, &repo, &.{ "-v", "\\(...\\)\\1" }, .{ .patterns = &.{"\\(...\\)\\1"}, .invert = true });
-    // macOS's regcomp, which git uses there, takes no back-reference in an
-    // extended expression and compares one with case; glibc's does both
-    if (builtin.target.os.tag == .macos) return;
+    // macOS's and FreeBSD's regcomp, which git uses there, take no
+    // back-reference in an extended expression and compare one with case;
+    // glibc's does both
+    if (builtin.target.os.tag == .macos or builtin.target.os.tag == .freebsd) return;
     try compare(gpa, io, &git, &repo, &.{ "-E", "-o", "(z)\\1" }, .{ .patterns = &.{"(z)\\1"}, .syntax = .extended, .only_matching = true });
     try compare(gpa, io, &git, &repo, &.{ "-i", "-n", "\\(ab\\)\\1" }, .{ .patterns = &.{"\\(ab\\)\\1"}, .ignore_case = true, .line_number = true });
 }
@@ -336,6 +338,12 @@ test "-P matches through the caller's matcher, and without one is refused by nam
     try expect.failure(error.UnsupportedPerlRegex, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"a"}, .syntax = .perl }));
 }
 
+/// Whether git's basic expressions take GNU's `\|`, `\+` and `\?`: through
+/// glibc's regcomp, git's own regex and macOS's they do; through FreeBSD's,
+/// which git uses there (config.mak.uname sets no NO_REGEX for it), they are
+/// no operators, and a random basic expression there keeps to POSIX's.
+const gnu_basic = builtin.target.os.tag != .freebsd;
+
 fn randomAtom(a: Allocator, random: std.Random, out: *std.ArrayList(u8), depth: u32, extended: bool) !void {
     const roll = random.uintLessThan(u8, if (depth > 1) 6 else 8);
     switch (roll) {
@@ -351,15 +359,15 @@ fn randomAtom(a: Allocator, random: std.Random, out: *std.ArrayList(u8), depth: 
     }
     switch (random.uintLessThan(u8, 8)) {
         0 => try out.append(a, '*'),
-        1 => try out.appendSlice(a, if (extended) "+" else "\\+"),
-        2 => try out.appendSlice(a, if (extended) "?" else "\\?"),
+        1 => if (extended or gnu_basic) try out.appendSlice(a, if (extended) "+" else "\\+"),
+        2 => if (extended or gnu_basic) try out.appendSlice(a, if (extended) "?" else "\\?"),
         3 => try out.appendSlice(a, if (extended) "{1,2}" else "\\{1,2\\}"),
         else => {},
     }
 }
 
 fn randomBranches(a: Allocator, random: std.Random, out: *std.ArrayList(u8), depth: u32, extended: bool) anyerror!void {
-    const branches = 1 + random.uintLessThan(u8, 2);
+    const branches = 1 + random.uintLessThan(u8, if (extended or gnu_basic) 2 else 1);
     for (0..branches) |b| {
         if (b > 0) try out.appendSlice(a, if (extended) "|" else "\\|");
         const atoms = 1 + random.uintLessThan(u8, 3);
@@ -482,7 +490,11 @@ test "git grep --color=always comes out byte for byte, under color.grep.<slot> a
         const cases = .{
             .{ &.{ "-n", "--column", "count" }, grep_mod.Options{ .patterns = &.{"count"}, .line_number = true, .column = true } },
             .{ &.{ "-n", "-C1", "count" }, grep_mod.Options{ .patterns = &.{"count"}, .line_number = true, .before = 1, .after = 1 } },
-            .{ &.{ "-o", "-n", "--column", "co*unt\\|re[a-z]*" }, grep_mod.Options{ .patterns = &.{"co*unt\\|re[a-z]*"}, .only_matching = true, .line_number = true, .column = true } },
+            // where git's basic expressions have no `\|` (`gnu_basic`), the alternation is an extended one
+            if (gnu_basic)
+                .{ &.{ "-o", "-n", "--column", "co*unt\\|re[a-z]*" }, grep_mod.Options{ .patterns = &.{"co*unt\\|re[a-z]*"}, .only_matching = true, .line_number = true, .column = true } }
+            else
+                .{ &.{ "-E", "-o", "-n", "--column", "co*unt|re[a-z]*" }, grep_mod.Options{ .patterns = &.{"co*unt|re[a-z]*"}, .syntax = .extended, .only_matching = true, .line_number = true, .column = true } },
             .{ &.{ "-v", "-n", "a" }, grep_mod.Options{ .patterns = &.{"a"}, .invert = true, .line_number = true } },
             .{ &.{ "-l", "count" }, grep_mod.Options{ .patterns = &.{"count"}, .show = .files_with_matches } },
             .{ &.{ "-c", "count" }, grep_mod.Options{ .patterns = &.{"count"}, .show = .count } },
