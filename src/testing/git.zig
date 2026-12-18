@@ -595,7 +595,8 @@ pub const GnupgHome = struct {
         var name: [prefix.len + 16]u8 = undefined;
         @memcpy(name[0..prefix.len], prefix);
         _ = std.base64.url_safe_no_pad.Encoder.encode(name[prefix.len..], &random_bytes);
-        const fixture_root = build_options.gnupg_fixture_root;
+        const fixture_root = try gnupgFixtureRoot(gpa);
+        defer gpa.free(fixture_root);
         // The root is made when missing; one that is there may be a link
         // (macOS's `/tmp`), which making a path through would refuse.
         const root = Io.Dir.cwd().realPathFileAlloc(io, fixture_root, gpa) catch |err| switch (err) {
@@ -721,6 +722,37 @@ pub fn runGiven(name: []const u8, buffer: []u8) ?[]const u8 {
     @memcpy(buffer[0..value.len], value);
     return buffer[0..value.len];
 }
+
+/// The checkout the tests run from, absolute: build.zig hands it to the
+/// run (`--preflight-env=RELIC_CHECKOUT=.`) and preflight's runner makes it
+/// absolute where the run starts, on the machine that runs it. A path baked
+/// into the binary is the compiling machine's, which a job that runs another
+/// job's compile (macOS ReleaseSafe, compiled on Linux) does not have. Read
+/// on first use and kept for the rest of the run.
+pub fn checkout() []const u8 {
+    if (checkout_state.load(.acquire) != 2) {
+        if (checkout_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            const value = runGiven("RELIC_CHECKOUT", &checkout_buffer) orelse
+                std.debug.panic("RELIC_CHECKOUT is not in the tests' environment: build.zig hands it to the tests' run (--preflight-env), which preflight's runner reads", .{});
+            if (!std.Io.Dir.path.isAbsolute(value)) std.debug.panic("RELIC_CHECKOUT: {s} is not absolute, as preflight's runner makes it", .{value});
+            checkout_len = value.len;
+            checkout_state.store(2, .release);
+        } else while (checkout_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+    }
+    return checkout_buffer[0..checkout_len];
+}
+/// The root GnuPG's test homes go under, caller-owned: the build's
+/// `-Dgnupg-fixture-root`, a relative one under the checkout.
+pub fn gnupgFixtureRoot(gpa: Allocator) ![]u8 {
+    const root = build_options.gnupg_fixture_root;
+    if (std.Io.Dir.path.isAbsolute(root)) return gpa.dupe(u8, root);
+    return std.Io.Dir.path.join(gpa, &.{ checkout(), root });
+}
+
+/// Unread, being read, read.
+var checkout_state: std.atomic.Value(u8) = .init(0);
+var checkout_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+var checkout_len: usize = 0;
 
 /// The test process's environment, isolated: see `isolate`, with `PATH`
 /// as `searchPath` makes it.
@@ -1346,7 +1378,8 @@ test "a repository variable in the environment cannot send the harness's git to 
 test "GnuPG test homes use the selected root and clean up independently" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const root = build_options.gnupg_fixture_root;
+    const root = try gnupgFixtureRoot(gpa);
+    defer gpa.free(root);
     var first = try GnupgHome.init(gpa, io);
     defer first.deinit(io);
     const removed = removed: {

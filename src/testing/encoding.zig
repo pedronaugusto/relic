@@ -29,7 +29,6 @@ const legacy = @import("../text/legacy.zig");
 const legacy_tables = @import("../text/legacy/tables.zig");
 const legacy_disputes = @import("legacy_disputes.zig");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const iconv_record = @import("iconv_record");
 const xenoglyph = @import("xenoglyph");
 
@@ -541,7 +540,7 @@ fn heldIconvAsRecorded(part: u8) !void {
     };
     std.debug.print("Git for Windows' iconv converts otherwise than tools/git-for-windows-iconv.txt's part {d} records, at its line {d}: recorded \"{s}\", measured \"{s}\"; recorded from {s} ({s}), this job's git is {s} ({s})\n", .{ part + 1, differs.line, differs.recorded, differs.measured, lineOf(recorded, 2), lineOf(recorded, 3), lineOf(measured, 2), lineOf(measured, 3) });
     // preflight uploads its timings' directory from every job, and folds only its .ndjson files.
-    const kept = build_options.repo_root ++ "/.zig-cache/preflight-timings";
+    const kept = try std.Io.Dir.path.join(a, &.{ testgit.checkout(), ".zig-cache", "preflight-timings" });
     Io.Dir.cwd().createDirPath(io, kept) catch {};
     const name = try a.print("git-for-windows-iconv.part{d}.record", .{part + 1});
     Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ kept, name }), .data = measured }) catch |err| {

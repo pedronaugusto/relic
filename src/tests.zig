@@ -48,6 +48,7 @@ comptime {
 }
 const std = @import("std");
 const expect = @import("testing/expect.zig");
+const testgit = @import("testing/git.zig");
 const builtin = @import("builtin");
 const relic = @import("relic.zig");
 
@@ -65,7 +66,9 @@ test "the plumbing is relic's own: no public name reaches it" {
 test "every test stands at its file's top level, where the suite compiled in parts takes it by its file's name" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var src = try std.Io.Dir.cwd().openDir(io, @import("build_options").repo_root ++ "/src", .{ .iterate = true });
+    var root = try std.Io.Dir.cwd().openDir(io, testgit.checkout(), .{});
+    defer root.close(io);
+    var src = try root.openDir(io, "src", .{ .iterate = true });
     defer src.close(io);
     var walker = try src.walk(a);
     defer walker.deinit();
@@ -85,11 +88,13 @@ test "every test stands at its file's top level, where the suite compiled in par
     try expect.equal(0, inside);
 }
 
-test "the checkout the build names to the tests is a path without a `..`, which opens whatever made the directories on it" {
-    const root = @import("build_options").repo_root;
+test "the checkout the run names to the tests is a path without a `..`, which opens on the machine that runs them" {
+    const root = testgit.checkout();
     var parts = std.mem.tokenizeAny(u8, root, "/\\");
     while (parts.next()) |part| try std.testing.expect(!std.mem.eql(u8, part, ".."));
-    var src = try std.Io.Dir.cwd().openDir(std.testing.io, root ++ "/src", .{});
+    var tree = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
+    defer tree.close(std.testing.io);
+    var src = try tree.openDir(std.testing.io, "src", .{});
     src.close(std.testing.io);
 }
 
