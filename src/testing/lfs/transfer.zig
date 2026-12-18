@@ -28,6 +28,7 @@ const relic = @import("relic");
 const pkt_line = relic.transport.pkt_line;
 const server = @import("relic_lfs").server;
 const Transfer = server.Transfer;
+const answer = @import("answer.zig");
 
 const locked_at_unix = 1790244000; // 2026-09-24T10:00:00Z
 
@@ -143,10 +144,7 @@ fn check(_: *Transfer.Tokens, oid: []const u8, id: ?[]const u8, token: ?[]const 
 /// answer, its `next-cursor` replaced.
 fn scriptedPage(gpa: Allocator, session: *Transfer.Session, req: Transfer.Request, value: []const u8) !void {
     var captured: Io.Writer.Allocating = .init(gpa);
-    const real_out = session.out;
-    session.out = &captured.writer;
-    _ = try session.answer(gpa, req);
-    session.out = real_out;
+    _ = try answer.answerTo(session, &captured.writer, gpa, req);
     // Read the answer back and write it again with the cursor in place.
     var reader: Io.Reader = .fixed(captured.written());
     var buffer: [pkt_line.max_line]u8 = undefined;
