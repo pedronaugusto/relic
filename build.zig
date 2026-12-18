@@ -289,7 +289,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     build_options.addOptionPathUntracked("gnupg_fixture_root", if (std.Io.Dir.path.isAbsolute(gnupg_fixture_root))
         b.graph.cwdRelativePath(gnupg_fixture_root)
     else
-        p.path(gnupg_fixture_root));
+        resolvedUnder(b, p, gnupg_fixture_root));
     // A real `git-lfs-transfer` server — Scutiger's is the one git-lfs's
     // own suite uses — for the tests that prove relic's client against one
     // rather than against the suite's own; they skip without it.
@@ -315,8 +315,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     ) orelse .both;
     build_options.addOption(RefFormats, "ref_formats", ref_formats);
     // Where a test leaves what a hosted job uploads with preflight's
-    // timings (.zig-cache/preflight-timings, the job's artifact).
-    build_options.addOptionPathUntracked("repo_root", p.path("."));
+    // timings (.zig-cache/preflight-timings, the job's artifact): the
+    // checkout, resolved (`resolvedUnder`).
+    build_options.addOptionPathUntracked("repo_root", resolvedUnder(b, p, "."));
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
@@ -676,6 +677,18 @@ fn lazyModule(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget,
         error.LazyDependencyNeeded => return null,
     };
     return dep.module(name);
+}
+
+/// `sub_path` under the package's root, its `..` and `.` taken out: a path a
+/// test opens. bay builds the package from `.zig-cache/bay`, whose manifest
+/// names it as `../..` (Zig refuses a dependency's absolute path), so the
+/// package's root is `<checkout>/.zig-cache/bay/../../.`, and a path through
+/// it opens only where `.zig-cache/bay` exists. A job that replays the
+/// compile's runs never makes it (relic's nightly 50201968210, its arm64 job:
+/// FileNotFound opening the checkout's src).
+fn resolvedUnder(b: *std.Build, p: *std.Build, sub_path: []const u8) std.Build.LazyPath {
+    const root = p.root.joinString(b.allocator, sub_path) catch @panic("out of memory");
+    return b.graph.cwdRelativePath(std.Io.Dir.path.resolveAlloc(b.allocator, &.{root}) catch @panic("out of memory"));
 }
 
 /// git-lfs's own riscv64 build of the release the LFS comparisons are held

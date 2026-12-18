@@ -85,6 +85,14 @@ test "every test stands at its file's top level, where the suite compiled in par
     try expect.equal(0, inside);
 }
 
+test "the checkout the build names to the tests is a path without a `..`, which opens whatever made the directories on it" {
+    const root = @import("build_options").repo_root;
+    var parts = std.mem.tokenizeAny(u8, root, "/\\");
+    while (parts.next()) |part| try std.testing.expect(!std.mem.eql(u8, part, ".."));
+    var src = try std.Io.Dir.cwd().openDir(std.testing.io, root ++ "/src", .{});
+    src.close(std.testing.io);
+}
+
 // relic_lfs's tests.
 test {
     _ = @import("lfs_tests.zig");
