@@ -1172,9 +1172,19 @@ pub const Shared = union(enum) {
     }
 };
 
+/// Whether a shared directory takes the set-group-ID bit, so that what is made
+/// in it takes its group: git's `FORCE_DIR_SET_GID`, which is 0 where its
+/// build sets `DIR_HAS_BSD_GROUP_SEMANTICS` (config.mak.uname: FreeBSD and
+/// OpenBSD), whose directories give their group to what is made in them.
+const dir_takes_set_gid = switch (builtin.target.os.tag) {
+    .freebsd, .openbsd => false,
+    else => true,
+};
+
 /// git's `adjust_shared_perm` for `sub_path` in `dir`: its permissions as
 /// `shared` asks, a directory's read bits copied to its search bits and,
-/// where the group gains anything, set-group-ID set. Nothing where the
+/// where the group gains anything, set-group-ID set where git sets it
+/// (`dir_takes_set_gid`). Nothing where the
 /// platform has no permission bits. Permissions are a courtesy to the
 /// group, and a file system that will not set them leaves the write as it
 /// was rather than failing it. A cancel is returned.
@@ -1192,7 +1202,7 @@ pub fn adjustShared(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared) I
     var new = shared.calc(old);
     if (found.kind == .directory) {
         new |= (new & 0o444) >> 2;
-        if (new & 0o060 != 0) new |= 0o2000;
+        if (dir_takes_set_gid and new & 0o060 != 0) new |= 0o2000;
     }
     if (new != old) dir.setFilePermissions(io, sub_path, @fromBackingInt(@intCast(@as(std.posix.mode_t, @intCast(new)))), .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
