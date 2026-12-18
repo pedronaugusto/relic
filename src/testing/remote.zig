@@ -1337,10 +1337,15 @@ pub const Proxy = struct {
 
     fn serve(p: *Proxy) void {
         while (!p.stopping.load(.acquire)) {
-            const stream = p.listener.accept(p.io) catch return;
+            const stream = p.listener.accept(p.io) catch |err| {
+                std.debug.print("probe-tunnel: proxy accept ended: {t}\n", .{err});
+                return;
+            };
             defer stream.close(p.io);
+            std.debug.print("probe-tunnel: proxy accepted\n", .{});
             if (p.stopping.load(.acquire)) return;
-            p.handle(stream) catch {};
+            p.handle(stream) catch |err| std.debug.print("probe-tunnel: proxy handle failed: {t}\n", .{err});
+            std.debug.print("probe-tunnel: proxy handled, closing the client\n", .{});
         }
     }
 
@@ -1368,6 +1373,7 @@ pub const Proxy = struct {
         var words = std.mem.tokenizeScalar(u8, first, ' ');
         const method = words.next() orelse return error.BadRequest;
         const target = words.next() orelse return error.BadRequest;
+        std.debug.print("probe-tunnel: proxy head {s} {s}\n", .{ method, target });
         try p.logHead(method, target, head);
         if (p.basic) |credentials| {
             if (!try p.authorize(credentials, method, target, head)) {
@@ -1402,6 +1408,7 @@ pub const Proxy = struct {
         const address = Io.net.IpAddress.parse(host_port[0..colon], port) catch try Io.net.IpAddress.parse("127.0.0.1", port);
         const upstream = try address.connect(io, .{ .mode = .stream });
         defer upstream.close(io);
+        std.debug.print("probe-tunnel: proxy upstream connected\n", .{});
         var up_read: [16 * 1024]u8 = undefined;
         var up_write: [16 * 1024]u8 = undefined;
         var from_up = upstream.reader(io, &up_read);
@@ -1416,13 +1423,16 @@ pub const Proxy = struct {
         }
         from_client.interface.toss(head_len);
         if (rewritten == null) try p.noteTunnelStart(&from_client.interface);
+        std.debug.print("probe-tunnel: proxy tunnel's first bytes read\n", .{});
         try to_up.interface.writeAll(from_client.interface.buffered());
         from_client.interface.tossBuffered();
         try to_up.interface.flush();
 
         var upward = try io.concurrent(copy, .{ &from_client.interface, &to_up.interface });
         copy(&from_up.interface, &to_client.interface);
+        std.debug.print("probe-tunnel: proxy downward copy ended; canceling the upward\n", .{});
         upward.cancel(io);
+        std.debug.print("probe-tunnel: proxy upward canceled\n", .{});
     }
 
     /// Log the request line, and a CONNECT's whole head with git's version

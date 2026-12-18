@@ -1498,6 +1498,7 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             try fx.config(d, "lfs.url", lfs_url);
             for (case.config) |kv| try fx.config(d, kv[0], kv[1]);
             fx.server.clearLog();
+            std.debug.print("probe-tunnel: case {d} run {d} fetching\n", .{ n, i });
             if (i == 0) {
                 try fx.gitWith(d, case.env, &.{ "lfs", "fetch" });
             } else {
@@ -1510,8 +1511,10 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
                 defer server.deinit(io);
                 var fetched = try lfstransfer.fetch(io, server, &repo, .{});
                 defer fetched.deinit();
+                std.debug.print("probe-tunnel: case {d} run {d} relic's fetch returned\n", .{ n, i });
                 try expectNoFailures(&fetched);
             }
+            std.debug.print("probe-tunnel: case {d} run {d} fetched\n", .{ n, i });
             const oid = testlfs.sha256Hex(content);
             var object_buf: [128]u8 = undefined;
             const object_path = try std.mem.print(&object_buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
@@ -1523,6 +1526,7 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             // git-lfs's requests and relic's go through the tunnel as TLS,
             // never in the clear.
             const tunnels = try proxy.expectTlsInTunnels();
+            std.debug.print("probe-tunnel: case {d} run {d} done, {d} tunnels\n", .{ n, i, tunnels });
             try expect.equal(case.tunneled, tunnels != 0);
         }
         try testing.expectEqualStrings(logs[0], logs[1]);
