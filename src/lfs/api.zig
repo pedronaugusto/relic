@@ -156,6 +156,25 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
+const probe = struct {
+    // Probe only (wip/relic-tunnel-probe-3): a timestamped mark on stderr, in test builds alone.
+    pub fn mark(comptime fmt: []const u8, args: anytype) void {
+        if (!builtin.is_test) return;
+        const io = std.testing.io;
+        const awake = std.Io.Clock.awake.now(io).toMilliseconds();
+        const day: u64 = @intCast(@mod(std.Io.Clock.real.now(io).toMilliseconds(), std.time.ms_per_day));
+        var buffer: [512]u8 = undefined;
+        const said = std.mem.print(&buffer, fmt, args) catch buffer[0..];
+        std.debug.print("probe-tunnel {d}ms {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}: {s}\n", .{
+            awake,
+            day / std.time.ms_per_hour,
+            day / std.time.ms_per_min % 60,
+            day / std.time.ms_per_s % 60,
+            day % std.time.ms_per_s,
+            said,
+        });
+    }
+};
 
 const program = core.process.program;
 const credential = core.wire.credential;
@@ -1492,6 +1511,7 @@ pub const Client = struct {
             };
             defer attempt.deinit(c.gpa);
 
+            probe.mark("relic: sends {t} {s}", .{ current.method, url });
             const ex = eng.exchange(c, io, current, url, attempt.headerValue()) catch |err| switch (err) {
                 error.ConnectionFailed => {
                     if (retries_left > 0) {
@@ -1503,6 +1523,7 @@ pub const Client = struct {
                 else => return err,
             };
             const status = ex.status();
+            probe.mark("relic: answer {d} from {s}", .{ @backingInt(status), url });
             if (status == .unauthorized) {
                 try c.refused(scratch, io, ex, url, access_url, operation, has_auth, &attempt, &refusal);
                 continue;

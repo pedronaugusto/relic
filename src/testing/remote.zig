@@ -19,6 +19,25 @@ const Environ = std.process.Environ;
 const core = @import("relic_core");
 const program = core.process.program;
 const testgit = @import("git.zig");
+const probe = struct {
+    // Probe only (wip/relic-tunnel-probe-3): a timestamped mark on stderr, in test builds alone.
+    pub fn mark(comptime fmt: []const u8, args: anytype) void {
+        if (!builtin.is_test) return;
+        const io = std.testing.io;
+        const awake = std.Io.Clock.awake.now(io).toMilliseconds();
+        const day: u64 = @intCast(@mod(std.Io.Clock.real.now(io).toMilliseconds(), std.time.ms_per_day));
+        var buffer: [512]u8 = undefined;
+        const said = std.mem.print(&buffer, fmt, args) catch buffer[0..];
+        std.debug.print("probe-tunnel {d}ms {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}: {s}\n", .{
+            awake,
+            day / std.time.ms_per_hour,
+            day / std.time.ms_per_min % 60,
+            day / std.time.ms_per_s % 60,
+            day % std.time.ms_per_s,
+            said,
+        });
+    }
+};
 const uplink = @import("uplink");
 
 /// The environment a program started by a test sees: the test's own `PATH`
@@ -963,6 +982,7 @@ pub const TlsFront = struct {
             break std.fmt.parseUnsigned(u16, std.mem.trim(u8, line[prefix.len..], " \r"), 10) catch return error.SkipZigTest;
         };
         f.* = .{ .gpa = gpa, .running = running, .env = env, .dir = dir, .www = www, .port = port, .cert_path = cert_path, .ca_dir = ca_dir };
+        probe.mark("tls front {d}: s_server listening", .{port});
         return f;
     }
 
@@ -972,6 +992,7 @@ pub const TlsFront = struct {
         const name = if (builtin.target.os.tag == .windows) try msysName(&name_buffer, target) else target;
         if (std.Io.Dir.path.dirname(name)) |parent| try f.www.createDirPath(io, parent);
         try f.www.writeFile(io, .{ .sub_path = name, .data = response });
+        probe.mark("tls front {d}: answers {s} ({d} bytes)", .{ f.port, target, response.len });
     }
 
     /// Answer git's request for the refs of `repo`, a path under `server`,
@@ -997,7 +1018,9 @@ pub const TlsFront = struct {
 
     /// Stop serving and release everything.
     pub fn stop(f: *TlsFront, io: Io) void {
+        probe.mark("tls front {d}: stopping s_server", .{f.port});
         f.running.deinit(io);
+        probe.mark("tls front {d}: s_server stopped", .{f.port});
         f.www.close(io);
         f.env.deinit();
         f.gpa.free(f.cert_path);
@@ -1337,10 +1360,18 @@ pub const Proxy = struct {
 
     fn serve(p: *Proxy) void {
         while (!p.stopping.load(.acquire)) {
-            const stream = p.listener.accept(p.io) catch return;
+            const stream = p.listener.accept(p.io) catch |err| {
+                probe.mark("proxy {d}: accept ended: {t}", .{ p.port, err });
+                return;
+            };
             defer stream.close(p.io);
-            if (p.stopping.load(.acquire)) return;
-            p.handle(stream) catch {};
+            if (p.stopping.load(.acquire)) {
+                probe.mark("proxy {d}: woken to stop", .{p.port});
+                return;
+            }
+            probe.mark("proxy {d}: accepted", .{p.port});
+            p.handle(stream) catch |err| probe.mark("proxy {d}: handle failed: {t}", .{ p.port, err });
+            probe.mark("proxy {d}: handled, closing the client", .{p.port});
         }
     }
 
@@ -1368,6 +1399,7 @@ pub const Proxy = struct {
         var words = std.mem.tokenizeScalar(u8, first, ' ');
         const method = words.next() orelse return error.BadRequest;
         const target = words.next() orelse return error.BadRequest;
+        probe.mark("proxy {d}: head {s} {s}", .{ p.port, method, target });
         try p.logHead(method, target, head);
         if (p.basic) |credentials| {
             if (!try p.authorize(credentials, method, target, head)) {
@@ -1402,6 +1434,7 @@ pub const Proxy = struct {
         const address = Io.net.IpAddress.parse(host_port[0..colon], port) catch try Io.net.IpAddress.parse("127.0.0.1", port);
         const upstream = try address.connect(io, .{ .mode = .stream });
         defer upstream.close(io);
+        probe.mark("proxy {d}: upstream {d} connected", .{ p.port, port });
         var up_read: [16 * 1024]u8 = undefined;
         var up_write: [16 * 1024]u8 = undefined;
         var from_up = upstream.reader(io, &up_read);
@@ -1416,13 +1449,16 @@ pub const Proxy = struct {
         }
         from_client.interface.toss(head_len);
         if (rewritten == null) try p.noteTunnelStart(&from_client.interface);
+        probe.mark("proxy {d}: first {d} bytes from the client", .{ p.port, from_client.interface.bufferedLen() });
         try to_up.interface.writeAll(from_client.interface.buffered());
         from_client.interface.tossBuffered();
         try to_up.interface.flush();
 
         var upward = try io.concurrent(copy, .{ &from_client.interface, &to_up.interface });
         copy(&from_up.interface, &to_client.interface);
+        probe.mark("proxy {d}: upstream ended; canceling the client's copy", .{p.port});
         upward.cancel(io);
+        probe.mark("proxy {d}: client's copy canceled", .{p.port});
     }
 
     /// Log the request line, and a CONNECT's whole head with git's version

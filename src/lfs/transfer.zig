@@ -67,6 +67,25 @@ const fs = core.fs.engine;
 const lfs = @import("lfs.zig");
 const lfs_input = @import("input.zig");
 const lfsapi = @import("api.zig");
+const probe = struct {
+    // Probe only (wip/relic-tunnel-probe-3): a timestamped mark on stderr, in test builds alone.
+    pub fn mark(comptime fmt: []const u8, args: anytype) void {
+        if (!@import("builtin").is_test) return;
+        const io = std.testing.io;
+        const awake = std.Io.Clock.awake.now(io).toMilliseconds();
+        const day: u64 = @intCast(@mod(std.Io.Clock.real.now(io).toMilliseconds(), std.time.ms_per_day));
+        var buffer: [512]u8 = undefined;
+        const said = std.mem.print(&buffer, fmt, args) catch buffer[0..];
+        std.debug.print("probe-tunnel {d}ms {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}: {s}\n", .{
+            awake,
+            day / std.time.ms_per_hour,
+            day / std.time.ms_per_min % 60,
+            day / std.time.ms_per_s % 60,
+            day % std.time.ms_per_s,
+            said,
+        });
+    }
+};
 const lfs_settings = @import("settings.zig");
 const object_walk = core.walk.object.walk;
 const progress_mod = core.report.progress;
@@ -1498,6 +1517,7 @@ const Partial = struct {
             error.LfsZstdWindowTooLarge => return .{ .fail = "the server's zstd frame asks for a window wider than 512 MiB" },
             else => |e| return e,
         };
+        probe.mark("relic: reads the body of {s}", .{lfsapi.stripQuery(href)});
         var counting: Counting = .init(body.reader(), state);
         var buf: [64 * 1024]u8 = undefined;
         var at = p.from;
@@ -1532,6 +1552,7 @@ const Partial = struct {
             if (n < buf.len) break;
         }
         counting.flush();
+        probe.mark("relic: body ended at {d} of {d}", .{ at, size });
         if (at < size) {
             // The body ended early: what came is kept for the next attempt.
             p.keep = true;

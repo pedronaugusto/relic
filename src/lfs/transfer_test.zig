@@ -29,6 +29,25 @@ const object_walk = core.walk.object.walk;
 const testgit = @import("../testing/git.zig");
 const testlfs = @import("../testing/lfs.zig");
 const testremote = @import("../testing/remote.zig");
+const probe = struct {
+    // Probe only (wip/relic-tunnel-probe-3): a timestamped mark on stderr, in test builds alone.
+    pub fn mark(comptime fmt: []const u8, args: anytype) void {
+        if (!builtin.is_test) return;
+        const io = std.testing.io;
+        const awake = std.Io.Clock.awake.now(io).toMilliseconds();
+        const day: u64 = @intCast(@mod(std.Io.Clock.real.now(io).toMilliseconds(), std.time.ms_per_day));
+        var buffer: [512]u8 = undefined;
+        const said = std.mem.print(&buffer, fmt, args) catch buffer[0..];
+        std.debug.print("probe-tunnel {d}ms {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}: {s}\n", .{
+            awake,
+            day / std.time.ms_per_hour,
+            day / std.time.ms_per_min % 60,
+            day / std.time.ms_per_s % 60,
+            day % std.time.ms_per_s,
+            said,
+        });
+    }
+};
 const testing_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 const program = core.process.program;
@@ -1450,6 +1469,33 @@ fn answerObject(io: Io, front: *testremote.TlsFront, content: []const u8) !void 
     try front.answer(io, target, response);
 }
 
+/// Probe only: `git lfs fetch` as `Fixture.gitWith` runs it, its standard
+/// error this process's (which preflight keeps when a worker is ended) and
+/// git's and git-lfs's traces on it, timestamped.
+fn probeGitLfsFetch(fx: *Fixture, d: Io.Dir, set: []const [2][]const u8) !void {
+    var env = try fx.env.clone(fx.gpa);
+    defer env.deinit();
+    for (set) |pair| try env.put(pair[0], pair[1]);
+    try env.put("GIT_TRACE", "1");
+    try env.put("GIT_TRANSFER_TRACE", "1");
+    const hooks = try fx.gpa.print("core.hooksPath={s}/hooks", .{env.get("HOME").?});
+    defer fx.gpa.free(hooks);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(fx.gpa);
+    try argv.append(fx.gpa, "git");
+    try argv.appendSlice(fx.gpa, &testgit.default_settings);
+    try argv.appendSlice(fx.gpa, &.{ "-c", hooks, "lfs", "fetch" });
+    probe.mark("git lfs fetch: starting", .{});
+    var outcome = try program.run(fx.gpa, fx.io, .{ .environ = &env }, .{
+        .argv = argv.items,
+        .cwd = .{ .dir = .of(d) },
+        .stderr = .inherit,
+    }, .{});
+    defer outcome.deinit(fx.gpa);
+    probe.mark("git lfs fetch: exited, succeeded {}", .{outcome.succeeded()});
+    if (!outcome.succeeded()) return error.GitFailed;
+}
+
 test "an https object is reached through a proxy's tunnel, and unchecked where the settings say, as git-lfs reaches it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1498,8 +1544,9 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             try fx.config(d, "lfs.url", lfs_url);
             for (case.config) |kv| try fx.config(d, kv[0], kv[1]);
             fx.server.clearLog();
+            probe.mark("case {d} run {d}: fetching", .{ n, i });
             if (i == 0) {
-                try fx.gitWith(d, case.env, &.{ "lfs", "fetch" });
+                try probeGitLfsFetch(fx, d, case.env);
             } else {
                 var env = try fx.env.clone(gpa);
                 defer env.deinit();
@@ -1510,8 +1557,10 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
                 defer server.deinit(io);
                 var fetched = try lfstransfer.fetch(io, server, &repo, .{});
                 defer fetched.deinit();
+                probe.mark("case {d} run {d}: relic's fetch returned", .{ n, i });
                 try expectNoFailures(&fetched);
             }
+            probe.mark("case {d} run {d}: fetched", .{ n, i });
             const oid = testlfs.sha256Hex(content);
             var object_buf: [128]u8 = undefined;
             const object_path = try std.mem.print(&object_buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
@@ -1523,6 +1572,7 @@ test "an https object is reached through a proxy's tunnel, and unchecked where t
             // git-lfs's requests and relic's go through the tunnel as TLS,
             // never in the clear.
             const tunnels = try proxy.expectTlsInTunnels();
+            probe.mark("case {d} run {d}: done, {d} tunnels", .{ n, i, tunnels });
             try expect.equal(case.tunneled, tunnels != 0);
         }
         try testing.expectEqualStrings(logs[0], logs[1]);
