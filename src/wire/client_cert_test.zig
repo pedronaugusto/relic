@@ -322,15 +322,19 @@ fn sideBySide(gpa: Allocator, io: Io, pki: *Pki, root: Io.Dir, front: *testremot
         defer gpa.free(theirs);
         const ours = try tools_relic.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
         defer gpa.free(ours);
-        // curl before 8.17 took a key that does not load for a problem with
-        // the certificate (`CURLE_SSL_CERTPROBLEM`), on which git erases the
-        // passphrase; relic keeps it, as git with a current curl does.
+        // curl's OpenSSL before 8.17 took a key that does not load for a
+        // problem with the certificate (`CURLE_SSL_CERTPROBLEM`), on which
+        // git erases the passphrase; relic keeps it, as git with a current
+        // curl does. GnuTLS's names it a failed connection, which git erases
+        // nothing for, whatever curl's release (relic's nightly 50201968210,
+        // its arm64 runner's git: libcurl 8.5 with GnuTLS alone).
         const key_refused = if (case.refused) |e| e != error.SslClientCertificateUnreadable else false;
+        errdefer std.debug.print("the helper as git asked it:\n{s}\nas relic asked it:\n{s}\n", .{ theirs, ours });
         if (diverged) {
             // git asked the helper as relic did; what follows its refusal
             // (an `erase`) is no part of a fetch relic made.
             try testing.expect(std.mem.startsWith(u8, theirs, firstRequest(ours)));
-        } else if (key_refused and !try testgit.curlAtLeast(gpa, io, 8, 17)) {
+        } else if (key_refused and openssl and !try testgit.curlAtLeast(gpa, io, 8, 17)) {
             try testing.expect(std.mem.startsWith(u8, theirs, ours));
             try testing.expect(std.mem.startsWith(u8, theirs[ours.len..], "== erase\n"));
         } else try testing.expectEqualStrings(theirs, ours);
