@@ -138,7 +138,8 @@ pub fn configured(arena: Allocator, io: Io, config: *const config_mod.Config, di
 }
 
 /// Whether git makes its own checks of the volumes before it asks a monitor
-/// (`HAVE_FSMONITOR_OS_SETTINGS`): where it has a daemon of its own.
+/// (`HAVE_FSMONITOR_OS_SETTINGS`): where it has a daemon of its own
+/// (`FSMONITOR_DAEMON_BACKEND`, config.mak.uname: Linux, macOS, Windows).
 const os_settings = builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin() or builtin.target.os.tag == .windows;
 
 /// git's `check_for_incompatible` for a hook or the daemon: a working tree
@@ -338,8 +339,11 @@ fn askDaemon(arena: Allocator, io: Io, daemon: Daemon, since: []const u8) Error!
 
 /// git's `fsmonitor_ipc__send_query` short of starting a daemon: connect,
 /// send `since`, read the answer. `null` when there is no daemon to reach
-/// or the conversation fails, as git takes either.
+/// or the conversation fails, as git takes either. Where git has no daemon
+/// of its own (`os_settings`: no `FSMONITOR_DAEMON_BACKEND`, as on FreeBSD)
+/// its query is a stub that fails, and git asks nothing: nor does this.
 fn converseWithDaemon(arena: Allocator, io: Io, daemon: Daemon, since: []const u8) Error!?[]const u8 {
+    if (!os_settings) return null;
     const read_buffer = try arena.alloc(u8, pkt_line.max_line);
     var write_buffer: [4096]u8 = undefined;
     if (builtin.target.os.tag == .windows) {
