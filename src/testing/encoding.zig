@@ -485,14 +485,15 @@ comptime {
 /// fails with the part measured, in its output and in the job's artifact of
 /// preflight's timings, to be committed and the tables written again.
 ///
-/// The record was measured from an x86_64 build, which its parts' `source`
-/// and `library` lines name: that build is held to the dll's bytes, by the
-/// `library` line's sha256, and to its conversions, each part but its
-/// `source` line (`iconv_record.withoutSource`), which says what the record
-/// was measured from. Whichever release the job's git is, one whose dll is
-/// the same holds without a new record. The arm64 build is held to its
-/// conversions (`iconv_record.conversionsOf`): relic converts as git does on
-/// either, from one set of tables.
+/// What is held is the conversions (`measuredAgainst`): relic converts as git does from
+/// one set of tables, on the x86_64 build and the arm64 one alike. The part's
+/// `source` and `library` lines say what the record was measured from: a job
+/// whose git is another release, with another dll that converts the same,
+/// holds, and says so in one line naming both. The job's git is its runner's
+/// once that is git's latest release or newer, so it moves with the runner's
+/// image; a dll held to its bytes failed on every new one (relic's nightly
+/// 50201968210: Git for Windows 2.56.1.windows.2's dll against the record's
+/// 2.56.0, every conversion the same).
 fn heldIconvAsRecorded(part: u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -518,7 +519,6 @@ fn heldIconvAsRecorded(part: u8) !void {
     const version_line = std.mem.trimEnd(u8, said.stdout, "\r\n");
     const release = if (std.mem.startsWith(u8, version_line, "git version ")) version_line["git version ".len..] else version_line;
     const source: [2][]const u8 = .{ try a.print("git-{s}", .{release}), "-" };
-    const arch = builtin.target.cpu.arch;
     const dll_bytes = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, dll }), a, .limited(64 << 20));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dll_bytes, &digest, .{});
@@ -531,24 +531,15 @@ fn heldIconvAsRecorded(part: u8) !void {
         part,
     );
     const recorded = iconv_record.partOf(@embedFile("git-for-windows-iconv.txt"), part) orelse "";
-    const whole = arch == .x86_64;
-    const held_to = if (whole) try iconv_record.withoutSource(a, recorded) else iconv_record.conversionsOf(recorded);
-    const found = if (whole) try iconv_record.withoutSource(a, measured) else iconv_record.conversionsOf(measured);
-    if (std.mem.eql(u8, found, held_to)) return;
-    // Lines counted in what is held: the part's own line is past its source line (its second),
-    // or past its three where only its conversions are held.
-    var line: usize = 1;
-    var theirs = std.mem.splitScalar(u8, held_to, '\n');
-    var ours = std.mem.splitScalar(u8, found, '\n');
-    while (true) : (line += 1) {
-        const x = theirs.next();
-        const y = ours.next();
-        if (x == null or y == null or !std.mem.eql(u8, x.?, y.?)) {
-            const in_part = if (!whole) line + 3 else if (line == 1) line else line + 1;
-            std.debug.print("Git for Windows' iconv differs from tools/git-for-windows-iconv.txt's part {d} at its line {d}: recorded \"{s}\", measured \"{s}\"\n", .{ part + 1, in_part, x orelse "(its end)", y orelse "(its end)" });
-            break;
-        }
-    }
+    const differs = switch (measuredAgainst(recorded, measured)) {
+        .same => return,
+        .other_library => {
+            std.debug.print("Git for Windows' iconv converts as tools/git-for-windows-iconv.txt's part {d} records, from another library: recorded from {s} ({s}), this job's git is {s} ({s})\n", .{ part + 1, lineOf(recorded, 2), lineOf(recorded, 3), lineOf(measured, 2), lineOf(measured, 3) });
+            return;
+        },
+        .differs => |at| at,
+    };
+    std.debug.print("Git for Windows' iconv converts otherwise than tools/git-for-windows-iconv.txt's part {d} records, at its line {d}: recorded \"{s}\", measured \"{s}\"; recorded from {s} ({s}), this job's git is {s} ({s})\n", .{ part + 1, differs.line, differs.recorded, differs.measured, lineOf(recorded, 2), lineOf(recorded, 3), lineOf(measured, 2), lineOf(measured, 3) });
     // preflight uploads its timings' directory from every job, and folds only its .ndjson files.
     const kept = build_options.repo_root ++ "/.zig-cache/preflight-timings";
     Io.Dir.cwd().createDirPath(io, kept) catch {};
@@ -556,13 +547,89 @@ fn heldIconvAsRecorded(part: u8) !void {
     Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ kept, name }), .data = measured }) catch |err| {
         std.debug.print("the part measured was not kept in {s}: {t}\n", .{ kept, err });
     };
-    if (whole) {
+    if (builtin.target.cpu.arch == .x86_64) {
         std.debug.print("The part measured, also {s} in this job's timings artifact: tools/git-for-windows-iconv.txt is the parts 1 to 6 in order; with this one in its place, write the tables again (bay dev encodings).\n", .{name});
     } else {
-        std.debug.print("The part measured, also {s} in this job's timings artifact: Git for Windows' {t} build converts otherwise than the x86_64 build the record was measured from, and relic's tables are one set for both.\n", .{ name, arch });
+        std.debug.print("The part measured, also {s} in this job's timings artifact: Git for Windows' {t} build converts otherwise than the x86_64 build the record was measured from, and relic's tables are one set for both.\n", .{ name, builtin.target.cpu.arch });
     }
     std.debug.print("----- {s} -----\n{s}----- end -----\n", .{ name, measured });
     return error.GitForWindowsIconvNotAsRecorded;
+}
+
+/// How a part measured holds to the part recorded (each one of
+/// `iconv_record.partOf`'s): what a record holds is its `format` line and its
+/// conversions, every line past its third; its `source` and `library` lines
+/// say what it was measured from.
+const Held = union(enum) {
+    same,
+    /// The conversions the same, from what another `source` or `library` names.
+    other_library,
+    /// Where the format or a conversion first differs: the part's line,
+    /// counted from 1, and that line in each ("(its end)" past one's last).
+    differs: struct { line: usize, recorded: []const u8, measured: []const u8 },
+};
+
+fn measuredAgainst(recorded: []const u8, measured: []const u8) Held {
+    if (std.mem.eql(u8, recorded, measured)) return .same;
+    if (!std.mem.eql(u8, lineOf(recorded, 1), lineOf(measured, 1))) return .{ .differs = .{ .line = 1, .recorded = lineOf(recorded, 1), .measured = lineOf(measured, 1) } };
+    var theirs = std.mem.splitScalar(u8, withoutLastNewline(iconv_record.conversionsOf(recorded)), '\n');
+    var ours = std.mem.splitScalar(u8, withoutLastNewline(iconv_record.conversionsOf(measured)), '\n');
+    var line: usize = 4;
+    while (true) : (line += 1) {
+        const x = theirs.next();
+        const y = ours.next();
+        if (x == null and y == null) return .other_library;
+        if (x == null or y == null or !std.mem.eql(u8, x.?, y.?)) return .{ .differs = .{ .line = line, .recorded = x orelse "(its end)", .measured = y orelse "(its end)" } };
+    }
+}
+
+/// `part`'s lines without the newline that ends its last, which would split
+/// into one more, empty, line.
+fn withoutLastNewline(part: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, part, "\n")) part[0 .. part.len - 1] else part;
+}
+
+/// Line `n` of `part`, counted from 1, without its newline; "" past its last.
+fn lineOf(part: []const u8, n: usize) []const u8 {
+    var lines = std.mem.splitScalar(u8, part, '\n');
+    for (1..n) |_| _ = lines.next() orelse return "";
+    return lines.next() orelse "";
+}
+
+test "a Git for Windows whose dll is another and converts the same holds to the record, and one that converts otherwise is found at its line" {
+    const recorded =
+        \\format 1
+        \\source PortableGit-2.56.0-64-bit.7z.exe eceb5e06
+        \\library ucrt64/bin/libiconv-2.dll 94ec68fb
+        \\table 0 gb18030 wide
+        \\r 1 0 7f 0
+        \\end
+        \\label GB18030 0
+        \\
+    ;
+    const other_release =
+        \\format 1
+        \\source git-2.56.1.windows.2 -
+        \\library ucrt64/bin/libiconv-2.dll 9824e9f7
+        \\table 0 gb18030 wide
+        \\r 1 0 7f 0
+        \\end
+        \\label GB18030 0
+        \\
+    ;
+    try expect.equal(Held.same, measuredAgainst(recorded, recorded));
+    try expect.equal(Held.other_library, measuredAgainst(recorded, other_release));
+    const converts_otherwise = try std.mem.replaceOwned(u8, testing.allocator, other_release, "r 1 0 7f 0", "r 1 0 7e 0");
+    defer testing.allocator.free(converts_otherwise);
+    const at = measuredAgainst(recorded, converts_otherwise).differs;
+    try expect.equal(5, at.line);
+    try expect.equalSlices(u8, "r 1 0 7f 0", at.recorded);
+    try expect.equalSlices(u8, "r 1 0 7e 0", at.measured);
+    const shorter = other_release[0 .. other_release.len - "label GB18030 0\n".len];
+    try expect.equal(7, measuredAgainst(recorded, shorter).differs.line);
+    try expect.equalSlices(u8, "(its end)", measuredAgainst(recorded, shorter).differs.measured);
+    try expect.equal(1, measuredAgainst(recorded, "format 2\n").differs.line);
+    try expect.equalSlices(u8, "source git-2.56.1.windows.2 -", lineOf(other_release, 2));
 }
 
 /// Where a Git for Windows tree keeps the iconv its git converts through,
