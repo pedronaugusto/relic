@@ -388,32 +388,87 @@ fn substitutedOn(a: std.mem.Allocator, on: Host, e: ?[]const u8, ours: []const u
     return std.mem.replaceOwned(u8, a, ours, "\xe2\x82\xac", substitute);
 }
 
-/// git format-patch's mails (`theirs`) and relic's (`ours`), mail by mail,
-/// as the host's git writes relic's (`asHostWrites`). A mail whose one
-/// character past ASCII was the substituted one is all ASCII as the host's
-/// git writes it, which then writes no MIME headers and a subject as it is,
-/// where relic's encodes the character it kept: its `From` line and what
-/// follows its headers are compared.
+/// git's format-patch mails and relic's (`ours`) in `e`, each mail as the
+/// host's git writes it. Where the host substitutes (`asHostWrites`) in a
+/// mail's Subject or body, its git converted the message, and writes no
+/// MIME headers for one that is then ASCII, where relic, as git where the
+/// conversion fails, kept the UTF-8 and labels its RFC 2047 words and
+/// Content-Type with the output encoding: the mail's first line, its
+/// decoded Subject and its body are compared. Every other mail is
+/// compared whole.
 fn expectMailsAlike(a: std.mem.Allocator, e: ?[]const u8, theirs: []const u8, ours: []const u8) !void {
-    const written = try asHostWrites(a, e, ours);
     var their_mails = std.mem.splitSequence(u8, theirs, "\nFrom ");
     var our_mails = std.mem.splitSequence(u8, ours, "\nFrom ");
-    var written_mails = std.mem.splitSequence(u8, written, "\nFrom ");
-    while (written_mails.next()) |mail| {
-        const kept = our_mails.next().?; // safe: the substitute adds no line
+    while (our_mails.next()) |mail| {
         const their_mail = their_mails.next() orelse "";
-        if (ascii(mail) and !ascii(kept)) {
-            try testing.expectEqualStrings(firstLine(their_mail), firstLine(mail));
-            try testing.expectEqualStrings(afterHeaders(their_mail), afterHeaders(mail));
-        } else try testing.expectEqualStrings(their_mail, mail);
+        const subject = try subjectOf(a, mail);
+        const written_subject = try asHostWrites(a, e, subject);
+        const written_body = try asHostWrites(a, e, afterHeaders(mail));
+        if (std.mem.eql(u8, subject, written_subject) and std.mem.eql(u8, afterHeaders(mail), written_body)) {
+            try testing.expectEqualStrings(their_mail, mail);
+            continue;
+        }
+        try testing.expectEqualStrings(firstLine(their_mail), firstLine(mail));
+        try testing.expectEqualStrings(try subjectOf(a, their_mail), written_subject);
+        try testing.expectEqualStrings(afterHeaders(their_mail), written_body);
     }
     try testing.expect(their_mails.next() == null);
 }
 
-fn ascii(bytes: []const u8) bool {
-    return for (bytes) |c| {
-        if (c >= 0x80) break false;
-    } else true;
+/// A mail's Subject, unfolded, its RFC 2047 Q words decoded (git writes no
+/// other kind), and the space between two words dropped; "" where it has
+/// none.
+fn subjectOf(a: std.mem.Allocator, mail: []const u8) ![]const u8 {
+    const headers = mail[0 .. std.mem.find(u8, mail, "\n\n") orelse mail.len];
+    const at = if (std.mem.startsWith(u8, headers, "Subject: ")) 0 else (std.mem.find(u8, headers, "\nSubject: ") orelse return "") + 1;
+    var lines = std.mem.splitScalar(u8, headers[at + "Subject: ".len ..], '\n');
+    var value: std.ArrayList(u8) = .empty;
+    try value.appendSlice(a, lines.first());
+    while (lines.next()) |line| {
+        if (line.len == 0 or (line[0] != ' ' and line[0] != '\t')) break;
+        try value.appendSlice(a, line);
+    }
+    const v = value.items;
+    var out: std.ArrayList(u8) = .empty;
+    // Where the space after an encoded word starts in `out`, dropped if
+    // another word follows it.
+    var gap: ?usize = null;
+    var i: usize = 0;
+    while (i < v.len) {
+        if (std.mem.startsWith(u8, v[i..], "=?")) word: {
+            const q = std.mem.findScalarPos(u8, v, i + 2, '?') orelse break :word;
+            if (q + 2 >= v.len or v[q + 2] != '?' or (v[q + 1] | 0x20) != 'q') break :word;
+            const end = std.mem.findPos(u8, v, q + 3, "?=") orelse break :word;
+            if (gap) |g| out.shrinkRetainingCapacity(g);
+            var j = q + 3;
+            while (j < end) : (j += 1) switch (v[j]) {
+                '_' => try out.append(a, ' '),
+                '=' => {
+                    if (end - j < 3) return error.TestUnexpectedResult;
+                    try out.append(a, try std.fmt.parseInt(u8, v[j + 1 ..][0..2], 16));
+                    j += 2;
+                },
+                else => |c| try out.append(a, c),
+            };
+            i = end + 2;
+            gap = out.items.len;
+            continue;
+        }
+        if (v[i] != ' ' and v[i] != '\t') gap = null;
+        try out.append(a, v[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+test "a mail's Subject is read unfolded, its Q words decoded and the space between two of them dropped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("[PATCH 2/4] euro \xe2\x82\xac sign", try subjectOf(a, "x Mon Sep 17 00:00:00 2001\nSubject: [PATCH 2/4] =?ISO-8859-1?q?euro=20=E2=82=AC=20sign?=\nMIME-Version: 1.0\n\nbody\n"));
+    try testing.expectEqualStrings("[PATCH] a\xc3\xa9 b c", try subjectOf(a, "Subject: [PATCH] =?UTF-8?q?a=C3=A9?=\n =?UTF-8?q?_b?= c\n\n"));
+    try testing.expectEqualStrings("[PATCH] as it is", try subjectOf(a, "From: x\nSubject: [PATCH] as it is\n\nSubject: not this\n"));
+    try testing.expectEqualStrings("", try subjectOf(a, "From: x\n\nSubject: in the body\n"));
 }
 
 fn firstLine(mail: []const u8) []const u8 {
@@ -465,6 +520,7 @@ test "each encoding is converted as the host's git log converts it where its ico
     defer arena.deinit();
     const a = arena.allocator();
     var seen: std.AutoHashMapUnmanaged(*const legacy.Legacy, void) = .empty;
+    var failed: usize = 0;
     for (legacy_tables.names) |entry| {
         const name, const l = entry;
         // A name the host's iconv does not know: the encoding is compared
@@ -473,94 +529,110 @@ test "each encoding is converted as the host's git log converts it where its ico
         if (seen.contains(l)) continue;
         if (try judgedByMeaning(try host(), name)) continue;
         try seen.put(a, l, {});
-        // Every sequence past ASCII relic reads, and the ASCII it reads
-        // otherwise, each after a space so that none composes with the one
-        // before, in a commit that names the encoding, read out in UTF-8.
-        var bytes: Writing = .{};
-        var chars: Writing = .{};
-        var b: [4]u8 = undefined;
-        for (0x21..0x100) |b0| {
-            b[0] = @intCast(b0);
-            const alone = try readOne(a, l, b[0..1], &bytes, &chars);
-            // two bytes: a lead and its trail, or a letter and the mark it
-            // composes with
-            if (alone and l.longest == 1) continue;
-            for (0x21..0x100) |b1| {
-                b[1] = @intCast(b1);
-                if (try readOne(a, l, b[0..2], &bytes, &chars) or alone) continue;
-                for (0xa1..0xff) |b2| {
-                    if (l.encoding != .euc_jp) break;
-                    b[2] = @intCast(b2);
-                    _ = try readOne(a, l, b[0..3], &bytes, &chars);
-                }
-                // GB18030's four bytes, one in 61 of them
-                for (0x81..0xff) |b2| for (0x30..0x3a) |b3| {
-                    if (l.encoding != .gb18030 or b1 > 0x39) break;
-                    if ((b0 * 7 + b1 * 3 + b2 * 5 + b3) % 61 != 0) continue;
-                    b[2] = @intCast(b2);
-                    b[3] = @intCast(b3);
-                    _ = try readOne(a, l, b[0..4], &bytes, &chars);
-                };
-            }
-        }
-        const subject = try a.print("every sequence of {s}\n\n", .{name});
-        try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, name, try a.print("{s}{s}\n", .{ subject, bytes.list.items })), null, name);
-        // Every character relic writes, one in 31 past the Basic
-        // Multilingual Plane, in a UTF-8 commit read out in the encoding.
-        var written: Writing = .{};
-        var cp: u21 = 0x21;
-        while (cp <= 0x10ffff) : (cp += 1) {
-            if (cp >= 0xd800 and cp <= 0xdfff) continue;
-            if (cp > 0xffff and cp % 31 != 0) continue;
-            var i: usize = 0;
-            var out: [4]u8 = undefined;
-            const n = legacy.encodeAt(l, &.{cp}, &i, &out) orelse continue;
-            // Where the host's iconv writes it otherwise, relic writes the
-            // standard's bytes, and the host's git is not asked.
-            if (try heldToStandardWrite(l, cp, out[0..n])) continue;
-            var utf8: [4]u8 = undefined;
-            try written.add(a, utf8[0..try std.unicode.utf8Encode(cp, &utf8)]);
-        }
-        try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, null, try a.print("{s}{s}\n", .{ subject, written.list.items })), name, name);
-        // A byte no sequence begins with, and a character none of these
-        // writes that Apple's iconv has no transliteration for (U+1F600;
-        // U+4E00 it writes as "gal." in ISO-8859-2): git keeps the message
-        // as it was. Not a byte Apple's iconv reads and glibc's does not,
-        // which relic refuses and the Mac's git converts: windows-874's
-        // 0xFF, and every byte glibc's KOI-8 lacks, which Apple's reads as
-        // KOI8-R's.
-        var refused: ?u8 = null;
-        if (!std.mem.eql(u8, name, "koi8")) for ([_]u8{ 0xff, 0x81, 0xa0, 0x80 }) |byte| {
-            if (byte == 0xff and std.mem.eql(u8, name, "windows-874")) continue;
-            var i: usize = 0;
-            var cps: [2]u21 = undefined;
-            // A byte the host's iconv reads otherwise than relic: its git
-            // converts what relic keeps.
-            if ((try hostDisputes(disputesOf(l).reads, 1, byte)) != .agrees) continue;
-            if (legacy.decodeAt(l, &.{ byte, 0x20 }, &i, &cps) == null) {
-                refused = byte;
-                break;
-            }
+        // Each encoding compared, and every one that differs named, so
+        // that one run shows a host's every difference.
+        expectEncodingAlike(a, io, &r, name, l) catch |err| {
+            std.debug.print("{s}: {t}\n", .{ name, err });
+            failed += 1;
         };
-        if (refused) |byte| try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, name, try a.print("refused {x:0>2}: {c}\n", .{ byte, byte })), null, name);
-        // U+1F600, which only GB18030 has: where the host's iconv writes
-        // it otherwise (Apple's has no GB18030 past the Basic Multilingual
-        // Plane), relic writes the standard's bytes.
-        var at: usize = 0;
-        var emoji: [4]u8 = undefined;
-        const emoji_len = legacy.encodeAt(l, &.{0x1f600}, &at, &emoji);
-        if (emoji_len) |n| if (try heldToStandardWrite(l, 0x1f600, emoji[0..n])) continue;
-        // musl's iconv writes `*` for it where relic and the other three keep
-        // the message: relic is held to its meaning, and the host's git is not asked.
-        if (emoji_len == null and (try hostDisputes(disputesOf(l).writes, 0, 0x1f600)) == .meaning) continue;
-        const unmappable = try commitOf(a, io, &r, null, "unmappable \xf0\x9f\x98\x80\n");
-        // FreeBSD's writes what its database names for it (`freebsdName`).
-        if (emoji_len == null and (try host()) == .freebsd) if (try substituteOn(.freebsd, name)) |substitute| {
-            try expectLoggedAs(a, io, &r, unmappable, name, name, .{ "\xf0\x9f\x98\x80", substitute });
-            continue;
-        };
-        try expectLoggedAlike(a, io, &r, unmappable, name, name);
     }
+    if (failed != 0) {
+        std.debug.print("{d} encodings converted otherwise than the host's git converts them\n", .{failed});
+        return error.TestExpectedEqual;
+    }
+}
+
+/// One encoding of the test above, under `name`: every sequence relic
+/// reads, every character it writes, and a byte or character it has not
+/// kept as it was.
+fn expectEncodingAlike(a: std.mem.Allocator, io: Io, r: *testgit.Repo, name: []const u8, l: *const legacy.Legacy) !void {
+    // Every sequence past ASCII relic reads, and the ASCII it reads
+    // otherwise, each after a space so that none composes with the one
+    // before, in a commit that names the encoding, read out in UTF-8.
+    var bytes: Writing = .{};
+    var chars: Writing = .{};
+    var b: [4]u8 = undefined;
+    for (0x21..0x100) |b0| {
+        b[0] = @intCast(b0);
+        const alone = try readOne(a, l, b[0..1], &bytes, &chars);
+        // two bytes: a lead and its trail, or a letter and the mark it
+        // composes with
+        if (alone and l.longest == 1) continue;
+        for (0x21..0x100) |b1| {
+            b[1] = @intCast(b1);
+            if (try readOne(a, l, b[0..2], &bytes, &chars) or alone) continue;
+            for (0xa1..0xff) |b2| {
+                if (l.encoding != .euc_jp) break;
+                b[2] = @intCast(b2);
+                _ = try readOne(a, l, b[0..3], &bytes, &chars);
+            }
+            // GB18030's four bytes, one in 61 of them
+            for (0x81..0xff) |b2| for (0x30..0x3a) |b3| {
+                if (l.encoding != .gb18030 or b1 > 0x39) break;
+                if ((b0 * 7 + b1 * 3 + b2 * 5 + b3) % 61 != 0) continue;
+                b[2] = @intCast(b2);
+                b[3] = @intCast(b3);
+                _ = try readOne(a, l, b[0..4], &bytes, &chars);
+            };
+        }
+    }
+    const subject = try a.print("every sequence of {s}\n\n", .{name});
+    try expectLoggedAlike(a, io, r, try commitOf(a, io, r, name, try a.print("{s}{s}\n", .{ subject, bytes.list.items })), null, name);
+    // Every character relic writes, one in 31 past the Basic
+    // Multilingual Plane, in a UTF-8 commit read out in the encoding.
+    var written: Writing = .{};
+    var cp: u21 = 0x21;
+    while (cp <= 0x10ffff) : (cp += 1) {
+        if (cp >= 0xd800 and cp <= 0xdfff) continue;
+        if (cp > 0xffff and cp % 31 != 0) continue;
+        var i: usize = 0;
+        var out: [4]u8 = undefined;
+        const n = legacy.encodeAt(l, &.{cp}, &i, &out) orelse continue;
+        // Where the host's iconv writes it otherwise, relic writes the
+        // standard's bytes, and the host's git is not asked.
+        if (try heldToStandardWrite(l, cp, out[0..n])) continue;
+        var utf8: [4]u8 = undefined;
+        try written.add(a, utf8[0..try std.unicode.utf8Encode(cp, &utf8)]);
+    }
+    try expectLoggedAlike(a, io, r, try commitOf(a, io, r, null, try a.print("{s}{s}\n", .{ subject, written.list.items })), name, name);
+    // A byte no sequence begins with, and a character none of these
+    // writes that Apple's iconv has no transliteration for (U+1F600;
+    // U+4E00 it writes as "gal." in ISO-8859-2): git keeps the message
+    // as it was. Not a byte Apple's iconv reads and glibc's does not,
+    // which relic refuses and the Mac's git converts: windows-874's
+    // 0xFF, and every byte glibc's KOI-8 lacks, which Apple's reads as
+    // KOI8-R's.
+    var refused: ?u8 = null;
+    if (!std.mem.eql(u8, name, "koi8")) for ([_]u8{ 0xff, 0x81, 0xa0, 0x80 }) |byte| {
+        if (byte == 0xff and std.mem.eql(u8, name, "windows-874")) continue;
+        var i: usize = 0;
+        var cps: [2]u21 = undefined;
+        // A byte the host's iconv reads otherwise than relic: its git
+        // converts what relic keeps.
+        if ((try hostDisputes(disputesOf(l).reads, 1, byte)) != .agrees) continue;
+        if (legacy.decodeAt(l, &.{ byte, 0x20 }, &i, &cps) == null) {
+            refused = byte;
+            break;
+        }
+    };
+    if (refused) |byte| try expectLoggedAlike(a, io, r, try commitOf(a, io, r, name, try a.print("refused {x:0>2}: {c}\n", .{ byte, byte })), null, name);
+    // U+1F600, which only GB18030 has: where the host's iconv writes
+    // it otherwise (Apple's has no GB18030 past the Basic Multilingual
+    // Plane), relic writes the standard's bytes.
+    var at: usize = 0;
+    var emoji: [4]u8 = undefined;
+    const emoji_len = legacy.encodeAt(l, &.{0x1f600}, &at, &emoji);
+    if (emoji_len) |n| if (try heldToStandardWrite(l, 0x1f600, emoji[0..n])) return;
+    // musl's iconv writes `*` for it where relic and the other three keep
+    // the message: relic is held to its meaning, and the host's git is not asked.
+    if (emoji_len == null and (try hostDisputes(disputesOf(l).writes, 0, 0x1f600)) == .meaning) return;
+    const unmappable = try commitOf(a, io, r, null, "unmappable \xf0\x9f\x98\x80\n");
+    // FreeBSD's writes what its database names for it (`freebsdName`).
+    if (emoji_len == null and (try host()) == .freebsd) if (try substituteOn(.freebsd, name)) |substitute| {
+        try expectLoggedAs(a, io, r, unmappable, name, name, .{ "\xf0\x9f\x98\x80", substitute });
+        return;
+    };
+    try expectLoggedAlike(a, io, r, unmappable, name, name);
 }
 
 // Git for Windows' own iconv, the job's git's libiconv-2.dll, reads and
@@ -876,6 +948,18 @@ fn elfWith(buffer: *[256]u8, interpreter: ?[]const u8) []const u8 {
     return buffer[0 .. 120 + path.len];
 }
 
+/// A sequence FreeBSD's iconv alone reads otherwise than relic, where the
+/// three iconvs of relic's meaning read it as relic does, which its git
+/// showed (nightly 50444325654). Every Big5 of FreeBSD's (Big5-ETen for
+/// big5, cn-big5 and csbig5, and Big5-HKSCS, each over its csmapper's
+/// `Big5:1984`) reads 0xA2CD as U+3039 and 0xC255 as U+5F5E, where the three
+/// read U+5344 and U+5F5D. It writes those two to the same bytes, as relic
+/// does (UCS/Big5:1984's fallbacks), so only the reads differ.
+fn freebsdReadsOtherwise(l: *const legacy.Legacy, seq: []const u8) bool {
+    if (l != &legacy_tables.big5 and l != &legacy_tables.big5_csbig5 and l != &legacy_tables.big5hkscs) return false;
+    return std.mem.eql(u8, seq, "\xa2\xcd") or std.mem.eql(u8, seq, "\xc2\x55");
+}
+
 fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
     for (legacy_disputes.all) |entry| if (entry[0] == l) return entry[1];
     return .{};
@@ -936,6 +1020,14 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try expect.equal(Host.apple, hostOf(.macos, .none));
     try expect.equal(Host.windows, hostOf(.windows, .gnu));
     try expect.equal(Host.freebsd, hostOf(.freebsd, .none));
+    // FreeBSD's own Big5 reads, in each Big5 table, and no other sequence.
+    for ([_]*const legacy.Legacy{ &legacy_tables.big5, &legacy_tables.big5_csbig5, &legacy_tables.big5hkscs }) |big5| {
+        try testing.expect(freebsdReadsOtherwise(big5, "\xa2\xcd"));
+        try testing.expect(freebsdReadsOtherwise(big5, "\xc2\x55"));
+        try testing.expect(!freebsdReadsOtherwise(big5, "\xa2\xcc"));
+        try testing.expect(!freebsdReadsOtherwise(big5, "\xa4\x40"));
+    }
+    try testing.expect(!freebsdReadsOtherwise(&legacy_tables.euc_kr, "\xa2\xcd"));
     try expect.equal(Host.other, hostOf(.openbsd, .none));
 
     // The record names musl's own: musl's iconv takes no "866", the name
@@ -976,6 +1068,9 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
 /// For a sequence the host's iconv reads otherwise than relic: that relic
 /// reads it as the standard does, and true; false for any other.
 fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21) !bool {
+    // FreeBSD's alone (`freebsdReadsOtherwise`): relic reads it as the three
+    // iconvs of its meaning do, and the host's git is not asked.
+    if ((try host()) == .freebsd and freebsdReadsOtherwise(l, seq)) return true;
     switch (try hostDisputes(disputesOf(l).reads, seq.len, std.mem.readVarInt(u32, seq, .big))) {
         .agrees => return false,
         // musl's alone: relic reads it as the three iconvs of its meaning do,
