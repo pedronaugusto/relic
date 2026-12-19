@@ -30,6 +30,14 @@
     "riscv64": 2,
     "cross": 2
   },
+  "options_seconds": {
+    "large-objects=false": 436,
+    "ref-formats=files": 433,
+    "ref-formats=reftable": 389,
+    "large-objects=true": 389,
+    "ref-formats=both": 48,
+    "suite=whole": 47
+  },
   "suite_args": {
     "ci": ["-Dref-formats=files", "-Dsuite=quick"]
   },
