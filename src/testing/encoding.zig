@@ -275,8 +275,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
                 var ours: std.ArrayList(u8) = .empty;
                 try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = format }, &ours, .{ .output_encoding = try message.logOutputEncoding(repo.configuration()) });
                 try ours.append(a, '\n');
-                if (try keptWhereMuslSubstitutes(e, ours.items)) continue;
-                testing.expectEqualStrings(theirs, ours.items) catch |err| {
+                testing.expectEqualStrings(theirs, try asHostWrites(a, e, ours.items)) catch |err| {
                     std.debug.print("git log --format={s} {s} in {?s}\n", .{ format, hex, e });
                     return err;
                 };
@@ -292,8 +291,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
             while (lines.next()) |hex| try s.add(io, repo.objectDatabase(), try hash.Oid.parse(.sha1, hex));
             var w: Io.Writer.Allocating = .init(a);
             try s.write(&w.writer);
-            if (try keptWhereMuslSubstitutes(e, w.written())) continue;
-            testing.expectEqualStrings(theirs, w.written()) catch |err| {
+            testing.expectEqualStrings(theirs, try asHostWrites(a, e, w.written())) catch |err| {
                 std.debug.print("git shortlog in {?s}\n", .{e});
                 return err;
             };
@@ -306,28 +304,124 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
         defer series.deinit();
         var w: Io.Writer.Allocating = .init(a);
         try series.writeMbox(&w.writer);
-        if (try keptWhereMuslSubstitutes(e, w.written())) continue;
-        testing.expectEqualStrings(theirs, w.written()) catch |err| {
+        expectMailsAlike(a, e, theirs, w.written()) catch |err| {
             std.debug.print("git format-patch in {?s}\n", .{e});
             return err;
         };
     }
 }
 
-/// Whether git's output is not asked for `ours`: on a musl host, a text relic
-/// kept as it was because the log encoding lacks one of its characters (the
-/// euro, in Latin-1), which musl's iconv writes as `*` where Apple's, glibc's
-/// and Git for Windows' refuse it and git keeps the text. relic is held to
-/// its meaning there (designs/relic.md §14): the euro kept, in UTF-8.
-fn keptWhereMuslSubstitutes(e: ?[]const u8, ours: []const u8) !bool {
-    return substitutedOn(try host(), e, ours);
+/// Whether the host's git is no judge of the encoding `name` at all: a name
+/// FreeBSD's iconv does not know (`freebsdName`), whose every text its git
+/// keeps as it was. relic is held to the name's meaning there, its tables,
+/// as where musl's iconv alone differs (designs/relic.md §14).
+fn judgedByMeaning(on: Host, name: []const u8) !bool {
+    return on == .freebsd and try freebsdName(name) == .unknown;
 }
 
-fn substitutedOn(on: Host, e: ?[]const u8, ours: []const u8) bool {
-    if (on != .musl) return false;
-    const name = e orelse return false;
-    if (!std.ascii.eqlIgnoreCase(name, "ISO-8859-1") and !std.ascii.eqlIgnoreCase(name, "latin1")) return false;
-    return std.mem.find(u8, ours, "\xe2\x82\xac") != null;
+/// What a host's iconv writes in place of a character the encoding `name`
+/// lacks: musl's `*` in every encoding, and FreeBSD's what its database names
+/// for the encoding (`freebsdName`), where Apple's, glibc's and Git for
+/// Windows' refuse the text and git keeps it as it was. relic keeps it
+/// (designs/relic.md §14), so a substituting host's git writes relic's text
+/// with the substitute in that character's place. Null where the host's
+/// git keeps it.
+fn substituteOn(on: Host, name: []const u8) !?[]const u8 {
+    return switch (on) {
+        .musl => "*",
+        .freebsd => switch (try freebsdName(name)) {
+            .unknown => null,
+            .invalid => |bytes| bytes,
+        },
+        .apple, .glibc, .windows, .other => null,
+    };
+}
+
+/// What FreeBSD's iconv (citrus) makes of the encoding `name`, by its
+/// databases (share/i18n/esdb): `.unknown` for a name its esdb.alias does
+/// not know, which iconv_open refuses, so git keeps every text in it; else
+/// what it writes for a character the encoding lacks
+/// (`_citrus_iconv_std_iconv_convert`): the encoding's `INVALID`, `?` in
+/// most, GETA (〓) in Shift_JIS's and EUC-JP's, and nothing in the CP
+/// family's single-byte pages, whose database names none (nightly
+/// 50412251965: CP866 dropped U+1F600, Latin-1 wrote the euro as `?`).
+const FreeBsdName = union(enum) { unknown, invalid: []const u8 };
+
+fn freebsdName(name: []const u8) !FreeBsdName {
+    // Each name, and its `INVALID` bytes; null for a name FreeBSD does not know.
+    const known = [_]struct { []const u8, ?[]const u8 }{
+        .{ "866", "" },              .{ "cp1250", "" },                      .{ "cp1251", "" },
+        .{ "cp1252", "" },           .{ "cp1253", "" },                      .{ "cp1254", "" },
+        .{ "cp1255", "" },           .{ "cp1256", "" },                      .{ "cp1257", "" },
+        .{ "cp1258", "" },           .{ "windows-874", "" },                 .{ "csshiftjis", "\x81\xac" },
+        .{ "ms932", "\x81\xac" },    .{ "cseucpkdfmtjapanese", "\xa2\xae" }, .{ "chinese", null },
+        .{ "csgb2312", null },       .{ "gb2312", "?" },                     .{ "csiso58gb231280", null },
+        .{ "gb_2312-80", null },     .{ "iso-ir-58", null },                 .{ "koi8-r", "?" },
+        .{ "cskoi8r", null },        .{ "iso88591", null },                  .{ "iso885911", null },
+        .{ "iso88599", null },       .{ "arabic", "?" },                     .{ "big5", "?" },
+        .{ "big5-hkscs", "?" },      .{ "csbig5", "?" },                     .{ "cseuckr", "?" },
+        .{ "csisolatin2", "?" },     .{ "csisolatin3", "?" },                .{ "csisolatin4", "?" },
+        .{ "csisolatin5", "?" },     .{ "csisolatin6", "?" },                .{ "csisolatincyrillic", "?" },
+        .{ "csisolatingreek", "?" }, .{ "csisolatinhebrew", "?" },           .{ "csksc56011987", "?" },
+        .{ "csmacintosh", "?" },     .{ "gb18030", "?" },                    .{ "gbk", "?" },
+        .{ "iso-8859-1", "?" },      .{ "latin1", "?" },                     .{ "iso-8859-11", "?" },
+        .{ "iso-8859-13", "?" },     .{ "iso-8859-14", "?" },                .{ "iso-8859-15", "?" },
+        .{ "iso-8859-16", "?" },     .{ "koi8", "?" },                       .{ "koi8-ru", "?" },
+        .{ "koi8-u", "?" },          .{ "tis-620", "?" },
+    };
+    for (known) |entry| if (std.ascii.eqlIgnoreCase(entry[0], name)) return if (entry[1]) |bytes| .{ .invalid = bytes } else .unknown;
+    std.debug.print("{s}: what FreeBSD's esdb names for it is not looked up here\n", .{name});
+    return error.TestUnexpectedResult;
+}
+
+/// `ours`, a text relic wrote in the encoding `e`, as the host's git writes
+/// it: the euro, the one character of the fixtures that Latin-1 lacks, as
+/// the host's substitute where its iconv writes one (`substituteOn`).
+fn asHostWrites(a: std.mem.Allocator, e: ?[]const u8, ours: []const u8) ![]const u8 {
+    return substitutedOn(a, try host(), e, ours);
+}
+
+fn substitutedOn(a: std.mem.Allocator, on: Host, e: ?[]const u8, ours: []const u8) ![]const u8 {
+    const name = e orelse return ours;
+    if (!std.ascii.eqlIgnoreCase(name, "ISO-8859-1") and !std.ascii.eqlIgnoreCase(name, "latin1")) return ours;
+    const substitute = try substituteOn(on, name) orelse return ours;
+    return std.mem.replaceOwned(u8, a, ours, "\xe2\x82\xac", substitute);
+}
+
+/// git format-patch's mails (`theirs`) and relic's (`ours`), mail by mail,
+/// as the host's git writes relic's (`asHostWrites`). A mail whose one
+/// character past ASCII was the substituted one is all ASCII as the host's
+/// git writes it, which then writes no MIME headers and a subject as it is,
+/// where relic's encodes the character it kept: its `From` line and what
+/// follows its headers are compared.
+fn expectMailsAlike(a: std.mem.Allocator, e: ?[]const u8, theirs: []const u8, ours: []const u8) !void {
+    const written = try asHostWrites(a, e, ours);
+    var their_mails = std.mem.splitSequence(u8, theirs, "\nFrom ");
+    var our_mails = std.mem.splitSequence(u8, ours, "\nFrom ");
+    var written_mails = std.mem.splitSequence(u8, written, "\nFrom ");
+    while (written_mails.next()) |mail| {
+        const kept = our_mails.next().?; // safe: the substitute adds no line
+        const their_mail = their_mails.next() orelse "";
+        if (ascii(mail) and !ascii(kept)) {
+            try testing.expectEqualStrings(firstLine(their_mail), firstLine(mail));
+            try testing.expectEqualStrings(afterHeaders(their_mail), afterHeaders(mail));
+        } else try testing.expectEqualStrings(their_mail, mail);
+    }
+    try testing.expect(their_mails.next() == null);
+}
+
+fn ascii(bytes: []const u8) bool {
+    return for (bytes) |c| {
+        if (c >= 0x80) break false;
+    } else true;
+}
+
+fn firstLine(mail: []const u8) []const u8 {
+    return mail[0 .. std.mem.findScalar(u8, mail, '\n') orelse mail.len];
+}
+
+fn afterHeaders(mail: []const u8) []const u8 {
+    return mail[(std.mem.find(u8, mail, "\n\n") orelse return "") + 2 ..];
 }
 
 /// A commit of `body` under `header_encoding` (none when null) on an empty tree.
@@ -340,6 +434,13 @@ fn commitOf(a: std.mem.Allocator, io: Io, r: *testgit.Repo, header_encoding: ?[]
 
 /// `git log -1 --format=%B` of `hex` in `out_encoding` (UTF-8 when null), and relic's.
 fn expectLoggedAlike(a: std.mem.Allocator, io: Io, r: *testgit.Repo, hex: []const u8, out_encoding: ?[]const u8, what: []const u8) !void {
+    return expectLoggedAs(a, io, r, hex, out_encoding, what, null);
+}
+
+/// `expectLoggedAlike`, with relic's text as the host's git writes it where
+/// `substituted` is given: the character relic kept (`[0]`) as the host's
+/// substitute (`[1]`).
+fn expectLoggedAs(a: std.mem.Allocator, io: Io, r: *testgit.Repo, hex: []const u8, out_encoding: ?[]const u8, what: []const u8, substituted: ?[2][]const u8) !void {
     try setLogEncoding(io, r, out_encoding);
     const theirs = try r.run(io, &.{ "log", "-1", "--format=%B", hex });
     defer r.gpa.free(theirs);
@@ -348,7 +449,8 @@ fn expectLoggedAlike(a: std.mem.Allocator, io: Io, r: *testgit.Repo, hex: []cons
     var ours: std.ArrayList(u8) = .empty;
     try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = "%B" }, &ours, .{ .output_encoding = try message.logOutputEncoding(repo.configuration()) });
     try ours.append(a, '\n');
-    testing.expectEqualStrings(theirs, ours.items) catch |err| {
+    const written = if (substituted) |pair| try std.mem.replaceOwned(u8, a, ours.items, pair[0], pair[1]) else ours.items;
+    testing.expectEqualStrings(theirs, written) catch |err| {
         std.debug.print("{s} in {?s}\n", .{ what, out_encoding });
         return err;
     };
@@ -365,7 +467,12 @@ test "each encoding is converted as the host's git log converts it where its ico
     var seen: std.AutoHashMapUnmanaged(*const legacy.Legacy, void) = .empty;
     for (legacy_tables.names) |entry| {
         const name, const l = entry;
-        if ((try seen.getOrPut(a, l)).found_existing) continue;
+        // A name the host's iconv does not know: the encoding is compared
+        // under the next of its names, or held to its meaning where it has
+        // none the host knows (`judgedByMeaning`).
+        if (seen.contains(l)) continue;
+        if (try judgedByMeaning(try host(), name)) continue;
+        try seen.put(a, l, {});
         // Every sequence past ASCII relic reads, and the ASCII it reads
         // otherwise, each after a space so that none composes with the one
         // before, in a commit that names the encoding, read out in UTF-8.
@@ -446,7 +553,13 @@ test "each encoding is converted as the host's git log converts it where its ico
         // musl's iconv writes `*` for it where relic and the other three keep
         // the message: relic is held to its meaning, and the host's git is not asked.
         if (emoji_len == null and (try hostDisputes(disputesOf(l).writes, 0, 0x1f600)) == .meaning) continue;
-        try expectLoggedAlike(a, io, &r, try commitOf(a, io, &r, null, "unmappable \xf0\x9f\x98\x80\n"), name, name);
+        const unmappable = try commitOf(a, io, &r, null, "unmappable \xf0\x9f\x98\x80\n");
+        // FreeBSD's writes what its database names for it (`freebsdName`).
+        if (emoji_len == null and (try host()) == .freebsd) if (try substituteOn(.freebsd, name)) |substitute| {
+            try expectLoggedAs(a, io, &r, unmappable, name, name, .{ "\xf0\x9f\x98\x80", substitute });
+            continue;
+        };
+        try expectLoggedAlike(a, io, &r, unmappable, name, name);
     }
 }
 
@@ -664,9 +777,11 @@ test "the held git's iconv is the libiconv-2.dll in its own prefix's bin, whiche
 /// The iconv the host's git converts through: Apple's on macOS, Git for
 /// Windows' own on Windows (its record, tools/git-for-windows-iconv.txt),
 /// and on Linux the C library's that git links (`gitLibc`): glibc's, or
-/// musl's (Alpine's git, and the held git for a musl target). Elsewhere (a
-/// BSD) it is none relic's meaning was measured against, so every disputed
-/// sequence is the standard's alone. It is the git's, not the test
+/// musl's (Alpine's git, and the held git for a musl target). FreeBSD's
+/// (citrus), named for the character it writes in place of one an encoding
+/// lacks (`substituteOn`), and any other host's are none relic's meaning was
+/// measured against, so every disputed sequence is the standard's alone
+/// there. It is the git's, not the test
 /// program's: the x86_64 musl job compares with the held glibc git, and was
 /// held to musl's readings there (tis-620, relic's release run 47158037236).
 fn host() !Host {
@@ -717,13 +832,14 @@ fn libcOf(bytes: []const u8) Host {
     return .musl;
 }
 
-const Host = enum { apple, glibc, musl, windows, other };
+const Host = enum { apple, glibc, musl, freebsd, windows, other };
 
 fn hostOf(os: std.Target.Os.Tag, abi: std.Target.Abi) Host {
     return switch (os) {
         .macos => .apple,
         .linux => if (abi.isGnu()) .glibc else if (abi.isMusl()) .musl else .other,
         .windows => .windows,
+        .freebsd => .freebsd,
         else => .other,
     };
 }
@@ -783,9 +899,10 @@ fn verdictOn(on: Host, ranges: []const legacy_disputes.Range, len: usize, key: u
             .glibc => r.glibc,
             .musl => r.musl,
             .windows => r.windows,
-            // A BSD's iconv, unmeasured, is taken to differ wherever the
-            // three do, and to agree where only musl's differs.
-            .other => three,
+            // A BSD's iconv, FreeBSD's among them, unmeasured, is taken to
+            // differ wherever the three do, and to agree where only musl's
+            // differs.
+            .freebsd, .other => three,
         };
         if (!differs) return .agrees;
         return if (three) .standard else .meaning;
@@ -801,10 +918,11 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     };
     try expect.equal(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x80));
     try expect.equal(Verdict.meaning, verdictOn(.musl, &ranges, 1, 0x8f));
-    for ([_]Host{ .apple, .glibc, .windows, .other }) |on| try expect.equal(Verdict.agrees, verdictOn(on, &ranges, 1, 0x85));
+    for ([_]Host{ .apple, .glibc, .freebsd, .windows, .other }) |on| try expect.equal(Verdict.agrees, verdictOn(on, &ranges, 1, 0x85));
     try expect.equal(Verdict.standard, verdictOn(.musl, &ranges, 1, 0x90));
     try expect.equal(Verdict.standard, verdictOn(.apple, &ranges, 1, 0x90));
     try expect.equal(Verdict.standard, verdictOn(.other, &ranges, 1, 0x90));
+    try expect.equal(Verdict.standard, verdictOn(.freebsd, &ranges, 1, 0x90));
     try expect.equal(Verdict.agrees, verdictOn(.glibc, &ranges, 1, 0x90));
     try expect.equal(Verdict.agrees, verdictOn(.musl, &ranges, 1, 0x91));
     try expect.equal(Verdict.standard, verdictOn(.glibc, &ranges, 1, 0x91));
@@ -817,7 +935,8 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try expect.equal(Host.glibc, hostOf(.linux, .gnu));
     try expect.equal(Host.apple, hostOf(.macos, .none));
     try expect.equal(Host.windows, hostOf(.windows, .gnu));
-    try expect.equal(Host.other, hostOf(.freebsd, .none));
+    try expect.equal(Host.freebsd, hostOf(.freebsd, .none));
+    try expect.equal(Host.other, hostOf(.openbsd, .none));
 
     // The record names musl's own: musl's iconv takes no "866", the name
     // relic's IBM866 is first listed under, so a musl git keeps every byte
@@ -827,14 +946,31 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try expect.equal(Verdict.agrees, verdictOn(.apple, ibm866.reads, 1, 0x80));
     try expect.equal(Verdict.meaning, verdictOn(.musl, ibm866.writes, 0, 0x410));
 
-    // musl's iconv writes a euro Latin-1 lacks as `*`, where the three
-    // refuse it and git keeps the text: relic is held to keeping it.
-    try testing.expect(substitutedOn(.musl, "ISO-8859-1", "price \xe2\x82\xac"));
-    try testing.expect(substitutedOn(.musl, "latin1", "\xe2\x82\xac"));
-    try testing.expect(!substitutedOn(.glibc, "ISO-8859-1", "\xe2\x82\xac"));
-    try testing.expect(!substitutedOn(.musl, "ISO-8859-1", "price"));
-    try testing.expect(!substitutedOn(.musl, "ISO-8859-15", "\xe2\x82\xac"));
-    try testing.expect(!substitutedOn(.musl, null, "\xe2\x82\xac"));
+    // musl's iconv writes a euro Latin-1 lacks as `*`, FreeBSD's as `?`, where
+    // the three refuse it and git keeps the text, as relic does.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("price *", try substitutedOn(a, .musl, "ISO-8859-1", "price \xe2\x82\xac"));
+    try testing.expectEqualStrings("?", try substitutedOn(a, .freebsd, "latin1", "\xe2\x82\xac"));
+    for ([_]Host{ .apple, .glibc, .windows, .other }) |on| try testing.expectEqualStrings("\xe2\x82\xac", try substitutedOn(a, on, "ISO-8859-1", "\xe2\x82\xac"));
+    try testing.expectEqualStrings("\xe2\x82\xac", try substitutedOn(a, .musl, "ISO-8859-15", "\xe2\x82\xac"));
+    try testing.expectEqualStrings("\xe2\x82\xac", try substitutedOn(a, .freebsd, null, "\xe2\x82\xac"));
+    // FreeBSD's by the encoding's database: nothing in a CP page, GETA in
+    // Shift_JIS, and none for a name it does not know.
+    try testing.expectEqualStrings("", (try substituteOn(.freebsd, "866")).?);
+    try testing.expectEqualStrings("\x81\xac", (try substituteOn(.freebsd, "csShiftJIS")).?);
+    try testing.expectEqualStrings("?", (try substituteOn(.freebsd, "koi8-u")).?);
+    try testing.expectEqualStrings("\xa2\xae", (try substituteOn(.freebsd, "cseucpkdfmtjapanese")).?);
+    // A name FreeBSD's iconv does not know: its git keeps the text and is no
+    // judge; relic is held to the name's meaning. Elsewhere the host judges.
+    try testing.expect(try substituteOn(.freebsd, "iso88591") == null);
+    try testing.expect(try judgedByMeaning(.freebsd, "iso88591"));
+    try testing.expect(try judgedByMeaning(.freebsd, "chinese"));
+    try testing.expect(!try judgedByMeaning(.freebsd, "866"));
+    for ([_]Host{ .apple, .glibc, .musl, .windows, .other }) |on| try testing.expect(!try judgedByMeaning(on, "iso88591"));
+    try testing.expectEqualStrings("*", (try substituteOn(.musl, "cp1252")).?);
+    try testing.expect(try substituteOn(.glibc, "cp1252") == null);
 }
 
 /// For a sequence the host's iconv reads otherwise than relic: that relic
@@ -930,13 +1066,20 @@ test "a picked commit and a new one are in i18n.commitEncoding, as git's are" {
             var outcome = try sequencer.pick(gpa, io, &repo, commits.items, .{ .who = history.who });
             defer outcome.deinit();
         }
-        const theirs = try pair.git.run(io, &.{ "log", "--format=%H%n%B", "main" });
+        // The commit holding the euro, which Latin-1 lacks: a git whose iconv
+        // substitutes (`substituteOn`) picks it with the substitute in its
+        // place, where the other three keep it in UTF-8, as relic does. The
+        // picks then differ by that byte, and so does every hash from it on:
+        // there their messages are compared, as the host's git writes relic's.
+        const substitutes = if (e) |name| try substituteOn(try host(), name) != null else false;
+        const format = if (substitutes) "--format=%B" else "--format=%H%n%B";
+        const theirs = try pair.git.run(io, &.{ "log", format, "main" });
         defer gpa.free(theirs);
-        const ours = try pair.ours.run(io, &.{ "log", "--format=%H%n%B", "main" });
+        const ours = try pair.ours.run(io, &.{ "log", format, "main" });
         defer gpa.free(ours);
-        // The commit holding the euro, which Latin-1 lacks: musl's git picks it
-        // with `*` in its place, the other three keep it in UTF-8, as relic does.
-        if (e != null and try keptWhereMuslSubstitutes(e, ours)) {} else testing.expectEqualStrings(theirs, ours) catch |err| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        testing.expectEqualStrings(theirs, try asHostWrites(arena.allocator(), e, ours)) catch |err| {
             std.debug.print("cherry-pick under i18n.commitEncoding={?s}\n", .{e});
             return err;
         };
