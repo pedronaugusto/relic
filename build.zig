@@ -361,9 +361,14 @@ pub fn dev(b: *std.Build, tools: type) void {
     // The parts run one after another, each with the machine to itself, as the one binary has.
     var last_tests: ?*std.Build.Step = null;
     const suite_compiles = b.allocator.alloc(*std.Build.Step.Compile, filters.len) catch @panic("out of memory");
-    for (filters, suite_compiles, 0..) |held, *compile, part| {
+    // The tests ThreadSanitizer runs (`Config.hardened.tsan_step`): those of the files
+    // src/concurrent_tests.zig names, where relic's code runs work at once, one binary after the
+    // suite's parts, which the suite holds and `test` does not run again.
+    const concurrent_step = b.step("test-concurrent", "Run the tests of the code that starts tasks, groups or threads (bay dev hardened-tsan's)");
+    for (0..filters.len + 1) |part| {
+        const concurrent = part == filters.len;
         const test_module = p.createModule(.{
-            .root_source_file = p.path(switch (suite) {
+            .root_source_file = p.path(if (concurrent) "src/concurrent_tests.zig" else switch (suite) {
                 .whole => "src/tests.zig",
                 .quick => "src/quick_tests.zig",
             }),
@@ -386,11 +391,10 @@ pub fn dev(b: *std.Build, tools: type) void {
         test_module.addOptions("build_options", build_options);
 
         const tests = b.addTest(.{
-            .name = if (filters.len == 1) "relic-tests" else b.fmt("relic-tests-{d}", .{part + 1}),
+            .name = if (concurrent) "relic-concurrent-tests" else if (filters.len == 1) "relic-tests" else b.fmt("relic-tests-{d}", .{part + 1}),
             .root_module = test_module,
-            .filters = held,
+            .filters = if (!concurrent) filters[part] else if (asked.len > 0) asked else concurrentFilters(b, p),
         });
-        compile.* = tests;
 
         const run_tests = b.addRunArtifact(tests);
         // The programs the build makes for the suite, which the tests find by
@@ -421,10 +425,15 @@ pub fn dev(b: *std.Build, tools: type) void {
         // path would be written absolute, the compiling machine's.
         run_tests.addArg("--preflight-env=RELIC_CHECKOUT=.");
         run_tests.step.dependOn(&ask_git.step);
+        check_step.dependOn(&tests.step);
+        if (concurrent) {
+            concurrent_step.dependOn(&run_tests.step);
+            continue;
+        }
+        suite_compiles[part] = tests;
         if (last_tests) |before| run_tests.step.dependOn(before);
         last_tests = &run_tests.step;
         test_step.dependOn(&run_tests.step);
-        check_step.dependOn(&tests.step);
     }
 
     // relic_net's contract, its root's test: the relic tests import nothing
@@ -552,8 +561,10 @@ pub fn dev(b: *std.Build, tools: type) void {
         // the same repository from two processes and two tasks at once.
         // Whether that is free of races is a claim a race detector can check
         // and a reader cannot: preflight's ThreadSanitizer build of the
-        // tests, `bay dev hardened-tsan`, each test's bound scaled for it.
-        .hardened = .{},
+        // tests of the code that starts tasks, groups or threads
+        // (`test-concurrent`, src/concurrent_tests.zig), `bay dev
+        // hardened-tsan`, each test's bound scaled for it.
+        .hardened = .{ .tsan_step = "test-concurrent" },
         // The comparisons with git run on the riscv64 machine too, with
         // preflight's held git (ci/workflow.json `git`), already on the
         // machine; Alpine's ssh-keygen and gpg are the signing tests',
@@ -710,6 +721,33 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: en
 /// one's part. The parts are dealt by the files' sizes, the largest first to the lightest. src/
 /// is read, not listed here as the examples are: the parts together are the whole suite whatever
 /// it holds, and a file added or renamed configures the build again.
+/// A filter for each file src/concurrent_tests.zig names (`_ = @import("transport/fetch.zig")` is
+/// `transport.fetch.test.`), so its binary holds those files' tests whole and none of a file they
+/// reach: Zig takes the tests of every file a root reaches, which put twice the named files' time
+/// under ThreadSanitizer (commit/notes.zig alone 162 s). The whole suite's test holds the names to
+/// what no other file's tests answer (`tests.zig`).
+fn concurrentFilters(b: *std.Build, p: *std.Build) []const []const u8 {
+    const io = b.graph.io;
+    const a = b.allocator;
+    const root = p.path("src/concurrent_tests.zig");
+    b.dependOnFileContents(root);
+    const path = p.root.join(a, "src/concurrent_tests.zig") catch @panic("out of memory");
+    const source = path.root_dir.handle.readFileAlloc(io, path.sub_path, a, .limited(1024 * 1024)) catch |err| std.debug.panic("src/concurrent_tests.zig: {t}", .{err});
+    var filters: std.ArrayList([]const u8) = .empty;
+    const opening = "_ = @import(\"";
+    var rest = source;
+    while (std.mem.find(u8, rest, opening)) |at| {
+        rest = rest[at + opening.len ..];
+        const file = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse @panic("src/concurrent_tests.zig: an import without its end")];
+        const stem = std.mem.cutSuffix(u8, file, ".zig") orelse std.debug.panic("src/concurrent_tests.zig: {s} is no .zig file", .{file});
+        const dotted = a.dupe(u8, stem) catch @panic("out of memory");
+        std.mem.replaceScalar(u8, dotted, '/', '.');
+        filters.append(a, b.fmt("{s}.test.", .{dotted})) catch @panic("out of memory");
+    }
+    if (filters.items.len == 0) @panic("src/concurrent_tests.zig names no file");
+    return filters.items;
+}
+
 fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const u8 {
     const File = struct {
         name: []const u8,
