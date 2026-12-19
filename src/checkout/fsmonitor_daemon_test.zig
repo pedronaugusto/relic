@@ -330,7 +330,7 @@ fn ourStatus(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
 }
 
 /// How long the control in `missed` waits for git's daemon to record its
-/// sentinel.
+/// sentinel, and `delivering` for it to be heard from.
 const control_ms = 10_000;
 
 /// A change git's daemon left out of its answer. git's daemon on macOS
@@ -357,15 +357,20 @@ fn missed(gpa: Allocator, io: Io, r: *testgit.Repo) error{FsEventsBackedUp}!void
 /// milliseconds, or nothing within `control_ms`.
 const Control = union(enum) { recorded: i64, silent };
 
-/// The sentinel written, then git's daemon asked from the index's token
-/// until it names the sentinel and vouches for `a`, which no one changed:
-/// an answer from what it heard, not the trivial one it gives when it has
-/// not heard its own cookie file.
+/// The sentinel written, then `heard` for it.
 fn control(gpa: Allocator, io: Io, r: *testgit.Repo) !Control {
-    var env = try testgit.programEnviron(gpa);
-    defer env.deinit();
     const start = Io.Clock.awake.now(io);
     try r.writeFile(io, "control", "written\n");
+    return heard(gpa, io, r, "control", start);
+}
+
+/// git's daemon asked from the index's token, the answer not kept, until it
+/// names `path` and vouches for `a`, which no one changed: an answer from
+/// what it heard, not the trivial one it gives when it has not heard its
+/// own cookie file; `.silent` when none does within `control_ms` of `start`.
+fn heard(gpa: Allocator, io: Io, r: *testgit.Repo, path: []const u8, start: Io.Timestamp) !Control {
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
     while (start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < control_ms) {
         var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
         defer repo.deinit(io);
@@ -376,11 +381,38 @@ fn control(gpa: Allocator, io: Io, r: *testgit.Repo) !Control {
         const source = (try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &env })).?;
         const index = &locked_index.index;
         try fsmonitor.refresh(gpa, io, repo.workDirectory().?, index, source);
-        if (!index.find("control").?.fsmonitor_valid and index.find("a").?.fsmonitor_valid)
+        if (!index.find(path).?.fsmonitor_valid and index.find("a").?.fsmonitor_valid)
             return .{ .recorded = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() };
         try io.sleep(.fromMilliseconds(100), .awake);
     }
     return .silent;
+}
+
+/// Whether git's daemon is heard from within `control_ms`: this package's
+/// status run, its answer kept with the index, then the daemon asked from
+/// that index's token until an answer leaves `a`, which no one changed,
+/// vouched for. git's daemon gives its trivial answer, every path, while it
+/// has not seen its own cookie file for the query (`with_lock__wait_for_cookie`
+/// in builtin/fsmonitor--daemon.c), so such an answer is one from FSEvents.
+fn delivering(gpa: Allocator, io: Io, r: *testgit.Repo) !bool {
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
+    const start = Io.Clock.awake.now(io);
+    while (start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < control_ms) {
+        gpa.free(try ourStatus(gpa, io, r));
+        var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        var locked_index = try repo.lockIndex(io);
+        defer locked_index.deinit(io);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const source = (try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &env })).?;
+        const index = &locked_index.index;
+        if (!index.find("a").?.fsmonitor_valid) continue;
+        try fsmonitor.refresh(gpa, io, repo.workDirectory().?, index, source);
+        if (index.find("a").?.fsmonitor_valid) return true;
+    }
+    return false;
 }
 
 fn code(change: worktree.Change) u8 {
@@ -560,9 +592,33 @@ test "git's own daemon, where git has one, answers this package as it answers gi
     defer gpa.free(token);
     try std.testing.expect(std.mem.startsWith(u8, token, "builtin:") and !std.mem.eql(u8, token, "builtin:fake"));
 
+    // git's `fsmonitor--daemon start` returns once its IPC answers, not
+    // once FSEvents delivers to it: a change made before that is never
+    // heard (its first cookie unseen, then d/b's write lost; a gate of
+    // 30c95bdc). The daemon answers trivially, every path in doubt, until
+    // it has seen its own cookie file, made for the query; an answer that
+    // vouches for what no one changed proves it delivers before the change.
+    if (!try delivering(gpa, io, &r)) {
+        std.debug.print("the system's FSEvents delivered nothing for {d} s (fseventsd backed up): git's daemon saw no cookie of its own before the change\n", .{control_ms / 1000});
+        return error.FsEventsBackedUp;
+    }
+
     // A change the daemon sees, by this package and then by git reading
-    // this package's index.
+    // this package's index. On a loaded Mac FSEvents can hand the daemon a
+    // change after the cookie of a query made after it, and the daemon then
+    // answers without it (in a run of this test beside a gate, the cookie
+    // of the query after d/b's write reached it 3 ms before the write did):
+    // the daemon is asked until it names the change, the answer not kept,
+    // before either status asks it.
+    const changed = Io.Clock.awake.now(io);
     try r.writeFile(io, "d/b", "b changed\n");
+    switch (try heard(gpa, io, &r, "d/b", changed)) {
+        .recorded => {},
+        .silent => {
+            std.debug.print("the system's FSEvents delivered nothing for {d} s (fseventsd backed up): git's daemon did not name the change\n", .{control_ms / 1000});
+            return error.FsEventsBackedUp;
+        },
+    }
     // The daemon answers a query once it has seen its own cookie file,
     // made for that query: every change before it is seen by then.
     const report = try ourStatus(gpa, io, &r);
