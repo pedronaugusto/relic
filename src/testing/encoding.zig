@@ -955,9 +955,30 @@ fn elfWith(buffer: *[256]u8, interpreter: ?[]const u8) []const u8 {
 /// `Big5:1984`) reads 0xA2CD as U+3039 and 0xC255 as U+5F5E, where the three
 /// read U+5344 and U+5F5D. It writes those two to the same bytes, as relic
 /// does (UCS/Big5:1984's fallbacks), so only the reads differ.
+///
+/// Big5-HKSCS FreeBSD reads otherwise throughout (nightly 50457591628, some
+/// 1850 of its characters), so none of its reads is asked of the host's git:
+/// its csmapper's HKSCS%UCS@SIP.src keeps 16-bit units, so a character past
+/// the Basic Multilingual Plane is read with its plane dropped (0x8745 as
+/// U+7267 for U+27267); with it, reads in the Private Use Area where the
+/// standard has assigned characters (0xF2A0 on), and Kangxi radicals and
+/// compatibility forms for the ideographs and marks the standard reads.
 fn freebsdReadsOtherwise(l: *const legacy.Legacy, seq: []const u8) bool {
-    if (l != &legacy_tables.big5 and l != &legacy_tables.big5_csbig5 and l != &legacy_tables.big5hkscs) return false;
+    if (l == &legacy_tables.big5hkscs) return true;
+    if (l != &legacy_tables.big5 and l != &legacy_tables.big5_csbig5) return false;
     return std.mem.eql(u8, seq, "\xa2\xcd") or std.mem.eql(u8, seq, "\xc2\x55");
+}
+
+/// An encoding FreeBSD's iconv writes otherwise than relic throughout, where
+/// the three iconvs of relic's meaning write as relic does: none of its
+/// characters is asked of the host's git, and its reads still are. FreeBSD's
+/// GBK (esdb GB/GBK.src: GBK2K over the charsets GB2312:GBK, then GBK) writes
+/// U+2015 through UCS%GB2312's fallback to U+2014's A1AA and the euro sign as
+/// GB2312EXT's A2E3 (nightly 50457591628, where the standard writes A844 and
+/// 80), and every character UCS%GBKEXT maps through the EUC G1 charset first,
+/// whose index takes 0x8080 (citrus_gbk2k.c): U+2E81 as FED0, not FE50.
+fn freebsdWritesOtherwise(l: *const legacy.Legacy) bool {
+    return l == &legacy_tables.gbk_gbk;
 }
 
 fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
@@ -1020,14 +1041,22 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try expect.equal(Host.apple, hostOf(.macos, .none));
     try expect.equal(Host.windows, hostOf(.windows, .gnu));
     try expect.equal(Host.freebsd, hostOf(.freebsd, .none));
-    // FreeBSD's own Big5 reads, in each Big5 table, and no other sequence.
-    for ([_]*const legacy.Legacy{ &legacy_tables.big5, &legacy_tables.big5_csbig5, &legacy_tables.big5hkscs }) |big5| {
+    // FreeBSD's own Big5 reads, in each Big5-ETen table, and no other
+    // sequence; Big5-HKSCS's every one; GBK's every write, and no other
+    // encoding's.
+    for ([_]*const legacy.Legacy{ &legacy_tables.big5, &legacy_tables.big5_csbig5 }) |big5| {
         try testing.expect(freebsdReadsOtherwise(big5, "\xa2\xcd"));
         try testing.expect(freebsdReadsOtherwise(big5, "\xc2\x55"));
         try testing.expect(!freebsdReadsOtherwise(big5, "\xa2\xcc"));
         try testing.expect(!freebsdReadsOtherwise(big5, "\xa4\x40"));
     }
+    try testing.expect(freebsdReadsOtherwise(&legacy_tables.big5hkscs, "\xa2\xcd"));
+    try testing.expect(freebsdReadsOtherwise(&legacy_tables.big5hkscs, "\x87\x45"));
     try testing.expect(!freebsdReadsOtherwise(&legacy_tables.euc_kr, "\xa2\xcd"));
+    try testing.expect(!freebsdReadsOtherwise(&legacy_tables.gbk_gbk, "\xa1\xaa"));
+    try testing.expect(freebsdWritesOtherwise(&legacy_tables.gbk_gbk));
+    try testing.expect(!freebsdWritesOtherwise(&legacy_tables.big5hkscs));
+    try testing.expect(!freebsdWritesOtherwise(&legacy_tables.gb18030));
     try expect.equal(Host.other, hostOf(.openbsd, .none));
 
     // The record names musl's own: musl's iconv takes no "866", the name
@@ -1092,6 +1121,9 @@ fn heldToStandardRead(l: *const legacy.Legacy, seq: []const u8, cps: []const u21
 /// For a character the host's iconv writes otherwise than relic: that relic
 /// writes the standard's bytes, and true; false for any other.
 fn heldToStandardWrite(l: *const legacy.Legacy, cp: u21, bytes: []const u8) !bool {
+    // FreeBSD's alone (`freebsdWritesOtherwise`): relic writes it as the
+    // three iconvs of its meaning do, and the host's git is not asked.
+    if ((try host()) == .freebsd and freebsdWritesOtherwise(l)) return true;
     switch (try hostDisputes(disputesOf(l).writes, 0, cp)) {
         .agrees => return false,
         .meaning => return true,
