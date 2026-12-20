@@ -369,6 +369,13 @@ pub fn formatItem(w: *std.Io.Writer, item: Item, options: FormatOptions, names: 
     if (item.arg.len != 0) {
         try w.writeByte(' ');
         try w.writeAll(item.arg);
+    } else if (item.commit == null and item.command != .noop and item.command != .@"break") {
+        // An argument read as empty after its blank (`exec `, `reset `, a
+        // `merge ` with no commit) keeps the blank, which `parse` requires
+        // after such a command as git's `parse_insn_line` does. git 2.56.1's
+        // `todo_list_to_strbuf` drops it, writing a sheet it then reads as
+        // "missing arguments"; with the blank git reads the same item back.
+        try w.writeByte(' ');
     }
     try w.writeByte('\n');
 }
@@ -539,8 +546,34 @@ test "a bad line is refused with its number and why" {
     ok.deinit();
 }
 
+test "an instruction with an empty argument after its blank writes back with the blank, and reads back the same" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { sheet: []const u8, written: []const u8 }{
+        .{ .sheet = "x\t\n", .written = "exec \n" },
+        .{ .sheet = "reset \n", .written = "reset \n" },
+        .{ .sheet = "merge \r\n", .written = "merge \n" },
+        .{ .sheet = "noop\nbreak\n", .written = "noop\nbreak\n" },
+    };
+    for (cases) |case| {
+        var list = try parse(gpa, case.sheet, TestResolver{}, .{});
+        defer list.deinit();
+        const written = try toBytes(gpa, list.items.items, .{}, full_names);
+        defer gpa.free(written);
+        try std.testing.expectEqualStrings(case.written, written);
+        var again = try parse(gpa, written, TestResolver{}, .{});
+        defer again.deinit();
+        try expect.equal(list.items.items.len, again.items.items.len);
+        for (list.items.items, again.items.items) |a, b| {
+            try expect.equal(a.command, b.command);
+            try std.testing.expectEqualStrings(a.arg, b.arg);
+        }
+    }
+}
+
 test "fuzz: any bytes are a sheet or a named error, and a sheet writes back to one that reads the same" {
-    try shakedown.check(std.testing.allocator, {}, fuzzTodo, .{});
+    // relic 0.30.0's nightly fuzz job: `x` and a tab, an `exec` with an
+    // empty command, written back as `exec` alone.
+    try shakedown.check(std.testing.allocator, {}, fuzzTodo, .{ .regressions = &.{"2:74:9"} });
 }
 
 fn fuzzTodo(_: void, case: *shakedown.Case) anyerror!void {

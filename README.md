@@ -870,6 +870,7 @@ reread the affected refs before retrying.
 - **A root process is root.** git takes a repository owned by the user `sudo` ran it for (`SUDO_UID`) as the current user's; this package reads no environment, so `OpenOptions.ownership` is where a caller says otherwise.
 - **git's fsmonitor daemon is asked, never started.** With `core.fsmonitor=true` and no daemon listening, every file is looked at and the index keeps `builtin:fake`, where git starts `git fsmonitor--daemon` first. A daemon git keeps outside the git directory, for a repository on a network volume with `fsmonitor.allowRemote`, is not found, and such a repository is looked at in full.
 - **fast-import does not check signatures, and fast-export does not anonymize.** git's `--signed-commits=*-if-invalid`, `rewrite-submodules-*` and `export-pack-edges` are refused by name; fast-export takes no path limit and no `--reencode=yes`.
+- **A rebase sheet's instruction with an empty argument keeps its blank** (`exec `, `reset `, a `merge ` with no commit) when relic writes the sheet back, where git 2.56 writes the command alone, which it then refuses as missing its argument; git reads relic's line as the same instruction.
 - **No `-s subtree` strategy name.** The `-X subtree` forms are read.
 
 ## Platforms
