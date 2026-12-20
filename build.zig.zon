@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink#a104443503e419aa505571bb53dc47abd2508395",
-            .hash = "uplink-0.10.3-0eVSJgVDHwCCWjbM0m1Q4cUG6xZnWewPRyOyud7JQjrx",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.11.0#16feda57e0a54c621788a3cfcd28a4e5df3340a5",
+            .hash = "uplink-0.11.0-0eVSJmk1HwDCA4UQrmqK14f0PH4Bop4uhI4yIuqa6jc3",
             .lazy = true,
         },
 
@@ -39,8 +39,8 @@
         },
 
         .cloak = .{
-            .url = "git+https://github.com/pedronaugusto/cloak#93a134af37649d9d703870f7d58fc0cb3ddad76a",
-            .hash = "cloak-0.24.0-9onwcQ4PgAASpxvC6o_MbfepJbcML7kO5yI_6teDUsQl",
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.25.0#d04ef420ff0208ab64782a0f86ed0c9fbcccb5f9",
+            .hash = "cloak-0.25.0-9onwcQjbfwBQzP2LoWy8zrSQhtvU2hwYlW-GxZ-nyFiY",
             .lazy = true,
         },
 
