@@ -674,6 +674,52 @@ test "credential-cache's daemon lets a credential go when its time is up, and en
     try expect.equal(null, try ask(gpa, socket, .get, 0, held));
 }
 
+test "a daemon that answers and closes before the client has sent all it had is read for its answer, and the client sends nothing past a request's end" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testremote.absolutePath(gpa, io, tmp.dir);
+    defer gpa.free(root);
+    const socket = try gpa.print("{s}/relic/socket", .{root});
+    defer gpa.free(socket);
+    var daemons: cache_daemon.InProcess = .init(gpa, io);
+    defer daemons.deinit();
+    try daemons.starter().start(io, socket);
+    var stored = (try cache.request(gpa, io, socket, .{
+        .action = .store,
+        .input = "protocol=https\nhost=example.com\nusername=ada\npassword=one\n\n",
+    })) orelse return error.TestDaemonNotListening;
+    stored.deinit(gpa);
+
+    // The daemon stops reading at the blank line and answers, then closes
+    // with the rest unread: more than a socket holds on its way, so the
+    // client is still sending when the daemon closes (relic 0.30.0's
+    // release run, where one blank line too many met a daemon gone on
+    // Linux).
+    const held = "protocol=https\nhost=example.com\n\n";
+    const input = try gpa.alloc(u8, held.len + (768 << 10));
+    defer gpa.free(input);
+    @memcpy(input[0..held.len], held);
+    @memset(input[held.len..], 'x');
+    var said = (try cache.request(gpa, io, socket, .{ .action = .get, .input = input })) orelse return error.TestDaemonNotListening;
+    defer said.deinit(gpa);
+    try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=one\n", said.expose());
+
+    // A request that ends itself already gets nothing more, and one that
+    // does not gets its end; the daemon, answering, read all of each.
+    for ([_][]const u8{ held, "protocol=https\nhost=example.com\n", "protocol=https\nhost=example.com" }) |text| {
+        var again = (try cache.request(gpa, io, socket, .{ .action = .get, .input = text })) orelse return error.TestDaemonNotListening;
+        defer again.deinit(gpa);
+        try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=one\n", again.expose());
+    }
+    try testing.expect(cache.requestEnded("action=get\ntimeout=0\n" ++ held));
+    var exited = (try cache.request(gpa, io, socket, .{ .action = .exit, .input = "" })) orelse return error.TestDaemonNotListening;
+    exited.deinit(gpa);
+    // Gone, it is no daemon: git's `do_cache` passes over it.
+    try expect.equal(null, try cache.request(gpa, io, socket, .{ .action = .get, .input = held }));
+}
+
 test "the cache helper runs in process against git's daemon and relic's, and a store with no daemon starts the caller's, else git's as git does" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -758,7 +804,7 @@ test "a cache request relic writes is answered by git's daemon and relic's while
         defer stream.deinit(io);
         // No shutdown: a daemon that waited for the end of the stream
         // would wait for good, and this read with it.
-        try cache.writeRequest(io, stream.borrow().*, .{ .action = .get, .input = "protocol=https\nhost=example.com\nusername=ada\n" });
+        try testing.expectEqual(cache.Sent.whole, try cache.writeRequest(io, stream.borrow().*, .{ .action = .get, .input = "protocol=https\nhost=example.com\nusername=ada\n" }));
         var buffer: [256]u8 = undefined;
         var r = wire_input.socket(stream.borrow().*, io, &buffer);
         const answer = try r.interface.allocRemaining(gpa, .limited(4096));

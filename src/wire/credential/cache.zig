@@ -95,13 +95,59 @@ pub const Request = struct {
     input: []const u8,
 };
 
-/// `req` written to a daemon on `stream`, ending itself: the blank line
-/// that ends a credential, which the daemon's `credential_read` stops at.
-/// git's client sends none and ends its request by its shutdown alone; a
-/// daemon that never saw that end read on as this read its answer, the two
-/// waiting on each other (a hardened-tsan gate of 9c2ce886 on macOS, git
-/// 2.56.1's daemon).
-pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!void {
+/// Whether `text` holds all of a request git's daemon reads: its
+/// `read_request` stops at a first line that is no `action=` and a second
+/// that is no `timeout=`, and its `credential_read` at a blank line or one
+/// with no `=`. A line counts once its newline has come.
+pub fn requestEnded(text: []const u8) bool {
+    return endedFrom(text, 0);
+}
+
+/// `requestEnded` for `text` that starts at the request's line `first`.
+fn endedFrom(text: []const u8, first: usize) bool {
+    var rest = text;
+    var index: usize = first;
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| : (index += 1) {
+        const line = rest[0..nl];
+        rest = rest[nl + 1 ..];
+        switch (index) {
+            0 => if (!std.mem.startsWith(u8, line, "action=")) return true,
+            1 => if (!std.mem.startsWith(u8, line, "timeout=")) return true,
+            else => {
+                const trimmed = std.mem.trimEnd(u8, line, "\r");
+                if (trimmed.len == 0 or std.mem.findScalar(u8, trimmed, '=') == null) return true;
+            },
+        }
+    }
+    return false;
+}
+
+/// How a request went to the daemon (`writeRequest`).
+pub const Sent = enum {
+    /// All of it.
+    whole,
+    /// The daemon closed before all of it went: it read what it would of
+    /// it, as git's stops reading at the end of a credential, and its
+    /// answer, or none, is there to read.
+    closed,
+};
+
+/// `req` written to a daemon on `stream`, ending itself where it does not
+/// already: a blank line after the last line, the end of a credential,
+/// which the daemon's `credential_read` stops at. git's client sends none
+/// and ends its request by its shutdown alone; a daemon that never saw that
+/// end read on as this read its answer, the two waiting on each other (a
+/// hardened-tsan gate of 9c2ce886 on macOS, git 2.56.1's daemon). Nothing
+/// goes past the end: a daemon stops reading there and closes, and a byte
+/// sent after it found the socket closed (relic 0.30.0's release run on
+/// Linux, a blank line after one).
+pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!Sent {
+    const end: []const u8 = if (endedFrom(req.input, 2))
+        ""
+    else if (req.input.len == 0 or req.input[req.input.len - 1] == '\n')
+        "\n"
+    else
+        "\n\n";
     // No buffer of the writer's, which would hold a copy of the input: the
     // input goes to the daemon from where it is.
     var w = stream.writer(io, &.{});
@@ -109,12 +155,19 @@ pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!void
     (write: {
         sent.writer().print("action={t}\ntimeout={d}\n", .{ req.action, req.timeout }) catch |e| break :write e;
         sent.writer().writeAll(req.input) catch |e| break :write e;
-        sent.writer().writeAll("\n") catch |e| break :write e;
+        sent.writer().writeAll(end) catch |e| break :write e;
         sent.writer().flush() catch |e| break :write e;
     }) catch |err| return switch (sent.settle(err)) {
         error.Canceled => error.Canceled,
-        error.WriteFailed => error.CacheConversationFailed,
+        error.WriteFailed => if (sent.failure()) |cause| switch (cause) {
+            // The daemon gone from its end of the socket: std's EPIPE,
+            // reactor's on io_uring, and a reset where it closed with what
+            // it did not read.
+            error.SocketUnconnected, error.BrokenPipe, error.ConnectionResetByPeer => .closed,
+            else => error.CacheConversationFailed,
+        } else error.CacheConversationFailed,
     };
+    return .whole;
 }
 
 /// git's `send_request`: `req` to the daemon at `socket`, and what it
@@ -132,14 +185,13 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
         else => return error.CacheUnreachable,
     };
     defer stream.deinit(io);
-    try writeRequest(io, stream.borrow().*, req);
     // A daemon that has read all it will and closed already leaves the
     // socket unconnected, and its answer, or none, is still there to read,
     // as git's `send_request` reads it. Any other failure is the
     // conversation's.
-    stream.borrow().shutdown(io, .send) catch |err| switch (err) {
+    if (try writeRequest(io, stream.borrow().*, req) == .whole) stream.borrow().shutdown(io, .send) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        error.SocketUnconnected => {},
+        error.SocketUnconnected, error.ConnectionResetByPeer => {},
         else => return error.CacheConversationFailed,
     };
 
