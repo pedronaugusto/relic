@@ -977,8 +977,18 @@ fn freebsdReadsOtherwise(l: *const legacy.Legacy, seq: []const u8) bool {
 /// GB2312EXT's A2E3 (nightly 50457591628, where the standard writes A844 and
 /// 80), and every character UCS%GBKEXT maps through the EUC G1 charset first,
 /// whose index takes 0x8080 (citrus_gbk2k.c): U+2E81 as FED0, not FE50.
+///
+/// Big5-HKSCS FreeBSD's git does not write as relic either (nightly
+/// 50581010160, the writes its reads had hidden): asked the 3236 characters
+/// the three iconvs write alike, it gave the message back as it was, in
+/// UTF-8, where its iconv did not convert it. Each of them is in one of the
+/// five tables its csmapper writes Big5-HKSCS through (BIG5/mapper.dir:
+/// UCS/Big5-HKSCS, mapper_parallel over UCS/Big5:1984, UCS/ETen,
+/// UCS/Big5EXT:2003, UCS/HKSCS and UCS/Big5UDA), and UCS/HKSCS's half past
+/// the Basic Multilingual Plane (UCS@SIP%HKSCS.src) keys 16-bit units, as
+/// its reads do (`freebsdReadsOtherwise`).
 fn freebsdWritesOtherwise(l: *const legacy.Legacy) bool {
-    return l == &legacy_tables.gbk_gbk;
+    return l == &legacy_tables.gbk_gbk or l == &legacy_tables.big5hkscs;
 }
 
 fn disputesOf(l: *const legacy.Legacy) legacy_disputes.Disputes {
@@ -1042,8 +1052,8 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try expect.equal(Host.windows, hostOf(.windows, .gnu));
     try expect.equal(Host.freebsd, hostOf(.freebsd, .none));
     // FreeBSD's own Big5 reads, in each Big5-ETen table, and no other
-    // sequence; Big5-HKSCS's every one; GBK's every write, and no other
-    // encoding's.
+    // sequence; Big5-HKSCS's every one; GBK's and Big5-HKSCS's every
+    // write, and no other encoding's.
     for ([_]*const legacy.Legacy{ &legacy_tables.big5, &legacy_tables.big5_csbig5 }) |big5| {
         try testing.expect(freebsdReadsOtherwise(big5, "\xa2\xcd"));
         try testing.expect(freebsdReadsOtherwise(big5, "\xc2\x55"));
@@ -1055,7 +1065,8 @@ test "a host's git is the judge where its iconv agrees with relic's meaning, the
     try testing.expect(!freebsdReadsOtherwise(&legacy_tables.euc_kr, "\xa2\xcd"));
     try testing.expect(!freebsdReadsOtherwise(&legacy_tables.gbk_gbk, "\xa1\xaa"));
     try testing.expect(freebsdWritesOtherwise(&legacy_tables.gbk_gbk));
-    try testing.expect(!freebsdWritesOtherwise(&legacy_tables.big5hkscs));
+    try testing.expect(freebsdWritesOtherwise(&legacy_tables.big5hkscs));
+    try testing.expect(!freebsdWritesOtherwise(&legacy_tables.big5));
     try testing.expect(!freebsdWritesOtherwise(&legacy_tables.gb18030));
     try expect.equal(Host.other, hostOf(.openbsd, .none));
 
