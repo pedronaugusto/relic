@@ -6,7 +6,8 @@
   "test_roots": [
     "src/tests.zig",
     "src/quick_tests.zig",
-    "src/concurrent_tests.zig"
+    "src/concurrent_tests.zig",
+    "src/arch_tests.zig"
   ],
   "test_dependencies": [
     "shakedown",
@@ -18,6 +19,7 @@
     "src/lfs_tests.zig",
     "src/quick_tests.zig",
     "src/concurrent_tests.zig",
+    "src/arch_tests.zig",
     "src/quick_lfs_tests.zig",
     "bench/scratchgit.zig",
     "src/benchmark.zig"

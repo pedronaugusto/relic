@@ -8,8 +8,8 @@
         },
 
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.11.0#0fc1f15a4473fcebc8315e6465ec5dee92819826",
-            .hash = "conduit-0.11.0-4rIA7wUwGACERH4daIo20EiNJEjhDsUsYryFQB9usX3v",
+            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.11.2#75a7f5803c42bad249ef250e462ab2ba2c942589",
+            .hash = "conduit-0.11.2-4rIA7-c0GABqfMsHgS4X58GmBtGSdWUea2HhaSsPRizz",
         },
 
         .sweep = .{
@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.11.0#16feda57e0a54c621788a3cfcd28a4e5df3340a5",
-            .hash = "uplink-0.11.0-0eVSJmk1HwDCA4UQrmqK14f0PH4Bop4uhI4yIuqa6jc3",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.11.2#a3488533c8183ded0d996523f714b6451e0a3573",
+            .hash = "uplink-0.11.2-0eVSJkA4HwDa1ZQRHlZQzWKcDRHOUEeXZ1KI0GRJGIun",
             .lazy = true,
         },
 
@@ -55,8 +55,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.0#79e93d035a9936b6f571050277e3c2fb5b5f1d28",
-            .hash = "reactor-0.10.0-MjQ-WCkNGQANuT-TuwA7vk-hwwWI-deuFYTxVVUkYbX9",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.2#a48127efb78146b47f470d88c4e702be2a69e153",
+            .hash = "reactor-0.10.2-MjQ-WPZGGQByfTOvZDGtfGMReL9ewlXMkyCnMS8q8AlS",
         },
         .ladar = .{
             .url = "git+https://github.com/pedronaugusto/ladar?ref=v0.1.1#b66700b1fa6811d9e855ffcfa6c51361b2a35389",
@@ -75,8 +75,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.21.0#6600e60fea5f80520ea82e15e0c21ecd94e60f57",
-            .hash = "preflight-0.21.0-LX1ZwvtjNgAhAMElbizCz24h7yXGQD5MX6phaGxDd5m_",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.21.1#9fa85f2103e2c0b1c93c55dd5b777087f81f586a",
+            .hash = "preflight-0.21.1-LX1ZwiKnNgC1MKg8ZPLQHXlIT85HX-Z9S0Z4Qg67sQtt",
         },
 
         .shakedown = .{

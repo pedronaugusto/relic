@@ -3,7 +3,7 @@ const std = @import("std");
 const airlock_build = @import("airlock");
 
 /// The tests a test binary holds (`-Dsuite`).
-const Suite = enum { whole, quick };
+const Suite = enum { whole, quick, arch };
 
 /// The ref formats the tests' comparisons with git run in (`-Dref-formats`).
 const RefFormats = enum { files, reftable, both };
@@ -329,8 +329,10 @@ pub fn dev(b: *std.Build, tools: type) void {
     // core's files with their own tests and none of the suites that compare
     // relic with git or sweep its crash and cancel points, which the ci
     // tier runs (`ci/workflow.json`'s `suite_args`) and the release and
-    // nightly tiers run whole.
-    const suite = b.option(Suite, "suite", "The tests the binary holds: whole (the default), or quick, the files' own tests without the suites that compare relic with git") orelse .whole;
+    // nightly tiers run whole; or the arch form, the tests of the files whose
+    // results the instruction set can change (src/arch_tests.zig), which the
+    // riscv64 machine runs under QEMU.
+    const suite = b.option(Suite, "suite", "The tests the binary holds: whole (the default), quick, the files' own tests without the suites that compare relic with git, or arch, those of the files whose results the instruction set can change") orelse .whole;
     // shakedown, and airlock's seam built on it.
     const shakedown = b.dependency("shakedown", .{ .target = target, .optimize = optimize });
     filter_helper.root_module.addImport("relic", module);
@@ -357,7 +359,10 @@ pub fn dev(b: *std.Build, tools: type) void {
     // filters name its tests.
     const asked = b.option([]const []const u8, "test-filter", "Select tests by name; repeat for multiple families") orelse &.{};
     const parts = b.option(usize, "test-parts", "The binaries the tests are compiled in, at once (2, the default)") orelse 2;
-    const filters: []const []const []const u8 = if (parts > 1 and asked.len == 0) testParts(b, p, parts) else &.{asked};
+    // The arch form is one binary, a filter for each file its root names (`rootFilters`).
+    const filters: []const []const []const u8 = if (suite == .arch)
+        b.allocator.dupe([]const []const u8, &.{if (asked.len > 0) asked else rootFilters(b, p, "src/arch_tests.zig")}) catch @panic("out of memory")
+    else if (parts > 1 and asked.len == 0) testParts(b, p, parts) else &.{asked};
     // The parts run one after another, each with the machine to itself, as the one binary has.
     var last_tests: ?*std.Build.Step = null;
     const suite_compiles = b.allocator.alloc(*std.Build.Step.Compile, filters.len) catch @panic("out of memory");
@@ -371,6 +376,7 @@ pub fn dev(b: *std.Build, tools: type) void {
             .root_source_file = p.path(if (concurrent) "src/concurrent_tests.zig" else switch (suite) {
                 .whole => "src/tests.zig",
                 .quick => "src/quick_tests.zig",
+                .arch => "src/arch_tests.zig",
             }),
             .target = target,
             .optimize = optimize,
@@ -393,7 +399,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         const tests = b.addTest(.{
             .name = if (concurrent) "relic-concurrent-tests" else if (filters.len == 1) "relic-tests" else b.fmt("relic-tests-{d}", .{part + 1}),
             .root_module = test_module,
-            .filters = if (!concurrent) filters[part] else if (asked.len > 0) asked else concurrentFilters(b, p),
+            .filters = if (!concurrent) filters[part] else if (asked.len > 0) asked else rootFilters(b, p, "src/concurrent_tests.zig"),
         });
 
         const run_tests = b.addRunArtifact(tests);
@@ -721,30 +727,31 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: en
 /// one's part. The parts are dealt by the files' sizes, the largest first to the lightest. src/
 /// is read, not listed here as the examples are: the parts together are the whole suite whatever
 /// it holds, and a file added or renamed configures the build again.
-/// A filter for each file src/concurrent_tests.zig names (`_ = @import("transport/fetch.zig")` is
-/// `transport.fetch.test.`), so its binary holds those files' tests whole and none of a file they
-/// reach: Zig takes the tests of every file a root reaches, which put twice the named files' time
-/// under ThreadSanitizer (commit/notes.zig alone 162 s). The whole suite's test holds the names to
-/// what no other file's tests answer (`tests.zig`).
-fn concurrentFilters(b: *std.Build, p: *std.Build) []const []const u8 {
+/// A filter for each file a root of named files names, src/concurrent_tests.zig or
+/// src/arch_tests.zig (`_ = @import("transport/fetch.zig")` is `transport.fetch.test.`), so its
+/// binary holds those files' tests whole and none of a file they reach: Zig takes the tests of
+/// every file a root reaches, which put twice the named files' time under ThreadSanitizer
+/// (commit/notes.zig alone 162 s). The whole suite's tests hold the names to what no other file's
+/// tests answer (`tests.zig`).
+fn rootFilters(b: *std.Build, p: *std.Build, sub_path: []const u8) []const []const u8 {
     const io = b.graph.io;
     const a = b.allocator;
-    const root = p.path("src/concurrent_tests.zig");
+    const root = p.path(sub_path);
     b.dependOnFileContents(root);
-    const path = p.root.join(a, "src/concurrent_tests.zig") catch @panic("out of memory");
-    const source = path.root_dir.handle.readFileAlloc(io, path.sub_path, a, .limited(1024 * 1024)) catch |err| std.debug.panic("src/concurrent_tests.zig: {t}", .{err});
+    const path = p.root.join(a, sub_path) catch @panic("out of memory");
+    const source = path.root_dir.handle.readFileAlloc(io, path.sub_path, a, .limited(1024 * 1024)) catch |err| std.debug.panic("{s}: {t}", .{ sub_path, err });
     var filters: std.ArrayList([]const u8) = .empty;
     const opening = "_ = @import(\"";
     var rest = source;
     while (std.mem.find(u8, rest, opening)) |at| {
         rest = rest[at + opening.len ..];
-        const file = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse @panic("src/concurrent_tests.zig: an import without its end")];
-        const stem = std.mem.cutSuffix(u8, file, ".zig") orelse std.debug.panic("src/concurrent_tests.zig: {s} is no .zig file", .{file});
+        const file = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse std.debug.panic("{s}: an import without its end", .{sub_path})];
+        const stem = std.mem.cutSuffix(u8, file, ".zig") orelse std.debug.panic("{s}: {s} is no .zig file", .{ sub_path, file });
         const dotted = a.dupe(u8, stem) catch @panic("out of memory");
         std.mem.replaceScalar(u8, dotted, '/', '.');
         filters.append(a, b.fmt("{s}.test.", .{dotted})) catch @panic("out of memory");
     }
-    if (filters.items.len == 0) @panic("src/concurrent_tests.zig names no file");
+    if (filters.items.len == 0) std.debug.panic("{s} names no file", .{sub_path});
     return filters.items;
 }
 

@@ -10,7 +10,7 @@
 //! whole suite holds every code file that starts work to this list
 //! (`tests.zig`); a suite is named here by whoever makes its tests drive
 //! such a path. The build compiles this root with a filter for each file
-//! it names (build.zig, `concurrentFilters`), so a file reached from these
+//! it names (build.zig, `rootFilters`), so a file reached from these
 //! brings none of its tests: the whole of the rest ran past the hosted
 //! job's 20 minutes under ThreadSanitizer's slowdown. It is its own
 //! `relic_core`, as `tests.zig` is: it has every name of `core.zig`, as
