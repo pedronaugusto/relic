@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Development on preflight 0.23.1, where it was 0.21.1. Nothing relic calls changed.
+
 ## [0.30.0] - 2026-12-20
 
 ### Breaking
