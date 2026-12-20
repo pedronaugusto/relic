@@ -13,21 +13,35 @@
   "hardened": true,
   "sdk_targets": [],
   "compile_timeout_minutes": 19,
-  "release_legs": "one",
+  "legs_seconds": {
+    "ReleaseSafe": 199,
+    "ReleaseFast": 189,
+    "hardened": 288,
+    "coverage": 280
+  },
   "compile_jobs": {
-    "linux": {"ReleaseFast": 2},
-    "macos": {"ReleaseSafe": 2},
-    "windows": {"ReleaseSafe": 2}
+    "linux": {
+      "ReleaseFast": 2
+    },
+    "macos": {
+      "ReleaseSafe": 2
+    },
+    "windows": {
+      "ReleaseSafe": 2
+    }
   },
   "shards": {
     "linux": 1,
     "macos": 1,
-    "windows": {"Debug": 2, "ReleaseSafe": 2},
+    "windows": {
+      "Debug": 2,
+      "ReleaseSafe": 2
+    },
     "linux_arm": 1,
     "windows_arm": 4,
     "tsan": 1,
     "freebsd": 2,
-    "riscv64": 2,
+    "riscv64": 1,
     "cross": 2
   },
   "options_seconds": {
@@ -39,7 +53,13 @@
     "suite=whole": 47
   },
   "suite_args": {
-    "ci": ["-Dref-formats=files", "-Dsuite=quick"]
+    "ci": [
+      "-Dref-formats=files",
+      "-Dsuite=quick"
+    ],
+    "riscv64": [
+      "-Dsuite=quick"
+    ]
   },
   "git": {
     "version": "2.56.1",
@@ -53,9 +73,26 @@
     {
       "name": "Objects past 4 GiB (Linux)",
       "step": "test",
-      "args": ["-Doptimize=safe", "-Dci-lint=false", "-Dlarge-objects=true", "-Dtest-filter=GiB"],
-      "tiers": ["nightly"],
+      "args": [
+        "-Doptimize=safe",
+        "-Dci-lint=false",
+        "-Dlarge-objects=true",
+        "-Dtest-filter=GiB"
+      ],
+      "tiers": [
+        "nightly"
+      ],
       "timeout": 20
     }
-  ]
+  ],
+  "toolchain": {
+    "tag": "v0.21.0",
+    "hashes": {
+      "linux-zig-0.17.1": "N-V-__8AAGCzGgWQjC-vUhX--Js1ThnJ8pN2eloIsaExW-wq",
+      "linux-arm-zig-0.17.1": "N-V-__8AAAhW-ARKWjDgHvJm2RjHj1TDUaJbwLwdl_6c0P0t",
+      "macos-zig-0.17.1": "N-V-__8AADjaxAAqJb7ufFuhYL0ApNbWTaiV30Eb9r2sAtLg",
+      "windows-zig-0.17.1": "N-V-__8AAADS0gA8Dv_SrkVJdDiWWPFNiohcO23QHfksFEhx",
+      "windows-arm-zig-0.17.1": "N-V-__8AAAAYtgDDQGCuWEbSg7AiLMh8ZMZQ4yIaCHdplqpE"
+    }
+  }
 }
