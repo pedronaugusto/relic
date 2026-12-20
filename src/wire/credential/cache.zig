@@ -95,6 +95,28 @@ pub const Request = struct {
     input: []const u8,
 };
 
+/// `req` written to a daemon on `stream`, ending itself: the blank line
+/// that ends a credential, which the daemon's `credential_read` stops at.
+/// git's client sends none and ends its request by its shutdown alone; a
+/// daemon that never saw that end read on as this read its answer, the two
+/// waiting on each other (a hardened-tsan gate of 9c2ce886 on macOS, git
+/// 2.56.1's daemon).
+pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!void {
+    // No buffer of the writer's, which would hold a copy of the input: the
+    // input goes to the daemon from where it is.
+    var w = stream.writer(io, &.{});
+    const sent: aegis.io.WriteEnd = .fromStream(&w);
+    (write: {
+        sent.writer().print("action={t}\ntimeout={d}\n", .{ req.action, req.timeout }) catch |e| break :write e;
+        sent.writer().writeAll(req.input) catch |e| break :write e;
+        sent.writer().writeAll("\n") catch |e| break :write e;
+        sent.writer().flush() catch |e| break :write e;
+    }) catch |err| return switch (sent.settle(err)) {
+        error.Canceled => error.Canceled,
+        error.WriteFailed => error.CacheConversationFailed,
+    };
+}
+
 /// git's `send_request`: `req` to the daemon at `socket`, and what it
 /// answers, `gpa`'s and wiped when it is let go; `null` when no daemon
 /// listens there (the socket is not there, or refuses), which git's
@@ -110,24 +132,15 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
         else => return error.CacheUnreachable,
     };
     defer stream.deinit(io);
-    // No buffer of the writer's, which would hold a copy of the input: the
-    // input goes to the daemon from where it is.
-    var w = stream.borrow().writer(io, &.{});
-    const sent: aegis.io.WriteEnd = .fromStream(&w);
-    (write: {
-        sent.writer().print("action={t}\ntimeout={d}\n", .{ req.action, req.timeout }) catch |e| break :write e;
-        sent.writer().writeAll(req.input) catch |e| break :write e;
-        sent.writer().flush() catch |e| break :write e;
-    }) catch |err| return switch (sent.settle(err)) {
-        error.Canceled => error.Canceled,
-        error.WriteFailed => error.CacheConversationFailed,
-    };
-    // git's `send_request` lets the shutdown's result go: a daemon that has
-    // read all it will and closed already leaves the socket unconnected,
-    // and its answer, or none, is still there to read.
+    try writeRequest(io, stream.borrow().*, req);
+    // A daemon that has read all it will and closed already leaves the
+    // socket unconnected, and its answer, or none, is still there to read,
+    // as git's `send_request` reads it. Any other failure is the
+    // conversation's.
     stream.borrow().shutdown(io, .send) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => {},
+        error.SocketUnconnected => {},
+        else => return error.CacheConversationFailed,
     };
 
     // Room for a usual answer, so it seldom grows.

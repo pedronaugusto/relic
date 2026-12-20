@@ -232,7 +232,10 @@ pub const Daemon = struct {
             var r = input.socket(stream, d.io, &.{});
             const asked: aegis.io.ReadEnd = .fromStream(&r);
             // One byte past the most a request may be says it is longer.
+            // The request ends where git's daemon stops reading it, else at
+            // the client's shutdown.
             while (into.interface.end <= max_request) {
+                if (requestEnded(into.interface.buffered())) break;
                 _ = asked.reader().stream(&into.interface, Io.Limit.limited(max_request + 1 - into.interface.end)) catch |err| switch (err) {
                     error.EndOfStream => break,
                     error.ReadFailed => switch (asked.settle(error.ReadFailed)) {
@@ -320,6 +323,28 @@ fn readRequest(gpa: Allocator, text: []const u8) (Allocator.Error || error{Inval
         else => return error.InvalidCredentialAnswer,
     };
     return .{ .action = action, .timeout = @intCast(read.value), .session = session };
+}
+
+/// Whether `text` holds all of a request git's daemon reads: its
+/// `read_request` stops at a first line that is no `action=` and a second
+/// that is no `timeout=`, and its `credential_read` at a blank line or one
+/// with no `=`. A line counts once its newline has come.
+fn requestEnded(text: []const u8) bool {
+    var rest = text;
+    var index: usize = 0;
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| : (index += 1) {
+        const line = rest[0..nl];
+        rest = rest[nl + 1 ..];
+        switch (index) {
+            0 => if (!std.mem.startsWith(u8, line, "action=")) return true,
+            1 => if (!std.mem.startsWith(u8, line, "timeout=")) return true,
+            else => {
+                const trimmed = std.mem.trimEnd(u8, line, "\r");
+                if (trimmed.len == 0 or std.mem.findScalar(u8, trimmed, '=') == null) return true;
+            },
+        }
+    }
+    return false;
 }
 
 /// The text to the next newline, which is taken: git's
@@ -490,6 +515,38 @@ test "a cancel that stops the read of a request is the daemon's end, not a clien
     var d: Daemon = .{ .gpa = gpa, .io = faults.io(), .server = undefined, .socket_path = &.{} };
     defer d.entries.deinit(gpa);
     try expect.failure(error.Canceled, d.serveOne(served));
+}
+
+test "a request is whole where git's daemon stops reading it: a blank line, a line with no =, or a first or second line that is no action or timeout" {
+    try std.testing.expect(!requestEnded(""));
+    try std.testing.expect(!requestEnded("action=get\ntimeout=60\nprotocol=https\n"));
+    try std.testing.expect(!requestEnded("action=get\ntimeout=60\nprotocol=https\nhost=example.com"));
+    try std.testing.expect(requestEnded("action=get\ntimeout=60\nprotocol=https\n\n"));
+    try std.testing.expect(requestEnded("action=get\ntimeout=60\n\r\n"));
+    try std.testing.expect(requestEnded("action=get\ntimeout=60\nno equals\n"));
+    try std.testing.expect(requestEnded("get\n"));
+    try std.testing.expect(requestEnded("action=get\n60\n"));
+}
+
+test "a request that ends itself is served while its client's sending side stays open, as git's daemon serves it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const served = try listener.accept(io);
+    defer served.close(io);
+    var buf: [64]u8 = undefined;
+    var w = client.writer(io, &buf);
+    // No shutdown: a daemon that read on to the end of the stream would
+    // wait for good.
+    try w.interface.writeAll("action=get\ntimeout=60\nprotocol=https\nhost=example.com\n\n");
+    try w.interface.flush();
+    var d: Daemon = .{ .gpa = gpa, .io = io, .server = undefined, .socket_path = &.{} };
+    defer d.entries.deinit(gpa);
+    try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(served));
 }
 
 test "a cancel that lands in making the socket's directory is returned, not taken for a socket unbound" {

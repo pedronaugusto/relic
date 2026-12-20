@@ -476,6 +476,8 @@ test "a store helper with words a shell hands over as written runs in process: q
 
 const cache = credential.cache;
 const cache_daemon = @import("credential/cache/daemon.zig");
+const reactor = @import("reactor");
+const wire_input = @import("input.zig");
 const shakedown = @import("shakedown");
 
 /// `git credential-cache --socket <socket> <args>` with `input`, as git
@@ -723,5 +725,44 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
         const erased = try gitCache(gpa, io, tmp.dir, &env, socket, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
         defer gpa.free(erased);
         try testing.expectEqualStrings("", erased);
+    }
+}
+
+test "a cache request relic writes is answered by git's daemon and relic's while its sending side stays open: the request ends itself" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try testremote.absolutePath(gpa, io, tmp.dir);
+    defer gpa.free(root);
+    // A socket path goes into configuration text, where a backslash escapes.
+    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, root, '\\', '/');
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const theirs = try gpa.print("{s}/git/socket", .{root});
+    defer gpa.free(theirs);
+    const ours = try gpa.print("{s}/relic/socket", .{root});
+    defer gpa.free(ours);
+    var daemons: cache_daemon.InProcess = .init(gpa, io);
+    defer daemons.deinit();
+    try daemons.starter().start(io, ours);
+    // git's daemon, started by git's own client as it stores.
+    defer gpa.free(gitCache(gpa, io, tmp.dir, &env, theirs, &.{"exit"}, "") catch &.{});
+
+    for ([_][]const u8{ theirs, ours }) |socket| {
+        const stored = try gitCache(gpa, io, tmp.dir, &env, socket, &.{ "--timeout=60", "store" }, "protocol=https\nhost=example.com\nusername=ada\npassword=pw\n\n");
+        gpa.free(stored);
+        const address = try Io.net.UnixAddress.init(socket);
+        var stream = try reactor.net.connectUnix(io, &address);
+        defer stream.deinit(io);
+        // No shutdown: a daemon that waited for the end of the stream
+        // would wait for good, and this read with it.
+        try cache.writeRequest(io, stream.borrow().*, .{ .action = .get, .input = "protocol=https\nhost=example.com\nusername=ada\n" });
+        var buffer: [256]u8 = undefined;
+        var r = wire_input.socket(stream.borrow().*, io, &buffer);
+        const answer = try r.interface.allocRemaining(gpa, .limited(4096));
+        defer gpa.free(answer);
+        try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=pw\n", answer);
     }
 }
