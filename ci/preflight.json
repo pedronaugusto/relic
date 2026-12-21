@@ -1,5 +1,10 @@
 {
   "policy": "family",
+  "site": {
+    "description": "git for Zig: repositories, history, the working tree, and fetch, clone and push, git-exact",
+    "category": "development",
+    "license": "MIT"
+  },
   "sources": [
     "src"
   ],

@@ -6,9 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-21
+
+### Added
+
+- The release carries `site.json`: what relic is (`site` in `ci/preflight.json`).
+
 ### Changed
 
 - Development on preflight 0.23.1, where it was 0.21.1. Nothing relic calls changed.
+- aegis 0.5.1, airlock 0.8.2, cloak 0.25.1, conduit 0.11.3, ladar 0.1.2, parallax 0.4.1, reactor 0.10.3, strand 0.16.1, sweep 0.4.4, uplink 0.11.3, warp 0.5.2 and xenoglyph 0.6.3, their releases; for development, shakedown 0.8.1.
 
 ## [0.30.0] - 2026-12-20
 
