@@ -11,6 +11,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const testgit = @import("git.zig");
+const replay_test = @import("replay.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const repo_mod = @import("../repo/repo.zig");
 const diff = @import("../diff/diff.zig");
 const commit_diff = @import("../patch/commit_diff.zig");
@@ -115,6 +118,8 @@ const Case = struct {
     root: bool = false,
     renames: bool = false,
     path: ?[]const u8 = null,
+    /// Given, relic runs the filters the configuration names.
+    programs: ?program.Programs = null,
 };
 
 fn mergesName(m: commit_diff.Merges) []const u8 {
@@ -129,9 +134,14 @@ fn mergesName(m: commit_diff.Merges) []const u8 {
 }
 
 /// relic's parts of `rev`'s diff, one after another, each after `header`.
-fn ours(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case, options: commit_diff.Options, header: []const u8) ![]u8 {
+/// Options that may run programs get the filters the configuration names.
+fn ours(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case, given: commit_diff.Options, header: []const u8) ![]u8 {
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
+    var drivers: ?filter.Drivers = if (given.programs != null) try repo.loadFilters(io, .{}) else null;
+    defer if (drivers) |*d| d.deinit(io);
+    var options = given;
+    if (drivers) |*d| options.filters = d;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const commit = try oidOf(gpa, io, git, case.rev);
@@ -172,7 +182,7 @@ fn expectDiffTree(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case) !void 
     const mine = try ours(gpa, io, git, case, .{ .tree = .{
         .renames = if (case.renames) .{} else null,
         .paths = if (spec) |*s| s else null,
-    } }, "");
+    }, .filters = null, .programs = case.programs }, "");
     defer gpa.free(mine);
     std.testing.expectEqualStrings(theirs, mine) catch |err| {
         std.debug.print("case: {s} {s} root={} renames={} path={?s}\n", .{ case.rev, mergesName(case.merges), case.root, case.renames, case.path });
@@ -210,7 +220,7 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
     defer sink.deinit();
     for ([_][]const u8{ "main", "octopus" }) |rev| {
         const commit = try oidOf(gpa, io, &git, rev);
-        try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{}));
+        try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .filters = null, .programs = null }));
     }
 }
 
@@ -234,9 +244,9 @@ test "a merge a shallow repository ends at has no parents to be combined with or
     const commit = try oidOf(gpa, io, &git, "merged");
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .{ .combined = .{ .dense = false } } }, .{});
+    try commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .{ .combined = .{ .dense = false } } }, .{ .filters = null, .programs = null });
     try std.testing.expectEqualStrings("", out.written());
-    try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{}));
+    try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .filters = null, .programs = null }));
 }
 
 test "-m shows what log.diffMerges names, as git log -m -p writes it" {
@@ -263,6 +273,8 @@ test "-m shows what log.diffMerges names, as git log -m -p writes it" {
         const options: commit_diff.Options = .{
             .diff = try diff.configured(config, .{}),
             .tree = .{ .renames = (try diff.RenameSettings.read(config)).options() },
+            .filters = null,
+            .programs = null,
         };
         const merges = try commit_diff.configured(config);
         const body_text = try ours(gpa, io, &git, .{ .rev = "merged", .merges = merges }, options, "X\n\n");
@@ -279,4 +291,26 @@ test "-m shows what log.diffMerges names, as git log -m -p writes it" {
     defer repo.deinit(io);
     try expect.failure(error.InvalidDiffMergesSetting, commit_diff.configured(repo.configuration()));
     try expect.equal(null, commit_diff.Merges.parse("Separate", .separate));
+}
+
+test "a remerge diff with merge.renormalize merges through the filters, as git 2.56.1's does, and not without it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    git.environ = &env;
+    try replay_test.storedBeforeFilter(io, &git);
+    try replay_test.filterAndRenormalize(io, &git, true);
+    try git.exec(io, &.{ "merge", "-q", "-m", "merged", "topic" });
+    for ([_]bool{ false, true }) |renormalize| {
+        try git.setConfig(io, "merge.renormalize", if (renormalize) "true" else "false");
+        // git 2.56.1 honours the setting here: without it the merge made
+        // again conflicts. A git that says otherwise fails this line.
+        const theirs = try git.run(io, &.{ "diff-tree", "--no-commit-id", "-p", "--diff-merges=remerge", "main" });
+        defer gpa.free(theirs);
+        try expect.equal(renormalize, theirs.len == 0);
+        try expectDiffTree(gpa, io, &git, .{ .rev = "main", .merges = .remerge, .programs = .{ .environ = &env } });
+    }
 }

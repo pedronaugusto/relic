@@ -83,8 +83,9 @@ pub const Options = struct {
     dry_run: bool = false,
     /// The `reference-transaction` hook, or `null` for none.
     hooks: ?*hooks_mod.Runner = null,
-    /// The filter drivers the files `drop` changes go through, and the
-    /// permission to run their programs: `three_way.Options.filters`. A
+    /// The filter drivers the files `drop` changes go through, and those
+    /// each merge renormalizes where `merge.renormalize` asks for it, with
+    /// the permission to run their programs: `three_way.Options.filters`. A
     /// required one that cannot run is refused before a ref moves.
     filters: ?*const filter.Drivers,
     programs: ?program.Programs,
@@ -140,7 +141,7 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
     const index_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     if (index_tree.eql(head_tree)) return error.NothingStaged;
     const original_tree = try repo.commitTree(io, original);
-    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true, .filters = null, .programs = null });
+    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true, .filters = options.filters, .programs = options.programs });
     defer merged.deinit();
     if (!merged.isClean()) return error.FixupConflicts;
 
@@ -378,7 +379,7 @@ const History = struct {
             .exclude = f.range.exclude,
             .ancestry_path = f.range.exclude,
             .target = .{ .onto = .{ .revision = onto } },
-        }, .{ .who = h.options.who, .empty = f.empty, .diagnostic = h.options.diagnostic });
+        }, .{ .who = h.options.who, .empty = f.empty, .filters = h.options.filters, .programs = h.options.programs, .diagnostic = h.options.diagnostic });
         defer planned.deinit();
         var outcome: Outcome = .{ .arena = undefined, .gpa = h.gpa, .rewritten = f.rewritten, .updates = &.{}, .stopped = planned.stopped };
         if (planned.stopped == null) {

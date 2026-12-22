@@ -17,6 +17,7 @@ const testgit = @import("git.zig");
 const testremote = @import("remote.zig");
 const suite = @import("helpers.zig");
 const history = @import("history.zig");
+const replay_test = @import("replay.zig");
 const replay = @import("../commit/replay.zig");
 const rewrite = @import("../commit/history.zig");
 const hash = @import("../hash/hash.zig");
@@ -352,4 +353,42 @@ test "history drop writes the working tree through its required filter, as git 2
     try expectSame(&pair, io);
     try same(&pair, io, &.{ "status", "--porcelain=v1", "--untracked-files=all" });
     try same(&pair, io, &.{ "hash-object", "--no-filters", "a.up" });
+}
+
+/// `replay_test.storedBeforeFilter`, with a change to `f` staged as the
+/// filter stores it.
+fn stagedScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try replay_test.storedBeforeFilter(io, repo);
+    try repo.exec(io, &.{ "branch", "side" });
+    try repo.writeFile(io, "f", "ONE\nTWO, STAGED\nTHREE\nFOUR\nFIVE\nSIX\n");
+    try repo.exec(io, &.{ "add", "f" });
+}
+
+test "history fixup with merge.renormalize merges the staged change and the descendants through the filters, as git 2.56.1's does, and not without it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |renormalize| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, stagedScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try replay_test.filterAndRenormalize(io, r, renormalize);
+        // git 2.56.1 honours the setting here: without it the fixup would
+        // conflict. A git that says otherwise fails this line.
+        pair.git.report_failures = false;
+        var ran = try pair.git.capture(io, &.{ "history", "fixup", "main~1" });
+        defer ran.deinit(gpa);
+        try expect.equal(renormalize, ran.code == 0);
+
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        const options: rewrite.Options = .{ .who = who, .filters = &drivers, .programs = .{ .environ = &pair.env } };
+        if (renormalize) {
+            var fixed = try rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, options);
+            defer fixed.deinit();
+            try expect.equal(null, fixed.stopped);
+        } else try expect.failure(error.FixupConflicts, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, options));
+        try expectSame(&pair, io);
+    }
 }

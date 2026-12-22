@@ -28,6 +28,8 @@ const diff = @import("../diff/diff.zig");
 const combined = @import("../diff/combined.zig");
 const driver = @import("../diff/driver.zig");
 const textconv_mod = @import("../diff/textconv.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const three_way = @import("../merge/three_way.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const ort = @import("../merge/ort.zig");
@@ -153,6 +155,11 @@ pub const Options = struct {
     tree: diff.TreeOptions = .{},
     /// `--combined-all-paths`, for a combined diff.
     combined_all_paths: bool = false,
+    /// The filter drivers a remerge diff renormalizes a file through where
+    /// `merge.renormalize` asks for it, and the permission to run their
+    /// programs: `three_way.Options.filters`.
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// Append the part `inputs.part` of the commit's diff to `w`, as git's
@@ -231,7 +238,7 @@ fn writeRemerge(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: 
         .algorithm = .histogram,
         .labels = .{ .ours = labels[0], .theirs = labels[1] },
         .conflict_style = try blob_merge.configuredStyle(config),
-    }, .filters = null, .programs = null });
+    }, .filters = options.filters, .programs = options.programs });
     defer merged.deinit();
 
     const headers = try conflictHeaders(arena, merged.messages, options.tree);

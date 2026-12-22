@@ -22,6 +22,8 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const hooks_mod = @import("../hooks.zig");
 const message = @import("../object/message.zig");
 const pretty = @import("../pretty/pretty.zig");
@@ -128,6 +130,11 @@ pub const Options = struct {
     linearize: bool = false,
     /// The `reference-transaction` hook, or `null` for none.
     hooks: ?*hooks_mod.Runner = null,
+    /// The filter drivers a file is renormalized through where
+    /// `merge.renormalize` asks for it, and the permission to run their
+    /// programs: `three_way.Options.filters`.
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
     diagnostic: ?*repo_mod.Diagnostic = null,
 };
 
@@ -365,7 +372,7 @@ const Run = struct {
             .pick => .{ .base = base_tree, .ours = replayed_base_tree, .theirs = tree },
             // The diff reversed: the commit is the base, its parent theirs.
             .revert => .{ .base = tree, .ours = replayed_base_tree, .theirs = base_tree },
-        }, .{ .basic = true, .filters = null, .programs = null });
+        }, .{ .basic = true, .filters = r.options.filters, .programs = r.options.programs });
         defer merged.deinit();
         if (!merged.isClean()) {
             r.stop = .{ .commit = oid, .why = .conflicted };
