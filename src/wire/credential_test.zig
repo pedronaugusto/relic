@@ -23,6 +23,7 @@ const suite = @import("../testing/helpers.zig");
 const credential = @import("credential.zig");
 const url_mod = @import("url.zig");
 const config_mod = @import("../config/config.zig");
+const fs = @import("../fs/fs.zig");
 const program = @import("../process.zig").program;
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
@@ -477,18 +478,183 @@ test "a store helper with words a shell hands over as written runs in process: q
 const cache = credential.cache;
 const cache_daemon = @import("credential/cache/daemon.zig");
 const reactor = @import("reactor");
-const wire_input = @import("input.zig");
+const testing_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 
-/// `git credential-cache --socket <socket> <args>` with `input`, as git
-/// runs the helper: its output.
-fn gitCache(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, socket: []const u8, args: []const []const u8, input: []const u8) ![]u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "credential-cache", "--socket", socket });
-    try argv.appendSlice(gpa, args);
-    return testremote.gitInputEnv(gpa, io, dir, env, argv.items, input, true);
-}
+/// git's cache daemon or relic's, by the name a failure gives it.
+const Half = struct {
+    name: []const u8,
+    socket: []const u8,
+};
+
+/// Clients of the two cache daemons whose every wait is bounded, so a
+/// daemon or a client that hangs fails its test with the half, the step and
+/// what had come by then, before the test watchdog's two minutes end the
+/// process with none of it said.
+const Clients = struct {
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    env: *const std.process.Environ.Map,
+    /// When the test's waits are over, all of them together.
+    over: Io.Clock.Timestamp,
+
+    /// The most one wait takes.
+    const wait_limit: Io.Duration = .fromSeconds(20);
+    /// The most a test's waits take together. The get that follows a
+    /// timeout and the `exit` of a test's cleanup have a wait's limit each
+    /// on top.
+    const test_limit: Io.Duration = .fromSeconds(60);
+
+    fn init(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map) Clients {
+        return .{ .gpa = gpa, .io = io, .dir = dir, .env = env, .over = .fromNow(io, .{ .raw = test_limit, .clock = .awake }) };
+    }
+
+    /// A wait's limit from now.
+    fn oneWait(c: *const Clients) Io.Clock.Timestamp {
+        return .fromNow(c.io, .{ .raw = wait_limit, .clock = .awake });
+    }
+
+    /// `oneWait`, or the test's end where that is sooner.
+    fn deadline(c: *const Clients) Io.Clock.Timestamp {
+        const wait = c.oneWait();
+        return if (wait.raw.compare(.lt, c.over.raw)) wait else c.over;
+    }
+
+    /// `git credential-cache --socket <socket> <args>` with `input`, as git
+    /// runs the helper: its output, the caller's.
+    fn git(c: *const Clients, half: Half, args: []const []const u8, input: []const u8) ![]u8 {
+        return c.gitBy(half, args, input, c.deadline()) catch |err| {
+            if (err == error.TestCacheTimedOut) c.askAgain(half);
+            return err;
+        };
+    }
+
+    /// `exit` told to the daemon in a test's cleanup, whether one is there
+    /// or not.
+    fn exit(c: *const Clients, half: Half) void {
+        c.gpa.free(c.gitBy(half, &.{"exit"}, "", c.oneWait()) catch return);
+    }
+
+    fn gitBy(c: *const Clients, half: Half, args: []const []const u8, input: []const u8, by: Io.Clock.Timestamp) ![]u8 {
+        try testgit.requireGit(c.gpa, c.io);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(c.gpa);
+        try argv.append(c.gpa, "git");
+        try argv.appendSlice(c.gpa, &testgit.default_settings);
+        try argv.appendSlice(c.gpa, &.{ "credential-cache", "--socket", half.socket });
+        try argv.appendSlice(c.gpa, args);
+        var stdout: Io.Writer.Allocating = .init(c.gpa);
+        defer stdout.deinit();
+        var stderr: Io.Writer.Allocating = .init(c.gpa);
+        defer stderr.deinit();
+        const term = program.runInto(c.gpa, c.io, .{ .environ = c.env }, .{
+            .argv = argv.items,
+            .cwd = .{ .dir = .of(c.dir) },
+        }, .{
+            .sinks = .{ .stdout = &stdout.writer, .stderr = &stderr.writer },
+            .run = .{ .input = input, .timeout = .{ .deadline = by } },
+        }) catch |err| {
+            if (err != error.Timeout) return err;
+            std.debug.print("{s} daemon: git credential-cache {s} did not end in time; it had written {d} bytes: \"{s}\"\nits standard error: \"{s}\"\nits input:\n{s}\n", .{ half.name, args[args.len - 1], stdout.written().len, stdout.written(), stderr.written(), input });
+            return error.TestCacheTimedOut;
+        };
+        if (term != .exited or term.exited != 0) {
+            std.debug.print("{s} daemon: git credential-cache {s} failed:\n{s}\n", .{ half.name, args[args.len - 1], stderr.written() });
+            return error.GitFailed;
+        }
+        return stdout.toOwnedSlice();
+    }
+
+    /// relic's `get` of `input` through `client`, whose sending side stays
+    /// open, read to the daemon's end.
+    fn get(c: *const Clients, half: Half, client: *Client) !void {
+        for (std.enums.values(Client.Step)) |step| c.take(half, client, step, c.deadline()) catch |err| {
+            if (err == error.TestCacheTimedOut) c.askAgain(half);
+            return err;
+        };
+    }
+
+    fn take(c: *const Clients, half: Half, client: *Client, step: Client.Step, by: Io.Clock.Timestamp) !void {
+        var stepping: testing_io.Watched(Client.take) = .{ .io = c.io };
+        try stepping.start(.{ client, step });
+        stepping.wait(by) catch |err| {
+            // Said before the cancel: a connect through Winsock hears none,
+            // and would hold this until it ended by itself.
+            if (err == error.Timeout) std.debug.print("{s} daemon: relic's client did not end its {t} in time\n", .{ half.name, step });
+            stepping.cancel() catch {};
+            if (err != error.Timeout) return err;
+            const said = client.said();
+            std.debug.print("{s} daemon: relic's client had read {d} bytes: \"{s}\"\n", .{ half.name, said.len, said });
+            return error.TestCacheTimedOut;
+        };
+        return stepping.finish();
+    }
+
+    /// After a wait that ran out, one more `get` at the same socket and what
+    /// came of it. Answered: the daemon runs on, and lost the client before.
+    /// Unanswered: it is stuck. Refused: it ended.
+    fn askAgain(c: *const Clients, half: Half) void {
+        const by = c.oneWait();
+        var client = Client.init(c.io, half.socket, "protocol=https\nhost=example.com\n") catch return;
+        defer client.deinit();
+        for (std.enums.values(Client.Step)) |step| c.take(half, &client, step, by) catch |err| {
+            const came = switch (err) {
+                error.ConnectionRefused, error.FileNotFound => "refused",
+                error.TestCacheTimedOut => "unanswered",
+                else => "broken off",
+            };
+            std.debug.print("{s} daemon: a second get was {s} at its {t} ({t})\n", .{ half.name, came, step, err });
+            return;
+        };
+        const said = client.said();
+        std.debug.print("{s} daemon: a second get was answered with {d} bytes: \"{s}\"\n", .{ half.name, said.len, said });
+    }
+};
+
+/// A `get` of relic's at a cache daemon's socket, a step at a time.
+const Client = struct {
+    io: Io,
+    address: Io.net.UnixAddress,
+    input: []const u8,
+    stream: ?fs.OwnedStream = null,
+    sent: ?cache.Sent = null,
+    heard: ?testing_io.Heard = null,
+
+    const Step = enum { connect, write, read };
+
+    fn init(io: Io, socket: []const u8, input: []const u8) !Client {
+        return .{ .io = io, .address = try .init(socket), .input = input };
+    }
+
+    fn deinit(client: *Client) void {
+        if (client.stream) |*stream| stream.deinit(client.io);
+    }
+
+    fn take(client: *Client, step: Step) anyerror!void {
+        const io = client.io;
+        switch (step) {
+            .connect => {
+                var connected = try reactor.net.connectUnix(io, &client.address);
+                var stream: Io.net.Stream = undefined;
+                connected.take(&stream);
+                client.stream = fs.OwnedStream.init(stream);
+            },
+            // No shutdown: a daemon that waited for the end of the stream
+            // would wait for good, and the read with it.
+            .write => client.sent = try cache.writeRequest(io, client.stream.?.borrow().*, .{ .action = .get, .input = client.input }),
+            .read => {
+                client.heard = .{ .io = io, .stream = .of(client.stream.?.borrow().*) };
+                try client.heard.?.read();
+            },
+        }
+    }
+
+    /// What the daemon has sent.
+    fn said(client: *const Client) []const u8 {
+        return if (client.heard) |*heard| heard.said() else "";
+    }
+};
 
 test "credential-cache's daemon run in process answers git's client as git's daemon does: matching, order, capabilities, refusals and erasure" {
     const gpa = testing.allocator;
@@ -506,13 +672,16 @@ test "credential-cache's daemon run in process answers git's client as git's dae
     defer gpa.free(theirs);
     const ours = try gpa.print("{s}/relic/socket", .{root});
     defer gpa.free(ours);
+    const gits: Half = .{ .name = "git's", .socket = theirs };
+    const relics: Half = .{ .name = "relic's", .socket = ours };
+    const clients: Clients = .init(gpa, io, tmp.dir, &env);
 
     var daemons: cache_daemon.InProcess = .init(gpa, io);
     defer daemons.deinit();
     const starter = daemons.starter();
     try starter.start(io, ours);
     // git's starts with the first store; it ends with `exit` either way.
-    defer gpa.free(gitCache(gpa, io, tmp.dir, &env, theirs, &.{"exit"}, "") catch &.{});
+    defer clients.exit(gits);
 
     const Step = struct { args: []const []const u8, input: []const u8 };
     const steps = [_]Step{
@@ -556,16 +725,16 @@ test "credential-cache's daemon run in process answers git's client as git's dae
         .{ .args = &.{"unknown"}, .input = "" },
     };
     for (steps) |step| {
-        const git_said = try gitCache(gpa, io, tmp.dir, &env, theirs, step.args, step.input);
+        const git_said = try clients.git(gits, step.args, step.input);
         defer gpa.free(git_said);
-        const relic_said = try gitCache(gpa, io, tmp.dir, &env, ours, step.args, step.input);
+        const relic_said = try clients.git(relics, step.args, step.input);
         defer gpa.free(relic_said);
         errdefer std.debug.print("git credential-cache {s}\n{s}", .{ step.args[step.args.len - 1], step.input });
         try testing.expectEqualStrings(git_said, relic_said);
     }
 
     // `exit` ends the daemon, its socket gone before the client is let go.
-    gpa.free(try gitCache(gpa, io, tmp.dir, &env, ours, &.{"exit"}, ""));
+    gpa.free(try clients.git(relics, &.{"exit"}, ""));
     try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, ours, .{}));
     // A daemon's directory is its owner's alone, and refused when looser.
     if (builtin.target.os.tag != .windows) {
@@ -736,13 +905,17 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
     defer gpa.free(theirs);
     const ours = try gpa.print("{s}/relic/socket", .{root});
     defer gpa.free(ours);
+    const gits: Half = .{ .name = "git's", .socket = theirs };
+    const relics: Half = .{ .name = "relic's", .socket = ours };
+    const clients: Clients = .init(gpa, io, tmp.dir, &env);
     var daemons: cache_daemon.InProcess = .init(gpa, io);
     defer daemons.deinit();
     // git's daemon, started by relic's store with no starter as git's own
     // client starts it.
-    defer gpa.free(gitCache(gpa, io, tmp.dir, &env, theirs, &.{"exit"}, "") catch &.{});
+    defer clients.exit(gits);
 
-    for ([_][]const u8{ theirs, ours }) |socket| {
+    for ([_]Half{ gits, relics }) |half| {
+        const socket = half.socket;
         const text = try gpa.print("[credential]\n\thelper = cache --timeout=60 --socket '{s}'\n", .{socket});
         defer gpa.free(text);
         var config = try config_mod.Config.parseText(gpa, text, .global);
@@ -759,7 +932,7 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
             try session.approve(io, opts);
         }
         // git's client finds what relic's stored.
-        const found = try gitCache(gpa, io, tmp.dir, &env, socket, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
+        const found = try clients.git(half, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
         defer gpa.free(found);
         try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=pw\n", found);
         // relic's fill finds it, and its reject erases it.
@@ -768,7 +941,7 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
         try testing.expect(try again.fill(io, .{ .config = &config, .programs = .{ .environ = &env } }));
         try testing.expectEqualStrings("pw", again.password.?.expose());
         try again.reject(io, .{ .config = &config, .programs = .{ .environ = &env } });
-        const erased = try gitCache(gpa, io, tmp.dir, &env, socket, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
+        const erased = try clients.git(half, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
         defer gpa.free(erased);
         try testing.expectEqualStrings("", erased);
     }
@@ -790,25 +963,22 @@ test "a cache request relic writes is answered by git's daemon and relic's while
     defer gpa.free(theirs);
     const ours = try gpa.print("{s}/relic/socket", .{root});
     defer gpa.free(ours);
+    const gits: Half = .{ .name = "git's", .socket = theirs };
+    const relics: Half = .{ .name = "relic's", .socket = ours };
+    const clients: Clients = .init(gpa, io, tmp.dir, &env);
     var daemons: cache_daemon.InProcess = .init(gpa, io);
     defer daemons.deinit();
     try daemons.starter().start(io, ours);
     // git's daemon, started by git's own client as it stores.
-    defer gpa.free(gitCache(gpa, io, tmp.dir, &env, theirs, &.{"exit"}, "") catch &.{});
+    defer clients.exit(gits);
 
-    for ([_][]const u8{ theirs, ours }) |socket| {
-        const stored = try gitCache(gpa, io, tmp.dir, &env, socket, &.{ "--timeout=60", "store" }, "protocol=https\nhost=example.com\nusername=ada\npassword=pw\n\n");
-        gpa.free(stored);
-        const address = try Io.net.UnixAddress.init(socket);
-        var stream = try reactor.net.connectUnix(io, &address);
-        defer stream.deinit(io);
-        // No shutdown: a daemon that waited for the end of the stream
-        // would wait for good, and this read with it.
-        try testing.expectEqual(cache.Sent.whole, try cache.writeRequest(io, stream.borrow().*, .{ .action = .get, .input = "protocol=https\nhost=example.com\nusername=ada\n" }));
-        var buffer: [256]u8 = undefined;
-        var r = wire_input.socket(stream.borrow().*, io, &buffer);
-        const answer = try r.interface.allocRemaining(gpa, .limited(4096));
-        defer gpa.free(answer);
-        try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=pw\n", answer);
+    for ([_]Half{ gits, relics }) |half| {
+        gpa.free(try clients.git(half, &.{ "--timeout=60", "store" }, "protocol=https\nhost=example.com\nusername=ada\npassword=pw\n\n"));
+        var client: Client = try .init(io, half.socket, "protocol=https\nhost=example.com\nusername=ada\n");
+        defer client.deinit();
+        try clients.get(half, &client);
+        try testing.expectEqual(cache.Sent.whole, client.sent.?);
+        try testing.expect(!client.heard.?.reset);
+        try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=pw\n", client.said());
     }
 }
