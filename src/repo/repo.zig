@@ -2366,6 +2366,9 @@ pub const Repository = struct {
                 check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules, .db = repo.objectDatabase() };
                 options.racy = check.racy();
             }
+            // What the index names is durable before the index is, as before a
+            // ref (`refs.Transaction.commit`).
+            try repo.objectDatabase().syncBatch(io);
             const freshen = try repo.writeSharedIfDue(io, &locked.index, options);
             try locked.index.commitTo(io, &locked.lock, options);
             // Only once the file that stands on it is in place, as git's.

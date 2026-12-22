@@ -227,7 +227,8 @@ pub const Remote = struct {
         const pack_dir = with.pack_dir.get();
         const haves = with.haves;
         const include_tags = with.include_tags;
-        const options = with.pack orelse r.repo.objectDatabase().packOptions();
+        var options = with.pack orelse r.repo.objectDatabase().packOptions();
+        options.into = into;
         var collected = try object_walk.missing(r.gpa, io, r.repo.objectDatabase(), wants, .{ .exclude = haves });
         defer collected.deinit();
         if (collected.entries.len == 0) return null;

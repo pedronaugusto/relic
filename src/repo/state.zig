@@ -35,6 +35,20 @@ pub fn write(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) Self.
     try fs.atomicWrite(io, dir, sub_path, bytes, .{ .prefix = ".relic-", .sync = .none });
 }
 
+/// `write`, and the file and the names that lead to it below `dir` durable
+/// when it returns, unless `sync` is `none`: for a state file that alone
+/// names work about to be reset.
+pub fn writeSynced(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8, sync: fs.Sync) Self.Error!void {
+    if (sync == .none) return write(io, dir, sub_path, bytes);
+    if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| try dir.createDirPath(io, parent);
+    try fs.atomicWrite(io, dir, sub_path, bytes, .{ .prefix = ".relic-", .sync = sync });
+    var above: ?[]const u8 = sub_path;
+    while (above) |path| {
+        above = std.Io.Dir.path.dirnamePosix(path);
+        try fs.syncDirectory(io, dir, above orelse ".");
+    }
+}
+
 /// Add `bytes` to the end of the state file `sub_path` under `dir`, made
 /// when it is missing, as git appends to its logs. What is there is not
 /// read, and an append that fails takes back what it wrote.

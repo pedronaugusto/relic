@@ -6,7 +6,7 @@
 //! `maintenance`'s loose-objects and incremental-repack tasks, and what
 //! writes loose objects and then moves a ref to them (a commit, a merge, a
 //! rebase, a cherry-pick, a tag, a fetch below `fetch.unpackLimit`),
-//! each stopped before
+//! a patch applied to the index and an autostash, each stopped before
 //! every `Io` call it makes and every state the disk could come back in
 //! after that tried. airlock's syncs and renames reach the simulated disk
 //! through its seam, at the strength each one has.
@@ -44,6 +44,8 @@ const commit_mod = @import("../commit/commit.zig");
 const merging = @import("../commit/merging.zig");
 const sequencer = @import("../commit/sequencer.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
+const stash = @import("../commit/stash.zig");
+const apply = @import("../patch/apply.zig");
 const fetch_mod = @import("../transport/fetch.zig");
 const platform = @import("../fs/platform.zig");
 const date = @import("../text.zig").date;
@@ -60,7 +62,7 @@ const granularity: Io.Duration = .fromSeconds(1);
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
-const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch };
+const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried };
 
 /// A directory tree held in memory: what is put on the simulated disk
 /// before a run, and what a crash state holds.
@@ -318,6 +320,7 @@ pub const Case = struct {
         const image = c.seed();
         for (image.dirs.items) |d| try fs.mkdir(d);
         for (image.files.items) |f| try fs.write(f.path, f.bytes);
+        if (c.kind == .autostash or c.kind == .autostash_ref) try fs.write("a", uncommitted);
         if (c.kind == .index_write or c.kind == .commit) {
             try fs.write("a", "thr\n");
             try fs.write("dir/d", "dee\n");
@@ -412,6 +415,23 @@ pub const Case = struct {
                 const outcome = try fetch_mod.fetch(gpa, io, &repo, "./.git/source.git", .{ .refspecs = &.{"refs/heads/next:refs/heads/next"}, .tags = .none, .who = who, .means = .none });
                 // Below `fetch.unpackLimit`: stored loose.
                 if (outcome.pack != null or outcome.objects == 0) return error.NotLoose;
+            },
+            .apply_index => {
+                const outcome = try apply.apply(gpa, io, &repo, "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-one\n+six\n", .{ .target = .cached, .filters = null, .programs = null });
+                if (!outcome.written) return error.NotApplied;
+            },
+            .autostash, .autostash_ref => {
+                const place: stash.Autostash = if (c.kind == .autostash) .{ .file = autostash_file } else .{ .ref = .merge_autostash };
+                if (try stash.createAutostash(io, &repo, place, .{ .who = who, .filters = null, .programs = null }) == null) return error.NothingStashed;
+            },
+            .retried => {
+                const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
+                // Refused once its directory is made: the second try finds
+                // that there, and owes its name all the same.
+                c.h.?.setPlan(&.{ seam.fail(.sync_full, 1, seam.io_error), seam.fail(.sync_data, 1, seam.io_error) });
+                if (repo.writeTag(io, tag, .{})) |_| return error.NotRefused else |_| {}
+                c.h.?.setPlan(&.{});
+                try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = try repo.writeTag(io, tag, .{}) });
             },
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
@@ -533,7 +553,7 @@ pub const Case = struct {
                 }
             },
             else => {
-                var fsck = try git.capture(io, &.{ "fsck", "--full", "--no-progress", "--no-dangling" });
+                var fsck = try git.capture(io, &.{ "fsck", "--full", "--cache", "--no-progress", "--no-dangling" });
                 defer fsck.deinit(git.gpa);
                 if (fsck.code != 0) {
                     std.debug.print("git fsck ({d}):\n{s}{s}\n", .{ fsck.code, fsck.stdout, fsck.stderr });
@@ -557,8 +577,12 @@ pub const Case = struct {
             .merge => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
             .rebase => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "third" }, .{ .name = "refs/heads/next", .old = second } }),
             .cherry_pick => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "second" }, .{ .name = "refs/heads/next", .old = second } }),
-            .tag => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .old = second }, .{ .name = "refs/tags/v1", .subject = moved } }),
+            .tag, .retried => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .old = second }, .{ .name = "refs/tags/v1", .subject = moved } }),
             .fetch => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .subject = "second" } }),
+            .autostash, .autostash_ref => {
+                try expectHeads(io, git, &.{first}, &.{second});
+                try expectWork(io, git, c.kind);
+            },
             // Packing moves no ref, and expiring and pruning move none:
             // each is where it was at every crash.
             .pack_refs, .reflog_expire, .prune, .commit_graph => {
@@ -567,7 +591,7 @@ pub const Case = struct {
             .repack, .repack_cruft, .repack_geometric, .loose_objects, .incremental_repack => {
                 try expectHeads(io, git, &.{first}, &.{second});
             },
-            .index_write, .checkout => {
+            .index_write, .apply_index, .checkout => {
                 try expectHeads(io, git, &.{first}, &.{second});
                 const head = try git.line(io, &.{ "symbolic-ref", "HEAD" });
                 defer git.gpa.free(head);
@@ -633,6 +657,34 @@ fn expectHeads(io: Io, git: *testgit.Repo, main: []const []const u8, next: []con
 
 /// The subject of what the run writes.
 const moved = "moved";
+
+/// What `a` holds that no commit does when an autostash is made.
+const uncommitted = "new\n";
+const autostash_file = "rebase-merge/autostash";
+
+/// The uncommitted work is in the working tree still, or in the stash the
+/// autostash's name leads git to.
+fn expectWork(io: Io, git: *testgit.Repo, kind: Kind) !void {
+    if (git.readFile(io, "a")) |here| {
+        defer git.gpa.free(here);
+        if (std.mem.eql(u8, here, uncommitted)) return;
+    } else |err| if (err != error.FileNotFound) return err;
+    const name = if (kind == .autostash_ref) try git.gpa.dupe(u8, "MERGE_AUTOSTASH") else git.readFile(io, ".git/" ++ autostash_file) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.debug.print("the uncommitted work is gone, and no autostash names it\n", .{});
+            return error.WorkLost;
+        },
+        else => |e| return e,
+    };
+    defer git.gpa.free(name);
+    const spec = try git.gpa.print("{s}:a", .{std.mem.trimEnd(u8, name, "\n")});
+    defer git.gpa.free(spec);
+    var kept = try git.capture(io, &.{ "cat-file", "blob", spec });
+    defer kept.deinit(git.gpa);
+    if (kept.code == 0 and std.mem.eql(u8, kept.stdout, uncommitted)) return;
+    std.debug.print("the uncommitted work is gone: git cat-file blob {s} ({d}):\n{s}{s}\n", .{ spec, kept.code, kept.stdout, kept.stderr });
+    return error.WorkLost;
+}
 
 /// A ref, the object it was at, "" for none, and the subject of the one the
 /// run may have put it at, `null` where it moves none.
@@ -723,7 +775,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
         // among the first: what a merge leaves unsynced in the working tree
         // and `.git` multiplies the states after those.
         .max_states = switch (kind) {
-            .merge, .rebase, .cherry_pick, .fetch, .commit => 64,
+            .merge, .rebase, .cherry_pick, .fetch, .commit, .autostash, .autostash_ref => 64,
             else => 256,
         },
         .max_steps = 1_000_000,
@@ -823,6 +875,28 @@ test "every crash: a fetch stored loose and its ref, files" {
 
 test "every crash: a fetch stored loose and its ref, reftable" {
     try inFormat(.fetch, .reftable);
+}
+
+test "every crash: a patch applied to the index" {
+    // The index is the same file whatever the refs are kept in.
+    try inFormat(.apply_index, .files);
+}
+
+test "every crash: an autostash a file names" {
+    // The name is the same file whatever the refs are kept in.
+    try inFormat(.autostash, .files);
+}
+
+test "every crash: an autostash a ref names, files" {
+    try inFormat(.autostash_ref, .files);
+}
+
+test "every crash: an autostash a ref names, reftable" {
+    try inFormat(.autostash_ref, .reftable);
+}
+
+test "every crash: an object written at the second try, and its ref" {
+    try inFormat(.retried, .files);
 }
 
 test "every crash: an index write, racily clean files included" {

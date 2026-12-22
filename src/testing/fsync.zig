@@ -8,6 +8,7 @@ const testing = std.testing;
 const Io = std.Io;
 const testgit = @import("git.zig");
 const repo_mod = @import("../repo/repo.zig");
+const clone_mod = @import("../transport/clone.zig");
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
 const Oid = hash.Oid;
@@ -211,6 +212,47 @@ test "a refreshed core.sharedRepository reaches every writer" {
     try expect.equal(fs.Shared.group, repo.refStore().sharedPermissions());
     try expect.equal(fs.Shared.group, repo.objectDatabase().sharedPermissions());
     try expect.equal(fs.Shared.group, repo.indexLock().shared);
+}
+
+test "a clone of a repository here syncs and shares its pack as its own configuration says, whatever the other's does" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const from = try source.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(from);
+    const Seen = struct { files: u32, directories: u32, packs: u32 = 0, modes: u32 = 0 };
+    var seen: [2]Seen = undefined;
+    for (&seen, 0..) |*got, i| {
+        if (i == 1) {
+            try source.setConfig(io, "core.fsync", "none");
+            try source.setConfig(io, "core.sharedRepository", "0600");
+        }
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const h = try seam.Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const seam_io = h.io();
+        var repo = try clone_mod.clone(gpa, seam_io, from, tmp.dir, .{
+            .bare = true,
+            .means = .none,
+            .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 },
+        });
+        defer repo.deinit(seam_io);
+        got.* = .{ .files = h.count(.sync_full) + h.count(.sync_data) + h.count(.sync_plain) + h.count(.sync_barrier) + h.count(.sync_writeout), .directories = h.count(.sync_dir) };
+        var packs = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer packs.close(io);
+        var it = packs.iterate();
+        while (try it.next(io)) |entry| {
+            const stat = try packs.statFile(io, entry.name, .{});
+            got.packs += 1;
+            got.modes |= @as(u32, stat.permissions.toMode()) & 0o777;
+        }
+    }
+    try testing.expect(seen[0].packs != 0 and seen[0].files != 0);
+    try expect.equal(seen[0], seen[1]);
 }
 
 /// How a ref comes to name an object just written, each past

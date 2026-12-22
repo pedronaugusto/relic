@@ -2093,11 +2093,10 @@ pub const Odb = struct {
         const final = looseName(oid, &final_buf);
 
         const shared = odb.backendData().options.shared;
-        var fan_out_made = false;
         var file = source.directory().createFile(io, temp, .{ .exclusive = true, .permissions = object_permissions }) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (source.directory().createDir(io, text[0..2], .default_dir)) |_| {
-                    fan_out_made = true;
+                    odb.noteFanOut();
                     try fs.adjustShared(io, source.directory(), text[0..2], shared);
                 } else |e| switch (e) {
                     error.PathAlreadyExists => {},
@@ -2143,7 +2142,7 @@ pub const Odb = struct {
         };
 
         try finalizeLoose(io, source.directory(), temp, final, odb.backendData().options.create_object);
-        odb.noteLooseObject(oid, fan_out_made);
+        odb.noteLooseObject(oid);
         odb.stats.loose_written += 1;
     }
 
@@ -3122,15 +3121,24 @@ pub const Odb = struct {
 
     /// Note that a loose object was renamed into its fan-out directory, for
     /// `syncBatch` and for the names listed.
-    fn noteLooseObject(odb: *Odb, oid: Oid, fan_out_made: bool) void {
+    fn noteLooseObject(odb: *Odb, oid: Oid) void {
         const data = odb.backendData();
         data.loose_list.add(data.gpa, oid);
-        switch (odb.looseSync()) {
-            .batch, .per_file => {},
-            .none, .ordered => return,
-        }
-        data.unsynced_fanouts.set(oid.raw()[0]);
-        if (fan_out_made) data.unsynced_objects_dir = true;
+        if (odb.namesSynced()) data.unsynced_fanouts.set(oid.raw()[0]);
+    }
+
+    /// Note that `objects` received a fan-out directory, whatever becomes of
+    /// the object it was made for: the next one finds it there.
+    fn noteFanOut(odb: *Odb) void {
+        if (odb.namesSynced()) odb.backendData().unsynced_objects_dir = true;
+    }
+
+    /// Whether `core.fsync` asks for a loose object's name as well.
+    fn namesSynced(odb: *Odb) bool {
+        return switch (odb.looseSync()) {
+            .batch, .per_file => true,
+            .none, .ordered => false,
+        };
     }
 
     /// Write a pack holding exactly these objects, into `pack_dir`.
@@ -3297,12 +3305,12 @@ pub const Odb = struct {
             // A pack written into the database is synced as `core.fsync`
             // says; one streamed to a caller is the caller's.
             .fsync = switch (target) {
-                .dir => odb.backendData().options.fsync,
+                .dir => (options.into orelse odb).backendData().options.fsync,
                 .stream => .off,
             },
             .compression = options.compression,
             .reverse_index = options.reverse_index,
-            .shared = odb.backendData().options.shared,
+            .shared = (options.into orelse odb).backendData().options.shared,
             .mtimes = switch (target) {
                 .dir => options.mtimes,
                 .stream => null,
@@ -4725,9 +4733,8 @@ pub const ObjectStream = struct {
         s.file = null;
         var hex: [hash.max_hex_len]u8 = undefined;
         const text = oid.hex(&hex);
-        var fan_out_made = false;
         if (s.dir.get().createDir(io, text[0..2], .default_dir)) |_| {
-            fan_out_made = true;
+            s.odb.noteFanOut();
             try fs.adjustShared(io, s.dir.get(), text[0..2], s.odb.backendData().options.shared);
         } else |err| switch (err) {
             error.PathAlreadyExists => {},
@@ -4748,7 +4755,7 @@ pub const ObjectStream = struct {
             return err;
         };
         s.finished = true;
-        s.odb.noteLooseObject(oid, fan_out_made);
+        s.odb.noteLooseObject(oid);
         return oid;
     }
 
@@ -4824,6 +4831,10 @@ pub const DeltaEncoding = enum {
 pub const PackOptions = struct {
     /// Retain the result until its ref transaction finishes.
     keep: bool = false,
+    /// The database the pack is written into, whose `core.fsync` and
+    /// `core.sharedRepository` its files follow: another repository's, when
+    /// its directory is what `writePack` is given. `null` is this one.
+    into: ?*const Odb = null,
     /// How many tasks build the pack, through the caller's `std.Io`
     /// (`Io.Group.async`): zero for one per processor the machine has, one
     /// for none at all — the writer then runs on the calling task alone,

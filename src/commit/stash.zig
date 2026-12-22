@@ -1460,13 +1460,19 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, options: Aut
             var buf: [hash.max_hex_len + 1]u8 = undefined;
             const hex = made.hex(buf[0..hash.max_hex_len]);
             buf[hex.len] = '\n';
-            try state_file.write(io, repo.gitDirectory(), sub_path, buf[0 .. hex.len + 1]);
+            // A ref in all but name: the stash is durable before it, and it
+            // before the reset takes the work away.
+            try repo.objectDatabase().syncBatch(io);
+            try state_file.writeSynced(io, repo.gitDirectory(), sub_path, buf[0 .. hex.len + 1], repo.refStore().referenceSync());
         },
         .ref => |root| {
             var tx = repo.beginRefs();
             defer tx.deinit(io);
             try tx.change(root.name(), .{ .direct = made }, .must_not_exist, .{ .no_deref = true });
             try tx.commit(io, null);
+            // A ref in a file is synced and its name is not, as git leaves
+            // it; this one alone names the work the reset takes away.
+            if (repo.refStore().refFormat() == .files and repo.refStore().referenceSync() != .none) try fs.syncDirectory(io, repo.gitDirectory(), ".");
         },
     }
     resetToHead(io, repo, options) catch |err| {
