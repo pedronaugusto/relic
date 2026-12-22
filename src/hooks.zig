@@ -1235,6 +1235,7 @@ test "an executable hook with no #! line is run by sh, as git's is" {
     const io = testing.io;
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
+    repo.defaults = &testgit.settings_with_hooks;
     var environ = try testEnviron(gpa);
     defer environ.deinit();
     for ([_][]const u8{ "echo \"ran $# $1\"\n", "" }) |text| {

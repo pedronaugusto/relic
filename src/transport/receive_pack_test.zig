@@ -1208,6 +1208,9 @@ test "a push of commits the repository's refs reach opens no more files over a l
     for ([_]usize{ 20, 200 }, &opened) |commits, *count| {
         var target = try longHistory(gpa, io, commits);
         defer target.deinit();
+        // The maintenance after a push writes a commit-graph for a hundred
+        // commits and more, as git's does.
+        try target.setConfig(io, "receive.autogc", "false");
         const tip = try target.line(io, &.{ "rev-parse", "main" });
         defer gpa.free(tip);
         const below = try target.line(io, &.{ "rev-parse", "main~3" });

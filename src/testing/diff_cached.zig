@@ -377,7 +377,8 @@ test "a comparison with the index reads the trees on the way to what is staged o
     try git.exec(io, &.{ "add", "staged", "bz" });
     const theirs = try git.run(io, &.{ "diff-index", "--cached", "--raw", "--no-abbrev", "HEAD" });
     defer gpa.free(theirs);
-    for (dirs[0..4]) |dir| for ([_][]const u8{ "", "/sub" }) |sub| {
+    // git finds a tree through the one above it: the lower goes first.
+    for (dirs[0..4]) |dir| for ([_][]const u8{ "/sub", "" }) |sub| {
         const rev = try std.mem.concat(gpa, u8, &.{ "HEAD:", dir, sub });
         defer gpa.free(rev);
         try dropObject(gpa, io, &git, rev);

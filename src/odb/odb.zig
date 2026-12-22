@@ -6970,6 +6970,8 @@ test "object discovery preserves optional index and hint read resources" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(base, "pack");
+    // One that does not parse, passed over once it is read.
+    try tmp.dir.writeFile(base, .{ .sub_path = "pack/multi-pack-index", .data = "nope" });
     const faults = try shakedown.FaultIo.init(std.testing.allocator, base, .{ .track_paths = false });
     defer faults.deinit();
     const io = faults.io();

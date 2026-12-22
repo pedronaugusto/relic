@@ -118,15 +118,18 @@ test "a cancel that lands in writing a submodule's log is returned, not written 
     defer changes.deinit();
 
     const Write = struct {
-        repo: *repo_mod.Repository,
         root: Io.Dir,
         changes: []const diff.Change,
         pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
         pub fn run(w: *@This(), run_io: Io) !void {
-            var writer = try submodule_diff.DiffWriter.init(gpa, w.repo, null);
+            // The superproject's own for each run: it lists a directory of
+            // loose objects once, and every run is to make the same calls.
+            var super = try repo_mod.Repository.open(gpa, io, w.root, .{});
+            defer super.deinit(io);
+            var writer = try submodule_diff.DiffWriter.init(gpa, &super, null);
             var out: Io.Writer.Allocating = .init(gpa);
             defer out.deinit();
-            try diff.unified(gpa, run_io, &out.writer, .{ .db = w.repo.objectDatabase(), .changes = w.changes, .submodules = writer.writer() }, .{ .submodule = .log });
+            try diff.unified(gpa, run_io, &out.writer, .{ .db = super.objectDatabase(), .changes = w.changes, .submodules = writer.writer() }, .{ .submodule = .log });
         }
         pub fn check(_: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(check_io, result, injected);
@@ -142,6 +145,6 @@ test "a cancel that lands in writing a submodule's log is returned, not written 
             }
         }
     };
-    var w: Write = .{ .repo = &repo, .root = git.dir, .changes = changes.items };
+    var w: Write = .{ .root = git.dir, .changes = changes.items };
     try testing_io.everyCancel(gpa, io, &w);
 }

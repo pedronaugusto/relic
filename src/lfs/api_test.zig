@@ -199,21 +199,21 @@ test "a request that ends in an error has closed the answer it was given" {
     const gpa = testing.allocator;
     const io = testing.io;
     const Script = struct {
-        /// The helpers cannot be told that the credential works.
-        fn untold(s: *Scripted, _: Io, _: Scripted.Asked) lfsapi.Error!Scripted.Answer {
-            s.client.options.means.programs = null;
+        fn taken(_: *Scripted, _: Io, _: Scripted.Asked) lfsapi.Error!Scripted.Answer {
             return .{ .status = .ok };
         }
         fn refusedShort(_: *Scripted, _: Io, _: Scripted.Asked) lfsapi.Error!Scripted.Answer {
             return .{ .status = .unauthorized, .challenges_lost = true };
         }
     };
-    const Case = struct { answer: @FieldType(Scripted, "answer"), want: lfsapi.Error };
+    const Case = struct { password: []const u8, answer: @FieldType(Scripted, "answer"), want: lfsapi.Error };
     for ([_]Case{
-        .{ .answer = Script.untold, .want = error.ProgramsNotGranted },
-        .{ .answer = Script.refusedShort, .want = error.OutOfMemory },
+        // The credential works, and the helpers cannot be told: none is
+        // written a value with a carriage return.
+        .{ .password = "sec\rret", .answer = Script.taken, .want = error.CredentialValueUnsafe },
+        .{ .password = "secret", .answer = Script.refusedShort, .want = error.OutOfMemory },
     }) |case| {
-        var a = try Asking.init(gpa, io, &.{.{ .name = "helper", .password = "secret" }}, "", case.answer);
+        var a = try Asking.init(gpa, io, &.{.{ .name = "helper", .password = case.password }}, "", case.answer);
         defer a.deinit();
         a.grant();
         try expect.failure(case.want, a.scripted.client.send(io, .{ .method = .GET, .url = "http://lfs.example/r.git/info/lfs/locks" }));
@@ -366,6 +366,9 @@ test "a server for the default remote is opened with another allocator than its 
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/refs/heads/main", .data = "1111111111111111111111111111111111111111\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[core]\n\trepositoryformatversion = 0\n" ++
         "[branch \"main\"]\n\tremote = mine\n[remote \"mine\"]\n\turl = http://lfs.example/r.git\n" });
+    // Found here, git-lfs's settings are not looked for in the branch's
+    // commit, which is not there.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".lfsconfig", .data = "" });
     var repo = try core.repo.Repository.open(gpa, io, tmp.dir, .{ .discover = false });
     defer repo.deinit(io);
     var memory: std.heap.ArenaAllocator = .init(gpa);

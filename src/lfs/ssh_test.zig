@@ -814,7 +814,9 @@ test "a download over git-lfs-transfer that cannot be stored, or is canceled as 
     const io = testing.io;
     var s = try Ssh.init("");
     defer s.deinit();
-    // A pipe gives a read 64 KiB at most: 128 reads and more for the whole.
+    // The first write takes 128 KiB, and what is read ahead of it is one
+    // packet more. How many reads that is, the system says, and what the
+    // other end writes to its standard error as the pipe closes is read too.
     const big = try t.noise(gpa, 8 << 20, 44);
     defer gpa.free(big);
     var d = try s.repo("ours", &.{.{ "b.bin", big }});
@@ -823,7 +825,7 @@ test "a download over git-lfs-transfer that cannot be stored, or is canceled as 
     for ([_]error{ NoSpaceLeft, Canceled }{ error.NoSpaceLeft, error.Canceled }) |failure| {
         try t.emptyStore(s.fx, d);
         const plan = [_]shakedown_mod.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1, .path = .{ .contains = "lfs/tmp/" } } }, .fault = .{ .fail = failure } }};
-        const faults = try shakedown_mod.FaultIo.init(gpa, io, .{ .plan = &plan });
+        const faults = try shakedown_mod.FaultIo.init(gpa, io, .{ .plan = &plan, .trace = .all });
         defer faults.deinit();
         const fio = faults.io();
         {
@@ -834,6 +836,8 @@ test "a download over git-lfs-transfer that cannot be stored, or is canceled as 
             try expect.failure(failure, lfstransfer.fetch(fio, server, &repo, .{}));
         }
         try expect.equal(@as(usize, 1), faults.fired().len);
-        try testing.expect(faults.count(.file_read_streaming) < 64);
+        const read = testing_io.moved(faults, .file_read_streaming);
+        errdefer std.debug.print("{t}: {d} bytes read\n", .{ failure, read });
+        try testing.expect(read < 512 << 10);
     }
 }

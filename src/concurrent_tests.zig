@@ -67,6 +67,7 @@ test {
     _ = @import("fs/fs.zig");
     _ = @import("grep.zig");
     _ = @import("hooks.zig");
+    _ = @import("lfs/server.zig");
     _ = @import("lfs/transfer.zig");
     _ = @import("odb/index_pack.zig");
     _ = @import("odb/keep.zig");

@@ -77,6 +77,7 @@ test {
     _ = @import("index/index.zig");
     _ = @import("index/untracked.zig");
     _ = @import("lfs/mime_sniff.zig");
+    _ = @import("lfs/server.zig");
     _ = @import("lfs/transfer.zig");
     _ = @import("merge/ort.zig");
     _ = @import("odb/accelerators/chunks.zig");

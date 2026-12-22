@@ -27,6 +27,7 @@ const Corpus = struct {
         var c: Corpus = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .objects = undefined };
         errdefer c.tmp.cleanup();
         try c.tmp.dir.createDirPath(io, "objects/pack");
+        try c.tmp.dir.createDirPath(io, "written");
         c.objects = try c.tmp.dir.openDir(io, "objects", .{ .iterate = true });
         errdefer c.deinit(gpa, io);
 
@@ -67,10 +68,12 @@ const Corpus = struct {
     }
 
     /// Write the corpus as one pack through `io` and say what was written.
+    /// The pack goes outside the database, whose objects stay loose for the
+    /// next write to read.
     fn write(c: *Corpus, gpa: std.mem.Allocator, io: Io, options: odb_mod.PackOptions) !pack_mod.WriteReport {
         var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{ .probe_timestamp_resolution = false });
         defer db.deinit(io);
-        var pack_dir = try c.objects.openDir(io, "pack", .{ .iterate = true });
+        var pack_dir = try c.tmp.dir.openDir(io, "written", .{ .iterate = true });
         defer pack_dir.close(io);
         return db.writePack(io, pack_dir, c.entries.items, options);
     }
@@ -249,7 +252,7 @@ fn writeWith(corpus: *Corpus, gpa: std.mem.Allocator, io: Io, options: odb_mod.P
 }
 
 fn leftovers(corpus: *Corpus, io: Io) !usize {
-    var pack_dir = try corpus.objects.openDir(io, "pack", .{ .iterate = true });
+    var pack_dir = try corpus.tmp.dir.openDir(io, "written", .{ .iterate = true });
     defer pack_dir.close(io);
     var n: usize = 0;
     var it = pack_dir.iterate();
@@ -353,9 +356,10 @@ test "objects repacked from packs are read by several tasks, and the pack is the
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
         const parallel = try Repack.write(&corpus, gpa, io, tasks.io(), 4);
-        // Headers, packed bodies and deflation, three submissions each,
-        // plus one submission for the second search group.
-        try tasks.state.expectSettled(10, 0);
+        // Packed bodies and deflation, three submissions each, plus one for
+        // the second search group. The headers of packed objects are read
+        // on the calling task.
+        try tasks.state.expectSettled(7, 0);
         try std.testing.expect(parallel.name.eql(serial.name));
         try expect.equal(serial.deltas, parallel.deltas);
     }
@@ -902,7 +906,7 @@ const CancelRun = struct {
 
     /// What the pack directory holds: nothing a canceled write left.
     fn packFiles(c: *Corpus, io: Io) !usize {
-        var dir = try c.objects.openDir(io, "pack", .{ .iterate = true });
+        var dir = try c.tmp.dir.openDir(io, "written", .{ .iterate = true });
         defer dir.close(io);
         var it = dir.iterate();
         var n: usize = 0;
@@ -923,8 +927,8 @@ const CancelRun = struct {
             const counted = try write(counter.io(), c, gpa, .{ .threads = threads });
             try std.testing.expect(counted.name.eql(plain.name));
             try std.testing.expect(cancel.points(&counter) >= @as(u64, if (threads == 1) 1 else 4) * entries);
-            try c.objects.deleteTree(io, "pack");
-            try c.objects.createDirPath(io, "pack");
+            try c.tmp.dir.deleteTree(io, "written");
+            try c.tmp.dir.createDirPath(io, "written");
         }
         // Canceled halfway, the write returns `error.Canceled` and leaves
         // no file behind. Alone it asks no point after; on tasks the

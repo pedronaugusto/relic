@@ -436,22 +436,32 @@ test "rm refuses a submodule behind a symbolic link, as git's does" {
     try ours.dir.access(io, "elsewhere/s", .{});
 }
 
-test "rm stages .gitmodules under the attributes it has, as git's does" {
-    var theirs = try submodules(.none);
-    defer theirs.deinit();
-    var ours = try submodules(.none);
-    defer ours.deinit();
-    for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
-        try repo.writeFile(io, ".gitattributes", ".gitmodules text eol=crlf\n");
-        try repo.exec(io, &.{ "add", ".gitattributes" });
-        try repo.exec(io, &.{ "commit", "-q", "-m", "attributes" });
-        const text = try repo.dir.readFileAlloc(io, ".gitmodules", gpa, .unlimited);
-        defer gpa.free(text);
-        const crlf = try std.mem.replaceOwned(u8, gpa, text, "\n", "\r\n");
-        defer gpa.free(crlf);
-        try repo.writeFile(io, ".gitmodules", crlf);
+test "rm stages .gitmodules under the attributes it has, and refuses one with a change not staged, as git's does" {
+    for ([_]bool{ false, true }, 0..) |changed, n| {
+        var theirs = try submodules(.none);
+        defer theirs.deinit();
+        var ours = try submodules(.none);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try repo.writeFile(io, ".gitattributes", ".gitmodules text eol=crlf\n");
+            try repo.exec(io, &.{ "add", ".gitattributes" });
+            try repo.exec(io, &.{ "commit", "-q", "-m", "attributes" });
+            const text = try repo.dir.readFileAlloc(io, ".gitmodules", gpa, .unlimited);
+            defer gpa.free(text);
+            const crlf = try std.mem.replaceOwned(u8, gpa, text, "\n", "\r\n");
+            defer gpa.free(crlf);
+            try repo.writeFile(io, ".gitmodules", crlf);
+            // git takes a file of another size than the index's for changed.
+            try repo.exec(io, &.{ "add", ".gitmodules" });
+            if (!changed) continue;
+            const edited = try std.mem.concat(gpa, u8, &.{ crlf, "\tupdate = none\r\n" });
+            defer gpa.free(edited);
+            try repo.writeFile(io, ".gitmodules", edited);
+        }
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+        const kept = if (ours.dir.access(io, "sub/s", .{})) |_| true else |_| false;
+        try expect.equal(changed, kept);
     }
-    try compare(&theirs, &ours, 0, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
 }
 
 /// A cone-mode sparse checkout of `keep`: `out` is outside it.

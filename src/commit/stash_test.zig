@@ -665,7 +665,7 @@ test "a stash in a sparse checkout leaves what is outside the patterns off the d
             defer gpa.free(blob);
             const info = try gpa.print("100644,{s},out/x.txt", .{blob});
             defer gpa.free(info);
-            try twin.both(io, &.{ "update-index", "--cacheinfo", info });
+            try twin.both(io, &.{ "update-index", "--add", "--cacheinfo", info });
             try twin.both(io, &.{ "update-index", "--skip-worktree", "out/x.txt" });
             try twin.git.exec(io, &.{ "stash", "push", "-q", "--keep-index" });
             _ = (try stash.push(io, &repo, .{ .who = who, .keep_index = true })).?;

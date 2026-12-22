@@ -573,10 +573,11 @@ test "the directories refs share are looked up once for a transaction that creat
     for ([_][]const u8{ "refs/heads", "refs/heads/a/b/c/d/e/f/g/h" }, &reads) |folder, *out| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        var repo = try threeTables(gpa, io, tmp.dir);
-        defer repo.deinit(io);
+        // The tables opened through it are closed with the repository.
         const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
         defer faults.deinit();
+        var repo = try threeTables(gpa, io, tmp.dir);
+        defer repo.deinit(io);
         var tx = repo.beginRefs();
         defer tx.deinit(faults.io());
         for (0..200) |i| {
@@ -963,10 +964,11 @@ test "a table whose list was never put in place is not left behind" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var repo = try threeTables(gpa, io, tmp.dir);
-    defer repo.deinit(io);
+    // The tables opened through it are closed with the repository.
     const h = try seam.Seam.create(gpa, io, .{ .plan = &.{seam.fail(.sync_dir, 1, seam.io_error)} });
     defer h.destroy();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
     {
         var tx = repo.beginRefs();
         defer tx.deinit(h.io());
