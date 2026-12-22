@@ -144,7 +144,8 @@ pub const PushOptions = struct {
     /// `-m`: the stash is then `On <branch>: <message>`.
     message: ?[]const u8 = null,
     /// `--keep-index`: what is staged stays, in the index and in the working
-    /// tree.
+    /// tree, one outside a sparse checkout's patterns too, whether the index
+    /// is sparse or full.
     keep_index: bool = false,
     untracked: Untracked = .none,
     /// Only these paths: each names a file, a directory, or a glob in which
@@ -1501,12 +1502,15 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
     defer _ = io.swapCancelProtection(protection);
     const now: ?Oid = save(io, repo, autostashPush(options), .create) catch null;
     if (now == null or !now.?.eql(made)) {
+        // glint-ignore: Z026 -- the reset's error is the one reported; the name stays, and the work with it
         store(io, repo, made, .{ .who = options.who, .message = "autostash" }) catch return;
     }
+    // glint-ignore: Z026 -- the reset's error is the one reported; a name left behind holds the same work
     forgetAutostash(io, repo, place) catch return;
     // The directory made for the name, unless it holds anything else.
     switch (place) {
         .file => |sub_path| if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| {
+            // glint-ignore: Z026 -- an empty directory left behind holds nothing
             _ = fs.removeIfEmpty(io, repo.gitDirectory(), parent) catch return;
         },
         .ref => {},

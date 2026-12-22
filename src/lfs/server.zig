@@ -269,6 +269,7 @@ const Holdings = struct {
         var group: Io.Group = .init;
         defer group.cancel(io);
         for (1..@max(1, @min(at_once, h.objects.len))) |_| {
+            // glint-ignore: Z026 -- with no task to be had, this one asks for them all
             group.concurrent(io, work, .{h}) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => break,
             };
@@ -281,8 +282,9 @@ const Holdings = struct {
     fn work(h: *Holdings) Io.Cancelable!void {
         const c = h.call;
         while (h.failure() == null) {
-            const i = h.next.fetchAddWrapping(.fromRaw(1), .monotonic).raw();
-            if (i >= h.objects.len) return;
+            const claimed = h.next.fetchAddWrapping(.fromRaw(1), .monotonic);
+            if (claimed.compare(.fromRaw(h.objects.len)) != .lt) return;
+            const i = claimed.raw();
             const pointer = pointerOf(h.objects[i]) orelse {
                 h.held[i] = false;
                 continue;

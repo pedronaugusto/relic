@@ -660,13 +660,18 @@ test "a stash in a sparse checkout leaves what is outside the patterns off the d
             try twin.expectSameState(io, &.{ "dir/c.txt", "out/x.txt", "out/deep/y.txt" });
 
             // What is staged outside the patterns is stashed, and with
-            // `--keep-index` comes onto the disk.
+            // `--keep-index` comes onto the disk. git leaves it off with a
+            // sparse index, and cannot pop the stash then: relic's is held
+            // to what git does with a full one. It is staged there, since
+            // `update-index` leaves a sparse directory beside its file.
             const blob = try twin.git.line(io, &.{ "rev-parse", ":a.txt" });
             defer gpa.free(blob);
             const info = try gpa.print("100644,{s},out/x.txt", .{blob});
             defer gpa.free(info);
-            try twin.both(io, &.{ "update-index", "--add", "--cacheinfo", info });
+            try twin.both(io, &.{ "sparse-checkout", "reapply", "--no-sparse-index" });
+            try twin.both(io, &.{ "update-index", "--cacheinfo", info });
             try twin.both(io, &.{ "update-index", "--skip-worktree", "out/x.txt" });
+            try twin.relic.exec(io, &.{ "sparse-checkout", "reapply", kind });
             try twin.git.exec(io, &.{ "stash", "push", "-q", "--keep-index" });
             _ = (try stash.push(io, &repo, .{ .who = who, .keep_index = true })).?;
             try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2" });

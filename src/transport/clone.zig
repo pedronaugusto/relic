@@ -466,6 +466,7 @@ fn isEmpty(io: Io, dir: Io.Dir) Self.Error!bool {
 fn removeJunk(io: Io, dir: Io.Dir) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
+    // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be removed is left
     var listed = dir.openDir(io, ".", .{ .iterate = true }) catch return;
     defer listed.close(io);
     // A removal may move the listing past an entry, so it is read again
@@ -474,7 +475,9 @@ fn removeJunk(io: Io, dir: Io.Dir) void {
     for (0..16) |_| {
         var removed = false;
         var it = listed.iterate();
+        // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be listed is left
         while (it.next(io) catch return) |entry| {
+            // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be removed is left
             listed.deleteTree(io, entry.name) catch continue;
             removed = true;
         }

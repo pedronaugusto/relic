@@ -2103,9 +2103,11 @@ fn putBack(st: *State) void {
     const wt = st.workTree() orelse return;
     const protection = st.io.swapCancelProtection(.blocked);
     defer _ = st.io.swapCancelProtection(protection);
+    // glint-ignore: Z026 -- the write's error is the one reported; a file that will not go stays
     while (st.created.pop()) |created| takeBack(st, wt, created) catch continue;
     while (st.aside.pop()) |aside| restore(st, wt, aside) catch {
         const kept = aside.kept orelse continue;
+        // glint-ignore: Z026 -- no memory to say where the old file is; the write's error is reported
         if (st.options.diagnostic) |d| d.add(kept, .old_file_kept_here) catch continue;
     };
 }

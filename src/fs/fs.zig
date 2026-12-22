@@ -1083,6 +1083,7 @@ pub fn removeLeftover(io: Io, dir: Io.Dir, name: []const u8) void {
 pub fn removeLeftoverTree(io: Io, dir: Io.Dir, name: []const u8) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
+    // glint-ignore: Z026 -- what will not go stays for the next clean, as in `removeLeftover`
     dir.deleteTree(io, name) catch return;
 }
 

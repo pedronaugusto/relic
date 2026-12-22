@@ -598,6 +598,7 @@ const Run = struct {
     /// A calling task that was canceled hears nothing more.
     fn say(r: *Run, event: Event) void {
         if (r.events) |q| {
+            // glint-ignore: Z026 -- closed by a calling task that was canceled, which hears nothing more
             q.putOneUncancelable(r.io(), event) catch |err| switch (err) {
                 error.Closed => {},
             };

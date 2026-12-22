@@ -447,7 +447,7 @@ fn peakOfBlame(gpa: Allocator, io: Io, commits: usize, text_len: usize) !usize {
     const a = h.arena.allocator();
     const line_len = 128;
     const bytes = try a.alloc(u8, text_len);
-    for (bytes, 0..) |*b, i| b.* = if (i % line_len == line_len - 1) '\n' else 'a' + @as(u8, @intCast(i / line_len % 26));
+    for (bytes, 0..) |*b, i| b.* = if (i % line_len == line_len - 1) '\n' else 'a' + @as(u8, @intCast((i / line_len) % 26));
     var files: History.Files = .empty;
     try files.put(a, "f", bytes);
     var tip = try h.commit(&files, &.{}, 1000);

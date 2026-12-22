@@ -877,10 +877,10 @@ pub fn processFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file_o
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
-    const parent_path = std.fs.path.dirname(path);
+    const parent_path = std.Io.Dir.path.dirname(path);
     var parent = if (parent_path) |p| try dir.openDir(io, p, .{}) else dir;
     defer if (parent_path != null) parent.close(io);
-    try fs.atomicWrite(io, parent, std.fs.path.basename(path), result.written(), .{ .prefix = "git-interpret-trailers-", .permissions = .destination });
+    try fs.atomicWrite(io, parent, std.Io.Dir.path.basename(path), result.written(), .{ .prefix = "git-interpret-trailers-", .permissions = .destination });
 }
 
 /// git's `strbuf_complete_line`.

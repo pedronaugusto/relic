@@ -825,9 +825,8 @@ fn submoduleCommit(format: hash.Kind, f: *const patchparse.FilePatch) ?Oid {
         const line = text[first .. std.mem.findScalarPos(u8, text, first, '\n') orelse text.len];
         if (line.len == heading.len + hex_len and std.mem.startsWith(u8, line, heading)) {
             const name = line[heading.len..];
-            if (std.mem.startsWith(u8, name, f.old_oid_prefix)) {
-                if (Oid.parse(format, name)) |oid| return oid else |_| {}
-            }
+            // One that is no name is not what the `index` line begins either.
+            if (std.mem.startsWith(u8, name, f.old_oid_prefix)) return Oid.parse(format, name) catch null;
         }
     }
     return Oid.parse(format, f.old_oid_prefix) catch null;

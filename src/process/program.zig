@@ -472,10 +472,10 @@ pub fn lookupOnPath(gpa: Allocator, io: Io, path: ?[]const u8, name: []const u8)
                 },
                 else => null,
             };
-            const usable = if (stat) |found| found.kind != .directory and (windows or mayRun(io, candidate) catch |err| {
+            const usable = if (stat) |found| found.kind != .directory and (windows or (mayRun(io, candidate) catch |err| {
                 gpa.free(candidate);
                 return err;
-            }) else false;
+            })) else false;
             if (usable) return candidate;
             gpa.free(candidate);
         }

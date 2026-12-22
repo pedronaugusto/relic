@@ -25,6 +25,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -613,7 +614,7 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
 /// goes on.
 const Submodules = struct {
     gpa: Allocator,
-    wt: Io.Dir,
+    wt: aegis.own.Unowned(Io.Dir),
     asked: ?*worktree.SubmoduleProbe,
     /// The first submodule, by path, that could not be read.
     unreadable: ?[]u8 = null,
@@ -622,7 +623,7 @@ const Submodules = struct {
     fn init(gpa: Allocator, wt: Io.Dir, asked: ?*worktree.SubmoduleProbe) Submodules {
         return .{
             .gpa = gpa,
-            .wt = wt,
+            .wt = .of(wt),
             .asked = asked,
             .interface = .{ .vtable = &.{ .inspect = inspect }, .ignore_staged = if (asked) |probe| probe.ignore_staged else false },
         };
@@ -639,8 +640,8 @@ const Submodules = struct {
             error.SubmoduleUnreadable => return s.passOver(path),
             else => |e| return e,
         };
-        if (try gitlink.isBroken(s.gpa, io, s.wt, path)) return s.passOver(path);
-        const checked_out = (try gitlink.head(s.gpa, io, s.wt, path)) orelse return .{};
+        if (try gitlink.isBroken(s.gpa, io, s.wt.get(), path)) return s.passOver(path);
+        const checked_out = (try gitlink.head(s.gpa, io, s.wt.get(), path)) orelse return .{};
         return .{ .new_commits = !checked_out.eql(recorded) };
     }
 

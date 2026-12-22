@@ -2819,14 +2819,15 @@ test "an index read from a disk measures the filesystem it was read from" {
 /// An Io that puts "index.new" in the place of "index" as the first file
 /// is closed: another writer's rename between a read of the file and
 /// whatever looks at its name next.
-const Replacing = shakedown.Layer(struct { dir: Io.Dir, done: bool = false }, .{ .fileClose = replacingClose });
+const Replacing = shakedown.Layer(struct { dir: aegis.own.Unowned(Io.Dir), done: bool = false }, .{ .fileClose = replacingClose });
 
 fn replacingClose(userdata: ?*anyopaque, files: []const Io.File) void {
     const l = Replacing.of(userdata);
     l.base.vtable.fileClose(l.base.userdata, files);
     if (l.state.done) return;
     l.state.done = true;
-    l.state.dir.rename("index.new", l.state.dir, "index", l.base) catch |err| std.debug.panic("rename: {t}", .{err});
+    const dir = l.state.dir.get();
+    dir.rename("index.new", dir, "index", l.base) catch |err| std.debug.panic("rename: {t}", .{err});
 }
 
 test "an index's racy cutoff is the time of the file its entries were read from, whatever is at the name by then" {
@@ -2841,7 +2842,7 @@ test "an index's racy cutoff is the time of the file its entries were read from,
         try written.write(io, tmp.dir, name, .{});
         try fs.setTimestamps(io, tmp.dir, name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
     }
-    var replacing: Replacing = .init(io, .{ .dir = tmp.dir });
+    var replacing: Replacing = .init(io, .{ .dir = .of(tmp.dir) });
     var index = try Index.read(gpa, replacing.io(), tmp.dir, "index", .{ .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
     try std.testing.expect(replacing.state.done);

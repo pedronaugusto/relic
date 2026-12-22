@@ -22,9 +22,6 @@ const Scripted = struct {
     listener: Io.net.Server,
     port: u16,
     answer: *const Answer,
-    /// One line per request: `<method> <target>`.
-    log: std.ArrayList(u8) = .empty,
-    log_mutex: Io.Mutex = .init,
     /// How many bytes of the bodies `pour` writes the connections took.
     poured: std.atomic.Value(usize) = .init(0),
     task: Io.Future(void) = undefined,
@@ -53,20 +50,12 @@ const Scripted = struct {
         s.task.await(io);
         s.listener.deinit(io);
         s.handlers.cancel(io);
-        s.log.deinit(s.gpa);
         s.gpa.destroy(s);
     }
 
     /// `http://127.0.0.1:<port>/<path>`. The result is the caller's.
     fn url(s: *const Scripted, gpa: Allocator, path: []const u8) ![]u8 {
         return gpa.print("http://127.0.0.1:{d}/{s}", .{ s.port, path });
-    }
-
-    /// The requests seen so far. The result is the caller's.
-    fn requests(s: *Scripted, gpa: Allocator) ![]u8 {
-        s.log_mutex.lockUncancelable(s.io);
-        defer s.log_mutex.unlock(s.io);
-        return gpa.dupe(u8, s.log.items);
     }
 
     fn serve(s: *Scripted) void {
@@ -91,11 +80,6 @@ const Scripted = struct {
         var server = std.http.Server.init(&reader.interface, &writer.interface);
         while (true) {
             var request = server.receiveHead() catch return;
-            {
-                s.log_mutex.lockUncancelable(s.io);
-                defer s.log_mutex.unlock(s.io);
-                try s.log.print(s.gpa, "{s} {s}\n", .{ @tagName(request.head.method), request.head.target });
-            }
             try s.answer(s, &request);
         }
     }

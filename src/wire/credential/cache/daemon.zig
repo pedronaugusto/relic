@@ -486,11 +486,14 @@ fn testSocket(gpa: Allocator, io: Io, tmp: Io.Dir) ![]u8 {
     return Io.Dir.path.join(gpa, &.{ base, "run", "sock" });
 }
 
+/// How long a test waits for the daemon's end of a connection.
+const answer_limit: Io.Duration = .fromSeconds(10);
+
 /// The daemon's end of `client` is gone and it said nothing: the read ends,
 /// or is reset. A client left waiting is `error.Timeout`, not a hang.
 fn expectLetGo(io: Io, client: Io.net.Stream) !void {
     var heard: testing_io.Heard = .{ .io = io, .stream = .of(client) };
-    try heard.readBy(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }));
+    try heard.readBy(.fromNow(io, .{ .raw = answer_limit, .clock = .awake }));
     try std.testing.expectEqualStrings("", heard.said());
 }
 
@@ -590,7 +593,7 @@ test "a daemon with no task to run on lets go of a client that found it listenin
 /// once its group is being canceled, and takes it all the same: a daemon's
 /// wait ends, and a client is accepted before the cancel reaches the accept.
 const SleepFirst = struct {
-    canceling: Io.Event = .unset,
+    canceling: aegis.Signal(void) = .init(),
 
     const Layer = shakedown.Layer(SleepFirst, .{ .sleep = sleep, .netAccept = netAccept, .groupCancel = groupCancel });
 
@@ -600,13 +603,14 @@ const SleepFirst = struct {
         const l = Layer.of(userdata);
         const was = l.base.swapCancelProtection(.blocked);
         defer _ = l.base.swapCancelProtection(was);
-        l.state.canceling.waitUncancelable(l.base);
+        _ = l.state.canceling.waitUncancelable(l.base);
         return l.base.vtable.netAccept(l.base.userdata, server, options);
     }
 
     fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) void {
         const l = Layer.of(userdata);
-        l.state.canceling.set(l.base);
+        // A second cancel finds it set.
+        _ = l.state.canceling.set(l.base, {});
         l.base.vtable.groupCancel(l.base.userdata, group, token);
     }
 };
@@ -642,7 +646,7 @@ test "a client accepted as the daemon's wait ends is served, and is not answered
         try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(accepted.borrow().*));
     }
     var heard: testing_io.Heard = .{ .io = io, .stream = .of(client.borrow().*) };
-    try heard.readBy(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }));
+    try heard.readBy(.fromNow(io, .{ .raw = answer_limit, .clock = .awake }));
     try std.testing.expectEqualStrings("capability[]=authtype\nusername=new\npassword=p\n", heard.said());
 }
 

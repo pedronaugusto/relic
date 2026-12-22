@@ -869,6 +869,8 @@ reread the affected refs before retrying.
 - **A merge or a fast-forward never replaces a populated submodule by a file.** It is refused as `UntrackedWouldBeOverwritten`, as a checkout refuses it, where git deletes the submodule's directory, uncommitted work included.
 - **`apply` with the index compares content where a stat differs.** git says "does not match index" until the index is refreshed; this reads the file and agrees when its content does. A tracked file past a symbolic link never matches.
 - **`apply --3way` never replaces a file it did not read.** A rename or a copy onto an untracked file, or a tracked one with changes of its own, is refused as it is without `--3way`, where git replaces the file. With `--cached`, a file missing from the working tree stays missing, where git writes it back.
+- **`stash --keep-index` puts a staged file outside a sparse checkout's patterns in the working tree, whether the index is sparse or full.** git does with a full index; with a sparse one it leaves the file out, and then refuses to pop the stash.
+- **A rebase passes over an `update-ref` line for the branch it rebases,** which it moves itself. git stops there, the branch moved already.
 - **`apply` writes no path outside the working tree.** Such a path is refused as invalid with nothing written; there is no `--unsafe-paths`.
 - **A binary hunk in a written patch is this package's deflate.** It decodes to the same file; the compressed bytes are not zlib's. A cover letter's shortlog under a mailmap is refused by name.
 - **`am` reads mailboxes only.** StGit and Mercurial patches are refused by name, as is a mail in a character set other than UTF-8, US-ASCII or ISO-8859-1.

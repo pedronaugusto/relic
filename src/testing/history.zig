@@ -2903,9 +2903,11 @@ test "a planned sheet for a branch other than HEAD's leaves that branch to the r
                 const with_line = try std.mem.concat(gpa, u8, &.{ sheet, "update-ref refs/heads/clean\n" });
                 defer gpa.free(with_line);
                 options.todo = with_line;
-                // git, given the same sheet, says it could not move the
-                // branch a second time.
-                try gitRebaseInteractive(io, &pair.git, with_line, &.{ "--update-refs", "main", "clean" });
+                // git stops at such a line, the branch moved already: what
+                // it comes to with a line that does nothing is what counts.
+                const with_noop = try std.mem.concat(gpa, u8, &.{ sheet, "noop\n" });
+                defer gpa.free(with_noop);
+                try gitRebaseInteractive(io, &pair.git, with_noop, &.{ "--update-refs", "main", "clean" });
                 var outcome = try rebase.start(gpa, io, &repo, upstream, options);
                 defer outcome.deinit();
                 try expect.equal(rebase.Outcome.Result.done, outcome.result);
