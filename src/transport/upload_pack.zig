@@ -159,6 +159,9 @@ pub const Server = struct {
     remote: *local.Remote,
     version: protocol.Version,
     stateless: bool,
+    /// Whether a ref may have moved since the client read it, as over HTTP,
+    /// so that a v0 want a ref reaches is taken for one of the refs sent.
+    refs_may_move: bool,
     allow_filter: bool,
     allow_tip: bool,
     allow_reachable: bool,
@@ -203,6 +206,7 @@ pub const Server = struct {
             .remote = remote,
             .version = version,
             .stateless = options.stateless,
+            .refs_may_move = options.stateless,
             .allow_filter = options.allow_filter orelse (try config.getBool("uploadpack.allowfilter", false)),
             .allow_tip = any or (options.allow_tip orelse (try config.getBool("uploadpack.allowtipsha1inwant", false))),
             .allow_reachable = any or (options.allow_reachable orelse (try config.getBool("uploadpack.allowreachablesha1inwant", false))),
@@ -920,12 +924,12 @@ const Negotiation = struct {
     /// git's `check_non_tip`: the first of `others`, wants that are no ref's
     /// value, that the client may not have, or `null` when it may have them
     /// all. It may have a commit `offered` reaches, or a tag of one, where
-    /// `uploadpack.allowReachableSHA1InWant` says so, and where each request
-    /// stands alone: a ref may have moved since the client read it. One walk
+    /// `uploadpack.allowReachableSHA1InWant` says so, and where a
+    /// ref may have moved since the client read it (`refs_may_move`). One walk
     /// answers for them all, and one that fails refuses them.
     fn unreached(n: *Negotiation, others: []const Oid, offered: *const Oid.Set) Error!?Oid {
         const s = n.server;
-        if (!s.stateless and !s.allow_reachable) return others[0];
+        if (!s.refs_may_move and !s.allow_reachable) return others[0];
         const commits = try n.arena.alloc(Oid, others.len);
         for (others, commits) |oid, *peeled| peeled.* = (try n.peelToCommit(oid)) orelse return oid;
         const tips = try n.arena.alloc(Oid, offered.count());
@@ -1828,7 +1832,10 @@ fn writeError(err: pkt_line.WriteError) Error {
 pub fn connect(gpa: Allocator, io: Io, remote: *local.Remote, version: protocol.Version, options: Options) config_mod.ValueError!*Connection {
     var serving = options;
     serving.stateless = true;
-    const server: Server = try .init(gpa, io, remote, version, serving);
+    var server: Server = try .init(gpa, io, remote, version, serving);
+    // git's upload-pack for a repository on this machine is one program from
+    // the refs to the pack, and takes only what it sent.
+    server.refs_may_move = false;
     return in_process.InProcess(Server, told).create(gpa, io, remote, server);
 }
 

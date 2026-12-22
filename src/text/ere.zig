@@ -908,7 +908,10 @@ const RParser = struct {
             // basic expression's byte and an extended expression's error.
             if (!isAnchor(atom)) {
                 while (try p.repetition()) |rep| {
-                    atom = try p.node(.{ .repeat = .{ .node = atom, .min = rep.min, .max = rep.max } });
+                    // `?` after what may be absent already changes nothing,
+                    // and each one kept would double the ways to try.
+                    const kept = rep.min == 0 and rep.max == 1 and atom.* == .repeat and atom.repeat.min == 0;
+                    if (!kept) atom = try p.node(.{ .repeat = .{ .node = atom, .min = rep.min, .max = rep.max } });
                     // a basic expression takes no `*` or `\{` right after a repetition
                     if (p.isBasic() and (p.peek(0) == '*' or (p.peek(0) == '\\' and p.peek(1) == '{'))) return error.InvalidPattern;
                 }

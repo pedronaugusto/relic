@@ -636,9 +636,10 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     const index_tree = try worktree.writeTree(gpa, io, &ctx.locked.index, repo.objectDatabase());
     const index_commit = try writeCommit(io, repo, index_tree, &.{head.oid}, options.who, try arena.print("index on {s}\n", .{label}));
 
-    // `U`: the untracked files, in a tree of their own.
+    // `U`: the untracked files, in a tree of their own, which is empty when
+    // they were asked for and there are none.
     var untracked_commit: ?Oid = null;
-    if (untracked_files.items.len != 0) {
+    if (options.untracked != .none) {
         const tree = try untrackedTree(&ctx, untracked_files.items);
         untracked_commit = try writeCommit(io, repo, tree, &.{}, options.who, try arena.print("untracked files on {s}\n", .{label}));
     }
