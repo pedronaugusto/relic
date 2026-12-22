@@ -9,12 +9,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
+const cloak = @import("cloak");
 const uplink = @import("uplink");
 const testremote = @import("../testing/remote.zig");
 const testgit = @import("../testing/git.zig");
 const http_backend = @import("http_backend.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fetch_mod = @import("fetch.zig");
+const push_mod = @import("push.zig");
 const object = @import("../object.zig");
 const testnet = @import("../testing/net.zig");
 
@@ -24,6 +26,8 @@ const Served = struct {
     answers: uplink.server.Handler = .{ .handleFn = answer },
     gzipped: std.atomic.Value(u32) = .init(0),
     requests: std.atomic.Value(u32) = .init(0),
+    /// The `POST`s of a push: its pack, sent once.
+    packs: std.atomic.Value(u32) = .init(0),
     /// Requests that came in HTTP/2.
     h2: std.atomic.Value(u32) = .init(0),
 
@@ -34,6 +38,7 @@ const Served = struct {
 
     fn serve(s: *Served, io: Io, request: *uplink.server.Request, response: *uplink.server.Response) anyerror!void {
         _ = s.requests.fetchAdd(1, .monotonic);
+        if (request.method.eql(.post) and std.mem.endsWith(u8, request.path, "/git-receive-pack")) _ = s.packs.fetchAdd(1, .monotonic);
         if (request.version == .h2) _ = s.h2.fetchAdd(1, .monotonic);
         if (request.headers.get("content-encoding")) |coding| {
             if (std.mem.eql(u8, coding, "gzip")) _ = s.gzipped.fetchAdd(1, .monotonic);
@@ -221,6 +226,103 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     const theirs = try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "for-each-ref", "refs/remotes/origin/" }, "", true);
     defer gpa.free(theirs);
     try testing.expectEqualStrings(theirs, ours);
+}
+
+/// A `pre-push` hook that ends once the server has closed the connection
+/// the refs came over.
+const SlowHook = struct {
+    io: Io,
+    server: *uplink.Server,
+    ran: bool = false,
+    interface: push_mod.PrePush = .{ .vtable = &.{ .run = run } },
+
+    fn run(hook: *push_mod.PrePush, _: []const u8, _: []const u8, _: []const push_mod.PrePushUpdate) bool {
+        const self: *SlowHook = @fieldParentPtr("interface", hook);
+        for (0..12_000) |_| {
+            if (self.server.stats(self.io).open == 0) {
+                self.ran = true;
+                return true;
+            }
+            self.io.sleep(.fromMilliseconds(5), .awake) catch return false;
+        }
+        return false;
+    }
+};
+
+test "a push whose pre-push hook outlasts the TLS server's idle connection sends its pack once, on a new one, over HTTP/1.1 and HTTP/2" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const served_path = try gpa.print("{s}/served.git", .{root_path});
+    defer gpa.free(served_path);
+    try git(gpa, io, root.dir, &env, &.{ "init", "-q", "--bare", served_path });
+    var served_dir = try Io.Dir.cwd().openDir(io, served_path, .{});
+    defer served_dir.close(io);
+    try git(gpa, io, served_dir, &env, &.{ "config", "http.receivepack", "true" });
+    try served_dir.writeFile(io, .{ .sub_path = "git-daemon-export-ok", .data = "" });
+
+    const key = try cloak.PrivateKey.generate(gpa, io, .p256);
+    defer key.deinit();
+    var spki: [cloak.PrivateKey.max_public_key_info]u8 = undefined;
+    const leaf = try cloak.certificates.issue(gpa, io, &.{
+        .subject = .{ .attributes = &.{.{ .common_name = "127.0.0.1" }} },
+        .not_before = .fromNanoseconds(@as(i96, 1_735_689_600) * std.time.ns_per_s),
+        .not_after = .fromNanoseconds(@as(i96, 2_082_758_400) * std.time.ns_per_s),
+        .names = &.{.{ .ip = &.{ 127, 0, 0, 1 } }},
+        .key_usage = .{ .digital_signature = true },
+        .purposes = &.{.server_auth},
+    }, key.publicKeyInfo(&spki), .{ .key = key });
+    defer gpa.free(leaf);
+    const identity = try cloak.Identity.init(gpa, &.{leaf}, key, .{});
+    defer identity.deinit();
+    const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
+
+    for ([_]bool{ false, true }, [_][]const u8{ "over-h1", "over-h2" }) |http2, name| {
+        errdefer std.debug.print("the push {s}\n", .{name});
+        var caller: http_backend.Caller = .{ .vtable = &Served.calls };
+        var served: Served = .{ .backend = .init(gpa, root_path, .{ .caller = &caller }) };
+        var server = uplink.Server.init(gpa, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .literal("100ms") } }, &served.answers);
+        defer server.deinit(io);
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(io, .{ .reuse_address = true });
+        defer listener.deinit(io);
+        var task = try io.concurrent(runServer, .{ &server, io, &listener });
+        defer {
+            server.shutdown(io);
+            task.await(io);
+        }
+        const url = try gpa.print("https://127.0.0.1:{d}/served.git", .{listener.socket.address.getPort()});
+        defer gpa.free(url);
+
+        var source = try testremote.historyRepo(gpa, io, 2);
+        defer source.deinit();
+        try source.setConfig(io, "http.sslVerify", "false");
+        const branch = try gpa.print("refs/heads/{s}", .{name});
+        defer gpa.free(branch);
+        const spec = try gpa.print("HEAD:{s}", .{branch});
+        defer gpa.free(spec);
+        var hook: SlowHook = .{ .io = io, .server = &server };
+        {
+            var repo = try repo_mod.Repository.open(gpa, io, source.dir, .{});
+            defer repo.deinit(io);
+            var outcome = try push_mod.push(gpa, io, &repo, url, .{ .who = test_who, .refspecs = &.{spec}, .pre_push = &hook.interface, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+            defer outcome.deinit();
+            try expect.equal(push_mod.RefResult.Status.ok, outcome.refs[0].status);
+        }
+        try testing.expect(hook.ran);
+        try expect.equal(@as(u32, 1), served.packs.load(.monotonic));
+        try expect.equal(http2, served.h2.load(.monotonic) != 0);
+        const pushed = try line(gpa, io, &env, source.dir, "HEAD");
+        defer gpa.free(pushed);
+        const taken = try line(gpa, io, &env, served_dir, branch);
+        defer gpa.free(taken);
+        try testing.expectEqualStrings(pushed, taken);
+    }
 }
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
