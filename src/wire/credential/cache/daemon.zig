@@ -4,7 +4,8 @@
 //! `Daemon.listen` makes the socket's directory, readable by its owner
 //! alone, refused when it is looser, and binds the socket; `Daemon.run`
 //! answers clients one at a time until it is told `exit` or has held
-//! nothing for thirty seconds. It keeps time by the `Io` it runs on.
+//! nothing for thirty seconds, and closes the socket however it ends. It
+//! keeps time by the `Io` it runs on.
 //! `InProcess` runs daemons on tasks of this process, as the `Starter` the
 //! credential options take.
 
@@ -70,6 +71,8 @@ pub const Daemon = struct {
     gpa: Allocator,
     io: Io,
     server: fs.OwnedServer,
+    /// Whether `server` is still open: until `run` ends, or `deinit`.
+    listening: bool = true,
     socket_path: []u8,
     entries: std.ArrayList(Entry) = .empty,
     /// git's `wait_for_entry_until`: when a daemon holding nothing ends.
@@ -106,24 +109,35 @@ pub const Daemon = struct {
         return .{ .gpa = gpa, .io = io, .server = .init(server), .socket_path = path };
     }
 
-    /// The socket closed and removed, and every credential forgotten, its
-    /// secrets wiped.
+    /// The socket removed and closed, where `run` has not ended and done it
+    /// already, and every credential forgotten, its secrets wiped.
     pub fn deinit(d: *Daemon) void {
-        d.server.deinit(d.io);
-        removeSocket(d.io, d.socket_path);
+        d.stopListening();
         for (d.entries.items) |*e| e.item.deinit();
         d.entries.deinit(d.gpa);
         d.gpa.free(d.socket_path);
         d.* = undefined;
     }
 
+    /// The socket's file removed, then the socket closed, which lets go of
+    /// every client still waiting to be accepted. Once only: a daemon
+    /// started since at the same path keeps its file.
+    fn stopListening(d: *Daemon) void {
+        if (!d.listening) return;
+        d.listening = false;
+        removeSocket(d.io, d.socket_path);
+        d.server.deinit(d.io);
+    }
+
     /// git's `serve_cache` loop: a client at a time, until one says `exit`
     /// or nothing has been held for the grace period. A request git's
     /// daemon dies on -- a boolean or a URL it cannot read -- ends it too,
-    /// as `error.InvalidCredentialAnswer`.
+    /// as `error.InvalidCredentialAnswer`. A daemon runs once: when this
+    /// returns its socket is removed and closed.
     pub fn run(d: *Daemon) RunError!void {
-        // However it ends, its socket goes, as git's tempfile does.
-        defer removeSocket(d.io, d.socket_path);
+        // However it ends, its socket goes, as git's tempfile does and its
+        // process's sockets do: a client it never accepted reads the end.
+        defer d.stopListening();
         while (true) {
             const wait = d.checkExpirations() orelse return;
             var stream = (try d.acceptWithin(wait)) orelse continue;
@@ -131,7 +145,7 @@ pub const Daemon = struct {
             if (try d.serveOne(stream.borrow().*) == .exit) {
                 // The socket goes before the client hears the end, as
                 // git's daemon removes it at exit and only then closes.
-                removeSocket(d.io, d.socket_path);
+                d.stopListening();
                 return;
             }
         }
@@ -383,7 +397,7 @@ fn answer(w: *Io.Writer, e: *const Session, authtype_asked: bool) Io.Writer.Erro
 /// Daemons on tasks of this process, for as long as it runs: the
 /// `cache.Starter` that serves a caller with no daemon process of its own.
 /// A daemon that ends -- `exit`, nothing held, a request git's dies on --
-/// takes its socket away and stays listed until `deinit`.
+/// removes and closes its socket, and stays listed until `deinit`.
 pub const InProcess = struct {
     pub const Error = cache.StartError;
 
@@ -436,8 +450,9 @@ pub const InProcess = struct {
             };
         }
         p.group.concurrent(io, serve, .{d}) catch {
-            // Listening with no one to answer: no socket, rather.
-            removeSocket(io, d.socket_path);
+            // Listening with no one to answer: no socket, rather, and a
+            // client already on it is let go.
+            d.stopListening();
             return error.CacheDaemonNotStarted;
         };
     }
@@ -451,8 +466,116 @@ pub const InProcess = struct {
 };
 
 const shakedown = @import("shakedown");
+const reactor = @import("reactor");
 const testing_io = @import("../../../testing/io.zig");
 const url_mod = @import("../../url.zig");
+
+/// `<tmp>/run/sock`, the caller's: a socket for a daemon to make.
+fn testSocket(gpa: Allocator, io: Io, tmp: Io.Dir) ![]u8 {
+    const base = try tmp.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    return Io.Dir.path.join(gpa, &.{ base, "run", "sock" });
+}
+
+/// The daemon's end of `client` is gone and it said nothing: the read ends,
+/// or is reset. A client left waiting is `error.Timeout`, not a hang.
+fn expectLetGo(io: Io, client: Io.net.Stream) !void {
+    var heard: testing_io.Heard = .{ .io = io, .stream = .of(client) };
+    try heard.readBy(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }));
+    try std.testing.expectEqualStrings("", heard.said());
+}
+
+test "a daemon that ends lets go of a client it never accepted, whether its time was up, it was told exit or it died on a request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    const address = try Io.net.UnixAddress.init(socket);
+    const Case = struct {
+        /// What the first client asks; none, and the daemon's time is up.
+        asked: ?[]const u8 = null,
+        dies: bool = false,
+    };
+    for ([_]Case{
+        .{},
+        .{ .asked = "action=exit\ntimeout=0\n\n" },
+        .{ .asked = "action=get\ntimeout=0\nephemeral=maybe\n\n", .dies = true },
+    }) |case| {
+        var d = try Daemon.listen(gpa, io, socket);
+        defer d.deinit();
+        var first = try reactor.net.connectUnix(io, &address);
+        defer first.deinit(io);
+        var second = try reactor.net.connectUnix(io, &address);
+        defer second.deinit(io);
+        if (case.asked) |text| {
+            var buf: [64]u8 = undefined;
+            var w = first.borrow().writer(io, &buf);
+            try w.interface.writeAll(text);
+            try w.interface.flush();
+        } else d.wait_until = 0;
+        if (case.dies) {
+            try expect.failure(error.InvalidCredentialAnswer, d.run());
+        } else try d.run();
+        try expectLetGo(io, second.borrow().*);
+    }
+}
+
+test "a daemon that ended leaves alone the socket of one started since at its path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    var next = next: {
+        var ended = try Daemon.listen(gpa, io, socket);
+        defer ended.deinit();
+        ended.wait_until = 0;
+        try ended.run();
+        break :next try Daemon.listen(gpa, io, socket);
+    };
+    defer next.deinit();
+    const address = try Io.net.UnixAddress.init(socket);
+    var client = try reactor.net.connectUnix(io, &address);
+    client.deinit(io);
+}
+
+/// An `Io` with no task for a group, which connects a client to `address`
+/// as it is asked for one: between a daemon's listening and its failure to
+/// start.
+const NoTask = struct {
+    address: Io.net.UnixAddress,
+    client: ?fs.OwnedStream = null,
+
+    const Layer = shakedown.Layer(NoTask, .{ .groupConcurrent = groupConcurrent });
+
+    fn groupConcurrent(userdata: ?*anyopaque, _: *Io.Group, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+        const l = Layer.of(userdata);
+        var connected = reactor.net.connectUnix(l.base, &l.state.address) catch return error.ConcurrencyUnavailable;
+        var stream: Io.net.Stream = undefined;
+        connected.take(&stream);
+        l.state.client = .init(stream);
+        return error.ConcurrencyUnavailable;
+    }
+};
+
+test "a daemon with no task to run on lets go of a client that found it listening" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    var layer: NoTask.Layer = .init(io, .{ .address = try .init(socket) });
+    defer if (layer.state.client) |*held| held.deinit(io);
+    var daemons: InProcess = .init(gpa, io);
+    defer daemons.deinit();
+    try expect.failure(error.CacheDaemonNotStarted, daemons.starter().start(layer.io(), socket));
+    const client = if (layer.state.client) |*c| c.borrow().* else return error.TestClientNotConnected;
+    try expectLetGo(io, client);
+}
 
 test "a cancel that lands in sending an answer is the daemon's end, not lost with the client" {
     const gpa = std.testing.allocator;

@@ -3,6 +3,7 @@
 //! holds its own. Await every submitted task before reading them.
 const std = @import("std");
 const expect = @import("expect.zig");
+const aegis = @import("aegis");
 const Io = std.Io;
 const shakedown = @import("shakedown");
 
@@ -55,6 +56,89 @@ fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8,
     if (l.state.inline_groups) return l.base.vtable.groupAsync(l.base.userdata, group, context, context_alignment, start);
     return l.base.vtable.groupConcurrent(l.base.userdata, group, context, context_alignment, start);
 }
+
+/// `function` run on a task of its own, so a test can stop waiting for it
+/// and say so: `start`, then `wait` to a deadline, then `finish`, or
+/// `cancel` where the deadline came first. It must not move once started.
+pub fn Watched(comptime function: anytype) type {
+    return struct {
+        const Self = @This();
+        const Args = std.meta.ArgsTuple(@TypeOf(function));
+        const Result = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+
+        io: Io,
+        ended: Io.Event = .unset,
+        task: Io.Future(Result) = undefined,
+
+        pub fn start(w: *Self, args: Args) Io.ConcurrentError!void {
+            w.task = try w.io.concurrent(run, .{ w, args });
+        }
+
+        fn run(w: *Self, args: Args) Result {
+            defer w.ended.set(w.io);
+            return @call(.auto, function, args);
+        }
+
+        /// Whether `function` ended by `deadline`: `error.Timeout`, and it
+        /// runs on, when it did not.
+        pub fn wait(w: *Self, deadline: Io.Clock.Timestamp) Io.Event.WaitTimeoutError!void {
+            return w.ended.waitTimeout(w.io, .{ .deadline = deadline });
+        }
+
+        pub fn finish(w: *Self) Result {
+            return w.task.await(w.io);
+        }
+
+        pub fn cancel(w: *Self) Result {
+            return w.task.cancel(w.io);
+        }
+    };
+}
+
+/// What a socket's other end sends, to its end: what came before a read
+/// that never ended is still there to print.
+pub const Heard = struct {
+    io: Io,
+    /// The caller's, who closes it.
+    stream: aegis.own.Unowned(Io.net.Stream),
+    bytes: [256]u8 = undefined,
+    len: usize = 0,
+    /// Whether the other end's close came as a reset.
+    reset: bool = false,
+
+    /// Read until the other end closes or resets; more than `bytes` holds
+    /// is `error.StreamTooLong`.
+    pub fn read(h: *Heard) (Io.net.Stream.Reader.Error || error{StreamTooLong})!void {
+        const stream = h.stream.get();
+        while (h.len < h.bytes.len) {
+            var data: [1][]u8 = .{h.bytes[h.len..]};
+            const n = stream.read(h.io, &data) catch |err| {
+                if (err != error.ConnectionResetByPeer) return err;
+                h.reset = true;
+                return;
+            };
+            if (n == 0) return;
+            h.len += n;
+        }
+        return error.StreamTooLong;
+    }
+
+    /// `read`, or `error.Timeout` when `deadline` comes first.
+    pub fn readBy(h: *Heard, deadline: Io.Clock.Timestamp) !void {
+        var reading: Watched(read) = .{ .io = h.io };
+        try reading.start(.{h});
+        reading.wait(deadline) catch |err| {
+            // What the read came to no longer matters: it is over.
+            reading.cancel() catch {};
+            return err;
+        };
+        return reading.finish();
+    }
+
+    pub fn said(h: *const Heard) []const u8 {
+        return h.bytes[0..h.len];
+    }
+};
 
 /// The bytes the calls named `call` moved, by `faults`' trace, which must
 /// keep every record.
