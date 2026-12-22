@@ -1101,7 +1101,7 @@ fn rearrangeSquash(r: *Run, items: []todo.Item) Error![]todo.Item {
             if (by_subject.get(p)) |at| {
                 target = at;
             } else if (std.mem.findScalar(u8, p, ' ') == null) found_name: {
-                var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io };
+                var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io, .shared = .commit };
                 const resolved = (try context.resolve(p)) orelse break :found_name;
                 if (by_commit.get(resolved.oid.bytes)) |at| target = at;
             }
@@ -1195,7 +1195,7 @@ fn resolveTip(r: *Run) Error!Tip {
             defer r.gpa.free(resolved.name);
             return .{ .head_name = full, .orig_head = resolved.oid };
         }
-        var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io };
+        var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io, .shared = .commit };
         const found = (try context.resolve(name)) orelse return error.NotACommit;
         return .{ .head_name = null, .orig_head = found.oid };
     }
@@ -2599,7 +2599,7 @@ fn lookupLabel(r: *Run, name: []const u8) Error!Oid {
         r.gpa.free(resolved.name);
         return resolved.oid;
     }
-    var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io };
+    var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io, .shared = .commit };
     const found = (try context.resolve(name)) orelse return error.UnknownLabel;
     return found.oid;
 }

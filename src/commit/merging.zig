@@ -220,9 +220,8 @@ fn describedTarget(description: []const u8) Error!Target {
 /// Find what `name` means the way `git merge <name>` does: a full ref, then
 /// `refs/<name>`, `refs/tags/<name>`, `refs/heads/<name>`,
 /// `refs/remotes/<name>` and `refs/remotes/<name>/HEAD`, and otherwise an
-/// object name or an abbreviation of one, four digits or more: of several
-/// objects it begins, the only commit or tag of one, where `git merge` asks
-/// for more digits. `name` is borrowed by the result.
+/// object name or an abbreviation of one, four digits or more, that no
+/// other object of any kind begins with. `name` is borrowed by the result.
 pub fn resolve(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) Self.Error!Target {
     const rules = ref_names.rev_parse_rules;
     inline for (rules) |rule| {
@@ -247,7 +246,8 @@ pub fn resolve(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) Self
             }
         }
     }
-    const oid = rev_parse.shortCommit(gpa, io, repo.revisionSource(), name) catch |err| switch (err) {
+    if (name.len < rev_parse.min_short) return error.NotACommit;
+    const oid = repo.objectDatabase().findPrefix(io, name) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return error.NotACommit,
     };

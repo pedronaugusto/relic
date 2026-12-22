@@ -209,7 +209,7 @@ test "a conflict left in the index refuses the conclusion before pre-commit runs
     }
 }
 
-test "a short name a commit and a blob begin with is the commit's, for a merge and in a sheet" {
+test "a short name a commit and a blob begin with is refused for a merge and an instruction, as git refuses it, and is the commit's where git looks one up" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var pair: Pair = undefined;
@@ -225,9 +225,13 @@ test "a short name a commit and a blob begin with is the commit's, for a merge a
     _ = try repo.objectDatabase().write(io, .blob, twin);
     try expect.failure(error.AmbiguousPrefix, repo.objectDatabase().findPrefix(io, topic[0..4]));
     const named: hash.Oid = try .parse(.sha1, topic);
-    try expect.equal(named, (try merging.resolve(gpa, io, &repo, topic[0..4])).oid);
+    try expect.failure(error.NotACommit, merging.resolve(gpa, io, &repo, topic[0..4]));
+    try expect.equal(named, (try merging.resolve(gpa, io, &repo, topic)).oid);
     var sheet: sequencer.ResolverContext = .{ .repo = &repo, .io = io };
-    try expect.equal(named, (try sheet.resolve(topic[0..4])).?.oid);
+    try std.testing.expect(try sheet.resolve(topic[0..4]) == null);
+    var looked_up: sequencer.ResolverContext = .{ .repo = &repo, .io = io, .shared = .commit };
+    try expect.equal(named, (try looked_up.resolve(topic[0..4])).?.oid);
+    try std.testing.expect(try looked_up.resolve(topic[0..3]) == null);
     // Too few digits name nothing.
     try expect.failure(error.NotACommit, merging.resolve(gpa, io, &repo, topic[0..3]));
     try std.testing.expect(try sheet.resolve(topic[0..3]) == null);

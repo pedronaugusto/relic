@@ -127,12 +127,15 @@ pub fn dwimRef(arena: Allocator, io: Io, source: Source, name: []const u8) Self.
     return found;
 }
 
-/// The object the abbreviated name `digits`, four hexadecimal digits or
-/// more, begins, read where a commit must stand: of several objects, the
+/// The fewest digits that name an object, as git's `MINIMUM_ABBREV`.
+pub const min_short = 4;
+
+/// The object the abbreviated name `digits`, `min_short` hexadecimal digits
+/// or more, begins, read where a commit must stand: of several objects, the
 /// only one that is a commit or a tag of one, as git reads the name in
 /// `<digits>^{commit}`. No ref is looked for.
 pub fn shortCommit(gpa: Allocator, io: Io, source: Source, digits: []const u8) Self.Error!Oid {
-    if (digits.len < 4 or !Resolver.allHex(digits)) return error.BadRevision;
+    if (digits.len < min_short or !Resolver.allHex(digits)) return error.BadRevision;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = null };

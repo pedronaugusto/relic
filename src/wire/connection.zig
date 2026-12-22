@@ -672,6 +672,7 @@ test "a conversation that is not a program's is not read as one" {
 }
 
 const builtin = @import("builtin");
+const testing_io = @import("../testing/io.zig");
 const testremote = @import("../testing/remote.zig");
 
 test "a program's standard error is read from its first byte, and stays its own where no task can read it" {
@@ -707,7 +708,14 @@ test "a program that never stops writing ends when it is asked how it ended, and
     defer env.deinit();
     const c = try Process.start(gpa, io, .{ .environ = &env }, .{ .argv = &.{"yes"}, .stderr = .capture });
     defer c.deinit(io);
-    const ended = try Process.diagnose(c, io);
+    var asking: testing_io.Watched(Process.diagnose) = .{ .io = io };
+    try asking.start(.{ c, io });
+    asking.wait(.fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake })) catch |err| {
+        std.debug.print("`yes` was still running 60 s after it was asked how it ended\n", .{});
+        _ = asking.cancel() catch {}; // what the wait came to no longer matters
+        return err;
+    };
+    const ended = try asking.finish();
     try std.testing.expect(ended.code == null or ended.code.? != 0);
     try expect.failure(error.ConnectionFailed, Process.streams(c, io));
     try expect.failure(error.ConnectionFailed, c.advertisement());

@@ -882,6 +882,12 @@ pub fn commitResolver(io: Io, repo: *Repository) ResolverContext {
 pub const ResolverContext = struct {
     repo: *Repository,
     io: Io,
+    /// What an abbreviation a commit and another object begin with names.
+    /// git refuses it where it reads a sheet's instructions, a `merge -C`
+    /// among them, and takes the commit where it looks one up by name: what
+    /// a `merge` merges, a `reset`'s target, a rebase's branch, and the
+    /// commit a `fixup!` subject names.
+    shared: enum { nothing, commit } = .nothing,
 
     /// The commit `text` names, and how many parents it has; `null` where
     /// it names none. A cancel is returned, never taken for no commit.
@@ -899,9 +905,9 @@ pub const ResolverContext = struct {
                 oid = resolved.oid;
             }
         }
-        if (oid == null) oid = rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => null,
+        if (oid == null and text.len >= rev_parse.min_short) oid = switch (c.shared) {
+            .nothing => c.repo.objectDatabase().findPrefix(c.io, text) catch |err| if (err == error.Canceled) return error.Canceled else null,
+            .commit => rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| if (err == error.Canceled) return error.Canceled else null,
         };
         const found = oid orelse return null;
         const peeled = c.repo.peel(c.io, found) catch |err| switch (err) {
