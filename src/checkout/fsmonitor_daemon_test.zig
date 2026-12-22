@@ -127,7 +127,7 @@ const FakeDaemon = struct {
                 var writer = pipe.writerStreaming(io, &write_buffer);
                 d.handle(&reader.interface, &writer.interface) catch {};
             } else {
-                const stream = d.listener.accept(io) catch return;
+                const stream = testing_io.accept(&d.listener, io) orelse return;
                 defer stream.close(io);
                 if (d.stopping.load(.acquire)) return;
                 var reader = stream.reader(io, read_buffer);

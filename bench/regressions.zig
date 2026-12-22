@@ -917,6 +917,8 @@ const CannedServer = struct {
             const stream = s.listener.accept(s.io) catch |err| switch (err) {
                 // `stop` cancels an accept no connection of its own woke.
                 error.Canceled => return,
+                // A client gone before it was accepted.
+                error.ConnectionAborted => continue,
                 else => {
                     std.log.err("the bench server could not accept: {t}", .{err});
                     return;

@@ -8,6 +8,7 @@
 //! reaches all of them through the same code a real remote meets.
 
 const std = @import("std");
+const testing_io = @import("io.zig");
 const expect = @import("expect.zig");
 const warp = @import("warp");
 const suite = @import("helpers.zig");
@@ -406,7 +407,7 @@ pub const HttpServer = struct {
 
     fn serve(s: *HttpServer) void {
         while (!s.stopping.load(.acquire)) {
-            const stream = s.listener.accept(s.io) catch return;
+            const stream = testing_io.accept(&s.listener, s.io) orelse return;
             if (s.stopping.load(.acquire)) return stream.close(s.io);
             s.handlers.concurrent(s.io, serveConnection, .{ s, stream }) catch stream.close(s.io);
         }
@@ -780,7 +781,7 @@ pub const DaemonServer = struct {
 
     fn serve(s: *DaemonServer) void {
         while (!s.stopping.load(.acquire)) {
-            const stream = s.listener.accept(s.io) catch return;
+            const stream = testing_io.accept(&s.listener, s.io) orelse return;
             if (s.stopping.load(.acquire)) return stream.close(s.io);
             s.count(.one_more);
             s.handlers.concurrent(s.io, serveConnection, .{ s, stream }) catch {
@@ -1346,7 +1347,7 @@ pub const Proxy = struct {
 
     fn serve(p: *Proxy) void {
         while (!p.stopping.load(.acquire)) {
-            const stream = p.listener.accept(p.io) catch return;
+            const stream = testing_io.accept(&p.listener, p.io) orelse return;
             if (p.stopping.load(.acquire)) return stream.close(p.io);
             p.handlers.concurrent(p.io, serveConnection, .{ p, stream }) catch stream.close(p.io);
         }
@@ -1577,7 +1578,7 @@ pub const SocksProxy = struct {
 
     fn serve(p: *SocksProxy) void {
         while (!p.stopping.load(.acquire)) {
-            const stream = p.listener.accept(p.io) catch return;
+            const stream = testing_io.accept(&p.listener, p.io) orelse return;
             p.handlers.concurrent(p.io, serveConnection, .{ p, stream }) catch stream.close(p.io);
         }
     }
@@ -1742,7 +1743,7 @@ const Counter = struct {
 
     fn serve(c: *Counter) void {
         while (true) {
-            const stream = c.listener.accept(c.io) catch return;
+            const stream = testing_io.accept(&c.listener, c.io) orelse return;
             c.connections.concurrent(c.io, answer, .{ c.io, stream }) catch stream.close(c.io);
         }
     }

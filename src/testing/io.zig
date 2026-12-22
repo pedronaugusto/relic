@@ -72,6 +72,21 @@ fn readUnknown(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.
     return n;
 }
 
+/// The next client of a test's server, the caller's to close, or `null`
+/// where the server's loop is to end: its task canceled, or an accept that
+/// failed, which is said, since every client after it waits unanswered. A
+/// client gone before it was accepted is passed over.
+pub fn accept(server: *Io.net.Server, io: Io) ?Io.net.Stream {
+    while (true) return server.accept(io) catch |err| switch (err) {
+        error.ConnectionAborted => continue,
+        error.Canceled => null,
+        else => {
+            std.debug.print("a test's server accepts no more clients: {t}\n", .{err});
+            return null;
+        },
+    };
+}
+
 /// `function` run on a task of its own, so a test can stop waiting for it
 /// and say so: `start`, then `wait` to a deadline, then `finish`, or
 /// `cancel` where the deadline came first. It must not move once started.

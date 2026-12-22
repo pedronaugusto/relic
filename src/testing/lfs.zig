@@ -16,6 +16,7 @@
 //! directory of its own, no system configuration, no terminal prompt.
 
 const std = @import("std");
+const testing_io = @import("io.zig");
 const expect = @import("expect.zig");
 const warp = @import("warp");
 const suite = @import("helpers.zig");
@@ -433,7 +434,7 @@ pub const Server = struct {
 
     fn serve(s: *Server) void {
         while (!s.stopping.load(.acquire)) {
-            const stream = s.listener.accept(s.io) catch return;
+            const stream = testing_io.accept(&s.listener, s.io) orelse return;
             if (s.stopping.load(.acquire)) return stream.close(s.io);
             // An `Io` with no room for another task serves it here.
             s.handlers.concurrent(s.io, serveConnection, .{ s, stream }) catch serveConnection(s, stream);
