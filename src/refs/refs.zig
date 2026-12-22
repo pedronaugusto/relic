@@ -63,9 +63,9 @@ pub const TransactionError = @import("value.zig").TransactionError;
 /// Where a repository's refs are kept.
 pub const Format = @import("value.zig").Format;
 
-/// Peels an object name for a ref about to be written, so that a reftable
-/// can record what an annotated tag points at beside it, as git's does.
-/// `Repository.beginRefs` supplies one.
+/// What a store asks of the objects its refs name: what an annotated tag
+/// peels to, whether one is there, and that those written are durable
+/// before a ref names one. A repository's own store has one.
 pub const Peeler = @import("value.zig").Peeler;
 
 /// What a ref points at.
@@ -154,6 +154,7 @@ pub const Store = struct {
         state.locks = options.locks;
         state.precompose = options.precompose_unicode;
         state.symlink_refs = options.prefer_symlink_refs;
+        state.objects = options.objects;
         return .{ .state = state };
     }
 
@@ -177,6 +178,10 @@ pub const Store = struct {
         /// symbolic link to its target's name, where the platform makes one
         /// (not Windows), and read as one either way.
         prefer_symlink_refs: bool = false,
+        /// The objects the refs name, which every transaction peels a tag
+        /// through and makes durable before a ref names one. It outlives the
+        /// store. `null` records a tag alone and syncs no object.
+        objects: ?*Peeler = null,
     };
 
     /// Choose the backend and its cache once, before the store is published.
@@ -278,6 +283,7 @@ pub const Store = struct {
             .locks = d.locks,
             .precompose_unicode = d.precompose,
             .prefer_symlink_refs = d.symlink_refs,
+            .objects = d.objects,
         });
     }
 
@@ -912,9 +918,14 @@ pub const Store = struct {
         };
     }
 
+    /// The objects this store's refs name (`Options.objects`).
+    pub fn objects(store: *const Store) ?*Peeler {
+        return store.state.objects;
+    }
+
     /// Begin a transaction over this store.
     pub fn begin(store: *Store, gpa: Allocator) Transaction {
-        return .{ .store = store, .gpa = gpa, .edits = .empty };
+        return .{ .store = store, .gpa = gpa, .edits = .empty, .peeler = store.objects() };
     }
 
     /// Whether `name` has a log, in whichever format the refs are kept.
@@ -1416,6 +1427,8 @@ pub const Store = struct {
         for (1..sorted.len) |i| {
             if (std.mem.eql(u8, sorted[i - 1].name, sorted[i].name)) return error.DuplicateEdit;
         }
+        // As a transaction does: no ref names an object a crash can take.
+        if (store.objects()) |written| try written.sync(io);
         if (store.refFormat() == .reftable) return stack_engine.writeInitial(gpa, io, store, sorted);
 
         var buffer: [64 * 1024]u8 = undefined;
@@ -1882,8 +1895,10 @@ pub const Transaction = struct {
     /// Whether the deletions' `packed-refs` step has been announced as
     /// prepared and is owed its end.
     packed_announced: bool = false,
-    /// Peels a new value that is an annotated tag, for a reftable to record
-    /// beside it. `null` records the tag alone, which git reads as well.
+    /// The store's `objects`: peels a new value that is an annotated tag,
+    /// for a reftable to record beside it, and makes what was written
+    /// durable before a ref names it. `null` records the tag alone, which
+    /// git reads as well, and syncs no object.
     peeler: ?*Peeler = null,
     /// What `prepare` took in a reftable repository.
     reftable: ?*stack_engine.Pending = null,
@@ -2398,6 +2413,7 @@ pub const Transaction = struct {
     pub fn commit(tx: *Transaction, io: Io, log: ?LogMessage) TransactionError!void {
         if (!tx.prepared) try tx.prepare(io);
         aegis.assert.invariant(!tx.finished, "a finished transaction is not committed again");
+        try tx.syncObjects(io);
 
         if (tx.store.refFormat() == .reftable) {
             try stack_engine.commit(io, tx, log);
@@ -2442,6 +2458,18 @@ pub const Transaction = struct {
         // The refs have moved; a hook failing now changes nothing, and its
         // status is not an error of the transaction's.
         if (tx.announced) tx.announceSettled(io, .committed, false);
+    }
+
+    /// The objects written before this transaction, durable before the first
+    /// ref that could name one is: a crash keeps a ref only with what it
+    /// names. A transaction that names no object owes them nothing.
+    fn syncObjects(tx: *Transaction, io: Io) TransactionError!void {
+        const written = tx.peeler orelse return;
+        for (tx.edits.items) |edit| {
+            if (edit.rejected) continue;
+            const new = edit.new orelse continue;
+            if (new == .direct) return written.sync(io);
+        }
     }
 
     /// Put each new value into its ref's lock, as git's `prepare` does, so a

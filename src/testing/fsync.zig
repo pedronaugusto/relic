@@ -212,3 +212,61 @@ test "a refreshed core.sharedRepository reaches every writer" {
     try expect.equal(fs.Shared.group, repo.objectDatabase().sharedPermissions());
     try expect.equal(fs.Shared.group, repo.indexLock().shared);
 }
+
+/// How a ref comes to name an object just written, each past
+/// `Repository.beginRefs`.
+const Route = enum { transaction, root, sibling, initial };
+
+fn point(gpa: std.mem.Allocator, io: Io, repo: *repo_mod.Repository, route: Route, oid: Oid) !void {
+    const store = repo.refStore();
+    switch (route) {
+        .root => try store.root().write(gpa, io, .orig_head, oid),
+        .initial => try store.writeInitial(gpa, io, &.{.{ .name = "refs/tags/initial", .oid = oid }}),
+        .transaction, .sibling => {
+            var other = try store.sibling(repo.commonDirectory());
+            defer other.deinit();
+            var tx = (if (route == .sibling) &other else store).begin(gpa);
+            defer tx.deinit(io);
+            try tx.create(if (route == .sibling) "refs/tags/sibling" else "refs/tags/transaction", .{ .direct = oid });
+            try tx.commit(io, null);
+        },
+    }
+}
+
+test "whatever writes a ref, the names of the objects written before it are synced first, once, and only where core.fsync asks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]struct { fsync: ?[]const u8, method: []const u8, synced: bool }{
+        .{ .fsync = null, .method = "fsync", .synced = false },
+        .{ .fsync = "added", .method = "fsync", .synced = true },
+        .{ .fsync = "committed", .method = "batch", .synced = true },
+        .{ .fsync = "all", .method = "writeout-only", .synced = false },
+    }) |case| {
+        for (std.enums.values(Route)) |route| {
+            var target = try testgit.Repo.init(gpa, io, &.{});
+            defer target.deinit();
+            if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
+            try target.setConfig(io, "core.fsyncMethod", case.method);
+            const h = try seam.Seam.create(gpa, io, .{});
+            defer h.destroy();
+            const seam_io = h.io();
+            var repo = try repo_mod.Repository.open(gpa, seam_io, target.dir, .{});
+            defer repo.deinit(seam_io);
+            const oid = try repo.objectDatabase().write(seam_io, .blob, @tagName(route));
+
+            // Names no object, so it owes them nothing.
+            var start = h.count(.sync_dir);
+            try repo.refStore().root().delete(gpa, seam_io, .orig_head);
+            try expect.equal(start, h.count(.sync_dir));
+            // The object's directory, and the one that was made in. The files
+            // format syncs a new `packed-refs`' own directory besides.
+            const own: u32 = @intFromBool(route == .initial);
+            start = h.count(.sync_dir);
+            try point(gpa, seam_io, &repo, route, oid);
+            try expect.equal(@as(u32, if (case.synced) 2 else 0) + own, h.count(.sync_dir) - start);
+            start = h.count(.sync_dir);
+            try repo.refStore().root().write(gpa, seam_io, .orig_head, oid);
+            try expect.equal(start, h.count(.sync_dir));
+        }
+    }
+}

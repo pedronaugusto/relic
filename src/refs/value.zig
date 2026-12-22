@@ -88,10 +88,12 @@ pub const Format = enum {
     }
 };
 
-/// Peels an object name for a ref about to be written, so that a reftable
-/// can record what an annotated tag points at beside it, as git's does.
-/// `Repository.beginRefs` supplies one: a node its owner embeds, found
-/// again from the node by `@fieldParentPtr`.
+/// What a ref store asks of the objects its refs name: what an annotated
+/// tag peels to, for a reftable to record beside it as git's does, whether
+/// an object is there, and that those written are durable before a ref
+/// names one. A repository's own store has its repository's
+/// (`Store.Options.objects`): a node its owner embeds, found again from
+/// the node by `@fieldParentPtr`.
 pub const Peeler = struct {
     vtable: *const VTable,
 
@@ -104,6 +106,10 @@ pub const Peeler = struct {
         /// held. `Store.pack` leaves a ref whose object is missing loose,
         /// as git's `ref_resolves_to_object` does. A cancel is the caller's.
         exists: ?*const fn (peeler: *Peeler, io: Io, oid: Oid) Io.Cancelable!bool = null,
+        /// Make the objects written so far durable, names included, as far
+        /// as `core.fsync` asks for them; `null` where nothing is owed. A
+        /// ref names an object only after this.
+        sync: ?*const fn (peeler: *Peeler, io: Io) TransactionError!void = null,
     };
 
     pub fn peel(p: *Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {
@@ -113,6 +119,11 @@ pub const Peeler = struct {
     pub fn exists(p: *Peeler, io: Io, oid: Oid) Io.Cancelable!bool {
         const held = p.vtable.exists orelse return true;
         return held(p, io, oid);
+    }
+
+    pub fn sync(p: *Peeler, io: Io) TransactionError!void {
+        const make = p.vtable.sync orelse return;
+        return make(p, io);
     }
 };
 

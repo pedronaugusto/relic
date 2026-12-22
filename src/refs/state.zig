@@ -33,6 +33,8 @@ pub const State = struct {
     precompose: bool = false,
     /// `core.preferSymlinkRefs`: a symbolic ref written as a symbolic link.
     symlink_refs: bool = false,
+    /// The objects the refs name, lent by the store's caller.
+    objects: ?*refs.Peeler = null,
 };
 
 /// A lock's wait as git's configuration counts it.

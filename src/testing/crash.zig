@@ -3,7 +3,9 @@
 //! that publishes it, an index write, a checkout, `pack-refs`,
 //! `reflog expire`, `prune` and `repack` (`-a -d`, `--cruft -d` and
 //! `--geometric=2 -d --write-midx`), the commit graph `gc` writes and
-//! `maintenance`'s loose-objects and incremental-repack tasks,
+//! `maintenance`'s loose-objects and incremental-repack tasks, and what
+//! writes loose objects and then moves a ref to them (a commit, a merge, a
+//! rebase, a cherry-pick, a tag, a fetch below `fetch.unpackLimit`),
 //! each stopped before
 //! every `Io` call it makes and every state the disk could come back in
 //! after that tried. airlock's syncs and renames reach the simulated disk
@@ -38,6 +40,12 @@ const prune = @import("../maintenance/prune.zig");
 const repack = @import("../maintenance/repack.zig");
 const maintenance = @import("../maintenance/maintenance.zig");
 const maintenance_run = @import("../maintenance/run.zig");
+const commit_mod = @import("../commit/commit.zig");
+const merging = @import("../commit/merging.zig");
+const sequencer = @import("../commit/sequencer.zig");
+const rebase_mod = @import("../rebase/rebase.zig");
+const fetch_mod = @import("../transport/fetch.zig");
+const platform = @import("../fs/platform.zig");
 const date = @import("../text.zig").date;
 const order = @import("../text.zig").order;
 const Oid = hash.Oid;
@@ -52,7 +60,7 @@ const granularity: Io.Duration = .fromSeconds(1);
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
-const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack };
+const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch };
 
 /// A directory tree held in memory: what is put on the simulated disk
 /// before a run, and what a crash state holds.
@@ -148,10 +156,18 @@ const Seeds = struct {
     /// The objects nothing reaches in `pruning`, as `unreachableObjects` gives
     /// them: with every reachable one, what a repack keeps at every crash.
     pruning_unreachable: []u8,
+    /// `before` with a bare repository in `.git/source.git` whose only
+    /// branch is `next` at the second commit.
+    fetching: Image,
+    /// `main` a commit of its own past the first, checked out, and `next` at
+    /// the second: what a merge, a rebase and a cherry-pick join. Packed.
+    diverged: Image,
     /// The second commit's objects that the first lacks.
     pack: []u8,
     first: [40]u8,
     second: [40]u8,
+    /// `main` in `diverged`.
+    third: [40]u8,
 
     fn make(gpa: std.mem.Allocator, io: Io, format: testgit.RefFormat) !Seeds {
         var git = try testgit.Repo.init(gpa, io, format.initArgs());
@@ -215,7 +231,53 @@ const Seeds = struct {
         defer gpa.free(second);
         @memcpy(&seeds.first, first);
         @memcpy(&seeds.second, second);
+
+        try git.exec(io, &.{ "clone", "-q", "--bare", "--no-local", "--single-branch", "--template=", "-b", "next", ".", ".git/source.git" });
+        seeds.fetching = try beside(gpa, io, &seeds.before, git.dir, ".git/source.git");
+        errdefer seeds.fetching.deinit(gpa);
+        seeds.diverged = try diverge(gpa, io, format, &seeds);
         return seeds;
+    }
+
+    /// `base` and, at its path, the directory `path` of `dir`.
+    fn beside(gpa: std.mem.Allocator, io: Io, base: *const Image, dir: Io.Dir, path: []const u8) !Image {
+        var image: Image = .{};
+        errdefer image.deinit(gpa);
+        for (base.dirs.items) |d| try image.dirs.append(gpa, try gpa.dupe(u8, d));
+        for (base.files.items) |f| try image.files.append(gpa, .{ .path = try gpa.dupe(u8, f.path), .bytes = try gpa.dupe(u8, f.bytes), .mtime = f.mtime });
+        try image.dirs.append(gpa, try gpa.dupe(u8, path));
+        var sub = try dir.openDir(io, path, .{ .iterate = true });
+        defer sub.close(io);
+        try image.readInto(gpa, io, sub, path);
+        return image;
+    }
+
+    /// `diverged`, its first two commits the other seeds', and `third`.
+    fn diverge(gpa: std.mem.Allocator, io: Io, format: testgit.RefFormat, seeds: *Seeds) !Image {
+        var git = try testgit.Repo.init(gpa, io, format.initArgs());
+        defer git.deinit();
+        try git.exec(io, &.{ "config", "core.fsync", "all" });
+        try git.exec(io, &.{ "config", "core.fsyncMethod", "fsync" });
+        try git.writeFile(io, "a", "one\n");
+        try git.writeFile(io, "dir/b", "bee\n");
+        try git.exec(io, &.{ "add", "." });
+        try git.exec(io, &.{ "commit", "-qm", "first" });
+        try git.exec(io, &.{ "checkout", "-qb", "next" });
+        try git.writeFile(io, "a", "two\n");
+        try git.writeFile(io, "dir/c", "sea\n");
+        try git.exec(io, &.{ "add", "." });
+        try git.exec(io, &.{ "commit", "-qm", "second" });
+        const second = try git.line(io, &.{ "rev-parse", "next" });
+        defer gpa.free(second);
+        try testing.expectEqualStrings(&seeds.second, second);
+        try git.exec(io, &.{ "checkout", "-q", "main" });
+        try git.writeFile(io, "dir/b", "bay\n");
+        try git.exec(io, &.{ "commit", "-qam", "third" });
+        const third = try git.line(io, &.{ "rev-parse", "main" });
+        defer gpa.free(third);
+        @memcpy(&seeds.third, third);
+        try git.exec(io, &.{ "repack", "-adq" });
+        return Image.read(gpa, io, git.dir);
     }
 };
 
@@ -231,6 +293,9 @@ pub const Case = struct {
     /// without its defers, so the run's memory is freed with this.
     arena: std.heap.ArenaAllocator,
     h: ?*seam.Seam = null,
+    /// What the last run that failed by itself met: `everyCrash` says only
+    /// that its first run, which nothing stops, did.
+    met: ?anyerror = null,
 
     fn deinit(c: *Case) void {
         for (c.states.values()) |*image| image.deinit(c.gpa);
@@ -241,6 +306,8 @@ pub const Case = struct {
     fn seed(c: *const Case) *const Image {
         return switch (c.kind) {
             .pack_receive => &c.seeds.before,
+            .fetch => &c.seeds.fetching,
+            .merge, .rebase, .cherry_pick => &c.seeds.diverged,
             .prune, .repack, .repack_cruft, .repack_geometric, .commit_graph, .loose_objects, .incremental_repack => &c.seeds.pruning,
             else => &c.seeds.after,
         };
@@ -251,7 +318,7 @@ pub const Case = struct {
         const image = c.seed();
         for (image.dirs.items) |d| try fs.mkdir(d);
         for (image.files.items) |f| try fs.write(f.path, f.bytes);
-        if (c.kind == .index_write) {
+        if (c.kind == .index_write or c.kind == .commit) {
             try fs.write("a", "thr\n");
             try fs.write("dir/d", "dee\n");
         }
@@ -279,6 +346,13 @@ pub const Case = struct {
 
     pub fn run(c: *Case, base: Io) !void {
         _ = base;
+        c.operate() catch |err| {
+            c.met = err;
+            return err;
+        };
+    }
+
+    fn operate(c: *Case) !void {
         const io = c.h.?.io();
         const gpa = c.arena.allocator();
         var repo = try c.open(io);
@@ -310,6 +384,34 @@ pub const Case = struct {
                 try locked.commit(io);
                 locked.deinit(io);
                 try c.moveRef(io, &repo, "HEAD", .{ .symbolic = "refs/heads/next" });
+            },
+            .commit => {
+                var locked = try repo.lockIndex(io);
+                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+                try locked.commit(io);
+                locked.deinit(io);
+                _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = moved }, .{ .filters = null, .programs = null });
+            },
+            .merge => {
+                const outcome = try merging.start(gpa, io, &repo, .{ .oid = try Oid.parse(.sha1, &c.seeds.second), .name = "next", .kind = .branch }, .{ .who = who, .message = moved, .filters = null, .programs = null });
+                if (outcome.result != .merged) return error.NotMerged;
+            },
+            .rebase => {
+                const outcome = try rebase_mod.start(gpa, io, &repo, try Oid.parse(.sha1, &c.seeds.second), .{ .who = who, .filters = null, .programs = null });
+                if (outcome.result != .done) return error.NotRebased;
+            },
+            .cherry_pick => {
+                const outcome = try sequencer.pick(gpa, io, &repo, &.{try Oid.parse(.sha1, &c.seeds.second)}, .{ .who = who, .filters = null, .programs = null });
+                if (outcome.stopped != null) return error.NotPicked;
+            },
+            .tag => {
+                const tag = try repo.writeTag(io, .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved }, .{});
+                try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = tag });
+            },
+            .fetch => {
+                const outcome = try fetch_mod.fetch(gpa, io, &repo, "./.git/source.git", .{ .refspecs = &.{"refs/heads/next:refs/heads/next"}, .tags = .none, .who = who, .means = .none });
+                // Below `fetch.unpackLimit`: stored loose.
+                if (outcome.pack != null or outcome.objects == 0) return error.NotLoose;
             },
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
@@ -402,10 +504,10 @@ pub const Case = struct {
 
     /// Every state through git: `git fsck --full`, and each ref the run
     /// changes at its old value or its new one.
-    fn checkStates(c: *Case, gpa: std.mem.Allocator, io: Io, format: testgit.RefFormat) !void {
+    fn checkStates(c: *Case, gpa: std.mem.Allocator, io: Io, format: testgit.RefFormat, from: usize) !void {
         var git = try testgit.Repo.init(gpa, io, &.{});
         defer git.deinit();
-        for (c.states.values(), 0..) |*image, i| {
+        for (c.states.values()[from..], from..) |*image, i| {
             try clear(io, git.dir);
             try image.write(io, git.dir);
             checkState(c, io, &git) catch |err| {
@@ -449,6 +551,14 @@ pub const Case = struct {
             .ref_update => {
                 try expectHeads(io, git, &.{ first, second }, &.{second});
             },
+            // The ref where it was, or at an object git reads and that is
+            // the run's. A rebase and a pick keep the message they replay.
+            .commit => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
+            .merge => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
+            .rebase => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "third" }, .{ .name = "refs/heads/next", .old = second } }),
+            .cherry_pick => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "second" }, .{ .name = "refs/heads/next", .old = second } }),
+            .tag => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .old = second }, .{ .name = "refs/tags/v1", .subject = moved } }),
+            .fetch => try expectRefs(io, git, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .subject = "second" } }),
             // Packing moves no ref, and expiring and pruning move none:
             // each is where it was at every crash.
             .pack_refs, .reflog_expire, .prune, .commit_graph => {
@@ -521,6 +631,45 @@ fn expectHeads(io: Io, git: *testgit.Repo, main: []const []const u8, next: []con
     }
 }
 
+/// The subject of what the run writes.
+const moved = "moved";
+
+/// A ref, the object it was at, "" for none, and the subject of the one the
+/// run may have put it at, `null` where it moves none.
+const Wanted = struct { name: []const u8, old: []const u8 = "", subject: ?[]const u8 = null };
+
+/// Every branch and tag is one of `wanted`, at its old object or its new one,
+/// by one `git for-each-ref`, which reads each object a ref names.
+fn expectRefs(io: Io, git: *testgit.Repo, wanted: []const Wanted) !void {
+    var got = try git.capture(io, &.{ "for-each-ref", "--format=%(refname) %(objectname) %(subject)", "refs/heads", "refs/tags" });
+    defer got.deinit(git.gpa);
+    if (got.code != 0) {
+        std.debug.print("git for-each-ref ({d}):\n{s}\n", .{ got.code, got.stderr });
+        return error.UnexpectedValue;
+    }
+    var found: usize = 0;
+    for (wanted) |want| {
+        var lines = std.mem.tokenizeScalar(u8, got.stdout, '\n');
+        const here = while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, want.name) and line[want.name.len] == ' ') break line[want.name.len + 1 ..];
+        } else {
+            if (want.old.len == 0) continue;
+            std.debug.print("{s} is gone\n", .{want.name});
+            return error.UnexpectedValue;
+        };
+        found += 1;
+        const space = std.mem.findScalar(u8, here, ' ') orelse return error.UnexpectedValue;
+        if (std.mem.eql(u8, here[0..space], want.old)) continue;
+        if (want.subject) |subject| if (std.mem.eql(u8, here[space + 1 ..], subject)) continue;
+        std.debug.print("{s} is '{s}'\n", .{ want.name, here });
+        return error.UnexpectedValue;
+    }
+    if (std.mem.countScalar(u8, got.stdout, '\n') != found) {
+        std.debug.print("a ref nobody made:\n{s}", .{got.stdout});
+        return error.UnexpectedValue;
+    }
+}
+
 fn expectOneOf(value: []const u8, allowed: []const []const u8) !void {
     for (allowed) |a| if (std.mem.eql(u8, value, a)) return;
     return error.UnexpectedValue;
@@ -564,20 +713,31 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
     defer report.deinit();
     const result = shakedown.everyCrash(gpa, &case, .{
         .sim = .{
-            .fs = .{ .names = names, .timestamp_granularity = granularity },
+            // The files are this user's: a fetch checks who owns the
+            // repository it reads.
+            .fs = .{ .names = names, .timestamp_granularity = granularity, .uid = platform.effectiveUid() orelse 1000 },
             .stack_size = .fromRaw(512 << 10),
             .watchdog = null,
         },
-        .max_states = 256,
+        // Fewest writes kept first, so a ref kept without what it names is
+        // among the first: what a merge leaves unsynced in the working tree
+        // and `.git` multiplies the states after those.
+        .max_states = switch (kind) {
+            .merge, .rebase, .cherry_pick, .fetch, .commit => 64,
+            else => 256,
+        },
         .max_steps = 1_000_000,
         .diagnostics = &report,
     });
     const done = result catch |err| {
-        if (report.failure) |f| std.debug.print("every crash {t} ({t} refs): {t} at {any}\n{s}\n", .{ kind, format, f.err, f.injected, f.trace });
+        if (report.failure) |f| std.debug.print("every crash {t} ({t} refs): {t} at {any}\n{s}\n", .{ kind, format, f.err, f.injected, f.trace }) else if (case.met) |met| std.debug.print("every crash {t} ({t} refs): the run nothing stopped met {t}\n", .{ kind, format, met });
+        // The state relic refused is the last one kept: what git says of it.
+        const states = case.states.count();
+        if (states != 0) case.checkStates(gpa, io, format, states - 1) catch |by_git| std.debug.print("git refuses it too: {t}\n", .{by_git});
         return err;
     };
     std.debug.print("crash {t} ({t} refs): {d} points, {d} recoveries, {d} distinct states, {d} bounded\n", .{ kind, format, done.steps + 1, done.runs, case.states.count(), done.bounded });
-    try case.checkStates(gpa, io, format);
+    try case.checkStates(gpa, io, format, 0);
     std.debug.print("  {d} ms\n", .{@divTrunc(started.durationTo(Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms)});
 }
 
@@ -615,6 +775,54 @@ test "every crash: a received pack and the ref that publishes it, files" {
 
 test "every crash: a received pack and the ref that publishes it, reftable" {
     try inFormat(.pack_receive, .reftable);
+}
+
+test "every crash: a commit and its branch, files" {
+    try inFormat(.commit, .files);
+}
+
+test "every crash: a commit and its branch, reftable" {
+    try inFormat(.commit, .reftable);
+}
+
+test "every crash: a merge commit and its branch, files" {
+    try inFormat(.merge, .files);
+}
+
+test "every crash: a merge commit and its branch, reftable" {
+    try inFormat(.merge, .reftable);
+}
+
+test "every crash: a rebased branch, files" {
+    try inFormat(.rebase, .files);
+}
+
+test "every crash: a rebased branch, reftable" {
+    try inFormat(.rebase, .reftable);
+}
+
+test "every crash: a cherry-pick and its branch, files" {
+    try inFormat(.cherry_pick, .files);
+}
+
+test "every crash: a cherry-pick and its branch, reftable" {
+    try inFormat(.cherry_pick, .reftable);
+}
+
+test "every crash: an annotated tag and its ref, files" {
+    try inFormat(.tag, .files);
+}
+
+test "every crash: an annotated tag and its ref, reftable" {
+    try inFormat(.tag, .reftable);
+}
+
+test "every crash: a fetch stored loose and its ref, files" {
+    try inFormat(.fetch, .files);
+}
+
+test "every crash: a fetch stored loose and its ref, reftable" {
+    try inFormat(.fetch, .reftable);
 }
 
 test "every crash: an index write, racily clean files included" {

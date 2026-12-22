@@ -320,7 +320,7 @@ const RepositoryData = struct {
     /// `OpenOptions.replace_ref_base`, owned.
     replace_ref_base: []u8 = &.{},
     /// What the ref store asks of the objects: `Repository.refObjects`.
-    ref_objects: refs_mod.Peeler = .{ .vtable = &.{ .peel = Repository.peelForRefs, .exists = Repository.existsForRefs } },
+    ref_objects: refs_mod.Peeler = .{ .vtable = &.{ .peel = Repository.peelForRefs, .exists = Repository.existsForRefs, .sync = Repository.syncForRefs } },
     /// What lists the replace refs for the object database.
     replacement_lister: odb_mod.Odb.Replacements.Lister = .{ .vtable = &.{ .list = Repository.listReplacements } },
 
@@ -1057,6 +1057,7 @@ pub const Repository = struct {
             .locks = try refLocks(repo.configuration()),
             .precompose_unicode = repo.data().settings.precompose_unicode,
             .prefer_symlink_refs = repo.data().settings.prefer_symlink_refs,
+            .objects = repo.refObjects(),
         });
         repo.data().refs_state = store;
         repo.data().odb.replacements = .{
@@ -2655,16 +2656,16 @@ pub const Repository = struct {
     ///
     /// The transaction peels an annotated tag it writes through this
     /// repository's objects, which a reftable records beside the tag as git
-    /// does. The repository must outlive the transaction.
+    /// does, and makes the objects written before it durable, as far as
+    /// `core.fsync` asks, before a ref names one. The repository must
+    /// outlive the transaction.
     pub fn beginRefs(repo: *Repository) refs_mod.Transaction {
-        var tx = repo.refStore().begin(repo.data().gpa);
-        tx.peeler = repo.refObjects();
-        return tx;
+        return repo.refStore().begin(repo.data().gpa);
     }
 
     /// What the ref store asks of this repository's objects: what an
-    /// annotated tag peels to, and whether an object exists. The
-    /// repository must outlive it.
+    /// annotated tag peels to, whether an object exists, and that those
+    /// written are durable. The repository must outlive it.
     pub fn refObjects(repo: *Repository) *refs_mod.Peeler {
         return &repo.data().ref_objects;
     }
@@ -2676,6 +2677,11 @@ pub const Repository = struct {
             error.Canceled => error.Canceled,
             else => false,
         };
+    }
+
+    fn syncForRefs(peeler: *refs_mod.Peeler, io: Io) refs_mod.TransactionError!void {
+        const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
+        return odb_mod.syncNames(&d.odb, io);
     }
 
     fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {

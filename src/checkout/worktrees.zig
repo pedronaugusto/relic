@@ -410,11 +410,7 @@ pub fn add(
     try writeLine(io, admin_dir, "gitdir", gitfile_path);
 
     try refs_mod.create(io, admin_dir, refs.refFormat(), .{ .worktree = true, .shared = refs.sharedPermissions() });
-    var own = try refs_mod.Store.init(gpa, refs.objectFormat(), admin.borrow().*, refs.commonDir(), .{
-        .format = refs.refFormat(),
-        .reftable = refs.reftableOptions(),
-        .shared = refs.sharedPermissions(),
-    });
+    var own = try refs.sibling(admin.borrow().*);
     defer own.deinit();
     {
         var tx = own.begin(gpa);
