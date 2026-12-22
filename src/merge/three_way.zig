@@ -667,13 +667,15 @@ fn mergedAttributes(
 
 /// What a sparse checkout leaves out of the working tree.
 pub const LeftOut = struct {
+    pub const Error = ErrorNamespace.Error;
+
     /// `core.sparseCheckout`.
     enabled: bool = false,
     /// `null` where nothing says which paths are out, and none is.
     patterns: ?sparse.Patterns = null,
 
     /// What the repository's configuration and `info/sparse-checkout` say.
-    pub fn read(gpa: Allocator, io: Io, repo: *Repository) Error!LeftOut {
+    pub fn read(gpa: Allocator, io: Io, repo: *Repository) ErrorNamespace.Error!LeftOut {
         const config = repo.configuration();
         if (!try config.getBool("core.sparsecheckout", false)) return .{};
         return .{ .enabled = true, .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{
