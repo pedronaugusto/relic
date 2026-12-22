@@ -193,7 +193,9 @@ pub const Daemon = struct {
         return .init(try server.accept(io));
     }
 
-    /// A client, or `null` when `seconds` pass with none.
+    /// A client, or `null` when `seconds` pass with none. One accepted just
+    /// as they passed is a client like any other, handed back once what
+    /// expired by then is gone.
     fn acceptWithin(d: *Daemon, seconds: i64) RunError!?fs.OwnedStream {
         var buffer: [2]Woken = undefined;
         var select: Io.Select(Woken) = .init(d.io, &buffer);
@@ -202,34 +204,41 @@ pub const Daemon = struct {
         // threads are taken, and the daemon would sleep through its wait
         // before it accepted anyone.
         select.concurrent(.slept, Io.sleep, .{ d.io, aegis.units.Duration(.second, i64).fromRaw(seconds).toIoDuration(), .real }) catch |err| {
-            d.cancelRest(&select);
+            d.closeRest(&select);
             return err;
         };
         const first = select.await() catch |err| {
-            d.cancelRest(&select);
+            d.closeRest(&select);
             return err;
         };
-        const stream: ?fs.OwnedStream = switch (first) {
+        const late = cancelRest(&select);
+        switch (first) {
             // A failed accept is passed over, as git's "accept failed".
-            .accepted => |r| r catch null,
-            .slept => null,
-        };
-        d.cancelRest(&select);
-        return stream;
+            .accepted => |r| return r catch null,
+            .slept => {
+                if (late != null) _ = d.checkExpirations();
+                return late;
+            },
+        }
     }
 
-    fn cancelRest(d: *Daemon, select: *Io.Select(Woken)) void {
+    /// The tasks of `select` still running ended, and the client one of
+    /// them accepted before its cancel, if it did.
+    fn cancelRest(select: *Io.Select(Woken)) ?fs.OwnedStream {
+        var late: ?fs.OwnedStream = null;
         while (select.cancel()) |rest| switch (rest) {
-            .accepted => |r| {
-                // A late accept that failed made no stream to close.
-                const late: ?fs.OwnedStream = r catch null;
-                if (late) |stream| {
-                    var owned = stream;
-                    owned.deinit(d.io);
-                }
-            },
+            // A late accept that failed made no stream.
+            .accepted => |r| late = r catch null,
             .slept => {},
         };
+        return late;
+    }
+
+    /// `cancelRest` for a daemon that ends: a client it accepted is let go
+    /// with those it did not.
+    fn closeRest(d: *Daemon, select: *Io.Select(Woken)) void {
+        var late = cancelRest(select);
+        if (late) |*stream| stream.deinit(d.io);
     }
 
     const Served = enum { served, exit };
@@ -575,6 +584,66 @@ test "a daemon with no task to run on lets go of a client that found it listenin
     try expect.failure(error.CacheDaemonNotStarted, daemons.starter().start(layer.io(), socket));
     const client = if (layer.state.client) |*c| c.borrow().* else return error.TestClientNotConnected;
     try expectLetGo(io, client);
+}
+
+/// An `Io` whose sleeps end at once and whose accept takes its client only
+/// once its group is being canceled, and takes it all the same: a daemon's
+/// wait ends, and a client is accepted before the cancel reaches the accept.
+const SleepFirst = struct {
+    canceling: Io.Event = .unset,
+
+    const Layer = shakedown.Layer(SleepFirst, .{ .sleep = sleep, .netAccept = netAccept, .groupCancel = groupCancel });
+
+    fn sleep(_: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {}
+
+    fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+        const l = Layer.of(userdata);
+        const was = l.base.swapCancelProtection(.blocked);
+        defer _ = l.base.swapCancelProtection(was);
+        l.state.canceling.waitUncancelable(l.base);
+        return l.base.vtable.netAccept(l.base.userdata, server, options);
+    }
+
+    fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) void {
+        const l = Layer.of(userdata);
+        l.state.canceling.set(l.base);
+        l.base.vtable.groupCancel(l.base.userdata, group, token);
+    }
+};
+
+test "a client accepted as the daemon's wait ends is served, and is not answered with a credential that expired by then" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    var layer: SleepFirst.Layer = .init(io, .{});
+    var d = try Daemon.listen(gpa, layer.io(), socket);
+    defer d.deinit();
+    // The first a lookup would find has expired.
+    for ([_][]const u8{ "old", "new" }, [_]i64{ 0, d.now() + 3600 }) |username, expiration| {
+        const text = try gpa.print("action=store\ntimeout=60\nprotocol=https\nhost=h.example\nusername={s}\npassword=p\n\n", .{username});
+        defer gpa.free(text);
+        try d.entries.ensureUnusedCapacity(gpa, 1);
+        const held = (try readRequest(gpa, text)) orelse return error.TestRequestPassedOver;
+        d.entries.appendAssumeCapacity(.{ .item = held.session, .expiration = expiration });
+    }
+    const address = try Io.net.UnixAddress.init(socket);
+    var client = try reactor.net.connectUnix(io, &address);
+    defer client.deinit(io);
+    var buf: [128]u8 = undefined;
+    var w = client.borrow().writer(io, &buf);
+    try w.interface.writeAll("action=get\ntimeout=60\nprotocol=https\nhost=h.example\n\n");
+    try w.interface.flush();
+    {
+        var accepted = (try d.acceptWithin(30)) orelse return error.TestClientNotServed;
+        defer accepted.deinit(io);
+        try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(accepted.borrow().*));
+    }
+    var heard: testing_io.Heard = .{ .io = io, .stream = .of(client.borrow().*) };
+    try heard.readBy(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }));
+    try std.testing.expectEqualStrings("capability[]=authtype\nusername=new\npassword=p\n", heard.said());
 }
 
 test "a cancel that lands in sending an answer is the daemon's end, not lost with the client" {
