@@ -910,6 +910,7 @@ test "core.autocrlf with text=auto stores the blob git stores" {
             .ignore = &rules,
             .attrs = &attrs,
             .core = .{ .autocrlf = .true },
+            .filters = null,
         },
         .programs = null,
     });
@@ -3059,7 +3060,7 @@ test "a cancel that lands in waiting for the write tasks is returned, though eve
     try h.reload(gpa, io);
     const Write = struct {
         fn run(harness: *Harness, tree: Oid, run_io: Io) !void {
-            _ = try worktree.checkout(std.testing.allocator, run_io, harness.repo.dir, .{ .index = &harness.index, .db = &harness.db, .tree = tree }, .{ .rules = harness.worktreeRules(null), .workers = 2, .programs = null });
+            _ = try worktree.checkout(std.testing.allocator, run_io, harness.repo.dir, .{ .index = &harness.index, .db = &harness.db, .tree = tree }, .{ .rules = harness.worktreeRules(), .workers = 2, .programs = null });
         }
     };
     var held: HeldTasks = .init(io, .{});
