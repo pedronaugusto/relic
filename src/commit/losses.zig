@@ -25,7 +25,7 @@ pub const Options = struct {
     /// How the files are read and compared.
     rules: worktree.Rules,
     /// The permission to run the filters a file is compared through.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where the ignored files in the way go, which git replaces, for the
     /// caller to remove before it writes. Without it one is refused as any
     /// other untracked file is.

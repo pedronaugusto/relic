@@ -91,9 +91,9 @@ pub const Options = struct {
     /// The filter drivers and relic's own LFS the merged files are written
     /// through, and renormalized through, as `Repository.loadFilters` gives
     /// them. `null` passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where a refusal writes the path that caused it.
     blocked: ?*Blocked = null,
     /// Keep the inner merges' messages, as git does at
@@ -247,12 +247,11 @@ fn run(
     // it; without one, every entry is compared.
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
 
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;
-    rules.filters = options.filters;
     var machinery: Machinery = undefined;
     try machinery.init(gpa, arena, io, repo, wt, .{ .rules = rules, .options = options });
     defer machinery.deinit(io);
@@ -305,12 +304,11 @@ pub fn fastForward(
     if (repo.workDirectory() == null) return error.BareRepository;
     try readyIndex(io, repo.objectDatabase(), index, options.blocked);
     const exact = try indexDiffers(arena, io, repo.objectDatabase(), index, inputs.old) == null;
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;
-    rules.filters = options.filters;
     return carry(gpa, io, repo, index, &arena_instance, inputs.old, rules, .{
         .tree = inputs.new,
         .conflicted = &.{},
@@ -341,12 +339,11 @@ pub fn applyOctopus(
     try readyIndex(io, db, index, options.blocked);
     const ours = try repo.commitTree(io, head);
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;
-    rules.filters = options.filters;
     var merged = try octopus.commits(gpa, io, db, .{ .head = head, .heads = heads }, .{ .conflict_style = options.blob.conflict_style });
     defer merged.deinit();
     return carry(gpa, io, repo, index, &arena_instance, ours, rules, .{
@@ -914,9 +911,8 @@ fn inMemory(gpa: Allocator, io: Io, repo: *Repository, what: InMemory, options: 
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
-    rules.filters = options.filters;
     var machinery: Machinery = undefined;
     try machinery.init(gpa, arena, io, repo, repo.workDirectory(), .{ .rules = rules, .options = options });
     defer machinery.deinit(io);
@@ -1213,7 +1209,7 @@ test "a merge replaces ignored files where it puts a directory or a file, and le
     defer gpa.free(head.name);
     const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(side.name);
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{});
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .filters = null, .programs = null });
     defer outcome.deinit();
     try std.testing.expect(outcome.isClean());
     try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
@@ -1256,7 +1252,7 @@ test "a merge changes a file that was only touched, its blob with CRLF endings u
     defer gpa.free(head.name);
     const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(side.name);
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{});
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .filters = null, .programs = null });
     defer outcome.deinit();
     try std.testing.expect(outcome.isClean());
     var buf: [16]u8 = undefined;
@@ -1293,7 +1289,7 @@ test "a merge reads the trees it changes, not the whole tree" {
 
     // Every object is in the one pack, and every read of one asks it.
     const before = repo.objectDatabase().stats.pack_scans;
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = ours.oid, .theirs = theirs.oid }, .{});
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = ours.oid, .theirs = theirs.oid }, .{ .filters = null, .programs = null });
     defer outcome.deinit();
     const reads = repo.objectDatabase().stats.pack_scans - before;
     try std.testing.expect(outcome.isClean());
@@ -1324,9 +1320,9 @@ fn mergeSide(gpa: Allocator, io: Io, r: *@import("../testing/git.zig").Repo, for
     const theirs = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(theirs.name);
     var outcome = if (forward)
-        try fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = try repo.commitTree(io, ours.oid), .new = try repo.commitTree(io, theirs.oid) }, .{ .blocked = blocked })
+        try fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = try repo.commitTree(io, ours.oid), .new = try repo.commitTree(io, theirs.oid) }, .{ .blocked = blocked, .filters = null, .programs = null })
     else
-        try applyCommits(gpa, io, &repo, .{ .index = &locked.index, .ours = ours.oid, .theirs = theirs.oid }, .{ .blocked = blocked });
+        try applyCommits(gpa, io, &repo, .{ .index = &locked.index, .ours = ours.oid, .theirs = theirs.oid }, .{ .blocked = blocked, .filters = null, .programs = null });
     errdefer outcome.deinit();
     try locked.commit(io);
     return outcome;

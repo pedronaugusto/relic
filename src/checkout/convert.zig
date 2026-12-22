@@ -120,9 +120,10 @@ pub const Session = struct {
         /// What `worktree.Rules.required_filters` said, for a session with
         /// no `drivers`: the names that are refused.
         required_filters: []const []const u8 = &.{},
-        /// The drivers and relic's own LFS. Null is what relic did before
-        /// it ran filters: every driver passed over, the required ones
-        /// refused.
+        /// The drivers and relic's own LFS. `null` passes every driver over
+        /// and refuses the required ones. It has a default because a session
+        /// passes on what its operation's options, which have none, were
+        /// told; `report` names the files passed over.
         drivers: ?*const filter.Drivers = null,
         programs: ?program.Programs = null,
         report: ?*filter.Report = null,

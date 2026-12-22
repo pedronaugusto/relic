@@ -64,42 +64,42 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
 
 test "mv renames, moves into directories and refuses what git's does" {
     const cases = [_]Case{
-        .{ .args = &.{ "a.txt", "z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "z.txt" } },
-        .{ .args = &.{ "a.txt", "dir" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir" } },
-        .{ .args = &.{ "a.txt", "dir/" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir/" } },
-        .{ .args = &.{ "dir", "newdir" }, .options = .{ .sources = &.{"dir"}, .destination = "newdir" } },
-        .{ .args = &.{ "dir/", "newdir/" }, .options = .{ .sources = &.{"dir/"}, .destination = "newdir/" } },
-        .{ .args = &.{ "dir/sub", "other" }, .options = .{ .sources = &.{"dir/sub"}, .destination = "other" } },
-        .{ .args = &.{ "dir/sub", "." }, .options = .{ .sources = &.{"dir/sub"}, .destination = "." } },
-        .{ .args = &.{ "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt" } },
-        .{ .args = &.{ "-f", "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt", .force = true } },
-        .{ .args = &.{ "-f", "a.txt", "other" }, .options = .{ .sources = &.{"a.txt"}, .destination = "other", .force = true } },
-        .{ .args = &.{ "u.txt", "x.txt" }, .options = .{ .sources = &.{"u.txt"}, .destination = "x.txt" } },
-        .{ .args = &.{ "missing", "x.txt" }, .options = .{ .sources = &.{"missing"}, .destination = "x.txt" } },
-        .{ .args = &.{ "dir", "dir/inner" }, .options = .{ .sources = &.{"dir"}, .destination = "dir/inner" } },
-        .{ .args = &.{ "dir", "other" }, .options = .{ .sources = &.{"dir"}, .destination = "other" } },
-        .{ .args = &.{ "dir/sub", "dir/b.txt" }, .options = .{ .sources = &.{"dir/sub"}, .destination = "dir/b.txt" } },
-        .{ .args = &.{ "a.txt", "m.txt", "dir" }, .options = .{ .sources = &.{ "a.txt", "m.txt" }, .destination = "dir" } },
-        .{ .args = &.{ "a.txt", "n.txt", "nodir" }, .options = .{ .sources = &.{ "a.txt", "n.txt" }, .destination = "nodir" } },
-        .{ .args = &.{ "a.txt", "nodir/" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/" } },
-        .{ .args = &.{ "-k", "u.txt", "a.txt", "dir" }, .options = .{ .sources = &.{ "u.txt", "a.txt" }, .destination = "dir", .skip_errors = true } },
-        .{ .args = &.{ "-k", "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt", .skip_errors = true } },
-        .{ .args = &.{ "-n", "a.txt", "z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "z.txt", .dry_run = true } },
-        .{ .args = &.{ "m.txt", "z.txt" }, .options = .{ .sources = &.{"m.txt"}, .destination = "z.txt" } },
-        .{ .args = &.{ "n.txt", "dir/sub" }, .options = .{ .sources = &.{"n.txt"}, .destination = "dir/sub" } },
-        .{ .args = &.{ "dir/b.txt", "dir2" }, .options = .{ .sources = &.{"dir/b.txt"}, .destination = "dir2" } },
-        .{ .args = &.{ "dir/sub/c.txt", "dir", "other" }, .options = .{ .sources = &.{ "dir/sub/c.txt", "dir" }, .destination = "other" } },
-        .{ .args = &.{ "a.txt", "m.txt", "z.txt" }, .options = .{ .sources = &.{ "a.txt", "m.txt" }, .destination = "z.txt" } },
-        .{ .args = &.{ "a.txt", "dir", "other" }, .options = .{ .sources = &.{ "a.txt", "dir" }, .destination = "other" } },
-        .{ .args = &.{ "a.txt", "A.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "A.txt" } },
-        .{ .args = &.{ "dir", "Dir" }, .options = .{ .sources = &.{"dir"}, .destination = "Dir" } },
+        .{ .args = &.{ "a.txt", "z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "dir" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "dir/" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir/", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir", "newdir" }, .options = .{ .sources = &.{"dir"}, .destination = "newdir", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/", "newdir/" }, .options = .{ .sources = &.{"dir/"}, .destination = "newdir/", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/sub", "other" }, .options = .{ .sources = &.{"dir/sub"}, .destination = "other", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/sub", "." }, .options = .{ .sources = &.{"dir/sub"}, .destination = ".", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "-f", "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt", .force = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-f", "a.txt", "other" }, .options = .{ .sources = &.{"a.txt"}, .destination = "other", .force = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "u.txt", "x.txt" }, .options = .{ .sources = &.{"u.txt"}, .destination = "x.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "missing", "x.txt" }, .options = .{ .sources = &.{"missing"}, .destination = "x.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir", "dir/inner" }, .options = .{ .sources = &.{"dir"}, .destination = "dir/inner", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir", "other" }, .options = .{ .sources = &.{"dir"}, .destination = "other", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/sub", "dir/b.txt" }, .options = .{ .sources = &.{"dir/sub"}, .destination = "dir/b.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "m.txt", "dir" }, .options = .{ .sources = &.{ "a.txt", "m.txt" }, .destination = "dir", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "n.txt", "nodir" }, .options = .{ .sources = &.{ "a.txt", "n.txt" }, .destination = "nodir", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "nodir/" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/", .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", "u.txt", "a.txt", "dir" }, .options = .{ .sources = &.{ "u.txt", "a.txt" }, .destination = "dir", .skip_errors = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", "a.txt", "m.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt", .skip_errors = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-n", "a.txt", "z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "z.txt", .dry_run = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "m.txt", "z.txt" }, .options = .{ .sources = &.{"m.txt"}, .destination = "z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "n.txt", "dir/sub" }, .options = .{ .sources = &.{"n.txt"}, .destination = "dir/sub", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/b.txt", "dir2" }, .options = .{ .sources = &.{"dir/b.txt"}, .destination = "dir2", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir/sub/c.txt", "dir", "other" }, .options = .{ .sources = &.{ "dir/sub/c.txt", "dir" }, .destination = "other", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "m.txt", "z.txt" }, .options = .{ .sources = &.{ "a.txt", "m.txt" }, .destination = "z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "dir", "other" }, .options = .{ .sources = &.{ "a.txt", "dir" }, .destination = "other", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "A.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "A.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "dir", "Dir" }, .options = .{ .sources = &.{"dir"}, .destination = "Dir", .filters = null, .programs = null } },
         // git 2.56 checks a destination's leading directory before it moves
         // anything, a dry run and a skipping run included.
-        .{ .args = &.{ "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt" } },
-        .{ .args = &.{ "-n", "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt", .dry_run = true } },
-        .{ .args = &.{ "-k", "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt", .skip_errors = true } },
-        .{ .args = &.{ "a.txt", "m.txt/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt/z.txt" } },
-        .{ .args = &.{ "a.txt", "dir/sub/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir/sub/z.txt" } },
+        .{ .args = &.{ "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "-n", "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt", .dry_run = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", "a.txt", "nodir/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "nodir/z.txt", .skip_errors = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "m.txt/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "m.txt/z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "dir/sub/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "dir/sub/z.txt", .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
@@ -113,9 +113,9 @@ test "mv renames, moves into directories and refuses what git's does" {
 test "mv refuses a destination beyond a symbolic link, as git 2.56's does" {
     if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const cases = [_]Case{
-        .{ .args = &.{ "a.txt", "link/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link/z.txt" } },
-        .{ .args = &.{ "-n", "a.txt", "link/sub/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link/sub/z.txt", .dry_run = true } },
-        .{ .args = &.{ "a.txt", "link" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link" } },
+        .{ .args = &.{ "a.txt", "link/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link/z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "-n", "a.txt", "link/sub/z.txt" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link/sub/z.txt", .dry_run = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "link" }, .options = .{ .sources = &.{"a.txt"}, .destination = "link", .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
@@ -130,10 +130,10 @@ test "mv refuses a destination beyond a symbolic link, as git 2.56's does" {
 test "mv takes a submodule's .gitmodules path and .git file along as git's does" {
     const Sub = struct { absorbed: bool, case: Case };
     const cases = [_]Sub{
-        .{ .absorbed = false, .case = .{ .args = &.{ "sub", "sub2" }, .options = .{ .sources = &.{"sub"}, .destination = "sub2" } } },
-        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "sub2" }, .options = .{ .sources = &.{"sub"}, .destination = "sub2" } } },
-        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "other" }, .options = .{ .sources = &.{"sub"}, .destination = "other" } } },
-        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "other", "deps" }, .options = .{ .sources = &.{ "sub", "other" }, .destination = "deps" } } },
+        .{ .absorbed = false, .case = .{ .args = &.{ "sub", "sub2" }, .options = .{ .sources = &.{"sub"}, .destination = "sub2", .filters = null, .programs = null } } },
+        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "sub2" }, .options = .{ .sources = &.{"sub"}, .destination = "sub2", .filters = null, .programs = null } } },
+        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "other" }, .options = .{ .sources = &.{"sub"}, .destination = "other", .filters = null, .programs = null } } },
+        .{ .absorbed = true, .case = .{ .args = &.{ "sub", "other", "deps" }, .options = .{ .sources = &.{ "sub", "other" }, .destination = "deps", .filters = null, .programs = null } } },
     };
     for (cases, 0..) |c, n| {
         var theirs = try withSubmodules(c.absorbed);
@@ -150,7 +150,7 @@ test "mv takes a submodule's .gitmodules path and .git file along as git's does"
     defer ours.deinit();
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.GitmodulesNotStaged, move_mod.move(gpa, io, &native, .{ .sources = &.{"other"}, .destination = "elsewhere" }));
+    try expect.failure(error.GitmodulesNotStaged, move_mod.move(gpa, io, &native, .{ .sources = &.{"other"}, .destination = "elsewhere", .filters = null, .programs = null }));
     theirs.report_failures = false;
     var ran = try theirs.capture(io, &.{ "mv", "other", "elsewhere" });
     defer ran.deinit(gpa);
@@ -171,13 +171,13 @@ fn withSubmodules(absorbed: bool) !testgit.Repo {
 
 test "mv moves across the sparse cone only when asked, as git's does" {
     const cases = [_]Case{
-        .{ .args = &.{ "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/" } },
-        .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .sparse = true } },
-        .{ .args = &.{ "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/" } },
-        .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true } },
-        .{ .args = &.{ "--sparse", "keep/k.txt", "out/x.txt" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/x.txt", .sparse = true } },
-        .{ .args = &.{ "-k", "out/o.txt", "top.txt", "keep/" }, .options = .{ .sources = &.{ "out/o.txt", "top.txt" }, .destination = "keep/", .skip_errors = true } },
-        .{ .args = &.{ "top.txt", "keep/" }, .options = .{ .sources = &.{"top.txt"}, .destination = "keep/" } },
+        .{ .args = &.{ "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .filters = null, .programs = null } },
+        .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .sparse = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .filters = null, .programs = null } },
+        .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--sparse", "keep/k.txt", "out/x.txt" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/x.txt", .sparse = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", "out/o.txt", "top.txt", "keep/" }, .options = .{ .sources = &.{ "out/o.txt", "top.txt" }, .destination = "keep/", .skip_errors = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "top.txt", "keep/" }, .options = .{ .sources = &.{"top.txt"}, .destination = "keep/", .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try remove_test.sparse();
@@ -193,7 +193,7 @@ test "mv moves across the sparse cone only when asked, as git's does" {
     var ours = try remove_test.sparse();
     defer ours.deinit();
     for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.writeFile(io, "keep/k.txt", "changed\n");
-    try compare(&theirs, &ours, 100, .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true } });
+    try compare(&theirs, &ours, 100, .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true, .filters = null, .programs = null } });
 }
 
 /// `fixture` under `core.ignoreCase`, with an untracked file in `dir`, and
@@ -223,7 +223,7 @@ test "mv of a directory out of the sparse cone leaves what no entry has where it
     try ours.dir.createDirPath(io, "keep/empty/deep");
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"keep"}, .destination = "out", .sparse = true });
+    var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"keep"}, .destination = "out", .sparse = true, .filters = null, .programs = null });
     defer outcome.deinit();
     try std.testing.expect(!outcome.refused());
     const listed = try ours.run(io, &.{ "ls-files", "-t" });
@@ -247,7 +247,7 @@ test "mv under -k leaves a directory it cannot rename whole, on the disk and in 
         defer gpa.free(listed);
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer native.deinit(io);
-        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"dir"}, .destination = c.destination, .skip_errors = true });
+        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"dir"}, .destination = c.destination, .skip_errors = true, .filters = null, .programs = null });
         defer outcome.deinit();
         try expect.equal(@as(usize, 0), outcome.renamed.len);
         try expect.equal(@as(usize, 1), outcome.skipped.len);
@@ -263,15 +263,15 @@ test "mv that fails at a later source puts the earlier ones back" {
     defer gpa.free(listed);
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.DirectoryIntoItself, move_mod.move(gpa, io, &native, .{ .sources = &.{ "a.txt", "dir" }, .destination = "DIR" }));
+    try expect.failure(error.DirectoryIntoItself, move_mod.move(gpa, io, &native, .{ .sources = &.{ "a.txt", "dir" }, .destination = "DIR", .filters = null, .programs = null }));
     try expectWhole(&ours, listed);
 }
 
 test "mv takes a source named twice once, or refuses it" {
     const cases = [_]Case{
-        .{ .args = &.{ "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other" } },
-        .{ .args = &.{ "-k", "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other", .skip_errors = true } },
-        .{ .args = &.{ "a.txt", "a.txt", "other" }, .options = .{ .sources = &.{ "a.txt", "a.txt" }, .destination = "other" } },
+        .{ .args = &.{ "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other", .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other", .skip_errors = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", "a.txt", "other" }, .options = .{ .sources = &.{ "a.txt", "a.txt" }, .destination = "other", .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
@@ -287,7 +287,7 @@ test "mv takes a source named twice once, or refuses it" {
         defer ours.deinit();
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer native.deinit(io);
-        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{ "out/o.txt", "out/o.txt" }, .destination = "keep/", .sparse = true, .skip_errors = skip_errors });
+        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{ "out/o.txt", "out/o.txt" }, .destination = "keep/", .sparse = true, .skip_errors = skip_errors, .filters = null, .programs = null });
         defer outcome.deinit();
         const refusal = if (skip_errors) outcome.skipped[0] else outcome.refusal.?;
         try expect.equal(move_mod.Reason.multiple_sources, refusal.reason);
@@ -299,7 +299,7 @@ test "mv takes a source named twice once, or refuses it" {
 }
 
 test "mv writes what comes into the sparse cone under its attributes, and over nothing untracked, as git's does" {
-    const case: Case = .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .sparse = true } };
+    const case: Case = .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .sparse = true, .filters = null, .programs = null } };
     for ([_]bool{ false, true }, 0..) |in_the_way, n| {
         var theirs = try remove_test.sparse();
         defer theirs.deinit();
@@ -335,7 +335,7 @@ test "mv into the sparse cone leaves a file or a link where it needs a directory
         }
         try compare(&theirs, &ours, n, .{
             .args = &.{ "--sparse", "out/o.txt", "keep/at/o.txt" },
-            .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/at/o.txt", .sparse = true },
+            .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/at/o.txt", .sparse = true, .filters = null, .programs = null },
         });
         const found = try ours.dir.statFile(io, "keep/at", .{ .follow_symlinks = false });
         try expect.equal(if (link) std.Io.File.Kind.sym_link else .file, found.kind);
@@ -354,7 +354,7 @@ test "mv that fails after a directory moved connects the submodules in it where 
     try ours.writeFile(io, ".git/modules/sub/config.lock", "");
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.LockHeld, move_mod.move(gpa, io, &native, .{ .sources = &.{"deps"}, .destination = "moved" }));
+    try expect.failure(error.LockHeld, move_mod.move(gpa, io, &native, .{ .sources = &.{"deps"}, .destination = "moved", .filters = null, .programs = null }));
     const after = try remove_test.state(&ours);
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);

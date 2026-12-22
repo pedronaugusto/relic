@@ -106,7 +106,7 @@ test "a merge puts the changes in its way aside and brings them back, applied or
             try both(&pair, io, &.{ "add", "c" });
             try pair.git.exec(io, &.{ "merge", "--autostash", "--no-edit", "topic" });
             {
-                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .autostash = true });
+                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .autostash = true, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(merging.Outcome.Result.merged, outcome.result);
                 try std.testing.expect(outcome.autostash != null);
@@ -120,7 +120,7 @@ test "a merge puts the changes in its way aside and brings them back, applied or
             try bothWrite(&pair, io, "a", "one\n2\nmine\n");
             try pair.git.exec(io, &.{ "merge", "--autostash", "--no-edit", "topic" });
             {
-                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .autostash = true });
+                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .autostash = true, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(stash.Restored.conflicted, outcome.restored.?);
             }
@@ -133,7 +133,7 @@ test "a merge puts the changes in its way aside and brings them back, applied or
             try bothWrite(&pair, io, "b", "dirty again\n");
             try pair.git.exec(io, &.{ "merge", "topic" });
             {
-                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who });
+                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(merging.Outcome.Result.fast_forward, outcome.result);
                 try expect.equal(stash.Restored.applied, outcome.restored.?);
@@ -143,7 +143,7 @@ test "a merge puts the changes in its way aside and brings them back, applied or
             // Nothing to merge: nothing put aside.
             try pair.git.exec(io, &.{ "merge", "topic" });
             {
-                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who });
+                var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(merging.Outcome.Result.up_to_date, outcome.result);
                 try std.testing.expect(outcome.autostash == null);
@@ -153,7 +153,7 @@ test "a merge puts the changes in its way aside and brings them back, applied or
             // A value that is no boolean: git dies, and nothing moves.
             try both(&pair, io, &.{ "config", "merge.autoStash", "maybe" });
             try gitMayFail(io, &pair.git, &.{ "merge", "main" });
-            try expect.failure(error.NotABoolean, mergeHere(&pair, io, "main", .{ .who = who }));
+            try expect.failure(error.NotABoolean, mergeHere(&pair, io, "main", .{ .who = who, .filters = null, .programs = null }));
             try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/behind", "refs/stash" });
         }
     }.inFormat);
@@ -175,7 +175,7 @@ test "a stopped merge keeps its autostash in MERGE_AUTOSTASH until either side c
                 try bothWrite(&pair, io, "b", "dirty\n");
                 try gitMayFail(io, &pair.git, &.{ "merge", "--autostash", "clash" });
                 {
-                    var outcome = try mergeHere(&pair, io, "clash", .{ .who = who, .autostash = true });
+                    var outcome = try mergeHere(&pair, io, "clash", .{ .who = who, .autostash = true, .filters = null, .programs = null });
                     defer outcome.deinit();
                     try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
                     try std.testing.expect(outcome.restored == null);
@@ -187,14 +187,14 @@ test "a stopped merge keeps its autostash in MERGE_AUTOSTASH until either side c
                     try pair.ours.exec(io, &.{ "merge", "--abort" });
                     var repo = try repo_mod.Repository.open(gpa, io, pair.git.dir, .{});
                     defer repo.deinit(io);
-                    try expect.equal(stash.Restored.applied, (try merging.abort(gpa, io, &repo, .{ .who = who })).?);
+                    try expect.equal(stash.Restored.applied, (try merging.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null })).?);
                 } else {
                     try bothWrite(&pair, io, "c", "resolved\n");
                     try both(&pair, io, &.{ "add", "c" });
                     try pair.ours.exec(io, &.{ "commit", "-q", "--no-edit" });
                     var repo = try repo_mod.Repository.open(gpa, io, pair.git.dir, .{});
                     defer repo.deinit(io);
-                    const concluded = try merging.conclude(gpa, io, &repo, .{ .who = who, .cleanup = .whitespace });
+                    const concluded = try merging.conclude(gpa, io, &repo, .{ .who = who, .cleanup = .whitespace, .filters = null, .programs = null });
                     try expect.equal(stash.Restored.applied, concluded.restored.?);
                 }
                 try expectSameState(&pair, io, &merge_state, &logs);
@@ -221,7 +221,7 @@ test "a rebase puts the changes in its way aside and brings them back where git'
             try bothWrite(&pair, io, "b", "dirty\n");
             try pair.git.exec(io, &.{ "rebase", "--autostash", "main" });
             {
-                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true });
+                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(rebase.Outcome.Result.done, outcome.result);
                 try std.testing.expect(outcome.autostash != null);
@@ -233,7 +233,7 @@ test "a rebase puts the changes in its way aside and brings them back where git'
             try both(&pair, io, &.{ "config", "rebase.autoStash", "true" });
             try pair.git.exec(io, &.{ "rebase", "main" });
             {
-                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who });
+                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(rebase.Outcome.Result.up_to_date, outcome.result);
                 try expect.equal(stash.Restored.applied, outcome.restored.?);
@@ -245,7 +245,7 @@ test "a rebase puts the changes in its way aside and brings them back where git'
             try bothWrite(&pair, io, "a", "uno\n2\nthree\n");
             try pair.git.exec(io, &.{ "rebase", "main" });
             {
-                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who });
+                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(stash.Restored.conflicted, outcome.restored.?);
             }
@@ -256,7 +256,7 @@ test "a rebase puts the changes in its way aside and brings them back where git'
             try both(&pair, io, &.{ "reset", "-q", "--hard", start });
             try bothWrite(&pair, io, "b", "dirty\n");
             try history.gitRebaseInteractive(io, &pair.git, "", &.{ "--autostash", "main" });
-            try expect.failure(error.NothingToDo, rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .todo = "" }));
+            try expect.failure(error.NothingToDo, rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .todo = "", .filters = null, .programs = null }));
             try expectSameState(&pair, io, &rebase_state, &logs);
 
             // A value that is no boolean: git dies before anything is put
@@ -265,7 +265,7 @@ test "a rebase puts the changes in its way aside and brings them back where git'
             try bothWrite(&pair, io, "b", "dirty\n");
             try both(&pair, io, &.{ "config", "rebase.autoStash", "maybe" });
             try gitMayFail(io, &pair.git, &.{ "rebase", "main" });
-            try expect.failure(error.NotABoolean, rebaseHere(&pair, io, "main", .{ .who = who }));
+            try expect.failure(error.NotABoolean, rebaseHere(&pair, io, "main", .{ .who = who, .filters = null, .programs = null }));
             try expectSameState(&pair, io, &rebase_state, &logs);
         }
     }.inFormat);
@@ -288,7 +288,7 @@ test "a stopped rebase keeps its autostash in rebase-merge until either side con
                 try bothWrite(&pair, io, "b", "dirty\n");
                 try gitMayFail(io, &pair.git, &.{ "rebase", "--autostash", "main" });
                 {
-                    var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true });
+                    var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .filters = null, .programs = null });
                     defer outcome.deinit();
                     try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
                 }
@@ -301,15 +301,15 @@ test "a stopped rebase keeps its autostash in rebase-merge until either side con
                     try bothWrite(&pair, io, "c", "resolved\n");
                     try both(&pair, io, &.{ "add", "c" });
                     try pair.ours.exec(io, &.{ "rebase", "--continue" });
-                    var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
+                    var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
                     defer outcome.deinit();
                     try expect.equal(stash.Restored.applied, outcome.restored.?);
                 } else if (std.mem.eql(u8, how, "--abort")) {
                     try pair.ours.exec(io, &.{ "rebase", "--abort" });
-                    try expect.equal(stash.Restored.applied, (try rebase.abort(gpa, io, &repo, .{ .who = who })).?);
+                    try expect.equal(stash.Restored.applied, (try rebase.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null })).?);
                 } else {
                     try pair.ours.exec(io, &.{ "rebase", "--quit" });
-                    try expect.equal(stash.Restored.stored, (try rebase.quit(gpa, io, &repo, .{ .who = who })).?);
+                    try expect.equal(stash.Restored.stored, (try rebase.quit(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null })).?);
                 }
                 try expectSameState(&pair, io, &rebase_state, &logs);
                 try both(&pair, io, &.{ "reset", "-q", "--hard", start });
@@ -334,7 +334,7 @@ test "stash create and store make and list what git's do, and store refuses a co
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                const made = (try stash.create(io, &repo, .{ .who = who, .message = "kept for later" })).?;
+                const made = (try stash.create(io, &repo, .{ .who = who, .message = "kept for later", .filters = null, .programs = null })).?;
                 var hex: [hash.max_hex_len]u8 = undefined;
                 try std.testing.expectEqualStrings(by_git, made.hex(&hex));
                 try stash.store(io, &repo, made, .{ .who = who, .message = "kept" });
@@ -362,7 +362,7 @@ test "a commit brings back the MERGE_AUTOSTASH a squashed merge left, as git com
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                const outcome = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "squashed" }, .{});
+                const outcome = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "squashed" }, .{ .filters = null, .programs = null });
                 try expect.equal(stash.Restored.applied, outcome.restored.?);
             }
             try expectSameState(&pair, io, &(merge_state ++ .{"SQUASH_MSG"}), &.{ "HEAD", "refs/heads/main", "refs/stash" });

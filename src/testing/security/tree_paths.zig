@@ -140,7 +140,7 @@ test "a tree path git's verify_path refuses is refused before a merge touches th
         const theirs = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        const merged = three_way.apply(gpa, io, &repo, .{ .index = &index, .base = base, .ours = base, .theirs = theirs }, .{});
+        const merged = three_way.apply(gpa, io, &repo, .{ .index = &index, .base = base, .ours = base, .theirs = theirs }, .{ .filters = null, .programs = null });
         if (merged) |_| {
             std.debug.print("a merge of a tree holding '{s}' was written\n", .{name});
             return error.TestUnexpectedResult;

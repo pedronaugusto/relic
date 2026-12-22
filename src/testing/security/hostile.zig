@@ -57,7 +57,7 @@ pub const Harness = struct {
     /// The rules git's own tests check out hostile trees with:
     /// `core.protectHFS` and `core.protectNTFS` both on, on every platform.
     pub fn worktreeRules(h: *Harness) worktree.Rules {
-        return .{ .ignore = &h.rules, .attrs = &h.attrs, .protect = .{ .ntfs = true, .hfs = true } };
+        return .{ .ignore = &h.rules, .attrs = &h.attrs, .protect = .{ .ntfs = true, .hfs = true }, .filters = null };
     }
 
     /// Check `root` out into the working tree, and say which rule refused
@@ -67,6 +67,7 @@ pub const Harness = struct {
         _ = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = root }, .{
             .rules = h.worktreeRules(),
             .refusal = &refusal,
+            .programs = null,
         }) catch |err| switch (err) {
             error.UnsafePath => return refusal.reason orelse error.TestUnexpectedResult,
             else => return err,

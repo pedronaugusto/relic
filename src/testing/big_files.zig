@@ -273,9 +273,9 @@ test "git add streams a file past core.bigFileThreshold that nothing converts in
     defer index.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
-    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try std.testing.expect(outcome.streamed_pack != null);
     try index.write(io, repo.gitDirectory(), "index", .{});
 
@@ -288,7 +288,7 @@ test "git add streams a file past core.bigFileThreshold that nothing converts in
     // A big file whose blob is stored already makes no pack.
     for ([_]*testgit.Repo{ &theirs, &ours }) |r| try r.writeFile(io, "copy.bin", repeat("\x00\x01\x02 binary ", 20));
     try theirs.exec(io, &.{ "add", "-A" });
-    const again = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+    const again = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try expect.equal(null, again.streamed_pack);
     try index.write(io, repo.gitDirectory(), "index", .{});
     const their_again = try objectLayout(gpa, io, &theirs);
@@ -370,10 +370,10 @@ test "git add holds no more of a file past core.bigFileThreshold than the pieces
     defer repo.deinit(io);
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const rules = try repo.worktreeRules();
+    const rules = try repo.worktreeRules(null);
     counting.resetPeak();
     const before = counting.live_bytes;
-    const outcome = try worktree.addAll(counted, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+    const outcome = try worktree.addAll(counted, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try std.testing.expect(outcome.streamed_pack != null);
     std.testing.expect(counting.peak_bytes - before < big.len / 4) catch |err| {
         std.debug.print("{d} bytes held\n", .{counting.peak_bytes - before});
@@ -454,9 +454,9 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
         if (by_checkout) {
             var attrs = try repo.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try repo.worktreeRules();
+            var rules = try repo.worktreeRules(null);
             rules.attrs = &attrs;
-            _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules });
+            _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules, .programs = null });
         } else {
             try @import("../commit/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
         }
@@ -556,15 +556,15 @@ test "status and a working-tree comparison name a tracked file past core.bigFile
     defer repo.deinit(one);
     var index = try repo.openIndex(one);
     defer index.deinit();
-    const rules = try repo.worktreeRules();
+    const rules = try repo.worktreeRules(null);
     const entry = index.find("big.txt").?.*;
 
     for ([_]bool{ false, true }, 0..) |changed, i| {
         try rewriteBig(gpa, io, &git, changed, 1_000_000_000 + @as(i64, @intCast(i)));
         counting.resetPeak();
         const before = counting.live_bytes;
-        const differs = try worktree.differsFromIndex(counted, one, git.dir, .{ .index = &index, .entry = entry }, rules);
-        var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+        const differs = try worktree.differsFromIndex(counted, one, git.dir, .{ .index = &index, .entry = entry, .programs = null }, rules);
+        var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
         defer status.deinit();
         try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
         try expect.equal(changed, differs);
@@ -610,7 +610,7 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
         defer patterns.deinit();
         counting.resetPeak();
         const before = counting.live_bytes;
-        const outcome = try worktree.applySparse(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .patterns = &patterns }, .{ .rules = try repo.worktreeRules() });
+        const outcome = try worktree.applySparse(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .patterns = &patterns }, .{ .rules = try repo.worktreeRules(null), .programs = null });
         try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
         // Unchanged, it goes; changed, it stays, the work in it kept.
         try expect.equal(@as(u32, if (changed) 1 else 0), outcome.kept_dirty);
@@ -644,7 +644,7 @@ test "stash writes a file past core.bigFileThreshold that nothing converts into 
     const who: @import("../object/object.zig").Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
     counting.resetPeak();
     const before = counting.live_bytes;
-    _ = (try stash.push(one, &repo, .{ .who = who, .untracked = .include })).?;
+    _ = (try stash.push(one, &repo, .{ .who = who, .untracked = .include, .filters = null, .programs = null })).?;
     try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
 
     // The working tree's and the untracked files' trees are git's.

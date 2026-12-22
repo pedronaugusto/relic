@@ -54,8 +54,9 @@ pub const OpenOptions = struct {
 };
 
 pub const CaptureOptions = struct {
-    /// Permission to run the source's configured filter programs.
-    programs: ?program.Programs = null,
+    /// Permission to run the source's configured filter programs. `null`
+    /// passes over those that are not required.
+    programs: ?program.Programs,
     filter_report: ?*filter.Report = null,
     native_provider: ?*const filter.native.Provider = null,
     refusal: ?*worktree.Refusal = null,
@@ -72,7 +73,7 @@ pub const RestoreOptions = struct {
     from: ?Snapshot = null,
     /// Checkout's overwrite policy, conversion rules and diagnostics.
     /// By default a file already in the way is refused.
-    checkout: worktree.CheckoutOptions = .{},
+    checkout: worktree.CheckoutOptions,
 };
 
 /// One owner for the private database and its completed-subtree cache.
@@ -144,10 +145,10 @@ pub const Store = struct {
             // a snapshot write out of the private store.
             if (drivers.?.native_driver) |implementation| implementation.retarget(store.dir.borrow().*);
         }
-        var rules = if (source_repo) |r| try r.worktreeRules() else worktree.Rules{};
+        const filters: ?*const filter.Drivers = if (drivers) |*d| d else null;
+        var rules = if (source_repo) |r| try r.worktreeRules(filters) else worktree.Rules{ .filters = null };
         rules.ignore = &ignored;
         rules.attrs = &attrs;
-        rules.filters = if (drivers) |*d| d else null;
         var staged = if (source_repo) |r|
             try index.Index.read(store.gpa, io, r.gitDirectory(), "index", .{ .git_dir = .of(r.gitDirectory()), .kind = r.objectFormat(), .timestamp_resolution = r.objectDatabase().timestamp_resolution })
         else

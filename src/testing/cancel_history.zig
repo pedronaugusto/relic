@@ -111,18 +111,18 @@ const Run = struct {
         // commit; bisect counts each candidate's distance and weight.
         // The least each must ask: a point per commit it takes, and the
         // path walk one per path as well.
-        const past_vs: describe.Options = .{ .candidates = 1, .exclude = &.{"v1"} };
+        const past_vs: describe.Options = .{ .candidates = 1, .exclude = &.{"v1"}, .filters = null, .programs = null };
         const Case = struct { points: u64, least: u64, at: u64 };
         const cases = [_]Case{
-            .{ .points = try pointsOf(io, described, .{ r, "main~1", describe.Options{} }), .least = length, .at = length / 2 },
-            .{ .points = try pointsOf(io, described, .{ r, r.root, describe.Options{ .contains = true } }), .least = 2 * length, .at = length / 2 },
+            .{ .points = try pointsOf(io, described, .{ r, "main~1", describe.Options{ .filters = null, .programs = null } }), .least = length, .at = length / 2 },
+            .{ .points = try pointsOf(io, described, .{ r, r.root, describe.Options{ .contains = true, .filters = null, .programs = null } }), .least = 2 * length, .at = length / 2 },
             .{ .points = try pointsOf(io, lastModified, .{r}), .least = length, .at = length / 2 },
             .{ .points = try pointsOf(io, pathWalk, .{ r, r.tip }), .least = 5 * length, .at = length / 2 },
             .{ .points = try pointsOf(io, described, .{ r, "main", past_vs }), .least = 2 * length, .at = length },
         };
         for (cases) |case| try testing.expect(case.points >= case.least);
-        try cancel.expectCanceled(io, cases[0].at, 0, described, .{ r, "main~1", describe.Options{} });
-        try cancel.expectCanceled(io, cases[1].at, 0, described, .{ r, r.root, describe.Options{ .contains = true } });
+        try cancel.expectCanceled(io, cases[0].at, 0, described, .{ r, "main~1", describe.Options{ .filters = null, .programs = null } });
+        try cancel.expectCanceled(io, cases[1].at, 0, described, .{ r, r.root, describe.Options{ .contains = true, .filters = null, .programs = null } });
         try cancel.expectCanceled(io, cases[2].at, 0, lastModified, .{r});
         try cancel.expectCanceled(io, cases[3].at, 0, pathWalk, .{ r, r.tip });
         // Past the commits, in the paths.

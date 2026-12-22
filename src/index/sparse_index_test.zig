@@ -234,11 +234,12 @@ fn code(change: worktree.Change) u8 {
 fn relicStatus(gpa: Allocator, io: Io, repo: *repo_mod.Repository, index: *index_mod.Index) ![]u8 {
     var ignore_rules = try repo.loadIgnore(io);
     defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     var status = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try repo.headTree(io),
+        .programs = null,
     });
     defer status.deinit();
     return porcelain(gpa, &status);
@@ -299,10 +300,10 @@ test "status, write-tree and add on a sparse index say what they say on the full
     // and stages what a full index would.
     var ignore_rules = try repo.loadIgnore(io);
     defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
-    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
-    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &full, .db = repo.objectDatabase() }, .{ .rules = rules });
+    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
+    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &full, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try std.testing.expect(index.sparse);
     try std.testing.expect(index.find("D/E/stray.txt") != null);
     try std.testing.expect(index.find("A/X/") != null);
@@ -353,7 +354,7 @@ test "checkout and reset on a sparse index leave what they leave on the full one
     var checked_out = try repo.openIndex(io);
     defer checked_out.deinit();
     // Every path written, as `read-tree --reset -u` writes them.
-    _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &checked_out, .db = repo.objectDatabase(), .tree = head }, .{ .force = true });
+    _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &checked_out, .db = repo.objectDatabase(), .tree = head }, .{ .force = true, .rules = .{ .filters = null }, .programs = null });
     try std.testing.expect(!checked_out.sparse and !sparseindex_mod.hasSparseDirectories(&checked_out));
     try git.dir.access(io, "D/E/F/f.txt", .{});
     try checked_out.write(io, repo.gitDirectory(), "index", .{});

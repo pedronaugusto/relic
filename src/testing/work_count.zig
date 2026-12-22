@@ -50,14 +50,14 @@ test "staging and cache-tree reuse count only the work they need" {
     defer rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules();
+    var wt_rules = try repo.worktreeRules(null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
     var index = try repo.openIndex(io);
     defer index.deinit();
 
-    const cold = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules });
+    const cold = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const cold_stats = repo.objectDatabase().stats;
 
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -66,7 +66,7 @@ test "staging and cache-tree reuse count only the work they need" {
     index.deinit();
     index = try repo.openIndex(io);
 
-    const warm = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules });
+    const warm = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
 
     const before_tree = repo.objectDatabase().stats;
     const same_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -82,6 +82,7 @@ test "staging and cache-tree reuse count only the work they need" {
     var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
         .rules = wt_rules,
         .head_tree = null,
+        .programs = null,
     });
     defer result.deinit();
 
@@ -410,7 +411,7 @@ test "loose and packed staging count object writes and deltas reduce pack bytes"
         defer repo.deinit(io);
         var rules = try repo.loadIgnore(io);
         defer rules.deinit();
-        var wt_rules = try repo.worktreeRules();
+        var wt_rules = try repo.worktreeRules(null);
         wt_rules.ignore = &rules;
         var index = try repo.openIndex(io);
         defer index.deinit();
@@ -418,6 +419,7 @@ test "loose and packed staging count object writes and deltas reduce pack bytes"
         const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
             .rules = wt_rules,
             .new_blobs = where,
+            .programs = null,
         });
         try expect.equal(@as(u32, @intCast(file_count)), outcome.added);
         if (where == .pack) {

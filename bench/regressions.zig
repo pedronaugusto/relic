@@ -89,7 +89,7 @@ fn row0() !void {
     defer rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules();
+    var wt_rules = try repo.worktreeRules(null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
@@ -404,7 +404,7 @@ fn row3() !void {
         defer repo.deinit(io);
         var rules = try repo.loadIgnore(io);
         defer rules.deinit();
-        var wt_rules = try repo.worktreeRules();
+        var wt_rules = try repo.worktreeRules(null);
         wt_rules.ignore = &rules;
         var index = try repo.openIndex(io);
         defer index.deinit();
@@ -666,7 +666,7 @@ fn row5() !void {
             defer rules.deinit();
             var attrs = try p.repo.loadAttrs(benchmark_io);
             defer attrs.deinit();
-            var wt_rules = try p.repo.worktreeRules();
+            var wt_rules = try p.repo.worktreeRules(null);
             wt_rules.ignore = &rules;
             wt_rules.attrs = &attrs;
             var result = try worktree.status(std.heap.smp_allocator, benchmark_io, p.repo.workDirectory().?, .{ .index = p.index, .db = p.repo.objectDatabase() }, .{

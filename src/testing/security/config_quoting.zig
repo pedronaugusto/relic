@@ -85,7 +85,7 @@ test "CVE-2025-48384, t7450-bad-git-dotfiles 'submodule must not checkout into d
     var cloned = owner;
     cloned.dir = target;
     var t: hostile.GitClone = .{ .git = &cloned };
-    _ = submodule.update(gpa, io, &clone, .{ .init = true, .transport = t.seam(), .who = who }) catch |err| switch (err) {
+    _ = submodule.update(gpa, io, &clone, .{ .init = true, .transport = t.seam(), .who = who, .programs = null }) catch |err| switch (err) {
         error.UnsafePath, error.SymlinkInPath => {},
         else => return err,
     };

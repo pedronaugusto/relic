@@ -192,7 +192,7 @@ const World = struct {
     /// Start serving, the objects in `store`.
     fn serve(w: *World, store: server.Store) !void {
         const gpa = w.gpa;
-        w.git_backend = .init(gpa, w.served_path, .{ .export_all = true, .caller = &w.policy.git });
+        w.git_backend = .init(gpa, w.served_path, .{ .export_all = true, .programs = null, .caller = &w.policy.git });
         w.backend = .init(gpa, w.served_path, .{
             .export_all = true,
             .store = store,

@@ -86,8 +86,8 @@ pub const Options = struct {
     /// The filter drivers the files `drop` changes go through, and the
     /// permission to run their programs: `three_way.Options.filters`. A
     /// required one that cannot run is refused before a ref moves.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
     diagnostic: ?*repo_mod.Diagnostic = null,
 };
 
@@ -140,7 +140,7 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
     const index_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     if (index_tree.eql(head_tree)) return error.NothingStaged;
     const original_tree = try repo.commitTree(io, original);
-    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true });
+    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true, .filters = null, .programs = null });
     defer merged.deinit();
     if (!merged.isClean()) return error.FixupConflicts;
 

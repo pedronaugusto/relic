@@ -182,14 +182,14 @@ test "branch.<name>.mergeOptions are git merge's options under the caller's, as 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { setting: []const u8, args: []const []const u8 = &.{ "merge", "topic" }, options: merging.Options, err: ?anyerror = null }{
-        .{ .setting = "--no-commit", .options = .{ .who = who } },
-        .{ .setting = "--no-commit", .args = &.{ "merge", "--commit", "-X", "theirs", "topic" }, .options = .{ .who = who, .commit = true, .strategy_options = &.{"theirs"} } },
-        .{ .setting = "-Xours --signoff -m 'from the setting' -m \"and a body\"", .options = .{ .who = who } },
-        .{ .setting = "--strategy-option=theirs --no-verify --cleanup=verbatim", .options = .{ .who = who } },
-        .{ .setting = "  -q --stat --no-edit -sort --allow-unr --no-sign", .options = .{ .who = who } },
-        .{ .setting = "--ff-only", .options = .{ .who = who }, .err = error.NotFastForward },
-        .{ .setting = "--frobnicate", .options = .{ .who = who }, .err = error.InvalidMergeOptions },
-        .{ .setting = "-m 'open", .options = .{ .who = who }, .err = error.InvalidMergeOptions },
+        .{ .setting = "--no-commit", .options = .{ .who = who, .filters = null, .programs = null } },
+        .{ .setting = "--no-commit", .args = &.{ "merge", "--commit", "-X", "theirs", "topic" }, .options = .{ .who = who, .commit = true, .strategy_options = &.{"theirs"}, .filters = null, .programs = null } },
+        .{ .setting = "-Xours --signoff -m 'from the setting' -m \"and a body\"", .options = .{ .who = who, .filters = null, .programs = null } },
+        .{ .setting = "--strategy-option=theirs --no-verify --cleanup=verbatim", .options = .{ .who = who, .filters = null, .programs = null } },
+        .{ .setting = "  -q --stat --no-edit -sort --allow-unr --no-sign", .options = .{ .who = who, .filters = null, .programs = null } },
+        .{ .setting = "--ff-only", .options = .{ .who = who, .filters = null, .programs = null }, .err = error.NotFastForward },
+        .{ .setting = "--frobnicate", .options = .{ .who = who, .filters = null, .programs = null }, .err = error.InvalidMergeOptions },
+        .{ .setting = "-m 'open", .options = .{ .who = who, .filters = null, .programs = null }, .err = error.InvalidMergeOptions },
     };
     for (cases) |case| {
         var pair: Pair = undefined;

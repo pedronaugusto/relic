@@ -273,7 +273,7 @@ pub const Options = struct {
     strategy_options: []const []const u8 = &.{},
     /// The filter drivers and relic's own LFS the merged files go through,
     /// as `Repository.loadFilters` gives them: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// `null` asks `merge.conflictStyle`.
     conflict_style: ?merge.ConflictStyle = null,
     /// `--exec`: commands to run after each commit.
@@ -286,7 +286,7 @@ pub const Options = struct {
     /// `--no-rerere-autoupdate`, or `rerere.autoUpdate` when `null`.
     rerere_autoupdate: ?bool = null,
     /// The permission to run `exec` lines, and the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where what an `exec` line prints goes as it runs.
     exec_output: ExecOutput = .inherit,
     /// Where messages a person would edit go.
@@ -1214,8 +1214,8 @@ pub const CleanOptions = struct {
     /// The filter drivers a changed file is read through and the permission
     /// to run their programs, as `Options.filters` and `Options.programs`:
     /// without them a filtered file whose stat changed counts as changed.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 
     /// The ones a rebase was given.
     pub fn of(options: Options) CleanOptions {
@@ -1246,9 +1246,8 @@ fn changesIn(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index,
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.attrs = &attrs;
-    rules.filters = options.filters;
     return worktree.status(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try repo.headTree(io),

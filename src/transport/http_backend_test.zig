@@ -87,7 +87,7 @@ test "git clones, fetches and pushes over HTTP against relic's server, in v2 and
     try served_dir.writeFile(io, .{ .sub_path = "git-daemon-export-ok", .data = "" });
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
-    var served: Served = .{ .backend = .init(gpa, root_path, .{ .caller = &caller }) };
+    var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
     var server = uplink.Server.init(gpa, .{}, &served.answers);
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -179,7 +179,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     try served_dir.writeFile(io, .{ .sub_path = "git-daemon-export-ok", .data = "" });
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
-    var served: Served = .{ .backend = .init(gpa, root_path, .{ .caller = &caller }) };
+    var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
     var server = uplink.Server.init(gpa, .{ .h2c = .alongside_http1 }, &served.answers);
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -285,7 +285,7 @@ test "a push whose pre-push hook outlasts the TLS server's idle connection sends
     for ([_]bool{ false, true }, [_][]const u8{ "over-h1", "over-h2" }) |http2, name| {
         errdefer std.debug.print("the push {s}\n", .{name});
         var caller: http_backend.Caller = .{ .vtable = &Served.calls };
-        var served: Served = .{ .backend = .init(gpa, root_path, .{ .caller = &caller }) };
+        var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
         var server = uplink.Server.init(gpa, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .literal("100ms") } }, &served.answers);
         defer server.deinit(io);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -375,7 +375,7 @@ test "git clones and fetches over the dumb protocol from relic's server, its pac
     try served_dir.writeFile(io, .{ .sub_path = "git-daemon-export-ok", .data = "" });
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
-    var served: Served = .{ .backend = .init(gpa, root_path, .{ .caller = &caller }) };
+    var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
     var server = uplink.Server.init(gpa, .{}, &served.answers);
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);

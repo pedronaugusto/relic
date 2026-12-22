@@ -498,7 +498,7 @@ const Atom = struct {
     @"align": Align = .{ .position = .left, .width = 0 },
     compare: Compare = .none,
     compare_with: []const u8 = "",
-    describe: describe_mod.Options = .{},
+    describe: describe_mod.Options = .{ .filters = null, .programs = null },
     /// `ahead-behind` and `is-base`: the commit and the name it was given.
     base: ?Oid = null,
     base_name: []const u8 = "",

@@ -45,9 +45,9 @@ pub const Options = struct {
     /// cone is written through, and one whose stat changed is compared
     /// through, as `Repository.loadFilters` gives them. `null` passes every
     /// driver over and refuses to write through a required one.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// Why git refuses a source: each of `mv`'s "%s, source=%s,
@@ -474,12 +474,11 @@ const Mover = struct {
         const arena = m.arena;
         const wt = m.wt.get();
         try m.verifyDestinations();
-        var rules = try m.repo.worktreeRules();
+        var rules = try m.repo.worktreeRules(m.options.filters);
         var attrs = try m.repo.loadAttrs(io);
         defer attrs.deinit();
         rules.attrs = &attrs;
         rules.required_filters = try m.repo.requiredFilters(arena);
-        rules.filters = m.options.filters;
         var renamed: std.ArrayList(Rename) = .empty;
         var gitmodules_modified = false;
         // The items whose entry takes a new name.
@@ -520,7 +519,7 @@ const Mover = struct {
             .writes = m.coming.items,
         }, .{ .rules = rules, .programs = m.options.programs });
         // `stage_updated_gitmodules`, before anything is removed.
-        if (gitmodules_modified) _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .prefix = ".gitmodules", .stage_deletions = false });
+        if (gitmodules_modified) _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = null, .prefix = ".gitmodules", .stage_deletions = false });
 
         // `remove_empty_src_dirs`: a directory everything moved out of goes,
         // but for what no entry has, which git takes with it.

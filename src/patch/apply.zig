@@ -191,9 +191,9 @@ pub const Options = struct {
     /// written through, as `Repository.loadFilters` gives them. `null`
     /// passes every driver over and refuses a required one, before anything
     /// is written.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where a refusal is described.
     diagnostic: ?*Diagnostic = null,
     /// An index of the caller's to apply to in place of the repository's:
@@ -568,9 +568,8 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     // filters.
     var own_attrs: ?attributes.Attrs = null;
     defer if (own_attrs) |*x| x.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.required_filters = try repo.requiredFilters(a);
-    rules.filters = options.filters;
     if (wt != null) {
         own_attrs = try repo.loadAttrs(io);
         rules.attrs = &own_attrs.?;
@@ -2345,7 +2344,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     try f.git.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
     try f.reopen(gpa, io);
 
-    var outcome = try apply(gpa, io, &f.repo, patch, .{ .target = .index });
+    var outcome = try apply(gpa, io, &f.repo, patch, .{ .target = .index, .filters = null, .programs = null });
     defer outcome.deinit();
     try std.testing.expect(outcome.clean());
     try expect.equal(@as(usize, 4), outcome.files.len);
@@ -2361,7 +2360,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     // the same patch again does not apply, and nothing moves
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostic = &diag }));
+    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostic = &diag, .filters = null, .programs = null }));
     try std.testing.expect(diag.failures.items.len >= 1);
     const after = try f.git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(after);

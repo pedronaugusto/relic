@@ -98,9 +98,9 @@ pub const Options = struct {
     /// The filter drivers a file whose stat changed is compared through,
     /// from `Repository.loadFilters`. Without them a file under a required
     /// filter cannot be compared, and the others are taken as they are.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the programs `filters` names.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where git's warnings go: a tag whose object calls itself by another
     /// name.
     warnings: ?*warning.Warnings = null,
@@ -583,10 +583,9 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
     defer attrs.deinit();
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.attrs = &attrs;
     rules.required_filters = required;
-    rules.filters = options.filters;
     var submodules: Submodules = .init(gpa, wt, options.submodules);
     defer submodules.deinit();
     var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
@@ -1256,29 +1255,29 @@ test "describe names every commit as git describe does, under every option" {
 
     const Case = struct { args: []const []const u8, options: Options };
     const cases = [_]Case{
-        .{ .args = &.{}, .options = .{} },
-        .{ .args = &.{"--tags"}, .options = .{ .tags = true } },
-        .{ .args = &.{"--all"}, .options = .{ .all = true } },
-        .{ .args = &.{"--long"}, .options = .{ .long = true } },
-        .{ .args = &.{"--abbrev=0"}, .options = .{ .abbrev = 0 } },
-        .{ .args = &.{"--abbrev=12"}, .options = .{ .abbrev = 12 } },
-        .{ .args = &.{"--abbrev=2"}, .options = .{ .abbrev = 2 } },
-        .{ .args = &.{"--candidates=1"}, .options = .{ .candidates = 1 } },
-        .{ .args = &.{ "--candidates=2", "--tags" }, .options = .{ .candidates = 2, .tags = true } },
-        .{ .args = &.{"--exact-match"}, .options = .{ .candidates = 0 } },
-        .{ .args = &.{ "--exact-match", "--tags" }, .options = .{ .candidates = 0, .tags = true } },
-        .{ .args = &.{ "--match", "v0*" }, .options = .{ .match = &.{"v0*"} } },
-        .{ .args = &.{ "--exclude", "v1*", "--tags" }, .options = .{ .exclude = &.{"v1*"}, .tags = true } },
-        .{ .args = &.{ "--all", "--match", "s*" }, .options = .{ .all = true, .match = &.{"s*"} } },
-        .{ .args = &.{"--first-parent"}, .options = .{ .first_parent = true } },
-        .{ .args = &.{ "--first-parent", "--tags" }, .options = .{ .first_parent = true, .tags = true } },
-        .{ .args = &.{ "--match", "none*", "--always" }, .options = .{ .match = &.{"none*"}, .always = true } },
-        .{ .args = &.{ "--match", "none*" }, .options = .{ .match = &.{"none*"} } },
-        .{ .args = &.{ "--long", "--abbrev=0" }, .options = .{ .long = true, .abbrev = 0 } },
-        .{ .args = &.{"--contains"}, .options = .{ .contains = true } },
-        .{ .args = &.{ "--contains", "--all" }, .options = .{ .contains = true, .all = true } },
-        .{ .args = &.{ "--contains", "--match", "v0*" }, .options = .{ .contains = true, .match = &.{"v0*"} } },
-        .{ .args = &.{ "--contains", "--always", "--exclude", "v*" }, .options = .{ .contains = true, .always = true, .exclude = &.{"v*"} } },
+        .{ .args = &.{}, .options = .{ .filters = null, .programs = null } },
+        .{ .args = &.{"--tags"}, .options = .{ .tags = true, .filters = null, .programs = null } },
+        .{ .args = &.{"--all"}, .options = .{ .all = true, .filters = null, .programs = null } },
+        .{ .args = &.{"--long"}, .options = .{ .long = true, .filters = null, .programs = null } },
+        .{ .args = &.{"--abbrev=0"}, .options = .{ .abbrev = 0, .filters = null, .programs = null } },
+        .{ .args = &.{"--abbrev=12"}, .options = .{ .abbrev = 12, .filters = null, .programs = null } },
+        .{ .args = &.{"--abbrev=2"}, .options = .{ .abbrev = 2, .filters = null, .programs = null } },
+        .{ .args = &.{"--candidates=1"}, .options = .{ .candidates = 1, .filters = null, .programs = null } },
+        .{ .args = &.{ "--candidates=2", "--tags" }, .options = .{ .candidates = 2, .tags = true, .filters = null, .programs = null } },
+        .{ .args = &.{"--exact-match"}, .options = .{ .candidates = 0, .filters = null, .programs = null } },
+        .{ .args = &.{ "--exact-match", "--tags" }, .options = .{ .candidates = 0, .tags = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--match", "v0*" }, .options = .{ .match = &.{"v0*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--exclude", "v1*", "--tags" }, .options = .{ .exclude = &.{"v1*"}, .tags = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--all", "--match", "s*" }, .options = .{ .all = true, .match = &.{"s*"}, .filters = null, .programs = null } },
+        .{ .args = &.{"--first-parent"}, .options = .{ .first_parent = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--first-parent", "--tags" }, .options = .{ .first_parent = true, .tags = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--match", "none*", "--always" }, .options = .{ .match = &.{"none*"}, .always = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--match", "none*" }, .options = .{ .match = &.{"none*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--long", "--abbrev=0" }, .options = .{ .long = true, .abbrev = 0, .filters = null, .programs = null } },
+        .{ .args = &.{"--contains"}, .options = .{ .contains = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--contains", "--all" }, .options = .{ .contains = true, .all = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--contains", "--match", "v0*" }, .options = .{ .contains = true, .match = &.{"v0*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--contains", "--always", "--exclude", "v*" }, .options = .{ .contains = true, .always = true, .exclude = &.{"v*"}, .filters = null, .programs = null } },
     };
     for (cases) |case| {
         for (f.commits.items) |c| {
@@ -1316,10 +1315,10 @@ test "describe's --match and --exclude cross a slash, as git's wildmatch without
     defer repo.deinit(io);
     const Case = struct { args: []const []const u8, rev: []const u8, options: Options };
     for ([_]Case{
-        .{ .args = &.{ "--match", "rel*" }, .rev = "HEAD", .options = .{ .match = &.{"rel*"} } },
-        .{ .args = &.{ "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .exclude = &.{"rel*"} } },
-        .{ .args = &.{ "--contains", "--match", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .match = &.{"rel*"} } },
-        .{ .args = &.{ "--contains", "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .exclude = &.{"rel*"} } },
+        .{ .args = &.{ "--match", "rel*" }, .rev = "HEAD", .options = .{ .match = &.{"rel*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .exclude = &.{"rel*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--contains", "--match", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .match = &.{"rel*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--contains", "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .exclude = &.{"rel*"}, .filters = null, .programs = null } },
     }) |case| {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
@@ -1355,7 +1354,7 @@ test "describe --all names a commit after a tag object under any ref, as git doe
         defer repo.deinit(io);
         const expected = try gitSays(gpa, io, &r, &.{ "describe", "--all", "HEAD" });
         defer gpa.free(expected);
-        const got = try relicSays(gpa, io, &repo, "HEAD", .{ .all = true });
+        const got = try relicSays(gpa, io, &repo, "HEAD", .{ .all = true, .filters = null, .programs = null });
         defer gpa.free(got);
         try std.testing.expectEqualStrings(expected, got);
         try r.exec(io, &.{ "update-ref", "-d", ref });
@@ -1382,12 +1381,12 @@ test "describe --contains names a commit behind any number of merges" {
 
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    const last = try describe(gpa, io, &repo, "last", .{ .contains = true });
+    const last = try describe(gpa, io, &repo, "last", .{ .contains = true, .filters = null, .programs = null });
     defer gpa.free(last);
     try expect.equal("v1".len + merges * "^2".len, last.len);
     try std.testing.expect(std.mem.startsWith(u8, last, "v1^2^2"));
     try std.testing.expect(std.mem.endsWith(u8, last, "^2^2"));
-    const root = try describe(gpa, io, &repo, "last~1", .{ .contains = true });
+    const root = try describe(gpa, io, &repo, "last~1", .{ .contains = true, .filters = null, .programs = null });
     defer gpa.free(root);
     try std.testing.expectEqualStrings("v1~1", root);
 }
@@ -1420,7 +1419,7 @@ test "describe --contains reads the commits from the tags down to the one asked 
             if (with_graph) try r.exec(io, &.{ "commit-graph", "write", "--reachable" });
             var repo = try Repository.open(gpa, faults.io(), r.dir, .{});
             defer repo.deinit(faults.io());
-            var d = try Describer.init(gpa, faults.io(), &repo, .{ .contains = true });
+            var d = try Describer.init(gpa, faults.io(), &repo, .{ .contains = true, .filters = null, .programs = null });
             defer d.deinit();
             faults.reset();
             const name = try d.describe(faults.io(), oid);
@@ -1447,25 +1446,25 @@ test "describe names a blob after the first commit that holds it, and a dirty HE
         defer gpa.free(blob);
         const expected = try gitSays(gpa, io, &f.r, &.{ "describe", blob });
         defer gpa.free(expected);
-        const got = try relicSays(gpa, io, &repo, blob, .{});
+        const got = try relicSays(gpa, io, &repo, blob, .{ .filters = null, .programs = null });
         defer gpa.free(got);
         try std.testing.expectEqualStrings(expected, got);
     }
     const tree = try f.r.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(tree);
-    try expect.failure(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{}));
+    try expect.failure(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{ .filters = null, .programs = null }));
 
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    const misnamed = try describe(gpa, io, &repo, f.commits.items[0][1], .{ .warnings = &warnings });
+    const misnamed = try describe(gpa, io, &repo, f.commits.items[0][1], .{ .warnings = &warnings, .filters = null, .programs = null });
     defer gpa.free(misnamed);
     // `alias` names a tag object that calls itself `real`, on c1.
     try std.testing.expect(warnings.items.items.len == 1);
 
-    const clean = try head(gpa, io, &repo, .{ .dirty = "-dirty" });
+    const clean = try head(gpa, io, &repo, .{ .dirty = "-dirty", .filters = null, .programs = null });
     defer gpa.free(clean);
     try f.r.writeFile(io, "c7", "changed");
-    for ([_]Options{ .{ .dirty = "-dirty" }, .{ .dirty = ".mod" }, .{ .broken = "-broken" } }, [_][]const []const u8{
+    for ([_]Options{ .{ .dirty = "-dirty", .filters = null, .programs = null }, .{ .dirty = ".mod", .filters = null, .programs = null }, .{ .broken = "-broken", .filters = null, .programs = null } }, [_][]const []const u8{
         &.{ "describe", "--dirty" }, &.{ "describe", "--dirty=.mod" }, &.{ "describe", "--broken" },
     }) |options, args| {
         const expected = try gitSays(gpa, io, &f.r, args);

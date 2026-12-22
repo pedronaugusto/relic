@@ -72,7 +72,9 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
     defer ignore_rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    // No filter runs here: `null` says so. A repository whose attributes name
+    // one gives what `repo.loadFilters` loads, and `programs` to run it.
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
 
@@ -81,7 +83,7 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
     // costs a walk and nothing else.
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const staged = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+    const staged = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     std.debug.assert(staged.added == 3);
 
     // Write the tree, through the cache tree, and the index that describes
@@ -112,7 +114,7 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
 
     // Change a file, stage it, and write a second tree.
     try dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void {\n    work();\n}\n" });
-    _ = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules });
+    _ = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     const second = try relic.worktree.writeTree(gpa, io, &index, repo.objectDatabase());
 
     // What changed, as values rather than as text.
@@ -130,7 +132,7 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
 
     // Put the first tree back: files the tree lacks go, changed ones are
     // rewritten, and untracked and ignored files are left alone.
-    const restored = try relic.worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules });
+    const restored = try relic.worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .programs = null });
     std.debug.assert(restored.written == 1);
 
     // A blob of any length is read as it is stored, as `git cat-file`

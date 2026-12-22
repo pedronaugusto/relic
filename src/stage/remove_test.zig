@@ -127,24 +127,24 @@ const Case = struct { args: []const []const u8, options: remove_mod.Options };
 
 test "rm removes, keeps and refuses what git's does" {
     const cases = [_]Case{
-        .{ .args = &.{"clean.txt"}, .options = .{ .pathspecs = &.{"clean.txt"} } },
-        .{ .args = &.{ "--cached", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .cached = true } },
-        .{ .args = &.{"local.txt"}, .options = .{ .pathspecs = &.{"local.txt"} } },
-        .{ .args = &.{ "--cached", "local.txt" }, .options = .{ .pathspecs = &.{"local.txt"}, .cached = true } },
-        .{ .args = &.{"staged.txt"}, .options = .{ .pathspecs = &.{"staged.txt"} } },
-        .{ .args = &.{ "--cached", "staged.txt" }, .options = .{ .pathspecs = &.{"staged.txt"}, .cached = true } },
-        .{ .args = &.{"both.txt"}, .options = .{ .pathspecs = &.{"both.txt"} } },
-        .{ .args = &.{ "--cached", "both.txt" }, .options = .{ .pathspecs = &.{"both.txt"}, .cached = true } },
-        .{ .args = &.{ "-f", "both.txt" }, .options = .{ .pathspecs = &.{"both.txt"}, .force = true } },
-        .{ .args = &.{ "--cached", "new.txt" }, .options = .{ .pathspecs = &.{"new.txt"}, .cached = true } },
-        .{ .args = &.{"dir"}, .options = .{ .pathspecs = &.{"dir"} } },
-        .{ .args = &.{ "-r", "dir" }, .options = .{ .pathspecs = &.{"dir"}, .recursive = true } },
-        .{ .args = &.{"dir/sub/b.txt"}, .options = .{ .pathspecs = &.{"dir/sub/b.txt"} } },
-        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"} } },
-        .{ .args = &.{ "-f", "*.txt" }, .options = .{ .pathspecs = &.{"*.txt"}, .force = true } },
-        .{ .args = &.{"missing.txt"}, .options = .{ .pathspecs = &.{"missing.txt"} } },
-        .{ .args = &.{ "--ignore-unmatch", "missing.txt", "clean.txt" }, .options = .{ .pathspecs = &.{ "missing.txt", "clean.txt" }, .ignore_unmatch = true } },
-        .{ .args = &.{ "-n", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .dry_run = true } },
+        .{ .args = &.{"clean.txt"}, .options = .{ .pathspecs = &.{"clean.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .cached = true, .filters = null, .programs = null } },
+        .{ .args = &.{"local.txt"}, .options = .{ .pathspecs = &.{"local.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "local.txt" }, .options = .{ .pathspecs = &.{"local.txt"}, .cached = true, .filters = null, .programs = null } },
+        .{ .args = &.{"staged.txt"}, .options = .{ .pathspecs = &.{"staged.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "staged.txt" }, .options = .{ .pathspecs = &.{"staged.txt"}, .cached = true, .filters = null, .programs = null } },
+        .{ .args = &.{"both.txt"}, .options = .{ .pathspecs = &.{"both.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "both.txt" }, .options = .{ .pathspecs = &.{"both.txt"}, .cached = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-f", "both.txt" }, .options = .{ .pathspecs = &.{"both.txt"}, .force = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "new.txt" }, .options = .{ .pathspecs = &.{"new.txt"}, .cached = true, .filters = null, .programs = null } },
+        .{ .args = &.{"dir"}, .options = .{ .pathspecs = &.{"dir"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "-r", "dir" }, .options = .{ .pathspecs = &.{"dir"}, .recursive = true, .filters = null, .programs = null } },
+        .{ .args = &.{"dir/sub/b.txt"}, .options = .{ .pathspecs = &.{"dir/sub/b.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "-f", "*.txt" }, .options = .{ .pathspecs = &.{"*.txt"}, .force = true, .filters = null, .programs = null } },
+        .{ .args = &.{"missing.txt"}, .options = .{ .pathspecs = &.{"missing.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--ignore-unmatch", "missing.txt", "clean.txt" }, .options = .{ .pathspecs = &.{ "missing.txt", "clean.txt" }, .ignore_unmatch = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-n", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .dry_run = true, .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
@@ -169,10 +169,10 @@ fn behindLink(text: []const u8) !testgit.Repo {
 test "rm refuses a changed file behind a symbolic link as git's does, and leaves what is behind one where it is" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const cases = [_]Case{
-        .{ .args = &.{"dir/a.txt"}, .options = .{ .pathspecs = &.{"dir/a.txt"} } },
-        .{ .args = &.{ "-r", "dir" }, .options = .{ .pathspecs = &.{"dir"}, .recursive = true } },
-        .{ .args = &.{ "clean.txt", "dir/a.txt" }, .options = .{ .pathspecs = &.{ "clean.txt", "dir/a.txt" } } },
-        .{ .args = &.{ "--cached", "dir/a.txt" }, .options = .{ .pathspecs = &.{"dir/a.txt"}, .cached = true } },
+        .{ .args = &.{"dir/a.txt"}, .options = .{ .pathspecs = &.{"dir/a.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "-r", "dir" }, .options = .{ .pathspecs = &.{"dir"}, .recursive = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "clean.txt", "dir/a.txt" }, .options = .{ .pathspecs = &.{ "clean.txt", "dir/a.txt" }, .filters = null, .programs = null } },
+        .{ .args = &.{ "--cached", "dir/a.txt" }, .options = .{ .pathspecs = &.{"dir/a.txt"}, .cached = true, .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try behindLink("changed\n");
@@ -188,7 +188,7 @@ test "rm refuses a changed file behind a symbolic link as git's does, and leaves
         defer ours.deinit();
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer native.deinit(io);
-        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"dir"}, .recursive = true, .force = c.force });
+        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"dir"}, .recursive = true, .force = c.force, .filters = null, .programs = null });
         defer outcome.deinit();
         try std.testing.expect(!outcome.refused());
         try expect.equal(@as(usize, 2), outcome.removed.len);
@@ -204,8 +204,8 @@ test "rm refuses a changed file behind a symbolic link as git's does, and leaves
 
 test "rm asks the file the disk gives for a path, whatever its case there, as git's does" {
     for ([_]Case{
-        .{ .args = &.{"local.txt"}, .options = .{ .pathspecs = &.{"local.txt"} } },
-        .{ .args = &.{"clean.txt"}, .options = .{ .pathspecs = &.{"clean.txt"} } },
+        .{ .args = &.{"local.txt"}, .options = .{ .pathspecs = &.{"local.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{"clean.txt"}, .options = .{ .pathspecs = &.{"clean.txt"}, .filters = null, .programs = null } },
     }, 0..) |case, n| {
         var theirs = try fixture();
         defer theirs.deinit();
@@ -236,7 +236,7 @@ test "rm compares a file through the attributes its path has, as git's does" {
     defer theirs.deinit();
     var ours = try touchedCrlf();
     defer ours.deinit();
-    try compare(&theirs, &ours, 0, .{ .args = &.{"a.txt"}, .options = .{ .pathspecs = &.{"a.txt"} } });
+    try compare(&theirs, &ours, 0, .{ .args = &.{"a.txt"}, .options = .{ .pathspecs = &.{"a.txt"}, .filters = null, .programs = null } });
 }
 
 /// Two submodules checked out in place, their `.git` still directories,
@@ -282,18 +282,18 @@ pub fn submodules(change: Change) !testgit.Repo {
 
 test "rm takes a submodule's working tree and .gitmodules section as git's does" {
     const cases = [_]struct { change: Change, case: Case }{
-        .{ .change = .none, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .none, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true } } },
-        .{ .change = .none, .case = .{ .args = &.{ "sub", "other" }, .options = .{ .pathspecs = &.{ "sub", "other" } } } },
-        .{ .change = .untracked, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .untracked, .case = .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true } } },
-        .{ .change = .modified, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .modified, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true } } },
-        .{ .change = .ignored_untracked, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .unpopulated, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .unpopulated_file, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
-        .{ .change = .unpopulated_file, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true } } },
-        .{ .change = .gitmodules, .case = .{ .args = &.{"other"}, .options = .{ .pathspecs = &.{"other"} } } },
+        .{ .change = .none, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .none, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true, .filters = null, .programs = null } } },
+        .{ .change = .none, .case = .{ .args = &.{ "sub", "other" }, .options = .{ .pathspecs = &.{ "sub", "other" }, .filters = null, .programs = null } } },
+        .{ .change = .untracked, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .untracked, .case = .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true, .filters = null, .programs = null } } },
+        .{ .change = .modified, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .modified, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true, .filters = null, .programs = null } } },
+        .{ .change = .ignored_untracked, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .unpopulated, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .unpopulated_file, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } } },
+        .{ .change = .unpopulated_file, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true, .filters = null, .programs = null } } },
+        .{ .change = .gitmodules, .case = .{ .args = &.{"other"}, .options = .{ .pathspecs = &.{"other"}, .filters = null, .programs = null } } },
     };
     for (cases, 0..) |c, n| {
         var theirs = try submodules(c.change);
@@ -324,7 +324,7 @@ test "rm looks for a submodule's changes whatever an ignore setting says, as git
             }
             try repo.writeFile(io, if (change == .untracked) "sub/new" else "sub/s", "mine\n");
         }
-        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } });
         try ours.dir.access(io, if (change == .untracked) "sub/new" else "sub/s", .{});
     };
 }
@@ -346,7 +346,7 @@ fn nestedSubmodule() !testgit.Repo {
 }
 
 test "rm refuses a change in a submodule's own submodule, and keeps that one's repository, as git's does" {
-    const case: Case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } };
+    const case: Case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } };
     for ([_]bool{ true, false }, 0..) |changed, n| {
         var theirs = try nestedSubmodule();
         defer theirs.deinit();
@@ -368,7 +368,7 @@ test "rm leaves a submodule's directory that holds files and no repository, as g
             try repo.exec(io, &.{ "submodule", "--quiet", "deinit", "-f", "sub" });
             if (mine) |path| try repo.writeFile(io, path, "mine\n");
         }
-        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } });
     }
 }
 
@@ -406,7 +406,7 @@ test "rm refuses a conflicted submodule with changes, and takes one without, as 
         defer ran.deinit(gpa);
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer native.deinit(io);
-        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"sub"} });
+        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null });
         defer outcome.deinit();
         try expect.equal(changed, ran.code != 0);
         try expect.equal(changed, outcome.refused());
@@ -432,7 +432,7 @@ test "rm refuses a submodule behind a symbolic link, as git's does" {
         try repo.dir.rename("sub", repo.dir, "elsewhere", io);
         try repo.dir.symLink(io, "elsewhere", "sub", .{ .is_directory = true });
     }
-    try compare(&theirs, &ours, 0, .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true } });
+    try compare(&theirs, &ours, 0, .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true, .filters = null, .programs = null } });
     try ours.dir.access(io, "elsewhere/s", .{});
 }
 
@@ -458,7 +458,7 @@ test "rm stages .gitmodules under the attributes it has, and refuses one with a 
             defer gpa.free(edited);
             try repo.writeFile(io, ".gitmodules", edited);
         }
-        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"}, .filters = null, .programs = null } });
         const kept = if (ours.dir.access(io, "sub/s", .{})) |_| true else |_| false;
         try expect.equal(changed, kept);
     }
@@ -477,11 +477,11 @@ pub fn sparse() !testgit.Repo {
 
 test "rm leaves what lies outside the sparse cone, unless asked, as git's does" {
     const cases = [_]Case{
-        .{ .args = &.{"out/o.txt"}, .options = .{ .pathspecs = &.{"out/o.txt"} } },
-        .{ .args = &.{ "--sparse", "out/o.txt" }, .options = .{ .pathspecs = &.{"out/o.txt"}, .sparse = true } },
-        .{ .args = &.{ "-r", "--sparse", "out" }, .options = .{ .pathspecs = &.{"out"}, .sparse = true, .recursive = true } },
-        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"} } },
-        .{ .args = &.{ "top.txt", "out/o.txt" }, .options = .{ .pathspecs = &.{ "top.txt", "out/o.txt" } } },
+        .{ .args = &.{"out/o.txt"}, .options = .{ .pathspecs = &.{"out/o.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--sparse", "out/o.txt" }, .options = .{ .pathspecs = &.{"out/o.txt"}, .sparse = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "-r", "--sparse", "out" }, .options = .{ .pathspecs = &.{"out"}, .sparse = true, .recursive = true, .filters = null, .programs = null } },
+        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "top.txt", "out/o.txt" }, .options = .{ .pathspecs = &.{ "top.txt", "out/o.txt" }, .filters = null, .programs = null } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try sparse();

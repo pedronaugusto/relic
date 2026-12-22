@@ -123,12 +123,13 @@ const Sweep = struct {
                 var index = try repo.openIndex(io);
                 defer index.deinit();
                 var status = try worktree.status(gpa, io, s.git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
-                    .rules = try repo.worktreeRules(),
+                    .rules = try repo.worktreeRules(null),
                     .head_tree = try repo.headTree(io),
+                    .programs = null,
                 });
                 status.deinit();
             },
-            .describe => gpa.free(try describe.describe(gpa, io, &repo, "HEAD", .{})),
+            .describe => gpa.free(try describe.describe(gpa, io, &repo, "HEAD", .{ .filters = null, .programs = null })),
             .log => {
                 var walk: Walk = .init(gpa, repo.objectDatabase());
                 defer walk.deinit();
@@ -151,15 +152,15 @@ const Sweep = struct {
             .add, .commit => {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
                 try locked.commit(io);
-                if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false });
+                if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false, .filters = null, .programs = null });
             },
             .checkout => {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
                 const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}");
-                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules() });
+                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(null), .programs = null });
                 try locked.commit(io);
             },
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 } }),

@@ -526,11 +526,11 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     {
         var index = try repo.openIndex(io);
         defer index.deinit();
-        const added = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+        const added = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
         try std.testing.expect(added.streamed_pack != null);
         try index.write(io, repo.gitDirectory(), "index", .{});
     }
-    const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{});
+    const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{ .filters = null, .programs = null });
     const stored = try ours.line(io, &.{ "rev-parse", "HEAD:big.txt" });
     defer gpa.free(stored);
     try std.testing.expectEqualStrings(blob, stored);
@@ -567,7 +567,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
         try std.testing.expectEqualStrings(blob, named);
     }
     try root.dir.deleteTree(io, "by-git");
-    try sameArchive(gpa, io, &env, target_dir, &.{"--format=tar"}, &repo, made.commit, .{ .format = .tar });
+    try sameArchive(gpa, io, &env, target_dir, &.{"--format=tar"}, &repo, made.commit, .{ .format = .tar, .programs = null });
 
     // relic clones what git committed from git's upload-pack and checks it
     // out; git checks what relic received and wrote, and relic archives it
@@ -588,7 +588,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try std.testing.expectEqualStrings(blob, named);
     gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
     _ = try cloned.objectDatabase().verify(io);
-    try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0 });
+    try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .programs = null });
 
     // Through all of it this process held a small part of the blob.
     if (builtin.target.os.tag != .windows) try std.testing.expect(peakResident() < past_4gib / 8);

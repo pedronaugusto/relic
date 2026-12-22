@@ -382,12 +382,12 @@ test "a binary change goes out as a GIT binary patch git applies to the same fil
     defer gpa.free(base_tree);
     var ours = try Repository.open(gpa, io, ours_git.dir, .{});
     defer ours.deinit(io);
-    var outcome = try apply_mod.apply(gpa, io, &ours, text, .{ .target = .index });
+    var outcome = try apply_mod.apply(gpa, io, &ours, text, .{ .target = .index, .filters = null, .programs = null });
     defer outcome.deinit();
     const tree = try ours_git.run(io, &.{"write-tree"});
     defer gpa.free(tree);
     try std.testing.expectEqualStrings(want, tree);
-    var back = try apply_mod.apply(gpa, io, &ours, text, .{ .target = .index, .reverse = true });
+    var back = try apply_mod.apply(gpa, io, &ours, text, .{ .target = .index, .reverse = true, .filters = null, .programs = null });
     defer back.deinit();
     const restored = try ours_git.run(io, &.{"write-tree"});
     defer gpa.free(restored);

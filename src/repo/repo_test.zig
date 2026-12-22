@@ -102,11 +102,11 @@ test "a whole commit cycle, and git agrees with every part of it" {
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
 
-    var wt_rules = try repo.worktreeRules();
+    var wt_rules = try repo.worktreeRules(null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
-    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules });
+    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     try index.write(io, repo.gitDirectory(), "index", .{});
 
@@ -183,9 +183,9 @@ test "a sha256 repository this creates is one git uses" {
     defer index.deinit();
     var rules = try repo.loadIgnore(io);
     defer rules.deinit();
-    var wt_rules = try repo.worktreeRules();
+    var wt_rules = try repo.worktreeRules(null);
     wt_rules.ignore = &rules;
-    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules });
+    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     try index.write(io, repo.gitDirectory(), "index", .{});
 
@@ -384,7 +384,7 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
         try std.testing.expect(linked.isLinkedWorktree());
         var linked_index = try linked.openIndex(io);
         defer linked_index.deinit();
-        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{});
+        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{ .rules = .{ .filters = null }, .programs = null });
         try linked_index.write(io, linked.gitDirectory(), "index", .{});
     }
     var buf: [64]u8 = undefined;
@@ -1763,7 +1763,7 @@ test "an index writer holds index.lock from its read to its write: git and relic
     {
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{});
+        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = .{ .filters = null }, .programs = null });
         // While relic holds the index, a second writer is refused, relic
         // or git, and changes nothing.
         try expect.failure(error.LockHeld, repo.lockIndex(io));
@@ -2243,7 +2243,7 @@ test "the index is written in the version, trailer and offset extensions git's s
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules() });
+                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(null), .programs = null });
                 try locked.commit(io);
             }
             const git_dir = try repo.gitDir(io);
@@ -2290,15 +2290,15 @@ test "core.ignoreStat marks what an add and a write take the stat of, as git's d
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                const rules = try native.worktreeRules();
+                const rules = try native.worktreeRules(null);
                 switch (step) {
-                    .add_all, .add_changed => _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = rules }),
+                    .add_all, .add_changed => _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = rules, .programs = null }),
                     .checkout_index => {
                         const entry = locked.index.find("a").?.*;
                         _ = try worktree.writePaths(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .writes = &.{.{
                             .path = "a",
                             .blob = .{ .mode = entry.mode, .oid = entry.oid },
-                        }} }, .{ .rules = rules, .force = true });
+                        }} }, .{ .rules = rules, .force = true, .programs = null });
                     },
                 }
                 try locked.commit(io);

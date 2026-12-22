@@ -569,14 +569,14 @@ test "checkout fetches what the store lacks through the server, many at once, an
     defer attrs.deinit();
     var drivers = try filter_mod.load(gpa, io, &repo, .{ .fetch = fetcher.fetcher() });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = try repo.openIndex(io);
     defer index.deinit();
     const tree = (try repo.headTree(io)).?;
     // Every file is written again, as `git checkout -f` writes it.
-    const outcome = try worktree.checkout(gpa, io, ours, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
+    const outcome = try worktree.checkout(gpa, io, ours, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
     try expect.equal(@as(u32, 0), outcome.native_fallbacks);
     for (files) |f| try expectFile(fx, ours, f[0], f[1]);
     try expect.equal(@as(u64, files.len), heard.objects);
@@ -1251,14 +1251,14 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
                 defer attrs.deinit();
                 var drivers = try filter_mod.load(gpa, io, &repo, .{ .fetch = fetcher.fetcher() });
                 defer drivers.deinit(io);
-                var rules = try repo.worktreeRules();
+                var rules = try repo.worktreeRules(null);
                 rules.attrs = &attrs;
                 rules.filters = &drivers;
                 var index = try repo.openIndex(io);
                 defer index.deinit();
                 const tree = (try repo.headTree(io)).?;
                 // Every file is written again, as `git checkout -f` writes it.
-                const done = worktree.checkout(gpa, io, d, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
+                const done = worktree.checkout(gpa, io, d, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
                 if (skip) {
                     try expect.equal(@as(u32, 1), (try done).native_fallbacks);
                 } else {

@@ -117,10 +117,11 @@ const Pair = struct {
         defer arena.deinit();
         const source = (try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &pair.env })).?;
         var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(),
+            .rules = try repo.worktreeRules(null),
             .head_tree = try repo.headTree(io),
             .untracked = untracked,
             .fsmonitor = source,
+            .programs = null,
         });
         defer result.deinit();
         // As git's status: written when the monitor's state changed.
@@ -357,10 +358,11 @@ test "a program's own change source decides what status looks at" {
             defer locked_index.deinit(io_);
             const index = &locked_index.index;
             var result = try worktree.status(g, io_, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-                .rules = try repo.worktreeRules(),
+                .rules = try repo.worktreeRules(null),
                 .head_tree = try repo.headTree(io_),
                 .untracked = untracked,
                 .fsmonitor = feed.source(),
+                .programs = null,
             });
             defer result.deinit();
             try locked_index.commit(io_);

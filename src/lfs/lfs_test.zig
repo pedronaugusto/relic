@@ -337,7 +337,7 @@ test "status names an LFS file by hashing it, and stores nothing" {
     defer attrs.deinit();
     var drivers = try filter_mod.load(gpa, io, &repo, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = try repo.openIndex(io);
@@ -345,6 +345,7 @@ test "status names an LFS file by hashing it, and stores nothing" {
     var result = try worktree.status(gpa, io, r.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try repo.headTree(io),
+        .programs = null,
     });
     defer result.deinit();
     try testing.expect(result.find("big.bin") == null);

@@ -55,7 +55,7 @@ const Scan = struct {
 };
 
 fn statusCount(io: Io, s: *const Scan) !usize {
-    var status = try worktree.status(std.testing.allocator, io, s.git.dir, .{ .index = s.index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules });
+    var status = try worktree.status(std.testing.allocator, io, s.git.dir, .{ .index = s.index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules, .programs = null });
     defer status.deinit();
     return status.entries.len;
 }
@@ -63,14 +63,14 @@ fn statusCount(io: Io, s: *const Scan) !usize {
 fn addCount(io: Io, s: *const Scan) !usize {
     var index = try s.repo.openIndex(io);
     defer index.deinit();
-    _ = try worktree.addAll(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules });
+    _ = try worktree.addAll(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules, .programs = null });
     return index.entries.items.len;
 }
 
 fn checkoutCount(io: Io, s: *const Scan) !usize {
     var index = try s.repo.openIndex(io);
     defer index.deinit();
-    const outcome = try worktree.checkout(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase(), .tree = s.tree }, .{ .force = true, .rules = s.rules });
+    const outcome = try worktree.checkout(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase(), .tree = s.tree }, .{ .force = true, .rules = s.rules, .programs = null });
     return outcome.written;
 }
 
@@ -121,7 +121,7 @@ test "status, add, checkout and grep canceled at a file's point return Canceled,
         .git = &git,
         .repo = &repo,
         .index = &index,
-        .rules = try repo.worktreeRules(),
+        .rules = try repo.worktreeRules(null),
         .tree = try hash.Oid.parse(.sha1, tree_text),
     };
     try cancel.eachBackend(&scan, scans);

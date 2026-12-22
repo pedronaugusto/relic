@@ -79,9 +79,11 @@ pub const Options = struct {
     /// otherwise only one with `git-daemon-export-ok`.
     export_all: bool = false,
     /// Permission to run a repository's hooks and filters when it is pushed
-    /// to. Without it a repository with hooks refuses a push.
-    programs: ?program.Programs = null,
-    /// `receive_pack.Options.filters`.
+    /// to. Without it a repository with hooks refuses a push, and a filter
+    /// that is not required is passed over.
+    programs: ?program.Programs,
+    /// `receive_pack.Options.filters`, whose default is the repository's own
+    /// drivers.
     filters: ?*const submodule.FilterLoader = null,
     caller: *Caller,
 };

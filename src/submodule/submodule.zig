@@ -846,12 +846,14 @@ pub const StatusProbe = struct {
         /// holds something but no repository has untracked content.
         for_removal: bool = false,
         /// What loads each submodule's filters, which a file its stat does
-        /// not settle is compared through; `null` takes the drivers its
+        /// not settle is compared through. It has a default because `null`
+        /// passes nothing over: it takes the drivers the submodule's own
         /// configuration names.
         filters: ?*const FilterLoader = null,
-        /// The permission to run the filters' programs. Without it a
-        /// required one is `error.SubmoduleUnreadable`.
-        programs: ?program.Programs = null,
+        /// The permission to run the filters' programs. `null` passes over
+        /// those that are not required, and a required one is
+        /// `error.SubmoduleUnreadable`.
+        programs: ?program.Programs,
         /// What a submodule with no ignore setting of its own has, in place
         /// of `diff.ignoreSubmodules`, which git's plumbing does not read:
         /// `untracked` is `git diff-index`'s and `git describe`'s.
@@ -1009,10 +1011,9 @@ fn inspectRepository(
     defer attrs.deinit();
     var filters = try loadFilters(arena, gpa, io, sub, options.filters);
     defer filters.deinit(io);
-    var rules = try sub.worktreeRules();
+    var rules = try sub.worktreeRules(&filters.drivers);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
-    rules.filters = &filters.drivers;
 
     var child_options = options;
     child_options.ignore = null;
@@ -1209,9 +1210,10 @@ pub const DeinitOptions = struct {
     /// changes.
     open: Repository.OpenOptions = .{},
     /// The filters local changes are looked for through, and the permission
-    /// to run their programs, as `StatusProbe.ProbeOptions` takes them.
+    /// to run their programs, as `StatusProbe.ProbeOptions` takes them: no
+    /// `filters` is the drivers each submodule's configuration names.
     filters: ?*const FilterLoader = null,
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     refusal: ?*Refusal = null,
 };
 
@@ -1649,10 +1651,10 @@ pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const
     defer attrs.deinit();
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.required_filters = required;
-    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase() }, rules);
+    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = null }, rules);
 }
 
 /// Take the `submodule.<name>` section whose path is `path` out of
@@ -1901,8 +1903,9 @@ pub const UpdateOptions = struct {
     /// filters each submodule's files are written through. Without it a
     /// command is `error.UpdateCommandRefused`, a required filter
     /// `error.UnsupportedAttribute`, and any other is passed over.
-    programs: ?program.Programs = null,
-    /// What loads each submodule's filters; `null` takes the drivers its
+    programs: ?program.Programs,
+    /// What loads each submodule's filters. It has a default because `null`
+    /// passes nothing over: it takes the drivers the submodule's own
     /// configuration names. A merge or a rebase given `filters` of its own
     /// keeps them.
     filters: ?*const FilterLoader = null,
@@ -2484,10 +2487,9 @@ fn checkoutCommit(
     defer ignore_rules.deinit();
     var attrs = try sub.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try sub.worktreeRules();
+    var rules = try sub.worktreeRules(using.filters);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
-    rules.filters = using.filters;
 
     if (!force) {
         var current = try worktree.status(gpa, io, work, .{ .index = index, .db = sub.objectDatabase() }, .{
@@ -2642,9 +2644,10 @@ pub const MoverOptions = struct {
     /// What each submodule's repository is opened with.
     open: Repository.OpenOptions = .{},
     /// The permission to run the filters a submodule's files are written
-    /// through.
-    programs: ?program.Programs = null,
-    /// What loads each submodule's filters; `null` takes the drivers its
+    /// through. `null` passes over those that are not required.
+    programs: ?program.Programs,
+    /// What loads each submodule's filters. It has a default because `null`
+    /// passes nothing over: it takes the drivers the submodule's own
     /// configuration names.
     filters: ?*const FilterLoader = null,
     refusal: ?*Refusal = null,
@@ -2679,7 +2682,7 @@ pub const Mover = struct {
     /// The superproject's index as the update has it, which `.gitmodules`
     /// is read from where the working tree has none.
     index: *const Index,
-    options: MoverOptions = .{},
+    options: MoverOptions,
     /// Where the superproject is, from the top one, `/`-terminated.
     prefix: []const u8 = "",
     depth: u32 = 0,
@@ -2834,10 +2837,9 @@ pub const Mover = struct {
             defer ignore_rules.deinit();
             var attrs = try sub.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try sub.worktreeRules();
+            var rules = try sub.worktreeRules(&filters.drivers);
             rules.ignore = &ignore_rules;
             rules.attrs = &attrs;
-            rules.filters = &filters.drivers;
             rules.submodules = nested.submodules();
             _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
                 .rules = rules,

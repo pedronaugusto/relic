@@ -174,9 +174,9 @@ pub const Options = struct {
     strategy_options: []const []const u8 = &.{},
     /// The filter drivers and relic's own LFS the merged files go through,
     /// as `Repository.loadFilters` gives them: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// The hooks to run, or `null` for none: `prepare-commit-msg` and
     /// `post-commit` around each commit the sequence makes, and `git
     /// commit`'s four when a stop is continued, as git runs them.
@@ -1181,7 +1181,7 @@ fn fuzzOpts(_: void, case: *shakedown.Case) anyerror!void {
     var input: [256]u8 = undefined;
     const text = input[0..shakedown.gen.intRange(case.source, usize, 0, input.len)];
     case.source.bytes(text);
-    var options: Options = .{ .who = undefined };
+    var options: Options = .{ .who = undefined, .filters = null, .programs = null };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     parseOpts(std.testing.allocator, arena.allocator(), text, &options) catch |err| switch (err) {
@@ -1191,7 +1191,7 @@ fn fuzzOpts(_: void, case: *shakedown.Case) anyerror!void {
 }
 
 test "an opts file with a mainline past any parent number is malformed" {
-    var options: Options = .{ .who = undefined };
+    var options: Options = .{ .who = undefined, .filters = null, .programs = null };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try expect.failure(error.MalformedState, parseOpts(std.testing.allocator, arena.allocator(), "[options]\n\tmainline = 99999999999\n", &options));
@@ -1215,7 +1215,7 @@ test "sequencer settings preserve allocation resource failures" {
         fn run(gpa: Allocator) !void {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            var options: Options = .{ .who = undefined };
+            var options: Options = .{ .who = undefined, .filters = null, .programs = null };
             try parseOpts(gpa, arena.allocator(), "[options]\nsignoff = true\nmainline = 2\n", &options);
             try std.testing.expect(options.signoff);
         }

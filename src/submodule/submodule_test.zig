@@ -217,7 +217,7 @@ fn relicPorcelainV2(gpa: Allocator, io: Io, repo: *Repository, options: submodul
     defer ignore_rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     var probe = try submodule.StatusProbe.init(gpa, io, repo, &index, options);
@@ -227,6 +227,7 @@ fn relicPorcelainV2(gpa: Allocator, io: Io, repo: *Repository, options: submodul
         .head_tree = try repo.headTree(io),
         .untracked = .all,
         .submodules = probe.probe(),
+        .programs = null,
     });
     defer result.deinit();
 
@@ -401,7 +402,7 @@ test "a moved submodule is staged as git add -A stages it, and the tree is git's
 
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
     try expect.equal(@as(u32, 1), outcome.gitlinks_moved);
     try testing.expect(index.find("vendor/lib/untracked.txt") == null);
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -428,28 +429,28 @@ test "an unpopulated submodule stays recorded, and a removed one is staged as re
     {
         var index = try repo.openIndex(io);
         defer index.deinit();
-        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
         try testing.expect(index.find("vendor/lib").?.mode == .gitlink);
         try testing.expect(index.find("vendor/lib/junk") == null);
         const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
         try testing.expect(tree.eql((try repo.headTree(io)).?));
 
-        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, try repo.worktreeRules());
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, try repo.worktreeRules(null));
         defer listing.deinit();
         const others = try c.git.run(io, &.{ "ls-files", "-o" });
         defer gpa.free(others);
         try expect.equal(@as(usize, 0), listing.untracked().len);
         try testing.expectEqualStrings("", others);
     }
-    try expectPorcelainV2Agrees(gpa, io, &c.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
 
     // Gone altogether: git stages the gitlink's removal.
     try c.git.dir.deleteTree(io, "vendor/lib");
-    try expectPorcelainV2Agrees(gpa, io, &c.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
     {
         var index = try repo.openIndex(io);
         defer index.deinit();
-        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
         try testing.expect(index.find("vendor/lib") == null);
         const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
         try c.git.exec(io, &.{ "add", "-A" });
@@ -477,14 +478,14 @@ test "checkout makes an empty directory for a gitlink and takes an empty one awa
 
     var index = try repo.openIndex(io);
     defer index.deinit();
-    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before }, .{ .rules = try repo.worktreeRules() });
+    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before }, .{ .rules = try repo.worktreeRules(null), .programs = null });
     try testing.expect((try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")) == null);
-    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib }, .{ .rules = try repo.worktreeRules() });
+    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib }, .{ .rules = try repo.worktreeRules(null), .programs = null });
     try expect.equal(@as(u32, 1), outcome.gitlinks);
     const found = (try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")).?;
     try expect.equal(Io.File.Kind.directory, found.kind);
     try index.write(io, repo.gitDirectory(), "index", .{});
-    try expectPorcelainV2Agrees(gpa, io, &c.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
 }
 
 //=========================================================================
@@ -503,58 +504,58 @@ test "the superproject's status reports each submodule state as git status --por
     inner.dir = try f.super.dir.openDir(io, "vendor/lib/deep/inner", .{});
     defer inner.dir.close(io);
 
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
 
     // Untracked content.
     try lib.writeFile(io, "u.txt", "u\n");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     // Modified content too.
     try lib.writeFile(io, "l.txt", "changed\n");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try lib.exec(io, &.{ "checkout", "-q", "l.txt" });
     try lib.dir.deleteFile(io, "u.txt");
 
     // Only a submodule of the submodule has an untracked file: untracked
     // content above, not modified.
     try inner.writeFile(io, "x.txt", "x\n");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try inner.dir.deleteFile(io, "x.txt");
     // Modified two levels down is modified at the top.
     try inner.writeFile(io, "i.txt", "changed\n");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try inner.exec(io, &.{ "checkout", "-q", "i.txt" });
 
     // New commits, and each ignore setting over all three kinds of change.
     try lib.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "moved" });
     try lib.writeFile(io, "u.txt", "u\n");
     try lib.writeFile(io, "l.txt", "changed\n");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     for ([_][]const u8{ "all", "dirty", "untracked", "none" }) |value| {
         try f.super.setConfig(io, "submodule.vendor/lib.ignore", value);
-        try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+        try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     }
     try f.super.exec(io, &.{ "config", "--unset", "submodule.vendor/lib.ignore" });
     // From .gitmodules, and from diff.ignoreSubmodules, which the file beats.
     try f.super.setConfig(io, "diff.ignoreSubmodules", "dirty");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try f.super.exec(io, &.{ "config", "-f", ".gitmodules", "submodule.vendor/lib.ignore", "untracked" });
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try f.super.exec(io, &.{ "config", "--unset", "diff.ignoreSubmodules" });
     try f.super.exec(io, &.{ "checkout", "-q", ".gitmodules" });
 
     // A staged gitlink change shows whatever the setting says.
     try f.super.exec(io, &.{ "add", "vendor/lib" });
     try f.super.setConfig(io, "submodule.vendor/lib.ignore", "all");
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
     try f.super.exec(io, &.{ "config", "--unset", "submodule.vendor/lib.ignore" });
-    try expectPorcelainV2Agrees(gpa, io, &f.super, .{});
+    try expectPorcelainV2Agrees(gpa, io, &f.super, .{ .programs = null });
 
     // `--ignore-submodules=all` beats everything, the staged change too.
     const theirs = try f.super.run(io, &.{ "status", "--porcelain=v2", "--untracked-files=all", "--ignore-submodules=all" });
     defer gpa.free(theirs);
     var repo = try Repository.open(gpa, io, f.super.dir, .{ .discover = false });
     defer repo.deinit(io);
-    const ours = try relicPorcelainV2(gpa, io, &repo, .{ .ignore = .all });
+    const ours = try relicPorcelainV2(gpa, io, &repo, .{ .ignore = .all, .programs = null });
     defer gpa.free(ours);
     try testing.expectEqualStrings(theirs, ours);
 }
@@ -678,7 +679,7 @@ test "a name holding a quote and a backslash is registered, synced and removed a
     try theirs.git.exec(io, &.{ "submodule", "sync", "-q" });
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
 
-    const removed = try submodule.deinit(gpa, io, &repo, .{ .force = true });
+    const removed = try submodule.deinit(gpa, io, &repo, .{ .force = true, .programs = null });
     try expect.equal(@as(u32, 1), removed.unregistered);
     try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" });
     // git finds the section to remove with `--get-regexp` over the name,
@@ -805,13 +806,13 @@ test "deinit leaves what git submodule deinit leaves, and refuses local changes 
     try ours.git.writeFile(io, "vendor/lib/u.txt", "u\n");
     try theirs.git.writeFile(io, "vendor/lib/u.txt", "u\n");
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.deinit(gpa, io, &repo, .{ .refusal = &refusal }));
+    try expect.failure(error.LocalModifications, submodule.deinit(gpa, io, &repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/lib", refusal.path());
     theirs.git.report_failures = false;
     try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "--all" }));
     theirs.git.report_failures = true;
 
-    const outcome = try submodule.deinit(gpa, io, &repo, .{ .force = true });
+    const outcome = try submodule.deinit(gpa, io, &repo, .{ .force = true, .programs = null });
     try expect.equal(@as(u32, 1), outcome.cleared);
     try expect.equal(@as(u32, 1), outcome.unregistered);
     try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" });
@@ -834,7 +835,7 @@ test "deinit leaves what git submodule deinit leaves, and refuses local changes 
 /// `deinit` refuses `vendor/lib` in both clones, and changes nothing.
 fn expectDeinitRefused(io: Io, repo: *Repository, theirs: *Clone) !void {
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.deinit(testing.allocator, io, repo, .{ .refusal = &refusal }));
+    try expect.failure(error.LocalModifications, submodule.deinit(testing.allocator, io, repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/lib", refusal.path());
     theirs.git.report_failures = false;
     defer theirs.git.report_failures = true;
@@ -872,7 +873,7 @@ test "deinit refuses a submodule's directory that holds files and no repository,
     try expectContent(gpa, io, ours.git.dir, "vendor/lib/notes", "mine\n");
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
 
-    const outcome = try submodule.deinit(gpa, io, &repo, .{ .force = true });
+    const outcome = try submodule.deinit(gpa, io, &repo, .{ .force = true, .programs = null });
     try expect.equal(@as(u32, 1), outcome.cleared);
     try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" });
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
@@ -912,7 +913,7 @@ test "deinit refuses a submodule whose own unpopulated submodule holds files" {
     try ours.git.writeFile(io, "vendor/lib/deep/inner/notes", "mine\n");
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
-    try expect.failure(error.LocalModifications, submodule.deinit(gpa, io, &repo, .{}));
+    try expect.failure(error.LocalModifications, submodule.deinit(gpa, io, &repo, .{ .programs = null }));
     try expectContent(gpa, io, ours.git.dir, "vendor/lib/deep/inner/notes", "mine\n");
 }
 
@@ -949,7 +950,7 @@ test "deinit of a submodule with its .git directory in place finds the changes i
     try expect.equal(Io.File.Kind.directory, (try ours.git.dir.statFile(io, "vendor/lib/.git", .{})).kind);
 
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.exec(io, &.{ "-C", "vendor/lib/deep/inner", "checkout", "-q", "--", "i.txt" });
-    const outcome = try submodule.deinit(gpa, io, &repo, .{});
+    const outcome = try submodule.deinit(gpa, io, &repo, .{ .programs = null });
     try expect.equal(@as(u32, 1), outcome.absorbed);
     try expect.equal(@as(u32, 1), outcome.cleared);
     try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "--all" });
@@ -999,7 +1000,7 @@ test "absorbgitdirs moves nested .git directories where git moves them" {
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/config");
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/modules/deep/inner/config");
     try expectSubmoduleStatusAgrees(gpa, io, &ours.git, &repo);
-    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{ .programs = null });
 
     // Absorbing twice moves nothing.
     const again = try submodule.absorbGitDirs(gpa, io, &repo, .{});
@@ -1026,7 +1027,7 @@ test "update brings a deinitialised submodule back without a fetch, as git does"
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
 
-    const outcome = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .who = who });
+    const outcome = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .who = who, .programs = null });
     // Both levels come back from `modules/`, the nested one from inside
     // its parent's repository.
     try expect.equal(@as(u32, 2), outcome.reconnected);
@@ -1038,7 +1039,7 @@ test "update brings a deinitialised submodule back without a fetch, as git does"
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/config");
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/HEAD");
     try expectSubmoduleStatusAgrees(gpa, io, &ours.git, &repo);
-    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{ .programs = null });
     const status_theirs = try theirs.git.run(io, &.{ "status", "--porcelain=v2" });
     defer gpa.free(status_theirs);
     const status_ours = try ours.git.run(io, &.{ "status", "--porcelain=v2" });
@@ -1075,7 +1076,7 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     try lib.exec(io, &.{ "commit", "-q", "-am", "moved on" });
     const recorded = try c.git.line(io, &.{ "rev-parse", "HEAD:vendor/lib" });
     defer gpa.free(recorded);
-    const outcome = try submodule.update(gpa, io, &repo, .{ .who = who });
+    const outcome = try submodule.update(gpa, io, &repo, .{ .who = who, .programs = null });
     try expect.equal(@as(u32, 1), outcome.updated);
     const head = try lib.line(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
@@ -1083,16 +1084,16 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     const l = try readAt(gpa, io, lib.dir, "l.txt");
     defer gpa.free(l);
     try testing.expectEqualStrings("lib\n", l);
-    try expectPorcelainV2Agrees(gpa, io, &c.git, .{});
-    try expect.equal(@as(u32, 1), (try submodule.update(gpa, io, &repo, .{})).unchanged);
+    try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
+    try expect.equal(@as(u32, 1), (try submodule.update(gpa, io, &repo, .{ .programs = null })).unchanged);
 
     // A local change in the way is refused without force, and gone with it.
     try lib.exec(io, &.{ "checkout", "-q", "moved" });
     try lib.writeFile(io, "l.txt", "local\n");
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/lib", refusal.path());
-    _ = try submodule.update(gpa, io, &repo, .{ .force = true });
+    _ = try submodule.update(gpa, io, &repo, .{ .force = true, .programs = null });
     const lib_status = try lib.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(lib_status);
     try testing.expectEqualStrings("", lib_status);
@@ -1101,18 +1102,18 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     try c.git.setConfig(io, "submodule.vendor/lib.update", "rebase");
     try reopen(gpa, io, &repo, c.git.dir);
     try lib.exec(io, &.{ "checkout", "-q", "moved" });
-    try expect.failure(error.UnsupportedUpdate, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
+    try expect.failure(error.UnsupportedUpdate, submodule.update(gpa, io, &repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("rebase", refusal.setting());
     // none skips it.
     try c.git.setConfig(io, "submodule.vendor/lib.update", "none");
     try reopen(gpa, io, &repo, c.git.dir);
-    try expect.equal(@as(u32, 1), (try submodule.update(gpa, io, &repo, .{})).skipped);
+    try expect.equal(@as(u32, 1), (try submodule.update(gpa, io, &repo, .{ .programs = null })).skipped);
 
     // A commit the submodule does not have needs a fetch.
     try c.git.exec(io, &.{ "config", "--unset", "submodule.vendor/lib.update" });
     try reopen(gpa, io, &repo, c.git.dir);
     try c.git.exec(io, &.{ "update-index", "--cacheinfo", "160000," ++ @as([40]u8, @splat('1')) ++ ",vendor/lib" });
-    try expect.failure(error.CommitMissing, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
+    try expect.failure(error.CommitMissing, submodule.update(gpa, io, &repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings(&@as([40]u8, @splat('1')), refusal.setting());
 }
 
@@ -1184,7 +1185,7 @@ test "a !command update runs only with the permission to run programs" {
     try reopen(gpa, io, &repo, c.git.dir);
     // Without the permission, a named refusal carrying the setting.
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.UpdateCommandRefused, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
+    try expect.failure(error.UpdateCommandRefused, submodule.update(gpa, io, &repo, .{ .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("submodule.vendor/lib.update", refusal.setting());
 
     // With it, the command runs in the submodule with the commit as its
@@ -1257,9 +1258,10 @@ test "git 2.56, update --merge and --rebase merge the recorded commit into the s
         const updated = submodule.update(gpa, io, &repo, .{
             .strategy = case.strategy,
             .who = who,
-            .merge = .{ .who = who },
-            .rebasing = .{ .who = who },
+            .merge = .{ .who = who, .filters = null, .programs = null },
+            .rebasing = .{ .who = who, .filters = null, .programs = null },
             .refusal = &refusal,
+            .programs = null,
         });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, by_git);
@@ -1357,7 +1359,7 @@ test "git 2.56, an update runs each submodule's own post-checkout after its chec
         const updated = submodule.update(gpa, io, &repo, .{
             .strategy = case.strategy,
             .who = who,
-            .merge = .{ .who = who },
+            .merge = .{ .who = who, .filters = null, .programs = null },
             .programs = .{ .environ = &env },
             .hooks = .{ .output = .ignore },
             .hook_failure = &failure,
@@ -1439,15 +1441,15 @@ test "a submodule with no repository needs a clone, and a transport is where one
     defer repo.deinit(io);
 
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.NotCloned, submodule.update(gpa, io, &repo, .{ .init = true, .refusal = &refusal }));
+    try expect.failure(error.NotCloned, submodule.update(gpa, io, &repo, .{ .init = true, .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/lib", refusal.path());
 
     var t: GitTransport = .{ .git = &c.git };
-    const outcome = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport() });
+    const outcome = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .programs = null });
     try expect.equal(@as(u32, 2), t.clones);
     try expect.equal(@as(u32, 2), outcome.cloned);
     try expectSubmoduleStatusAgrees(gpa, io, &c.git, &repo);
-    try expectPorcelainV2Agrees(gpa, io, &c.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
     const dot_git = try readAt(gpa, io, c.git.dir, "vendor/lib/deep/inner/.git");
     defer gpa.free(dot_git);
     try testing.expectEqualStrings("gitdir: ../../../../.git/modules/vendor/lib/modules/deep/inner\n", dot_git);
@@ -1470,7 +1472,7 @@ test "update --init does not clone into a submodule path that already holds some
     defer repo.deinit(io);
     var t: GitTransport = .{ .git = &ours.git };
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport(), .refusal = &refusal }));
+    try expect.failure(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport(), .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/lib", refusal.path());
     try expect.equal(@as(u32, 0), t.clones);
     try expect.failure(error.FileNotFound, ours.git.dir.access(io, "vendor/lib/.git", .{}));
@@ -1501,9 +1503,9 @@ test "a linked worktree of the superproject clones its submodules into its own g
 
     // The main worktree's repository for the submodule is not this
     // worktree's: a clone is needed, and the transport makes it.
-    try expect.failure(error.NotCloned, submodule.update(gpa, io, &repo, .{}));
+    try expect.failure(error.NotCloned, submodule.update(gpa, io, &repo, .{ .programs = null }));
     var t: GitTransport = .{ .git = &ours.git };
-    _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .who = who, .transport = t.transport() });
+    _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .who = who, .transport = t.transport(), .programs = null });
     try expect.equal(@as(u32, 2), t.clones);
     try theirs_linked.exec(io, &.{ "submodule", "update", "-q", "--init", "--recursive" });
     try expectSubmoduleStatusAgrees(gpa, io, &ours_linked, &repo);
@@ -1520,8 +1522,8 @@ test "a linked worktree of the superproject clones its submodules into its own g
     }
     // And the main worktree's own is as it was.
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/config");
-    try expectPorcelainV2Agrees(gpa, io, &ours_linked, .{});
-    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{});
+    try expectPorcelainV2Agrees(gpa, io, &ours_linked, .{ .programs = null });
+    try expectPorcelainV2Agrees(gpa, io, &ours.git, .{ .programs = null });
 }
 
 //=========================================================================
@@ -1701,7 +1703,7 @@ test "a cancel that one submodule's clone meets is returned, and the next submod
         }
     };
     var t: Canceling = .{};
-    try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &t.interface }));
+    try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &t.interface, .programs = null }));
     try expect.equal(@as(u32, 1), t.clones);
 }
 
@@ -1738,13 +1740,13 @@ test "a clone that stops partway leaves nothing behind: it is tried again as a c
         defer repo.deinit(io);
         var lost: LostTransport = .{ .err = err };
         var refusal: submodule.Refusal = .{};
-        try expect.failure(err, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface, .refusal = &refusal }));
+        try expect.failure(err, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface, .refusal = &refusal, .programs = null }));
         // A failed clone is tried once more; a cancel is not.
         try expect.equal(@as(u32, if (err == error.Canceled) 1 else 2), lost.clones);
         try expect.failure(error.FileNotFound, c.git.dir.access(io, ".git/modules/vendor/lib", .{}));
 
         var t: GitTransport = .{ .git = &c.git };
-        const outcome = try submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .fetch = false });
+        const outcome = try submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .fetch = false, .programs = null });
         try expect.equal(@as(u32, 1), outcome.cloned);
         try expect.equal(@as(u32, 1), outcome.updated);
         try expectSubmoduleStatusAgrees(gpa, io, &c.git, &repo);
@@ -1762,7 +1764,7 @@ test "a failed clone leaves what was in the submodule's git directory before it"
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
     var lost: LostTransport = .{ .err = error.Canceled };
-    try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface }));
+    try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface, .programs = null }));
     try expectContent(gpa, io, c.git.dir, ".git/modules/vendor/lib/kept", "mine\n");
 }
 
@@ -1792,7 +1794,7 @@ test "an update goes on past a submodule with an untracked file in the way and n
     var refusal: submodule.Refusal = .{};
     var failed: submodule.Failed = .init(gpa);
     defer failed.deinit();
-    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .who = who, .refusal = &refusal, .failed = &failed }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .who = who, .refusal = &refusal, .failed = &failed, .programs = null }));
     try expect.equal(@as(usize, 1), failed.items.items.len);
     try testing.expectEqualStrings("one", refusal.path());
     try testing.expectEqualStrings("gen.txt", refusal.setting());
@@ -1804,7 +1806,7 @@ test "an update goes on past a submodule with an untracked file in the way and n
     try expectSubmoduleStatusAgrees(gpa, io, &ours.git, &repo);
 
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.writeFile(io, ".git/modules/one/info/exclude", "gen.txt\n");
-    const outcome = try submodule.update(gpa, io, &repo, .{ .who = who });
+    const outcome = try submodule.update(gpa, io, &repo, .{ .who = who, .programs = null });
     try expect.equal(@as(u32, 1), outcome.updated);
     try theirs.git.exec(io, &.{ "submodule", "update", "-q" });
     try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, "one/gen.txt");
@@ -1835,9 +1837,9 @@ test "extensions.submodulePathConfig: a submodule named inside another's name is
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
     var t: GitTransport = .{ .git = &ours.git };
-    const first = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport() });
+    const first = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport(), .programs = null });
     try expect.equal(@as(u32, 2), first.cloned);
-    const second = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport() });
+    const second = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport(), .programs = null });
     try expect.equal(@as(u32, 2), second.unchanged);
     for (0..2) |_| try theirs.git.exec(io, &.{ "submodule", "update", "-q", "--init" });
     for ([_][]const u8{ "one/.git", "two/.git", "one/i.txt", "two/i.txt" }) |path| try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, path);

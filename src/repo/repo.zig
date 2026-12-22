@@ -1984,10 +1984,14 @@ pub const Repository = struct {
     }
 
     /// The rules a working-tree operation needs, with `ignore` and `attrs`
-    /// left for the caller to fill in. Invalid settings and resource failures
-    /// are returned instead of replacing the configured policy with defaults.
-    pub fn worktreeRules(repo: *const Repository) Self.Error!worktree.Rules {
+    /// left for the caller to fill in, and `filters` what the files are read
+    /// and written through, from `loadFilters`. `null` passes every filter
+    /// over, so it is said and never left out. Invalid settings and resource
+    /// failures are returned instead of replacing the configured policy with
+    /// defaults.
+    pub fn worktreeRules(repo: *const Repository, filters: ?*const filter.Drivers) Self.Error!worktree.Rules {
         return .{
+            .filters = filters,
             .core = try repo.coreSettings(),
             .ignore_case = repo.data().settings.ignore_case,
             .precompose_unicode = repo.data().settings.precompose_unicode,
@@ -2354,7 +2358,9 @@ pub const Repository = struct {
             var check: worktree.RacyCheck = undefined;
             if (repo.workDirectory()) |wt| {
                 attrs = try repo.loadRacyAttrs(io, &locked.index);
-                var rules = try repo.worktreeRules();
+                // No filter runs: a filtered file that is racily clean
+                // counts as changed, and is looked at again.
+                var rules = try repo.worktreeRules(null);
                 rules.attrs = if (attrs) |*a| a else null;
                 check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules, .db = repo.objectDatabase() };
                 options.racy = check.racy();
@@ -2758,7 +2764,7 @@ test "a malformed core setting is refused when it is published, as git dies read
             return r.coreSettings();
         }
         fn rules(r: *const Self.Repository) !worktree.Rules {
-            return r.worktreeRules();
+            return r.worktreeRules(null);
         }
     };
     const gpa = std.testing.allocator;

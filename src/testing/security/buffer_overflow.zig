@@ -83,6 +83,6 @@ test "git 2.2.3 (strbuf for path buffers, no t/ test): a path longer than PATH_M
     defer repo.deinit(io);
     var ours: Io.Writer.Allocating = .init(gpa);
     defer ours.deinit();
-    try archive.archive(gpa, io, &ours.writer, .{ .repo = &repo, .treeish = commit }, .{});
+    try archive.archive(gpa, io, &ours.writer, .{ .repo = &repo, .treeish = commit }, .{ .programs = null });
     try expect.equalSlices(u8, theirs, ours.written());
 }

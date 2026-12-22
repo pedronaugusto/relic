@@ -561,7 +561,7 @@ test "sparse-checkout leaves the repository's configuration what the files say" 
     var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
     defer repo.deinit(io);
     try expectValue(&repo, "core.sparsecheckout", null);
-    _ = try sparse_checkout.set(io, &repo, &.{"a"}, .{});
+    _ = try sparse_checkout.set(io, &repo, &.{"a"}, .{ .filters = null, .programs = null });
     try expectValue(&repo, "extensions.worktreeconfig", "true");
     try expectValue(&repo, "core.sparsecheckout", "true");
     try expectValue(&repo, "core.sparsecheckoutcone", "true");

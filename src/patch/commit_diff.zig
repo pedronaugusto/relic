@@ -231,7 +231,7 @@ fn writeRemerge(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: 
         .algorithm = .histogram,
         .labels = .{ .ours = labels[0], .theirs = labels[1] },
         .conflict_style = try blob_merge.configuredStyle(config),
-    } });
+    }, .filters = null, .programs = null });
     defer merged.deinit();
 
     const headers = try conflictHeaders(arena, merged.messages, options.tree);

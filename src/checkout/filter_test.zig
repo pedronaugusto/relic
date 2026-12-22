@@ -488,7 +488,7 @@ test "status compares a filtered file through what it would be stored as" {
     defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = try repo.openIndex(io);
@@ -541,7 +541,7 @@ test "a file only touched does not stop a checkout that changes it: it is compar
     defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = try repo.openIndex(io);

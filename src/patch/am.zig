@@ -154,9 +154,9 @@ pub const Options = struct {
     /// The filter drivers and relic's own LFS the mails' files are read and
     /// written through, as `Repository.loadFilters` gives them. `null`
     /// passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// The hooks; `null` runs none.
     hooks: ?*hooks_mod.Runner = null,
     /// `--no-verify`: `applypatch-msg` and `pre-applypatch` are not run.
@@ -385,7 +385,7 @@ fn applyWords(a: Allocator, o: ApplyOptions) Allocator.Error![]const []const u8 
 
 /// `apply` options from `git apply` words, as `am` passes them.
 fn applyOptionsFrom(a: Allocator, words: []const []const u8) Error!apply_mod.Options {
-    var o: apply_mod.Options = .{ .target = .index };
+    var o: apply_mod.Options = .{ .target = .index, .filters = null, .programs = null };
     var limits: std.ArrayList(apply_mod.Limit) = .empty;
     for (words) |w| {
         if (std.mem.startsWith(u8, w, "--whitespace=")) {

@@ -230,7 +230,7 @@ fn refuseText(out: *Io.Writer, text: []const u8) ServeError!Served {
 
 /// The arguments, as git's `parse_archive_args` takes a remote's.
 const Parsed = struct {
-    options: archive.Options = .{},
+    options: archive.Options = .{ .programs = null },
     treeish: ?[]const u8 = null,
     mtime: ?[]const u8 = null,
     list: bool = false,

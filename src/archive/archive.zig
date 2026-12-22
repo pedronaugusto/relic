@@ -198,10 +198,11 @@ pub const Options = struct {
     /// The programs filters run through, and the signature programs
     /// `%G?` in an `export-subst` file asks of a signed commit. Without it
     /// a filter is passed over, and a required one refuses the archive.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// The filter drivers a file's `filter` attribute names, as
-    /// `Repository.loadFilters` gives them with a caller's own LFS. `null`
-    /// takes the ones the configuration defines, each a program.
+    /// `Repository.loadFilters` gives them with a caller's own LFS. It has a
+    /// default because `null` passes nothing over: it takes the ones the
+    /// configuration defines, each a program.
     filters: ?*const content_filter.Drivers = null,
     /// Where a tar filter's own diagnostics go; `null` is this process's
     /// standard error, as git's filter writes to git's.
@@ -1138,7 +1139,8 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         const flat = try worktree.flatten(a, io, db, tree);
         try worktree.addTreeAttributes(a, io, db, &attrs, &flat);
     }
-    const rules = try repo.worktreeRules();
+    // For `core` alone: the session below is given the drivers.
+    const rules = try repo.worktreeRules(null);
     var configured: ?content_filter.Drivers = if (options.filters == null) try repo.loadFilters(io, .{}) else null;
     defer if (configured) |*drivers| drivers.deinit(io);
     var conv: convert.Session = .open(gpa, io, .{

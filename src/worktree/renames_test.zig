@@ -35,13 +35,14 @@ fn ours(gpa: std.mem.Allocator, io: std.Io, git: *testgit.Repo) ![]u8 {
     defer ignore_rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     var result = try checkout.status(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = head_tree,
         .added_content = true,
+        .programs = null,
     });
     defer result.deinit();
     if (try renames.configured(repo.configuration())) |options| {

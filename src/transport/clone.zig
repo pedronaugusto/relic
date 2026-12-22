@@ -160,7 +160,10 @@ pub const Options = struct {
     /// `--jobs`: how many submodules are cloned at once, as
     /// `submodule.UpdateOptions.jobs`; `null` takes `submodule.fetchJobs`.
     submodule_jobs: ?u32 = null,
-    /// Optional native filters supplied by the operation owner.
+    /// What loads the filters the checkout writes through, native ones among
+    /// them. It has a default because `null` passes nothing over: it takes
+    /// the drivers the configuration names, each a program run with
+    /// `means.programs`.
     native_filters: ?*const FilterLoader = null,
     /// The remote's name in the new configuration: git's `--origin`.
     /// `null` takes `clone.defaultRemoteName`, else `origin`.
@@ -1338,9 +1341,8 @@ fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Opt
     else
         Filters{ .drivers = try repo.loadFilters(io, .{}) };
     defer filters.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(&filters.drivers);
     rules.attrs = &attrs;
-    rules.filters = &filters.drivers;
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
     rules.required_filters = required;
@@ -2635,7 +2637,7 @@ test "submodules cloned and fetched from a remote are what git submodule update 
     {
         var repo = try Repository.open(gpa, io, by_relic, .{});
         defer repo.deinit(io);
-        _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .who = test_who });
+        _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .who = test_who, .programs = null });
     }
     try expect.equal(@as(u32, 2), t.take(io).clones);
     try expectSameSubmodules(gpa, io, by_git, by_relic);
@@ -2676,7 +2678,7 @@ test "submodules cloned and fetched from a remote are what git submodule update 
     {
         var repo = try Repository.open(gpa, io, by_relic, .{});
         defer repo.deinit(io);
-        _ = try submodule.update(gpa, io, &repo, .{ .recursive = true, .transport = t.transport(), .who = test_who });
+        _ = try submodule.update(gpa, io, &repo, .{ .recursive = true, .transport = t.transport(), .who = test_who, .programs = null });
     }
     // `lib`'s fetch goes on into `inner` itself, on demand, as git's
     // `fetch` inside a submodule does.

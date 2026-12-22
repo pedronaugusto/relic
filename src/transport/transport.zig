@@ -161,7 +161,7 @@ pub const Options = struct {
     /// refs a push to a repository on this machine writes there.
     who: ?object.Signature = null,
     /// `receive_pack.Options.filters`, for a push to a repository on this
-    /// machine.
+    /// machine. Its default is that repository's own drivers.
     receive_filters: ?*const submodule.FilterLoader = null,
     /// The repository is a clone's, new: a remote helper is told so.
     cloning: bool = false,

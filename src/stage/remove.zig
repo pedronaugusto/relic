@@ -44,13 +44,13 @@ pub const Options = struct {
     /// `for_removal`: no `ignore` and no setting leaves anything out, as git
     /// looks for it. Without `programs` of its own it runs its filters with
     /// the ones below.
-    submodules: submodule.StatusProbe.ProbeOptions = .{},
+    submodules: submodule.StatusProbe.ProbeOptions = .{ .programs = null },
     /// The filter drivers and relic's own LFS a file whose stat changed is
     /// compared through, as `Repository.loadFilters` gives them. `null`
     /// passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// What `remove` did, or refused. Release it with `deinit`.
@@ -154,12 +154,11 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     outcome.sparse_only = try sparse_only.toOwnedSlice(arena);
     if (!seen_any) return outcome;
 
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;
     rules.required_filters = try repo.requiredFilters(arena);
-    rules.filters = options.filters;
     for (picked.items) |p| if (p.gitlink) {
         if (!try submodule.gitmodulesStaged(gpa, io, repo, index)) return error.GitmodulesNotStaged;
         break;
@@ -178,7 +177,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
 
     if (!options.cached) if (wt) |work| {
         // `stage_updated_gitmodules`.
-        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .prefix = ".gitmodules", .stage_deletions = false });
+        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null, .prefix = ".gitmodules", .stage_deletions = false });
     };
     try locked.commit(io);
     return outcome;

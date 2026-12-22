@@ -155,10 +155,10 @@ pub const PushOptions = struct {
     hooks: ?*hooks.Runner = null,
     refusal: ?*Refusal = null,
     /// The clean and smudge filters to run, as `Repository.loadFilters`
-    /// gives them, and the permission to run them. Without them a path a
-    /// required filter names is refused, as it is everywhere.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    /// gives them, and the permission to run them. `null` refuses a path a
+    /// required filter names and passes every other filter over.
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// How `apply` and `pop` restore.
@@ -170,8 +170,8 @@ pub const ApplyOptions = struct {
     hooks: ?*hooks.Runner = null,
     refusal: ?*Refusal = null,
     /// As for `push`.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// One stash, with the commits and trees that make it.
@@ -339,7 +339,7 @@ const Ctx = struct {
             .wt = .of(wt),
             .ignore_rules = try repo.loadIgnore(io),
             .attrs = undefined,
-            .rules = try repo.worktreeRules(),
+            .rules = try repo.worktreeRules(filters),
             .locked = undefined,
             .programs = programs,
             .conv = undefined,
@@ -352,7 +352,6 @@ const Ctx = struct {
         const required = try repo.requiredFilters(repo.allocator());
         defer repo.allocator().free(required);
         ctx.rules.required_filters = try arena.dupe([]const u8, required);
-        ctx.rules.filters = filters;
         ctx.locked = try repo.lockIndex(io);
         errdefer ctx.locked.deinit(io);
         // The index as git reads one: full, with no path marked
@@ -521,8 +520,8 @@ pub const CreateOptions = struct {
     /// `null`.
     message: ?[]const u8 = null,
     refusal: ?*Refusal = null,
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// `git stash create`: the stash `push` would make of the index and the
@@ -1440,8 +1439,8 @@ pub const Autostash = union(enum) {
 pub const AutostashOptions = struct {
     /// As for `push`.
     who: object.Signature,
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// Put the index's and the working tree's changes aside before an
@@ -1550,8 +1549,8 @@ pub const RestoreOptions = struct {
     apply: bool = true,
     /// Told about the update to `refs/stash`, or `null`.
     hooks: ?*hooks.Runner = null,
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// Bring back the autostash kept at `place`, and forget the place: git's

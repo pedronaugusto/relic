@@ -106,7 +106,7 @@ test "history reword rewrites a message and moves the branches on and above it, 
             // A dry run first: nothing moves.
             const want = try pair.git.run(io, &.{ "history", "reword", "--dry-run", "main~1" });
             defer gpa.free(want);
-            var dry = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .dry_run = true });
+            var dry = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .dry_run = true, .filters = null, .programs = null });
             defer dry.deinit();
             const got = try printed(gpa, dry.updates);
             defer gpa.free(got);
@@ -114,17 +114,17 @@ test "history reword rewrites a message and moves the branches on and above it, 
             try std.testing.expect(!dry.updated);
 
             try pair.git.exec(io, &.{ "history", "reword", "--update-refs=head", "main~1" });
-            var head = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .update_refs = .head });
+            var head = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .update_refs = .head, .filters = null, .programs = null });
             defer head.deinit();
             try expectSame(&pair, io);
 
             try pair.git.exec(io, &.{ "history", "reword", "side" });
-            var branches = try rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who });
+            var branches = try rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .filters = null, .programs = null });
             defer branches.deinit();
             try expectSame(&pair, io);
 
-            try expect.failure(error.NotAncestorOfHead, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .update_refs = .head }));
-            try expect.failure(error.EmptyMessage, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = "# only a comment\n\n" }, .{ .who = who }));
+            try expect.failure(error.NotAncestorOfHead, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .update_refs = .head, .filters = null, .programs = null }));
+            try expect.failure(error.EmptyMessage, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = "# only a comment\n\n" }, .{ .who = who, .filters = null, .programs = null }));
         }
     }.f);
 }
@@ -144,7 +144,7 @@ test "history reword of the commit a shallow repository ends at leaves it a root
             try pair.git.exec(io, &.{ "history", "reword", "main~1" });
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            var outcome = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who });
+            var outcome = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .filters = null, .programs = null });
             defer outcome.deinit();
             try expectSame(&pair, io);
         }
@@ -164,7 +164,7 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
             defer repo.deinit(io);
             const both = [_]*testgit.Repo{ &pair.git, &pair.ours };
 
-            try expect.failure(error.NothingStaged, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+            try expect.failure(error.NothingStaged, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null }));
 
             // `b`'s first line, which `two` did not touch, fixed in `two`,
             // with the message edited.
@@ -173,7 +173,7 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
                 try r.exec(io, &.{ "add", "b" });
             }
             try pair.git.exec(io, &.{ "history", "fixup", "--reedit-message", "main~1" });
-            var fixed = try rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who });
+            var fixed = try rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who, .filters = null, .programs = null });
             defer fixed.deinit();
             try expectSame(&pair, io);
 
@@ -184,7 +184,7 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
                 try r.exec(io, &.{ "add", "a", "b" });
             }
             try pair.git.exec(io, &.{ "history", "fixup", "main~1" });
-            var dropped = try rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who });
+            var dropped = try rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null });
             defer dropped.deinit();
             try expectSame(&pair, io);
 
@@ -193,7 +193,7 @@ test "history fixup merges what is staged into a commit, and drops one it leaves
                 try r.writeFile(io, "c", "see\n");
                 try r.exec(io, &.{ "add", "c" });
             }
-            try expect.failure(error.FixupConflicts, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+            try expect.failure(error.FixupConflicts, rewrite.fixup(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null }));
             pair.git.report_failures = false;
             try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "fixup", "main~1" }));
         }
@@ -226,9 +226,9 @@ test "history split makes a commit two, the picked changes first" {
                 const hex = try pair.ours.run(io, &.{ "rev-parse", case[0] });
                 defer gpa.free(hex);
                 const tree = try hash.Oid.parse(.sha1, std.mem.trimEnd(u8, hex, "\n"));
-                try expect.failure(case[1], rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = tree, .messages = .{ message, message } }, .{ .who = who }));
+                try expect.failure(case[1], rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = tree, .messages = .{ message, message } }, .{ .who = who, .filters = null, .programs = null }));
             }
-            var split = try rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = first, .messages = .{ message, message } }, .{ .who = who });
+            var split = try rewrite.split(gpa, io, &repo, .{ .commit = "main~1", .first = first, .messages = .{ message, message } }, .{ .who = who, .filters = null, .programs = null });
             defer split.deinit();
             try expectSame(&pair, io);
         }
@@ -247,7 +247,7 @@ test "history refuses a merge among what it would replay" {
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "side" });
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            try expect.failure(error.MergeCommit, rewrite.reword(gpa, io, &repo, .{ .commit = "main~2", .message = message }, .{ .who = who }));
+            try expect.failure(error.MergeCommit, rewrite.reword(gpa, io, &repo, .{ .commit = "main~2", .message = message }, .{ .who = who, .filters = null, .programs = null }));
             pair.git.report_failures = false;
             try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "reword", "main~2" }));
             try expectSame(&pair, io);
@@ -271,7 +271,7 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             // all, before any ref moves.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.writeFile(io, "a", "1\n2\nthree, edited\n");
             try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~1" }));
-            if (rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who })) |refused| {
+            if (rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null })) |refused| {
                 var outcome = refused;
                 outcome.deinit();
                 return error.TestUnexpectedResult;
@@ -281,12 +281,12 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
 
             // A root has no parent to replay onto; a merge is refused.
             try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main~2" }));
-            try expect.failure(error.CannotDropRoot, rewrite.drop(gpa, io, &repo, .{ .commit = "main~2" }, .{ .who = who }));
+            try expect.failure(error.CannotDropRoot, rewrite.drop(gpa, io, &repo, .{ .commit = "main~2" }, .{ .who = who, .filters = null, .programs = null }));
 
             // A dry run prints what would move and moves nothing.
             const want = try pair.git.run(io, &.{ "history", "drop", "--dry-run", "main~1" });
             defer gpa.free(want);
-            var dry = try rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .dry_run = true });
+            var dry = try rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .dry_run = true, .filters = null, .programs = null });
             defer dry.deinit();
             const got = try printed(gpa, dry.updates);
             defer gpa.free(got);
@@ -295,7 +295,7 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             try expectSame(&pair, io);
 
             try pair.git.exec(io, &.{ "history", "drop", "main~1" });
-            var dropped = try rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who });
+            var dropped = try rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null });
             defer dropped.deinit();
             try expectSame(&pair, io);
             try same(&pair, io, &.{ "status", "--porcelain=v1", "--untracked-files=all" });
@@ -303,7 +303,7 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
 
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "side" });
             try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "history", "drop", "main" }));
-            try expect.failure(error.MergeCommit, rewrite.drop(gpa, io, &repo, .{ .commit = "main" }, .{ .who = who }));
+            try expect.failure(error.MergeCommit, rewrite.drop(gpa, io, &repo, .{ .commit = "main" }, .{ .who = who, .filters = null, .programs = null }));
         }
     }.f);
 }
@@ -340,7 +340,7 @@ test "history drop writes the working tree through its required filter, as git 2
     }
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try expect.failure(error.UnsupportedAttribute, rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+    try expect.failure(error.UnsupportedAttribute, rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = null, .programs = null }));
     try expectSame(&pair, io);
 
     var drivers = try repo.loadFilters(io, .{});

@@ -316,10 +316,11 @@ fn ourStatus(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     defer arena.deinit();
     const source = try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &env });
     var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-        .rules = try repo.worktreeRules(),
+        .rules = try repo.worktreeRules(null),
         .head_tree = try repo.headTree(io),
         .untracked = .no,
         .fsmonitor = source,
+        .programs = null,
     });
     defer result.deinit();
     if (index.fsmonitor_changed) try locked_index.commit(io);

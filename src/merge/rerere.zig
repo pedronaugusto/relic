@@ -89,9 +89,9 @@ pub const Options = struct {
     /// The filter drivers a resolution is staged through, as
     /// `Repository.loadFilters` gives them. `null` passes every driver
     /// over and refuses a required one.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// What a run did, path by path, as git reports it.
@@ -385,10 +385,9 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
 
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(options.filters);
     rules.attrs = &attrs;
     rules.required_filters = try repo.requiredFilters(arena);
-    rules.filters = options.filters;
     var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
     const autoupdate = options.autoupdate orelse (try repo.configuration().getBool("rerere.autoupdate", false));
 
@@ -710,7 +709,7 @@ pub fn clear(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(repo.workDirectory() orelse return error.BareRepository), .rules = .{} };
+    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(repo.workDirectory() orelse return error.BareRepository), .rules = .{ .filters = null } };
     try r.hold();
     defer r.release();
     // `read_rr`, which refuses a corrupt `MERGE_RR` as git's dies on one:
@@ -749,7 +748,7 @@ pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     if (!try enabled(io, repo)) return;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var outcome = try run(gpa, io, repo, &index, .{ .autoupdate = false });
+    var outcome = try run(gpa, io, repo, &index, .{ .autoupdate = false, .filters = null, .programs = null });
     outcome.deinit();
 }
 
@@ -761,8 +760,8 @@ pub const AfterStopOptions = struct {
     arena: Allocator,
     /// `Options.autoupdate`, `Options.filters` and `Options.programs`.
     autoupdate: ?bool = null,
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 pub fn afterStop(gpa: Allocator, io: Io, repo: *Repository, options: AfterStopOptions) Self.Error![]const []const u8 {
@@ -800,7 +799,7 @@ pub const Paths = struct {
 
 fn startRun(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, attrs: ?*attributes.Attrs) Error!Run {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = attrs;
     return .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
 }
@@ -1293,10 +1292,10 @@ test "a rerere run holds MERGE_RR.lock from its read to its write, and is refuse
     try g.writeFile(io, ".git/MERGE_RR.lock", "");
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
-    try expect.failure(error.LockHeld, run(gpa, io, &repo, &locked.index, .{}));
+    try expect.failure(error.LockHeld, run(gpa, io, &repo, &locked.index, .{ .filters = null, .programs = null }));
     try expect.failure(error.LockHeld, clear(gpa, io, &repo));
     try g.dir.deleteFile(io, ".git/MERGE_RR.lock");
-    var outcome = try run(gpa, io, &repo, &locked.index, .{});
+    var outcome = try run(gpa, io, &repo, &locked.index, .{ .filters = null, .programs = null });
     outcome.deinit();
     try g.dir.access(io, ".git/MERGE_RR", .{});
     try expect.failure(error.FileNotFound, g.dir.access(io, ".git/MERGE_RR.lock", .{}));

@@ -29,11 +29,11 @@ test "snapshot keeps native LFS writes inside the private store" {
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const captured = try store.capture(io, .{ .repository = &r }, .{ .native_provider = filter_mod.provider(&.{}) });
+    const captured = try store.capture(io, .{ .repository = &r }, .{ .native_provider = filter_mod.provider(&.{}), .programs = null });
     try expect.failure(error.FileNotFound, source.dir.access(io, "external-lfs", .{}));
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     const pointer_text = try dest.dir.readFileAlloc(io, "large.bin", gpa, .limited(1024));
     defer gpa.free(pointer_text);
     const pointer = lfs.Pointer.recognize(pointer_text) orelse return error.TestUnexpectedResult;

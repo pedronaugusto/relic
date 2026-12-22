@@ -46,7 +46,7 @@ pub fn relicAdd(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !Oid {
     defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     rules.filters = &drivers;
@@ -71,7 +71,7 @@ pub fn relicCheckout(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, tree: Oid, run
     defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = index_mod.Index.initEmpty(gpa, repo.objectFormat());
@@ -95,7 +95,7 @@ pub fn relicStatus(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !workt
     defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     rules.filters = &drivers;

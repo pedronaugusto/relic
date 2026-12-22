@@ -101,13 +101,14 @@ pub const Options = struct {
     /// Permission to run the repository's hooks, and the filters of a
     /// checked-out branch a push moves. Without it a repository that has a
     /// hook a push runs refuses the push (`checkHooks`), as applying it
-    /// without them would skip whatever they check, and a file with a
-    /// required filter refuses the update.
-    programs: ?program.Programs = null,
+    /// without them would skip whatever they check, a file with a required
+    /// filter refuses the update, and any other filter is passed over.
+    programs: ?program.Programs,
     /// What loads the filters the files of a checked-out branch are
     /// compared and written through when a push moves it
-    /// (`receive.denyCurrentBranch=updateInstead`). `null` takes the
-    /// drivers the repository's configuration names, as git does.
+    /// (`receive.denyCurrentBranch=updateInstead`). It has a default
+    /// because `null` passes nothing over: it takes the drivers the
+    /// repository's configuration names, as git does.
     filters: ?*const submodule.FilterLoader = null,
     /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` as the server was started with
     /// it, which a hook reading the quarantine is handed after the
@@ -1754,11 +1755,10 @@ pub const Server = struct {
         // `diff-index --quiet --cached --ignore-submodules HEAD`.
         const changes = deploy: {
             const wt_dir = repo.workDirectory() orelse break :deploy error.BareRepository;
-            var rules = try repo.worktreeRules();
+            var rules = try repo.worktreeRules(&filters.drivers);
             var attrs = try repo.loadAttrs(s.io);
             defer attrs.deinit();
             rules.attrs = &attrs;
-            rules.filters = &filters.drivers;
             rules.required_filters = try repo.requiredFilters(arena);
             break :deploy checkout.status(s.gpa, s.io, wt_dir, .{ .index = index, .db = repo.objectDatabase() }, .{
                 .rules = rules,
@@ -2370,7 +2370,7 @@ test "a certificate's nonce is judged as git's check_nonce judges it: by its HMA
     const arena = arena_state.allocator();
     const who: object.Signature = .{ .name = "t", .email = "t@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
     for ([_]bool{ true, false }) |stateless| {
-        var server: Server = try .init(gpa, io, &remote, .v0, .{ .stateless = stateless, .who = who });
+        var server: Server = try .init(gpa, io, &remote, .v0, .{ .stateless = stateless, .who = who, .programs = null });
         defer server.deinit();
         const ours = server.nonce.?;
         try std.testing.expect(std.mem.startsWith(u8, ours, "1700000000-"));
@@ -2473,7 +2473,7 @@ fn fuzzServe(remote: *local.Remote, case: *shakedown.Case) anyerror!void {
     var scratch: [1024]u8 = undefined;
     const request = scratch[0..shakedown.gen.intRange(case.source, usize, 0, scratch.len)];
     case.source.bytes(request);
-    var server: Server = try .init(std.testing.allocator, std.testing.io, remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 } });
+    var server: Server = try .init(std.testing.allocator, std.testing.io, remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null });
     defer server.deinit();
     var fixed: Io.Reader = .fixed(request);
     var buffer: [pkt_line.max_line]u8 = undefined;
@@ -2539,7 +2539,7 @@ test "a push over a pipe is answered once its pack is in, the client's end still
     {
         var remote = try local.Remote.open(gpa, io, path, .{});
         defer remote.deinit(io);
-        var server: Server = try .init(gpa, io, &remote, .v0, .{ .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 } });
+        var server: Server = try .init(gpa, io, &remote, .v0, .{ .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null });
         defer server.deinit();
         // What the client sent, and then nothing: a read of more would wait
         // for a client that waits for the report, and here it fails.
@@ -2583,7 +2583,7 @@ test "a read that fails where the pack's header is is returned for its reader's 
     defer gpa.free(path);
     var remote = try local.Remote.open(gpa, io, path, .{});
     defer remote.deinit(io);
-    var server: Server = try .init(gpa, io, &remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 } });
+    var server: Server = try .init(gpa, io, &remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null });
     defer server.deinit();
     // A command that needs a pack, then a read that fails: a cancel, say,
     // whose cause the reader's owner keeps.

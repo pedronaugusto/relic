@@ -339,9 +339,9 @@ pub const Options = struct {
     strategy_options: []const []const u8 = &.{},
     /// The filter drivers and relic's own LFS the merged files go through,
     /// as `Repository.loadFilters` gives them: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers = null,
+    filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// The hooks to run, or `null` for none: `pre-merge-commit`,
     /// `prepare-commit-msg`, `commit-msg` and `post-merge`, as `git merge`
     /// runs them.
@@ -484,7 +484,7 @@ fn withBranchMergeOptions(arena: Allocator, io: Io, repo: *Repository, given: Op
     if (!std.mem.startsWith(u8, branch, "refs/heads/")) return given;
     const key = try arena.print("branch.{s}.mergeoptions", .{branch["refs/heads/".len..]});
     const text = repo.configuration().get(key) orelse return given;
-    var set: Options = .{ .who = given.who };
+    var set: Options = .{ .who = given.who, .filters = null, .programs = null };
     try parseMergeOptions(arena, text, &set);
     var out = given;
     inline for (.{ "fast_forward", "commit", "message", "signoff", "cleanup", "allow_unrelated_histories", "verify", "rerere_autoupdate", "autostash", "verify_signatures" }) |field| {
@@ -1273,8 +1273,8 @@ pub const ConcludeOptions = struct {
     diagnostic: ?*repo_mod.Diagnostic = null,
     /// The filter drivers and the permission to run their programs, for
     /// bringing back `MERGE_AUTOSTASH`.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// What concluding a merge did.
@@ -1377,8 +1377,8 @@ pub const AbortOptions = struct {
     /// The filter drivers and the permission to run their programs, for the
     /// files put back and for bringing back `MERGE_AUTOSTASH`:
     /// `three_way.Options.filters`.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// Undo a merge that stopped: `git merge --abort`, which is `git reset
@@ -1424,7 +1424,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
 /// `remove_merge_branch_state` saves it.
 pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature) Self.Error!void {
     try removeMergeFiles(io, repo);
-    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false });
+    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false, .filters = null, .programs = null });
 }
 
 /// `removeMergeState` but for the autostash. `MERGE_HEAD` goes last: while

@@ -57,10 +57,10 @@ test "snapshot owns unchanged nested history before a rewrite and prune" {
     {
         var store = try snapshot.Store.open(gpa, io, private.dir, .{});
         defer store.deinit(io);
-        first = (try store.capture(io, .{ .repository = &r }, .{})).snapshot;
+        first = (try store.capture(io, .{ .repository = &r }, .{ .programs = null })).snapshot;
         try source.writeFile(io, "changed", "after\n");
         try source.writeFile(io, "untracked", "new\n");
-        second = (try store.capture(io, .{ .repository = &r }, .{})).snapshot;
+        second = (try store.capture(io, .{ .repository = &r }, .{ .programs = null })).snapshot;
     }
     // No rescue runs between the rewrite and collection. Prove the old
     // object has actually gone from the source rather than testing a grace period.
@@ -85,10 +85,10 @@ test "snapshot owns unchanged nested history before a rewrite and prune" {
     try expectClosure(&store.db, second.tree);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, first, dest.dir, .{});
+    _ = try store.restore(io, first, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "unchanged/deep/file", "from history\n");
     try expectFile(dest.dir, "changed", "before\n");
-    _ = try store.restore(io, second, dest.dir, .{ .from = first });
+    _ = try store.restore(io, second, dest.dir, .{ .from = first, .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "changed", "after\n");
     try expectFile(dest.dir, "untracked", "new\n");
     var changes = try store.diff(io, first, second, .{});
@@ -126,11 +126,11 @@ test "snapshot follows repository membership and current ignore and attribute ru
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const captured = try store.capture(io, .{ .repository = &r }, .{});
+    const captured = try store.capture(io, .{ .repository = &r }, .{ .programs = null });
     try expectClosure(&store.db, captured.snapshot.tree);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "tracked.ignored", "tracked\n");
     try expectFile(dest.dir, "text.txt", "working\n");
     try expectFile(dest.dir, "sub/new", "included\n");
@@ -144,7 +144,7 @@ test "snapshot follows repository membership and current ignore and attribute ru
     try testing.expectEqualStrings(counts_before, counts_after);
     // A previous untracked snapshot path does not become repository-tracked.
     try source.writeFile(io, "sub/.gitignore", "omit\nnew\n");
-    const next = try store.capture(io, .{ .repository = &r }, .{});
+    const next = try store.capture(io, .{ .repository = &r }, .{ .programs = null });
     var changes = try store.diff(io, captured.snapshot, next.snapshot, .{});
     defer changes.deinit();
     try expect.equal(diff_mod.Status.deleted, changes.find("sub/new").?.status);
@@ -165,28 +165,28 @@ test "snapshot captures a plain folder incrementally and restores additions dele
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const first = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{})).snapshot;
+    const first = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null })).snapshot;
     try expectClosure(&store.db, first.tree);
     const written = store.db.stats.loose_written;
-    const again = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{})).snapshot;
+    const again = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null })).snapshot;
     try testing.expect(first.tree.eql(again.tree));
     try expect.equal(written, store.db.stats.loose_written);
     try folder.dir.deleteFile(io, "removed");
     try folder.dir.writeFile(io, .{ .sub_path = "added", .data = "new\n" });
-    const second = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{})).snapshot;
+    const second = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null })).snapshot;
     // One new blob and the root. The unchanged nested tree is neither
     // copied nor written again.
     try expect.equal(written + 2, store.db.stats.loose_written);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, first, dest.dir, .{});
+    _ = try store.restore(io, first, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "nested/a.txt", "a\n");
-    _ = try store.restore(io, second, dest.dir, .{ .from = first });
+    _ = try store.restore(io, second, dest.dir, .{ .from = first, .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "added", "new\n");
     try expect.failure(error.FileNotFound, dest.dir.access(io, "removed", .{}));
     try dest.dir.writeFile(io, .{ .sub_path = "added", .data = "local\n" });
-    try expect.failure(error.LocalChangesWouldBeOverwritten, store.restore(io, first, dest.dir, .{ .from = second }));
-    _ = try store.restore(io, first, dest.dir, .{ .from = second, .checkout = .{ .force = true } });
+    try expect.failure(error.LocalChangesWouldBeOverwritten, store.restore(io, first, dest.dir, .{ .from = second, .checkout = .{ .rules = .{ .filters = null }, .programs = null } }));
+    _ = try store.restore(io, first, dest.dir, .{ .from = second, .checkout = .{ .force = true, .rules = .{ .filters = null }, .programs = null } });
     var changes = try store.diff(io, first, second, .{});
     defer changes.deinit();
     try expect.equal(@as(usize, 2), changes.items.len);
@@ -217,8 +217,8 @@ fn allocationCase(gpa: std.mem.Allocator, source: Io.Dir) !void {
     defer r.deinit(io);
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const captured = try store.capture(io, .{ .repository = &r }, .{});
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    const captured = try store.capture(io, .{ .repository = &r }, .{ .programs = null });
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     var changes = try store.diff(io, null, captured.snapshot, .{});
     defer changes.deinit();
 }
@@ -242,12 +242,12 @@ test "snapshot plain folders keep executable modes symlinks and SHA256 names" {
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{ .kind = .sha256 });
     defer store.deinit(io);
-    const captured = try store.capture(io, .{ .folder = .of(folder.dir) }, .{});
+    const captured = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     try expect.equal(hash.Kind.sha256, captured.snapshot.tree.kind);
     try expectClosure(&store.db, captured.snapshot.tree);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "run", "executable\n");
     const executable = try dest.dir.openFile(io, "run", .{});
     defer executable.close(io);
@@ -278,12 +278,12 @@ test "snapshot retains sparse tracked files absent from disk and captures presen
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const captured = try store.capture(io, .{ .repository = &r }, .{});
+    const captured = try store.capture(io, .{ .repository = &r }, .{ .programs = null });
     try expectClosure(&store.db, captured.snapshot.tree);
     try expect.equal(@as(usize, 1), store.db.state.sources.items.len);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "included/file", "after\n");
     try expectFile(dest.dir, "excluded/deep/file", "sparse history\n");
 }
@@ -309,7 +309,7 @@ test "snapshot reopening does not depend on the source alternate metadata" {
     const saved = blk: {
         var store = try snapshot.Store.open(gpa, io, private.dir, .{});
         defer store.deinit(io);
-        break :blk (try store.capture(io, .{ .repository = &r }, .{})).snapshot;
+        break :blk (try store.capture(io, .{ .repository = &r }, .{ .programs = null })).snapshot;
     };
     // The source's alternates now contain a cycle. Its metadata must not
     // gate opening the private objects of a completed snapshot.
@@ -319,7 +319,7 @@ test "snapshot reopening does not depend on the source alternate metadata" {
     try expectClosure(&store.db, saved.tree);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, saved, dest.dir, .{});
+    _ = try store.restore(io, saved, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "file", "owned\n");
 }
 
@@ -367,14 +367,14 @@ test "a live snapshot store reads its own objects after source packs are damaged
     try private.dir.writeFile(io, .{ .sub_path = "objects/info/alternates", .data = alternate });
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const saved = (try store.capture(io, .{ .repository = &r }, .{})).snapshot;
+    const saved = (try store.capture(io, .{ .repository = &r }, .{ .programs = null })).snapshot;
     const pack_name = r.objectDatabase().state.sources.items[0].packs.items[0].name;
     const path = try gpa.print(".git/objects/pack/{s}.pack", .{pack_name});
     defer gpa.free(path);
     try source.writeFile(io, path, "damaged\n");
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, saved, dest.dir, .{});
+    _ = try store.restore(io, saved, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "file", "owned\n");
     try expectFile(dest.dir, "uncached", uncached);
     var changes = try store.diff(io, null, saved, .{});
@@ -460,13 +460,13 @@ test "durable snapshots sync their closure and restored files before directories
     var store = try snapshot.Store.open(gpa, io, private.dir, options);
     defer store.deinit(io);
     resetSyncs(h);
-    const captured = try store.capture(io, .{ .folder = .of(folder.dir) }, .{});
+    const captured = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     // Three trees and the blob; already present objects must be covered too.
     try expectFileSyncs(h, 4);
     if (builtin.target.os.tag == .linux) try testing.expect(h.count(.sync_dir) >= 2);
     try expectSyncOrder(h);
     resetSyncs(h);
-    _ = try store.capture(io, .{ .folder = .of(folder.dir) }, .{});
+    _ = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     try expectFileSyncs(h, 4);
     try expectSyncOrder(h);
     resetSyncs(h);
@@ -479,27 +479,27 @@ test "durable snapshots sync their closure and restored files before directories
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
     resetSyncs(h);
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{});
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFileSyncs(h, 1);
     try expectDirectorySyncs(h, 3);
     try expectSyncOrder(h);
     try expectFile(dest.dir, "nested/deep/file", "kept");
     // The same barrier covers a stat-shortcut checkout's existing bytes.
     resetSyncs(h);
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot });
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot, .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFileSyncs(h, 1);
     try expectSyncOrder(h);
     resetSyncs(h);
     h.setPlan(&.{airlock_testing.fail(batch_sync, 1, airlock_testing.io_error)});
-    try expect.failure(error.InputOutput, store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot }));
+    try expect.failure(error.InputOutput, store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot, .checkout = .{ .rules = .{ .filters = null }, .programs = null } }));
     resetSyncs(h);
     if (builtin.target.os.tag == .linux) {
         h.setPlan(&.{airlock_testing.fail(.sync_dir, 1, airlock_testing.io_error)});
-        try expect.failure(error.InputOutput, store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot }));
+        try expect.failure(error.InputOutput, store.restore(io, captured.snapshot, dest.dir, .{ .from = captured.snapshot, .checkout = .{ .rules = .{ .filters = null }, .programs = null } }));
     }
     resetSyncs(h);
     h.setPlan(&.{airlock_testing.fail(batch_sync, 1, airlock_testing.io_error)});
-    try expect.failure(error.InputOutput, store.capture(io, .{ .folder = .of(folder.dir) }, .{}));
+    try expect.failure(error.InputOutput, store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null }));
     resetSyncs(h);
 }
 
@@ -513,7 +513,7 @@ test "selected object durability syncs a used pack and index once" {
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, base, private.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
     defer store.deinit(base);
-    const saved = try store.capture(base, .{ .folder = .of(folder.dir) }, .{});
+    const saved = try store.capture(base, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     // This unrelated object is packed too; durable roots need no refs.
     _ = try store.db.write(base, .blob, "unrelated");
     _ = try store.db.repack(base, .{});
@@ -539,17 +539,17 @@ test "durable checkout covers unchanged files and surviving parents of deletions
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, base, private.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
     defer store.deinit(base);
-    const before = try store.capture(base, .{ .folder = .of(folder.dir) }, .{});
+    const before = try store.capture(base, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     try folder.dir.deleteTree(base, "old");
-    const after = try store.capture(base, .{ .folder = .of(folder.dir) }, .{});
+    const after = try store.capture(base, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(base, before.snapshot, dest.dir, .{});
+    _ = try store.restore(base, before.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     const h = try airlock_testing.Seam.create(gpa, base, .{});
     defer h.destroy();
     const io = h.io();
     resetSyncs(h);
-    const result = try store.restore(io, after.snapshot, dest.dir, .{ .from = before.snapshot, .checkout = .{ .durability = .durable } });
+    const result = try store.restore(io, after.snapshot, dest.dir, .{ .from = before.snapshot, .checkout = .{ .durability = .durable, .rules = .{ .filters = null }, .programs = null } });
     try expect.equal(@as(u32, 1), result.removed);
     try expectFileSyncs(h, 1);
     try expectDirectorySyncs(h, 1);
@@ -602,7 +602,7 @@ test "snapshot adoption keeps a mixed tree after the source has moved on" {
     defer store.deinit(io);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, frame, dest.dir, .{});
+    _ = try store.restore(io, frame, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "nested/old", "retained history\n");
     try expectFile(dest.dir, "private", "private edit\n");
 }
@@ -690,7 +690,7 @@ test "a large first capture goes into packs, and a small one after it stays loos
     defer private.cleanup();
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
-    const first = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{})).snapshot;
+    const first = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null })).snapshot;
     try expectClosure(&store.db, first.tree);
     // A hundred loose blobs at most; the rest of the blobs and every tree
     // in packs.
@@ -700,7 +700,7 @@ test "a large first capture goes into packs, and a small one after it stays loos
 
     try folder.dir.writeFile(io, .{ .sub_path = "d0/f0", .data = "changed\n" });
     const loose = store.db.stats.loose_written;
-    const second = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{})).snapshot;
+    const second = (try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null })).snapshot;
     try expectClosure(&store.db, second.tree);
     // The changed blob, its tree and the root, loose; no pack more.
     try expect.equal(loose + 3, store.db.stats.loose_written);
@@ -708,7 +708,7 @@ test "a large first capture goes into packs, and a small one after it stays loos
 
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, first, dest.dir, .{});
+    _ = try store.restore(io, first, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "d0/f0", "file 0\n");
     try expectFile(dest.dir, "d5/f299", "file 299\n");
 }
@@ -798,7 +798,7 @@ test "an adoption copies a blob past core.bigFileThreshold without holding it" {
     try expectClosure(&store.db, saved.tree);
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, saved, dest.dir, .{});
+    _ = try store.restore(io, saved, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(dest.dir, "last", big);
     try expectFile(dest.dir, "a/f2", "file 2\n");
 
@@ -813,6 +813,6 @@ test "an adoption copies a blob past core.bigFileThreshold without holding it" {
     const synced = try durable.adoptTree(io, &source.db, tree);
     var durable_dest = testing.tmpDir(.{ .iterate = true });
     defer durable_dest.cleanup();
-    _ = try durable.restore(io, synced, durable_dest.dir, .{});
+    _ = try durable.restore(io, synced, durable_dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
     try expectFile(durable_dest.dir, "last", big);
 }

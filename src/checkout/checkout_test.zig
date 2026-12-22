@@ -67,7 +67,7 @@ const Harness = struct {
     }
 
     fn worktreeRules(h: *Harness) worktree.Rules {
-        return .{ .ignore = &h.rules, .attrs = &h.attrs };
+        return .{ .ignore = &h.rules, .attrs = &h.attrs, .filters = null };
     }
 };
 
@@ -103,6 +103,7 @@ test "addAll then writeTree equals git add -A and git write-tree" {
 
     const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .rules = h.worktreeRules(),
+        .programs = null,
     });
     try std.testing.expect(outcome.added >= 6);
 
@@ -158,7 +159,7 @@ test "ignore-errors reports unreadable files, keeps their entries and stages the
         var h = try Harness.init(gpa, io, &.{});
         defer h.deinit(io);
         try h.repo.writeFile(io, "a-unreadable", "old\n");
-        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{});
+        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = .{ .filters = null }, .programs = null });
         const old = h.index.find("a-unreadable").?.*;
         try h.index.write(io, h.git_dir, "index", .{});
 
@@ -178,6 +179,7 @@ test "ignore-errors reports unreadable files, keeps their entries and stages the
             .new_blobs = new_blobs,
             .ignore_errors = true,
             .error_report = &report,
+            .programs = null,
         });
         try expect.equal(@as(u32, 2), outcome.skipped_errors);
         try expect.equal(@as(u32, 2), outcome.added);
@@ -224,6 +226,8 @@ test "without ignore-errors the first unreadable file stops add" {
     defer report.deinit();
     try expect.failure(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .error_report = &report,
+        .rules = .{ .filters = null },
+        .programs = null,
     }));
     try expect.equal(@as(usize, 0), report.failures.items.len);
     try std.testing.expect(h.index.find("a-unreadable") == null);
@@ -254,7 +258,7 @@ test "an add that stops part way leaves the index as it was, naming no object th
         try h.repo.writeFile(io, "z-unreadable", "cannot be read\n");
         const read_error = (try makeUnreadable(io, h.repo.dir, "z-unreadable")).err;
         defer h.repo.dir.setFilePermissions(io, "z-unreadable", .default_file, .{}) catch {};
-        try expect.failure(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .new_blobs = new_blobs }));
+        try expect.failure(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .new_blobs = new_blobs, .rules = .{ .filters = null }, .programs = null }));
         try expect.equal(before.len, h.index.entries.items.len);
         for (before, h.index.entries.items) |was, is| {
             try std.testing.expectEqualStrings(was.path, is.path);
@@ -277,7 +281,7 @@ test "an add that meets a path the index does not take leaves the entries it has
     const before = h.index.find("changed").?.oid;
     try h.repo.writeFile(io, "changed", "the second\n");
     try h.repo.dir.symLink(io, "changed", ".gitmodules", .{});
-    try expect.failure(error.UnsafePath, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() }));
+    try expect.failure(error.UnsafePath, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null }));
     try expect.equal(@as(usize, 1), h.index.entries.items.len);
     try std.testing.expect(h.index.find("changed").?.oid.eql(before));
 }
@@ -333,7 +337,7 @@ test "the stat shortcut means a warm addAll hashes nothing" {
         });
     }
 
-    const cold = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const cold = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 60), cold.added);
     try expect.equal(@as(u32, 60), cold.hashed);
 
@@ -342,7 +346,7 @@ test "the stat shortcut means a warm addAll hashes nothing" {
     try h.index.write(io, h.git_dir, "index", .{});
     try h.reload(gpa, io);
 
-    const warm = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const warm = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 0), warm.added);
     try expect.equal(@as(u32, 0), warm.modified);
     try expect.equal(@as(u32, 60), warm.unchanged);
@@ -358,14 +362,14 @@ test "the racy rule notices a file rewritten inside one second" {
     // Same length, different content, written without waiting: the stat
     // alone cannot tell them apart.
     try h.repo.writeFile(io, "racy.txt", "AAAA\n");
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try h.index.write(io, h.git_dir, "index", .{});
     try h.reload(gpa, io);
 
     const before = h.index.find("racy.txt").?.oid;
     try h.repo.writeFile(io, "racy.txt", "BBBB\n");
 
-    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     const after = h.index.find("racy.txt").?.oid;
     try std.testing.expect(!before.eql(after));
     try expect.equal(@as(u32, 1), outcome.modified);
@@ -382,7 +386,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
 
     try h.repo.writeFile(io, "same.txt", "AAAA\n");
     try h.repo.writeFile(io, "other.txt", "CCCC\n");
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     // Both entries racy: the index is dated to their own second.
     const same = h.index.find("same.txt").?.stat;
     h.index.racy_cutoff_sec = same.mtime_sec;
@@ -421,7 +425,7 @@ test "a smudged entry matches no file, one emptied since among them, as git's ra
 
     try h.repo.writeFile(io, "emptied.txt", "AAAA\n");
     try h.repo.writeFile(io, "empty.txt", "");
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     // Emptied within the tick it was staged in, then smudged by a write of
     // the index: the recorded stat is the empty file's own, and the index is
     // newer than both.
@@ -434,7 +438,7 @@ test "a smudged entry matches no file, one emptied since among them, as git's ra
 
     // By the stat alone, and with the content read.
     for ([_]bool{ true, false }) |stat_only| {
-        var options: worktree.StatusOptions = .{ .rules = h.worktreeRules() };
+        var options: worktree.StatusOptions = .{ .rules = h.worktreeRules(), .programs = null };
         if (stat_only) options.stat_only = .report;
         var status = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, options);
         defer status.deinit();
@@ -442,9 +446,9 @@ test "a smudged entry matches no file, one emptied since among them, as git's ra
         // A file staged empty is its own entry's.
         if (status.find("empty.txt")) |empty| try expect.equal(worktree.Change.unmodified, empty.unstaged);
     }
-    try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.* }, h.worktreeRules()));
+    try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.*, .programs = null }, h.worktreeRules()));
 
-    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 1), outcome.modified);
     try expect.equal(@as(u32, 1), outcome.unchanged);
     try std.testing.expect(h.index.find("emptied.txt").?.oid.eql(hash.Hasher.object(.sha1, "blob", "")));
@@ -463,7 +467,7 @@ test "an entry smudged as the index is written stays smudged in the index kept, 
         // for the caller to put back.
         rules.trust_ctime = false;
         try h.repo.writeFile(io, "f", "AAAA\n");
-        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .programs = null });
         // The entry racy: the index is dated to its own second.
         const added = h.index.find("f").?.stat;
         h.index.racy_cutoff_sec = added.mtime_sec;
@@ -481,7 +485,7 @@ test "an entry smudged as the index is written stays smudged in the index kept, 
         try expect.equal(@as(u64, 0), back.find("f").?.stat.size);
 
         h.index.racy_cutoff_sec = added.mtime_sec + 10;
-        const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+        const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .programs = null });
         try expect.equal(@as(u32, 1), outcome.modified);
         try std.testing.expect(h.index.find("f").?.oid.eql(hash.Hasher.object(.sha1, "blob", now)));
     }
@@ -494,7 +498,7 @@ test "sparse checkout keeps a racily clean modified file" {
     defer h.deinit(io);
 
     try h.repo.writeFile(io, "outside.txt", "AAAA\n");
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try h.index.write(io, h.git_dir, "index", .{});
     try h.reload(gpa, io);
 
@@ -508,7 +512,7 @@ test "sparse checkout keeps a racily clean modified file" {
 
     var patterns = try sparse.Patterns.init(gpa, .{ .case_fold = false });
     defer patterns.deinit();
-    const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &patterns }, .{});
+    const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &patterns }, .{ .rules = .{ .filters = null }, .programs = null });
 
     try expect.equal(@as(u32, 1), out.kept_dirty);
     var buf: [16]u8 = undefined;
@@ -525,11 +529,11 @@ test "a deletion is staged and the cache tree stays true" {
     try h.repo.writeFile(io, "keep.txt", "keep\n");
     try h.repo.writeFile(io, "dir/gone.txt", "gone\n");
     try h.repo.writeFile(io, "dir/stay.txt", "stay\n");
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     _ = try worktree.writeTree(gpa, io, &h.index, &h.db);
 
     try h.repo.dir.deleteFile(io, "dir/gone.txt");
-    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 1), outcome.removed);
     try std.testing.expect(h.index.find("dir/gone.txt") == null);
 
@@ -573,6 +577,7 @@ test "checkout sets the tree and leaves untracked and ignored files alone" {
     try h.reload(gpa, io);
     const outcome = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = first_tree }, .{
         .rules = h.worktreeRules(),
+        .programs = null,
     });
     try std.testing.expect(outcome.written >= 2);
     try std.testing.expect(outcome.removed >= 1);
@@ -610,7 +615,7 @@ test "the entries a checkout or a write of paths removes go in one pass over the
             _ = try std.mem.print(name, "d/f{d:0>5}", .{i});
             if (i % 2 == 0) try h.repo.writeFile(io, name, name);
         }
-        const options: worktree.AddOptions = .{ .rules = h.worktreeRules() };
+        const options: worktree.AddOptions = .{ .rules = h.worktreeRules(), .programs = null };
         _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, options);
         const half = try worktree.writeTree(gpa, io, &h.index, &h.db);
         for (names, 0..) |*name, i| if (i % 2 == 1) try h.repo.writeFile(io, name, name);
@@ -618,19 +623,19 @@ test "the entries a checkout or a write of paths removes go in one pass over the
         const full = try worktree.writeTree(gpa, io, &h.index, &h.db);
 
         var before = h.index.entries_moved;
-        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = half }, .{ .rules = h.worktreeRules() });
+        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = half }, .{ .rules = h.worktreeRules(), .programs = null });
         try expect.equal(@as(usize, count / 2), out.removed);
         try std.testing.expect(h.index.entries_moved - before <= count);
         try std.testing.expect((try worktree.writeTree(gpa, io, &h.index, &h.db)).eql(half));
 
-        _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = full }, .{ .rules = h.worktreeRules() });
+        _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = full }, .{ .rules = h.worktreeRules(), .programs = null });
         try expect.equal(count, h.index.entries.items.len);
         const writes = try gpa.alloc(worktree.PathWrite, count / 2);
         defer gpa.free(writes);
         // Last first: the paths are the caller's, in any order.
         for (writes, 0..) |*w, i| w.* = .{ .path = &names[count - 1 - 2 * i], .blob = null };
         before = h.index.entries_moved;
-        const written = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{ .rules = h.worktreeRules() });
+        const written = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{ .rules = h.worktreeRules(), .programs = null });
         try expect.equal(@as(usize, count / 2), written.removed);
         try std.testing.expect(h.index.entries_moved - before <= count);
         try std.testing.expect((try worktree.writeTree(gpa, io, &h.index, &h.db)).eql(half));
@@ -658,7 +663,7 @@ test "checkout replaces a tracked directory with a file" {
 
     try h.repo.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
     try h.reload(gpa, io);
-    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{});
+    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .rules = .{ .filters = null }, .programs = null });
 
     try expect.equal(@as(u32, 1), out.written);
     try expect.equal(@as(u32, 1), out.removed);
@@ -691,7 +696,7 @@ test "checkout refuses a directory-to-file conflict before deleting tracked file
     try h.reload(gpa, io);
     try expect.failure(
         error.UntrackedWouldBeOverwritten,
-        worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{}),
+        worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .rules = .{ .filters = null }, .programs = null }),
     );
 
     var buf: [32]u8 = undefined;
@@ -730,6 +735,7 @@ test "status agrees with git on every path" {
     var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .rules = h.worktreeRules(),
         .head_tree = try Oid.parse(.sha1, head_tree_text),
+        .programs = null,
     });
     defer result.deinit();
 
@@ -828,6 +834,7 @@ test "a conflicted path is neither staged as deleted nor untracked, to status an
     var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .rules = h.worktreeRules(),
         .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+        .programs = null,
     });
     defer result.deinit();
     var ours: std.ArrayList(u8) = .empty;
@@ -904,6 +911,7 @@ test "core.autocrlf with text=auto stores the blob git stores" {
             .attrs = &attrs,
             .core = .{ .autocrlf = .true },
         },
+        .programs = null,
     });
     const ours = try worktree.writeTree(gpa, io, &index, &db);
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -934,12 +942,12 @@ test "core.safecrlf refuses irreversible staging and reports warnings" {
     rules.core.safecrlf = .true;
     try expect.failure(
         error.IrreversibleConversion,
-        worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules }),
+        worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .programs = null }),
     );
     try std.testing.expect(h.index.find("mixed.txt") == null);
 
     rules.core.safecrlf = .warn;
-    const warned = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+    const warned = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .programs = null });
     try expect.equal(@as(u32, 1), warned.safecrlf_warnings);
     try std.testing.expect(h.index.find("mixed.txt") != null);
 }
@@ -963,7 +971,7 @@ test "core.safecrlf refuses the files git add refuses, whose endings are all of 
             var rules = h.worktreeRules();
             rules.core.autocrlf = @field(attributes.CoreSettings.AutoCrlf, autocrlf);
             rules.core.safecrlf = .true;
-            const added = worktree.addAll(gpa, io, h.repo.dir, .{ .index = &index, .db = &h.db }, .{ .rules = rules });
+            const added = worktree.addAll(gpa, io, h.repo.dir, .{ .index = &index, .db = &h.db }, .{ .rules = rules, .programs = null });
             if (theirs.code == 0) _ = try added else try expect.failure(error.IrreversibleConversion, added);
             try expect.equal(theirs.code == 0, index.find(file.path) != null);
             try h.repo.dir.deleteFile(io, file.path);
@@ -994,7 +1002,7 @@ test "a tree naming .git is refused rather than written" {
     defer gpa.free(outer_bytes);
     const outer_tree = try h.db.write(io, .tree, outer_bytes);
 
-    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = outer_tree }, .{ .rules = h.worktreeRules() }));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = outer_tree }, .{ .rules = h.worktreeRules(), .programs = null }));
     // Nothing of the tree was written. On a volume that makes 8.3 names (windows-11-arm's
     // runners) `git~1` reaches `.git`, whose own config is there, so the check is that no
     // entry of that name was made and that `.git/config` is not the tree's.
@@ -1022,7 +1030,7 @@ test "resetIndex puts the index back and leaves the files alone" {
     try h.repo.writeFile(io, "changed.txt", "two\n");
     try h.repo.writeFile(io, "added.txt", "new\n");
     try h.reload(gpa, io);
-    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
 
     const outcome = try worktree.resetIndex(gpa, io, &h.index, &h.db, try Oid.parse(.sha1, head_tree_text));
     try expect.equal(@as(u32, 1), outcome.removed);
@@ -1078,13 +1086,13 @@ test "checkout and writePaths apply every .gitattributes on the way down, as git
     defer repo.deinit(io);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules();
+    var rules = try repo.worktreeRules(null);
     rules.attrs = &attrs;
     var index = try repo.openIndex(io);
     defer index.deinit();
     const tree = (try repo.headTree(io)).?;
     // The deleted files come back, as `git checkout -- .` brings them.
-    _ = try worktree.checkout(gpa, io, here.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true });
+    _ = try worktree.checkout(gpa, io, here.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
     // What `enter` loaded is given back.
     try expect.equal(@as(usize, 0), attrs.levels.items.len);
 
@@ -1109,7 +1117,7 @@ test "checkout and writePaths apply every .gitattributes on the way down, as git
     const entry = index.find("sub/deeper/c.txt").?;
     _ = try worktree.writePaths(gpa, io, here.dir, .{ .index = &index, .db = repo.objectDatabase(), .writes = &.{
         .{ .path = "sub/deeper/c.txt", .blob = .{ .mode = entry.mode, .oid = entry.oid } },
-    } }, .{ .rules = rules });
+    } }, .{ .rules = rules, .programs = null });
     const a = try git.readFile(io, "sub/deeper/c.txt");
     defer gpa.free(a);
     const b = try here.readFile(io, "sub/deeper/c.txt");
@@ -1193,6 +1201,8 @@ test "checkout refuses to lose local changes or untracked files, lists them as g
         .force = false,
         .ignore = &ignore_rules,
         .obstructions = &obstructions,
+        .rules = .{ .filters = null },
+        .programs = null,
     }));
     const ours_changed = try joined(gpa, obstructions.changed.items);
     defer gpa.free(ours_changed);
@@ -1212,7 +1222,7 @@ test "checkout refuses to lose local changes or untracked files, lists them as g
     try h.repo.writeFile(io, "change", "one\n");
     try h.repo.dir.deleteFile(io, "new.txt");
     try h.repo.dir.deleteFile(io, "dir");
-    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .force = false, .ignore = &ignore_rules });
+    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .force = false, .ignore = &ignore_rules, .rules = .{ .filters = null }, .programs = null });
     try std.testing.expectEqualStrings("mine too\n", try h.repo.dir.readFile(io, "keep", &buf));
     try std.testing.expectEqualStrings("tracked log\n", try h.repo.dir.readFile(io, "build.log", &buf));
     try std.testing.expectEqualStrings("two\n", try h.repo.dir.readFile(io, "change", &buf));
@@ -1241,7 +1251,7 @@ test "paths that join or leave the index move its entries once, not once each" {
         try h.repo.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
         try h.reload(gpa, io);
 
-        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{});
+        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .rules = .{ .filters = null }, .programs = null });
         try expect.equal(@as(u32, @intCast(n)), out.removed);
         try expect.equal(@as(u32, @intCast(n)), out.written);
         try expect.equal(2 * n, h.index.entries.items.len);
@@ -1255,7 +1265,7 @@ test "paths that join or leave the index move its entries once, not once each" {
             writes[2 * i] = .{ .path = try arena.allocator().print("a/{d}", .{i}), .blob = null };
             writes[2 * i + 1] = .{ .path = try arena.allocator().print("b/{d}", .{i}), .blob = .{ .mode = .file, .oid = oid } };
         }
-        _ = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{});
+        _ = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{ .rules = .{ .filters = null }, .programs = null });
         try expect.equal(2 * n, h.index.entries.items.len);
         try std.testing.expect(h.index.find("a/0") == null);
         try std.testing.expect(h.index.find("b/0") != null);
@@ -1281,6 +1291,7 @@ fn refusedPaths(gpa: std.mem.Allocator, io: Io, h: *Harness, target: Oid) ![]u8 
         .rules = h.worktreeRules(),
         .ignore = &ignore_rules,
         .obstructions = &obstructions,
+        .programs = null,
     }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => {
             const changed = try joined(gpa, obstructions.changed.items);
@@ -1414,7 +1425,7 @@ fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
 
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    var rules = try native.worktreeRules();
+    var rules = try native.worktreeRules(null);
     var ignore_rules = try native.loadIgnore(io);
     defer ignore_rules.deinit();
     rules.ignore = &ignore_rules;
@@ -1430,6 +1441,7 @@ fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
             .prefix = case.prefix,
             .stage_deletions = case.deletions,
             .refusal = &refusal,
+            .programs = null,
         });
         if (case.refused) |path| {
             try expect.equal(@as(u8, 128), git.code);
@@ -1525,6 +1537,7 @@ test "an untracked file in an ignored directory the index has files in is ignore
     var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .rules = h.worktreeRules(),
         .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+        .programs = null,
     });
     defer result.deinit();
     const porcelain = try h.repo.run(io, &.{ "status", "--porcelain", "--untracked-files=all" });
@@ -1534,7 +1547,7 @@ test "an untracked file in an ignored directory the index has files in is ignore
     var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
     defer listing.deinit();
     try expect.equal(@as(usize, 0), listing.untracked().len);
-    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 0), out.added);
 }
 
@@ -1561,6 +1574,7 @@ test "a change, a deletion or a moved submodule at an assume-unchanged path is n
     var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
         .rules = h.worktreeRules(),
         .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+        .programs = null,
     });
     defer result.deinit();
     const porcelain = try h.repo.run(io, &.{ "status", "--porcelain" });
@@ -1568,7 +1582,7 @@ test "a change, a deletion or a moved submodule at an assume-unchanged path is n
     try std.testing.expectEqualStrings("", porcelain);
     try expect.equal(@as(usize, 0), result.entries.len);
 
-    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 0), out.modified);
     try expect.equal(@as(u32, 0), out.removed);
     try h.index.write(io, h.git_dir, "index", .{});
@@ -1624,9 +1638,10 @@ fn refusesCheckout(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, force: b
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
     _ = worktree.checkout(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = target }, .{
-        .rules = try native.worktreeRules(),
+        .rules = try native.worktreeRules(null),
         .ignore = &ignore_rules,
         .force = force,
+        .programs = null,
     }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => return true,
         else => |e| return e,
@@ -1769,7 +1784,7 @@ test "writePaths leaves a path it brings the index along for at stage zero alone
         .{ .path = "both", .blob = .{ .mode = .file, .oid = oid } },
         .{ .path = "added", .blob = .{ .mode = .file, .oid = oid }, .index = false },
         .{ .path = "gone", .blob = null },
-    } }, .{});
+    } }, .{ .rules = .{ .filters = null }, .programs = null });
     try std.testing.expect(index.find("both").?.oid.eql(oid));
     for ([_]u2{ 1, 2, 3 }) |stage| {
         try std.testing.expect(index.findStage("both", stage) == null);
@@ -1834,7 +1849,7 @@ test "a forced checkout overwrites local changes and untracked files, as read-tr
     try h.repo.writeFile(io, "new.txt", "mine\n");
 
     try h.reload(gpa, io);
-    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .force = true });
+    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{ .force = true, .rules = .{ .filters = null }, .programs = null });
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("two\n", try h.repo.dir.readFile(io, "change", &buf));
     try std.testing.expectEqualStrings("new\n", try h.repo.dir.readFile(io, "new.txt", &buf));
@@ -1877,7 +1892,7 @@ test "a file whose stat went stale is compared as it would be added, under the a
     for ([_][]const u8{ "sub/crlf.txt", "sub/id.txt" }) |path| {
         const entry = h.index.find(path).?;
         try std.testing.expect(!entry.stat.matches(try statOf(io, h.repo.dir, path), .{ .resolution = .nanosecond }));
-        try std.testing.expect(!try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.* }, h.worktreeRules()));
+        try std.testing.expect(!try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.*, .programs = null }, h.worktreeRules()));
     }
     // What it entered to read them, it gave back.
     try std.testing.expect(!h.attrs.entered_any);
@@ -1887,7 +1902,7 @@ test "a file whose stat went stale is compared as it would be added, under the a
 
     try h.repo.writeFile(io, "sub/crlf.txt", "one\r\nTWO\r\n");
     const changed = h.index.find("sub/crlf.txt").?;
-    try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = changed.* }, h.worktreeRules()));
+    try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = changed.*, .programs = null }, h.worktreeRules()));
 }
 
 test "a touched file whose blob has CRLF endings is no change, to a checkout that changes it, as in git" {
@@ -1910,12 +1925,12 @@ test "a touched file whose blob has CRLF endings is no change, to a checkout tha
     try h.reload(gpa, io);
     const entry = h.index.find("a.txt").?;
     try std.testing.expect(!entry.stat.matches(try statOf(io, h.repo.dir, "a.txt"), .{ .resolution = .nanosecond }));
-    try std.testing.expect(!try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.*, .db = &h.db }, h.worktreeRules()));
+    try std.testing.expect(!try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.*, .db = &h.db, .programs = null }, h.worktreeRules()));
     _ = try worktree.checkout(gpa, io, h.repo.dir, .{
         .index = &h.index,
         .db = &h.db,
         .tree = try treeNamed(gpa, io, &h.repo, "change"),
-    }, .{ .rules = h.worktreeRules() });
+    }, .{ .rules = h.worktreeRules(), .programs = null });
     const now = try h.repo.readFile(io, "a.txt");
     defer gpa.free(now);
     try std.testing.expectEqualStrings("one\r\nTWO\r\n", now);
@@ -1942,7 +1957,7 @@ test "a submodule sparse patterns leave out loses its empty directory, and keeps
     try h.reload(gpa, io);
     var narrow = try sparse.Patterns.fromText(gpa, "/A/\n", .{});
     defer narrow.deinit();
-    const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{ .rules = h.worktreeRules() });
+    const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 4), out.skipped);
     try expect.equal(@as(u32, 0), out.kept_dirty);
     try h.index.write(io, h.git_dir, "index", .{});
@@ -1993,7 +2008,7 @@ test "a checkout that changes the attributes compares a file under the ones it h
             .index = &h.index,
             .db = &h.db,
             .tree = try treeNamed(gpa, io, &h.repo, "after"),
-        }, .{ .rules = h.worktreeRules() });
+        }, .{ .rules = h.worktreeRules(), .programs = null });
         if (case.edited != null) try expect.failure(error.LocalChangesWouldBeOverwritten, result) else _ = try result;
         const now = try h.repo.readFile(io, "a.txt");
         defer gpa.free(now);
@@ -2025,7 +2040,7 @@ fn stagingAllocationCase(gpa: std.mem.Allocator, wt: Io.Dir) !void {
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
-    _ = try worktree.addAll(gpa, io, wt, .{ .index = &staged, .db = &db }, .{});
+    _ = try worktree.addAll(gpa, io, wt, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null });
 }
 
 test "a directory that staging cannot open is not reported as deleted" {
@@ -2042,13 +2057,13 @@ test "a directory that staging cannot open is not reported as deleted" {
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
-    _ = try worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{});
+    _ = try worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null });
     // `blocked` cannot be opened, as the walk names it.
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .exact = "blocked" } } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 }};
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan, .track_paths = false });
     defer faults.deinit();
     const refused = faults.io();
-    try expect.failure(error.AccessDenied, worktree.addAll(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
+    try expect.failure(error.AccessDenied, worktree.addAll(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null }));
     try std.testing.expect(staged.find("blocked/file") != null);
 }
 
@@ -2067,9 +2082,9 @@ test "a filesystem walk that reaches its depth limit refuses a partial result" {
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
-    try expect.failure(error.TreeTooDeep, worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try expect.failure(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try expect.failure(error.TreeTooDeep, worktree.list(gpa, io, folder.dir, &staged, .{}));
+    try expect.failure(error.TreeTooDeep, worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null }));
+    try expect.failure(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null }));
+    try expect.failure(error.TreeTooDeep, worktree.list(gpa, io, folder.dir, &staged, .{ .filters = null }));
 }
 
 test "status and listing refuse a directory they could not read" {
@@ -2091,8 +2106,8 @@ test "status and listing refuse a directory they could not read" {
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan, .track_paths = false });
     defer faults.deinit();
     const refused = faults.io();
-    try expect.failure(error.AccessDenied, worktree.status(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{}));
-    try expect.failure(error.AccessDenied, worktree.list(gpa, refused, folder.dir, &staged, .{}));
+    try expect.failure(error.AccessDenied, worktree.status(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .{ .filters = null }, .programs = null }));
+    try expect.failure(error.AccessDenied, worktree.list(gpa, refused, folder.dir, &staged, .{ .filters = null }));
 }
 
 test "checkout writes files with git's modes, trimmed by the umask as git's are" {
@@ -2115,7 +2130,7 @@ test "checkout writes files with git's modes, trimmed by the umask as git's are"
 
     const mask: std.posix.mode_t = std.c.umask(0o027);
     defer _ = std.c.umask(mask);
-    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules() });
+    _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules(), .programs = null });
     const plain = try h.repo.dir.statFile(io, "plain.txt", .{});
     const run = try h.repo.dir.statFile(io, "run.sh", .{});
     try expect.equal(@as(std.posix.mode_t, 0o640), @as(std.posix.mode_t, @intCast(@backingInt(plain.permissions))) & 0o777);
@@ -2146,10 +2161,10 @@ test "an executable file is written as one when core.fileMode is off, by every w
         h.repo.dir.deleteFile(io, "run.sh") catch |err| if (err != error.FileNotFound) return err;
         switch (way) {
             .git => try h.repo.exec(io, &.{ "checkout", "-q", "--", "run.sh" }),
-            .checkout => _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true }),
+            .checkout => _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true, .programs = null }),
             .paths => _ = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = &.{
                 .{ .path = "run.sh", .blob = .{ .mode = .exec, .oid = oid } },
-            } }, .{ .rules = rules }),
+            } }, .{ .rules = rules, .programs = null }),
             .entry => {
                 var conv: convert.Session = .open(gpa, io, .{ .wt = .of(h.repo.dir), .kind = .sha1 });
                 defer conv.deinit(io);
@@ -2157,7 +2172,7 @@ test "an executable file is written as one when core.fileMode is off, by every w
             },
             .sparse => {
                 h.index.find("run.sh").?.skip_worktree = true;
-                _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = rules });
+                _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = rules, .programs = null });
             },
         }
         const run = try h.repo.dir.statFile(io, "run.sh", .{});
@@ -2199,7 +2214,7 @@ test "checkout writes the same files, index and error whatever the number of tas
     for ([_]usize{ 1, 2, 7 }) |workers| {
         try h.repo.exec(io, &.{ "reset", "-q", "--hard", "HEAD" });
         try h.reload(gpa, io);
-        const result = worktree.checkout(gpa, faults.io(), h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = first }, .{ .rules = h.worktreeRules(), .workers = workers });
+        const result = worktree.checkout(gpa, faults.io(), h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = first }, .{ .rules = h.worktreeRules(), .workers = workers, .programs = null });
         // What came back, what the index holds and what the files say.
         var record: std.Io.Writer.Allocating = .init(gpa);
         defer record.deinit();
@@ -2260,6 +2275,7 @@ test "a tree holding a link and a directory of one name is refused before anythi
     try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{
         .rules = h.worktreeRules(),
         .refusal = &refusal,
+        .programs = null,
     }));
     try expect.equal(path_mod.Reason.path_collision, refusal.reason.?);
     try std.testing.expectEqualStrings("a", refusal.path());
@@ -2287,7 +2303,7 @@ test "a link and a directory whose names a folding filesystem makes one are refu
         var rules = h.worktreeRules();
         rules.ignore_case = ignore_case;
         var refusal: worktree.Refusal = .{};
-        const result = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &refusal });
+        const result = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &refusal, .programs = null });
         if (ignore_case) {
             try expect.failure(error.UnsafePath, result);
             try expect.equal(path_mod.Reason.path_collision, refusal.reason.?);
@@ -2322,7 +2338,7 @@ test "an index entry no checkout would write is refused, not removed, when the t
     const blob = try h.db.write(io, .blob, "x\n");
     try h.index.entries.insert(gpa, 0, .{ .path = try gpa.dupe(u8, ".git/config"), .oid = blob, .mode = .file });
 
-    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = h.worktreeRules(), .force = true }));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = h.worktreeRules(), .force = true, .programs = null }));
     try h.repo.dir.access(io, ".git/config", .{});
 }
 
@@ -2350,7 +2366,7 @@ test "nothing is written or removed past a symbolic link in the working tree, an
     try h.reload(gpa, io);
 
     var refusal: worktree.Refusal = .{};
-    const options: worktree.CheckoutOptions = .{ .rules = h.worktreeRules(), .refusal = &refusal, .force = true };
+    const options: worktree.CheckoutOptions = .{ .rules = h.worktreeRules(), .refusal = &refusal, .force = true, .programs = null };
     var unforced = options;
     unforced.force = false;
     try expect.failure(error.UnsafePath, worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = &.{
@@ -2391,14 +2407,14 @@ test "a wider sparse pattern brings a link back as a link and a submodule back a
     try h.git_dir.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n!/dir/\n" });
     var narrow = (try sparse.Patterns.load(gpa, io, h.git_dir, .{ .case_fold = false })).?;
     defer narrow.deinit();
-    _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{});
+    _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{ .rules = .{ .filters = null }, .programs = null });
     try expect.failure(error.FileNotFound, h.repo.dir.access(io, "dir/file", .{}));
     try h.repo.dir.deleteTree(io, "dir");
 
     try h.git_dir.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n" });
     var wide = (try sparse.Patterns.load(gpa, io, h.git_dir, .{ .case_fold = false })).?;
     defer wide.deinit();
-    const back = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = h.worktreeRules() });
+    const back = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, if (links) 3 else 2), back.restored);
     try expect.equal(Io.File.Kind.directory, (try fs.statAt(io, h.repo.dir, "dir/sub")).?.kind);
     if (links) {
@@ -2432,7 +2448,7 @@ test "a tree with names only Windows refuses checks out elsewhere as git checks 
     try h.repo.exec(io, &.{ "rm", "-q", "--cached", "-r", "." });
     try h.reload(gpa, io);
 
-    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules() });
+    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, names.len), out.written);
     try h.index.write(io, h.git_dir, "index", .{});
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
@@ -2647,15 +2663,15 @@ test "without core.symlinks a link written as a file stays a link to status and 
 
     var rules = h.worktreeRules();
     rules.symlinks = false;
-    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true });
+    const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
     try expect.equal(@as(u32, 1), out.symlinks_as_files);
     // Every stat stale, so the content is what decides.
     for (h.index.entries.items) |*entry| entry.stat = .none;
 
-    var st = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .head_tree = tree });
+    var st = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .head_tree = tree, .programs = null });
     defer st.deinit();
     try std.testing.expect(st.isClean());
-    const added = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+    const added = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules, .programs = null });
     try expect.equal(@as(u32, 0), added.modified);
     try expect.equal(object.Mode.symlink, h.index.find("link").?.mode);
 
@@ -2691,9 +2707,10 @@ test "status.showUntrackedFiles lists untracked files as git status lists them u
         var index = try repo.openIndex(io);
         defer index.deinit();
         var result = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(),
+            .rules = try repo.worktreeRules(null),
             .head_tree = try repo.headTree(io),
             .untracked = try worktree.StatusOptions.Untracked.configured(repo.configuration()),
+            .programs = null,
         });
         defer result.deinit();
         var ours: std.ArrayList(u8) = .empty;
@@ -2849,10 +2866,11 @@ test "diff.autoRefreshIndex: a file whose stat alone changed is refreshed into t
         defer locked.deinit(io);
         const stat_only = try worktree.StatusOptions.StatOnly.configured(repo.configuration());
         var result = try worktree.status(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(),
+            .rules = try repo.worktreeRules(null),
             .head_tree = try repo.headTree(io),
             .untracked = .no,
             .stat_only = stat_only,
+            .programs = null,
         });
         defer result.deinit();
         var ours: std.ArrayList(u8) = .empty;
@@ -2939,9 +2957,9 @@ test "add --resolved stages the resolved conflicts and nothing else, and refuses
         defer locked.deinit(io);
         var attrs = try repo.loadAttrs(io);
         defer attrs.deinit();
-        var rules = try repo.worktreeRules();
+        var rules = try repo.worktreeRules(null);
         rules.attrs = &attrs;
-        var outcome = try worktree.addResolved(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .prefix = case.prefix });
+        var outcome = try worktree.addResolved(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .prefix = case.prefix, .programs = null });
         defer outcome.deinit();
         if (outcome.unresolved.len == 0) try locked.commit(io);
 
@@ -2979,7 +2997,7 @@ test "a conflicted submodule is staged as the commit it has checked out, and ref
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
         var refusal: worktree.Refusal = .{};
-        const options: worktree.AddOptions = .{ .rules = try repo.worktreeRules(), .refusal = &refusal };
+        const options: worktree.AddOptions = .{ .rules = try repo.worktreeRules(null), .refusal = &refusal, .programs = null };
         const inputs: worktree.Inputs = .{ .index = &locked.index, .db = repo.objectDatabase() };
         const failed: ?anyerror = if (resolved) blk: {
             var outcome = worktree.addResolved(gpa, io, ours.dir, inputs, options) catch |err| break :blk err;
@@ -3041,7 +3059,7 @@ test "a cancel that lands in waiting for the write tasks is returned, though eve
     try h.reload(gpa, io);
     const Write = struct {
         fn run(harness: *Harness, tree: Oid, run_io: Io) !void {
-            _ = try worktree.checkout(std.testing.allocator, run_io, harness.repo.dir, .{ .index = &harness.index, .db = &harness.db, .tree = tree }, .{ .rules = harness.worktreeRules(), .workers = 2 });
+            _ = try worktree.checkout(std.testing.allocator, run_io, harness.repo.dir, .{ .index = &harness.index, .db = &harness.db, .tree = tree }, .{ .rules = harness.worktreeRules(null), .workers = 2, .programs = null });
         }
     };
     var held: HeldTasks = .init(io, .{});

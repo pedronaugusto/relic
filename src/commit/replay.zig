@@ -365,7 +365,7 @@ const Run = struct {
             .pick => .{ .base = base_tree, .ours = replayed_base_tree, .theirs = tree },
             // The diff reversed: the commit is the base, its parent theirs.
             .revert => .{ .base = tree, .ours = replayed_base_tree, .theirs = base_tree },
-        }, .{ .basic = true });
+        }, .{ .basic = true, .filters = null, .programs = null });
         defer merged.deinit();
         if (!merged.isClean()) {
             r.stop = .{ .commit = oid, .why = .conflicted };

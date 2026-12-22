@@ -30,7 +30,7 @@ fn stopMerge(pair: *Pair, io: Io) !void {
     var repo = try pair.open(io);
     defer repo.deinit(io);
     const target = try merging.resolve(pair.gpa, io, &repo, "topic");
-    var outcome = try merging.start(pair.gpa, io, &repo, target, .{ .who = history.who });
+    var outcome = try merging.start(pair.gpa, io, &repo, target, .{ .who = history.who, .filters = null, .programs = null });
     defer outcome.deinit();
     try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
 }
@@ -41,7 +41,7 @@ fn abortMerge(pair: *Pair, io: Io) !void {
     {
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        _ = try merging.abort(pair.gpa, io, &repo, .{ .who = history.who });
+        _ = try merging.abort(pair.gpa, io, &repo, .{ .who = history.who, .filters = null, .programs = null });
     }
     try history.expectSameState(pair, io, &merge_state, &main_logs);
 }
@@ -121,7 +121,7 @@ test "an aborted merge refuses to lose what stands where a file goes back, as gi
             var repo = try pair.open(io);
             defer repo.deinit(io);
             var blocked: three_way.Blocked = .{};
-            try expect.failure(case.err, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked }));
+            try expect.failure(case.err, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
             try std.testing.expectEqualStrings(case.blocked, blocked.path());
         }
         try expectFile(io, &pair.ours, case.made, "mine\n");
@@ -158,7 +158,7 @@ test "an aborted merge puts back a file marked skip-worktree that the merge chan
             var repo = try pair.open(io);
             defer repo.deinit(io);
             var blocked: three_way.Blocked = .{};
-            try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked }));
+            try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
             try std.testing.expectEqualStrings("d/clean", blocked.path());
         } else try abortMerge(&pair, io);
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -260,7 +260,7 @@ test "an aborted merge makes a submodule's directory where the merge left a file
         var repo = try pair.open(io);
         defer repo.deinit(io);
         var blocked: three_way.Blocked = .{};
-        try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked }));
+        try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
         try std.testing.expectEqualStrings("lib", blocked.path());
     }
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -283,7 +283,7 @@ test "an aborted merge refuses to put a file back over a submodule's checkout" {
     var repo = try pair.open(io);
     defer repo.deinit(io);
     var blocked: three_way.Blocked = .{};
-    try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked }));
+    try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
     try std.testing.expectEqualStrings("lib", blocked.path());
     try expectFile(io, &pair.ours, "lib/notes", "mine\n");
 }

@@ -292,7 +292,7 @@ pub const Case = struct {
             },
             .index_write => {
                 var locked = try repo.lockIndex(io);
-                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules() });
+                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
                 try locked.commit(io);
                 locked.deinit(io);
                 // The same size in the same second: only the content
@@ -304,7 +304,8 @@ pub const Case = struct {
                 const tree = try repo.commitTree(io, try Oid.parse(.sha1, &c.seeds.second));
                 _ = try checkout.checkout(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{
                     .durability = .durable,
-                    .rules = try repo.worktreeRules(),
+                    .rules = try repo.worktreeRules(null),
+                    .programs = null,
                 });
                 try locked.commit(io);
                 locked.deinit(io);
@@ -371,8 +372,9 @@ pub const Case = struct {
         defer index.deinit();
         const wt = repo.workDirectory().?;
         var status = try checkout.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(),
+            .rules = try repo.worktreeRules(null),
             .head_tree = try repo.headTree(io),
+            .programs = null,
         });
         defer status.deinit();
         for (index.entries.items) |entry| {

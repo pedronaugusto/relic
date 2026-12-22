@@ -635,7 +635,7 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
     var patterns = (try sparse_mod.Patterns.load(gpa, io, git_dir, .{ .case_fold = false })).?;
     defer patterns.deinit();
 
-    const out = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &patterns }, .{});
+    const out = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &patterns }, .{ .rules = .{ .filters = null }, .programs = null });
     try expect.equal(@as(u32, 1), out.skipped);
     try expect.failure(error.FileNotFound, repo.dir.access(io, "docs/page.md", .{}));
     var buf: [16]u8 = undefined;
@@ -654,7 +654,7 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
     try git_dir.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n" });
     var wider = (try sparse_mod.Patterns.load(gpa, io, git_dir, .{ .case_fold = false })).?;
     defer wider.deinit();
-    const back = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &wider }, .{});
+    const back = try worktree.applySparse(gpa, io, repo.dir, .{ .index = &index, .db = &db, .patterns = &wider }, .{ .rules = .{ .filters = null }, .programs = null });
     try expect.equal(@as(u32, 1), back.restored);
     try std.testing.expectEqualStrings("docs\n", try repo.dir.readFile(io, "docs/page.md", &buf));
     try std.testing.expect(!index.find("docs/page.md").?.skip_worktree);
@@ -1654,7 +1654,7 @@ test "a staging pass that writes a pack stages what one that writes loose object
         defer repo.deinit(io);
         var rules = try repo.loadIgnore(io);
         defer rules.deinit();
-        var wt_rules = try repo.worktreeRules();
+        var wt_rules = try repo.worktreeRules(null);
         wt_rules.ignore = &rules;
 
         var index = try repo.openIndex(io);
@@ -1662,6 +1662,7 @@ test "a staging pass that writes a pack stages what one that writes loose object
         const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
             .rules = wt_rules,
             .new_blobs = where,
+            .programs = null,
         });
         try expect.equal(@as(u32, 42), outcome.added);
         if (where == .pack) {

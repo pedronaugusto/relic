@@ -979,7 +979,7 @@ test "a commit graph or MIDX that does not read is replaced by the writers, and 
 
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    const named = try describe_mod.describe(gpa, io, &native, "HEAD~4", .{ .contains = true });
+    const named = try describe_mod.describe(gpa, io, &native, "HEAD~4", .{ .contains = true, .filters = null, .programs = null });
     defer gpa.free(named);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), named);
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);

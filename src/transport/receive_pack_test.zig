@@ -1142,7 +1142,7 @@ test "a shallow repository takes a new branch at a commit it has, as git's recei
 /// the caller's.
 fn answered(gpa: Allocator, io: Io, remote: *local.Remote, request: []const u8) ![]u8 {
     const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
-    var server: receive_pack.Server = try .init(gpa, io, remote, .v0, .{ .stateless = true, .who = who });
+    var server: receive_pack.Server = try .init(gpa, io, remote, .v0, .{ .stateless = true, .who = who, .programs = null });
     defer server.deinit();
     var fixed: Io.Reader = .fixed(request);
     var buffer: [pkt_line.max_line]u8 = undefined;

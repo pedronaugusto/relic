@@ -126,8 +126,8 @@ pub const Options = struct {
     template: ?[]const u8 = null,
     /// The filter drivers and the permission to run their programs, for
     /// bringing back a `MERGE_AUTOSTASH` a squashed merge left.
-    filters: ?*const filter.Drivers = null,
-    programs: ?program.Programs = null,
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// Who, when, and what to say. The times are the caller's, because nothing
@@ -486,13 +486,13 @@ test "a commit runs git's hooks in git's order with what git gives them, and wri
     try twin.both(io, &.{ "add", "a.txt" });
 
     try twin.gitCommit(io, &.{ "-m", "  first\n\n\ncommit  \n" });
-    const made = try twin.relicCommit(gpa, io, "  first\n\n\ncommit  \n", .{});
+    const made = try twin.relicCommit(gpa, io, "  first\n\n\ncommit  \n", .{ .filters = null, .programs = null });
     try testing.expect(made.previous == null);
 
     try twin.write(io, "a.txt", "b\n");
     try twin.both(io, &.{ "add", "a.txt" });
     try twin.gitCommit(io, &.{ "-m", "second" });
-    _ = try twin.relicCommit(gpa, io, "second", .{});
+    _ = try twin.relicCommit(gpa, io, "second", .{ .filters = null, .programs = null });
 
     // The same commits, byte for byte, the same logs, and the same record of
     // which hook ran with what.
@@ -524,18 +524,18 @@ test "a refusing pre-commit or commit-msg hook writes nothing, and --no-verify s
     var runner = try repo.hookRunner(io, .{ .environ = &twin.environ }, .{ .output = .ignore });
     defer runner.deinit();
     const request: Request = .{ .author = Twin.who, .committer = Twin.who, .message = "a\n" };
-    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
+    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner, .filters = null, .programs = null }));
     try testing.expectEqualStrings("pre-commit", runner.failure.event());
     try testing.expect((try repo.head(io)) == null);
 
     try twin.fixtureHook(io, "pre-commit", "status", "0\n");
     try twin.fixtureHook(io, "commit-msg", "status", "5\n");
-    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner }));
+    try expect.failure(error.HookRejected, commit(io, &repo, request, .{ .hooks = &runner, .filters = null, .programs = null }));
     try expect.equal(@as(?u32, 5), runner.failure.status());
     try testing.expect((try repo.head(io)) == null);
 
     try twin.fixtureHook(io, "pre-commit", "status", "1\n");
-    const made = try commit(io, &repo, request, .{ .hooks = &runner, .verify = false });
+    const made = try commit(io, &repo, request, .{ .hooks = &runner, .verify = false, .filters = null, .programs = null });
     const moved = (try repo.head(io)).?;
     defer gpa.free(moved.name);
     try testing.expect(moved.oid.eql(made.commit));
@@ -553,7 +553,7 @@ test "a prepare-commit-msg or commit-msg hook may stage: the file stays staged a
         try twin.write(io, "a.txt", "a\n");
         try twin.both(io, &.{ "add", "a.txt" });
         try twin.gitCommit(io, &.{ "-m", "one" });
-        _ = try twin.relicCommit(gpa, io, "one", .{});
+        _ = try twin.relicCommit(gpa, io, "one", .{ .filters = null, .programs = null });
         try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
         try twin.expectSame(io, &.{ "ls-files", "--stage" });
         const status = try twin.relic.line(io, &.{ "status", "--porcelain" });
@@ -580,7 +580,7 @@ test "an amend replaces the commit, keeps its parents, and tells post-rewrite" {
     try twin.both(io, &.{ "add", "c.txt" });
 
     try twin.gitCommit(io, &.{ "--amend", "-m", "two, amended" });
-    const made = try twin.relicCommit(gpa, io, "two, amended", .{ .amend = true });
+    const made = try twin.relicCommit(gpa, io, "two, amended", .{ .amend = true, .filters = null, .programs = null });
     try testing.expect(made.previous != null);
 
     try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
@@ -613,7 +613,7 @@ test "a message that keeps its comments is one, and one of nothing but sign-offs
         const mode = try gpa.print("--cleanup={t}", .{case.cleanup});
         defer gpa.free(mode);
         const args = [_][]const u8{ "--allow-empty", mode, "-m", case.msg };
-        const options: Options = .{ .allow_empty = true, .cleanup = case.cleanup };
+        const options: Options = .{ .allow_empty = true, .cleanup = case.cleanup, .filters = null, .programs = null };
         if (case.says) {
             try twin.gitCommit(io, &args);
             _ = try twin.relicCommit(gpa, io, case.msg, options);
@@ -657,12 +657,12 @@ test "an amend that leaves nothing to commit is refused unless asked for, a merg
         twin.git.report_failures = false;
         if (case.refused) {
             try expect.failure(error.GitFailed, twin.gitCommit(io, &.{ "--amend", "-m", "again" }));
-            try expect.failure(error.NothingToCommit, twin.relicCommit(gpa, io, "again", .{ .amend = true }));
+            try expect.failure(error.NothingToCommit, twin.relicCommit(gpa, io, "again", .{ .amend = true, .filters = null, .programs = null }));
             try twin.expectSame(io, &.{ "rev-parse", "HEAD" });
         }
         const allowed: []const []const u8 = if (case.refused) &.{ "--amend", "--allow-empty", "-m", "again" } else &.{ "--amend", "-m", "again" };
         try twin.gitCommit(io, allowed);
-        _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true, .allow_empty = case.refused });
+        _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true, .allow_empty = case.refused, .filters = null, .programs = null });
         try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
         try twin.expectSame(io, &.{ "status", "--porcelain" });
     }
@@ -683,7 +683,7 @@ test "an amend of the commit a shallow repository ends at has no parent, as git'
     defer gpa.free(tip);
     try twin.write(io, ".git/shallow", tip);
     try twin.gitCommit(io, &.{ "--amend", "-m", "again" });
-    _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true });
+    _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true, .filters = null, .programs = null });
     try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
 }
 
@@ -699,19 +699,19 @@ test "an unchanged tree, an empty message and a merge in progress are refused by
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     const who = Twin.who;
-    try expect.failure(error.NothingToCommit, commit(io, &repo, .{ .author = who, .committer = who, .message = "again" }, .{}));
-    try expect.failure(error.EmptyMessage, commit(io, &repo, .{ .author = who, .committer = who, .message = " \n\n" }, .{ .allow_empty = true }));
-    const made = try commit(io, &repo, .{ .author = who, .committer = who, .message = "empty on purpose" }, .{ .allow_empty = true });
+    try expect.failure(error.NothingToCommit, commit(io, &repo, .{ .author = who, .committer = who, .message = "again" }, .{ .filters = null, .programs = null }));
+    try expect.failure(error.EmptyMessage, commit(io, &repo, .{ .author = who, .committer = who, .message = " \n\n" }, .{ .allow_empty = true, .filters = null, .programs = null }));
+    const made = try commit(io, &repo, .{ .author = who, .committer = who, .message = "empty on purpose" }, .{ .allow_empty = true, .filters = null, .programs = null });
     try testing.expect(made.previous != null);
 
     // A branch that names no commit takes none on top of it.
     const blob = try fixture.run(io, &.{ "rev-parse", "HEAD:a.txt" });
     defer gpa.free(blob);
     try fixture.writeFile(io, ".git/refs/heads/main", blob);
-    try expect.failure(error.UnexpectedObjectType, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));
+    try expect.failure(error.UnexpectedObjectType, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true, .filters = null, .programs = null }));
 
     try fixture.writeFile(io, ".git/MERGE_HEAD", "0000000000000000000000000000000000000000\n");
-    try expect.failure(error.OperationInProgress, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));
+    try expect.failure(error.OperationInProgress, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true, .filters = null, .programs = null }));
 }
 
 test "the comment string is whichever of core.commentChar and core.commentString was set last, and auto chooses against the message, as git commit does" {
@@ -737,7 +737,7 @@ test "the comment string is whichever of core.commentChar and core.commentString
         try twin.both(io, &.{ "config", "commit.cleanup", "strip" });
         for (case.config) |kv| try twin.both(io, &.{ "config", kv[0], kv[1] });
         try twin.gitCommit(io, &.{ "--allow-empty", "--allow-empty-message", "-m", case.msg });
-        _ = try twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .allow_empty_message = true });
+        _ = try twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .allow_empty_message = true, .filters = null, .programs = null });
         errdefer std.debug.print("case: {s}\n", .{case.msg});
         try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
     }
@@ -772,7 +772,7 @@ test "a comment string git dies on, or an auto with every candidate taken, is re
         errdefer std.debug.print("{s}: git {d}: {s}\n", .{ case.config, theirs.code, theirs.stderr });
         try testing.expect(theirs.code != 0);
         try testing.expect(std.mem.find(u8, theirs.stderr, case.says) != null);
-        try expect.failure(case.err, twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .cleanup = .strip }));
+        try expect.failure(case.err, twin.relicCommit(gpa, io, case.msg, .{ .allow_empty = true, .cleanup = .strip, .filters = null, .programs = null }));
     }
 }
 
@@ -811,14 +811,14 @@ test "a message that is commit.template unedited is refused, as git commit refus
             const edited_message = if (signoff) template_text ++ "\nSigned-off-by: Fixture <fixture@example.com>\n" else template_text;
             try twin.relic.setConfig(io, "commit.cleanup", cleanup);
             _ = try repo.refreshConfig(io, .{});
-            try expect.failure(error.TemplateUntouched, commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = edited_message }, .{ .template = text }));
+            try expect.failure(error.TemplateUntouched, commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = edited_message }, .{ .template = text, .filters = null, .programs = null }));
         }
     }
     // an edited one is committed, and a message given outright never asks
-    _ = try commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = "Subject line\n\nBody, edited.\n" }, .{ .template = text });
+    _ = try commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = "Subject line\n\nBody, edited.\n" }, .{ .template = text, .filters = null, .programs = null });
     try twin.relic.writeFile(io, "b.txt", "b\n");
     try twin.relic.exec(io, &.{ "add", "b.txt" });
-    _ = try commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = template_text }, .{});
+    _ = try commit(io, &repo, .{ .author = Twin.who, .committer = Twin.who, .message = template_text }, .{ .filters = null, .programs = null });
 }
 
 // The layer's files whose tests nothing else reaches: the merge, and the input seam.

@@ -196,7 +196,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
             defer ignore_rules.deinit();
             var attrs = try native.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try native.worktreeRules();
+            var rules = try native.worktreeRules(null);
             rules.ignore = &ignore_rules;
             rules.attrs = &attrs;
             rules.submodules = mover.submodules();
@@ -204,6 +204,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
                 .rules = rules,
                 .ignore = &ignore_rules,
                 .obstructions = &obstructions,
+                .programs = null,
             }) catch |err| switch (err) {
                 error.SubmoduleNotUpdated, error.LocalChangesWouldBeOverwritten => return true,
                 else => |e| return e,
@@ -276,7 +277,7 @@ fn mergeReset(repo: *testgit.Repo, tree: hash.Oid) !void {
     defer native.deinit(io);
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
-    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index };
+    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{ .programs = null } };
     try reset.toTree(gpa, io, &native, .{ .index = &locked.index, .tree = tree, .mode = .merge, .filters = null, .programs = null, .submodules = mover.submodules() });
     try locked.commit(io);
 }

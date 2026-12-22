@@ -109,9 +109,9 @@ pub const Rules = struct {
     /// `filters` is null, and then a path naming one is refused.
     required_filters: []const []const u8 = &.{},
     /// The filter drivers and relic's own LFS, from `Repository.loadFilters`.
-    /// Null is what relic did before it ran filters: a required driver is
-    /// refused through `required_filters` and every other is passed over.
-    filters: ?*const filter.Drivers = null,
+    /// `null` refuses a required driver through `required_filters` and passes
+    /// every other over, so it is said and never left out.
+    filters: ?*const filter.Drivers,
     /// Whether the filesystem folds case, from `core.ignoreCase`.
     ignore_case: bool = false,
     /// `core.precomposeUnicode`, which git acts on only on macOS: a name
@@ -251,7 +251,7 @@ pub fn ignoreErrorsConfigured(config: *const config_mod.Config) config_mod.Value
 
 /// How `addAll` behaves.
 pub const AddOptions = struct {
-    rules: Rules = .{},
+    rules: Rules,
     /// Where new blobs go.
     new_blobs: NewBlobs = .loose,
     /// How the pack is written, where `new_blobs` asks for one.
@@ -275,7 +275,7 @@ pub const AddOptions = struct {
     /// submodule, is `error.UnsafePath`, as git refuses it.
     prefix: []const u8 = "",
     /// The permission to run the filter programs `rules.filters` names.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where filters passed over are reported.
     filter_report: ?*filter.Report = null,
     /// Where the path is written when a repository inside the working tree
@@ -335,7 +335,7 @@ pub const CompareInputs = struct {
     /// The permission to run the clean filters' programs. Without it a
     /// required filter is `error.UnsupportedAttribute`, and any other is
     /// passed over.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// What the filters did, for a caller that asks.
     report: ?*filter.Report = null,
 };
@@ -1253,7 +1253,7 @@ pub const Status = struct {
 
 /// How `status` behaves.
 pub const StatusOptions = struct {
-    rules: Rules = .{},
+    rules: Rules,
     /// The tree `HEAD` points at, or `null` on an unborn branch.
     head_tree: ?Oid = null,
     /// Whether to list untracked files. `all` is what
@@ -1274,7 +1274,7 @@ pub const StatusOptions = struct {
     submodules: ?*SubmoduleProbe = null,
     /// The permission to run the clean filters `rules.filters` names, which
     /// is how a filtered file whose stat changed is compared.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where filters passed over are reported.
     filter_report: ?*filter.Report = null,
     /// The file monitor to ask what changed: `fsmonitor.configured` for
@@ -2231,7 +2231,7 @@ pub const CheckoutOptions = struct {
     /// Durable mode syncs selected file bytes, then all affected directories,
     /// before success. Off by default; this costs opens and storage barriers.
     durability: fs.Durability = .none,
-    rules: Rules = .{},
+    rules: Rules,
     /// `true` is `read-tree --reset -u`: rewrite files with changes of
     /// their own and replace untracked files where the tree puts one. The
     /// default is `read-tree -m -u`, as `git checkout` is: a checkout that
@@ -2251,7 +2251,7 @@ pub const CheckoutOptions = struct {
     /// Where to write the path and the rule when a tree entry is refused.
     refusal: ?*Refusal = null,
     /// The permission to run the smudge filters `rules.filters` names.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where filters passed over, and LFS files left as pointers, are
     /// reported.
     filter_report: ?*filter.Report = null,
@@ -3750,7 +3750,7 @@ pub const Obstructions = struct {
 
 /// What `verifyUpdates` is told.
 pub const VerifyOptions = struct {
-    rules: Rules = .{},
+    rules: Rules,
     /// Ignore rules for the root; the `.gitignore` files below are read
     /// into it as needed. An ignored file in the way is not an obstruction,
     /// as git's checkout and merge overwrite it. Without rules, none is
@@ -3768,7 +3768,7 @@ pub const VerifyOptions = struct {
     /// The permission to run the filters' programs, and what they did: a
     /// file whose stat no longer matches is compared through its clean
     /// filter.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     filter_report: ?*filter.Report = null,
 };
 
@@ -4105,7 +4105,9 @@ fn refusedMoves(
 
 /// The check `index.WriteOptions.racy` asks for, over the working tree at
 /// `wt` read by `rules`: a racily clean entry is smudged only when its file
-/// holds something else. A file that cannot be read counts as changed.
+/// holds something else. A file that cannot be read counts as changed. No
+/// filter's program runs: a filtered file mostly counts as changed too, which
+/// costs a later look at it.
 pub const RacyCheck = struct {
     gpa: Allocator,
     io: Io,
@@ -4121,7 +4123,7 @@ pub const RacyCheck = struct {
 
     fn changed(node: *const index_mod.WriteOptions.Racy, index: *const Index, entry: index_mod.Entry) Io.Cancelable!bool {
         const c: *const RacyCheck = @alignCast(@fieldParentPtr("node", node)); // changed is installed only on a RacyCheck's node
-        return differsFromIndex(c.gpa, c.io, c.wt.get(), .{ .index = index, .entry = entry, .db = c.db }, c.rules) catch |err| switch (err) {
+        return differsFromIndex(c.gpa, c.io, c.wt.get(), .{ .index = index, .entry = entry, .db = c.db, .programs = null }, c.rules) catch |err| switch (err) {
             error.Canceled => error.Canceled,
             else => true,
         };

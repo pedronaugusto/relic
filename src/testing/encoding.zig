@@ -1201,7 +1201,7 @@ test "a picked commit and a new one are in i18n.commitEncoding, as git's are" {
             defer commits.deinit(gpa);
             var lines = std.mem.tokenizeScalar(u8, listing, '\n');
             while (lines.next()) |hex| try commits.append(gpa, try hash.Oid.parse(.sha1, hex));
-            var outcome = try sequencer.pick(gpa, io, &repo, commits.items, .{ .who = history.who });
+            var outcome = try sequencer.pick(gpa, io, &repo, commits.items, .{ .who = history.who, .filters = null, .programs = null });
             defer outcome.deinit();
         }
         // The commit holding the euro, which Latin-1 lacks: a git whose iconv

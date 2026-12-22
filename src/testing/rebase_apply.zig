@@ -111,7 +111,7 @@ test "the apply backend rebases as git's does: patches, renames and binaries app
             try pair.git.exec(io, &.{ "rebase", "--apply", "main" });
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
+            var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .filters = null, .programs = null });
             defer outcome.deinit();
             try expect.equal(rebase.Outcome.Result.done, outcome.result);
             try expect.equal(@as(usize, 3), outcome.rewritten.len);
@@ -141,7 +141,7 @@ test "the apply backend keeps an author who has no address, as git's does" {
     try pair.git.exec(io, &.{ "rebase", "--apply", "main" });
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
+    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .filters = null, .programs = null });
     defer outcome.deinit();
     try expect.equal(rebase.Outcome.Result.done, outcome.result);
     try expectSame(&pair, io);
@@ -173,7 +173,7 @@ test "a commit at a shallow repository's boundary is replayed and amended as one
         try pair.git.exec(io, &.{ "rebase", if (backend == .apply) "--apply" else "--merge", "main" });
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = backend });
+        var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = backend, .filters = null, .programs = null });
         defer outcome.deinit();
         try expect.equal(rebase.Outcome.Result.done, outcome.result);
         try expect.equal(@as(usize, 2), outcome.rewritten.len);
@@ -192,7 +192,7 @@ test "a commit at a shallow repository's boundary is replayed and amended as one
     try history.gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .todo = sheet });
+    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .todo = sheet, .filters = null, .programs = null });
     defer outcome.deinit();
     try expect.equal(rebase.Outcome.Result.done, outcome.result);
     try expectSame(&pair, io);
@@ -213,7 +213,7 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
             } else {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
+                var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
             }
@@ -233,11 +233,11 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
                 defer repo.deinit(io);
                 switch (then) {
                     .proceed, .skip => {
-                        var outcome = try (if (then == .proceed) rebase.proceed(gpa, io, &repo, .{ .who = who }) else rebase.skip(gpa, io, &repo, .{ .who = who }));
+                        var outcome = try (if (then == .proceed) rebase.proceed(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }) else rebase.skip(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
                         defer outcome.deinit();
                         try expect.equal(rebase.Outcome.Result.done, outcome.result);
                     },
-                    .abort => _ = try rebase.abort(gpa, io, &repo, .{ .who = who }),
+                    .abort => _ = try rebase.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }),
                 }
             } else {
                 try pair.ours.exec(io, &.{ "rebase", switch (then) {
@@ -342,7 +342,7 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
         try pair.git.exec(io, &.{ "rebase", "main" });
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main" });
+        var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .filters = null, .programs = null });
         defer outcome.deinit();
         try expectSame(&pair, io);
     }
@@ -353,9 +353,9 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
     const upstream = try main(&pair, io);
     pair.git.report_failures = false;
     const refusals = [_]struct { config: []const []const u8, args: []const []const u8, options: rebase.Options, err: anyerror }{
-        .{ .config = &.{}, .args = &.{ "rebase", "--apply", "--autosquash", "main" }, .options = .{ .who = who, .backend = .apply, .autosquash = true }, .err = error.RequiresMergeBackend },
-        .{ .config = &.{ "rebase.rebaseMerges", "true" }, .args = &.{ "rebase", "--apply", "main" }, .options = .{ .who = who, .backend = .apply }, .err = error.ApplyWithRebaseMerges },
-        .{ .config = &.{ "rebase.backend", "patch" }, .args = &.{ "rebase", "main" }, .options = .{ .who = who }, .err = error.UnknownRebaseBackend },
+        .{ .config = &.{}, .args = &.{ "rebase", "--apply", "--autosquash", "main" }, .options = .{ .who = who, .backend = .apply, .autosquash = true, .filters = null, .programs = null }, .err = error.RequiresMergeBackend },
+        .{ .config = &.{ "rebase.rebaseMerges", "true" }, .args = &.{ "rebase", "--apply", "main" }, .options = .{ .who = who, .backend = .apply, .filters = null, .programs = null }, .err = error.ApplyWithRebaseMerges },
+        .{ .config = &.{ "rebase.backend", "patch" }, .args = &.{ "rebase", "main" }, .options = .{ .who = who, .filters = null, .programs = null }, .err = error.UnknownRebaseBackend },
     };
     for (refusals) |case| {
         if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, case.config[0], case.config[1]);
@@ -385,12 +385,12 @@ test "an apply rebase a hook refuses halfway stays in progress, with the branch 
             defer repo.deinit(io);
             var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
             defer runner.deinit();
-            try expect.failure(error.HookRejected, rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .autostash = true, .hooks = &runner }));
+            try expect.failure(error.HookRejected, rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .autostash = true, .hooks = &runner, .filters = null, .programs = null }));
             try std.testing.expect(try rebase.inProgress(io, &repo));
             try expectSame(&pair, io);
 
             try pair.git.exec(io, &.{ "rebase", "--abort" });
-            _ = try rebase.abort(gpa, io, &repo, .{ .who = who });
+            _ = try rebase.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
             try std.testing.expect(!try rebase.inProgress(io, &repo));
             try expectSame(&pair, io);
         }

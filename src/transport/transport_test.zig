@@ -3296,6 +3296,7 @@ fn expectRemoteUpdates(cases: []const RemoteUpdate) !void {
             .who = test_who,
             .transport = t.transport(),
             .refusal = &refusal,
+            .programs = null,
         });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, by_git);
@@ -3363,7 +3364,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     {
         var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
-        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport() }));
+        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .programs = null }));
     }
     try world.git(gpa, io, "by-relic", &.{ "config", "--unset", "submodule.fetchJobs" });
 
@@ -3371,7 +3372,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal }));
+    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/inner", refusal.path());
     try testing.expectEqualStrings(missing, refusal.setting());
     var kept = t.take(io);
@@ -3419,7 +3420,7 @@ test "a submodule whose clone fails is cloned again after the others, as git's u
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
         var refusal: submodule.Refusal = .{};
-        const updated = submodule.update(gpa, io, &repo, .{ .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal });
+        const updated = submodule.update(gpa, io, &repo, .{ .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal, .programs = null });
         {
             var kept = t.take(io);
             kept.auth_failure.deinit();
@@ -3496,7 +3497,7 @@ test "an update goes on past submodules whose checkout git refuses and fails at 
     var failed: submodule.Failed = .init(gpa);
     defer failed.deinit();
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("lib/inner", refusal.path());
     try expect.equal(named.items.len, failed.items.items.len);
     for (named.items, failed.items.items) |path, failure| {
@@ -3566,8 +3567,8 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
             .mode = case.mode,
             .reflog_action = reflog_action,
             .fetch = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .recurse_submodules = case.recurse },
-            .merge = .{ .who = test_who },
-            .rebasing = .{ .who = test_who },
+            .merge = .{ .who = test_who, .filters = null, .programs = null },
+            .rebasing = .{ .who = test_who, .filters = null, .programs = null },
             .submodule_transport = t.transport(),
         });
         if (case.refused) |err| {

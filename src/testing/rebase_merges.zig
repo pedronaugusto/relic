@@ -110,13 +110,13 @@ test "rebase_merges writes git's sheet, labels and resets and merges, and makes 
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 const main = try history.oidOf(gpa, io, &pair.ours, "main");
-                const ours = try rebase.plan(gpa, io, &repo, main, .{ .who = who, .rebase_merges = case.mode });
+                const ours = try rebase.plan(gpa, io, &repo, main, .{ .who = who, .rebase_merges = case.mode, .filters = null, .programs = null });
                 defer gpa.free(ours);
                 std.testing.expectEqualStrings(instructions(theirs), instructions(ours)) catch |err| {
                     std.debug.print("{s} {s}: the sheets differ\n", .{ case.arg, if (case.config.len != 0) case.config[0] else "" });
                     return err;
                 };
-                var outcome = try rebase.start(gpa, io, &repo, main, .{ .who = who, .onto_name = "main", .interactive = true, .rebase_merges = case.mode });
+                var outcome = try rebase.start(gpa, io, &repo, main, .{ .who = who, .onto_name = "main", .interactive = true, .rebase_merges = case.mode, .filters = null, .programs = null });
                 defer outcome.deinit();
                 try expect.equal(rebase.Outcome.Result.done, outcome.result);
                 try expectSame(&pair, io);
@@ -141,7 +141,7 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
         try pair.git.exec(io, case.args);
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .rebase_merges = case.given });
+        var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .rebase_merges = case.given, .filters = null, .programs = null });
         defer outcome.deinit();
         try expect.equal(rebase.Outcome.Result.done, outcome.result);
         try expectSame(&pair, io);
@@ -155,6 +155,6 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
     try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "rebase", "--rebase-merges", "main" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try expect.failure(error.InvalidRebaseMergesSetting, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .rebase_merges = .no_rebase_cousins }));
+    try expect.failure(error.InvalidRebaseMergesSetting, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .rebase_merges = .no_rebase_cousins, .filters = null, .programs = null }));
     try expectSame(&pair, io);
 }
