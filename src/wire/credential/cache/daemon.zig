@@ -487,13 +487,13 @@ fn testSocket(gpa: Allocator, io: Io, tmp: Io.Dir) ![]u8 {
 }
 
 /// How long a test waits for the daemon's end of a connection.
-const answer_limit: Io.Duration = .fromSeconds(10);
+const answer_limit: aegis.units.Duration(.second, i64) = .fromRaw(10);
 
 /// The daemon's end of `client` is gone and it said nothing: the read ends,
 /// or is reset. A client left waiting is `error.Timeout`, not a hang.
 fn expectLetGo(io: Io, client: Io.net.Stream) !void {
     var heard: testing_io.Heard = .{ .io = io, .stream = .of(client) };
-    try heard.readBy(.fromNow(io, .{ .raw = answer_limit, .clock = .awake }));
+    try heard.readBy(.fromNow(io, .{ .raw = answer_limit.toIoDuration(), .clock = .awake }));
     try std.testing.expectEqualStrings("", heard.said());
 }
 
@@ -646,7 +646,7 @@ test "a client accepted as the daemon's wait ends is served, and is not answered
         try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(accepted.borrow().*));
     }
     var heard: testing_io.Heard = .{ .io = io, .stream = .of(client.borrow().*) };
-    try heard.readBy(.fromNow(io, .{ .raw = answer_limit, .clock = .awake }));
+    try heard.readBy(.fromNow(io, .{ .raw = answer_limit.toIoDuration(), .clock = .awake }));
     try std.testing.expectEqualStrings("capability[]=authtype\nusername=new\npassword=p\n", heard.said());
 }
 

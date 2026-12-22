@@ -434,20 +434,9 @@ fn carry(
 
     var left_out: LeftOut = try .read(gpa, io, repo);
     defer left_out.deinit();
-    var changes: std.ArrayList([]const u8) = .empty;
-    var updates: std.array_hash_map.String(?TreeEntry) = .empty;
-    // The paths new to the index that the sparse patterns leave out of the
-    // working tree. A conflict is brought in, because someone has to resolve
-    // it.
-    var skipped: std.StringHashMapUnmanaged(void) = .empty;
-    for (desired.keys(), desired.values()) |path, want| {
-        try changes.append(arena, path);
-        if (want != null and index.find(path) == null and !conflicted.contains(path) and left_out.names(path)) {
-            try skipped.put(arena, path, {});
-        } else try updates.put(arena, path, want);
-    }
-    order.bytes([]const u8, changes.items);
-    if (rules.submodules != null) worktree.gitmodulesFirst([]const u8, changes.items);
+    const changed: Changed = try .of(arena, index, &desired, &conflicted, &left_out);
+    const changes = changed.paths;
+    if (rules.submodules != null) worktree.gitmodulesFirst([]const u8, changes);
 
     try refuseUnsafeChanges(&desired, rules.protect, options.blocked);
 
@@ -455,12 +444,12 @@ fn carry(
     // rules a checkout keeps.
     var replaced: worktree.Replaced = .init(gpa);
     defer replaced.deinit();
-    try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &updates, .db = db }, rules, &replaced, options);
+    try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &changed.updates, .db = db }, rules, &replaced, options);
     // The files the merge writes, in `changes`' order: a clean change to one
     // that is out of the working tree leaves it out.
     var writes: std.ArrayList([]const u8) = .empty;
-    for (changes.items) |path| {
-        if (desired.get(path).? == null or skipped.contains(path)) continue;
+    for (changes) |path| {
+        if (desired.get(path).? == null or changed.skipped.contains(path)) continue;
         if (index.find(path)) |entry| {
             if (!conflicted.contains(path) and try staysOut(io, wt, entry.*)) continue;
         }
@@ -492,7 +481,7 @@ fn carry(
     };
 
     try replaced.remove(io, wt);
-    const outcome_removed = try removeGone(io, wt, index, changes.items, &desired, rules);
+    const outcome_removed = try removeGone(io, wt, index, changes, &desired, rules);
     var write_rules = rules;
     write_rules.attrs = &write_attrs;
     var stats: std.StringHashMapUnmanaged(fs.Stat) = .empty;
@@ -507,7 +496,7 @@ fn carry(
         .rules = write_rules,
     }, .{ .paths = writes.items, .desired = &desired }, &stats);
 
-    try updateIndex(arena, index, .{ .changes = changes.items, .desired = &desired, .conflicted = &conflicted, .stats = &stats, .skipped = &skipped });
+    try updateIndex(arena, index, .{ .changes = changes, .desired = &desired, .conflicted = &conflicted, .stats = &stats, .skipped = &changed.skipped });
 
     const conflicts = try arena.alloc(Conflict, conflicted.count());
     for (conflicted.keys(), conflicted.values(), conflicts) |path, c, *out| {
@@ -539,6 +528,31 @@ fn carry(
         .renames_clean = merged.renames_clean,
     };
 }
+
+/// The paths a merge changes, and which of them the working tree takes.
+const Changed = struct {
+    /// All of them, sorted.
+    paths: [][]const u8,
+    /// Those the working tree takes, with what the merged tree has there.
+    updates: Desired,
+    /// Those new to the index that the sparse patterns leave out of the
+    /// working tree. A conflict is brought in, because someone has to
+    /// resolve it.
+    skipped: std.StringHashMapUnmanaged(void),
+
+    fn of(arena: Allocator, index: *const Index, desired: *const Desired, conflicted: *const std.array_hash_map.String(ort.Conflicted), left_out: *const LeftOut) Allocator.Error!Changed {
+        var updates: Desired = .empty;
+        var skipped: std.StringHashMapUnmanaged(void) = .empty;
+        for (desired.keys(), desired.values()) |path, want| {
+            if (want != null and index.find(path) == null and !conflicted.contains(path) and left_out.names(path)) {
+                try skipped.put(arena, path, {});
+            } else try updates.put(arena, path, want);
+        }
+        const paths = try arena.dupe([]const u8, desired.keys());
+        order.bytes([]const u8, paths);
+        return .{ .paths = paths, .updates = updates, .skipped = skipped };
+    }
+};
 
 /// Each path the merge changes, with what the merged tree has there:
 /// `null` where it has nothing.
