@@ -4,10 +4,12 @@
 
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
+const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const remove_mod = @import("remove.zig");
 const fs = @import("../fs/fs.zig");
+const filter = @import("../checkout/filter.zig");
 const builtin = @import("builtin");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
@@ -90,7 +92,8 @@ pub fn isGitDir(path: []const u8) bool {
 }
 
 /// Run `git rm` in `theirs` and `remove` in `ours`, and compare what each
-/// refused and left.
+/// refused and left. A case that may run programs goes through the filters
+/// the configuration names.
 fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !void {
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(gpa);
@@ -101,8 +104,12 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
     defer ran.deinit(gpa);
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
+    var drivers: ?filter.Drivers = if (case.options.programs != null) try native.loadFilters(io, .{}) else null;
+    defer if (drivers) |*d| d.deinit(io);
+    var options = case.options;
+    if (drivers) |*d| options.filters = d;
     const refused = blk: {
-        var outcome = remove_mod.remove(gpa, io, &native, case.options) catch |err| switch (err) {
+        var outcome = remove_mod.remove(gpa, io, &native, options) catch |err| switch (err) {
             error.PathspecUnmatched, error.NotRecursive, error.GitmodulesNotStaged, error.SymlinkInPath => break :blk true,
             else => |e| return e,
         };
@@ -434,6 +441,37 @@ test "rm refuses a submodule behind a symbolic link, as git's does" {
     }
     try compare(&theirs, &ours, 0, .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true, .filters = null, .programs = null } });
     try ours.dir.access(io, "elsewhere/s", .{});
+}
+
+/// `submodules(.none)` with an optional filter on `.gitmodules` that stores
+/// it in capitals.
+pub fn filteredGitmodules() !testgit.Repo {
+    var repo = try submodules(.none);
+    errdefer repo.deinit();
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    try repo.setConfig(io, "filter.up.clean", clean);
+    try repo.setConfig(io, "filter.up.smudge", smudge);
+    try repo.writeFile(io, ".gitattributes", ".gitmodules filter=up\n");
+    try repo.exec(io, &.{ "add", ".gitattributes" });
+    try repo.exec(io, &.{ "add", "--renormalize", ".gitmodules" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+    const stored = try repo.run(io, &.{ "show", ":.gitmodules" });
+    defer gpa.free(stored);
+    try std.testing.expect(std.mem.startsWith(u8, stored, "[SUBMODULE"));
+    return repo;
+}
+
+test "rm stages .gitmodules through its filter, as git's does" {
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    var theirs = try filteredGitmodules();
+    defer theirs.deinit();
+    var ours = try filteredGitmodules();
+    defer ours.deinit();
+    try compare(&theirs, &ours, 0, .{ .args = &.{"other"}, .options = .{ .pathspecs = &.{"other"}, .filters = null, .programs = .{ .environ = &environ } } });
 }
 
 test "rm stages .gitmodules under the attributes it has, and refuses one with a change not staged, as git's does" {

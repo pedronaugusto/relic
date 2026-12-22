@@ -18,6 +18,7 @@ Filters and the permission to run them are asked for where files are read or wri
 - `commit.rebase.requireCleanWorkTree` is `commit.rebase.requireClean`, and takes `commit.rebase.CleanOptions`. Migration: `requireClean(gpa, io, repo, .{ .blocked = blocked, .filters = &drivers, .programs = programs })`.
 - `patch.apply.Options.rules` is `patch.apply.Options.filters`, and `patch.apply.Options.unsafe_paths` is gone: a path outside the working tree is refused either way. A file with a required filter and no driver is `error.UnsupportedAttribute`. Migration: pass the drivers, and drop `rules` and `unsafe_paths`.
 - `rev_walk.describe` with `dirty` or `broken` refuses a file with a required filter it has no driver for. Migration: pass `Options.filters` and `Options.programs`.
+- `submodule.gitmodulesStaged` takes `submodule.GitmodulesStagedOptions`: the filters `.gitmodules` is read through and the permission to run them. Migration: `gitmodulesStaged(gpa, io, repo, &index, .{ .filters = &drivers, .programs = programs })`, or `null` for both.
 
 Other declarations:
 
@@ -123,6 +124,7 @@ Each of these now does what git does, unless it says otherwise.
 
 - What gives way to a checkout, merge or fast-forward is decided in one place: ignored files do, untracked ones do not, a tracked file under a link is a local change, and empty directories go with the one they are in. A submodule's directory takes a file's place.
 - A file only touched, whose filter or line endings made it look changed, no longer stops a checkout, a reset, an abort, a stash or `worktree.remove`; files are compared under the working tree's attributes.
+- `worktree.move` and `worktree.remove` of a submodule compare and stage `.gitmodules` through its filter, so one only touched does not stop them and the filtered bytes are stored.
 - A forced checkout ends a conflict. Executable files get their bit whatever `core.fileMode` says. A file a filter delayed is refused where a link took its directory.
 - `worktree.addAll` with a `prefix` reads the attributes and ignore files above it, and stages a submodule as its commit; a `prefix` past a link or in a submodule is `error.UnsafePath`. An added file replaces a file or directory of the index in its way. A conflicted submodule is staged as its commit, or is `error.NoCommitCheckedOut` (`addResolved` too). One that fails leaves the index as it was.
 - `worktree.status` reports a conflicted path once, takes a zero length as unknown and not as unchanged, and hears a file system monitor's names in any case under `core.ignoreCase`. It, `worktree.list` and `addAll` leave an ignored directory's untracked files ignored; it and `addAll` leave an assume-unchanged path as it is; `list` gives a conflicted path once, as tracked.

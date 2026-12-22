@@ -46,8 +46,9 @@ pub const Options = struct {
     /// the ones below.
     submodules: submodule.StatusProbe.ProbeOptions = .{ .programs = null },
     /// The filter drivers and relic's own LFS a file whose stat changed is
-    /// compared through, as `Repository.loadFilters` gives them. `null`
-    /// passes every driver over and refuses a required one.
+    /// compared through, and `.gitmodules` staged through, as
+    /// `Repository.loadFilters` gives them. `null` passes every driver over
+    /// and refuses a required one.
     filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
     programs: ?program.Programs,
@@ -160,7 +161,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     rules.attrs = &attrs;
     rules.required_filters = try repo.requiredFilters(arena);
     for (picked.items) |p| if (p.gitlink) {
-        if (!try submodule.gitmodulesStaged(gpa, io, repo, index)) return error.GitmodulesNotStaged;
+        if (!try submodule.gitmodulesStaged(gpa, io, repo, index, .{ .filters = options.filters, .programs = options.programs })) return error.GitmodulesNotStaged;
         break;
     };
 
@@ -177,7 +178,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
 
     if (!options.cached) if (wt) |work| {
         // `stage_updated_gitmodules`.
-        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null, .prefix = ".gitmodules", .stage_deletions = false });
+        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.programs, .prefix = ".gitmodules", .stage_deletions = false });
     };
     try locked.commit(io);
     return outcome;

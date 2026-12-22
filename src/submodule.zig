@@ -43,6 +43,7 @@ pub const WalkOptions = @import("submodule/submodule.zig").WalkOptions;
 pub const Walk = @import("submodule/submodule.zig").Walk;
 pub const WalkFrame = @import("submodule/submodule.zig").WalkFrame;
 pub const walk = @import("submodule/submodule.zig").walk;
+pub const GitmodulesStagedOptions = @import("submodule/submodule.zig").GitmodulesStagedOptions;
 pub const gitmodulesStaged = @import("submodule/submodule.zig").gitmodulesStaged;
 pub const removeFromGitmodules = @import("submodule/submodule.zig").removeFromGitmodules;
 pub const PathMove = @import("submodule/submodule.zig").PathMove;

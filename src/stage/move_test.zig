@@ -8,6 +8,9 @@ const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
+const fs = @import("../fs/fs.zig");
+const filter = @import("../checkout/filter.zig");
+const submodule = @import("../submodule/submodule.zig");
 const move_mod = @import("move.zig");
 const remove_test = @import("remove_test.zig");
 const io = std.testing.io;
@@ -30,6 +33,9 @@ fn fixture() !testgit.Repo {
 
 const Case = struct { args: []const []const u8, options: move_mod.Options };
 
+/// Run `git mv` in `theirs` and `move` in `ours`, and compare what each
+/// refused and left. A case that may run programs goes through the filters
+/// the configuration names.
 fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !void {
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(gpa);
@@ -40,8 +46,12 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
     defer ran.deinit(gpa);
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
+    var drivers: ?filter.Drivers = if (case.options.programs != null) try native.loadFilters(io, .{}) else null;
+    defer if (drivers) |*d| d.deinit(io);
+    var options = case.options;
+    if (drivers) |*d| options.filters = d;
     const refused = blk: {
-        var outcome = move_mod.move(gpa, io, &native, case.options) catch |err| switch (err) {
+        var outcome = move_mod.move(gpa, io, &native, options) catch |err| switch (err) {
             error.DirectoryIntoItself => break :blk true,
             else => |e| return e,
         };
@@ -155,6 +165,48 @@ test "mv takes a submodule's .gitmodules path and .git file along as git's does"
     var ran = try theirs.capture(io, &.{ "mv", "other", "elsewhere" });
     defer ran.deinit(gpa);
     try std.testing.expect(ran.code != 0);
+}
+
+test "mv stages .gitmodules through its filter, as git's does" {
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    var theirs = try remove_test.filteredGitmodules();
+    defer theirs.deinit();
+    var ours = try remove_test.filteredGitmodules();
+    defer ours.deinit();
+    try compare(&theirs, &ours, 0, .{ .args = &.{ "other", "elsewhere" }, .options = .{ .sources = &.{"other"}, .destination = "elsewhere", .filters = null, .programs = .{ .environ = &environ } } });
+}
+
+test "a .gitmodules only touched is staged as its filter reads it, and one edited is not, as git mv finds" {
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    for ([_]bool{ false, true }) |edited| {
+        var repo = try remove_test.filteredGitmodules();
+        defer repo.deinit();
+        if (edited) {
+            const text = try repo.readFile(io, ".gitmodules");
+            defer gpa.free(text);
+            // The same size: git takes another for a change, and asks no filter.
+            const other = try std.mem.replaceOwned(u8, gpa, text, "./sub", "./suc");
+            defer gpa.free(other);
+            try std.testing.expect(!std.mem.eql(u8, text, other));
+            try repo.writeFile(io, ".gitmodules", other);
+        }
+        // Newer than the index: only the content says what it holds.
+        try fs.setTimestamps(io, repo.dir, ".gitmodules", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 2_000_000_000 * std.time.ns_per_s } } });
+        repo.report_failures = false;
+        var ran = try repo.capture(io, &.{ "mv", "-n", "other", "elsewhere" });
+        defer ran.deinit(gpa);
+        try expect.equal(edited, ran.code != 0);
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        var drivers = try native.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        var index = try native.openIndex(io);
+        defer index.deinit();
+        const staged = try submodule.gitmodulesStaged(gpa, io, &native, &index, .{ .filters = &drivers, .programs = .{ .environ = &environ } });
+        try expect.equal(ran.code == 0, staged);
+    }
 }
 
 /// `remove_test`'s two submodules, a tracked directory `deps`, and with

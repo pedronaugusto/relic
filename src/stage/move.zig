@@ -42,9 +42,10 @@ pub const Options = struct {
     /// `--sparse`: entries outside the sparse-checkout cone may move too.
     sparse: bool = false,
     /// The filter drivers and relic's own LFS a file that comes into the
-    /// cone is written through, and one whose stat changed is compared
-    /// through, as `Repository.loadFilters` gives them. `null` passes every
-    /// driver over and refuses to write through a required one.
+    /// cone is written through, one whose stat changed is compared through,
+    /// and `.gitmodules` is staged through, as `Repository.loadFilters`
+    /// gives them. `null` passes every driver over and refuses a required
+    /// one.
     filters: ?*const filter.Drivers,
     /// The permission to run the filters' programs.
     programs: ?program.Programs,
@@ -430,7 +431,7 @@ const Mover = struct {
         if (m.index.find(src)) |entry| {
             if (entry.mode != .gitlink) return error.DirectoryNotSubmodule;
             if (try m.directoryRefused(m.items.items[i])) |reason| return .{ .bad = reason };
-            if (!try submodule.gitmodulesStaged(m.gpa, m.io, m.repo, m.index)) return error.GitmodulesNotStaged;
+            if (!try submodule.gitmodulesStaged(m.gpa, m.io, m.repo, m.index, .{ .filters = m.options.filters, .programs = m.options.programs })) return error.GitmodulesNotStaged;
             m.items.items[i].gitfile = if (try submodule.gitDirOf(m.arena, m.io, m.repo, src)) |path| .{ .path = path } else .with_git_dir;
             try m.src_for_dst.put(m.arena, dst, {});
             return .keep;
@@ -519,7 +520,7 @@ const Mover = struct {
             .writes = m.coming.items,
         }, .{ .rules = rules, .programs = m.options.programs });
         // `stage_updated_gitmodules`, before anything is removed.
-        if (gitmodules_modified) _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = null, .prefix = ".gitmodules", .stage_deletions = false });
+        if (gitmodules_modified) _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.programs, .prefix = ".gitmodules", .stage_deletions = false });
 
         // `remove_empty_src_dirs`: a directory everything moved out of goes,
         // but for what no entry has, which git takes with it.

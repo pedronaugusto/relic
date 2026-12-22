@@ -1641,20 +1641,31 @@ fn relocate(
 // What git rm and git mv do to a submodule
 //=========================================================================
 
-/// Whether `.gitmodules` in the working tree holds what the index does, so
-/// an edit to it can be staged without taking other changes along: git's
-/// `is_staging_gitmodules_ok`. No file, or no entry for one, is fine.
-pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const Index) Self.Error!bool {
+/// What `gitmodulesStaged` reads the file through.
+pub const GitmodulesStagedOptions = struct {
+    /// The filter drivers and relic's own LFS, as `Repository.loadFilters`
+    /// gives them. `null` passes every driver over and refuses a required
+    /// one.
+    filters: ?*const filter.Drivers,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs,
+};
+
+/// Whether `.gitmodules` in the working tree, read through its filters,
+/// holds what the index does, so an edit to it can be staged without taking
+/// other changes along: git's `is_staging_gitmodules_ok`. No file, or no
+/// entry for one, is fine.
+pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const Index, options: GitmodulesStagedOptions) Self.Error!bool {
     const wt = repo.workDirectory() orelse return true;
     const entry = index.find(".gitmodules") orelse return true;
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(options.filters);
     rules.attrs = &attrs;
     rules.required_filters = required;
-    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = null }, rules);
+    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.programs }, rules);
 }
 
 /// Take the `submodule.<name>` section whose path is `path` out of
