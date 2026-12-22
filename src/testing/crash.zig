@@ -329,6 +329,13 @@ pub const Case = struct {
         repo.deinit(io);
     }
 
+    /// What `check` compares a state with besides the storage: nothing. It
+    /// takes a ref at its old value or its new one wherever the run stopped,
+    /// so a state is judged once.
+    pub fn promised(_: *const Case) u64 {
+        return 0;
+    }
+
     fn moveRef(c: *Case, io: Io, repo: *repo_mod.Repository, name: []const u8, new: refs.Ref) !void {
         _ = c;
         var tx = repo.beginRefs();

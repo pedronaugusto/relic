@@ -66,6 +66,7 @@ Other declarations:
 - `fast.importer.import` writes one pack up to a `checkpoint` or the end, where it closed one for every 64 MiB.
 - A write to an index that has no cache tree no longer adds an empty one, and a checkout and `worktree.resetIndex` keep the cache tree of directories they did not change.
 - uplink 0.12.2 (from 0.11.3) and cloak 0.25.3 (from 0.25.1). A push over TLS on a connection the server closed as idle goes again on a new one, and its pack is sent once.
+- For development, shakedown 0.8.2.
 
 ### Fixed
 

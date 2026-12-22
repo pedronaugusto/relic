@@ -80,8 +80,8 @@
         },
 
         .shakedown = .{
-            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.8.1#cb845fd9aac60d062dda8678d95c7cb4a6992484",
-            .hash = "shakedown-0.8.1-BR8U41mwHQC6oV4qjnBXnYkB3JY0hXaB0hKNI6G2yL6C",
+            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.8.2#7a7dce0fff25659118aab308eac96af5e6c8bed0",
+            .hash = "shakedown-0.8.2-BR8U48PmHwArA_nlizF01C7IfnVBIKbNUwxHpecE73B-",
         },
         .git_lfs_riscv64 = .{
             .url = "https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-linux-riscv64-v3.8.0.tar.gz",
