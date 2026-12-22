@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-22
+
 ### Breaking
 
 Filters and the permission to run them are asked for where files are read or written:
@@ -2311,7 +2313,9 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/pedronaugusto/relic/compare/v0.30.1...v0.31.0
+[0.30.1]: https://github.com/pedronaugusto/relic/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/pedronaugusto/relic/compare/v0.29.3...v0.30.0
 [0.29.3]: https://github.com/pedronaugusto/relic/compare/v0.29.2...v0.29.3
 [0.29.2]: https://github.com/pedronaugusto/relic/compare/v0.7.0...v0.29.2
