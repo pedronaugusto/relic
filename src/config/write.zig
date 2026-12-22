@@ -230,10 +230,15 @@ test "a configuration file that is a symbolic link stays one, and the file it na
 
     var git_dir = try git.gitDir(io);
     defer git_dir.close(io);
+    // Windows spells a link's target with its own separator.
+    var config_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const config_link = config_buffer[0..try git_dir.readLink(io, "config", &config_buffer)];
+    var through_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const through_link = through_buffer[0..try git.dir.readLink(io, "through", &through_buffer)];
     _ = try editFile(gpa, io, git_dir, "config", .local, .{}, &.{.{ .set = .{ .name = "probe.ours", .value = "relic" } }});
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("../through", buffer[0..try git_dir.readLink(io, "config", &buffer)]);
-    try std.testing.expectEqualStrings("shared/config", buffer[0..try git.dir.readLink(io, "through", &buffer)]);
+    try std.testing.expectEqualStrings(config_link, buffer[0..try git_dir.readLink(io, "config", &buffer)]);
+    try std.testing.expectEqualStrings(through_link, buffer[0..try git.dir.readLink(io, "through", &buffer)]);
     const written = try git.readFile(io, "shared/config");
     defer gpa.free(written);
     const expected = try gpa.print("{s}[probe]\n\ttheirs = git\n\tours = relic\n", .{text});

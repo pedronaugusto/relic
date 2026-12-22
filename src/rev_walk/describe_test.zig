@@ -118,6 +118,9 @@ test "describe --broken marks a submodule whose .git names no repository, and --
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
     for ([_][]const u8{ "gitdir: ../nowhere\n", "junk\n", "" }) |text| {
+        // git for Windows hides the `.git` it makes, and Windows writes over
+        // no hidden file.
+        try f.super.dir.deleteFile(io, "sub/.git");
         try f.super.writeFile(io, "sub/.git", text);
         try expectAgrees(gpa, io, &f);
         const broken = try plain(gpa, io, f.super.dir, .{ .broken = "-broken", .filters = null, .programs = null });

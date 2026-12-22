@@ -108,6 +108,13 @@ pub const Url = struct {
         if (builtin.target.os.tag == .windows and win32.dosDrivePrefixLen(rest) != 0) {
             return .{ .scheme = .file, .path = rest, .raw = text };
         }
+        // `file:///C:/repo` and `file:///C:\repo` name the drive's path too.
+        // git hands `/C:/repo` to upload-pack through `sh`, and the MSYS
+        // runtime takes the slash off a letter's drive on the way
+        // (`ESCAPE_WINDOWS_PATH`).
+        if (builtin.target.os.tag == .windows and slashedDrive(rest)) {
+            return .{ .scheme = .file, .path = rest[1..], .raw = text };
+        }
         // git for Windows keeps an authority as a UNC path, `//` and all,
         // once a separator of either kind follows it anywhere, brackets or
         // none: `parse_connect_url` by `offset_1st_component`.
@@ -118,6 +125,10 @@ pub const Url = struct {
         // On Unix only the path after the authority is used.
         const slash = std.mem.findScalarPos(u8, rest, bracketEnd(rest), '/') orelse return error.MalformedUrl;
         return .{ .scheme = .file, .path = rest[slash..], .raw = text };
+    }
+
+    fn slashedDrive(path: []const u8) bool {
+        return path.len >= 3 and path[0] == '/' and std.ascii.isAlphabetic(path[1]) and path[2] == ':';
     }
 
     /// `ssh://` and `git://`: the address ends at the first `/` after a
@@ -553,6 +564,9 @@ test "each shape of URL is read as git reads it" {
         const url = try Url.parse("file://C:\\srv/repo.git");
         try expect.equal(Scheme.file, url.scheme);
         try testing.expectEqualStrings("C:\\srv/repo.git", url.path);
+        try testing.expectEqualStrings("C:/srv/repo.git", (try Url.parse("file:///C:/srv/repo.git")).path);
+        try testing.expectEqualStrings("C:\\srv\\repo.git", (try Url.parse("file:///C:\\srv\\repo.git")).path);
+        try testing.expectEqualStrings("/srv/C:/repo.git", (try Url.parse("file:///srv/C:/repo.git")).path);
     }
 }
 
@@ -757,7 +771,6 @@ test "file URL authorities follow git on this platform" {
     if (builtin.target.os.tag == .windows) {
         const parsed = try Url.parse("file://server/share/repo.git");
         try testing.expectEqualStrings("//server/share/repo.git", parsed.path);
-        return;
     }
     const testgit = @import("../testing/git.zig");
     const io = testing.io;
@@ -766,6 +779,21 @@ test "file URL authorities follow git on this platform" {
     defer fixture.deinit();
     const path = try fixture.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(path);
+    if (builtin.target.os.tag == .windows) {
+        // The drive after a third slash, with either separator: git opens
+        // the repository, and the path relic reads opens it too.
+        for ([_]u8{ '\\', '/' }) |separator| {
+            std.mem.replaceScalar(u8, path, if (separator == '/') '\\' else '/', separator);
+            const text = try gpa.print("file:///{s}", .{path});
+            defer gpa.free(text);
+            try fixture.exec(io, &.{ "ls-remote", text });
+            const parsed = try Url.parse(text);
+            try testing.expectEqualStrings(path, parsed.path);
+            var dir = try std.Io.Dir.cwd().openDir(io, parsed.path, .{});
+            dir.close(io);
+        }
+        return;
+    }
     // connect.c uses only the slash onwards on Unix; this authority is
     // neither resolved nor opened. Windows retains it as a UNC path.
     const text = try gpa.print("file://elsewhere{s}", .{path});

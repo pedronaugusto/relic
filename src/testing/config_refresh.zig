@@ -8,6 +8,7 @@
 //! reads what git reads.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("expect.zig");
 const Io = std.Io;
 
@@ -254,6 +255,8 @@ test "an includeIf's gitdir: names a repository by the link it was reached throu
     };
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
+    // The pattern is `/`-separated, and the path given is matched as given.
+    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, home, '\\', '/');
     try tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[includeIf \"gitdir:~/link/\"]\n\tpath = work\n" ++
         "[includeIf \"gitdir/i:LINK/\"]\n\tpath = icase\n" ++
         "[includeIf \"gitdir:./link/proj/.git\"]\n\tpath = beside\n" ++

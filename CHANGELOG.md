@@ -185,6 +185,7 @@ Each of these now does what git does, unless it says otherwise.
 - A fetch asks again for an object whose history is not all here. After one cut short, the next set refs over the missing part and reported success.
 - An atomic fetch that is refused prunes nothing. A fetch does not write a checked-out branch with no commit, nor follow a tag whose name no ref may have. `skipping` negotiation walks any length.
 - A fetch from a URL follows `fetch.prune`, `fetch.pruneTags` and what `remote.<url>` sets. The first `uploadpack` or `receivepack` value is run, `pushInsteadOf` replaces the other URLs, a `remote` whose name begins with `/` is passed over, and `remote.<name>.proxyAuthMethod` is read.
+- On Windows, `file:///C:/repo` and `file:///C:\repo` open the repository on that drive, as git does; they were `error.NotARepository`.
 - A pull onto an unborn branch the refspec writes fills the working tree.
 - A clone takes a `HEAD` that names no branch as detached and an unborn one as the default branch, takes a branch named `HEAD`, writes no refspec when it finds nothing, leaves an empty directory when it fails, and under `dissociate` reads only its own objects.
 - A push whose tracking ref cannot follow is done (`tracking_failed`), where it was an error. A pattern leaves out symbolic refs that lead nowhere, and the pre-push hook is not shown a ref refused under `force_if_includes`. Something the other side has that is here without its past stops nothing.

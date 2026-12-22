@@ -12,6 +12,7 @@
 //! connection, and relic only parses.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -216,7 +217,11 @@ fn expectSplitAsGit(gpa: Allocator, io: Io, fixture: *testgit.Repo, text: []cons
         try testing.expectEqualStrings(text[close..], path);
         return;
     }
-    try testing.expectEqualStrings(path, url.path);
+    // `--diag-url` prints the path before `sh` starts upload-pack, which on
+    // Windows is where `/C:/repo` loses its slash.
+    const drive = builtin.target.os.tag == .windows and url.scheme == .file and
+        path.len >= 3 and path[0] == '/' and std.ascii.isAlphabetic(path[1]) and path[2] == ':';
+    try testing.expectEqualStrings(if (drive) path[1..] else path, url.path);
 }
 
 fn diagField(diag: []const u8, name: []const u8) ?[]const u8 {
