@@ -1163,7 +1163,14 @@ const rename_retry = aegis.units.Duration(.millisecond, i64).literal("2s");
 /// Rename over the name `new_name`, as git renames: with no sync, and on
 /// Windows retried while a scanner or indexer holds either name.
 pub fn rename(io: Io, dir: Io.Dir, old_name: []const u8, new_name: []const u8) Io.Dir.RenameError!void {
-    return airlock.renameUnsynced(io, dir, old_name, dir, new_name, rename_retry.toIoDuration());
+    return renameInto(io, dir, old_name, dir, new_name);
+}
+
+/// `rename`, to a name in another directory. std's rename opens the file for
+/// writing, which Windows refuses for a read-only one, as git's objects are;
+/// this asks only to move it.
+pub fn renameInto(io: Io, from: Io.Dir, old_name: []const u8, to: Io.Dir, new_name: []const u8) Io.Dir.RenameError!void {
+    return airlock.renameUnsynced(io, from, old_name, to, new_name, rename_retry.toIoDuration());
 }
 
 /// Take off `sub_path`'s read-only attribute, when it has one, as git for

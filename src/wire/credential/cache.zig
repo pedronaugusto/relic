@@ -211,10 +211,12 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
                 error.ReadFailed => switch (answered.settle(error.ReadFailed)) {
                     error.Canceled => return error.Canceled,
                     // The daemon closing on its side ends the answer: git's
-                    // `connection_closed`.
-                    error.ReadFailed => if (answered.failure()) |cause| {
-                        if (cause == error.ConnectionResetByPeer) break;
-                        return error.CacheConversationFailed;
+                    // `connection_closed`. FreeBSD calls the socket
+                    // unconnected where the daemon ended before it accepted
+                    // this client; git there takes that for a failure.
+                    error.ReadFailed => if (answered.failure()) |cause| switch (cause) {
+                        error.ConnectionResetByPeer, error.SocketUnconnected => break,
+                        else => return error.CacheConversationFailed,
                     } else return error.CacheConversationFailed,
                 },
                 // The writer fails only for want of memory.
@@ -228,6 +230,35 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
 
 const shakedown = @import("shakedown");
 const testing_io = @import("../../testing/io.zig");
+const expect = @import("../../testing/expect.zig");
+
+test "a daemon gone before it answered is no answer, whether the read is reset or finds the socket unconnected" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const socket = try Io.Dir.path.join(gpa, &.{ base, "sock" });
+    defer gpa.free(socket);
+    // It never accepts: its backlog takes the client and the request.
+    const address = try Io.net.UnixAddress.init(socket);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.SocketUnconnected, error.NetworkDown }) |failure| {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_read, .n = 1 } }, .fault = .{ .fail = failure }, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        const answered = request(gpa, faults.io(), socket, .{ .action = .get, .input = "protocol=https\nhost=example.com\n" });
+        if (failure == error.NetworkDown) {
+            try expect.failure(error.CacheConversationFailed, answered);
+            continue;
+        }
+        var answer = (try answered).?;
+        defer answer.deinit(gpa);
+        try std.testing.expectEqualStrings("", answer.expose());
+    }
+}
 
 test "a cancel that lands in finding the default socket is returned, not taken for no directory" {
     const gpa = std.testing.allocator;

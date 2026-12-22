@@ -118,37 +118,52 @@ pub fn split(gpa: Allocator, mbox: []const u8, options: SplitOptions) Self.Error
     errdefer arena.deinit();
     const a = arena.allocator();
     var messages: std.ArrayList([]const u8) = .empty;
-    var at: usize = 0;
-    // leading whitespace before the first message
-    while (at < mbox.len and ctype.isSpace(mbox[at])) at += 1;
-    if (at >= mbox.len) return .{ .arena = arena, .messages = &.{} };
-    var line = nextWholeLine(mbox, &at).?;
-    var done = false;
-    while (!done) {
-        const is_bare = !isFromLine(line);
-        if (is_bare and !options.allow_bare) return error.CorruptMailbox;
-        var out: std.ArrayList(u8) = .empty;
-        while (true) {
-            var piece = line;
-            var crlf_fixed = false;
-            if (!options.keep_cr and piece.len > 1 and piece[piece.len - 1] == '\n' and piece[piece.len - 2] == '\r') crlf_fixed = true;
-            var start: usize = 0;
-            if (options.mboxrd and isGtFrom(piece)) start = 1;
-            if (crlf_fixed) {
-                try out.appendSlice(a, piece[start .. piece.len - 2]);
-                try out.append(a, '\n');
-            } else try out.appendSlice(a, piece[start..]);
-            piece = undefined;
-            line = nextWholeLine(mbox, &at) orelse {
-                done = true;
-                break;
-            };
-            if (!is_bare and isFromLine(line)) break;
-        }
-        try messages.append(a, out.items);
-    }
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var cutter: Cutter = .init(mbox, options);
+    while (try cutter.next(gpa, &text)) |message| try messages.append(a, try a.dupe(u8, message));
     return .{ .arena = arena, .messages = messages.items };
 }
+
+/// `split`, one message at a time: a mailbox is cut in one mail's memory.
+/// It borrows `mbox`, which must outlive it, and owns nothing.
+pub const Cutter = struct {
+    mbox: []const u8,
+    at: usize = 0,
+    options: SplitOptions,
+    /// The first line of the message to come; `null` once there is none.
+    line: ?[]const u8,
+
+    pub fn init(mbox: []const u8, options: SplitOptions) Cutter {
+        var c: Cutter = .{ .mbox = mbox, .options = options, .line = null };
+        // leading whitespace before the first message
+        while (c.at < mbox.len and ctype.isSpace(mbox[c.at])) c.at += 1;
+        c.line = nextWholeLine(mbox, &c.at);
+        return c;
+    }
+
+    /// The next message, or `null` after the last. Its bytes are `text`'s,
+    /// in place of what `text` held: they are good until the next call with
+    /// that `text`, or until the caller changes or frees it. The caller owns
+    /// `text` and frees it with the same `gpa`.
+    pub fn next(c: *Cutter, gpa: Allocator, text: *std.ArrayList(u8)) Self.Error!?[]const u8 {
+        var line = c.line orelse return null;
+        const is_bare = !isFromLine(line);
+        if (is_bare and !c.options.allow_bare) return error.CorruptMailbox;
+        text.clearRetainingCapacity();
+        while (true) {
+            const start: usize = if (c.options.mboxrd and isGtFrom(line)) 1 else 0;
+            if (!c.options.keep_cr and std.mem.endsWith(u8, line, "\r\n")) {
+                try text.appendSlice(gpa, line[start .. line.len - 2]);
+                try text.append(gpa, '\n');
+            } else try text.appendSlice(gpa, line[start..]);
+            c.line = nextWholeLine(c.mbox, &c.at);
+            line = c.line orelse break;
+            if (!is_bare and isFromLine(line)) break;
+        }
+        return text.items;
+    }
+};
 
 fn nextWholeLine(text: []const u8, at: *usize) ?[]const u8 {
     if (at.* >= text.len) return null;
@@ -1015,6 +1030,23 @@ test "a mailbox is cut at its From lines, with CR LF made LF" {
     try std.testing.expectEqualStrings("From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n", box.messages[0]);
     try std.testing.expect(isFromLine("From e6807f3efca28b30decfecb1732a56c7db1137ee Mon Sep 17 00:00:00 2001\n"));
     try std.testing.expect(!isFromLine("From here is not a separator\n"));
+}
+
+test "a mailbox is cut one message at a time, each in the place of the one before it" {
+    const gpa = std.testing.allocator;
+    const from = "From 0123456789012345678901234567890123456789 Mon Sep 17 00:00:00 2001\n";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var cutter: Cutter = .init("\n" ++ from ++ "a longer first\r\n>From here\r\n" ++ from ++ "two", .{ .mboxrd = true });
+    try std.testing.expectEqualStrings(from ++ "a longer first\nFrom here\n", (try cutter.next(gpa, &text)).?);
+    try std.testing.expectEqualStrings(from ++ "two", (try cutter.next(gpa, &text)).?);
+    try std.testing.expect(try cutter.next(gpa, &text) == null);
+    try std.testing.expect(try cutter.next(gpa, &text) == null);
+
+    var empty: Cutter = .init(" \n\n", .{});
+    try std.testing.expect(try empty.next(gpa, &text) == null);
+    var bare: Cutter = .init("no From line\n", .{ .allow_bare = false });
+    try std.testing.expectError(error.CorruptMailbox, bare.next(gpa, &text));
 }
 
 test "a message comes apart into author, subject, date, message and patch" {

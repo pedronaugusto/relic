@@ -4,6 +4,7 @@
 //! generations ordering the walk.
 
 const std = @import("std");
+const shakedown = @import("shakedown");
 const expect = @import("expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -176,7 +177,11 @@ test "last_modified's result holds its paths, however many commits were walked f
         gpa.free(try testremote.gitInput(gpa, io, repo.dir, &.{ "fast-import", "--quiet", "--done" }, stream.items));
         var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer opened.deinit(io);
-        var result = try last_modified.lastModified(gpa, io, &opened, .{}, .{});
+        // Whether a node of the arena grows in place follows from what lies
+        // beside it. Where none does, what the arena keeps follows from what
+        // was asked of it.
+        var no_resize = shakedown.alloc.NoResize.init(gpa);
+        var result = try last_modified.lastModified(no_resize.allocator(), io, &opened, .{}, .{});
         defer result.deinit();
         try expect.equal(@as(usize, 2), result.entries.len);
         bytes.* = result.arena.promote(gpa).queryCapacity();

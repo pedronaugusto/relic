@@ -2136,7 +2136,8 @@ fn restore(st: *State, wt: Io.Dir, aside: Aside) Error!void {
         if (found.kind != .directory or !try fs.removeEmptyTree(st.io, wt, old)) return error.PathAlreadyExists;
     }
     Io.Dir.renamePreserve(wt, kept, wt, old, st.io) catch |err| switch (err) {
-        error.OperationUnsupported => try fs.rename(st.io, wt, kept, old),
+        // Windows denies std a read-only file; the name was free above.
+        error.OperationUnsupported, error.AccessDenied => try fs.rename(st.io, wt, kept, old),
         else => |e| return e,
     };
 }

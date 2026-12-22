@@ -468,6 +468,23 @@ const Pair = struct {
     }
 };
 
+test "what a pre-receive hook writes into the quarantine is kept with the push, as git keeps it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, true, &.{});
+    defer p.deinit();
+    // git's own object, read-only as git leaves one.
+    for ([_][]const u8{ p.theirs, p.ours }) |target| {
+        var dir = try Io.Dir.cwd().openDir(io, target, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "hooks/pre-receive", .data = "#!/bin/sh\ncat >/dev/null\necho kept | git hash-object -w --stdin >>hook.log\n" });
+    }
+    const listed = try p.source.runInput(io, &.{ "hash-object", "--stdin" }, "kept\n");
+    defer gpa.free(listed);
+    try p.both(&.{"main:refs/heads/main"});
+    try p.gitBoth(&.{ "cat-file", "-e", std.mem.trimEnd(u8, listed, "\n") });
+}
+
 test "git pushes to relic's receive-pack as to its own: refs, refusals, hooks and their quarantine" {
     const gpa = testing.allocator;
     const io = testing.io;

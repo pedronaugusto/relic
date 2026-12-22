@@ -183,10 +183,15 @@ test "a depth is one git's upload-pack takes, a positive int, in v2 and v0, rela
     defer gpa.free(bare);
     const tip = try revParse(gpa, io, bare, "main");
     defer gpa.free(tip);
-    const Case = struct { depth: []const u8, taken: bool };
+    // git reads a depth with `strtol` and cuts it to an `int`. Where a C
+    // `long` has 32 bits, as on Windows, one past an `int` stops at
+    // 2147483647 and is taken; with 64 bits the cut leaves these below zero.
+    // relic refuses them everywhere.
+    const past_int_taken = @bitSizeOf(c_long) == 32;
+    const Case = struct { depth: []const u8, taken: bool, git_takes: ?bool = null };
     for ([_]Case{
-        .{ .depth = "deepen 4294967295", .taken = false },
-        .{ .depth = "deepen 2147483648", .taken = false },
+        .{ .depth = "deepen 4294967295", .taken = false, .git_takes = past_int_taken },
+        .{ .depth = "deepen 2147483648", .taken = false, .git_takes = past_int_taken },
         .{ .depth = "deepen 0", .taken = false },
         .{ .depth = "deepen -1", .taken = false },
         .{ .depth = "deepen 2147483647", .taken = true },
@@ -201,13 +206,12 @@ test "a depth is one git's upload-pack takes, a positive int, in v2 and v0, rela
         const request: Request = .{ .remote_path = bare, .version = version, .text = text.written() };
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        if (case.taken) {
+        if (case.git_takes orelse case.taken) {
             gpa.free(try request.theirs(gpa, io));
+        } else try expect.failure(error.GitFailed, request.theirs(gpa, io));
+        if (case.taken) {
             try request.ours(gpa, io, &out.writer);
-        } else {
-            try expect.failure(error.GitFailed, request.theirs(gpa, io));
-            try expect.failure(error.ProtocolError, request.ours(gpa, io, &out.writer));
-        }
+        } else try expect.failure(error.ProtocolError, request.ours(gpa, io, &out.writer));
     };
 }
 

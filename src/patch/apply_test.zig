@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const apply_mod = @import("apply.zig");
+const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
 const suite = @import("../testing/helpers.zig");
@@ -74,7 +75,9 @@ fn snapshot(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     try out.appendSlice(gpa, "files:\n");
     for (names.items) |name| {
         const stat = r.dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => {
+            // A file where a directory of its path was: std's stat says
+            // NotDir on Linux and FileNotFound elsewhere.
+            error.FileNotFound, error.NotDir => {
                 try out.print(gpa, "{s} missing\n", .{name});
                 continue;
             },
@@ -1138,6 +1141,8 @@ test "a write that fails brings back every file the patch renamed or deleted, wi
     try r.writeFile(io, "one.txt", "base\none, uncommitted\n");
     try r.writeFile(io, "two.txt", "base\ntwo, uncommitted\n");
     try r.writeFile(io, "gone.txt", "gone, uncommitted\n");
+    const writable = (try fs.permissionsAt(io, r.dir, "one.txt")).?.permissions;
+    try fs.setFilePermissions(io, r.dir, "one.txt", fs.withReadOnly(writable, true));
     try r.setConfig(io, "filter.bad.required", "true");
     const patch = "diff --git a/b.txt b/moved/b.txt\nsimilarity index 100%\nrename from b.txt\nrename to moved/b.txt\n" ++
         "diff --git a/one.txt b/two.txt\nsimilarity index 100%\nrename from one.txt\nrename to two.txt\n" ++
@@ -1168,6 +1173,7 @@ test "a write that fails brings back every file the patch renamed or deleted, wi
             const after = try snapshot(gpa, io, &r);
             defer gpa.free(after);
             try std.testing.expectEqualStrings(before, after);
+            try std.testing.expect(fs.isReadOnly((try fs.permissionsAt(io, r.dir, "one.txt")).?.permissions));
             try expect.equal(@as(usize, 0), diagnostic.failures.items.len);
             continue;
         }

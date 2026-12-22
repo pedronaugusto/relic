@@ -19,6 +19,7 @@ const clone_mod = @import("../transport/clone.zig");
 const transport = @import("../transport/transport.zig");
 const fetch_mod = @import("../transport/fetch.zig");
 const repo_mod = @import("../repo/repo.zig");
+const fs = @import("../fs/fs.zig");
 const config_mod = @import("../config/config.zig");
 const testing_io = @import("io.zig");
 const testnet = @import("net.zig");
@@ -390,12 +391,14 @@ test "dumb HTTP: a fetch that ended before an object came asks for that object t
     const path = try std.mem.concat(s.arena(), u8, &.{ "objects/", blob[0..2], "/", blob[2..] });
     var served_dir = try Io.Dir.cwd().openDir(io, served, .{});
     defer served_dir.close(io);
-    try served_dir.rename(path, served_dir, "held-back", io);
+    // git's objects are read-only, and std opens what it renames for writing,
+    // which Windows refuses.
+    try fs.rename(io, served_dir, path, "held-back");
 
     var dir = try Io.Dir.cwd().openDir(io, made.ours, .{});
     defer dir.close(io);
     for ([_]bool{ false, true }) |whole| {
-        if (whole) try served_dir.rename("held-back", served_dir, path, io);
+        if (whole) try fs.rename(io, served_dir, "held-back", path);
         var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
         const fetched = fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });

@@ -133,7 +133,8 @@ pub const Heard = struct {
     stream: aegis.own.Unowned(Io.net.Stream),
     bytes: [256]u8 = undefined,
     len: usize = 0,
-    /// Whether the other end's close came as a reset.
+    /// Whether the other end's close came as a failed read: a reset, or on
+    /// FreeBSD, where it never accepted this one, a socket unconnected.
     reset: bool = false,
 
     /// Read until the other end closes or resets; more than `bytes` holds
@@ -143,7 +144,7 @@ pub const Heard = struct {
         while (h.len < h.bytes.len) {
             var data: [1][]u8 = .{h.bytes[h.len..]};
             const n = stream.read(h.io, &data) catch |err| {
-                if (err != error.ConnectionResetByPeer) return err;
+                if (err != error.ConnectionResetByPeer and err != error.SocketUnconnected) return err;
                 h.reset = true;
                 return;
             };

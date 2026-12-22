@@ -1813,7 +1813,10 @@ test "with attr.tree, an index write reads the trees above its racily clean entr
         try r.exec(io, &.{ "repack", "-adq" });
         const options: repo_mod.Repository.OpenOptions = .{ .config_overrides = &.{"attr.tree=HEAD"} };
         {
-            var repo = try repo_mod.Repository.open(gpa, io, r.dir, options);
+            // No node of the arena measured below grows in place, so what it
+            // keeps does not follow from what lies beside a node.
+            var no_resize = shakedown.alloc.NoResize.init(gpa);
+            var repo = try repo_mod.Repository.open(no_resize.allocator(), io, r.dir, options);
             defer repo.deinit(io);
             // Every object is in the one pack, and every read of one asks it.
             const before = repo.objectDatabase().stats.pack_scans;

@@ -245,7 +245,8 @@ fn moveFile(io: Io, from: Io.Dir, from_name: []const u8, to: Io.Dir, to_name: []
         error.FileNotFound => {},
         else => |other| return other,
     }
-    try Io.Dir.rename(from, from_name, to, to_name, io);
+    // A hook's git writes its objects read-only.
+    try fs.renameInto(io, from, from_name, to, to_name);
 }
 
 const shakedown = @import("shakedown");

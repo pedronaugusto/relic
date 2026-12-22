@@ -12,6 +12,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const ort = @import("ort.zig");
+const octopus = @import("octopus.zig");
 const testgit = @import("../testing/git.zig");
 const order = @import("../text.zig").order;
 const shakedown = @import("shakedown");
@@ -222,9 +223,11 @@ test "of two sources alike, a rename is taken from the one git's walk of the tre
     }
 }
 
+const Strategy = enum { ort, octopus };
+
 /// The most bytes held to merge `files` files of `text`, each given a first
 /// line on one side and a last line on the other.
-fn peakOfMerge(gpa: Allocator, io: Io, files: usize, text: []const u8) !usize {
+fn peakOfMerge(gpa: Allocator, io: Io, strategy: Strategy, files: usize, text: []const u8) !usize {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     const headed = try std.mem.concat(gpa, u8, &.{ "first\n", text });
@@ -243,15 +246,26 @@ fn peakOfMerge(gpa: Allocator, io: Io, files: usize, text: []const u8) !usize {
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
 
     const tips = try revParsePair(gpa, io, &repo, "main", "topic");
-    var counting: shakedown.alloc.Counting = .init(gpa);
+    // Whether an allocation grows in place follows from what lies beside it.
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
     const counted = counting.allocator();
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(counted, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    var result = try ort.commits(counted, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
-    defer result.deinit();
-    try std.testing.expect(result.isClean());
+    switch (strategy) {
+        .ort => {
+            var result = try ort.commits(counted, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
+            defer result.deinit();
+            try std.testing.expect(result.isClean());
+        },
+        .octopus => {
+            var result = try octopus.commits(counted, io, &db, .{ .head = tips[0], .heads = &.{tips[1]} }, .{});
+            defer result.deinit();
+            try std.testing.expect(result.tree != null);
+        },
+    }
     return counting.peak_bytes;
 }
 
@@ -260,12 +274,15 @@ test "a merge holds one file's texts at a time, however many files both sides ch
     const io = std.testing.io;
     const text = try lines(gpa, "body", 16 << 10);
     defer gpa.free(text);
-    const few = try peakOfMerge(gpa, io, 2, text);
-    const many = try peakOfMerge(gpa, io, 8, text);
-    // Six more files, of four texts each, and there is room for one text.
-    if (many > few + text.len) {
-        std.debug.print("2 files: {d} bytes at most, 8 files: {d}\n", .{ few, many });
-        return error.TestUnexpectedResult;
+    for ([_]Strategy{ .ort, .octopus }) |strategy| {
+        const few = try peakOfMerge(gpa, io, strategy, 2, text);
+        const many = try peakOfMerge(gpa, io, strategy, 8, text);
+        // Six more files, of three texts or more each, and there is room for
+        // one text.
+        if (many > few + text.len) {
+            std.debug.print("{t}: 2 files: {d} bytes at most, 8 files: {d}\n", .{ strategy, few, many });
+            return error.TestUnexpectedResult;
+        }
     }
 }
 

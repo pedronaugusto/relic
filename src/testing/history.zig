@@ -2355,7 +2355,9 @@ test "a rebase reads no file of an upstream commit that changes other paths, as 
         }
         defer for (paths) |path| gpa.free(path);
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            for (paths, 0..) |path, i| try r.dir.rename(path, r.dir, if (i == 0) ".git/kept-0" else ".git/kept-1", io);
+            // git's objects are read-only, and std opens what it renames for
+            // writing, which Windows refuses.
+            for (paths, 0..) |path, i| try fs.rename(io, r.dir, path, if (i == 0) ".git/kept-0" else ".git/kept-1");
         }
         try pair.git.exec(io, &.{ "rebase", if (backend == .apply) "--apply" else "--merge", "main" });
         {
@@ -2366,7 +2368,7 @@ test "a rebase reads no file of an upstream commit that changes other paths, as 
             try expect.equal(rebase.Outcome.Result.done, outcome.result);
         }
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
-            for (paths, 0..) |path, i| try r.dir.rename(if (i == 0) ".git/kept-0" else ".git/kept-1", r.dir, path, io);
+            for (paths, 0..) |path, i| try fs.rename(io, r.dir, if (i == 0) ".git/kept-0" else ".git/kept-1", path);
         }
         try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
     }

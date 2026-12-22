@@ -35,7 +35,7 @@
     "macos": 1,
     "windows": {
       "Debug": 2,
-      "ReleaseSafe": 2
+      "ReleaseSafe": 3
     },
     "linux_arm": 1,
     "windows_arm": 4,
@@ -44,6 +44,9 @@
     "riscv64": 1,
     "cross": 2
   },
+  "links_in_one_job": [
+    "macos"
+  ],
   "options_seconds": {
     "large-objects=false": 436,
     "ref-formats=files": 433,
@@ -84,7 +87,7 @@
       "tiers": [
         "nightly"
       ],
-      "timeout": 20
+      "within": "source checks"
     }
   ],
   "toolchain": {

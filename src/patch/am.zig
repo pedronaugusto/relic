@@ -438,8 +438,11 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     // the mails, cut as `git mailsplit -d4 -b` cuts them
     const keep_cr = options.keep_cr orelse (try config.getBool("am.keepcr", false));
     var count: usize = 0;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
     for (mailboxes) |box| {
-        var cut = mailinfo.split(gpa, box, .{ .keep_cr = keep_cr, .mboxrd = format == .mboxrd, .allow_bare = true }) catch |err| {
+        var cutter: mailinfo.Cutter = .init(box, .{ .keep_cr = keep_cr, .mboxrd = format == .mboxrd, .allow_bare = true });
+        while (cutter.next(gpa, &text) catch |err| {
             // The split's error is the one to report; a state directory left
             // behind is what `am --abort` removes. A rebase's directory is
             // the rebase's to remove. A cancel is put back.
@@ -448,12 +451,11 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
                 else => {},
             };
             return err;
-        };
-        defer cut.deinit();
-        for (cut.messages) |m| {
+        }) |cut| {
             count += 1;
             s.cur = count;
-            try s.write(try s.msgnum(), m);
+            try s.write(try s.msgnum(), cut);
+            _ = s.mail.reset(.retain_capacity);
         }
     }
     s.cur = 1;

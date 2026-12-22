@@ -595,6 +595,21 @@ test "a pack goes only after the loose objects that replace it are durable" {
     try expectBlobs(&repo, &contents);
 }
 
+/// `trees` loose trees of 82,000 bytes each, and the blob they name.
+fn writeWideTrees(db: *Odb, trees: usize) !void {
+    const blob = try db.write(io, .blob, "one blob\n");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..trees) |t| {
+        text.clearRetainingCapacity();
+        for (0..2000) |i| {
+            try text.print(gpa, "100644 {d:0>6}-{d:0>6}\x00", .{ t, i });
+            try text.appendSlice(gpa, blob.raw());
+        }
+        _ = try db.write(io, .tree, text.items);
+    }
+}
+
 test "collecting a packed repository's trees holds one of them at a time" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
@@ -602,21 +617,12 @@ test "collecting a packed repository's trees holds one of them at a time" {
     {
         var db = try openDatabase(&repo);
         defer db.deinit(io);
-        const blob = try db.write(io, .blob, "one blob\n");
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(gpa);
-        for (0..trees) |t| {
-            text.clearRetainingCapacity();
-            for (0..2000) |i| {
-                try text.print(gpa, "100644 {d:0>6}-{d:0>6}\x00", .{ t, i });
-                try text.appendSlice(gpa, blob.raw());
-            }
-            _ = try db.write(io, .tree, text.items);
-        }
+        try writeWideTrees(&db, trees);
         // Whole, so that no delta base is kept while they are read.
         _ = try db.repack(io, .{ .pack = .{ .delta = .none } });
     }
-    var counting: shakedown.alloc.Counting = .init(gpa);
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
@@ -628,6 +634,35 @@ test "collecting a packed repository's trees holds one of them at a time" {
     try expect.equal(@as(usize, trees + 1), collected.entries.len);
     // Each takes 82,000 bytes. The blocks the pack is read through are
     // counted too, and stay well under half of what all the trees take.
+    try testing.expect(counting.peak_bytes - before < trees / 2 * 82_000);
+
+    // A repack goes through them alike.
+    counting.resetPeak();
+    const held = counting.live_bytes;
+    _ = try db.repack(io, .{ .pack = .{ .delta = .none, .threads = 1 } });
+    try testing.expect(counting.peak_bytes - held < trees / 2 * 82_000);
+}
+
+test "collecting loose trees on one task holds one of them at a time" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const trees = 48;
+    {
+        var db = try openDatabase(&repo);
+        defer db.deinit(io);
+        try writeWideTrees(&db, trees);
+    }
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    defer db.deinit(io);
+    counting.resetPeak();
+    const before = counting.live_bytes;
+    var collected = try db.collectLoose(io, .{ .threads = 1 });
+    defer collected.deinit();
+    try expect.equal(@as(usize, trees + 1), collected.entries.len);
     try testing.expect(counting.peak_bytes - before < trees / 2 * 82_000);
 }
 

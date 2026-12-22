@@ -222,9 +222,12 @@ const Octopus = struct {
         for ([_]object.Mode{ our.mode, their.mode }) |mode| {
             if (mode == .symlink or mode == .gitlink) return o.fail(out, keep);
         }
-        const ancestor_text = if (base) |b| try o.readBlob(b.oid) else "";
-        const our_text = try o.readBlob(our.oid);
-        const their_text = try o.readBlob(their.oid);
+        // One file's texts at a time: the result keeps none of them.
+        var texts: std.heap.ArenaAllocator = .init(o.gpa);
+        defer texts.deinit();
+        const ancestor_text = if (base) |b| try o.readBlob(texts.allocator(), b.oid) else "";
+        const our_text = try o.readBlob(texts.allocator(), our.oid);
+        const their_text = try o.readBlob(texts.allocator(), their.oid);
         var clean = base != null and our.mode == their.mode;
         // `merge-file`'s result, written over our side; a binary file it
         // refuses stays ours.
@@ -253,10 +256,10 @@ const Octopus = struct {
         try out.unmerged.append(o.arena, keep);
     }
 
-    fn readBlob(o: *Octopus, oid: Oid) Error![]const u8 {
+    fn readBlob(o: *Octopus, into: Allocator, oid: Oid) Error![]const u8 {
         const found = try o.db.read(o.io, oid);
         defer o.db.allocator().free(found.bytes);
-        return o.arena.dupe(u8, found.bytes);
+        return into.dupe(u8, found.bytes);
     }
 
     /// A name as `git unpack-file` makes one, `mkstemp`'s: `.merge_file_`

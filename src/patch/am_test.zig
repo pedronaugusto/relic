@@ -722,7 +722,10 @@ fn heldFor(gpa: Allocator, io: Io, count: usize) !Held {
 
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    var counting: shakedown.alloc.Counting = .init(gpa);
+    // Whether an allocation grows in place follows from what lies beside it.
+    // Where none does, the peak follows from what was asked for.
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
     var outcome = try am.start(counting.allocator(), io, &repo, &.{mbox}, .{ .committer = committer, .rebasing = true, .filters = null, .programs = null });
     defer outcome.deinit();
     try std.testing.expect(outcome.stopped == null);
@@ -730,14 +733,14 @@ fn heldFor(gpa: Allocator, io: Io, count: usize) !Held {
     return .{ .peak = counting.peak_bytes, .kept = counting.live_bytes, .mailbox = mbox.len };
 }
 
-test "a session holds one mail at a time, and twice the commits take no more than twice the memory" {
+test "a session holds one mail at a time: what more commits take is less than half their mail" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const once = try heldFor(gpa, io, 64);
     const twice = try heldFor(gpa, io, 128);
     errdefer std.debug.print("{any}\n{any}\n", .{ once, twice });
     for ([_]Held{ once, twice }) |held| try std.testing.expect(held.kept < held.mailbox / 4);
-    try std.testing.expect(twice.peak <= 2 * once.peak + (64 << 10));
+    try std.testing.expect(twice.peak < once.peak + (twice.mailbox - once.mailbox) / 2);
 }
 
 const shakedown = @import("shakedown");
