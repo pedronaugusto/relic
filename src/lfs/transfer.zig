@@ -1161,7 +1161,6 @@ fn runJobs(state: *Run) Error!void {
 }
 
 test "a canceled transfer ends however many workers still have something to say" {
-    const testing_io = @import("../testing/io.zig");
     // Each says that its object and then itself is done, which together is
     // more than the queue holds.
     const workers = 130;
@@ -1177,7 +1176,8 @@ test "a canceled transfer ends however many workers still have something to say"
             return never.wait(l.base);
         }
 
-        fn cancel(running: *Io.Future(Error!void), io: Io) Error!void {
+        fn cancel(running: *Io.Future(Error!void), io: Io, ended: *Io.Event) Error!void {
+            defer ended.set(io);
             return running.cancel(io);
         }
     };
@@ -1210,16 +1210,19 @@ test "a canceled transfer ends however many workers still have something to say"
         running.cancel(io) catch {};
         return error.SkipZigTest;
     };
-    var canceling: testing_io.Watched(Waiting.cancel) = .{ .io = io };
-    try canceling.start(.{ &running, io });
-    canceling.wait(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake })) catch |err| {
+    var ended: Io.Event = .unset;
+    var canceling = io.concurrent(Waiting.cancel, .{ &running, io, &ended }) catch |err| {
+        running.cancel(io) catch {};
+        return err;
+    };
+    ended.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| {
         // The workers wait for room: read what they say, so that they end.
         const queue = state.events.?;
         for (0..2 * workers) |_| _ = queue.getOneUncancelable(io) catch break;
-        canceling.finish() catch {};
+        canceling.await(io) catch {};
         return err;
     };
-    try testing.expectError(error.Canceled, canceling.finish());
+    try testing.expectError(error.Canceled, canceling.await(io));
 }
 
 test "a transfer worker observes a fatal error under its publication lock" {

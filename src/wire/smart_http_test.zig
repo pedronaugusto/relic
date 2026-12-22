@@ -8,6 +8,7 @@ const testing = std.testing;
 
 const config_mod = @import("../config/config.zig");
 const expect = @import("../testing/expect.zig");
+const testing_io = @import("../testing/io.zig");
 const auth = @import("auth.zig");
 const connection = @import("connection.zig");
 const smart_http = @import("smart_http.zig");
@@ -70,7 +71,7 @@ const Scripted = struct {
 
     fn serve(s: *Scripted) void {
         while (!s.stopping.load(.acquire)) {
-            const stream = s.listener.accept(s.io) catch return;
+            const stream = testing_io.accept(&s.listener, s.io) orelse return;
             if (s.stopping.load(.acquire)) return stream.close(s.io);
             s.handlers.concurrent(s.io, serveConnection, .{ s, stream }) catch stream.close(s.io);
         }

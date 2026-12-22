@@ -2572,7 +2572,6 @@ fn remoteHeadBranch(remote_refs: []const protocol.RemoteRef) ?[]const u8 {
 
 const builtin = @import("builtin");
 const testing = std.testing;
-const shakedown = @import("shakedown");
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
 
