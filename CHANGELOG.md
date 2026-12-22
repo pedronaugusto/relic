@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- relic's credential-cache daemon (`transport.credential_cache_daemon.Daemon`, and those `InProcess` runs) closes its listening socket when `Daemon.run` ends, however it ends, where the socket stayed open until `Daemon.deinit` or `InProcess.deinit`: a client that had connected and was not yet accepted reads the end of the connection, or a reset, as when git's daemon process ends, where it waited until then. `InProcess` closes it too when it has no task to run a daemon on. `Daemon.listening` (new) says whether the socket is open; a daemon runs once.
+- A credential-cache daemon that ended no longer removes the socket's file of one started since at the same path.
+- A client the credential-cache daemon accepts just as its wait ends is served, where it was closed unanswered and a store was lost. A credential that expired by then is not in its answer.
+
 ## [0.30.1] - 2026-12-21
 
 ### Added
