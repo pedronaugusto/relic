@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A clone of a path on this machine syncs and shares its pack as its own configuration says. It followed the source's, so its refs could name a pack that was never synced.
+
+The rest hold where `core.fsync` covers both loose objects and references: `committed`, `added` or `all`. With `core.fsync` unset neither git nor relic syncs loose objects, and a power cut can still leave a ref, an index or an autostash naming an object that is gone.
+
+What names an object is now written after the object is durable, name and all. After a power cut one could be there without the other:
+
+- A ref: a commit, merge, rebase, cherry-pick or tag could leave its ref at an object that was gone. `refs.Store.Options.objects` is what a store of your own syncs first.
+- The index: one a patch was applied to could name blobs that were gone.
+- An autostash: your uncommitted changes could be gone from the working tree with nothing left that named them. Its file, or the ref a merge or a pull keeps it in, is durable, name and all, before the working tree is reset.
+- An object whose first write failed once its directory was made, and was then written, could lose that directory.
+
 ## [0.31.0] - 2026-12-22
 
 ### Breaking

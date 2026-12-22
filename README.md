@@ -169,11 +169,11 @@ std.debug.assert(std.mem.eql(u8, copy.written(), "pub fn main() void {\n    work
 
 ### After a power cut
 
-**By default an index or a ref can name an object that is gone.** Loose
-objects are not synced unless `core.fsync` says so, in git as in relic. With
-`core.fsync=added` or `all` each object's bytes are synced before its name
-appears, and `Odb.syncBatch` makes the names durable. Making a commit does not
-call it before the ref moves, so there too a ref can name a commit that is gone.
+**By default an index, a ref or an autostash can name an object that is gone.**
+Loose objects are not synced unless `core.fsync` says so, in git as in relic.
+With `core.fsync=added` or `all` each object's bytes are synced before its name
+appears, and the names before an index, a ref or an autostash that names the
+object is written. `Odb.syncBatch` does the same for a name you keep yourself.
 
 With `core.fsync` unset relic syncs packs, their indexes, the commit-graph, the
 index and the refs; git leaves out the last two. After a power cut a ref, `HEAD`
