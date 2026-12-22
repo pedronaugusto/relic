@@ -151,6 +151,46 @@ test "listed credentials are filled as git fills them" {
     }) |case| try fx.expectAsGit(arena, io, .{ .url = case.url, .config = case.config, .replies = case.replies, .challenges = &.{} });
 }
 
+test "askpass is the first of GIT_ASKPASS, core.askPass and SSH_ASKPASS that is set, and none where that is empty, as git's is" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = fx.env.swapRemove("GIT_ASKPASS");
+    try fx.env.put("SSH_ASKPASS", fx.askpass);
+    const Asker = struct {
+        fn ask(_: *credential.Asker, field: credential.Field, _: []const u8, answer: *Io.Writer) credential.Asker.Error!bool {
+            try answer.writeAll(if (field == .username) "ada" else "asked");
+            return true;
+        }
+    };
+    for ([_]struct { []const u8, bool }{ .{ "", true }, .{ "[core]\n\taskPass =\n", false } }) |case| {
+        const text, const runs = case;
+        // git, with no terminal to turn to, fails where it runs none.
+        try fx.tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = text });
+        var git = try program.run(gpa, io, .{ .environ = &fx.env }, .{
+            .argv = &.{ testgit.program(), "credential", "fill" },
+            .cwd = .{ .dir = .of(fx.tmp.dir) },
+        }, .{ .input = "url=https://example.com/r\n", .output = .limited(1 << 20) });
+        defer git.deinit(gpa);
+        const git_logs = try fx.takeLogs(arena, io);
+        try expect.equal(runs, git_logs[2].len != 0);
+
+        var config = try config_mod.Config.parseText(gpa, text, .global);
+        defer config.deinit();
+        var asker: credential.Asker = .{ .vtable = &.{ .ask = Asker.ask } };
+        var session: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://example.com/r") };
+        defer session.deinit();
+        try testing.expect(try session.fill(io, .{ .config = &config, .programs = .{ .environ = &fx.env }, .prompt = .{ .askpass = true, .asker = &asker } }));
+        const relic_logs = try fx.takeLogs(arena, io);
+        try testing.expectEqualStrings(git_logs[2], relic_logs[2]);
+        try expect.equal(!runs, std.mem.eql(u8, session.password.?.expose(), "asked"));
+    }
+}
+
 /// A home, two helpers and an askpass, each a copy of the lfs test tool.
 const Fixture = struct {
     gpa: Allocator,
@@ -378,6 +418,77 @@ test "credential-store run in process keeps the file git's keeps and answers as 
         const st = try tmp.dir.statFile(io, "by-relic", .{});
         try expect.equal(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     }
+}
+
+test "a credentials file named by symbolic links is rewritten where they lead, and the links stay, as git's credential-store leaves them" {
+    // Making a link takes a privilege on Windows.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try testremote.absolutePath(gpa, io, tmp.dir);
+    defer gpa.free(root);
+    var paths: [2][]u8 = undefined;
+    for ([_][]const u8{ "git", "relic" }, &paths, 0..) |who, *path, i| {
+        errdefer for (paths[0..i]) |made| gpa.free(made);
+        var home = try tmp.dir.createDirPathOpen(io, who, .{});
+        defer home.close(io);
+        // One link beside the other, relative, and that one absolute, to a
+        // file in another directory.
+        try home.createDirPath(io, "kept");
+        try home.writeFile(io, .{ .sub_path = "kept/secrets", .data = "https://old:one@example.com\n" });
+        const target = try gpa.print("{s}/{s}/kept/secrets", .{ root, who });
+        defer gpa.free(target);
+        try home.symLink(io, target, "second", .{});
+        try home.symLink(io, "second", "credentials", .{});
+        path.* = try gpa.print("{s}/{s}/credentials", .{ root, who });
+    }
+    defer for (paths) |path| gpa.free(path);
+    const files: store_mod.Files = .{ .paths = &.{paths[1]} };
+
+    for ([_][]const u8{ "store", "erase" }) |op| {
+        const who = if (std.mem.eql(u8, op, "store")) "new" else "old";
+        const question = try gpa.print("protocol=https\nhost=example.com\nusername={s}\npassword=one\n\n", .{who});
+        defer gpa.free(question);
+        gpa.free(try testremote.gitInput(gpa, io, tmp.dir, &.{ "credential-store", "--file", paths[0], op }, question));
+        const c: store_mod.Credential = .{ .protocol = "https", .host = "example.com", .username = who, .password = "one" };
+        if (std.mem.eql(u8, op, "store")) try store_mod.store(gpa, io, files, c) else try store_mod.erase(gpa, io, files, c);
+
+        const theirs = try tmp.dir.readFileAlloc(io, "git/kept/secrets", gpa, .unlimited);
+        defer gpa.free(theirs);
+        const ours = try tmp.dir.readFileAlloc(io, "relic/kept/secrets", gpa, .unlimited);
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+        try testing.expect(std.mem.find(u8, ours, "new:one@") != null);
+        for ([_][]const u8{ "git/credentials", "git/second", "relic/credentials", "relic/second" }) |link| {
+            const stat = try tmp.dir.statFile(io, link, .{ .follow_symlinks = false });
+            try expect.equal(Io.File.Kind.sym_link, stat.kind);
+        }
+    }
+    // Erased where it was kept.
+    const left = try tmp.dir.readFileAlloc(io, "relic/kept/secrets", gpa, .unlimited);
+    defer gpa.free(left);
+    try testing.expectEqualStrings("https://new:one@example.com\n", left);
+}
+
+test "a credentials file is made its owner's alone, not made so afterwards" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testremote.absolutePath(gpa, io, tmp.dir);
+    defer gpa.free(root);
+    const path = try gpa.print("{s}/credentials", .{root});
+    defer gpa.free(path);
+    // Nothing that changes a file's permissions by its name does anything.
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirSetFilePermissions, .n = 1 } }, .fault = .{ .fail = error.PermissionDenied }, .times = 0 }};
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+    defer faults.deinit();
+    try store_mod.store(gpa, faults.io(), .{ .paths = &.{path} }, .{ .protocol = "https", .host = "example.com", .username = "u", .password = "p" });
+    const stat = try tmp.dir.statFile(io, "credentials", .{});
+    try expect.equal(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
 }
 
 test "credential-store's default files are git's: ~/.git-credentials first, else the XDG one when only it is there" {

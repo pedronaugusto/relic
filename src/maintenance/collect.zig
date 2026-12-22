@@ -214,8 +214,6 @@ pub fn collect(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         if (s.aggressive_depth > 0) plan.pack.?.depth = std.math.cast(u32, s.aggressive_depth) orelse std.math.maxInt(u32);
         if (s.aggressive_window > 0) plan.pack.?.window = std.math.cast(u32, s.aggressive_window) orelse std.math.maxInt(u32);
     }
-    const filter_dir = try repackFilter(arena, io, repo, options, &plan);
-    defer if (filter_dir) |opened| opened.close(io);
     const detach = options.detach orelse (options.auto and s.detach_auto);
     if (options.auto) {
         if (!try needToGc(arena, io, repo, &s, &plan)) return .{ .outcome = .not_needed };
@@ -289,6 +287,17 @@ pub fn foreground(gpa: Allocator, io: Io, repo: *Repository, clock: date.Context
     if (s.prune_reflogs) try gc.expireReflogs(gpa, io, repo, .{ .clock = clock });
 }
 
+/// The repack `gc` planned, with the filter one of every pack takes:
+/// git's `add_repack_incremental_option` passes none.
+fn repackPlanned(gpa: Allocator, io: Io, repo: *Repository, options: Options, planned: repack_mod.Options) Self.Error!repack_mod.Report {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    var plan = planned;
+    const filter_dir: ?Io.Dir = if (plan.mode == .loose) null else try repackFilter(arena_instance.allocator(), io, repo, options, &plan);
+    defer if (filter_dir) |opened| opened.close(io);
+    return repack_mod.repack(gpa, io, repo, plan);
+}
+
 /// `gc.repackFilter` and `gc.repackFilterTo` on `plan`, as
 /// `add_repack_all_option` passes them, unless the caller gave a filter.
 /// The directory it opens for `gc.repackFilterTo`, if any, is the caller's
@@ -306,9 +315,10 @@ fn repackFilter(arena: Allocator, io: Io, repo: *Repository, options: Options, p
     plan.filter = try filter_spec.toWalk(arena, spec, &lookup);
     const to = config.get("gc.repackfilterto") orelse return null;
     if (to.len == 0) return null;
-    // A path and the start of the packs' names, as pack-objects takes it.
+    // A path and the start of the packs' names, as pack-objects takes it,
+    // from where git runs it.
     const dir_name = std.Io.Dir.path.dirname(to) orelse ".";
-    const opened = try Io.Dir.cwd().openDir(io, dir_name, .{});
+    const opened = try repo.topDirectory().openDir(io, dir_name, .{});
     plan.filter_to = .{ .dir = .of(opened), .prefix = std.Io.Dir.path.basename(to) };
     return opened;
 }
@@ -340,7 +350,7 @@ const NamedBlob = struct {
 /// What git's daemonized gc does after the foreground tasks.
 fn background(gpa: Allocator, io: Io, repo: *Repository, options: Options, s: *const Settings, plan: repack_mod.Options, report: *Report) Self.Error!void {
     if (!try repo.configuration().getBool("extensions.preciousobjects", false)) {
-        report.repack = try repack_mod.repack(gpa, io, repo, plan);
+        report.repack = try repackPlanned(gpa, io, repo, options, plan);
         switch (s.prune) {
             .never => {},
             .now => report.prune = try prune_mod.prune(gpa, io, repo, .{ .expire = date.expire_all, .programs = options.programs }),
@@ -375,8 +385,6 @@ fn needToGc(arena: Allocator, io: Io, repo: *Repository, s: *Settings, plan: *re
     if (try tooManyLoose(io, repo, s.auto_threshold)) {
         plan.mode = .loose;
         plan.write_bitmaps = false;
-        // `add_repack_incremental_option` passes no filter.
-        plan.filter = .none;
         return true;
     }
     return false;

@@ -116,7 +116,7 @@ test "a tree path git's verify_path refuses is refused before reset --hard delet
         const tree = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        expect.failure(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard })) catch |err| {
+        expect.failure(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .filters = null, .programs = null })) catch |err| {
             std.debug.print("reset --hard to a tree holding '{s}'\n", .{name});
             return err;
         };
@@ -170,11 +170,16 @@ test "an index refuses a tree path git's verify_path refuses, as git's add_index
         const tree = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
+        const before = try index.toBytes(.{});
+        defer gpa.free(before);
         expect.failure(error.UnsafePath, worktree.resetIndex(gpa, io, &index, repo.objectDatabase(), tree)) catch |err| {
             std.debug.print("an index reset to a tree holding '{s}'\n", .{name});
             return err;
         };
-        for (index.entries.items) |e| try std.testing.expect(!std.mem.eql(u8, e.path, name));
+        // Its entries and its cache tree are what they were.
+        const after = try index.toBytes(.{});
+        defer gpa.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
     }
 }
 
@@ -194,6 +199,6 @@ test "reset --hard deletes nothing through a symbolic link in the working tree" 
     const tree = try treeWith(gpa, io, &repo, "link/victim");
     var index = try repo.openIndex(io);
     defer index.deinit();
-    _ = reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard }) catch {};
+    _ = reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .filters = null, .programs = null }) catch {};
     try f.expectSentinels(gpa, io);
 }

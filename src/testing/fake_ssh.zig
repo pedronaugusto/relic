@@ -33,6 +33,7 @@ pub fn main(init: std.process.Init) !void {
     if (fixture.is("daemon")) return serveDaemon(arena, io, init.environ_map, executable, fixture.message);
 
     const at = commandStart(args) orelse return;
+    const control = try Control.of(arena, io, args);
     var line: std.ArrayList(u8) = .empty;
     for (args[at..], 0..) |arg, i| {
         if (i != 0) try line.append(arena, ' ');
@@ -42,7 +43,44 @@ pub fn main(init: std.process.Init) !void {
     if (words.len == 0) return;
     const command = try localCommand(arena, io, init.environ_map, executable, words);
     try run(arena, io, init.environ_map, executable, command);
+    if (control) |c| if (c.master) try c.outlast(arena, io, executable);
 }
+
+/// The session several of these share, as OpenSSH's `ControlMaster` has it:
+/// the master carries the others, and ends after its own command only once
+/// they have. Each of the others holds a shared lock on
+/// `<ControlPath>.sharers` for as long as it runs.
+const Control = struct {
+    master: bool,
+    sharers: Io.File,
+
+    /// What the arguments ask for; null when they share nothing.
+    fn of(arena: Allocator, io: Io, args: []const []const u8) !?Control {
+        var master: ?bool = null;
+        var path: ?[]const u8 = null;
+        for (args[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "-oControlMaster=yes")) master = true;
+            if (std.mem.eql(u8, arg, "-oControlMaster=no")) master = false;
+            if (std.mem.startsWith(u8, arg, "-oControlPath=")) path = arg["-oControlPath=".len..];
+        }
+        const is_master = master orelse return null;
+        const name = try arena.print("{s}.sharers", .{path orelse return null});
+        const file = try Io.Dir.cwd().createFile(io, name, .{ .truncate = false, .read = true });
+        if (!is_master) try file.lock(io, .shared);
+        return .{ .master = is_master, .sharers = file };
+    }
+
+    /// Wait for the others to end. A master nobody lets go of gives up after
+    /// ten seconds and leaves `<executable>.outlived` to say so, where ssh
+    /// would wait on.
+    fn outlast(c: Control, arena: Allocator, io: Io, executable: []const u8) !void {
+        for (0..200) |_| {
+            if (try c.sharers.tryLock(io, .exclusive)) return;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = try arena.print("{s}.outlived", .{executable}), .data = "" });
+    }
+};
 
 /// What the test asked of this run, from `<executable>.fixture`: a mode on
 /// the first line, the message to say on the second (for `daemon`, the

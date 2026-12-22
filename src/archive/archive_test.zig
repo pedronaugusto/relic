@@ -448,3 +448,111 @@ test "a file past core.bigFileThreshold is archived as git streams it: its blob 
     try expect.equal(@as(usize, 3), streamed);
     try expectEntriesRead(gpa, mine, b_entries.items);
 }
+
+test "a file's smudge filter is run as git archive runs it, and a required one that cannot be refuses the archive" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.isolated.?.put("TZ", "UTC");
+    try git.setConfig(io, "filter.up.smudge", "tr a-z A-Z");
+    try git.setConfig(io, "filter.must.smudge", "tr a-z A-Z");
+    try git.setConfig(io, "filter.must.clean", "tr A-Z a-z");
+    try git.setConfig(io, "filter.must.required", "true");
+    try git.setConfig(io, "filter.fails.smudge", "cat >/dev/null; exit 3");
+    try git.writeFile(io, ".gitattributes", "*.up filter=up eol=crlf\n*.fails filter=fails\n*.none filter=none\n");
+    try git.writeFile(io, "a.up", "one\ntwo\n");
+    try git.writeFile(io, "a.fails", "kept\n");
+    try git.writeFile(io, "a.none", "kept\n");
+    try git.writeFile(io, "plain.txt", "plain\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "filters" });
+    const optional = try oidOf(gpa, io, &git, "HEAD");
+    var env = try testgit.isolatedEnviron(gpa, testgit.no_home);
+    defer env.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, optional, .{ .programs = .{ .environ = &env } });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, optional, .{ .format = .zip, .level = 0, .programs = .{ .environ = &env } });
+
+    try git.writeFile(io, ".gitattributes", "*.up filter=must\n");
+    try git.exec(io, &.{ "add", ".gitattributes" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "required" });
+    const required = try oidOf(gpa, io, &git, "HEAD");
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, required, .{ .programs = .{ .environ = &env } });
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try expect.failure(error.UnsupportedAttribute, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = required }, .{}));
+}
+
+/// An allocator that knows the most it ever held at once.
+const Held = struct {
+    child: Allocator,
+    now: usize = 0,
+    most: usize = 0,
+
+    fn allocator(h: *Held) Allocator {
+        return .{ .ptr = h, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn change(h: *Held, from: usize, to: usize) void {
+        h.now = h.now - from + to;
+        h.most = @max(h.most, h.now);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(context)); // std.mem.Allocator erases its context; only `allocator` hands this Held out
+        const got = h.child.rawAlloc(len, alignment, ret) orelse return null;
+        h.change(0, len);
+        return got;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const h: *Held = @ptrCast(@alignCast(context)); // std.mem.Allocator erases its context; only `allocator` hands this Held out
+        if (!h.child.rawResize(memory, alignment, new_len, ret)) return false;
+        h.change(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(context)); // std.mem.Allocator erases its context; only `allocator` hands this Held out
+        const got = h.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        h.change(memory.len, new_len);
+        return got;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const h: *Held = @ptrCast(@alignCast(context)); // std.mem.Allocator erases its context; only `allocator` hands this Held out
+        h.child.rawFree(memory, alignment, ret);
+        h.now -= memory.len;
+    }
+};
+
+test "an archive holds one converted file at a time, however many there are" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const line = "a line of text\n";
+    const text = try gpa.alloc(u8, line.len * 8192);
+    defer gpa.free(text);
+    for (text, 0..) |*byte, i| byte.* = line[i % line.len];
+    try git.writeFile(io, ".gitattributes", "*.txt eol=crlf\n");
+    for ([_][]const u8{ "one", "two" }) |dir| for (0..8) |i| {
+        var buffer: [32]u8 = undefined;
+        try git.writeFile(io, try std.mem.print(&buffer, "{s}/{d}.txt", .{ dir, i }), text);
+    };
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "converted" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const head = try oidOf(gpa, io, &git, "HEAD");
+    var most: [2]usize = undefined;
+    for ([_][]const []const u8{ &.{"one"}, &.{ "one", "two" } }, &most) |pathspecs, *m| {
+        var held: Held = .{ .child = gpa };
+        var out = Io.Writer.Discarding.init(&.{});
+        try archive_mod.archive(held.allocator(), io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = pathspecs });
+        m.* = held.most;
+    }
+    try std.testing.expect(most[1] < most[0] + text.len);
+}

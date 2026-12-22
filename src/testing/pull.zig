@@ -334,3 +334,31 @@ test "a pull whose fetch moves the branch checked out brings the working tree al
         }
     }.inFormat);
 }
+
+test "a pull whose fetch makes the unborn branch checked out brings its files, as git pull does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]?pull.Mode{ null, .rebase }) |mode| {
+                var c: Clones = undefined;
+                try Clones.init(gpa, io, &c, format, empty);
+                defer c.deinit();
+                try c.pair.git.exec(io, if (mode == null) &.{ "pull", "origin", "main:main" } else &.{ "pull", "--rebase", "origin", "main:main" });
+                {
+                    var outcome = try c.pullHere(io, "origin", .{
+                        .mode = mode,
+                        .refspecs = &.{"main:main"},
+                        .action = if (mode == null) null else "pull --rebase origin main:main",
+                    });
+                    defer outcome.deinit();
+                    try std.testing.expect(outcome.result.? == .initial);
+                }
+                try c.expectSame(io);
+                const file = try c.pair.ours.readFile(io, "a");
+                defer gpa.free(file);
+                try std.testing.expectEqualStrings("1\n2\n3\n", file);
+            }
+        }
+    }.inFormat);
+}

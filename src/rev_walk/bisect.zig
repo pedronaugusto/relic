@@ -50,6 +50,7 @@ const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const head_mod = @import("../repo/head.zig");
 const three_way = @import("../merge/three_way.zig");
+const filter = @import("../checkout/filter.zig");
 const hooks = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const ref_names = @import("../names.zig").ref;
@@ -112,7 +113,7 @@ pub const Error = error{
     ResetWhenFoundWithoutCheckout,
 } || Allocator.Error || pathspec.Error || refs_mod.TransactionError || refs_mod.ReadError || repo_mod.Error || rev_parse.Error ||
     rev_walk.Error || head_mod.Error || three_way.Error || hooks.Error || program.Error || aegis.own.ReadFileError ||
-    Io.Dir.DeleteFileError || Io.File.OpenError;
+    Io.Dir.DeleteFileError || state_file.AppendError;
 
 /// What a bisection command needs from the caller.
 pub const Options = struct {
@@ -122,6 +123,12 @@ pub const Options = struct {
     hooks: ?*hooks.Runner = null,
     /// Where a checkout that would lose a change writes the path.
     blocked: ?*three_way.Blocked = null,
+    /// The filter drivers and relic's own LFS a commit's files are written
+    /// and compared through, as `Repository.loadFilters` gives them. `null`
+    /// passes every driver over and refuses a required one.
+    filters: ?*const filter.Drivers,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs,
 };
 
 /// Where `--reset-when-found` goes once the first bad commit is found:
@@ -215,9 +222,8 @@ const Ctx = struct {
         try state_file.write(c.io, c.dir(), name, bytes);
     }
 
-    fn appendState(c: *Ctx, name: []const u8, bytes: []const u8) Error!void {
-        const before = (try c.readState(name)) orelse "";
-        try c.writeState(name, try std.mem.concat(c.a, u8, &.{ before, bytes }));
+    fn appendLog(c: *Ctx, bytes: []const u8) Error!void {
+        try state_file.append(c.io, c.dir(), "BISECT_LOG", bytes);
     }
 
     fn removeState(c: *Ctx, name: []const u8) Error!void {
@@ -373,7 +379,7 @@ pub fn terms(gpa: Allocator, io: Io, repo: *Repository) Self.Error!?struct { bad
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
-    var c = begin(gpa, io, repo, .{ .who = undefined }, &arena, &out);
+    var c = begin(gpa, io, repo, .{ .who = undefined, .filters = null, .programs = null }, &arena, &out);
     const t = (try getTerms(&c)) orelse return null;
     const bad = try gpa.dupe(u8, t.bad);
     errdefer gpa.free(bad);
@@ -422,7 +428,7 @@ fn bisectWrite(c: *Ctx, state: []const u8, rev: []const u8, t: Terms, nolog: boo
     var line: std.ArrayList(u8) = .empty;
     try line.print(c.a, "# {s}: [{s}] {s}\n", .{ state, try c.hex(commit), try c.subject(commit) });
     if (!nolog) try line.print(c.a, "git bisect {s} {s}\n", .{ state, rev });
-    try c.appendState("BISECT_LOG", line.items);
+    try c.appendLog(line.items);
 }
 
 const Known = struct { good: usize = 0, bad: bool = false };
@@ -445,7 +451,7 @@ fn status(c: *Ctx, t: Terms) Error!Known {
 fn logPrint(c: *Ctx, comptime fmt: []const u8, args: anytype) Error!void {
     const text = try c.a.print(fmt, args);
     try c.out.appendSlice(c.a, text);
-    try c.appendState("BISECT_LOG", try std.mem.concat(c.a, u8, &.{ "# ", text }));
+    try c.appendLog(try std.mem.concat(c.a, u8, &.{ "# ", text }));
 }
 
 /// `bisect_print_status`.
@@ -487,7 +493,7 @@ fn next(c: *Ctx, t: Terms) Error!Step {
     _ = try nextCheck(c, t, t.good);
     const step = try nextAll(c, t);
     switch (step) {
-        .first_bad => |oid| try c.appendState("BISECT_LOG", try c.a.print("# first '{s}' commit: [{s}] {s}\n", .{ t.bad, try c.hex(oid), try c.subject(oid) })),
+        .first_bad => |oid| try c.appendLog(try c.a.print("# first '{s}' commit: [{s}] {s}\n", .{ t.bad, try c.hex(oid), try c.subject(oid) })),
         .only_skipped => try skippedCommits(c, t),
         else => {},
     }
@@ -513,7 +519,7 @@ fn skippedCommits(c: *Ctx, t: Terms) Error!void {
     while (try walk.next(c.io)) |commit| {
         try text.print(c.a, "# possible first '{s}' commit: [{s}] {s}\n", .{ t.bad, try c.hex(commit.oid), try c.subject(commit.oid) });
     }
-    try c.appendState("BISECT_LOG", text.items);
+    try c.appendLog(text.items);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,7 +972,11 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
     defer locked_index.deinit(c.io);
     const index = &locked_index.index;
     const from_tree = if (h.oid) |oid| try c.repo.commitTree(c.io, oid) else try c.repo.objectDatabase().write(c.io, .tree, "");
-    var outcome = try three_way.fastForward(c.gpa, c.io, c.repo, .{ .index = index, .old = from_tree, .new = try c.repo.commitTree(c.io, target) }, .{ .blocked = c.options.blocked });
+    var outcome = try three_way.fastForward(c.gpa, c.io, c.repo, .{ .index = index, .old = from_tree, .new = try c.repo.commitTree(c.io, target) }, .{
+        .blocked = c.options.blocked,
+        .filters = c.options.filters,
+        .programs = c.options.programs,
+    });
     outcome.deinit();
     try locked_index.commit(c.io);
     const msg = try c.a.print("checkout: moving from {s} to {s}", .{ old_desc, given });
@@ -1110,7 +1120,7 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
     if (must_write_terms) try writeTerms(c, t.bad, t.good);
     var log_line: std.Io.Writer.Allocating = .init(c.a);
     startLine(&log_line.writer, args) catch return error.OutOfMemory;
-    try c.appendState("BISECT_LOG", log_line.written());
+    try c.appendLog(log_line.written());
     // A bisection that cannot go on is not left half started.
     return autoNext(c, t.*) catch |err| {
         cleanState(c) catch |clean_err| if (clean_err == error.Canceled) c.io.recancel();
@@ -1299,7 +1309,10 @@ pub const RunOptions = struct {
     who: object.Signature,
     hooks: ?*hooks.Runner = null,
     blocked: ?*three_way.Blocked = null,
-    /// The permission to run it, through the shell, as git runs it.
+    /// What a commit's files go through: `Options.filters`.
+    filters: ?*const filter.Drivers,
+    /// The permission to run the command, through the shell, as git runs it,
+    /// and the filters' programs.
     programs: program.Programs,
 };
 
@@ -1310,7 +1323,13 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
-    var c = begin(gpa, io, repo, .{ .who = options.who, .hooks = options.hooks, .blocked = options.blocked }, &arena, &out);
+    var c = begin(gpa, io, repo, .{
+        .who = options.who,
+        .hooks = options.hooks,
+        .blocked = options.blocked,
+        .filters = options.filters,
+        .programs = options.programs,
+    }, &arena, &out);
     var t = try readTerms(&c);
     if (!try nextCheck(&c, t, null)) return error.NeedGoodAndBad;
     var argv = argv_in;
@@ -1434,8 +1453,10 @@ fn fuzzQuote(_: void, case: *shakedown.Case) anyerror!void {
 }
 
 const testgit = @import("../testing/git.zig");
+const suite = @import("../testing/helpers.zig");
 
 const test_who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
+const test_options: Options = .{ .who = test_who, .filters = null, .programs = null };
 
 /// Two repositories with the same history: git bisects one, this the other,
 /// and everything either leaves is compared after each command.
@@ -1674,6 +1695,42 @@ test "a bisection steps through the commits git steps through, with git's state,
     try bisectLikeGit(.{ .shape = 0, .first_bad = 7, .start = &.{ "HEAD", "HEAD~15" } });
 }
 
+test "a bisection writes the files of the commits it steps to through the filters it is given, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 0);
+    defer t.deinit(io);
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        try r.setConfig(io, "filter.up.clean", clean);
+        try r.setConfig(io, "filter.up.smudge", smudge);
+        try r.setConfig(io, "filter.up.required", "true");
+        try r.writeFile(io, ".gitattributes", "*.up filter=up\n");
+        for ([_][]const u8{ "one\n", "two\n", "three\n", "four\n" }) |text| {
+            try r.writeFile(io, "a.up", text);
+            try r.exec(io, &.{ "add", "-A" });
+            try r.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+        }
+    }
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    var drivers = try repo.loadFilters(io, .{});
+    defer drivers.deinit(io);
+    const options: Options = .{ .who = test_who, .filters = &drivers, .programs = .{ .environ = &t.env } };
+    try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~4" }, start(gpa, io, &repo, &.{ "HEAD", "HEAD~4" }, options));
+    const stepped = try t.ours.readFile(io, "a.up");
+    defer gpa.free(stepped);
+    try std.testing.expectEqualStrings("two\n", stepped);
+    try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &repo, null, options));
+    const back = try t.ours.readFile(io, "a.up");
+    defer gpa.free(back);
+    try std.testing.expectEqualStrings("four\n", back);
+}
+
 test "a bisection with skipped commits steps away from them as git does" {
     try bisectLikeGit(.{ .shape = 0, .first_bad = 12, .skip = &.{ 8, 9, 12, 13 }, .start = &.{ "HEAD", "HEAD~15" } });
 }
@@ -1737,7 +1794,7 @@ fn bisectLikeGit(case: Case) !void {
                 try start_args.append(gpa, try revisions.allocator().dupe(u8, oid));
             } else try start_args.append(gpa, arg);
         }
-        try expectReport(&t, io, start_args.items, start(gpa, io, &t.repo, start_args.items[1..], .{ .who = test_who }));
+        try expectReport(&t, io, start_args.items, start(gpa, io, &t.repo, start_args.items[1..], test_options));
         const no_checkout = case.start[0][2] == 'n';
         const renamed = std.mem.startsWith(u8, case.start[0], "--term");
         var steps: usize = 0;
@@ -1748,15 +1805,15 @@ fn bisectLikeGit(case: Case) !void {
             if (std.mem.find(u8, log_text, "first '") != null or std.mem.find(u8, log_text, "only skipped") != null) break;
             var word = try t.verdict(io, case.first_bad, case.skip, no_checkout);
             if (renamed) word = if (std.mem.eql(u8, word, "bad")) "broken" else if (std.mem.eql(u8, word, "good")) "fine" else word;
-            try expectReport(&t, io, &.{word}, mark(gpa, io, &t.repo, .{ .state = word, .revs = &.{} }, .{ .who = test_who }));
+            try expectReport(&t, io, &.{word}, mark(gpa, io, &t.repo, .{ .state = word, .revs = &.{} }, test_options));
         }
         // Replay from the completed bisection, as git 2.56 does without
         // first restoring the original HEAD, then reset both twins.
         const recorded = try log(gpa, io, &t.repo);
         defer gpa.free(recorded);
         try t.git.writeFile(io, ".git/replay.log", recorded);
-        try expectReport(&t, io, &.{ "replay", ".git/replay.log" }, replay(gpa, io, &t.repo, recorded, .{ .who = test_who }));
-        try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &t.repo, null, .{ .who = test_who }));
+        try expectReport(&t, io, &.{ "replay", ".git/replay.log" }, replay(gpa, io, &t.repo, recorded, test_options));
+        try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &t.repo, null, test_options));
     }
 }
 
@@ -1786,8 +1843,8 @@ test "bisect run tests each commit with the command, as git's does" {
             var env = try testgit.programEnviron(gpa);
             defer env.deinit();
             const script = "n=$(cat n); if [ $n -eq 13 ]; then exit 125; fi; [ $n -lt 12 ]";
-            try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~16" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~16" }, .{ .who = test_who }));
-            try expectReport(&t, io, &.{ "run", "sh", "-c", script }, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .programs = .{ .environ = &env } }));
+            try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~16" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~16" }, test_options));
+            try expectReport(&t, io, &.{ "run", "sh", "-c", script }, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .filters = null, .programs = .{ .environ = &env } }));
         }
     }.inFormat);
 }
@@ -1800,9 +1857,9 @@ test "bisect refuses what git refuses" {
             var u: Twin = undefined;
             try Twin.init(gpa, io, &u, format, 0);
             defer u.deinit(io);
-            try expect.failure(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, .{ .who = test_who }));
-            try expect.failure(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, .{ .who = test_who }));
-            try expect.failure(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, .{ .who = test_who }));
+            try expect.failure(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, test_options));
+            try expect.failure(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, test_options));
+            try expect.failure(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, test_options));
         }
     }.inFormat);
 }
@@ -1817,13 +1874,47 @@ test "bisect waits for good and bad commits, and skips a range, as git does" {
             try Twin.init(gpa, io, &t, format, 0);
             defer t.deinit(io);
             // Waiting for both, then for a good commit.
-            try expectReport(&t, io, &.{"start"}, start(gpa, io, &t.repo, &.{}, .{ .who = test_who }));
-            try expectReport(&t, io, &.{ "bad", "HEAD" }, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{"HEAD"} }, .{ .who = test_who }));
-            try expect.failure(error.TooManyBadRevisions, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{ "HEAD", "HEAD~1" } }, .{ .who = test_who }));
-            try expectReport(&t, io, &.{ "good", "HEAD~4", "HEAD~6" }, mark(gpa, io, &t.repo, .{ .state = "good", .revs = &.{ "HEAD~4", "HEAD~6" } }, .{ .who = test_who }));
-            try expectReport(&t, io, &.{ "skip", "HEAD~3..HEAD~1" }, mark(gpa, io, &t.repo, .{ .state = "skip", .revs = &.{"HEAD~3..HEAD~1"} }, .{ .who = test_who }));
+            try expectReport(&t, io, &.{"start"}, start(gpa, io, &t.repo, &.{}, test_options));
+            try expectReport(&t, io, &.{ "bad", "HEAD" }, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{"HEAD"} }, test_options));
+            try expect.failure(error.TooManyBadRevisions, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{ "HEAD", "HEAD~1" } }, test_options));
+            try expectReport(&t, io, &.{ "good", "HEAD~4", "HEAD~6" }, mark(gpa, io, &t.repo, .{ .state = "good", .revs = &.{ "HEAD~4", "HEAD~6" } }, test_options));
+            try expectReport(&t, io, &.{ "skip", "HEAD~3..HEAD~1" }, mark(gpa, io, &t.repo, .{ .state = "skip", .revs = &.{"HEAD~3..HEAD~1"} }, test_options));
         }
     }.inFormat);
+}
+
+test "skipping a range holds each commit's lines of the log once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const skipped = 200;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (1..skipped + 11) |mark_number| {
+        try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter A <a@b> {d} +0000\ndata 0\n", .{ mark_number, 1_700_000_000 + mark_number * 60 });
+        if (mark_number > 1) try stream.print(gpa, "from :{d}\n", .{mark_number - 1});
+        try stream.append(gpa, '\n');
+    }
+    try stream.appendSlice(gpa, "done\n");
+    gpa.free(try r.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try r.exec(io, &.{ "reset", "-q", "--hard" });
+
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var range_buf: [64]u8 = undefined;
+    const range = try std.mem.print(&range_buf, "main~{d}..main~5", .{5 + skipped});
+    var first_buf: [32]u8 = undefined;
+    const first = try std.mem.print(&first_buf, "main~{d}", .{9 + skipped});
+    var started = try start(gpa, io, &repo, &.{ "main", first }, test_options);
+    started.deinit();
+    var report = try mark(gpa, io, &repo, .{ .state = "skip", .revs = &.{range} }, test_options);
+    defer report.deinit();
+    const held = (try state_file.read(gpa, io, repo.gitDirectory(), "BISECT_LOG")).?;
+    defer gpa.free(held);
+    try expect.equal(@as(usize, skipped), std.mem.count(u8, held, "git bisect skip "));
+    // The log each commit adds to is not held again for each.
+    try std.testing.expect(report.arena.queryCapacity() < skipped * held.len / 4);
 }
 
 test "a bisection told to reset when it finds the commit goes back as git 2.56's does" {
@@ -1842,8 +1933,8 @@ test "a reset when found is refused without a checkout and to nowhere" {
             var t: Twin = undefined;
             try Twin.init(gpa, io, &t, format, 0);
             defer t.deinit(io);
-            try expect.failure(error.ResetWhenFoundWithoutCheckout, start(gpa, io, &t.repo, &.{ "--reset-when-found", "--no-checkout", "HEAD" }, .{ .who = test_who }));
-            try expect.failure(error.InvalidResetWhenFound, start(gpa, io, &t.repo, &.{"--reset-when-found=elsewhere"}, .{ .who = test_who }));
+            try expect.failure(error.ResetWhenFoundWithoutCheckout, start(gpa, io, &t.repo, &.{ "--reset-when-found", "--no-checkout", "HEAD" }, test_options));
+            try expect.failure(error.InvalidResetWhenFound, start(gpa, io, &t.repo, &.{"--reset-when-found=elsewhere"}, test_options));
         }
     }.inFormat);
 }
@@ -1856,11 +1947,11 @@ fn resetWhenFoundLikeGit(option: []const u8) !void {
         var t: Twin = undefined;
         try Twin.init(gpa, io, &t, format, 0);
         defer t.deinit(io);
-        try expectReport(&t, io, &.{ "start", option, "HEAD", "HEAD~3" }, start(gpa, io, &t.repo, &.{ option, "HEAD", "HEAD~3" }, .{ .who = test_who }));
+        try expectReport(&t, io, &.{ "start", option, "HEAD", "HEAD~3" }, start(gpa, io, &t.repo, &.{ option, "HEAD", "HEAD~3" }, test_options));
         for (0..3) |_| {
             if (!try t.gitExpects(io)) break;
             const word = try t.verdict(io, 14, &.{}, false);
-            try expectReport(&t, io, &.{word}, mark(gpa, io, &t.repo, .{ .state = word, .revs = &.{} }, .{ .who = test_who }));
+            try expectReport(&t, io, &.{word}, mark(gpa, io, &t.repo, .{ .state = word, .revs = &.{} }, test_options));
         }
     }
 }

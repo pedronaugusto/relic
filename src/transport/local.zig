@@ -175,12 +175,34 @@ pub const Remote = struct {
                 ref.peeled = peeled;
             } else if (try r.repo.objectDatabase().exists(io, ref.oid)) {
                 const header = try r.repo.objectDatabase().readHeader(io, ref.oid);
-                if (header.type == .tag) ref.peeled = try r.repo.peel(io, ref.oid);
+                if (header.type == .tag) ref.peeled = try r.peeledTo(io, ref.oid);
             }
             try out.append(arena, ref);
         }
         list.refs = try out.toOwnedSlice(arena);
         return list;
+    }
+
+    /// What the tag `oid` peels to by the types the tags name, as git's
+    /// `peel_object` has it: the object at the end need not be here. `null`
+    /// where a tag on the way is missing or malformed.
+    fn peeledTo(r: *Remote, io: Io, oid: Oid) ErrorNamespace.Error!?Oid {
+        const db = r.repo.objectDatabase();
+        var current = oid;
+        while (true) {
+            const found = db.read(io, current) catch |err| switch (err) {
+                error.ObjectNotFound => return null,
+                else => |e| return e,
+            };
+            defer db.allocator().free(found.bytes);
+            var tag = object.Tag.parse(r.gpa, r.repo.objectFormat(), found.bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            defer tag.deinit();
+            if (tag.target_type != .tag) return tag.target;
+            current = tag.target;
+        }
     }
 
     /// Put in `into` — whose `objects/pack` is `pack_dir` — every object

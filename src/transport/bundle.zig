@@ -49,6 +49,8 @@ const ignore = @import("../patterns.zig").ignore;
 const progress_mod = @import("../report.zig").progress;
 const rev_index = @import("../odb/rev_index.zig");
 
+const connected = @import("connected.zig");
+
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 
@@ -350,27 +352,14 @@ pub fn verify(gpa: Allocator, io: Io, db: *odb_mod.Odb, header: *const Header, r
     for (header.prerequisites) |p| {
         if (!try db.exists(io, p.oid)) try missing.append(gpa, p.oid);
     }
-    var connected = missing.items.len == 0;
-    if (connected and header.prerequisites.len != 0) {
+    var whole = missing.items.len == 0;
+    if (whole and header.prerequisites.len != 0) {
         var tips: std.ArrayList(Oid) = .empty;
         defer tips.deinit(gpa);
         for (header.prerequisites) |p| try tips.append(gpa, p.oid);
-        connected = try connectedBelow(gpa, io, db, tips.items, refs);
+        whole = try connected.whole(gpa, io, db, tips.items, refs);
     }
-    return .{ .gpa = gpa, .missing = try missing.toOwnedSlice(gpa), .connected = connected };
-}
-
-/// Whether every object `tips` reach and `refs` do not is in `db`.
-fn connectedBelow(gpa: Allocator, io: Io, db: *odb_mod.Odb, tips: []const Oid, refs: []const Oid) Error!bool {
-    var collected = object_walk.missing(gpa, io, db, tips, .{ .exclude = refs }) catch |err| switch (err) {
-        error.MissingObject, error.ObjectNotFound => return false,
-        else => |e| return e,
-    };
-    defer collected.deinit();
-    for (collected.entries) |entry| {
-        if (!try db.exists(io, entry.oid)) return false;
-    }
-    return true;
+    return .{ .gpa = gpa, .missing = try missing.toOwnedSlice(gpa), .connected = whole };
 }
 
 /// Errors from `repositoryTips`.

@@ -9,7 +9,9 @@
 //! written: something staged is refused, as is a change in the working tree
 //! to a path the merge rewrites or removes, and an untracked file where the
 //! merge puts one. A path the merge does not touch keeps whatever changes it
-//! has, and an ignored file in the way is replaced, both as in git.
+//! has, and an ignored file in the way is replaced, both as in git. A
+//! submodule that holds anything is work too: a merge that puts a file or a
+//! symlink where it stands is refused.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -25,7 +27,9 @@ const WorkTree = aegis.own.Unowned(Io.Dir);
 
 const hash = @import("../hash/hash.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const merge = @import("merge.zig");
+const blob_merge = @import("blob_merge.zig");
 const worktree = @import("../checkout/checkout.zig");
 const names_path = @import("../names.zig").path;
 const fs = @import("../fs/fs.zig");
@@ -37,6 +41,7 @@ const config_mod = @import("../config/config.zig");
 const strategy = @import("strategy.zig");
 const convert = @import("../checkout/convert.zig");
 const attributes = @import("../patterns.zig").attributes;
+const sparse = @import("../patterns.zig").sparse;
 const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 const diff = @import("../diff/diff.zig");
@@ -231,12 +236,7 @@ fn run(
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
 
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) {
-            if (options.blocked) |b| b.set(entry.path);
-            return error.UnmergedIndex;
-        }
-    }
+    try readyIndex(io, db, index, options.blocked);
 
     const ours = switch (sides) {
         .trees => |t| t.ours,
@@ -303,12 +303,7 @@ pub fn fastForward(
     errdefer arena_instance.deinit();
     const arena = arena_instance.allocator();
     if (repo.workDirectory() == null) return error.BareRepository;
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) {
-            if (options.blocked) |b| b.set(entry.path);
-            return error.UnmergedIndex;
-        }
-    }
+    try readyIndex(io, repo.objectDatabase(), index, options.blocked);
     const exact = try indexDiffers(arena, io, repo.objectDatabase(), index, inputs.old) == null;
     var rules = try repo.worktreeRules();
     rules.required_filters = try repo.requiredFilters(arena);
@@ -343,12 +338,7 @@ pub fn applyOctopus(
     const arena = arena_instance.allocator();
     const db = repo.objectDatabase();
     if (repo.workDirectory() == null) return error.BareRepository;
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) {
-            if (options.blocked) |b| b.set(entry.path);
-            return error.UnmergedIndex;
-        }
-    }
+    try readyIndex(io, db, index, options.blocked);
     const ours = try repo.commitTree(io, head);
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
     var rules = try repo.worktreeRules();
@@ -442,11 +432,19 @@ fn carry(
     var conflicted: std.array_hash_map.String(ort.Conflicted) = .empty;
     for (merged.conflicted) |c| try conflicted.put(arena, try arena.dupe(u8, c.path), c);
 
+    var left_out: LeftOut = try .read(gpa, io, repo);
+    defer left_out.deinit();
     var changes: std.ArrayList([]const u8) = .empty;
     var updates: std.array_hash_map.String(?TreeEntry) = .empty;
+    // The paths new to the index that the sparse patterns leave out of the
+    // working tree. A conflict is brought in, because someone has to resolve
+    // it.
+    var skipped: std.StringHashMapUnmanaged(void) = .empty;
     for (desired.keys(), desired.values()) |path, want| {
         try changes.append(arena, path);
-        try updates.put(arena, path, want);
+        if (want != null and index.find(path) == null and !conflicted.contains(path) and left_out.names(path)) {
+            try skipped.put(arena, path, {});
+        } else try updates.put(arena, path, want);
     }
     order.bytes([]const u8, changes.items);
     if (rules.submodules != null) worktree.gitmodulesFirst([]const u8, changes.items);
@@ -455,7 +453,32 @@ fn carry(
 
     // Nothing is written until every change has been checked, by the same
     // rules a checkout keeps.
-    try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &updates }, rules, options);
+    var replaced: worktree.Replaced = .init(gpa);
+    defer replaced.deinit();
+    try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &updates, .db = db }, rules, &replaced, options);
+    // The files the merge writes, in `changes`' order: a clean change to one
+    // that is out of the working tree leaves it out.
+    var writes: std.ArrayList([]const u8) = .empty;
+    for (changes.items) |path| {
+        if (desired.get(path).? == null or skipped.contains(path)) continue;
+        if (index.find(path)) |entry| {
+            if (!conflicted.contains(path) and try staysOut(io, wt, entry.*)) continue;
+        }
+        try writes.append(arena, path);
+    }
+    var write_attrs = try repo.loadAttrs(io);
+    defer write_attrs.deinit();
+    try mergedAttributes(arena, io, db, &write_attrs, merged, writes.items);
+    var conv: convert.Session = .open(gpa, io, .{
+        .wt = .of(wt),
+        .kind = db.objectFormat(),
+        .core = rules.core,
+        .required_filters = rules.required_filters,
+        .drivers = rules.filters,
+        .programs = options.programs,
+    });
+    defer conv.deinit(io);
+    try verifyConversions(arena, &conv, &write_attrs, .{ .paths = writes.items, .desired = &desired }, options.blocked);
     if (options.dry_run) return .{
         .gpa = gpa,
         .arena = arena_instance.state,
@@ -468,22 +491,10 @@ fn carry(
         .renames_clean = merged.renames_clean,
     };
 
+    try replaced.remove(io, wt);
     const outcome_removed = try removeGone(io, wt, index, changes.items, &desired, rules);
-    var write_attrs = try repo.loadAttrs(io);
-    defer write_attrs.deinit();
-    try mergedAttributes(arena, io, db, &write_attrs, merged, changes.items);
     var write_rules = rules;
     write_rules.attrs = &write_attrs;
-
-    var conv: convert.Session = .open(gpa, io, .{
-        .wt = .of(wt),
-        .kind = db.objectFormat(),
-        .core = rules.core,
-        .required_filters = rules.required_filters,
-        .drivers = rules.filters,
-        .programs = options.programs,
-    });
-    defer conv.deinit(io);
     var stats: std.StringHashMapUnmanaged(fs.Stat) = .empty;
     const outcome_written = try writeChanged(.{
         .gpa = gpa,
@@ -491,14 +502,12 @@ fn carry(
         .io = io,
         .wt = .of(wt),
         .db = db,
-        .index = index,
         .conv = &conv,
         .attrs = &write_attrs,
         .rules = write_rules,
-    }, changes.items, &desired, &conflicted, &stats);
+    }, .{ .paths = writes.items, .desired = &desired }, &stats);
 
-    const cache_tree = try index.cacheTree();
-    try updateIndex(arena, index, changes.items, &desired, &conflicted, &stats);
+    try updateIndex(arena, index, .{ .changes = changes.items, .desired = &desired, .conflicted = &conflicted, .stats = &stats, .skipped = &skipped });
 
     const conflicts = try arena.alloc(Conflict, conflicted.count());
     for (conflicted.keys(), conflicted.values(), conflicts) |path, c, *out| {
@@ -511,10 +520,7 @@ fn carry(
     const auto_merge: Oid = merged.tree;
     if (conflicts.len == 0) {
         if (merged.renames_clean) merged_tree = merged.tree;
-        if (merged.index_exact) {
-            cache_tree.root.entry_count = @intCast(index.entries.items.len);
-            cache_tree.root.oid = merged.tree;
-        }
+        if (merged.index_exact) try index.recordTree(merged.tree);
     }
     // The merge's index is `unpack_trees`' result in git, which remembers
     // no resolutions.
@@ -552,8 +558,9 @@ fn refuseUnsafeChanges(desired: *const Desired, protect: names_path.Protect, blo
 }
 
 /// `worktree.verifyUpdates` over what a merge carries into the working
-/// tree, the first path refused into `options.blocked`.
-fn verifyCarry(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.VerifyInputs, rules: worktree.Rules, options: Options) Error!void {
+/// tree, the first path refused into `options.blocked` and the ignored ones
+/// that give way into `replaced`.
+fn verifyCarry(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.VerifyInputs, rules: worktree.Rules, replaced: *worktree.Replaced, options: Options) Error!void {
     var ignore_rules = try repo.loadIgnore(io);
     defer ignore_rules.deinit();
     var obstructions: worktree.Obstructions = .init(gpa);
@@ -563,12 +570,43 @@ fn verifyCarry(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.Verif
         .ignore = &ignore_rules,
         .obstructions = &obstructions,
         .untracked = !options.dry_run,
+        .replaced = replaced,
+        .programs = options.programs,
     }) catch |err| {
         if (obstructions.first()) |path| {
             if (options.blocked) |b| b.set(path);
         }
         return err;
     };
+}
+
+/// The files a carry writes, in the order it writes them, and what goes in
+/// each.
+const Writes = struct {
+    paths: []const []const u8,
+    desired: *const Desired,
+};
+
+/// Refuse a carry that would write a file no conversion can be made for
+/// (`convert.Session.verifyToWorktree`), the path into `blocked`: a required
+/// filter that cannot run, found before anything is removed or written.
+/// `attrs` holds the merged tree's attributes; a `.gitattributes` only the
+/// working tree has is not read here.
+fn verifyConversions(
+    arena: Allocator,
+    conv: *convert.Session,
+    attrs: *const attributes.Attrs,
+    writes: Writes,
+    blocked: ?*Blocked,
+) Error!void {
+    for (writes.paths) |path| {
+        const want = writes.desired.get(path).?.?;
+        if (want.mode == .gitlink or want.mode == .symlink) continue;
+        conv.verifyToWorktree(path, try attrs.lookup(arena, path, .file)) catch |err| {
+            if (blocked) |b| b.set(path);
+            return err;
+        };
+    }
 }
 
 /// Remove what the merge takes away, last path first, so that a directory
@@ -583,7 +621,7 @@ fn removeGone(io: Io, wt: Io.Dir, index: *const Index, changes: []const []const 
         if (desired.get(path).? != null) continue;
         // A path the merge removes is one ours, and so the index, has.
         const entry = index.find(path).?;
-        if (entry.skip_worktree) continue;
+        if (try staysOut(io, wt, entry.*)) continue;
         if (entry.mode == .gitlink) {
             try worktree.removeGitlink(io, wt, path, rules);
             removed += 1;
@@ -627,6 +665,47 @@ fn mergedAttributes(
     try worktree.addTreeAttributes(arena, io, db, write_attrs, &merged_entries);
 }
 
+/// What a sparse checkout leaves out of the working tree.
+pub const LeftOut = struct {
+    /// `core.sparseCheckout`.
+    enabled: bool = false,
+    /// `null` where nothing says which paths are out, and none is.
+    patterns: ?sparse.Patterns = null,
+
+    /// What the repository's configuration and `info/sparse-checkout` say.
+    pub fn read(gpa: Allocator, io: Io, repo: *Repository) Error!LeftOut {
+        const config = repo.configuration();
+        if (!try config.getBool("core.sparsecheckout", false)) return .{};
+        return .{ .enabled = true, .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{
+            .case_fold = repo.settings().ignore_case,
+            .cone = try config.getBool("core.sparsecheckoutcone", false),
+        }) };
+    }
+
+    pub fn deinit(l: *LeftOut) void {
+        if (l.patterns) |*p| p.deinit();
+        l.* = undefined;
+    }
+
+    /// Whether the patterns leave `path` out.
+    pub fn names(l: *const LeftOut, path: []const u8) bool {
+        const patterns = if (l.patterns) |*p| p else return false;
+        return !patterns.includes(path, .file);
+    }
+};
+
+/// Whether `entry` is marked `skip-worktree` and a clean change to it
+/// leaves the working tree alone: it has no file there, or it is a
+/// submodule's. A file that is there, which the check found as the index
+/// has it, changes with the index, as git changes it. An abort puts back
+/// what a merge changed by the same rule.
+pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry) Error!bool {
+    if (!entry.skip_worktree) return false;
+    if (entry.mode == .gitlink) return true;
+    if (!try worktree.realLeadingPath(io, wt, entry.path)) return true;
+    return try fs.statAt(io, wt, entry.path) == null;
+}
+
 /// What `writeChanged` writes with.
 const Writer = struct {
     gpa: Allocator,
@@ -634,42 +713,35 @@ const Writer = struct {
     io: Io,
     wt: WorkTree,
     db: *odb_mod.Odb,
-    index: *const Index,
     conv: *convert.Session,
     attrs: *attributes.Attrs,
     rules: worktree.Rules,
 };
 
-/// Write every file the merge changes, recording each one's stat in
-/// `stats`. How many were written.
-fn writeChanged(
-    w: Writer,
-    changes: []const []const u8,
-    desired: *const Desired,
-    conflicted: *const std.array_hash_map.String(ort.Conflicted),
-    stats: *std.StringHashMapUnmanaged(fs.Stat),
-) Error!u32 {
+/// Write every file of `writes`, recording each one's stat in `stats`. How
+/// many were written.
+fn writeChanged(w: Writer, writes: Writes, stats: *std.StringHashMapUnmanaged(fs.Stat)) Error!u32 {
     var written_count: u32 = 0;
-    for (changes) |path| {
-        const want = (desired.get(path).?) orelse continue;
-        if (w.index.find(path)) |entry| {
-            // A clean change to a path outside the sparse patterns stays out
-            // of the working tree; a conflict is brought in, because someone
-            // has to resolve it.
-            if (entry.skip_worktree and !conflicted.contains(path)) continue;
-        }
+    for (writes.paths) |path| {
+        const want = writes.desired.get(path).?.?;
         // Past a symbolic link nothing is removed; `writeEntry` refuses
         // the write.
         const wt = w.wt.get();
         const in_tree = try worktree.realLeadingPath(w.io, wt, path);
         if (if (in_tree) try fs.statAt(w.io, wt, path) else null) |found| {
             if (found.kind == .directory) {
-                // A submodule's checkout is left as it is, as git leaves it
-                // without `--recurse-submodules`, the index recording the
-                // new commit; with it, the mover moves the submodule.
-                const was_gitlink = if (w.index.find(path)) |old| old.mode == .gitlink else false;
-                if (want.mode == .gitlink and was_gitlink and w.rules.submodules == null) continue;
-                if (!(want.mode == .gitlink and was_gitlink)) try wt.deleteTree(w.io, path);
+                // A directory where a submodule goes is left as it is, as
+                // git leaves it without `--recurse-submodules`, the index
+                // recording the commit; with it, the mover moves the
+                // submodule.
+                if (want.mode == .gitlink) {
+                    if (w.rules.submodules == null) continue;
+                } else {
+                    // `verifyUpdates` let the write through, so a directory
+                    // a file replaces is empty by now, but for what was
+                    // put there since.
+                    try worktree.removeEmptyTree(w.io, wt, path);
+                }
             }
         }
         try w.attrs.enter(w.io, wt, path);
@@ -680,33 +752,37 @@ fn writeChanged(
     return written_count;
 }
 
-/// The index, changed where the merge changed it and nowhere else: every
-/// other entry keeps what the index knew about it, a changed one takes the
-/// stat of what was just written, and a conflict is its stages.
-fn updateIndex(
-    arena: Allocator,
-    index: *Index,
+/// What `updateIndex` brings the index up to.
+const IndexUpdate = struct {
     changes: []const []const u8,
     desired: *const Desired,
     conflicted: *const std.array_hash_map.String(ort.Conflicted),
+    /// The stat of each file written.
     stats: *const std.StringHashMapUnmanaged(fs.Stat),
-) Error!void {
+    /// The new paths the sparse patterns leave out.
+    skipped: *const std.StringHashMapUnmanaged(void),
+};
+
+/// The index, changed where the merge changed it and nowhere else: every
+/// other entry keeps what the index knew about it, a changed one takes the
+/// stat of what was just written, a new one left out of the working tree is
+/// marked `skip-worktree`, and a conflict is its stages.
+fn updateIndex(arena: Allocator, index: *Index, inputs: IndexUpdate) Error!void {
+    const desired = inputs.desired;
+    const conflicted = inputs.conflicted;
     var leaving: std.ArrayList([]const u8) = .empty;
     var coming: std.ArrayList(index_mod.Entry) = .empty;
-    const cache_tree = try index.cacheTree();
-    for (changes) |path| {
-        cache_tree.invalidate(path);
+    for (inputs.changes) |path| {
         const old = index.find(path);
         if (old != null) try leaving.append(arena, path);
         if (conflicted.contains(path)) continue;
         const want = desired.get(path).? orelse continue;
         var entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode };
-        if (old) |o| entry.skip_worktree = o.skip_worktree;
-        if (stats.get(path)) |stat| entry.stat = stat;
+        entry.skip_worktree = if (old) |o| o.skip_worktree else inputs.skipped.contains(path);
+        if (inputs.stats.get(path)) |stat| entry.stat = stat;
         try coming.append(arena, entry);
     }
     for (conflicted.keys(), conflicted.values()) |path, c| {
-        cache_tree.invalidate(path);
         if (!desired.contains(path) and index.find(path) != null) try leaving.append(arena, path);
         for (c.stages, 0..) |stage_entry, at| {
             const st = stage_entry orelse continue;
@@ -882,6 +958,7 @@ const Machinery = struct {
         errdefer m.normalizer.deinit(io);
         m.submodules = if (wt) |dir| .{ .gpa = gpa, .io = io, .wt = .of(dir) } else null;
         const db = repo.objectDatabase();
+        const drivers: blob_merge.Drivers = try .read(arena, repo.configuration());
         m.ort = .{
             .labels = options.blob.labels,
             .conflict_style = options.blob.conflict_style,
@@ -894,10 +971,11 @@ const Machinery = struct {
             .subtree_shift = settings.subtree_shift,
             .rename_limit = merge_config.rename_limit,
             .directory_renames = options.directory_renames orelse merge_config.directory_renames,
+            .diff_drivers = .{ .attrs = &m.attrs, .work_dir = if (wt) |dir| .of(dir) else null, .config = repo.configuration() },
             .attributes = &m.attrs,
             .attributes_dir = if (wt) |dir| .of(dir) else null,
-            .configured_drivers = try configuredDrivers(arena, repo),
-            .default_driver = repo.configuration().get("merge.default"),
+            .configured_drivers = drivers.configured,
+            .default_driver = drivers.default,
             .submodules = if (m.submodules) |*s| &s.interface else null,
             .abbrev_len = abbrev.defaultLength(repo.configuration(), db),
             .blocked = options.blocked,
@@ -992,6 +1070,19 @@ const MergeConfig = struct {
     }
 };
 
+/// Make `index` one a merge can start from: refused with a conflict in it,
+/// and full, an entry for every file of a sparse directory too, as git's
+/// `ensure_full_index` makes it.
+fn readyIndex(io: Io, db: *odb_mod.Odb, index: *Index, blocked: ?*Blocked) Error!void {
+    for (index.entries.items) |entry| {
+        if (entry.stage != 0) {
+            if (blocked) |b| b.set(entry.path);
+            return error.UnmergedIndex;
+        }
+    }
+    try sparse_index.expand(index.gpa, io, index, db, null);
+}
+
 /// `error.DirtyIndex` unless `index` is exactly the tree `ours`, nothing
 /// staged beyond it.
 fn requireIndexIs(arena: Allocator, io: Io, db: *odb_mod.Odb, index: *Index, ours: Oid, blocked: ?*Blocked) Error!void {
@@ -1001,18 +1092,19 @@ fn requireIndexIs(arena: Allocator, io: Io, db: *odb_mod.Odb, index: *Index, our
 }
 
 /// The first path where `index` is not the tree `ours` (`null` the empty
-/// tree), or `null` when it is that tree exactly.
+/// tree), or `null` when it is that tree exactly. A sparse index is made
+/// full to be compared.
 pub fn indexDiffers(arena: Allocator, io: Io, db: *odb_mod.Odb, index: *Index, ours: ?Oid) Error!?[]const u8 {
     const tree = ours orelse return if (index.entries.items.len == 0) null else index.entries.items[0].path;
     var plain = true;
     for (index.entries.items) |entry| {
         if (entry.intent_to_add) plain = false;
     }
-    if (plain) {
-        const cache_tree = try index.cacheTree();
+    if (plain) if (index.cache_tree) |*cache_tree| {
         if (cache_tree.root.isValid() and cache_tree.root.oid != null and cache_tree.root.oid.?.eql(tree) and
             cache_tree.root.entry_count == @as(i64, @intCast(index.entries.items.len))) return null;
-    }
+    };
+    try sparse_index.expand(index.gpa, io, index, db, null);
     var our_entries = try worktree.flatten(arena, io, db, tree);
     for (index.entries.items) |entry| {
         const want = our_entries.get(entry.path);
@@ -1068,15 +1160,91 @@ fn lessThanConflict(_: void, a: Conflict, b: Conflict) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
-/// The names `merge.<name>.driver` configures.
-fn configuredDrivers(arena: Allocator, repo: *Repository) Allocator.Error![]const []const u8 {
-    const names = try repo.configuration().subsections(arena, "merge");
-    var out: std.ArrayList([]const u8) = .empty;
-    for (names) |name| {
-        const key = try arena.print("merge.{s}.driver", .{name});
-        if (repo.configuration().get(key) != null) try out.append(arena, name);
+test "a merge replaces ignored files where it puts a directory or a file, and leaves a directory where a submodule goes, as git's does" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ours = try testgit.Repo.init(gpa, io, &.{});
+    defer ours.deinit();
+    try ours.writeFile(io, "keep", "keep\n");
+    try ours.writeFile(io, "d/t", "tracked\n");
+    try ours.exec(io, &.{ "add", "-A" });
+    try ours.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try ours.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try ours.exec(io, &.{ "rm", "-q", "d/t" });
+    try ours.writeFile(io, "d", "a file\n");
+    try ours.writeFile(io, "out/x", "theirs\n");
+    try ours.exec(io, &.{ "add", "-A" });
+    try ours.exec(io, &.{ "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub" });
+    try ours.exec(io, &.{ "commit", "-q", "-m", "theirs" });
+    try ours.exec(io, &.{ "checkout", "-q", "main" });
+    try ours.writeFile(io, "keep", "ours\n");
+    try ours.exec(io, &.{ "commit", "-q", "-am", "ours" });
+    try ours.writeFile(io, ".git/info/exclude", "*.o\nout\nbuild/\n");
+    try ours.writeFile(io, "out", "ignored\n");
+    try ours.writeFile(io, "d/a.o", "ignored\n");
+    try ours.writeFile(io, "d/build/b", "ignored\n");
+    try ours.writeFile(io, "sub/mine", "mine\n");
+    var theirs = try testgit.Repo.copyOf(gpa, io, &ours);
+    defer theirs.deinit();
+    try theirs.exec(io, &.{ "merge", "-q", "-m", "merged", "side" });
+
+    var repo = try Repository.open(gpa, io, ours.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const head = (try repo.head(io)).?;
+    defer gpa.free(head.name);
+    const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
+    defer gpa.free(side.name);
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{});
+    defer outcome.deinit();
+    try std.testing.expect(outcome.isClean());
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
+    for ([_][]const []const u8{ &.{ "ls-files", "-s" }, &.{ "ls-files", "-o" } }) |args| {
+        const expected = try theirs.run(io, args);
+        defer gpa.free(expected);
+        const actual = try ours.run(io, args);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
     }
-    return out.items;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a file\n", try ours.dir.readFile(io, "d", &buf));
+    try std.testing.expectEqualStrings("theirs\n", try ours.dir.readFile(io, "out/x", &buf));
+    try std.testing.expectEqualStrings("mine\n", try ours.dir.readFile(io, "sub/mine", &buf));
+}
+
+test "a merge changes a file that was only touched, its blob with CRLF endings under text=auto, as git's does" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "a.txt", "one\r\ntwo\r\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "crlf" });
+    try r.writeFile(io, ".gitattributes", "* text=auto\n");
+    try r.exec(io, &.{ "add", ".gitattributes" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "auto" });
+    try r.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try r.writeFile(io, "a.txt", "one\r\nTWO\r\n");
+    try r.exec(io, &.{ "commit", "-q", "-am", "theirs" });
+    try r.exec(io, &.{ "checkout", "-q", "main" });
+    try fs.setTimestamps(io, r.dir, "a.txt", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const head = (try repo.head(io)).?;
+    defer gpa.free(head.name);
+    const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
+    defer gpa.free(side.name);
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{});
+    defer outcome.deinit();
+    try std.testing.expect(outcome.isClean());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("one\r\nTWO\r\n", try r.dir.readFile(io, "a.txt", &buf));
 }
 
 test "a merge reads the trees it changes, not the whole tree" {
@@ -1126,4 +1294,316 @@ test "a merge reads the trees it changes, not the whole tree" {
     // Three hundred folders, of which two changed: a whole-tree walk reads
     // every one of them, more than once.
     try std.testing.expect(reads < 50);
+}
+
+/// The branch checked out in `r` merged with, or with `forward` moved to,
+/// the branch `side`, the index written back.
+fn mergeSide(gpa: Allocator, io: Io, r: *@import("../testing/git.zig").Repo, forward: bool, blocked: *Blocked) !Outcome {
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var locked = try repo.lockIndex(io);
+    defer locked.deinit(io);
+    const ours = (try repo.head(io)).?;
+    defer gpa.free(ours.name);
+    const theirs = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
+    defer gpa.free(theirs.name);
+    var outcome = if (forward)
+        try fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = try repo.commitTree(io, ours.oid), .new = try repo.commitTree(io, theirs.oid) }, .{ .blocked = blocked })
+    else
+        try applyCommits(gpa, io, &repo, .{ .index = &locked.index, .ours = ours.oid, .theirs = theirs.oid }, .{ .blocked = blocked });
+    errdefer outcome.deinit();
+    try locked.commit(io);
+    return outcome;
+}
+
+test "a merge asks a file marked skip-worktree for changes, and moves an unchanged one, as git's does" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "both", "base\n");
+    try source.writeFile(io, "gone", "base\n");
+    try source.writeFile(io, "taken", "base\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-qm", "base" });
+    try source.exec(io, &.{ "checkout", "-qb", "side" });
+    try source.writeFile(io, "both", "theirs\n");
+    try source.writeFile(io, "taken", "theirs\n");
+    try source.exec(io, &.{ "rm", "-q", "gone" });
+    try source.exec(io, &.{ "commit", "-qam", "theirs" });
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+    try source.writeFile(io, "both", "ours\n");
+    try source.exec(io, &.{ "commit", "-qam", "ours" });
+
+    for ([_]?[]const u8{ "both", "gone", "taken", null }) |private| {
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &git, &ours }) |r| {
+            // Marked in the copy, whose refresh passes over a marked entry
+            // and would leave git a stat that is not the copy's file's.
+            try r.exec(io, &.{ "update-index", "--skip-worktree", "both", "gone", "taken" });
+            if (private) |path| try r.writeFile(io, path, "private\n");
+        }
+        git.report_failures = false;
+        var ran = try git.capture(io, &.{ "merge", "-q", "--no-commit", "side" });
+        defer ran.deinit(gpa);
+
+        var blocked: Blocked = .{};
+        if (mergeSide(gpa, io, &ours, false, &blocked)) |merged| {
+            var outcome = merged;
+            defer outcome.deinit();
+            try std.testing.expect(private == null);
+            try expect.equal(@as(usize, 1), outcome.conflicts.len);
+        } else |err| {
+            try expect.equal(error.LocalChangesWouldBeOverwritten, err);
+            try std.testing.expectEqualStrings(private.?, blocked.path());
+        }
+        for ([_][]const u8{ "gone", "taken" }) |path| {
+            const theirs_bytes = try git.readOptional(io, path);
+            defer if (theirs_bytes) |b| gpa.free(b);
+            const our_bytes = try ours.readOptional(io, path);
+            defer if (our_bytes) |b| gpa.free(b);
+            try std.testing.expectEqualStrings(theirs_bytes orelse "(absent)", our_bytes orelse "(absent)");
+        }
+        if (private) |path| {
+            const kept = try ours.readFile(io, path);
+            defer gpa.free(kept);
+            try std.testing.expectEqualStrings("private\n", kept);
+        }
+        const their_index = try git.line(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(their_index);
+        const our_index = try ours.line(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(our_index);
+        try std.testing.expectEqualStrings(their_index, our_index);
+    }
+}
+
+test "a clean change to a skip-worktree path with no file leaves the working tree without one" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "far/f", "base\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-qm", "base" });
+    try r.exec(io, &.{ "checkout", "-qb", "side" });
+    try r.writeFile(io, "far/f", "theirs\n");
+    try r.exec(io, &.{ "commit", "-qam", "theirs" });
+    try r.exec(io, &.{ "checkout", "-q", "main" });
+    try r.exec(io, &.{ "update-index", "--skip-worktree", "far/f" });
+    try r.dir.deleteTree(io, "far");
+    var blocked: Blocked = .{};
+    var outcome = try mergeSide(gpa, io, &r, true, &blocked);
+    defer outcome.deinit();
+    try expect.equal(@as(u32, 0), outcome.written);
+    try std.testing.expectError(error.FileNotFound, r.dir.access(io, "far", .{}));
+}
+
+test "a merge and a fast-forward in a sparse index leave git's index and working tree" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    for ([_][]const u8{ "in/f", "out/f", "out/deep/f", "top" }) |path| try source.writeFile(io, path, "base\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-qm", "base" });
+    try source.exec(io, &.{ "checkout", "-qb", "side" });
+    for ([_][]const u8{ "in/f", "in/new", "out/f", "out/new", "out/newer/f" }) |path| try source.writeFile(io, path, "theirs\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-qm", "theirs" });
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+
+    for ([_]bool{ true, false }) |forward| {
+        if (!forward) {
+            try source.writeFile(io, "top", "ours\n");
+            try source.exec(io, &.{ "commit", "-qam", "ours" });
+        }
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &git, &ours }) |r| {
+            try r.exec(io, &.{ "sparse-checkout", "set", "--cone", "--sparse-index", "in" });
+            const collapsed = try r.run(io, &.{ "ls-files", "--sparse" });
+            defer gpa.free(collapsed);
+            try std.testing.expectEqualStrings("in/f\nout/\ntop\n", collapsed);
+        }
+        try git.exec(io, if (forward) &.{ "merge", "-q", "--ff-only", "side" } else &.{ "merge", "-q", "--no-commit", "side" });
+        var blocked: Blocked = .{};
+        var outcome = try mergeSide(gpa, io, &ours, forward, &blocked);
+        defer outcome.deinit();
+        try std.testing.expect(outcome.isClean());
+
+        const their_index = try git.run(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(their_index);
+        const our_index = try ours.run(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(our_index);
+        try std.testing.expectEqualStrings(their_index, our_index);
+        const inside = try ours.readFile(io, "in/f");
+        defer gpa.free(inside);
+        try std.testing.expectEqualStrings("theirs\n", inside);
+        const new = try ours.readFile(io, "in/new");
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings("theirs\n", new);
+        // Changed there, or new there: out of the working tree all the same.
+        try std.testing.expectError(error.FileNotFound, git.dir.access(io, "out", .{}));
+        try std.testing.expectError(error.FileNotFound, ours.dir.access(io, "out", .{}));
+    }
+}
+
+test "an index with no cache tree is left without one by a merge that cannot name its tree" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "dir/both", "base\n");
+    try source.writeFile(io, "top", "base\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-qm", "base" });
+    try source.exec(io, &.{ "checkout", "-qb", "side" });
+    try source.writeFile(io, "dir/both", "theirs\n");
+    try source.exec(io, &.{ "commit", "-qam", "theirs" });
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+
+    // A fast-forward beside a file staged beyond the old tree, and a merge
+    // that ends in a conflict.
+    for ([_]bool{ true, false }) |forward| {
+        var r = try testgit.Repo.copyOf(gpa, io, &source);
+        defer r.deinit();
+        if (forward) {
+            try r.writeFile(io, "staged", "mine\n");
+        } else {
+            try r.writeFile(io, "dir/both", "ours\n");
+            try r.exec(io, &.{ "commit", "-qam", "ours" });
+        }
+        try r.dir.deleteFile(io, ".git/index");
+        try r.exec(io, &.{ "add", "-A" });
+        {
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            var index = try repo.openIndex(io);
+            defer index.deinit();
+            try std.testing.expect(index.cache_tree == null);
+        }
+        var blocked: Blocked = .{};
+        var outcome = try mergeSide(gpa, io, &r, forward, &blocked);
+        defer outcome.deinit();
+        try expect.equal(@as(usize, if (forward) 0 else 1), outcome.conflicts.len);
+
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        try std.testing.expect(index.cache_tree == null);
+        try r.exec(io, &.{"fsck"});
+    }
+}
+
+test "a merge that puts a file where a populated submodule stands is refused, and takes an empty one's directory" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.exec(io, &.{ "init", "-q", "-b", "main", "lib" });
+    try r.exec(io, &.{ "-C", "lib", "commit", "-q", "--allow-empty", "-m", "lib" });
+    try r.exec(io, &.{ "-c", "advice.addEmbeddedRepo=false", "add", "lib" });
+    try r.exec(io, &.{ "commit", "-qm", "base" });
+    const base = try r.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(base);
+    // The branch replaces the submodule, made without the working tree.
+    try r.writeFile(io, ".git/lib-file", "a file now\n");
+    const blob = try r.line(io, &.{ "hash-object", "-w", ".git/lib-file" });
+    defer gpa.free(blob);
+    const cacheinfo = try gpa.print("100644,{s},lib", .{blob});
+    defer gpa.free(cacheinfo);
+    try r.exec(io, &.{ "rm", "-q", "--cached", "lib" });
+    try r.exec(io, &.{ "update-index", "--add", "--cacheinfo", cacheinfo });
+    try r.exec(io, &.{ "commit", "-qm", "theirs" });
+    try r.exec(io, &.{ "branch", "side" });
+    try r.exec(io, &.{ "reset", "-q", "--soft", base });
+    try r.exec(io, &.{ "reset", "-q", "--mixed" });
+    try r.writeFile(io, "lib/untracked", "work\n");
+
+    for ([_]bool{ true, false }) |forward| {
+        var blocked: Blocked = .{};
+        try std.testing.expectError(error.UntrackedWouldBeOverwritten, mergeSide(gpa, io, &r, forward, &blocked));
+        try std.testing.expectEqualStrings("lib", blocked.path());
+        const kept = try r.readFile(io, "lib/untracked");
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("work\n", kept);
+        try r.dir.access(io, "lib/.git/HEAD", .{});
+    }
+
+    // A file of the person's own in the submodule's place.
+    try r.dir.deleteTree(io, "lib");
+    try r.writeFile(io, "lib", "mine\n");
+    for ([_]bool{ true, false }) |forward| {
+        var blocked: Blocked = .{};
+        try std.testing.expectError(error.UntrackedWouldBeOverwritten, mergeSide(gpa, io, &r, forward, &blocked));
+        try std.testing.expectEqualStrings("lib", blocked.path());
+        const kept = try r.readFile(io, "lib");
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("mine\n", kept);
+    }
+
+    try r.dir.deleteFile(io, "lib");
+    try r.dir.createDir(io, "lib", .default_dir);
+    var blocked: Blocked = .{};
+    var outcome = try mergeSide(gpa, io, &r, true, &blocked);
+    defer outcome.deinit();
+    const written = try r.readFile(io, "lib");
+    defer gpa.free(written);
+    try std.testing.expectEqualStrings("a file now\n", written);
+}
+
+test "a file put into a directory a merge empties for a file, once the merge has looked at it, stays" {
+    const testgit = @import("../testing/git.zig");
+    const shakedown = @import("shakedown");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Another process writes `x/new` just before `x/a` goes.
+    const Racing = struct {
+        failure: ?anyerror = null,
+
+        const Layer = shakedown.Layer(@This(), .{ .dirDeleteFile = delete });
+
+        fn delete(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8) Io.Dir.DeleteFileError!void {
+            const l = Layer.of(userdata);
+            if (std.mem.eql(u8, path, "x/a")) dir.writeFile(l.base, .{ .sub_path = "x/new", .data = "mine\n" }) catch |err| {
+                l.state.failure = err;
+            };
+            return l.base.vtable.dirDeleteFile(l.base.userdata, dir, path);
+        }
+    };
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "x/a", "a\n");
+    try r.writeFile(io, "other", "other\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-qm", "base" });
+    try r.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try r.exec(io, &.{ "rm", "-rq", "x" });
+    try r.writeFile(io, "x", "a file now\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-qm", "theirs" });
+    try r.exec(io, &.{ "checkout", "-q", "-" });
+
+    for ([_]bool{ true, false }) |forward| {
+        var racing: Racing.Layer = .init(io, .{});
+        var blocked: Blocked = .{};
+        try expect.failure(error.UntrackedWouldBeOverwritten, mergeSide(gpa, racing.io(), &r, forward, &blocked));
+        if (racing.state.failure) |err| return err;
+        const kept = try r.readFile(io, "x/new");
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("mine\n", kept);
+        try r.dir.deleteFile(io, "x/new");
+        try r.exec(io, &.{ "reset", "-q", "--hard" });
+    }
 }

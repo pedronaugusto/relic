@@ -36,6 +36,7 @@ const pkt_line = @import("../codec.zig").pkt_line;
 const protocol = @import("../wire.zig").protocol;
 const percent = @import("../text.zig").percent;
 const local = @import("local.zig");
+const submodule = @import("../submodule/submodule.zig");
 const input = @import("input.zig");
 const config_mod = @import("../config/config.zig");
 const date = @import("../text.zig").date;
@@ -77,9 +78,11 @@ pub const Options = struct {
     /// Serve every repository under the root, as `GIT_HTTP_EXPORT_ALL`;
     /// otherwise only one with `git-daemon-export-ok`.
     export_all: bool = false,
-    /// Permission to run a repository's hooks when it is pushed to.
-    /// Without it a repository with hooks refuses a push.
+    /// Permission to run a repository's hooks and filters when it is pushed
+    /// to. Without it a repository with hooks refuses a push.
     programs: ?program.Programs = null,
+    /// `receive_pack.Options.filters`.
+    filters: ?*const submodule.FilterLoader = null,
     caller: *Caller,
 };
 
@@ -189,7 +192,7 @@ pub const Backend = struct {
                 for (listing.refs) |ref| {
                     if (!try remote.repo.objectDatabase().exists(io, ref.oid)) continue;
                     try body.print(arena, "{f}\t{s}\n", .{ ref.oid, ref.name });
-                    if (ref.peeled) |peeled| try body.print(arena, "{f}\t{s}^{{}}\n", .{ peeled, ref.name });
+                    if (ref.peeled) |peeled| if (try remote.repo.objectDatabase().exists(io, peeled)) try body.print(arena, "{f}\t{s}^{{}}\n", .{ peeled, ref.name });
                 }
                 return sendText(io, response, "text/plain", body.items);
             },
@@ -267,7 +270,7 @@ pub const Backend = struct {
                     const host = if (std.mem.findScalarLast(u8, address, ':')) |colon| address[0..colon] else address;
                     who.email = std.mem.print(&email_buf, "{s}@http.{s}", .{ name, std.mem.trim(u8, host, "[]") }) catch name;
                 }
-                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .who = who, .programs = b.options.programs });
+                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .who = who, .programs = b.options.programs, .filters = b.options.filters });
                 defer server.deinit();
                 switch (step) {
                     .advertise => try server.advertise(w),

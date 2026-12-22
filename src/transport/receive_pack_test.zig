@@ -21,6 +21,10 @@ const repo_mod = @import("../repo/repo.zig");
 const push_mod = @import("push.zig");
 const fetch_mod = @import("fetch.zig");
 const testnet = @import("../testing/net.zig");
+const shakedown = @import("shakedown");
+const pkt_line = @import("../codec.zig").pkt_line;
+const local = @import("local.zig");
+const receive_pack = @import("receive_pack.zig");
 
 const zero = "0000000000000000000000000000000000000000";
 
@@ -429,6 +433,30 @@ const Pair = struct {
         }
     }
 
+    /// The source's history ends at `at`, as a clone with a depth leaves it.
+    fn cutSource(p: *Pair, at: []const u8) !void {
+        const oid = try p.source.line(p.io, &.{ "rev-parse", at });
+        defer p.gpa.free(oid);
+        const text = try p.gpa.print("{s}\n", .{oid});
+        defer p.gpa.free(text);
+        try p.source.writeFile(p.io, ".git/shallow", text);
+    }
+
+    /// Both of a bare pair ended with the same shallow boundary, or none.
+    fn expectSameBoundary(p: *Pair) !void {
+        var said: [2][]u8 = undefined;
+        for ([_][]const u8{ p.theirs, p.ours }, &said) |target, *text| {
+            var dir = try Io.Dir.cwd().openDir(p.io, target, .{});
+            defer dir.close(p.io);
+            text.* = dir.readFileAlloc(p.io, "shallow", p.gpa, .unlimited) catch |err| switch (err) {
+                error.FileNotFound => try p.gpa.dupe(u8, "(none)"),
+                else => |e| return e,
+            };
+        }
+        defer for (said) |text| p.gpa.free(text);
+        try testing.expectEqualStrings(said[0], said[1]);
+    }
+
     fn markBoth(p: *Pair, name: []const u8, present: bool, bare: bool) !void {
         for ([_][]const u8{ p.theirs, p.ours }) |target| {
             var dir = try Io.Dir.cwd().openDir(p.io, target, .{});
@@ -743,6 +771,49 @@ test "denyCurrentBranch=updateInstead brings the working tree along with its bra
     try p.both(&.{":refs/heads/side"});
 }
 
+test "denyCurrentBranch=updateInstead compares and writes the working tree through its filters, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const upper = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(upper);
+    const lower = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(lower);
+    var p = try Pair.init(gpa, io, false, &.{
+        .{ "receive.denyCurrentBranch", "updateInstead" },
+        .{ "filter.up.clean", upper },
+        .{ "filter.up.smudge", lower },
+        .{ "filter.up.required", "true" },
+    });
+    defer p.deinit();
+    try p.source.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    for ([_][2][]const u8{
+        .{ "ONE\n", "one\n" },
+        .{ "TWO\n", "two\n" },
+    }) |text| {
+        try p.source.writeFile(io, "a.up", text[0]);
+        try p.source.exec(io, &.{ "add", "-A" });
+        try p.source.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+        try p.both(&.{"main:refs/heads/main"});
+        try p.expectSameWorktrees("");
+        for ([_][]const u8{ p.theirs, p.ours }) |target| {
+            var dir = try Io.Dir.cwd().openDir(io, target, .{});
+            defer dir.close(io);
+            const written = try dir.readFileAlloc(io, "a.up", gpa, .unlimited);
+            defer gpa.free(written);
+            try testing.expectEqualStrings(text[1], written);
+        }
+        // Written again as it was: only the clean filter says it is
+        // unchanged.
+        try p.fileBoth("a.up", text[1], 0o644);
+    }
+    // A change of its own refuses the next push.
+    try p.fileBoth("a.up", "mine\n", 0o644);
+    try p.source.writeFile(io, "a.up", "THREE\n");
+    try p.source.exec(io, &.{ "commit", "-q", "-a", "-m", "filtered" });
+    try p.both(&.{"main:refs/heads/main"});
+    try p.expectSameWorktrees("");
+}
+
 test "a pack below receive.unpackLimit is stored loose and one at it kept, as git's unpack-objects and index-pack store them" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -983,4 +1054,189 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
         try testing.expect(std.mem.startsWith(u8, counted, "count: 0\n"));
         try testing.expect(std.mem.find(u8, counted, "\nin-pack: 0\n") != null);
     }
+}
+
+test "a push from a shallow repository leaves the server's boundary where it is when the history below it is there, as git's receive-pack does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][]const u8{ "false", "true" }) |allowed| {
+        var p = try Pair.init(gpa, io, true, &.{.{ "receive.shallowUpdate", allowed }});
+        defer p.deinit();
+        try p.both(&.{"main:refs/heads/main"});
+        try p.cutSource("main");
+        try testremote.addCommits(gpa, io, &p.source, 3, 1);
+        // A new commit, and a branch at the commit the source's history
+        // ends at, whose history the server has.
+        try p.both(&.{ "main:refs/heads/main", "main~1:refs/heads/base" });
+        try p.expectSameBoundary();
+        // The same commit where no ref of the server's reaches it.
+        try p.gitBoth(&.{ "update-ref", "refs/heads/main", "main~2" });
+        try p.gitBoth(&.{ "update-ref", "-d", "refs/heads/base" });
+        try p.both(&.{"main~1:refs/heads/again"});
+        try p.expectSameBoundary();
+    }
+}
+
+test "a boundary is not taken where a ref written since the push came reaches it" {
+    // git's receive-pack asks its refs as it first read them, so relic is
+    // held to the history alone here.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, true, &.{.{ "receive.shallowUpdate", "true" }});
+    defer p.deinit();
+    try p.both(&.{"main:refs/heads/main"});
+    try p.cutSource("main");
+    const edge = try p.source.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(edge);
+    // No ref of the server's reaches the commit until its hook writes one.
+    try p.gitBoth(&.{ "update-ref", "refs/heads/main", "main~1" });
+    const hook = try gpa.print("#!/bin/sh\ngit update-ref refs/heads/beside {s}\n", .{edge});
+    defer gpa.free(hook);
+    try p.fileBoth("hooks/update", hook, 0o755);
+    const pushed = try p.push(p.ours, true, &.{"main:refs/heads/again"});
+    defer gpa.free(pushed.report);
+    defer gpa.free(pushed.remote_lines);
+    try testing.expect(pushed.ok);
+    var ours = try Io.Dir.cwd().openDir(io, p.ours, .{});
+    defer ours.close(io);
+    try expect.failure(error.FileNotFound, ours.access(io, "shallow", .{}));
+    const counted = try testremote.gitInputEnv(gpa, io, ours, &p.env, &.{ "rev-list", "--count", "refs/heads/again" }, "", true);
+    defer gpa.free(counted);
+    try testing.expectEqualStrings("3", std.mem.trimEnd(u8, counted, "\r\n"));
+}
+
+test "receive.shallowUpdate takes the boundary a push brings with its refs, and without it the push is refused in git's words" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][]const u8{ "false", "true" }) |allowed| {
+        var p = try Pair.init(gpa, io, true, &.{.{ "receive.shallowUpdate", allowed }});
+        defer p.deinit();
+        try p.cutSource("main~1");
+        try p.both(&.{"main:refs/heads/main"});
+        try p.expectSameBoundary();
+        // The history goes on from there.
+        try testremote.addCommits(gpa, io, &p.source, 3, 1);
+        try p.both(&.{"main:refs/heads/main"});
+        try p.expectSameBoundary();
+    }
+}
+
+test "a shallow repository takes a new branch at a commit it has, as git's receive-pack does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, true, &.{});
+    defer p.deinit();
+    try p.both(&.{"main:refs/heads/main"});
+    const edge = try p.source.line(io, &.{ "rev-parse", "main~1" });
+    defer gpa.free(edge);
+    const boundary = try gpa.print("{s}\n", .{edge});
+    defer gpa.free(boundary);
+    // The history below the boundary gone, as it never came.
+    try p.fileBoth("shallow", boundary, 0o644);
+    try p.gitBoth(&.{ "gc", "-q", "--prune=now" });
+    try p.both(&.{ "main:refs/heads/copy", "main~1:refs/heads/edge" });
+    try p.expectSameBoundary();
+}
+
+/// One request answered by relic's receive-pack for `remote`, its report
+/// the caller's.
+fn answered(gpa: Allocator, io: Io, remote: *local.Remote, request: []const u8) ![]u8 {
+    const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
+    var server: receive_pack.Server = try .init(gpa, io, remote, .v0, .{ .stateless = true, .who = who });
+    defer server.deinit();
+    var fixed: Io.Reader = .fixed(request);
+    var buffer: [pkt_line.max_line]u8 = undefined;
+    var in = fixed.limited(.unlimited, &buffer);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try server.serveRequest(&out.writer, &in.interface);
+    return out.toOwnedSlice();
+}
+
+test "a request that ends before its commands do is refused whole, and one that never begins asks for nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.commitsRepo(gpa, io, 0, 1);
+    defer target.deinit();
+    try target.exec(io, &.{ "branch", "a" });
+    try target.exec(io, &.{ "branch", "b" });
+    const tip = try target.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    for ([_][]const u8{ "report-status", "report-status atomic" }) |capabilities| {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/a\x00{s}\n", .{ tip, zero, capabilities });
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/b\n", .{ tip, zero });
+        try pkt_line.flush(&request.writer);
+        const whole = request.written();
+        for (1..whole.len) |end| try expect.failure(error.ProtocolError, answered(gpa, io, &remote, whole[0..end]));
+        const nothing = try answered(gpa, io, &remote, "");
+        defer gpa.free(nothing);
+        try testing.expectEqualStrings("", nothing);
+        const listed = try target.line(io, &.{ "for-each-ref", "--format=%(refname)", "refs/heads" });
+        defer gpa.free(listed);
+        try testing.expectEqualStrings("refs/heads/a\nrefs/heads/b\nrefs/heads/main", listed);
+    }
+}
+
+/// A repository whose `main` is `commits` commits long, a day apart, each
+/// object loose.
+fn longHistory(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {
+    var repo = try testgit.Repo.init(gpa, io, &.{"--bare"});
+    errdefer repo.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (1..commits + 1) |mark| {
+        try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter C <c@example.com> {d} +0000\ndata 0\n", .{ mark, 1_600_000_000 + mark * 86400 });
+        if (mark > 1) try stream.print(gpa, "from :{d}\n", .{mark - 1});
+        try stream.print(gpa, "M 100644 inline file\ndata 4\n{d:0>4}\n\n", .{mark});
+    }
+    try stream.appendSlice(gpa, "done\n");
+    const out = try testremote.gitInput(gpa, io, repo.dir, &.{ "-c", "fastimport.unpackLimit=100000", "fast-import", "--quiet", "--done" }, stream.items);
+    gpa.free(out);
+    return repo;
+}
+
+test "a push of commits the repository's refs reach opens no more files over a long history than over a short one" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 20, 200 }, &opened) |commits, *count| {
+        var target = try longHistory(gpa, io, commits);
+        defer target.deinit();
+        const tip = try target.line(io, &.{ "rev-parse", "main" });
+        defer gpa.free(tip);
+        const below = try target.line(io, &.{ "rev-parse", "main~3" });
+        defer gpa.free(below);
+        const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(path);
+        // The new names, and the pack of no objects that goes with them.
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/at-tip\x00report-status\n", .{ zero, tip });
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/below\n", .{ zero, below });
+        try pkt_line.flush(&request.writer);
+        const header = "PACK\x00\x00\x00\x02\x00\x00\x00\x00";
+        var checksum: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(header, &checksum, .{});
+        try request.writer.writeAll(header);
+        try request.writer.writeAll(&checksum);
+
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        var remote = try local.Remote.open(gpa, faults.io(), path, .{});
+        defer remote.deinit(io);
+        faults.reset();
+        const report = try answered(gpa, faults.io(), &remote, request.written());
+        defer gpa.free(report);
+        count.* = faults.count(.dirOpenFile);
+        try testing.expect(std.mem.find(u8, report, "ok refs/heads/at-tip\n") != null);
+        try testing.expect(std.mem.find(u8, report, "ok refs/heads/below\n") != null);
+    }
+    // One history is longer than the other by 180 commits of three objects.
+    try testing.expect(opened[1] <= opened[0] + 10);
 }

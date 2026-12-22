@@ -330,6 +330,118 @@ test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, 
     for (wanted.items, asked.items) |w, a| try testing.expectEqualStrings(w, a);
 }
 
+test "dumb HTTP: a fetch into a shallow repository stops at its boundary, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    const served = try publishLoose(s, io, &source, "repo.git");
+    const below = std.mem.trimEnd(u8, try s.git(io, &.{ "-C", served, "rev-parse", "main~1" }), "\n");
+    const local = try std.mem.concat(s.arena(), u8, &.{ "file://", served });
+    const made = [2][]const u8{ "git-shallow", "relic-shallow" };
+    for (made) |name| {
+        _ = try s.git(io, &.{ "clone", "-q", "--no-tags", "--single-branch", "--depth", "1", local, name });
+        _ = try s.git(io, &.{ "-C", name, "remote", "set-url", "origin", try s.url("repo.git") });
+        _ = try s.git(io, &.{ "-C", name, "config", "remote.origin.tagOpt", "--no-tags" });
+        // No ref says the boundary commit is here with all below it.
+        for ([_][]const u8{ "refs/heads/main", "refs/remotes/origin/main" }) |ref| _ = try s.git(io, &.{ "-C", name, "update-ref", "-d", ref });
+    }
+    try testremote.addCommits(gpa, io, &source, 10, 1);
+    try source.exec(io, &.{ "push", "-q", served, "HEAD:main" });
+
+    _ = try s.git(io, &.{ "-C", made[0], "fetch", "-q", "origin" });
+    {
+        var dir = try s.out.dir.openDir(io, made[1], .{});
+        defer dir.close(io);
+        var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+        defer repo.deinit(io);
+        var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+        fetched.deinit();
+    }
+    for (made) |name| {
+        try testing.expectEqualStrings("", try s.gitOrEmpty(io, &.{ "-C", name, "cat-file", "-t", below }));
+        try testing.expectEqualStrings("2\n", try s.git(io, &.{ "-C", name, "rev-list", "--count", "refs/remotes/origin/main" }));
+    }
+    try testing.expectEqualStrings(
+        try s.git(io, &.{ "-C", made[0], "rev-list", "--objects", "refs/remotes/origin/main" }),
+        try s.git(io, &.{ "-C", made[1], "rev-list", "--objects", "refs/remotes/origin/main" }),
+    );
+}
+
+test "dumb HTTP: a fetch that ended before an object came asks for that object the next time, and only then writes the ref" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    const served = try publishLoose(s, io, &source, "repo.git");
+    const made = try cloneBoth(s, io, "repo.git", "repo", &.{}, .{ .means = testnet.means(null), .who = who });
+
+    try source.writeFile(io, "fresh.txt", "fresh\n");
+    try source.exec(io, &.{ "add", "fresh.txt" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "fresh" });
+    try source.exec(io, &.{ "push", "-q", served, "HEAD:main" });
+    const blob = std.mem.trimEnd(u8, try s.git(io, &.{ "-C", served, "rev-parse", "main:fresh.txt" }), "\n");
+    const tip = try s.git(io, &.{ "-C", served, "rev-parse", "main" });
+    const before = try s.git(io, &.{ "-C", made.ours, "rev-parse", "refs/remotes/origin/main" });
+    const path = try std.mem.concat(s.arena(), u8, &.{ "objects/", blob[0..2], "/", blob[2..] });
+    var served_dir = try Io.Dir.cwd().openDir(io, served, .{});
+    defer served_dir.close(io);
+    try served_dir.rename(path, served_dir, "held-back", io);
+
+    var dir = try Io.Dir.cwd().openDir(io, made.ours, .{});
+    defer dir.close(io);
+    for ([_]bool{ false, true }) |whole| {
+        if (whole) try served_dir.rename("held-back", served_dir, path, io);
+        var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+        defer repo.deinit(io);
+        const fetched = fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+        if (whole) {
+            var outcome = try fetched;
+            outcome.deinit();
+        } else try expect.failure(error.ObjectMissing, fetched);
+        try testing.expectEqualStrings(if (whole) tip else before, try s.git(io, &.{ "-C", made.ours, "rev-parse", "refs/remotes/origin/main" }));
+    }
+    try testing.expectEqualStrings("fresh\n", try s.git(io, &.{ "-C", made.ours, "cat-file", "blob", blob }));
+    _ = try s.git(io, &.{ "-C", made.ours, "fsck", "--strict", "--no-dangling", "--no-progress" });
+}
+
+test "dumb HTTP: a host that refuses HEAD and answers other than 404 for a file it lacks is listed and fetched from, as git's dumb client does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]std.http.Status{ .forbidden, .internal_server_error }) |absent| {
+        const s = try Served.init(gpa, io, .{ .absent = absent });
+        defer s.deinit();
+        var source = try testremote.historyRepo(gpa, io, 3);
+        defer source.deinit();
+        const served = try s.publish(io, &source, "packed.git");
+        _ = try s.git(io, &.{ "-C", served, "repack", "-a", "-d", "-q" });
+        _ = try s.git(io, &.{ "-C", served, "update-server-info" });
+        const remote = try s.url("packed.git");
+        try testing.expectEqualStrings(try s.git(io, &.{ "ls-remote", remote }), try lsRemote(s, io, remote));
+
+        for ([_][]const u8{ "by-git", "by-relic" }) |name| {
+            _ = try s.git(io, &.{ "init", "-q", "--initial-branch=main", name });
+            _ = try s.git(io, &.{ "-C", name, "remote", "add", "origin", remote });
+        }
+        _ = try s.git(io, &.{ "-C", "by-git", "fetch", "-q", "origin" });
+        {
+            var dir = try s.out.dir.openDir(io, "by-relic", .{});
+            defer dir.close(io);
+            var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+            defer repo.deinit(io);
+            var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+            fetched.deinit();
+        }
+        const refs = [_][]const u8{ "for-each-ref", "--format=%(refname) %(objectname)" };
+        try testing.expectEqualStrings(try s.git(io, &([_][]const u8{ "-C", "by-git" } ++ refs)), try s.git(io, &([_][]const u8{ "-C", "by-relic" } ++ refs)));
+        _ = try s.git(io, &.{ "-C", "by-relic", "fsck", "--strict", "--no-dangling", "--no-progress" });
+    }
+}
+
 test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as git's dumb client asks for them" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -453,6 +565,54 @@ test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a re
 
     // A push goes nowhere: git's needs WebDAV.
     try expect.failure(error.DumbHttpPushUnsupported, transport.Session.open(gpa, io, try s.url("whole.git"), .{ .service = .receive_pack }, .{ .who = who, .means = testnet.means(.{ .environ = &s.env }) }));
+}
+
+test "dumb HTTP: objects redirected to another host come from there, each asked for where the repository is, with its credential, as git's dumb client asks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    // The host the objects moved to has them under `/files/` alone.
+    const objects = try Served.init(gpa, io, .{ .files = true });
+    defer objects.deinit();
+    {
+        var dir = try Io.Dir.cwd().openDir(io, try publishLoose(objects, io, &source, "repo.git"), .{});
+        defer dir.close(io);
+        try dir.deleteFile(io, "HEAD");
+    }
+    const elsewhere = try gpa.print("http://127.0.0.1:{d}", .{objects.server.port});
+    defer gpa.free(elsewhere);
+    var follow = try config_mod.Config.parseText(gpa, "[http]\n\tfollowRedirects = true\n", .command);
+    defer follow.deinit();
+    {
+        const s = try Served.init(gpa, io, .{ .redirect_objects = true, .redirect_to = elsewhere });
+        defer s.deinit();
+        _ = try publishLoose(s, io, &source, "repo.git");
+        const made = try cloneBoth(s, io, "repo.git", "elsewhere", &.{ "-c", "http.followRedirects=true" }, .{ .means = testnet.means(null), .who = who, .config = &follow });
+        try expectSameClone(s, io, made.theirs, made.ours, false);
+    }
+    const s = try Served.init(gpa, io, .{ .redirect_objects = true, .redirect_to = elsewhere, .basic_auth = .{ .user = "ada", .password = "secret" } });
+    defer s.deinit();
+    _ = try publishLoose(s, io, &source, "repo.git");
+    const seen_before = (try objects.server.requests(objects.arena())).len;
+    const made = try s.target(io, "with-credential");
+    var dir = made.dir;
+    defer dir.close(io);
+    const remote = try s.arena().print("http://ada:secret@127.0.0.1:{d}/repo.git", .{s.server.port});
+    var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &follow, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+    repo.deinit(io);
+    // The repository's host is shown the credential with every object asked
+    // for, the other host never.
+    var asked: usize = 0;
+    var here = std.mem.tokenizeScalar(u8, try s.server.requests(s.arena()), '\n');
+    while (here.next()) |line| if (std.mem.find(u8, line, "/objects/") != null) {
+        asked += 1;
+        try testing.expect(std.mem.endsWith(u8, line, " auth"));
+    };
+    try testing.expect(asked > 1);
+    const there = (try objects.server.requests(objects.arena()))[seen_before..];
+    try testing.expect(there.len != 0);
+    try testing.expect(std.mem.find(u8, there, " auth") == null);
 }
 
 test "dumb HTTP: a cancel that stops any read of an answer or of the cookie file is Canceled, not a broken or corrupt download" {

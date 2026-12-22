@@ -258,6 +258,9 @@ pub const HttpServer = struct {
     pub const HttpOptions = struct {
         /// Answer 401 unless the request carries this user and password.
         basic_auth: ?struct { user: []const u8, password: []const u8 } = null,
+        /// Under `basic_auth`, let anyone `GET` and hold only a `POST` to
+        /// it, as a server set up to ask at the service does.
+        post_auth_only: bool = false,
         /// Also accept `Authorization: Bearer <token>`, and offer it in the
         /// 401's challenges after `Basic`.
         bearer: ?[]const u8 = null,
@@ -282,6 +285,9 @@ pub const HttpServer = struct {
         rate_limit: ?struct { times: u32, retry_after: ?[]const u8 = null } = null,
         /// Send this `Set-Cookie` with every answer of git's backend.
         set_cookie: ?[]const u8 = null,
+        /// Send git's backend's content types in capitals and with a
+        /// `charset`, as a framework in front of it may.
+        loose_content_type: bool = false,
         /// Wait this long before answering a `POST`, as a server that has
         /// stopped sending does.
         stall: ?Io.Duration = null,
@@ -299,9 +305,14 @@ pub const HttpServer = struct {
         /// request, so requests overlap as long as they do on a slow host:
         /// for a test of how many a client makes at once.
         static_backend: bool = false,
+        /// Under `static`, answer this for a file that is not there, and for
+        /// `HEAD` though it is, as a bucket does that says nothing of what
+        /// it does not show; `null` is a plain host's 404, `HEAD` served.
+        absent: ?std.http.Status = null,
         /// Answer a `GET` under a repository's `objects/` with a redirect
         /// to the same file under `/files/`, as a host that moved its
         /// objects does: every request after the first is redirected.
+        /// `redirect_to` names another server for them, too.
         redirect_objects: bool = false,
     };
 
@@ -492,8 +503,10 @@ pub const HttpServer = struct {
 
     fn serveFile(s: *HttpServer, arena: Allocator, request: *std.http.Server.Request, sub_path: []const u8) !void {
         const full = try std.Io.Dir.path.join(arena, &.{ s.root, sub_path });
-        const data = Io.Dir.cwd().readFileAlloc(s.io, full, arena, .limited(1 << 30)) catch
-            return request.respond("", .{ .status = .not_found, .keep_alive = s.options.keep_alive });
+        const kept_back = s.options.absent != null and std.mem.endsWith(u8, sub_path, "/HEAD");
+        const read: ?[]u8 = if (kept_back) null else Io.Dir.cwd().readFileAlloc(s.io, full, arena, .limited(1 << 30)) catch null;
+        const data = read orelse
+            return request.respond("", .{ .status = s.options.absent orelse .not_found, .keep_alive = s.options.keep_alive });
         return request.respond(data, .{ .keep_alive = s.options.keep_alive });
     }
 
@@ -547,7 +560,7 @@ pub const HttpServer = struct {
             return try arena.print("{s}{s}{s}{s}", .{ s.options.redirect_to orelse "", path["/moved".len..], if (query.len != 0) "?" else "", query });
         }
         if (s.options.redirect_objects and !std.mem.startsWith(u8, path, "/files/") and std.mem.find(u8, path, "/objects/") != null) {
-            return try arena.print("/files{s}", .{path});
+            return try arena.print("{s}/files{s}", .{ s.options.redirect_to orelse "", path });
         }
         return null;
     }
@@ -586,7 +599,7 @@ pub const HttpServer = struct {
         if (s.options.static and !s.options.static_backend and method == .GET and hostedAsIs(path)) return s.serveFile(arena, request, path[1..]);
 
         var remote_user: ?[]const u8 = null;
-        if (s.options.basic_auth) |auth| {
+        if (s.options.basic_auth) |auth| if (method == .POST or !s.options.post_auth_only) {
             const expected_plain = try arena.print("{s}:{s}", .{ auth.user, auth.password });
             const encoder = std.base64.standard.Encoder;
             const expected = try arena.alloc(u8, "Basic ".len + encoder.calcSize(expected_plain.len));
@@ -607,7 +620,7 @@ pub const HttpServer = struct {
                 return request.respond(s.options.refusal_text orelse "", .{ .status = .unauthorized, .keep_alive = s.options.keep_alive, .extra_headers = challenge.items });
             }
             remote_user = auth.user;
-        }
+        };
 
         var body: []const u8 = "";
         if (method == .POST) {
@@ -657,6 +670,9 @@ pub const HttpServer = struct {
             const value = std.mem.trim(u8, line[colon + 1 ..], " ");
             if (std.ascii.eqlIgnoreCase(name, "status")) {
                 status = std.fmt.parseInt(u16, value[0..3], 10) catch 500;
+            } else if (s.options.loose_content_type and std.ascii.eqlIgnoreCase(name, "content-type")) {
+                const capitals = try std.ascii.allocUpperString(arena, value);
+                try response_headers.append(arena, .{ .name = name, .value = try arena.print("{s} ; charset=utf-8", .{capitals}) });
             } else try response_headers.append(arena, .{ .name = name, .value = value });
         }
         if (s.options.set_cookie) |cookie| try response_headers.append(arena, .{ .name = "Set-Cookie", .value = cookie });

@@ -232,6 +232,27 @@ test "a version 2 hook decides what status looks at, as git's does" {
     try pair.status(io, .all);
 }
 
+test "a name the monitor spells in another case is the entry's, as git takes it under core.ignoreCase" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // A file, and a directory with its `/` and without.
+    for ([_][]const u8{ "t2\x00D/C\x00new\x00", "t2\x00D/\x00", "t2\x00D/E\x00D/c\x00" }) |changed| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, "2");
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "core.ignoreCase", "true" });
+        try pair.answer(io, "2", "t1\x00");
+        try pair.status(io, .no);
+
+        try pair.writeBoth(io, "d/c", "c changed\n");
+        try pair.answer(io, "2", changed);
+        try pair.status(io, .no);
+        const seen = try pair.ours.run(io, &.{ "status", "--porcelain", "--untracked-files=no" });
+        defer gpa.free(seen);
+        try std.testing.expectEqualStrings(" M d/c\n", seen);
+    }
+}
+
 test "git believes what this package's index vouches for, and the other way round" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

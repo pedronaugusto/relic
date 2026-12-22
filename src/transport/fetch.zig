@@ -61,12 +61,14 @@ const index_pack = @import("../odb/index_pack.zig");
 const progress_mod = @import("../report.zig").progress;
 const credential = @import("../wire.zig").credential;
 const auth = @import("../wire.zig").auth;
+const connection = @import("../wire.zig").connection;
 const warning = @import("../report.zig").warning;
 const fsck = @import("../object/fsck.zig");
 const promisors = @import("../wire.zig").promisors;
 const accelerators = @import("../maintenance/maintenance.zig");
 const maintenance_mod = @import("../maintenance/run.zig");
 const alternate_refs = @import("alternate_refs.zig");
+const connected = @import("connected.zig");
 const Apart = @import("apart.zig").Apart;
 
 const Oid = hash.Oid;
@@ -144,7 +146,11 @@ pub const Options = struct {
     prefetch: bool = false,
     /// Add to `FETCH_HEAD` rather than replace it.
     append: bool = false,
-    /// Update every ref or none: one transaction instead of one per ref.
+    /// Update every ref or none, the pruned ones among them: one
+    /// transaction instead of one per ref. When an update is refused no
+    /// ref is written or deleted, `refs/remotes/<name>/HEAD` neither,
+    /// `FETCH_HEAD` is left empty (as it was under `append`) and no
+    /// submodule is gone into, as git leaves them.
     atomic: bool = false,
     /// Who the reflog entries are written as, and when. relic reads no
     /// clock and no identity.
@@ -223,6 +229,9 @@ pub const Options = struct {
     /// Filled in, when the operation fails for want of a credential, with
     /// what a person needs to put it right: see `auth.Failure`.
     auth_failure: ?*auth.Failure = null,
+    /// Where the last thing said about a failure to reach the remote is kept,
+    /// for a message beside the error: see `transport.Options.message`.
+    message: ?*connection.Message = null,
     /// Where what git would print as a warning goes, as values: see
     /// `warning.Warnings`.
     warnings: ?*warning.Warnings = null,
@@ -296,9 +305,12 @@ pub const Outcome = struct {
     pub const Error = ErrorNamespace.Error;
 
     arena: std.heap.ArenaAllocator,
+    /// What was decided for each ref. An atomic fetch with one refused
+    /// (`anyRejected`) wrote none of them.
     updates: []const Update,
     /// Remote-tracking refs deleted because their source is gone.
     pruned: []const []const u8,
+    /// The lines of `FETCH_HEAD` that are this fetch's.
     fetch_head: []const HeadEntry,
     /// The pack that came and is kept, or `null` when nothing new was
     /// needed or what came was stored loose; `objects` counts it either way.
@@ -449,11 +461,13 @@ pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8,
     const autotags = planned.autotags;
 
     // A working tree's branch is never fetched into.
-    if (!options.update_head_ok) try refuseCheckedOut(arena, gpa, io, repo, map.items, &local);
+    if (!options.update_head_ok) try refuseCheckedOut(arena, gpa, io, repo, map.items);
 
     // Prune first, as git does, so a ref that moved to a name nested
-    // under a pruned one can be created.
-    const pruned: []const []const u8 = if (prune) try pruneStale(arena, gpa, io, repo, local_refs.entries, map.items, asked.specs) else &.{};
+    // under a pruned one can be created. An atomic fetch prunes with its
+    // updates.
+    const stale: []const Stale = if (prune) try staleRefs(arena, gpa, local_refs.entries, map.items, asked.specs) else &.{};
+    if (!options.atomic) try pruneStale(io, repo, stale);
 
     var boundary_change: BoundaryChange = .{ .old = repo.objectDatabase().shallow };
     defer boundary_change.release(gpa);
@@ -477,18 +491,20 @@ pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8,
 
     // The refs, in git's order: those for merging first.
     const plan = try planUpdates(arena, gpa, io, repo, .{ map.items, backfill }, try url_mod.anonymize(arena, url), rla, options, &local);
-    try writeRefs(io, repo, plan.pending, options, plan.updates);
+    const written = try writeRefs(io, repo, plan.pending, options, plan.updates, stale);
+    const fetch_head: []const HeadEntry = if (written) plan.fetch_head else &.{};
 
-    if (follow_head) try setRemoteHead(gpa, io, repo, &remote, remote_refs.refs, follow, options);
+    if (follow_head and written) try setRemoteHead(gpa, io, repo, &remote, remote_refs.refs, follow, options);
 
-    if (options.write_fetch_head) try writeFetchHead(gpa, io, repo, plan.fetch_head, options.append);
-    try brought.settle(io, repo, &outcome, options.keep or promisor or (checks != null and checks.?.strict));
+    if (options.write_fetch_head) try writeFetchHead(gpa, io, repo, fetch_head, options.append);
+    try brought.settle(io, repo, &outcome, .{ .kept = options.keep or promisor or (checks != null and checks.?.strict), .warnings = options.warnings });
     try brought.finish(io, options.warnings);
 
     if (options.write_commit_graph orelse try repo.configuration().getBool("fetch.writecommitgraph", false)) try writeCommitGraph(gpa, io, repo, options.warnings);
     outcome.updates = plan.updates;
-    outcome.pruned = pruned;
-    outcome.fetch_head = plan.fetch_head;
+    outcome.fetch_head = fetch_head;
+    if (!written) return outcome;
+    outcome.pruned = try staleNames(arena, stale);
     outcome.submodules = try fetchSubmodules(arena, gpa, io, repo, .{ .tips = try fetchedTips(arena, map.items, &local), .hidden = try refTips(arena, local_refs.entries), .warnings = options.warnings }, options);
     return outcome;
 }
@@ -739,32 +755,31 @@ const Brought = struct {
     }
 
     /// What came, into `outcome`, stored as git's `get_pack` decides:
-    /// `unpack-objects` below the unpack limit unless `kept` -- `--keep`, a
-    /// promisor pack, or objects checked one by one, which `index-pack`
+    /// `unpack-objects` below the unpack limit unless `how.kept` -- `--keep`,
+    /// a promisor pack, or objects checked one by one, which `index-pack`
     /// keeps. Here once the refs name what came, as for a push received.
-    fn settle(b: *Brought, io: Io, repo: *Repository, outcome: *Outcome, kept: bool) Error!void {
+    fn settle(b: *Brought, io: Io, repo: *Repository, outcome: *Outcome, how: struct { kept: bool, warnings: ?*warning.Warnings }) Error!void {
         outcome.pack = b.packs[0].name;
         outcome.objects = b.packs[0].objects;
         // With packs named by URI, git's `get_pack` keeps the pack.
-        if (kept or b.uri_packs.len != 0) return;
-        if (try b.unpackSmall(io, repo, try unpackLimit(repo.configuration()))) outcome.pack = null;
+        if (how.kept or b.uri_packs.len != 0) return;
+        if (try b.unpackSmall(io, repo, .{ .limit = try unpackLimit(repo.configuration()), .warnings = how.warnings })) outcome.pack = null;
     }
 
-    /// Each pack of fewer than `limit` objects stored loose
-    /// (`Odb.unpackPack`), every one when `limit` is zero, as git's
+    /// Each pack of fewer than `how.limit` objects stored loose
+    /// (`Odb.unpackPack`), every one when the limit is zero, as git's
     /// fetch-pack reads no count then. Whether the first one was. A pack
-    /// that cannot be is left as it came.
-    fn unpackSmall(b: *Brought, io: Io, repo: *Repository, limit: u64) Error!bool {
+    /// that cannot be is left as it came. Each one's `.keep` stands until
+    /// its objects are stored, so nobody counts on a pack about to go.
+    fn unpackSmall(b: *Brought, io: Io, repo: *Repository, how: struct { limit: u64, warnings: ?*warning.Warnings }) Error!bool {
         var first = false;
         for (&b.packs, 0..) |*came, i| {
             const name = came.name orelse continue;
-            if (limit != 0 and came.objects >= limit) continue;
-            if (came.keep) |*t| t.deinit(io);
-            came.keep = null;
-            var hex: [hash.max_hex_len]u8 = undefined;
-            var name_buf: [96]u8 = undefined;
-            const base = std.mem.print(&name_buf, "pack-{s}", .{name.hex(&hex)}) catch assert.never("the longest hex name is 64 digits, 69 bytes with pack-");
-            repo.objectDatabase().unpackPack(io, base) catch |err| switch (err) {
+            if (how.limit != 0 and came.objects >= how.limit) continue;
+            repo.objectDatabase().unpackPack(io, name, .{
+                .held = if (came.keep) |*t| t[0..1] else &.{},
+                .warnings = how.warnings,
+            }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 // the pack still holds every object
@@ -799,10 +814,6 @@ fn bringObjects(
     boundary_change: *BoundaryChange,
     b: Bringing,
 ) Error!Brought {
-    // The objects: everything the map names that is not here yet.
-    // Deepening asks again for what is here: its history is what is
-    // wanted.
-    const wants = try wantsInOrder(arena, io, repo, b.remote_refs, b.map, b.deepen != null);
     const restrict = try resolveTips(arena, gpa, io, repo, b.options.negotiation_restrict orelse b.remote.negotiation_restrict, "--negotiation-restrict", b.options.warnings);
     // git's v0 takes what is common from every ref the server advertised,
     // v2 from those `ls-refs` listed.
@@ -813,6 +824,12 @@ fn bringObjects(
     defer if (advertised) |*list| list.deinit();
     const tips = try negotiationTips(arena, gpa, io, repo, b.local_refs, if (advertised) |list| list.refs else b.remote_refs, b.options, .{ .restrict = restrict, .deepen = b.deepen != null });
     const include = try resolveTips(arena, gpa, io, repo, b.options.negotiation_include orelse b.remote.negotiation_include, "--negotiation-include", b.options.warnings);
+    // The objects: everything the map names that is not here whole.
+    // Deepening asks again for what is here: its history is what is
+    // wanted.
+    const here: Here = .{ .known = try .of(arena, tips.known), .partial = b.promisor or partial.promisorRemote(repo.configuration()) != null };
+    const had: Oid.Set = if (b.deepen != null) .empty else try objectsHad(arena, gpa, io, repo, b.map, here);
+    const wants = try wantsInOrder(arena, b.remote_refs, b.map, &had);
 
     var opened_pack_dir = try repo.objectDatabase().openPackDirectory(io);
 
@@ -854,6 +871,22 @@ fn bringObjects(
 
     try boundary_change.take(arena, gpa, repo, &shallow_info, session.advertisedShallow(), b.deepen != null);
 
+    // Everything below the fetched refs is here.
+    var fresh = try receivedIndex(gpa, io, repo, pack_dir, fetched.pack);
+    defer if (fresh) |*index| index.deinit();
+    const came: ?*const pack.Index = if (fresh) |*index| index else null;
+    try checkConnected(arena, gpa, io, repo, .{
+        .fresh = came,
+        .links = &links,
+        .map = b.map,
+        // Where the boundary moves back, what a ref names had its history
+        // end there until now, so all of it is walked, as git walks it.
+        .here = if (b.deepen != null) .{ .known = try .of(arena, &.{}), .partial = here.partial } else here,
+        .had = &had,
+        .promisor = b.promisor,
+        .missing = b.options.missing,
+    });
+
     // Tags that point at what the fetch brought.
     var tag_pack: Came = .{};
     errdefer if (tag_pack.keep) |*t| t.deinit(io);
@@ -863,25 +896,21 @@ fn bringObjects(
             .local = b.local,
             .map = b.map,
             .tips = tips,
+            .here = here,
             .progress = b.options.progress,
             .receive = try receiveOptions(repo, b.checks, b.promisor, b.options.warnings, null),
             .came = &tag_pack,
+            .missing = b.options.missing,
         })
     else
         &.{};
 
-    // Everything below the fetched refs is here: what came in the pack is
-    // walked into, what was here before is taken to be whole.
-    try checkConnected(arena, gpa, io, repo, .{
-        .pack_dir = .of(pack_dir),
-        .pack = fetched.pack,
-        .links = &links,
+    try settleRemoteRoots(arena, gpa, io, repo, .{
+        .fresh = came,
         .passes = .{ b.map, backfill },
         .remote_roots = boundary_change.remote_roots,
         .old_boundary = &boundary_change.old,
-        .promisor = b.promisor,
         .update_shallow = b.options.update_shallow,
-        .missing = b.options.missing,
     });
 
     if (boundary_change.moved) try repo.writeShallow(io);
@@ -1018,6 +1047,8 @@ pub fn fetchMany(gpa: Allocator, io: Io, repo: *Repository, names: []const []con
             next = batch_end;
         }
         for (apart) |*a| try a.merge(each);
+        // Each wrote the boundary it was given through a handle of its own.
+        try repo.rereadShallow(io);
     } else for (names, results) |name, *result| {
         fetchOne(gpa, io, repo, name, each, result);
         try canceled(result.*);
@@ -1130,17 +1161,25 @@ const Following = struct {
     local: *const LocalIndex,
     map: []const MapEntry,
     tips: Tips,
+    here: Here,
     progress: ?progress_mod.Progress,
     receive: index_pack.Options,
     came: *Came,
+    missing: ?*Oid,
 };
 
 /// git's automatic tag following: the remote tags that point at what the
-/// fetch brought, with the objects of those not here yet fetched too.
+/// fetch brought, with the objects of those not here whole fetched too.
+/// What the fetch brought is known to be whole by now.
 fn followTags(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, session: *transport.Session, pack_dir: Io.Dir, f: Following) Error![]MapEntry {
     var backfill: std.ArrayList(MapEntry) = .empty;
     try findNonLocalTags(arena, gpa, io, repo, f.remote_refs, f.local, &backfill, f.map);
-    const missing_tags = try wantsInOrder(arena, io, repo, f.remote_refs, backfill.items, false);
+    var known: std.ArrayList(Oid) = .empty;
+    try known.appendSlice(arena, f.here.known.oids);
+    for (f.map) |entry| try known.append(arena, entry.oid);
+    const here: Here = .{ .known = try .of(arena, known.items), .partial = f.here.partial };
+    const had = try objectsHad(arena, gpa, io, repo, backfill.items, here);
+    const missing_tags = try wantsInOrder(arena, f.remote_refs, backfill.items, &had);
     if (missing_tags.oids.len == 0) return backfill.items;
     const fetched = try session.fetch(gpa, io, .{ .db = repo.objectDatabase(), .pack_dir = .of(pack_dir), .request = .{
         .wants = missing_tags.oids,
@@ -1151,6 +1190,9 @@ fn followTags(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sessi
     } }, .{ .progress = f.progress, .receive = f.receive });
     f.came.* = .{ .name = fetched.pack, .objects = fetched.objects, .keep = fetched.keep };
     takeFetchedValues(session, backfill.items);
+    var tags: std.ArrayList(Oid) = .empty;
+    for (backfill.items) |entry| try tags.append(arena, entry.oid);
+    try checkHere(arena, gpa, io, repo, tags.items, .{ .here = here, .had = &had, .missing = f.missing });
     return backfill.items;
 }
 
@@ -1230,11 +1272,16 @@ fn askedRefspecs(
     }
 
     // `pruneTags` is a refspec: fetching every tag is how it knows which
-    // are gone.
+    // are gone. A configured remote's joins its own, a URL's too where
+    // settings are kept for it; any other URL's is all that is asked for,
+    // unless the caller names refspecs, which prune no tags.
     var configured: std.ArrayList(Refspec) = .empty;
     try configured.appendSlice(arena, remote.fetch);
-    if (tags_refspec and remote.name != null) {
-        try configured.append(arena, try Refspec.parse("refs/tags/*:refs/tags/*", .fetch, repo.objectFormat()));
+    if (tags_refspec) {
+        const every_tag = try Refspec.parse("refs/tags/*:refs/tags/*", .fetch, repo.objectFormat());
+        if (remote.configured) {
+            try configured.append(arena, every_tag);
+        } else if (cli.items.len == 0) try cli.append(arena, every_tag);
     }
 
     var branch_merge: []const []const u8 = &.{};
@@ -1267,6 +1314,7 @@ fn openSession(gpa: Allocator, io: Io, repo: *Repository, remote: *const remote_
         .progress = options.progress,
         .prompt = options.prompt,
         .auth_failure = options.auth_failure,
+        .message = options.message,
         .warnings = options.warnings,
         // A credential's expiry is checked against the caller's time.
         .now = gitdate.timestamp(options.who.when_secs),
@@ -1367,70 +1415,111 @@ fn refMap(
                 // value before anything is appended.
                 const entry = map.items[i];
                 const dst = (try spec.mapSource(arena, entry.name)) orelse continue;
+                if (!validLocal(dst)) continue;
                 try map.append(arena, .{ .name = entry.name, .oid = entry.oid, .dst = dst, .force = spec.force, .status = .ignore });
             }
         }
     }
 
     try applyNegative(arena, &map, asked.specs);
-    try removeDuplicates(&map);
+    _ = try removeDuplicates(gpa, &map);
     return .{ .map = map, .autotags = autotags };
 }
 
 /// `error.WouldUpdateCheckedOutBranch` when the map would write a branch a
-/// working tree has checked out.
-fn refuseCheckedOut(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, map: []const MapEntry, local: *const LocalIndex) Error!void {
+/// working tree has checked out, one with no commit yet included: git's
+/// `check_not_current_branch`.
+fn refuseCheckedOut(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, map: []const MapEntry) Error!void {
     const checked_out = try checkedOutBranches(arena, gpa, io, repo);
     for (map) |entry| {
         const dst = entry.dst orelse continue;
         for (checked_out) |branch| {
-            if (!std.mem.eql(u8, branch, dst)) continue;
-            if (local.names.contains(dst)) return error.WouldUpdateCheckedOutBranch;
+            if (std.mem.eql(u8, branch, dst)) return error.WouldUpdateCheckedOutBranch;
         }
     }
 }
 
-/// Delete the local refs `specs` keep whose remote ref the map no longer
-/// fetches, with their logs: git's `prune_refs`. The names deleted, in
-/// `arena`.
-fn pruneStale(
+/// A local ref whose remote ref is gone, and the object it named when the
+/// refs were listed.
+const Stale = struct { name: []const u8, oid: Oid };
+
+/// The local refs `specs` keep whose remote ref the map no longer fetches:
+/// git's `get_stale_heads`. In `arena`.
+fn staleRefs(
     arena: Allocator,
     gpa: Allocator,
-    io: Io,
-    repo: *Repository,
     local_refs: []const refs_mod.Named,
     map: []const MapEntry,
     specs: []const Refspec,
-) Error![]const []const u8 {
-    var pruned: std.ArrayList([]const u8) = .empty;
+) Error![]const Stale {
+    var stale: std.ArrayList(Stale) = .empty;
     var fetched_names: std.StringHashMapUnmanaged(void) = .empty;
     defer fetched_names.deinit(gpa);
     for (map) |m| try fetched_names.put(gpa, m.name, {});
     for (local_refs) |entry| {
-        if (entry.target == .symbolic) continue;
+        const oid = switch (entry.target) {
+            .direct => |oid| oid,
+            .symbolic => continue,
+        };
         var matched = false;
-        var stale = true;
+        var gone = true;
         for (specs) |spec| {
             if (spec.negative) continue;
             const source = (try spec.mapDestination(arena, entry.name)) orelse continue;
             matched = true;
-            if (fetched_names.contains(source)) stale = false;
+            if (fetched_names.contains(source)) gone = false;
         }
-        if (!matched or !stale) continue;
+        if (matched and gone) try stale.append(arena, .{ .name = try arena.dupe(u8, entry.name), .oid = oid });
+    }
+    return stale.items;
+}
+
+/// How many refs one transaction prunes. Each transaction reads and writes
+/// `packed-refs` once, however many it deletes, and holds a lock file open
+/// for each ref until it ends.
+const prune_batch = 100;
+
+/// Delete the stale refs, with their logs: git's `prune_refs`. A ref that
+/// has moved since it was listed is kept, and the prune refused.
+fn pruneStale(io: Io, repo: *Repository, stale: []const Stale) Error!void {
+    var next: usize = 0;
+    while (next < stale.len) {
+        var end = next + 1;
+        while (end < stale.len and end - next < prune_batch and !sharesLock(stale[next..end], stale[end].name)) end += 1;
         var tx = repo.beginRefs();
         defer tx.deinit(io);
-        try tx.delete(entry.name, .{ .matches = entry.target.direct });
+        try deleteStale(&tx, stale[next..end]);
         // Deleting the ref deletes its log, in either format.
         try tx.commit(io, null);
-        try pruned.append(arena, try arena.dupe(u8, entry.name));
+        next = end;
     }
-    return pruned.items;
+}
+
+/// Whether `name` differs from a ref of `batch` by case alone. A file
+/// system that folds case has one lock file for the two, so one transaction
+/// cannot hold both.
+fn sharesLock(batch: []const Stale, name: []const u8) bool {
+    for (batch) |ref| {
+        if (std.ascii.eqlIgnoreCase(ref.name, name)) return true;
+    }
+    return false;
+}
+
+fn deleteStale(tx: *refs_mod.Transaction, stale: []const Stale) Error!void {
+    for (stale) |ref| try tx.delete(ref.name, .{ .matches = ref.oid });
+}
+
+fn staleNames(arena: Allocator, stale: []const Stale) Allocator.Error![]const []const u8 {
+    const names = try arena.alloc([]const u8, stale.len);
+    for (names, stale) |*name, ref| name.* = ref.name;
+    return names;
 }
 
 /// What negotiation starts from: every local ref's object and `HEAD`'s,
 /// what the alternates' refs name (git's `insert_one_alternate_object`),
-/// and those of them the server also advertised.
-const Tips = struct { ours: []const Oid, common: []const Oid };
+/// and those of them the server also advertised. `known` is the first of
+/// these whatever the negotiation is restricted to.
+const Tips = struct { ours: []const Oid, common: []const Oid, known: []const Oid };
 
 /// git's `fetch.negotiationAlgorithm`, `feature.experimental` making
 /// `skipping` the default, as `prepare_repo_settings` reads them.
@@ -1519,9 +1608,9 @@ fn negotiationTips(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, 
         var ours: std.ArrayList(Oid) = .empty;
         try ours.appendSlice(arena, only);
         try ours.appendSlice(arena, tips.items[tips.items.len - alternates ..]);
-        return .{ .ours = ours.items, .common = common };
+        return .{ .ours = ours.items, .common = common, .known = tips.items };
     }
-    return .{ .ours = tips.items, .common = common };
+    return .{ .ours = tips.items, .common = common, .known = tips.items };
 }
 
 /// git's `mark_complete_and_common_ref`: the commits complete here -- the
@@ -1611,53 +1700,140 @@ fn takeFetchedValues(session: *const transport.Session, entries: []MapEntry) voi
     };
 }
 
-/// What `checkConnected` walks.
+/// What a fetch takes to be here with everything below it.
+const Here = struct {
+    known: Known,
+    /// Objects may be left out of this repository on purpose, promised by
+    /// a remote: what is not here says nothing, and an object that is here
+    /// is taken to be whole.
+    partial: bool,
+
+    /// What the refs, `HEAD` and the alternates' refs name.
+    const Known = struct {
+        oids: []const Oid,
+        set: Oid.Set,
+
+        fn of(arena: Allocator, oids: []const Oid) Allocator.Error!Known {
+            var set: Oid.Set = .empty;
+            try set.ensureTotalCapacity(arena, @intCast(oids.len));
+            for (oids) |oid| set.putAssumeCapacity(oid, {});
+            return .{ .oids = oids, .set = set };
+        }
+    };
+};
+
+/// git's `check_exist_and_connected`: the objects of `entries` that need
+/// not be asked for. One a ref names is had where it exists; the others that
+/// exist are had when everything they reach past the refs is here, and
+/// otherwise none of them is. In `arena`.
+fn objectsHad(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, entries: []const MapEntry, here: Here) Error!Oid.Set {
+    const db = repo.objectDatabase();
+    var had: Oid.Set = .empty;
+    var unnamed: std.ArrayList(Oid) = .empty;
+    for (entries) |entry| {
+        if (had.contains(entry.oid) or !try db.exists(io, entry.oid)) continue;
+        if (here.partial or here.known.set.contains(entry.oid)) {
+            try had.put(arena, entry.oid, {});
+        } else try unnamed.append(arena, entry.oid);
+    }
+    if (unnamed.items.len == 0) return had;
+    const whole = connected.whole(gpa, io, db, unnamed.items, here.known.oids) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // What cannot be read is asked for again.
+        else => false,
+    };
+    if (whole) for (unnamed.items) |oid| try had.put(arena, oid, {});
+    return had;
+}
+
+/// The index of the pack that came, `null` when none did.
+fn receivedIndex(gpa: Allocator, io: Io, repo: *Repository, pack_dir: Io.Dir, name: ?Oid) Error!?pack.Index {
+    const oid = name orelse return null;
+    var hex: [hash.max_hex_len]u8 = undefined;
+    var idx_buf: [96]u8 = undefined;
+    const idx_name = std.mem.print(&idx_buf, "pack-{s}.idx", .{oid.hex(&hex)}) catch assert.never("the longest hex name is 64 digits, 73 bytes with the words around it");
+    return try pack.Index.open(gpa, io, pack_dir, idx_name, .{ .kind = repo.objectFormat() });
+}
+
+/// What `checkConnected` checks.
 const Received = struct {
-    pack_dir: aegis.own.Unowned(Io.Dir),
-    /// The pack that came, if one did.
-    pack: ?Oid,
+    /// The index of the pack that came, if one did.
+    fresh: ?*const pack.Index,
     links: *const index_pack.Links,
+    map: []const MapEntry,
+    here: Here,
+    /// What was here whole before.
+    had: *const Oid.Set,
+    promisor: bool,
+    missing: ?*Oid,
+};
+
+/// Everything below the map's refs is here: every name the pack holds is
+/// looked up, and where the history leaves the pack -- a commit's parent, or
+/// a ref whose object did not come in it -- `checkHere` takes it on.
+fn checkConnected(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, r: Received) Error!void {
+    const db = repo.objectDatabase();
+    var tips: std.ArrayList(Oid) = .empty;
+    for (r.map) |entry| try tips.append(arena, entry.oid);
+    var outside: std.ArrayList(Oid) = .empty;
+    if (r.fresh) |index| {
+        try object_walk.checkReceived(gpa, io, db, tips.items, .{ .fresh = index, .links = r.links, .missing_out = r.missing, .promisor = r.promisor });
+        for (tips.items) |tip| if ((try index.find(tip)) == null) try outside.append(arena, tip);
+        if (!r.here.partial) for (r.links.parents.items) |pair| {
+            const child, const parent = pair;
+            if (db.isShallow(child) or r.here.known.set.contains(parent) or (try index.find(parent)) != null) continue;
+            try outside.append(arena, parent);
+        };
+    } else outside = tips;
+    try checkHere(arena, gpa, io, repo, outside.items, .{ .here = r.here, .had = r.had, .missing = r.missing });
+}
+
+/// How `checkHere` checks.
+const HereOptions = struct {
+    here: Here,
+    /// What was checked before.
+    had: *const Oid.Set,
+    missing: ?*Oid,
+};
+
+/// `error.MissingObject` unless each of `oids` is here, and everything it
+/// reaches that the refs do not.
+fn checkHere(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, oids: []const Oid, o: HereOptions) Error!void {
+    const db = repo.objectDatabase();
+    var seen: Oid.Set = .empty;
+    var unnamed: std.ArrayList(Oid) = .empty;
+    for (oids) |oid| {
+        if (o.had.contains(oid) or (try seen.getOrPut(arena, oid)).found_existing) continue;
+        if (!try db.exists(io, oid)) {
+            if (o.missing) |out| out.* = oid;
+            return error.MissingObject;
+        }
+        if (o.here.partial or o.here.known.set.contains(oid)) continue;
+        try unnamed.append(arena, oid);
+    }
+    if (unnamed.items.len == 0) return;
+    if (try connected.whole(gpa, io, db, unnamed.items, o.here.known.oids)) return;
+    // Which object it is, for `Options.missing`.
+    if (o.missing) |out| try object_walk.checkConnected(gpa, io, db, unnamed.items, .{ .missing_out = out });
+    return error.MissingObject;
+}
+
+/// What `settleRemoteRoots` settles.
+const RemoteRoots = struct {
+    fresh: ?*const pack.Index,
     /// The map, then the tags fetched after it.
     passes: [2][]MapEntry,
     /// A shallow remote's roots this fetch did not ask for.
     remote_roots: []const Oid,
     /// The boundary before the fetch.
     old_boundary: *const Oid.Set,
-    promisor: bool,
     update_shallow: bool,
-    missing: ?*Oid,
 };
 
-/// Everything below the fetched refs is here: what came in the pack is
-/// walked into, what was here before is taken to be whole. A shallow
-/// remote's roots are taken, as `update_shallow` says, only where a ref
-/// needs them; a ref that needs one not taken is marked rejected.
-fn checkConnected(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, r: Received) Error!void {
-    var all_tips: std.ArrayList(Oid) = .empty;
-    for (r.passes) |entries| for (entries) |entry| try all_tips.append(arena, entry.oid);
-    var fresh: ?pack.Index = null;
-    defer if (fresh) |*index| index.deinit();
-    if (r.pack) |name| {
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var idx_buf: [96]u8 = undefined;
-        const idx_name = std.mem.print(&idx_buf, "pack-{s}.idx", .{name.hex(&hex)}) catch assert.never("the longest hex name is 64 digits, 73 bytes with the words around it");
-        fresh = try pack.Index.open(gpa, io, r.pack_dir.get(), idx_name, .{ .kind = repo.objectFormat(), .max_bytes = 1 << 30 });
-    }
-    if (fresh) |*index| {
-        object_walk.checkReceived(gpa, io, repo.objectDatabase(), all_tips.items, .{ .fresh = index, .links = r.links, .missing_out = r.missing, .promisor = r.promisor }) catch |err| switch (err) {
-            error.MissingObject => return error.MissingObject,
-            else => |e| return e,
-        };
-    } else {
-        // No pack came: every tip was here already, and what was here is
-        // whole below it. Only that each is here is checked, where git's
-        // `--not --all` walk has nothing to walk.
-        for (all_tips.items) |tip| {
-            if (try repo.objectDatabase().exists(io, tip)) continue;
-            if (r.missing) |out| out.* = tip;
-            return error.MissingObject;
-        }
-    }
+/// A shallow remote's roots are taken, as `update_shallow` says, only where
+/// a ref needs them; a ref that needs one not taken is marked rejected.
+fn settleRemoteRoots(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, r: RemoteRoots) Error!void {
     if (r.remote_roots.len == 0) return;
     // Which refs need which of the remote's roots: git's
     // `assign_shallow_commits_to_refs`, walking what came in the
@@ -1665,11 +1841,11 @@ fn checkConnected(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, r
     var needed: Oid.Set = .empty;
     var roots: Oid.Set = .empty;
     for (r.remote_roots) |oid| {
-        const arrived = if (fresh) |*index| (try index.find(oid)) != null else false;
+        const arrived = if (r.fresh) |index| (try index.find(oid)) != null else false;
         if (arrived) try roots.put(arena, oid, {});
     }
     for (r.passes) |entries| for (entries) |*entry| {
-        const reached = try rootsReached(arena, io, repo, entry.oid, &roots, if (fresh) |*index| index else null, r.old_boundary);
+        const reached = try rootsReached(arena, io, repo, entry.oid, &roots, r.fresh, r.old_boundary);
         if (reached.len == 0) continue;
         if (r.update_shallow) {
             for (reached) |root| try needed.put(arena, root, {});
@@ -1730,9 +1906,9 @@ fn planUpdates(
                     });
                 }
                 const dst = entry.dst orelse continue;
-                // `fetchMap` keeps only destinations under `refs/` with a
-                // well-formed name.
-                assert.invariant(validLocal(dst), "fetchMap keeps only well-formed destinations under refs/");
+                // `refMap` and `findNonLocalTags` keep only destinations
+                // under `refs/` with a well-formed name.
+                assert.invariant(validLocal(dst), "the map keeps only well-formed destinations under refs/");
                 const decision = try decide(gpa, io, repo, entry.*, dst, options.force, local);
                 try updates.append(arena, .{
                     .remote_ref = entry.name,
@@ -1763,9 +1939,10 @@ const Pending = struct {
 };
 
 /// Write the updates: each under its own lock, as git's fetch does, or all
-/// under one when `atomic` asks — in which case a refused update anywhere
-/// leaves every ref as it was, as git's `--atomic` does.
-fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Options, updates: []const Update) Error!void {
+/// under one when `atomic` asks, with the stale refs deleted in it — in
+/// which case a refused update anywhere leaves every ref as it was, as
+/// git's `--atomic` does. Whether the refs were written.
+fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Options, updates: []const Update, stale: []const Stale) Error!bool {
     if (!options.atomic) {
         for (pending) |p| {
             var tx = repo.beginRefs();
@@ -1773,17 +1950,19 @@ fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Optio
             try tx.update(p.name, .{ .direct = p.new }, expectation(p.old));
             try tx.commit(io, .{ .who = options.who, .message = p.message, .policy = repo.reflogPolicy() });
         }
-        return;
+        return true;
     }
     for (updates) |u| {
-        if (u.rejected()) return;
+        if (u.rejected()) return false;
     }
-    if (pending.len == 0) return;
+    if (pending.len == 0 and stale.len == 0) return true;
     var tx = repo.beginRefs();
     defer tx.deinit(io);
+    try deleteStale(&tx, stale);
     // One transaction, each ref's log line in its own words.
     for (pending) |p| try tx.change(p.name, .{ .direct = p.new }, expectation(p.old), .{ .message = p.message });
     try tx.commit(io, .{ .who = options.who, .policy = repo.reflogPolicy() });
+    return true;
 }
 
 fn expectation(old: ?Oid) refs_mod.Expected {
@@ -1962,6 +2141,8 @@ fn findNonLocalTags(
         // twice; before it, git takes a tag the command line named without
         // a place to keep it as well, and so does this.
         if (queued.contains(ref.name) or added.contains(ref.name)) continue;
+        // The server's name for it is the local ref's too.
+        if (!validLocal(ref.name)) continue;
         var reachable = try repo.objectDatabase().exists(io, ref.oid);
         if (!reachable) {
             if (ref.peeled) |peeled| reachable = try repo.objectDatabase().exists(io, peeled);
@@ -2010,26 +2191,48 @@ fn applyNegative(arena: Allocator, map: *std.ArrayList(MapEntry), specs: []const
     map.shrinkRetainingCapacity(kept);
 }
 
+/// Names by their bytes, each comparison of two counted.
+const CountedNames = struct {
+    compared: *usize,
+
+    pub fn hash(_: CountedNames, name: []const u8) u64 {
+        return std.hash_map.hashString(name);
+    }
+
+    pub fn eql(names: CountedNames, a: []const u8, b: []const u8) bool {
+        names.compared.* += 1;
+        return std.mem.eql(u8, a, b);
+    }
+};
+
 /// git's `ref_remove_duplicates`: two entries keeping the same local ref
 /// are one entry when they come from the same remote ref, and a refusal
-/// when they do not.
-fn removeDuplicates(map: *std.ArrayList(MapEntry)) Error!void {
+/// when they do not. How many times two names were compared: about as often
+/// as a local ref is named twice.
+fn removeDuplicates(gpa: Allocator, map: *std.ArrayList(MapEntry)) Error!usize {
+    var compared: usize = 0;
+    const names: CountedNames = .{ .compared = &compared };
+    // Each local ref, to the entry kept for it.
+    var taken: std.HashMapUnmanaged([]const u8, usize, CountedNames, std.hash_map.default_max_load_percentage) = .empty;
+    defer taken.deinit(gpa);
     var kept: usize = 0;
-    outer: for (map.items) |entry| {
+    for (map.items) |entry| {
         if (entry.dst) |dst| {
-            for (map.items[0..kept]) |earlier| {
-                const earlier_dst = earlier.dst orelse continue;
-                if (!std.mem.eql(u8, earlier_dst, dst)) continue;
+            const found = try taken.getOrPutContext(gpa, dst, names);
+            if (found.found_existing) {
+                const earlier = map.items[found.value_ptr.*];
                 if (!std.mem.eql(u8, earlier.name, entry.name) and earlier.status != .ignore and entry.status != .ignore) {
                     return error.ConflictingRefspecs;
                 }
-                continue :outer;
+                continue;
             }
+            found.value_ptr.* = kept;
         }
         map.items[kept] = entry;
         kept += 1;
     }
     map.shrinkRetainingCapacity(kept);
+    return compared;
 }
 
 /// The remote's boundary commits `tip`'s new history reaches: walked
@@ -2094,8 +2297,8 @@ const Wants = struct { oids: []const Oid, names: []const []const u8 };
 
 /// The objects to ask for, as git's fetch-pack asks: each advertised ref
 /// the map fetches, in the order the server advertised them, whose object
-/// is not here — one line per ref, so two refs at one commit ask twice.
-fn wantsInOrder(arena: Allocator, io: Io, repo: *Repository, advertised: []const protocol.RemoteRef, entries: []const MapEntry, all: bool) Error!Wants {
+/// is not `had` — one line per ref, so two refs at one commit ask twice.
+fn wantsInOrder(arena: Allocator, advertised: []const protocol.RemoteRef, entries: []const MapEntry, had: *const Oid.Set) Allocator.Error!Wants {
     var names: std.StringHashMapUnmanaged(void) = .empty;
     for (entries) |entry| try names.put(arena, entry.name, {});
     var wants: std.ArrayList(Oid) = .empty;
@@ -2104,7 +2307,7 @@ fn wantsInOrder(arena: Allocator, io: Io, repo: *Repository, advertised: []const
     for (advertised) |ref| {
         if (ref.unborn or !names.contains(ref.name)) continue;
         if ((try listed.getOrPut(arena, ref.name)).found_existing) continue;
-        if (!all and try repo.objectDatabase().exists(io, ref.oid)) continue;
+        if (had.contains(ref.oid)) continue;
         try wants.append(arena, ref.oid);
         try want_names.append(arena, ref.name);
     }
@@ -2113,7 +2316,7 @@ fn wantsInOrder(arena: Allocator, io: Io, repo: *Repository, advertised: []const
     for (entries) |entry| {
         if (listed.contains(entry.name)) continue;
         if ((try listed.getOrPut(arena, entry.name)).found_existing) continue;
-        if (!all and try repo.objectDatabase().exists(io, entry.oid)) continue;
+        if (had.contains(entry.oid)) continue;
         try wants.append(arena, entry.oid);
         try want_names.append(arena, entry.name);
     }
@@ -2367,7 +2570,9 @@ fn remoteHeadBranch(remote_refs: []const protocol.RemoteRef) ?[]const u8 {
     return found;
 }
 
+const builtin = @import("builtin");
 const testing = std.testing;
+const shakedown = @import("shakedown");
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
 
@@ -2416,6 +2621,11 @@ const Twins = struct {
     /// the other, and check they left the same refs, the same reflog
     /// messages and the same `FETCH_HEAD`.
     fn fetchBoth(t: *Twins, gpa: Allocator, io: Io, git_args: []const []const u8, options: Options) !Outcome {
+        return t.fetchBothFrom(gpa, io, "origin", git_args, options);
+    }
+
+    /// `fetchBoth` from `remote`, which `git_args` name for git.
+    fn fetchBothFrom(t: *Twins, gpa: Allocator, io: Io, remote: []const u8, git_args: []const []const u8, options: Options) !Outcome {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.append(gpa, "fetch");
@@ -2427,7 +2637,7 @@ const Twins = struct {
         defer repo.deinit(io);
         var opts = options;
         opts.who = test_who;
-        var outcome = try fetch(gpa, io, &repo, "origin", opts);
+        var outcome = try fetch(gpa, io, &repo, remote, opts);
         errdefer outcome.deinit();
         try expect.equal(git_failed, outcome.anyRejected());
 
@@ -2491,6 +2701,86 @@ test "a malformed feature.experimental or unpack limit is refused, as git dies o
         var config = try config_mod.Config.parseText(gpa, text, .local);
         defer config.deinit();
         try expect.failure(error.NotAnInteger, unpackLimit(&config));
+    }
+}
+
+test "a ref a server names as no ref may be named is kept nowhere: not as a tag followed, nor where the configured refspecs would keep it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    try here.addRemote(io, "origin", "elsewhere");
+    try here.exec(io, &.{ "config", "--add", "remote.origin.fetch", "refs/heads/v*:refs/odd/*" });
+    var repo = try Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+    var remote = try remote_mod.Remote.get(gpa, repo.configuration(), repo.objectFormat(), "origin");
+    defer remote.deinit();
+    const tip: Oid = try .parse(.sha1, "1111111111111111111111111111111111111111");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var listed: protocol.RefList = .{ .arena = .init(gpa), .refs = &.{
+        .{ .name = "refs/heads/main", .oid = tip },
+        .{ .name = "refs/heads/v.1", .oid = tip },
+        .{ .name = "refs/heads/x..y", .oid = tip },
+        .{ .name = "refs/tags/a..b", .oid = tip },
+        .{ .name = "refs/tags/good", .oid = tip },
+        .{ .name = "refs/tags/x.lock", .oid = tip },
+    } };
+    defer listed.deinit();
+    var no_refs = try repo.refStore().list(gpa, io, "refs/");
+    defer no_refs.deinit();
+    var local = try LocalIndex.init(gpa, &no_refs);
+    defer local.deinit(gpa);
+    for ([_][]const []const u8{ &.{}, &.{"refs/heads/v.1:refs/heads/kept"} }) |given| {
+        var branch_config: ?remote_mod.Branch = null;
+        defer if (branch_config) |*b| b.deinit();
+        const asked = try askedRefspecs(arena, gpa, io, &repo, &remote, given, false, &branch_config);
+        const planned = try refMap(arena, gpa, io, &repo, &remote, &listed, asked, .auto, &local);
+        var good = false;
+        for (planned.map.items) |entry| {
+            const dst = entry.dst orelse continue;
+            try testing.expect(validLocal(dst));
+            if (std.mem.eql(u8, dst, "refs/tags/good")) good = true;
+        }
+        try testing.expect(good);
+    }
+}
+
+test "one local ref is kept from one remote ref, and refs kept apart are not compared with each other" {
+    const gpa = testing.allocator;
+    const oid: Oid = try .parse(.sha1, "1111111111111111111111111111111111111111");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]usize{ 1000, 2000 }) |refs| {
+        var map: std.ArrayList(MapEntry) = .empty;
+        for (0..refs) |i| {
+            const name = try arena.print("refs/heads/topic/{d:0>4}", .{i});
+            try map.append(arena, .{ .name = name, .oid = oid, .dst = try arena.print("refs/remotes/origin/topic/{d:0>4}", .{i}), .force = true, .status = .not_for_merge });
+        }
+        const compared = try removeDuplicates(gpa, &map);
+        try expect.equal(refs, map.items.len);
+        try testing.expect(compared <= refs);
+    }
+
+    const Case = struct { name: []const u8, status: HeadStatus, left: ?usize };
+    for ([_]Case{
+        // The same remote ref again, and one the command line did not name.
+        .{ .name = "refs/heads/a", .status = .merge, .left = 2 },
+        .{ .name = "refs/heads/b", .status = .ignore, .left = 2 },
+        .{ .name = "refs/heads/b", .status = .merge, .left = null },
+    }) |case| {
+        var map: std.ArrayList(MapEntry) = .empty;
+        try map.append(arena, .{ .name = "refs/heads/a", .oid = oid, .dst = "refs/heads/kept", .force = false, .status = .merge });
+        try map.append(arena, .{ .name = case.name, .oid = oid, .dst = "refs/heads/kept", .force = true, .status = case.status });
+        // One kept nowhere is never one of two.
+        try map.append(arena, .{ .name = "refs/heads/a", .oid = oid, .dst = null, .force = false, .status = .merge });
+        if (case.left) |left| {
+            _ = try removeDuplicates(gpa, &map);
+            try expect.equal(left, map.items.len);
+            try testing.expect(!map.items[0].force);
+        } else try expect.failure(error.ConflictingRefspecs, removeDuplicates(gpa, &map));
     }
 }
 
@@ -2650,6 +2940,48 @@ test "named refspecs, pruning and every tag are what git makes of them" {
     defer atomic.deinit();
 }
 
+test "a fetch from a URL prunes as fetch.prune and fetch.pruneTags say, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 3);
+    defer twins.deinit(gpa);
+    const url = twins.source_path;
+    const every_branch = "+refs/heads/*:refs/remotes/there/*";
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.setConfig(io, "fetch.prune", "true");
+    try twins.source.exec(io, &.{ "branch", "gone" });
+    var with_gone = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .who = test_who, .refspecs = &.{every_branch} });
+    with_gone.deinit();
+    try twins.source.exec(io, &.{ "branch", "-D", "gone" });
+    // Tags are pruned where no refspec is named, and kept where one is.
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
+        try twin.setConfig(io, "fetch.pruneTags", "true");
+        try twin.exec(io, &.{ "tag", "only-here", "refs/remotes/there/main" });
+    }
+    var pruned = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .who = test_who, .refspecs = &.{every_branch} });
+    defer pruned.deinit();
+    try expect.equal(@as(usize, 1), pruned.pruned.len);
+    try testing.expectEqualStrings("refs/remotes/there/gone", pruned.pruned[0]);
+    var tags = try twins.fetchBothFrom(gpa, io, url, &.{url}, .{ .means = .none, .who = test_who });
+    defer tags.deinit();
+    try expect.equal(@as(usize, 1), tags.pruned.len);
+    try testing.expectEqualStrings("refs/tags/only-here", tags.pruned[0]);
+
+    // Refspecs kept for the URL are fetched and pruned beside the tags.
+    const slash = if (builtin.target.os.tag == .windows) "/" else "";
+    const kept = try gpa.print("file://{s}{s}", .{ slash, twins.source_path });
+    defer gpa.free(kept);
+    const key = try gpa.print("remote.{s}.fetch", .{kept});
+    defer gpa.free(key);
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
+        try twin.setConfig(io, key, "+refs/heads/*:refs/remotes/kept/*");
+        try twin.exec(io, &.{ "update-ref", "refs/remotes/kept/gone", "refs/remotes/there/main" });
+        try twin.exec(io, &.{ "tag", "only-here", "refs/remotes/there/main" });
+    }
+    var beside = try twins.fetchBothFrom(gpa, io, kept, &.{kept}, .{ .means = .none, .who = test_who });
+    defer beside.deinit();
+    try expect.equal(@as(usize, 2), beside.pruned.len);
+}
+
 test "a non-fast-forward and a moved tag are refused as git refuses them, and forced as git forces them" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2692,6 +3024,148 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
     try testing.expect(!forced.anyRejected());
 }
 
+test "an atomic fetch with a refused update writes no ref and prunes none, as git fetch --atomic does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 3);
+    defer twins.deinit(gpa);
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
+        try twin.setConfig(io, "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*");
+    }
+    try twins.source.exec(io, &.{ "branch", "gone" });
+    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    defer first.deinit();
+
+    // One branch moves on, one is rewritten and one is gone.
+    try testremote.addCommits(gpa, io, &twins.source, 10, 1);
+    try twins.source.exec(io, &.{ "branch", "-D", "gone" });
+    try twins.source.exec(io, &.{ "checkout", "-q", "side" });
+    try twins.source.exec(io, &.{ "commit", "-q", "--amend", "-m", "rewritten" });
+    try twins.source.exec(io, &.{ "checkout", "-q", "main" });
+    var appended = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "--append", "origin" }, .{
+        .means = .none,
+        .who = test_who,
+        .atomic = true,
+        .prune = true,
+        .append = true,
+    });
+    defer appended.deinit();
+    var refused = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "origin" }, .{ .means = .none, .who = test_who, .atomic = true, .prune = true });
+    defer refused.deinit();
+    for ([_]*const Outcome{ &appended, &refused }) |outcome| {
+        try testing.expect(outcome.anyRejected());
+        try expect.equal(@as(usize, 0), outcome.pruned.len);
+        try expect.equal(@as(usize, 0), outcome.fetch_head.len);
+    }
+    const gone = try twins.by_relic.line(io, &.{ "rev-parse", "--verify", "refs/remotes/origin/gone" });
+    gpa.free(gone);
+
+    // Nothing refused, the refs are written and the stale one pruned.
+    var forced = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "--force", "origin" }, .{
+        .means = .none,
+        .who = test_who,
+        .atomic = true,
+        .prune = true,
+        .force = true,
+        .reflog_action = "fetch --atomic --prune --force origin",
+    });
+    defer forced.deinit();
+    try expect.equal(@as(usize, 1), forced.pruned.len);
+    try testing.expectEqualStrings("refs/remotes/origin/gone", forced.pruned[0]);
+}
+
+/// The objects of `main` in `twins`' source but for some of them, put into
+/// both twins with no ref, as a transfer cut short leaves them: without the
+/// tip's parents, or without one file.
+fn leaveBehind(twins: *Twins, gpa: Allocator, io: Io, without: enum { parents, file }) !void {
+    const listed = try twins.source.run(io, switch (without) {
+        .parents => &.{ "rev-list", "--objects", "--no-object-names", "-1", "main" },
+        .file => &.{ "rev-list", "--objects", "--no-object-names", "main" },
+    });
+    defer gpa.free(listed);
+    const file = try twins.source.line(io, &.{ "rev-parse", "main:src/a.txt" });
+    defer gpa.free(file);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    var lines = std.mem.tokenizeAny(u8, listed, "\r\n");
+    while (lines.next()) |name| {
+        if (without == .file and std.mem.eql(u8, name, file)) continue;
+        try names.print(gpa, "{s}\n", .{name});
+    }
+    const packed_objects = try testremote.gitInput(gpa, io, twins.source.dir, &.{ "pack-objects", "--stdout", "-q" }, names.items);
+    defer gpa.free(packed_objects);
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
+        const out = try testremote.gitInput(gpa, io, twin.dir, &.{ "unpack-objects", "-q" }, packed_objects);
+        gpa.free(out);
+    }
+}
+
+test "a tip that is here without everything below it is asked for again, as git fetch asks for it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    inline for (.{ .parents, .file }) |without| {
+        var twins = try Twins.init(gpa, io, 3);
+        defer twins.deinit(gpa);
+        try leaveBehind(&twins, gpa, io, without);
+        // `fetchBoth` has git check that nothing is missing.
+        var outcome = try twins.fetchBoth(gpa, io, &.{ "--no-tags", "origin", "main:refs/remotes/origin/main" }, .{
+            .means = .none,
+            .who = test_who,
+            .tags = .none,
+            .refspecs = &.{"main:refs/remotes/origin/main"},
+            .reflog_action = "fetch --no-tags origin main:refs/remotes/origin/main",
+        });
+        defer outcome.deinit();
+        try testing.expect(outcome.objects != 0);
+    }
+}
+
+test "a fetch of a tip here without everything below it writes no ref when the remote cannot send the rest" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 3);
+    defer twins.deinit(gpa);
+    try leaveBehind(&twins, gpa, io, .file);
+    const file = try twins.source.line(io, &.{ "rev-parse", "main:src/a.txt" });
+    defer gpa.free(file);
+    const path = try gpa.print(".git/objects/{s}/{s}", .{ file[0..2], file[2..] });
+    defer gpa.free(path);
+    try twins.source.dir.deleteFile(io, path);
+
+    var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
+    defer repo.deinit(io);
+    if (fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .tags = .none })) |fetched| {
+        var outcome = fetched;
+        outcome.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const refs = try twins.by_relic.run(io, &.{"for-each-ref"});
+    defer gpa.free(refs);
+    try testing.expectEqualStrings("", refs);
+}
+
+test "stale refs whose names differ by case alone are pruned together, on a file system that folds case too" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var here = try testremote.historyRepo(gpa, io, 1);
+    defer here.deinit();
+    const tip = try here.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    const packed_refs = try gpa.print("# pack-refs with: peeled fully-peeled sorted \n{s} refs/remotes/origin/Topic\n{s} refs/remotes/origin/topic\n", .{ tip, tip });
+    defer gpa.free(packed_refs);
+    try here.writeFile(io, ".git/packed-refs", packed_refs);
+    var repo = try Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+    const oid: Oid = try .parse(.sha1, tip);
+    try pruneStale(io, &repo, &.{
+        .{ .name = "refs/remotes/origin/Topic", .oid = oid },
+        .{ .name = "refs/remotes/origin/topic", .oid = oid },
+    });
+    var left = try repo.refStore().list(gpa, io, "refs/remotes/");
+    defer left.deinit();
+    try expect.equal(@as(usize, 0), left.entries.len);
+}
+
 test "the branch a working tree has checked out is not fetched into" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2710,6 +3184,38 @@ test "the branch a working tree has checked out is not fetched into" {
     // git refuses the same.
     twins.by_relic.report_failures = false;
     try expect.failure(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
+}
+
+test "a checked-out branch with no commit yet is not fetched into" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 2);
+    defer twins.deinit(gpa);
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/main" });
+    twins.by_git.report_failures = false;
+    try expect.failure(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin", "main:main" }));
+    {
+        var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
+        defer repo.deinit(io);
+        try expect.failure(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", .{
+            .means = .none,
+            .who = test_who,
+            .refspecs = &.{"main:main"},
+        }));
+    }
+    try expectSameRefs(gpa, io, &twins.by_git, &twins.by_relic);
+
+    // Asked for, as `git pull` asks, it is made.
+    var made = try twins.fetchBoth(gpa, io, &.{ "--update-head-ok", "origin", "main:main" }, .{
+        .means = .none,
+        .who = test_who,
+        .refspecs = &.{"main:main"},
+        .update_head_ok = true,
+        .reflog_action = "fetch --update-head-ok origin main:main",
+    });
+    defer made.deinit();
+    const main = try twins.by_relic.line(io, &.{ "rev-parse", "--verify", "refs/heads/main" });
+    gpa.free(main);
 }
 
 test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git fetch" {

@@ -123,29 +123,33 @@ fn absDiff(a: usize, b: usize) usize {
     return if (a > b) a - b else b - a;
 }
 
-const certain_nothing_matches: i32 = -2;
-const certainty_not_calculated: i32 = -1;
+const certain_nothing_matches: i64 = -2;
+const certainty_not_calculated: i64 = -1;
 
 const Mapping = struct { destination_start: i32, destination_length: i32, source_start: i32, source_length: i32 };
 
-/// git's `map_line_number`.
+/// git's `map_line_number`, its product in 64 bits: two lengths of 31 bits
+/// each and a doubling fit.
 fn mapLine(line: i32, m: Mapping) i32 {
-    return @divTrunc(((line - m.source_start) * 2 + 1) * m.destination_length, m.source_length * 2) + m.destination_start;
+    const from_start: i64 = line - m.source_start;
+    return @intCast(@divTrunc((from_start * 2 + 1) * m.destination_length, @as(i64, m.source_length) * 2) + m.destination_start);
 }
 
 const Matching = struct {
     parent: []Fingerprint,
     target: []const Fingerprint,
-    similarities: []i32,
-    certainties: []i32,
+    /// A line's similarity times up to a thousand, and a certainty twice
+    /// that: past 31 bits for a line of a megabyte.
+    similarities: []i64,
+    certainties: []i64,
     second_best: []i32,
     result: []i32,
     max_a: i32,
     max_b: i32,
     map: Mapping,
 
-    fn similarityAt(m: *Matching, base: usize, line_a: i32, local_b: i32, closest_a: i32) *i32 {
-        return &m.similarities[base + @as(usize, @intCast(line_a - closest_a + m.max_a + local_b * (m.max_a * 2 + 1)))];
+    fn similarityAt(m: *Matching, base: usize, line_a: i32, local_b: i32, closest_a: i32) *i64 {
+        return &m.similarities[base + @as(usize, @intCast(@as(i64, local_b) * (m.max_a * 2 + 1) + line_a - closest_a + m.max_a))];
     }
 };
 
@@ -159,13 +163,13 @@ fn fuzzyMatch(arena: Allocator, parent: []Fingerprint, target: []const Fingerpri
     if (length_a <= 0) return null;
     var max_a: i32 = 10;
     if (max_a >= length_a) max_a = length_a - 1;
-    const max_b = @divTrunc((2 * max_a + 1) * length_b - 1, length_a);
+    const max_b: i32 = @intCast(@min(@divTrunc(@as(i64, 2 * max_a + 1) * length_b - 1, length_a), length_b));
     const n_b: usize = @intCast(length_b);
     var m: Matching = .{
         .parent = parent,
         .target = target,
-        .similarities = try arena.alloc(i32, n_b * @as(usize, @intCast(max_a * 2 + 1))),
-        .certainties = try arena.alloc(i32, n_b),
+        .similarities = try arena.alloc(i64, n_b * @as(usize, @intCast(max_a * 2 + 1))),
+        .certainties = try arena.alloc(i64, n_b),
         .second_best = try arena.alloc(i32, n_b),
         .result = try arena.alloc(i32, n_b),
         .max_a = max_a,
@@ -176,7 +180,25 @@ fn fuzzyMatch(arena: Allocator, parent: []Fingerprint, target: []const Fingerpri
     @memset(m.certainties, certainty_not_calculated);
     @memset(m.second_best, -1);
     @memset(m.result, -1);
-    recurse(&m, .{ .start_a = start_a, .start_b = start_b, .length_a = length_a, .length_b = length_b, .off_b = 0 });
+    // git's `fuzzy_find_matching_lines_recurse`, with the parts still to
+    // match on a list: each match splits its part in two, so a region of
+    // equal lines goes as deep as it is long.
+    var parts: std.ArrayList(Part) = .empty;
+    try parts.append(arena, .{ .start_a = start_a, .start_b = start_b, .length_a = length_a, .length_b = length_b, .off_b = 0 });
+    while (parts.pop()) |part| {
+        const most_b = matchSurest(&m, part) orelse continue;
+        const most_a = m.result[part.off_b + @as(usize, @intCast(most_b))];
+        // The lines before are matched first, so they go on the list last.
+        const after_b = most_b + 1;
+        if (after_b < part.length_b) try parts.append(arena, .{
+            .start_a = most_a,
+            .start_b = part.start_b + after_b,
+            .length_a = part.length_a + part.start_a - most_a,
+            .length_b = part.length_b - after_b,
+            .off_b = part.off_b + @as(usize, @intCast(after_b)),
+        });
+        if (most_b > 0) try parts.append(arena, .{ .start_a = part.start_a, .start_b = part.start_b, .length_a = most_a + 1 - part.start_a, .length_b = most_b, .off_b = part.off_b });
+    }
     return m.result;
 }
 
@@ -191,8 +213,8 @@ fn bestMatch(m: *Matching, part: Part, local_b: i32) void {
     const closest_a = mapLine(local_b + part.start_b, m.map) - part.start_a;
     const search_start = @max(closest_a - m.max_a, 0);
     const search_end = @min(closest_a + m.max_a + 1, part.length_a);
-    var best: i32 = 0;
-    var second: i32 = 0;
+    var best: i64 = 0;
+    var second: i64 = 0;
     var best_idx: i32 = 0;
     var second_idx: i32 = 0;
     const base = part.off_b * @as(usize, @intCast(m.max_a * 2 + 1));
@@ -200,8 +222,8 @@ fn bestMatch(m: *Matching, part: Part, local_b: i32) void {
     while (i < search_end) : (i += 1) {
         const sim = m.similarityAt(base, i, local_b, closest_a);
         if (sim.* == -1) {
-            sim.* = similarity(&m.target[@intCast(part.start_b + local_b)], &m.parent[@intCast(part.start_a + i)]) *
-                (1000 - @as(i32, @intCast(@abs(i - closest_a))));
+            sim.* = @as(i64, similarity(&m.target[@intCast(part.start_b + local_b)], &m.parent[@intCast(part.start_a + i)])) *
+                (1000 - @as(i64, @abs(i - closest_a)));
         }
         if (sim.* > best) {
             second = best;
@@ -223,10 +245,12 @@ fn bestMatch(m: *Matching, part: Part, local_b: i32) void {
     }
 }
 
-/// git's `fuzzy_find_matching_lines_recurse`.
-fn recurse(m: *Matching, part: Part) void {
+/// Match the part's surest line, its pairs taken out of the parent line it
+/// matched, and leave the certainties that rested on that line to be worked
+/// out again. The line, or `null` where nothing in the part matches.
+fn matchSurest(m: *Matching, part: Part) ?i32 {
     var most_b: i32 = -1;
-    var most_certainty: i32 = -1;
+    var most_certainty: i64 = -1;
     var i: i32 = 0;
     while (i < part.length_b) : (i += 1) {
         bestMatch(m, part, i);
@@ -236,7 +260,7 @@ fn recurse(m: *Matching, part: Part) void {
             most_b = i;
         }
     }
-    if (most_b == -1) return;
+    if (most_b == -1) return null;
     const at = part.off_b + @as(usize, @intCast(most_b));
     const most_a = m.result[at];
     subtract(&m.parent[@intCast(most_a)], &m.target[@intCast(part.start_b + most_b)]);
@@ -260,19 +284,7 @@ fn recurse(m: *Matching, part: Part) void {
         const k = part.off_b + @as(usize, @intCast(i));
         if (m.certainties[k] >= 0 and (m.result[k] <= most_a or m.second_best[k] <= most_a)) m.certainties[k] = certainty_not_calculated;
     }
-    if (most_b > 0) {
-        recurse(m, .{ .start_a = part.start_a, .start_b = part.start_b, .length_a = most_a + 1 - part.start_a, .length_b = most_b, .off_b = part.off_b });
-    }
-    if (most_b + 1 < part.length_b) {
-        const offset_b = most_b + 1;
-        recurse(m, .{
-            .start_a = most_a,
-            .start_b = part.start_b + offset_b,
-            .length_a = part.length_a + part.start_a - most_a,
-            .length_b = part.length_b - offset_b,
-            .off_b = part.off_b + @as(usize, @intCast(offset_b)),
-        });
-    }
+    return most_b;
 }
 
 test "a fingerprint is the line's lowercased byte pairs, and similarity their common part" {
@@ -285,4 +297,32 @@ test "a fingerprint is the line's lowercased byte pairs, and similarity their co
     const tim = try fingerprint(a, "tim");
     const mit = try fingerprint(a, "mit");
     try expect.equal(@as(i32, 0), similarity(&tim, &mit));
+}
+
+test "a region of tens of thousands of lines, and a line of more than a megabyte, are matched line for line" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Past where a line's place times the region's length fills 31 bits.
+    const line_count = 33_500;
+    var prng: std.Random.DefaultPrng = .init(0x9e55);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..line_count) |_| {
+        for (0..1 + random.uintLessThan(usize, 24)) |_| try text.append(a, 'a' + random.uintLessThan(u8, 26));
+        try text.append(a, '\n');
+    }
+    const lines = try guess(a, try fingerprints(a, text.items), try fingerprints(a, text.items), .{
+        .target_start = 0,
+        .target_end = line_count,
+        .parent_start = 0,
+        .parent_len = line_count,
+    });
+    for (lines, 0..) |line, i| try expect.equal(@as(Guess, @intCast(i)), line);
+
+    // Its similarity, a thousand times over and doubled, is past them too.
+    const long = try a.alloc(u8, 1_200_000);
+    @memset(long, 'x');
+    const one = try guess(a, try fingerprints(a, long), try fingerprints(a, long), .{ .target_start = 0, .target_end = 1, .parent_start = 0, .parent_len = 1 });
+    try expect.equal(@as(Guess, 0), one[0]);
 }

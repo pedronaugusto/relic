@@ -5,6 +5,7 @@
 
 const object = @import("object.zig");
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("../testing/expect.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -223,6 +224,46 @@ test "in-place editing replaces the file as git's does, and keeps it as it was o
     try std.testing.expectEqualStrings(theirs, ours);
     // a command needs the programs to run it
     try expect.failure(error.TrailerCommandNeedsPrograms, trailer.process(gpa, io, &out.writer, "s\n", .{ .settings = .{ .rules = &.{.{ .name = "x", .command = "true", .where = .end, .if_exists = .add, .if_missing = .add }} }, .commands = null, .formatting = .{}, .new = &.{} }));
+}
+
+test "a trailer of many continuation lines costs its length to read, not its square" {
+    const gpa = std.testing.allocator;
+    const lines = 4000;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "s\n\nA: b\n");
+    for (0..lines) |_| try text.appendSlice(gpa, " x\n");
+    try text.appendSlice(gpa, "B: c\n");
+    const msg = text.items;
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena.deinit();
+    const found = try trailer.iterate(arena.allocator(), .{}, msg);
+    try expect.equal(@as(usize, 2), found.len);
+    try std.testing.expectEqualStrings(msg["s\n\n".len .. msg.len - "B: c\n".len], found[0].raw);
+    try expect.equal(@as(usize, "b".len + lines * " x".len), found[0].value.len);
+    try std.testing.expectEqualStrings("B: c\n", found[1].raw);
+    try std.testing.expect(counting.allocated_bytes < 64 * msg.len);
+}
+
+test "in-place editing writes the file it read where a name holds a backslash, which only Windows splits a path at" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a\\b", .data = "subject\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/in/c", .data = "subject\n" });
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_][]const u8{ "a\\b", "a/in/c" }) |path| {
+        try trailer.processFile(gpa, io, tmp.dir, path, .{ .new = &.{.{ .text = "Acked-by: Ann" }}, .in_place = true, .out = &out.writer });
+        const bytes = try tmp.dir.readFileAlloc(io, path, gpa, .limited(1024));
+        defer gpa.free(bytes);
+        try std.testing.expectEqualStrings("subject\n\nAcked-by: Ann\n", bytes);
+    }
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "a/b", .{}));
 }
 
 /// A repository whose commits carry trailers of every shape.

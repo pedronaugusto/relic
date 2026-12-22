@@ -84,12 +84,17 @@ pub const Error = diff.NumstatError;
 /// `builtin_diffstat` counts it: lines added and deleted, a gitlink as its
 /// `Subproject commit` line; for a file either side of which is binary,
 /// its sizes, none where the two sides are one object. Names are the
-/// changes' paths. The result is `a`'s.
+/// changes' paths. A file modified in nothing the options look at, such as
+/// whitespace, is left out, as git leaves it out. The result is `a`'s.
 pub fn files(a: Allocator, io: Io, inputs: diff.NumstatInputs, options: diff.Options) Error![]File {
     const counts = try diff.numstat(a, io, inputs, options);
     defer a.free(counts);
-    const out = try a.alloc(File, counts.len);
-    for (inputs.changes, counts, out) |c, n, *f| {
+    var out: std.ArrayList(File) = .empty;
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacityPrecise(a, counts.len);
+    for (inputs.changes, counts) |c, n| {
+        if (c.status == .modified and !n.binary and n.plus == 0 and n.minus == 0 and c.old.?.mode == c.new.?.mode) continue;
+        const f = out.addOneAssumeCapacity();
         f.* = .{
             .from = if (c.status == .renamed or c.status == .copied) c.old.?.path else null,
             .name = c.path(),
@@ -105,7 +110,7 @@ pub fn files(a: Allocator, io: Io, inputs: diff.NumstatInputs, options: diff.Opt
         if (c.new) |e| f.added = (try inputs.db.readHeader(io, e.oid)).size;
         if (c.old) |e| f.deleted = (try inputs.db.readHeader(io, e.oid)).size;
     }
-    return out;
+    return out.toOwnedSlice(a);
 }
 
 /// Append the diffstat of `list` to `out`, as git's `show_stats` writes

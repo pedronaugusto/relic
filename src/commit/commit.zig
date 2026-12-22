@@ -5,13 +5,14 @@
 //! `Repository.writeCommit` is `git commit-tree`: it writes an object and
 //! nothing else, and git runs no hook for it. This is the porcelain on top.
 //! The order is git's own. `pre-commit` runs first, before anything is
-//! written, and may change the index, so the index is read again after it.
-//! The message goes into `COMMIT_EDITMSG`, where `prepare-commit-msg` and
-//! then `commit-msg` may rewrite it, and what is in the file afterwards is
-//! the message. Then the tree and the commit are written, `HEAD` moves —
-//! the branch it names, under its lock, with a log line there and on
-//! `HEAD` — and
-//! `post-commit` runs last, when nothing it does can undo the commit.
+//! written, and may change the index, so the index is read again after it
+//! and its tree written. The message goes into `COMMIT_EDITMSG`, where
+//! `prepare-commit-msg` and then `commit-msg` may rewrite it, and what is in
+//! the file afterwards is the message. Then the commit is written and
+//! `HEAD` moves — the branch it names, under its lock, with a log line there
+//! and on `HEAD`. What a squashed merge left waiting for the commit goes,
+//! rerere records how its conflicts were resolved, and `post-commit` runs
+//! last, when nothing it does can undo the commit.
 //!
 //! No editor is ever started: the caller supplies the message, which is
 //! what `git commit -m` does, and the hooks are told so with
@@ -28,19 +29,20 @@ const signing = @import("../object/signing.zig");
 const commit_hooks = @import("commit_hooks.zig");
 const notes = @import("notes.zig");
 const stash = @import("stash.zig");
+const rerere = @import("../merge/rerere.zig");
 const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const seam = @import("input.zig");
-const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
+const rev_walk = @import("../walk/walk.zig");
 const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
 const worktree = @import("../checkout/checkout.zig");
@@ -57,11 +59,12 @@ pub const Error = error{
     BareRepository,
     /// The index holds a conflict, which no tree can record.
     UnmergedIndex,
-    /// The tree is the one the commit would sit on, and `allow_empty` was
-    /// not asked for.
+    /// The tree is the one the commit would sit on -- for an amend, the
+    /// tree under the commit it replaces -- or the empty tree of a first
+    /// commit, and `allow_empty` was not asked for. A merge is not asked.
     NothingToCommit,
-    /// The message is empty once cleaned, and `allow_empty_message` was not
-    /// asked for.
+    /// The message says nothing once cleaned -- it is empty, or nothing but
+    /// sign-offs -- and `allow_empty_message` was not asked for.
     EmptyMessage,
     /// `amend` on a branch with no commit yet.
     NothingToAmend,
@@ -83,7 +86,7 @@ pub const Error = error{
     TemplateUntouched,
 } || trailer.Error || hooks.Error || commit_hooks.Error || repo_mod.WriteError || refs_mod.TransactionError || worktree.Error ||
     index_mod.ReadError || Io.Dir.RealPathError || fs.CommitError || fs.LockError || notes.Error ||
-    stash.Error || error{NameTooLong};
+    stash.Error || rerere.Error || error{NameTooLong};
 
 /// How a commit is made.
 pub const Options = struct {
@@ -94,7 +97,9 @@ pub const Options = struct {
     verify: bool = true,
     /// Replace the commit `HEAD` points at rather than add one after it.
     amend: bool = false,
-    /// Commit a tree that is the same as the parent's.
+    /// Commit a tree that is the same as the parent's, or an empty first
+    /// one: without it, `error.NothingToCommit`, an amend that undoes all
+    /// its commit did among them.
     allow_empty: bool = false,
     /// Commit a message that is empty once cleaned.
     allow_empty_message: bool = false,
@@ -173,9 +178,7 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
     const message_path = try names.path(arena, "COMMIT_EDITMSG");
     const env = try names.env(arena, request.author);
 
-    if (options.hooks) |runner| {
-        if (options.verify) _ = try runner.preCommit(io, env);
-    }
+    try names.preCommit(arena, io, repo, .{ .author = request.author });
 
     const prepared = try prepareMessage(arena, io, repo, request.message, cleanup, options);
     const comment = prepared.comment;
@@ -184,40 +187,17 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
 
     // `pre-commit` may have staged something, so the index is read now and
     // not before.
-    var locked_index = try repo.lockIndex(io);
+    var locked_index = try commit_hooks.stagedIndex(io, repo, null);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) return error.UnmergedIndex;
-    }
     const tree = try worktree.writeTree(gpa, io, index, repo.objectDatabase());
 
-    // What the new commit sits on, and what an amend carries over.
-    var parents: []const Oid = &.{};
-    var carried: []const object.ExtraHeader = &.{};
-    if (current) |tip| {
-        const found = try repo.objectDatabase().read(io, tip);
-        defer repo.objectDatabase().allocator().free(found.bytes);
-        if (found.type != .commit) return error.UnexpectedObjectType;
-        const bytes = try arena.dupe(u8, found.bytes);
-        const parsed = try object.Commit.parse(arena, repo.objectFormat(), bytes);
-        if (options.amend) {
-            parents = parsed.parents;
-            // An amend keeps the old commit's extra headers but not its
-            // signature, which signed different bytes.
-            var kept: std.ArrayList(object.ExtraHeader) = .empty;
-            for (parsed.extra) |h| {
-                if (std.mem.eql(u8, h.name, "gpgsig") or std.mem.eql(u8, h.name, "gpgsig-sha256")) continue;
-                try kept.append(arena, h);
-            }
-            carried = kept.items;
-        } else {
-            parents = try arena.dupe(Oid, &.{tip});
-            if (!options.allow_empty and parsed.tree.eql(tree)) return error.NothingToCommit;
-        }
-    } else if (!options.allow_empty and index.entries.items.len == 0) {
-        return error.NothingToCommit;
-    }
+    const place = try placeOf(arena, io, repo, current, options.amend);
+    if (!options.allow_empty and try place.holds(io, repo, tree)) return error.NothingToCommit;
+    // The cache tree now names every directory, and the index keeps it. The
+    // lock goes with it: a message hook may run a git command that writes
+    // the index.
+    try locked_index.commit(io);
 
     if (options.hooks) |runner| {
         _ = try runner.prepareCommitMsg(io, env, message_path, .{ .source = .message, .commit = null });
@@ -230,11 +210,11 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
 
     const new = try repo.writeCommit(io, .{
         .tree = tree,
-        .parents = parents,
+        .parents = place.parents,
         .author = request.author,
         .committer = request.committer,
         .message = cleaned,
-        .extra = carried,
+        .extra = place.carried,
         .signing = options.signing,
     }, .{ .diagnostic = options.diagnostic });
 
@@ -257,8 +237,7 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
         try tx.commit(io, .{ .who = request.committer, .message = log_message, .policy = policy });
     }
 
-    // The cache tree now names every directory, and the index keeps it.
-    try locked_index.commit(io);
+    try rerere.afterCommit(gpa, io, repo);
 
     var outcome: Outcome = .{ .commit = new, .tree = tree, .previous = current };
     if (options.hooks) |runner| outcome.post_commit = try runner.postCommit(io, env);
@@ -266,6 +245,48 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
     const restoring: stash.RestoreOptions = .{ .who = request.committer, .hooks = options.hooks, .filters = options.filters, .programs = options.programs };
     outcome.restored = try stash.restoreAutostash(io, repo, .{ .ref = .merge_autostash }, restoring);
     return outcome;
+}
+
+/// Where a commit goes.
+const Place = struct {
+    /// What it sits on.
+    parents: []const Oid = &.{},
+    /// The headers an amend carries over.
+    carried: []const object.ExtraHeader = &.{},
+
+    /// Whether `tree` is what is there already, which leaves nothing to
+    /// commit: the parent's tree, or the empty tree under a first commit. A
+    /// merge records its parents, whatever its tree.
+    fn holds(place: Place, io: Io, repo: *Repository, tree: Oid) Error!bool {
+        if (place.parents.len > 1) return false;
+        const under = if (place.parents.len == 1) try repo.commitTree(io, place.parents[0]) else repo.objectFormat().emptyTree();
+        return tree.eql(under);
+    }
+};
+
+/// Where a commit made at `current` goes: after it, or, an amend, in its
+/// place, on the parents it has here -- none where a shallow repository
+/// ends, as git has it.
+fn placeOf(arena: Allocator, io: Io, repo: *Repository, current: ?Oid, amend: bool) Error!Place {
+    const tip = current orelse return .{};
+    if (!amend) {
+        // Read whatever `allow_empty` says: git dies where `HEAD` names no
+        // commit it can read, rather than put one on top of it.
+        _ = try repo.commitTree(io, tip);
+        return .{ .parents = try arena.dupe(Oid, &.{tip}) };
+    }
+    const found = try repo.objectDatabase().read(io, tip);
+    defer repo.objectDatabase().allocator().free(found.bytes);
+    if (found.type != .commit) return error.UnexpectedObjectType;
+    const parsed = try object.Commit.parse(arena, repo.objectFormat(), try arena.dupe(u8, found.bytes));
+    // An amend keeps the old commit's extra headers but not its signature,
+    // which signed different bytes.
+    var kept: std.ArrayList(object.ExtraHeader) = .empty;
+    for (parsed.extra) |h| {
+        if (std.mem.eql(u8, h.name, "gpgsig") or std.mem.eql(u8, h.name, "gpgsig-sha256")) continue;
+        try kept.append(arena, h);
+    }
+    return .{ .parents = rev_walk.parentsOf(repo.objectDatabase(), tip, parsed.parents), .carried = kept.items };
 }
 
 /// git's `commit_post_rewrite` after an amend: the amended commit's notes
@@ -276,7 +297,7 @@ fn postRewrite(io: Io, repo: *Repository, runner: ?*hooks.Runner, rewrite: hooks
 }
 
 fn validateMessage(arena: Allocator, cleaned: []const u8, cleanup: message.Cleanup, comment: []const u8, options: Options) Error!void {
-    if (!options.allow_empty_message and isEmpty(cleaned, cleanup, comment)) return error.EmptyMessage;
+    if (!options.allow_empty_message and commit_hooks.saysNothing(cleaned, cleanup)) return error.EmptyMessage;
     if (!options.allow_empty_message) {
         if (options.template) |text| {
             if (try templateUntouched(arena, cleaned, text, cleanup, comment)) return error.TemplateUntouched;
@@ -330,26 +351,7 @@ pub fn templateUntouched(arena: Allocator, text: []const u8, template_text: []co
     if (cleanup == .verbatim and text.len != 0) return false;
     const cleaned = try message.stripSpace(arena, template_text, if (cleanup == .strip) comment else null);
     const start = if (std.mem.startsWith(u8, text, cleaned)) cleaned.len else 0;
-    return restIsEmpty(text, start);
-}
-
-/// git's `rest_is_empty`: nothing after `start` but whitespace and
-/// sign-offs.
-fn restIsEmpty(text: []const u8, start: usize) bool {
-    const sign_off = "Signed-off-by: ";
-    var i = start;
-    while (i < text.len) {
-        const eol = std.mem.findScalarPos(u8, text, i, '\n') orelse text.len;
-        if (eol - i >= sign_off.len and std.mem.startsWith(u8, text[i..], sign_off)) {
-            i = eol + 1;
-            continue;
-        }
-        while (i < eol) : (i += 1) {
-            if (!ctype.isSpace(text[i])) return false;
-        }
-        i += 1;
-    }
-    return true;
+    return commit_hooks.saysNothing(text[start..], .whitespace);
 }
 
 fn clean(arena: Allocator, text: []const u8, cleanup: message.Cleanup, comment: []const u8) Allocator.Error![]const u8 {
@@ -359,19 +361,6 @@ fn clean(arena: Allocator, text: []const u8, cleanup: message.Cleanup, comment: 
         .scissors => message.cleanup(arena, text, .scissors, comment),
         .strip => message.stripSpace(arena, text, comment),
     };
-}
-
-/// Whether a cleaned message says nothing: every line blank or a comment.
-fn isEmpty(text: []const u8, cleanup: message.Cleanup, comment: []const u8) bool {
-    if (cleanup == .verbatim and text.len != 0) return false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, comment)) continue;
-        for (line) |c| {
-            if (!ctype.isSpace(c)) return false;
-        }
-    }
-    return true;
 }
 
 //=========================================================================
@@ -552,6 +541,28 @@ test "a refusing pre-commit or commit-msg hook writes nothing, and --no-verify s
     try testing.expect(moved.oid.eql(made.commit));
 }
 
+test "a prepare-commit-msg or commit-msg hook may stage: the file stays staged and is not in the commit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][]const u8{ "prepare-commit-msg", "commit-msg" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        var twin = try Twin.init(gpa, io);
+        defer twin.deinit();
+        twin.bind();
+        try twin.fixtureHook(io, name, "commit_record", "stage");
+        try twin.write(io, "a.txt", "a\n");
+        try twin.both(io, &.{ "add", "a.txt" });
+        try twin.gitCommit(io, &.{ "-m", "one" });
+        _ = try twin.relicCommit(gpa, io, "one", .{});
+        try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
+        try twin.expectSame(io, &.{ "ls-files", "--stage" });
+        const status = try twin.relic.line(io, &.{ "status", "--porcelain" });
+        defer gpa.free(status);
+        try testing.expectEqualStrings("A  gen.txt", status);
+        try twin.expectSame(io, &.{ "status", "--porcelain" });
+    }
+}
+
 test "an amend replaces the commit, keeps its parents, and tells post-rewrite" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -581,6 +592,101 @@ test "an amend replaces the commit, keeps its parents, and tells post-rewrite" {
     try testing.expectEqualStrings(a, b);
 }
 
+test "a message that keeps its comments is one, and one of nothing but sign-offs is not, as git commit has it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { msg: []const u8, cleanup: message.Cleanup = .whitespace, says: bool };
+    for ([_]Case{
+        .{ .msg = "#42 fix\n", .says = true },
+        .{ .msg = "# a line\n# another\n", .says = true },
+        .{ .msg = "#42 fix\n", .cleanup = .strip, .says = false },
+        .{ .msg = "Signed-off-by: Fixture <fixture@example.com>\n", .says = false },
+        .{ .msg = "\nSigned-off-by: A <a@example.com>\n\nSigned-off-by: B <b@example.com>\n", .cleanup = .strip, .says = false },
+        .{ .msg = "Signed-off-by: A <a@example.com>\nand more\n", .says = true },
+        .{ .msg = "Signed-off-by: A <a@example.com>\n", .cleanup = .verbatim, .says = true },
+        .{ .msg = " \n", .cleanup = .verbatim, .says = true },
+    }) |case| {
+        errdefer std.debug.print("{t}: {s}\n", .{ case.cleanup, case.msg });
+        var twin = try Twin.init(gpa, io);
+        defer twin.deinit();
+        twin.bind();
+        const mode = try gpa.print("--cleanup={t}", .{case.cleanup});
+        defer gpa.free(mode);
+        const args = [_][]const u8{ "--allow-empty", mode, "-m", case.msg };
+        const options: Options = .{ .allow_empty = true, .cleanup = case.cleanup };
+        if (case.says) {
+            try twin.gitCommit(io, &args);
+            _ = try twin.relicCommit(gpa, io, case.msg, options);
+            try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
+        } else {
+            twin.git.report_failures = false;
+            try expect.failure(error.GitFailed, twin.gitCommit(io, &args));
+            try expect.failure(error.EmptyMessage, twin.relicCommit(gpa, io, case.msg, options));
+        }
+    }
+}
+
+test "an amend that leaves nothing to commit is refused unless asked for, a merge's never, as git commit --amend refuses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { name: []const u8, steps: []const []const []const u8, refused: bool = true };
+    const one: []const []const u8 = &.{ "commit", "-q", "-m", "one" };
+    const cases = [_]Case{
+        .{ .name = "back to the parent's tree", .steps = &.{ one, &.{ "add", "b.txt" }, &.{ "commit", "-q", "-m", "two" }, &.{ "rm", "-q", "--cached", "b.txt" } } },
+        .{ .name = "a first commit emptied", .steps = &.{ one, &.{ "rm", "-q", "--cached", "a.txt" } } },
+        .{ .name = "an empty commit's message", .steps = &.{ one, &.{ "commit", "-q", "--allow-empty", "-m", "empty" } } },
+        .{ .name = "a first commit kept", .steps = &.{one}, .refused = false },
+        .{ .name = "a merge that changes nothing", .refused = false, .steps = &.{
+            one,
+            &.{ "checkout", "-q", "-b", "topic" },
+            &.{ "commit", "-q", "--allow-empty", "-m", "topic" },
+            &.{ "checkout", "-q", "main" },
+            &.{ "merge", "-q", "--no-ff", "-m", "merge", "topic" },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var twin = try Twin.init(gpa, io);
+        defer twin.deinit();
+        twin.bind();
+        try twin.write(io, "a.txt", "a\n");
+        try twin.write(io, "b.txt", "b\n");
+        try twin.both(io, &.{ "add", "a.txt" });
+        for (case.steps) |step| try twin.both(io, step);
+
+        twin.git.report_failures = false;
+        if (case.refused) {
+            try expect.failure(error.GitFailed, twin.gitCommit(io, &.{ "--amend", "-m", "again" }));
+            try expect.failure(error.NothingToCommit, twin.relicCommit(gpa, io, "again", .{ .amend = true }));
+            try twin.expectSame(io, &.{ "rev-parse", "HEAD" });
+        }
+        const allowed: []const []const u8 = if (case.refused) &.{ "--amend", "--allow-empty", "-m", "again" } else &.{ "--amend", "-m", "again" };
+        try twin.gitCommit(io, allowed);
+        _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true, .allow_empty = case.refused });
+        try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
+        try twin.expectSame(io, &.{ "status", "--porcelain" });
+    }
+}
+
+test "an amend of the commit a shallow repository ends at has no parent, as git's has none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twin = try Twin.init(gpa, io);
+    defer twin.deinit();
+    twin.bind();
+    for ([_][]const u8{ "one\n", "two\n" }) |text| {
+        try twin.write(io, "a.txt", text);
+        try twin.both(io, &.{ "add", "a.txt" });
+        try twin.both(io, &.{ "commit", "-q", "-m", "m" });
+    }
+    const tip = try twin.git.run(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    try twin.write(io, ".git/shallow", tip);
+    try twin.gitCommit(io, &.{ "--amend", "-m", "again" });
+    _ = try twin.relicCommit(gpa, io, "again", .{ .amend = true });
+    try twin.expectSame(io, &.{ "cat-file", "commit", "HEAD" });
+}
+
 test "an unchanged tree, an empty message and a merge in progress are refused by name" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -597,6 +703,12 @@ test "an unchanged tree, an empty message and a merge in progress are refused by
     try expect.failure(error.EmptyMessage, commit(io, &repo, .{ .author = who, .committer = who, .message = " \n\n" }, .{ .allow_empty = true }));
     const made = try commit(io, &repo, .{ .author = who, .committer = who, .message = "empty on purpose" }, .{ .allow_empty = true });
     try testing.expect(made.previous != null);
+
+    // A branch that names no commit takes none on top of it.
+    const blob = try fixture.run(io, &.{ "rev-parse", "HEAD:a.txt" });
+    defer gpa.free(blob);
+    try fixture.writeFile(io, ".git/refs/heads/main", blob);
+    try expect.failure(error.UnexpectedObjectType, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));
 
     try fixture.writeFile(io, ".git/MERGE_HEAD", "0000000000000000000000000000000000000000\n");
     try expect.failure(error.OperationInProgress, commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, .{ .allow_empty = true }));

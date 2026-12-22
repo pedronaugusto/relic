@@ -68,17 +68,25 @@ pub const Table = struct {
     }
 };
 
-/// The page of `list` that starts at the lock whose id is `cursor` (the
-/// first lock without one), `limit` long, and the id the next starts at.
-pub fn paged(list: []const locks.Lock, cursor: ?[]const u8, limit: usize) Page {
+/// The page of `list`, in the order of the locks' ids, that starts at the
+/// id `cursor` (the first lock without one), `limit` long, and the id the
+/// next starts at. A cursor is a place in that order rather than a lock:
+/// one whose lock was given back since goes on at the lock after it, so a
+/// listing holds every lock that was there throughout. The locks are in
+/// `arena`.
+pub fn paged(arena: Allocator, list: []const locks.Lock, cursor: ?[]const u8, limit: usize) Allocator.Error!Page {
+    const all = try arena.dupe(locks.Lock, list);
+    std.mem.sortUnstable(locks.Lock, all, {}, lessId);
     var from: usize = 0;
     if (cursor) |id| {
-        from = for (list, 0..) |l, i| {
-            if (std.mem.eql(u8, l.id, id)) break i;
-        } else list.len;
+        while (from < all.len and std.mem.order(u8, all[from].id, id) == .lt) from += 1;
     }
-    const end = from + @min(limit, list.len - from);
-    return .{ .locks = list[from..end], .next = if (end < list.len) list[end].id else null };
+    const end = from + @min(limit, all.len - from);
+    return .{ .locks = all[from..end], .next = if (end < all.len) all[end].id else null };
+}
+
+fn lessId(_: void, a: locks.Lock, b: locks.Lock) bool {
+    return std.mem.lessThan(u8, a.id, b.id);
 }
 
 pub const Page = struct { locks: []const locks.Lock, next: ?[]const u8 };

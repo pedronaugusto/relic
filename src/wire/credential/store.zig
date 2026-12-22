@@ -10,7 +10,9 @@
 //! when none is), dropping each line it replaces; `erase` drops every line
 //! that matches, password included, from every file. A file is rewritten
 //! under its lock, waited for `credentialStore.lockTimeoutMS`, and made
-//! readable by its owner alone, as git's `umask(077)` makes it.
+//! readable by its owner alone, as git's `umask(077)` makes it; one named
+//! by a symbolic link is rewritten where the link leads, and the link
+//! stays.
 
 const Self = @This();
 
@@ -164,8 +166,8 @@ fn exists(io: Io, path: []const u8) Io.Cancelable!bool {
 
 const Rewrite = struct { first: ?[]const u8, drop: Credential, match_password: bool };
 
-/// git's `rewrite_credential_file`: under the file's lock, `how.first`
-/// and then every line but those matching `how.drop`.
+/// git's `rewrite_credential_file`: under the lock of the file `path`
+/// leads to, `how.first` and then every line but those matching `how.drop`.
 fn rewrite(gpa: Allocator, io: Io, path: []const u8, timeout_ms: u32, how: Rewrite) Self.Error!void {
     const dir_name = Io.Dir.path.dirname(path) orelse ".";
     var dir = try Io.Dir.cwd().openDir(io, dir_name, .{});
@@ -174,7 +176,7 @@ fn rewrite(gpa: Allocator, io: Io, path: []const u8, timeout_ms: u32, how: Rewri
     var lock = fs.LockFile.open(gpa, io, dir, .{ .sub_path = Io.Dir.path.basename(path), .buffer = &buffer }, .{
         .on_contention = .{ .wait = aegis.units.Duration(.millisecond, u32).fromRaw(timeout_ms).toIoDuration() },
         .sync = .none,
-        .shared = .{ .mode = 0o600 },
+        .private = true,
     }) catch |err| return switch (err) {
         error.LockHeld => error.LockTimeout,
         else => |e| e,

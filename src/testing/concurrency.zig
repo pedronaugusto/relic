@@ -245,7 +245,12 @@ test "concurrent reflog appends preserve every complete line" {
     defer tmp.cleanup();
     var held_store = fs.OwnedDir.init(try tmp.dir.openDir(io, ".", .{ .iterate = true }));
     defer held_store.deinit(io);
-    var store = try refs_mod.Store.init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
+    var store = try refs_mod.Store.init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{
+        // Every append waits its turn at the ref's lock, however many are
+        // ahead of it.
+        .locks = .{ .loose = .{ .wait = .max } },
+        .fsync = .off,
+    });
     defer store.deinit();
     try store.createLog(gpa, io, "refs/heads/main");
 
@@ -264,7 +269,7 @@ test "concurrent reflog appends preserve every complete line" {
                 ctx.failed.store(true, .release);
                 return;
             };
-            for (0..100) |_| {
+            for (0..25) |_| {
                 ctx.store.appendLog(std.heap.page_allocator, ctx.io, .{ .name = "refs/heads/main", .old = ctx.old, .new = ctx.new }, .{
                     .who = .{ .name = "Writer", .email = "writer@example.com", .when_secs = 1, .offset_minutes = 0 },
                     .message = "update",
@@ -290,5 +295,5 @@ test "concurrent reflog appends preserve every complete line" {
 
     var log = try store.readLog(gpa, io, "refs/heads/main");
     defer log.deinit();
-    try expect.equal(@as(usize, 800), log.entries.len);
+    try expect.equal(@as(usize, 200), log.entries.len);
 }

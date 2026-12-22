@@ -62,7 +62,8 @@ pub const Error = error{
     MalformedCommand,
     /// A `commit` with no `committer`.
     MissingCommitter,
-    /// A `data` command was expected and something else came.
+    /// A `data` command was expected and something else came, or the stream
+    /// ended before it.
     MissingData,
     /// A `tag` with no `from`, or an `alias` with no `mark` or `to`.
     MissingFrom,
@@ -327,15 +328,19 @@ fn isDir(mode: u32) bool {
 }
 
 /// A tree as git's fast-import holds one: `oid` is its name while nothing
-/// in it has changed since, and `entries` are read on first use.
+/// in it has changed since, and `entries` are read on first use. One place
+/// holds each node, a branch, an entry or a command, and gives it back with
+/// `Importer.release`.
 const Node = struct {
     oid: ?Oid,
     entries: ?std.ArrayList(Entry),
+    /// Its place among the importer's nodes.
+    link: std.DoublyLinkedList.Node = .{},
 };
 
 /// One entry of a held tree. A directory's contents are its `sub`; a mode
 /// of zero is an entry deleted since the tree was last written, kept until
-/// then as git keeps it.
+/// then as git keeps it, without its `sub`. The name is `Importer.names`'s.
 const Entry = struct {
     name: []const u8,
     mode: u32,
@@ -353,13 +358,17 @@ const Branch = struct {
     num_notes: u64 = 0,
 };
 
+/// How many branches keep the trees they have read between commits: git's
+/// `max_active_branches`.
+const max_active_branches = 5;
+
 const TagRef = struct { name: []const u8, oid: Oid };
 
 const Pending = struct { type: object.Type, bytes: []u8 };
 
-/// Objects held in memory while the pack they are going into is open, and
-/// the size past which it is closed so they can be read back from it.
-const pending_limit: usize = 64 << 20;
+/// How many bytes of the objects last written are held in memory, past which
+/// they are let go and read back from the pack they went into.
+const default_pending_limit: usize = 64 << 20;
 
 /// `fastimport.unpackLimit`, else `transfer.unpackLimit`, else git's 100.
 fn unpackLimitOf(config: *const config_mod.Config) config_mod.ValueError!c_int {
@@ -376,7 +385,23 @@ const Importer = struct {
     kind: hash.Kind,
     input: *Io.Reader,
     options: Options,
+    /// What lasts as long as the import: each branch, tag and entry name
+    /// once.
     arena_state: std.heap.ArenaAllocator,
+    /// What one command says, released when the next begins.
+    command_state: std.heap.ArenaAllocator,
+    /// Every held tree, wherever it hangs, so that a stream refused halfway
+    /// through a change leaves none behind.
+    nodes: std.DoublyLinkedList = .{},
+    /// The held trees given back while a walk may still be in them:
+    /// `changeFanout`'s.
+    retired: std.DoublyLinkedList = .{},
+    walking: bool = false,
+    /// Each name an entry of a held tree has had, once, as git's `to_atom`
+    /// keeps them.
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    /// The branches whose trees are kept, the one last committed to first.
+    active: [max_active_branches]?*Branch = @splat(null),
     line: Io.Writer.Allocating,
     unread: bool = false,
     eof: bool = false,
@@ -386,6 +411,7 @@ const Importer = struct {
     types: Oid.Map(object.Type) = .empty,
     pending: Oid.Map(Pending) = .empty,
     pending_bytes: usize = 0,
+    pending_limit: usize = default_pending_limit,
     pack: ?odb_mod.Odb.OpenPack = null,
     branches: std.array_hash_map.String(*Branch) = .empty,
     tags: std.ArrayList(TagRef) = .empty,
@@ -421,6 +447,7 @@ const Importer = struct {
             .input = input,
             .options = options,
             .arena_state = .init(gpa),
+            .command_state = .init(gpa),
             .line = .init(gpa),
             .date_format = options.date_format orelse .raw,
             .signed_commits = options.signed_commits orelse .verbatim,
@@ -440,8 +467,7 @@ const Importer = struct {
 
     fn deinit(imp: *Importer) void {
         if (imp.pack) |p| imp.repo.objectDatabase().abortPack(imp.io, p);
-        var it = imp.pending.valueIterator();
-        while (it.next()) |p| imp.gpa.free(p.bytes);
+        imp.dropPending();
         imp.pending.deinit(imp.gpa);
         imp.types.deinit(imp.gpa);
         imp.marks.deinit(imp.gpa);
@@ -449,12 +475,23 @@ const Importer = struct {
         imp.tags.deinit(imp.gpa);
         imp.rejected.deinit(imp.gpa);
         imp.line.deinit();
+        for ([_]*std.DoublyLinkedList{ &imp.nodes, &imp.retired }) |list| while (list.popFirst()) |link| {
+            const node = nodeOf(link);
+            if (node.entries) |*entries| entries.deinit(imp.gpa);
+            imp.gpa.destroy(node);
+        };
+        imp.names.deinit(imp.gpa);
+        imp.command_state.deinit();
         imp.arena_state.deinit();
         imp.* = undefined;
     }
 
     fn arena(imp: *Importer) Allocator {
         return imp.arena_state.allocator();
+    }
+
+    fn commandArena(imp: *Importer) Allocator {
+        return imp.command_state.allocator();
     }
 
     fn report(imp: *Importer) Error!Report {
@@ -631,14 +668,15 @@ const Importer = struct {
     fn run(imp: *Importer) Error!void {
         var done = false;
         while (try imp.next()) |text| {
+            _ = imp.command_state.reset(.retain_capacity);
             if (std.mem.eql(u8, text, "blob")) {
                 try imp.blob();
             } else if (std.mem.startsWith(u8, text, "commit ")) {
-                try imp.commit(try imp.arena().dupe(u8, text["commit ".len..]));
+                try imp.commit(try imp.commandArena().dupe(u8, text["commit ".len..]));
             } else if (std.mem.startsWith(u8, text, "tag ")) {
                 try imp.tag(try imp.arena().dupe(u8, text["tag ".len..]));
             } else if (std.mem.startsWith(u8, text, "reset ")) {
-                try imp.reset(try imp.arena().dupe(u8, text["reset ".len..]));
+                try imp.reset(try imp.commandArena().dupe(u8, text["reset ".len..]));
             } else if (std.mem.startsWith(u8, text, "ls ")) {
                 try imp.ls(text["ls ".len..], null);
             } else if (std.mem.startsWith(u8, text, "cat-blob ")) {
@@ -759,6 +797,7 @@ const Importer = struct {
 
     fn commit(imp: *Importer, name: []const u8) Error!void {
         const b = imp.branches.get(name) orelse try imp.newBranch(name);
+        imp.use(b);
         _ = try imp.next();
         try imp.parseMark();
         const mark = imp.next_mark;
@@ -790,14 +829,14 @@ const Importer = struct {
             const slot = if (is_sha1) &sig_sha1 else &sig_sha256;
             // A second signature for one hash is ignored, as git ignores it.
             if (imp.signed_commits == .verbatim and slot.* == null) {
-                slot.* = try imp.arena().dupe(u8, data);
+                slot.* = try imp.commandArena().dupe(u8, data);
             }
             imp.gpa.free(data);
             _ = try imp.next();
         }
         var encoding: ?[]const u8 = null;
         if (afterPrefix(imp.current(), "encoding ")) |v| {
-            encoding = try imp.arena().dupe(u8, v);
+            encoding = try imp.commandArena().dupe(u8, v);
             _ = try imp.next();
         }
         const message = try imp.readData();
@@ -829,7 +868,7 @@ const Importer = struct {
             } else if (afterPrefix(text, "N ")) |v| {
                 try imp.noteModify(b, try imp.gpa.dupe(u8, v), &prev_fanout);
             } else if (std.mem.eql(u8, text, "deleteall")) {
-                b.root = try imp.newNode(null);
+                imp.setRoot(b, try imp.newNode(null));
                 b.num_notes = 0;
             } else if (afterPrefix(text, "ls ")) |v| {
                 try imp.ls(v, b);
@@ -907,7 +946,7 @@ const Importer = struct {
     fn reset(imp: *Importer, name: []const u8) Error!void {
         const b = if (imp.branches.get(name)) |b| blk: {
             b.oid = null;
-            b.root = try imp.newNode(null);
+            imp.setRoot(b, try imp.newNode(null));
             break :blk b;
         } else try imp.newBranch(name);
         _ = try imp.next();
@@ -931,6 +970,7 @@ const Importer = struct {
         const mark = imp.next_mark;
         const to = afterPrefix(imp.current(), "to ") orelse return error.MissingFrom;
         var scratch: Branch = .{ .name = "", .root = try imp.newNode(null) };
+        defer imp.release(scratch.root);
         try imp.parseObjectish(&scratch, try imp.gpa.dupe(u8, to));
         try imp.marks.put(imp.gpa, mark, scratch.oid orelse Oid.zero(imp.kind));
     }
@@ -948,34 +988,56 @@ const Importer = struct {
     /// importer's to free; the next line is read.
     fn parseObjectish(imp: *Importer, b: *Branch, text: []u8) Error!void {
         defer imp.gpa.free(text);
-        const prev_tree = b.root.oid;
         if (imp.branches.get(text)) |s| {
             if (s == b) return error.BranchFromItself;
             b.oid = s.oid;
-            b.root = try imp.newNode(s.root.oid);
+            try imp.startFrom(b, s.root.oid);
         } else if (text.len > 0 and text[0] == ':') {
             const oid = try imp.markRefEol(text);
             if (try imp.typeOf(oid) != .commit) return error.WrongObjectType;
             if (b.oid == null or !b.oid.?.eql(oid)) {
                 b.oid = oid;
-                b.root = try imp.newNode(try imp.commitTree(oid));
+                try imp.startFrom(b, try imp.commitTree(oid));
             }
         } else {
             const oid = try imp.resolve(text);
             if (oid.isZero()) {
                 b.oid = null;
-                b.root = try imp.newNode(null);
+                try imp.startFrom(b, null);
                 b.delete = true;
             } else {
                 const peeled = try imp.peelToCommit(oid);
                 b.oid = peeled;
-                b.root = try imp.newNode(try imp.commitTree(peeled));
+                try imp.startFrom(b, try imp.commitTree(peeled));
             }
         }
-        if (prev_tree != null and b.root.oid != null and prev_tree.?.eql(b.root.oid.?)) {
-            // the same tree: git keeps what it held
-        }
         _ = try imp.next();
+    }
+
+    /// Give `b` the tree `tree`, or an empty one; what is held of it already
+    /// stays, as git keeps it.
+    fn startFrom(imp: *Importer, b: *Branch, tree: ?Oid) Error!void {
+        if (tree) |new| if (b.root.oid) |held| if (new.eql(held)) return;
+        imp.setRoot(b, try imp.newNode(tree));
+    }
+
+    /// Put `root` where `b`'s tree was, which goes.
+    fn setRoot(imp: *Importer, b: *Branch, root: *Node) void {
+        const old = b.root;
+        b.root = root;
+        imp.release(old);
+    }
+
+    /// Note that `b` is committed to, and let go of what is held of the tree
+    /// of the branch committed to longest ago when more than
+    /// `max_active_branches` keep theirs: git's `unload_one_branch`.
+    fn use(imp: *Importer, b: *Branch) void {
+        var carried: ?*Branch = b;
+        for (&imp.active) |*slot| {
+            std.mem.swap(?*Branch, slot, &carried);
+            if (carried == null or carried == b) return;
+        }
+        imp.unload(carried.?.root);
     }
 
     fn mergeParent(imp: *Importer, text: []const u8) Error!Oid {
@@ -1045,14 +1107,10 @@ const Importer = struct {
             if (known) |t| if (t != .commit) return error.WrongObjectType;
         } else if (inline_data) {
             if (isDir(mode)) return error.InlineNotAllowed;
-            while (try imp.next()) |line| {
-                if (afterPrefix(line, "cat-blob ")) |v| {
-                    try imp.catBlob(v);
-                } else {
-                    oid = try imp.storeData(0);
-                    break;
-                }
-            }
+            // The answers a frontend asks for before it gives the data. The
+            // stream may not end here: the entry has no name without it.
+            while (afterPrefix(try imp.next() orelse return error.MissingData, "cat-blob ")) |v| try imp.catBlob(v);
+            oid = try imp.storeData(0);
         } else {
             const expected: object.Type = if (isDir(mode)) .tree else .blob;
             const t = try imp.typeOf(oid) orelse return error.ObjectMissing;
@@ -1060,7 +1118,7 @@ const Importer = struct {
         }
         if (path.len == 0) {
             if (!isDir(mode)) return error.RootNotDirectory;
-            b.root = try imp.newNode(oid);
+            imp.setRoot(b, try imp.newNode(oid));
             return;
         }
         if (!validPath(path, mode, imp.repo.settings().protect)) return error.InvalidPath;
@@ -1082,7 +1140,7 @@ const Importer = struct {
         if (leaf.mode == 0) return error.PathNotInBranch;
         if (dest.len == 0) {
             if (!isDir(leaf.mode)) return error.RootNotDirectory;
-            b.root = leaf.sub orelse try imp.newNode(leaf.oid);
+            imp.setRoot(b, leaf.sub orelse try imp.newNode(leaf.oid));
             return;
         }
         if (!validPath(dest, leaf.mode, imp.repo.settings().protect)) return error.InvalidPath;
@@ -1147,6 +1205,13 @@ const Importer = struct {
     fn changeFanout(imp: *Importer, root: *Node, fanout: u8) Error!u64 {
         var hex: [hash.max_hex_len]u8 = undefined;
         var full: [hash.max_hex_len * 3 / 2]u8 = undefined;
+        // A note moved can empty the very tree the walk is in, which has to
+        // outlast the walk.
+        imp.walking = true;
+        defer {
+            imp.walking = false;
+            imp.free(&imp.retired);
+        }
         return imp.changeFanoutIn(root, root, &hex, 0, &full, 0, fanout);
     }
 
@@ -1242,6 +1307,9 @@ const Importer = struct {
 
     fn ls(imp: *Importer, text: []const u8, b: ?*Branch) Error!void {
         var root: *Node = undefined;
+        // The tree a tree-ish names, read for this answer alone.
+        var named: ?*Node = null;
+        defer if (named) |node| imp.release(node);
         var p = text;
         if (p.len > 0 and p[0] == '"') {
             root = (b orelse return error.MalformedCommand).root;
@@ -1259,12 +1327,16 @@ const Importer = struct {
                 p = p[hex_len + 1 ..];
             }
             root = try imp.newNode(try imp.peelToTree(oid));
+            named = root;
         }
         const path = try imp.parsePathEol(p);
         defer imp.gpa.free(path);
         var leaf: Entry = .{ .name = "", .mode = 0, .oid = Oid.zero(imp.kind) };
         _ = try imp.getPath(root, path, &leaf, true);
-        if (isDir(leaf.mode)) leaf.oid = try imp.storeTree(leaf.sub orelse try imp.newNode(leaf.oid));
+        if (leaf.sub) |copy| {
+            defer imp.release(copy);
+            leaf.oid = try imp.storeTree(copy);
+        }
         const w = imp.responder() orelse return;
         if (leaf.mode == 0) {
             try w.writeAll("missing ");
@@ -1329,12 +1401,12 @@ const Importer = struct {
     }
 
     /// An identity as git's `parse_ident` keeps it: the name and address as
-    /// written, the date as the format makes it. The text is the arena's.
+    /// written, the date as the format makes it. The text is the command's.
     fn ident(imp: *Importer, text_in: []const u8) Error![]const u8 {
         // A missing name keeps the space before the `<`.
         var owned: std.ArrayList(u8) = .empty;
-        if (text_in.len > 0 and text_in[0] == '<') try owned.append(imp.arena(), ' ');
-        try owned.appendSlice(imp.arena(), text_in);
+        if (text_in.len > 0 and text_in[0] == '<') try owned.append(imp.commandArena(), ' ');
+        try owned.appendSlice(imp.commandArena(), text_in);
         const text = owned.items;
         const lt = std.mem.findAny(u8, text, "<>") orelse return error.InvalidIdent;
         if (text[lt] != '<') return error.InvalidIdent;
@@ -1364,7 +1436,7 @@ const Importer = struct {
     fn withDate(imp: *Importer, head: []const u8, secs: i64, offset_minutes: i32) Error![]const u8 {
         const sign: u8 = if (offset_minutes < 0) '-' else '+';
         const abs: u32 = @abs(offset_minutes);
-        return imp.arena().print("{s}{d} {c}{d:0>2}{d:0>2}", .{ head, secs, sign, abs / 60, abs % 60 });
+        return imp.commandArena().print("{s}{d} {c}{d:0>2}{d:0>2}", .{ head, secs, sign, abs / 60, abs % 60 });
     }
 
     //=================================================================
@@ -1372,9 +1444,58 @@ const Importer = struct {
     //=================================================================
 
     fn newNode(imp: *Importer, oid: ?Oid) Error!*Node {
-        const n = try imp.arena().create(Node);
+        const n = try imp.gpa.create(Node);
         n.* = .{ .oid = oid, .entries = if (oid == null) .empty else null };
+        imp.nodes.append(&n.link);
         return n;
+    }
+
+    fn nodeOf(link: *std.DoublyLinkedList.Node) *Node {
+        return @alignCast(@fieldParentPtr("link", link)); // only a Node's own link is ever in a list
+    }
+
+    /// Give back a held tree and every one under it.
+    fn release(imp: *Importer, node: *Node) void {
+        imp.nodes.remove(&node.link);
+        if (imp.walking) return imp.retired.append(&node.link);
+        var going: std.DoublyLinkedList = .{};
+        going.append(&node.link);
+        imp.free(&going);
+    }
+
+    /// Free the held trees in `going` and what is under them. They wait in
+    /// the list, not on the stack: copies and renames stack trees deeper
+    /// than any one path reaches.
+    fn free(imp: *Importer, going: *std.DoublyLinkedList) void {
+        while (going.popFirst()) |link| {
+            const node = nodeOf(link);
+            if (node.entries) |*entries| {
+                for (entries.items) |e| if (e.sub) |sub| {
+                    imp.nodes.remove(&sub.link);
+                    going.append(&sub.link);
+                };
+                entries.deinit(imp.gpa);
+            }
+            imp.gpa.destroy(node);
+        }
+    }
+
+    /// Let go of what is held of a tree that is written, to be read again on
+    /// its next use.
+    fn unload(imp: *Importer, node: *Node) void {
+        if (node.oid == null) return;
+        const entries = if (node.entries) |*held| held else return;
+        for (entries.items) |e| if (e.sub) |sub| imp.release(sub);
+        entries.deinit(imp.gpa);
+        node.entries = null;
+    }
+
+    /// `name` as the entries of held trees carry it: one copy of each.
+    fn entryName(imp: *Importer, name: []const u8) Error![]const u8 {
+        if (imp.names.getKey(name)) |held| return held;
+        const owned = try imp.arena().dupe(u8, name);
+        try imp.names.put(imp.gpa, owned, {});
+        return owned;
     }
 
     /// Read a held tree's entries on first use: git's `load_tree`.
@@ -1389,8 +1510,8 @@ const Importer = struct {
         var it = object.Tree.parse(imp.kind, found.bytes).iterate();
         while (try it.next()) |e| {
             const mode = e.mode.raw();
-            try node.entries.?.append(imp.arena(), .{
-                .name = try imp.arena().dupe(u8, e.name),
+            try node.entries.?.append(imp.gpa, .{
+                .name = try imp.entryName(e.name),
                 .mode = mode,
                 .oid = e.oid,
                 .sub = if (isDir(mode)) try imp.newNode(e.oid) else null,
@@ -1418,9 +1539,11 @@ const Importer = struct {
             if (!imp.nameEql(e.name, name)) continue;
             if (slash == null) {
                 if (!isDir(mode) and e.mode == mode and e.oid.eql(oid)) return false;
+                const sub: ?*Node = if (isDir(mode)) subtree orelse try imp.newNode(oid) else null;
+                if (e.sub) |old| imp.release(old);
                 e.mode = mode;
                 e.oid = oid;
-                e.sub = if (isDir(mode)) subtree orelse try imp.newNode(oid) else null;
+                e.sub = sub;
                 node.oid = null;
                 return true;
             }
@@ -1434,7 +1557,7 @@ const Importer = struct {
             }
             return false;
         }
-        var e: Entry = .{ .name = try imp.arena().dupe(u8, name), .mode = mode, .oid = oid };
+        var e: Entry = .{ .name = try imp.entryName(name), .mode = mode, .oid = oid };
         if (slash) |s| {
             e.mode = dir_mode;
             e.sub = try imp.newNode(null);
@@ -1442,7 +1565,7 @@ const Importer = struct {
         } else if (isDir(mode)) {
             e.sub = subtree orelse try imp.newNode(oid);
         }
-        try node.entries.?.append(imp.arena(), e);
+        try node.entries.?.append(imp.gpa, e);
         node.oid = null;
         return true;
     }
@@ -1454,8 +1577,10 @@ const Importer = struct {
         const node = slot.*;
         try imp.load(node);
         if (path.len == 0 and allow_root) {
-            if (backup) |out| out.* = .{ .name = "", .mode = dir_mode, .oid = node.oid orelse Oid.zero(imp.kind), .sub = node };
             slot.* = try imp.newNode(null);
+            if (backup) |out| {
+                out.* = .{ .name = "", .mode = dir_mode, .oid = node.oid orelse Oid.zero(imp.kind), .sub = node };
+            } else imp.release(node);
             return true;
         }
         try checkDepth(path);
@@ -1481,7 +1606,9 @@ const Importer = struct {
                     backup = null;
                 } else return false;
             }
-            if (backup) |out| out.* = e.*;
+            if (backup) |out| {
+                out.* = e.*;
+            } else if (e.sub) |sub| imp.release(sub);
             e.mode = 0;
             e.sub = null;
             node.oid = null;
@@ -1530,7 +1657,7 @@ const Importer = struct {
         for (node.entries.?.items) |e| {
             var c = e;
             if (e.sub) |sub| c.sub = try imp.copyNodeAt(sub, depth + 1);
-            try copy.entries.?.append(imp.arena(), c);
+            try copy.entries.?.append(imp.gpa, c);
         }
         return copy;
     }
@@ -1580,41 +1707,61 @@ const Importer = struct {
         const oid = hash.Hasher.object(imp.kind, t.name(), bytes);
         if (mark != 0) try imp.marks.put(imp.gpa, mark, oid);
         try imp.types.put(imp.gpa, oid, t);
-        if (imp.pending.contains(oid)) return oid;
-        if (try imp.repo.objectDatabase().exists(imp.io, oid)) return oid;
-        if (imp.pack == null) imp.pack = try imp.repo.objectDatabase().beginPack(imp.io, .{});
-        _ = try imp.repo.objectDatabase().writeInto(imp.io, imp.pack.?, t, bytes);
-        try imp.pending.put(imp.gpa, oid, .{ .type = t, .bytes = try imp.gpa.dupe(u8, bytes) });
+        if (imp.pending.contains(oid) or oid.eql(imp.empty_tree)) return oid;
+        const db = imp.repo.objectDatabase();
+        if (imp.pack == null) imp.pack = try db.beginPack(imp.io, .{});
+        const writer = imp.pack.?.writer;
+        const held = writer.count();
+        _ = try db.writeInto(imp.io, imp.pack.?, t, bytes);
+        // One the pack or the repository has already is read from there, and
+        // one longer than all that is held from the pack.
+        if (writer.count() == held or bytes.len > imp.pending_limit) return oid;
+        if (bytes.len > imp.pending_limit - imp.pending_bytes) imp.dropPending();
+        try imp.pending.ensureUnusedCapacity(imp.gpa, 1);
+        imp.pending.putAssumeCapacity(oid, .{ .type = t, .bytes = try imp.gpa.dupe(u8, bytes) });
         imp.pending_bytes += bytes.len;
-        if (imp.pending_bytes > pending_limit) try imp.closePack();
         return oid;
     }
 
-    /// Finish the pack being filled, so what is in it reads from the
-    /// repository: git's `end_packfile`.
-    fn closePack(imp: *Importer) Error!void {
-        const p = imp.pack orelse return;
-        imp.pack = null;
-        const db = imp.repo.objectDatabase();
-        if (p.writer.count() <= imp.unpack_limit) {
-            // git's `loosen_small_pack`: `unpack-objects` of the pack, which
-            // is then dropped. Its objects are all still here.
-            db.abortPack(imp.io, p);
-            var loose = imp.pending.valueIterator();
-            while (loose.next()) |v| _ = try db.write(imp.io, v.type, v.bytes);
-        } else _ = try db.finishPack(imp.io, p);
+    /// Let go of the objects held in memory: each is in the open pack, or in
+    /// the repository once that is closed.
+    fn dropPending(imp: *Importer) void {
         var it = imp.pending.valueIterator();
         while (it.next()) |v| imp.gpa.free(v.bytes);
         imp.pending.clearRetainingCapacity();
         imp.pending_bytes = 0;
     }
 
+    /// Finish the pack being filled, so what is in it reads from the
+    /// repository: git's `end_packfile`.
+    fn closePack(imp: *Importer) Error!void {
+        const p = imp.pack orelse return;
+        const db = imp.repo.objectDatabase();
+        if (p.writer.count() <= imp.unpack_limit) {
+            // git's `loosen_small_pack`: `unpack-objects` of the pack, which
+            // is then dropped.
+            for (p.writer.entries.items) |entry| {
+                const found = try imp.readObject(entry.oid);
+                defer db.allocator().free(found.bytes);
+                _ = try db.write(imp.io, found.type, found.bytes);
+            }
+            imp.pack = null;
+            db.abortPack(imp.io, p);
+        } else {
+            imp.pack = null;
+            _ = try db.finishPack(imp.io, p);
+        }
+        imp.dropPending();
+    }
+
     /// An object's type and bytes, from the open pack or the repository.
     /// The bytes are the caller's, in the object database's allocator
     /// whichever it came from.
     fn readObject(imp: *Importer, oid: Oid) Error!odb_mod.Odb.Read {
-        if (imp.pending.get(oid)) |p| return .{ .type = p.type, .bytes = try imp.repo.objectDatabase().allocator().dupe(u8, p.bytes) };
-        return imp.repo.objectDatabase().read(imp.io, oid);
+        const db = imp.repo.objectDatabase();
+        if (imp.pending.get(oid)) |p| return .{ .type = p.type, .bytes = try db.allocator().dupe(u8, p.bytes) };
+        if (imp.pack) |p| if (try p.writer.read(imp.io, oid)) |found| return .{ .type = found.type, .bytes = found.bytes };
+        return db.read(imp.io, oid);
     }
 
     fn typeOf(imp: *Importer, oid: Oid) Error!?object.Type {
@@ -1905,6 +2052,42 @@ test "a raw date is seconds and a zone, the zone no more than fourteen hours unl
     try std.testing.expect(validRawDate("1700000000 +1500", false));
     try std.testing.expect(!validRawDate("1700000000 0100", true));
     try std.testing.expect(!validRawDate("1700000000", true));
+}
+
+test "an import writes one pack however many bytes its objects take, and reads back from it what it no longer holds in memory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // More objects than are written loose, and no more: `count` of them, each
+    // a third of what is held in memory, before a commit naming the first.
+    for ([_]struct { count: usize, packs: usize }{ .{ .count = 120, .packs = 1 }, .{ .count = 20, .packs = 0 } }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
+        defer repo.deinit(io);
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(gpa);
+        for (1..case.count + 1) |i| try stream.print(gpa, "blob\nmark :{d}\ndata 1000\n{d:0>1000}\n", .{ i, i });
+        try stream.appendSlice(gpa, "commit refs/heads/main\ncommitter A <a> 1 +0000\ndata 0\nM 100644 :1 f\n\ncat-blob :1\n");
+        var input: Io.Reader = .fixed(stream.items);
+        var answers: Io.Writer.Allocating = .init(gpa);
+        defer answers.deinit();
+        var imp: Importer = try .init(gpa, io, &repo, &input, .{ .who = .{ .name = "A", .email = "a", .when_secs = 1, .offset_minutes = 0 }, .output = &answers.writer });
+        defer imp.deinit();
+        imp.pending_limit = 3000;
+        try imp.run();
+
+        const db = repo.objectDatabase();
+        try expect.equal(case.packs, db.packCount());
+        var want: [1000]u8 = undefined;
+        // The answer: the object's header, its bytes, and a newline.
+        const answered = answers.written();
+        try std.testing.expectEqualStrings(try std.mem.print(&want, "{d:0>1000}", .{1}), answered[answered.len - 1001 ..][0..1000]);
+        for (1..case.count + 1) |i| {
+            const got = try db.read(io, imp.marks.get(i).?);
+            defer db.allocator().free(got.bytes);
+            try std.testing.expectEqualStrings(try std.mem.print(&want, "{d:0>1000}", .{i}), got.bytes);
+        }
+    }
 }
 
 // The input seam's own tests, reached from here as preflight's test imports ask.

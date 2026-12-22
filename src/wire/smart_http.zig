@@ -20,7 +20,9 @@
 //! listing and every later `GET` through the same settings (`dumb_http`). A
 //! request that fits `http.postBuffer` is sent whole, gzipped when it is an
 //! upload-pack request over a kilobyte, as git sends it; a larger one is
-//! sent in chunks as it is written. Connections are kept between requests.
+//! sent in chunks as it is written, once a lone flush has been let in, since
+//! what is sent in chunks cannot be sent again with a credential.
+//! Connections are kept between requests.
 //!
 //! `https://` is TLS from uplink's client, against the system's root
 //! certificates, or against `http.sslCAInfo` in their place and
@@ -29,7 +31,9 @@
 //! which is then returned as a warning. That check needs the time, which
 //! uplink reads. The settings are git's, scoped by
 //! `http.<url>.*` and overridden by git's environment variables
-//! (`http_settings.zig`), and a proxy is `http.proxy` or the one curl would
+//! (`http_settings.zig`): read once, for the URL the conversation starts
+//! at, and held to wherever a redirect leads, from `http` to `https` too.
+//! A proxy is `http.proxy` or the one curl would
 //! find in the environment: an `https` URL goes through it in a `CONNECT`
 //! tunnel with TLS inside, an `http` one as a whole URL. A proxy's
 //! credentials are the ones its URL carries, a username there with the
@@ -70,6 +74,7 @@ const auth = @import("auth.zig");
 const http_settings = @import("http_settings.zig");
 const Seconds = http_settings.Seconds;
 const decimal = @import("../text.zig").decimal;
+const ctype = @import("../text.zig").ctype;
 const date = @import("../text.zig").date;
 const policy = @import("policy.zig");
 const client_cert = @import("client_cert.zig");
@@ -191,6 +196,9 @@ pub const Options = struct {
     now: ?std.Io.Timestamp = null,
     /// Filled in when the conversation fails for want of a credential.
     auth_failure: ?*auth.Failure = null,
+    /// Where `Connection.message` is kept for the caller too, whose
+    /// connection is gone when the first request fails.
+    message: ?*connection.Message = null,
     /// Whether the person named the remote: `policy.allowed`'s, for where
     /// a redirect leads.
     from_user: ?bool = null,
@@ -405,6 +413,7 @@ const FilesEngine = struct {
 
     fn get(context: *anyopaque, suffix: []const u8) Self.Error!?aegis.io.ReadEnd {
         const h = of(context);
+        defer h.comeHome();
         const res = try h.get(suffix);
         if (res.status == .not_found) return null;
         try h.checkStatus(res);
@@ -420,7 +429,7 @@ const FilesEngine = struct {
         e.reset(h.io);
         const a = e.arena.allocator();
         const state = try a.create(EarlyState);
-        state.* = .{ .client = &h.client };
+        state.* = .{ .client = &h.here().client };
         e.request = .{ .context = state, .vtable = &EarlyState.vtable };
         if (h.credentials.authorization()) |text| {
             // Its own copy, as a 401 to `get` may change the session's.
@@ -501,7 +510,10 @@ pub fn download(gpa: Allocator, io: Io, w: *Io.Writer, url: url_mod.Url, options
     h.downloading = true;
     h.base_path = url.path;
     const res = try h.get("");
-    if (res.status != .ok) return error.HttpStatus;
+    if (res.status != .ok) {
+        var buf: [32]u8 = undefined;
+        return h.fail(error.HttpStatus, std.mem.print(&buf, "HTTP {d}", .{@backingInt(res.status)}) catch "HTTP");
+    }
     const body = responseEnd(res.reader(io), res);
     _ = body.reader().streamRemaining(w) catch |err| return switch (err) {
         error.WriteFailed => error.WriteFailed,
@@ -547,7 +559,6 @@ fn prepare(gpa: Allocator, io: Io, url: url_mod.Url, service: Service, options: 
         .gpa = gpa,
         .io = io,
         .arena = .init(gpa),
-        .client = undefined,
         .origin = undefined,
         .base_path = undefined,
         .service = service,
@@ -556,7 +567,7 @@ fn prepare(gpa: Allocator, io: Io, url: url_mod.Url, service: Service, options: 
         .post_buffer = undefined,
         .post = undefined,
         .body_buffer = undefined,
-        .connection = .{ .context = h, .vtable = &Http.vtable, .stateless = true },
+        .connection = .{ .context = h, .vtable = &Http.vtable, .stateless = true, .message_to = options.message },
         .credentials = .{ .gpa = gpa, .url = url },
     };
     errdefer h.arena.deinit();
@@ -568,14 +579,10 @@ fn prepare(gpa: Allocator, io: Io, url: url_mod.Url, service: Service, options: 
     // A conversation that never starts writes no jar: nothing to warn of.
     errdefer h.settleCookieWarning(null);
 
-    const configured = try h.configure(url);
-    // The client points at the authorities and certificates `configure`
-    // keeps in `h`, which outlive it.
-    h.client = .init(gpa, configured.client);
-    errdefer h.client.deinit(io);
-    errdefer h.endRequest();
-    const settings = configured.settings;
-    h.post_buffer = try h.arena.allocator().alloc(u8, (settings.post_buffer.convert(usize) catch return error.OutOfMemory).raw());
+    try h.configure(url);
+    errdefer h.closeSides();
+    _ = try h.side(h.origin);
+    h.post_buffer = try h.arena.allocator().alloc(u8, (h.settings.post_buffer.convert(usize) catch return error.OutOfMemory).raw());
     h.body_buffer = try h.arena.allocator().alloc(u8, pkt_line.max_line);
     h.post = .{ .vtable = &.{ .drain = Http.drainPost }, .buffer = h.post_buffer };
     return h;
@@ -614,7 +621,18 @@ const Http = struct {
     gpa: Allocator,
     io: Io,
     arena: std.heap.ArenaAllocator,
-    client: uplink.Client,
+    /// The settings, read for the URL the conversation starts at and kept
+    /// wherever a redirect leads, as git's are kept in curl's handle.
+    settings: http_settings.Settings = .{},
+    /// What every client of the conversation is made with, besides its
+    /// scheme's TLS and proxy (`clientOptions`).
+    common: uplink.Client.Options = .{},
+    /// Whether the conversation started at an `https` URL.
+    started_secure: bool = false,
+    /// The clients for `http` and `https` URLs, each made when a request
+    /// first goes to its scheme.
+    plain: ?Side = null,
+    secure: ?Side = null,
     /// Why the exchange under way failed, in detail.
     diagnostics: uplink.Diagnostics = .{},
     /// Where the repository is, and the path of its URL without a
@@ -633,8 +651,9 @@ const Http = struct {
     /// A lone `GET` (`download`), not a conversation: its redirects are
     /// followed only when every request's are.
     downloading: bool = false,
-    /// Whether requests go through a proxy.
-    proxied: bool = false,
+    /// What the conversation is held to at its own origin, kept while a
+    /// download is redirected to another.
+    home: ?Home = null,
     /// `http.maxRequests`: how many a dumb fetch keeps under way.
     max_requests: usize = 1,
     in_flight: ?uplink.Response = null,
@@ -647,6 +666,9 @@ const Http = struct {
     body_reader: *Io.Reader = undefined,
     connection: Connection,
     credentials: credential.Session,
+    /// The proxy requests go through, once one does: a conversation has
+    /// one at most, whichever of its schemes goes through it.
+    proxy: ?uplink.Proxy = null,
     /// The proxy's credential, when its URL names a user.
     proxy_credentials: ?credential.Session = null,
     /// The user and password the proxy is answered with, which the
@@ -665,6 +687,9 @@ const Http = struct {
     proxy_cert_credentials: ?credential.Session = null,
     /// A failure met inside a writer, which can only say that it failed.
     write_error: ?Error = null,
+    /// Why a client could not be made: a caller that asks for the next file
+    /// is told the same, and what was read for the first is kept once.
+    unmade: ?Error = null,
     /// `http.cookieFile`'s cookies, sent and kept by the client; written
     /// back to `cookie_jar_file` when the conversation ends, as curl
     /// writes its jar for git's `http.saveCookies`.
@@ -684,11 +709,12 @@ const Http = struct {
         max_retry_time: Seconds = .fromRaw(300),
     };
 
-    /// What `configure` read: the settings, and the client they make.
-    const Configured = struct {
-        settings: http_settings.Settings,
-        client: uplink.Client.Options,
-    };
+    /// The client for one scheme, and whether it goes through the proxy.
+    /// It stays where it is made: its connections point into it, and so do
+    /// the requests `Files.begin` made with it.
+    const Side = struct { client: uplink.Client, proxied: bool };
+
+    const Home = struct { origin: Origin, credentials: credential.Session, extra_headers: []const http.Header };
 
     const vtable: Connection.VTable = .{
         .advertisement = advertisement,
@@ -708,48 +734,138 @@ const Http = struct {
         return .{ .context = h, .vtable = &FilesEngine.vtable, .listing = listing, .follow_redirects = h.follow_redirects };
     }
 
-    /// The settings, and the client they make: certificates to trust
-    /// loaded, checks turned off where git's settings say so, the extra
-    /// headers read, and a proxy set up.
-    fn configure(h: *Http, url: url_mod.Url) Error!Configured {
+    /// The client for requests to `origin`, made the first time one goes to
+    /// its scheme. It points at the authorities and certificates kept in
+    /// `h`, which outlive it.
+    fn side(h: *Http, origin: Origin) Error!*Side {
+        const slot = if (origin.secure) &h.secure else &h.plain;
+        if (slot.* == null) {
+            if (h.unmade) |err| return err;
+            const options = h.clientOptions(origin) catch |err| {
+                h.unmade = err;
+                return err;
+            };
+            slot.* = .{ .client = .init(h.gpa, options), .proxied = options.proxy == .fixed };
+        }
+        return &slot.*.?;
+    }
+
+    /// The client for where requests go now, which the first `GET` there
+    /// had `side` make.
+    fn here(h: *Http) *Side {
+        return if (h.origin.secure) &h.secure.? else &h.plain.?;
+    }
+
+    /// Let go of the request in flight and of both clients.
+    fn closeSides(h: *Http) void {
+        h.endRequest();
+        if (h.plain) |*s| s.client.deinit(h.io);
+        if (h.secure) |*s| s.client.deinit(h.io);
+        h.plain = null;
+        h.secure = null;
+    }
+
+    /// The options of the client for requests to `origin`: TLS as the
+    /// settings have it for an `https` URL, whichever URL the conversation
+    /// started at, and the proxy.
+    fn clientOptions(h: *Http, origin: Origin) Error!uplink.Client.Options {
+        var options = h.common;
+        if (origin.secure) options.tls = try h.tlsOptions();
+        if (try h.proxyTo(origin)) |proxy| options.proxy = .{ .fixed = proxy };
+        return options;
+    }
+
+    /// TLS as git's settings have it: certificates to trust loaded, and
+    /// checks turned off where they say so.
+    fn tlsOptions(h: *Http) Error!uplink.tls.ClientOptions {
+        const settings = h.settings;
+        var options: uplink.tls.ClientOptions = .{ .min_version = try h.sslVersion(settings.ssl_version) };
+        // Under `http.sslVerify=false` the pins are checked alone, the
+        // leaf's key and nothing else, as curl checks them.
+        if (settings.pinned_pubkey) |value| {
+            options.pins = try pinned_key.read(h.arena.allocator(), h.io, value);
+            // No key that can match fails every handshake, as curl fails
+            // it: refused here.
+            if (options.pins.len == 0) return h.fail(error.PinnedPubkeyMismatch, pin_mismatch);
+        }
+        if (settings.ssl_cert) |cert| {
+            h.client_auth = try h.clientCertificate(.{
+                .cert = cert,
+                .key = settings.ssl_key,
+                .cert_format = client_cert.Format.parse(settings.ssl_cert_type) catch return h.fail(error.SslCertTypeUnsupported, "http.sslCertType"),
+                .key_format = client_cert.Format.parse(settings.ssl_key_type) catch return h.fail(error.SslCertTypeUnsupported, "http.sslKeyType"),
+            }, settings.ssl_cert_password_protected, &h.cert_credentials);
+            options.client_auth = h.client_auth;
+        }
+        if (!settings.ssl_verify) {
+            options.verify = .none;
+            try warning.note(h.options.warnings, .{ .ssl_verify_disabled = settings.ssl_verify_from orelse "http.sslVerify" });
+        } else if (settings.ca_info != null or settings.ca_path != null) {
+            try h.trustAuthorities(settings);
+            options.trust = h.trust;
+        }
+        return options;
+    }
+
+    /// The proxy requests to `origin` go through, or `null`. The
+    /// environment's is the one it names for the scheme the conversation
+    /// started with, which git hands curl for all of it, else the one curl
+    /// finds there for `origin`'s own.
+    fn proxyTo(h: *Http, origin: Origin) Error!?uplink.Proxy {
+        var settings = h.settings;
+        if (h.options.programs) |programs| {
+            const env = programs.environ;
+            if (!settings.proxy_from_config) if (uplink.Proxy.environmentValue(env, h.started_secure, .lowercase)) |first| {
+                settings.proxy = first;
+                settings.proxy_from_config = true;
+            };
+            environmentProxy(&settings, env, .{ .scheme = if (origin.secure) .https else .http, .host = origin.host, .port = origin.port, .path = "", .raw = "" });
+        }
+        http_settings.chooseProxy(&settings, h.options.proxy);
+        const text = settings.proxy orelse return null;
+        if (h.proxy == null) h.proxy = try h.openProxy(text);
+        return h.proxy;
+    }
+
+    /// The proxy `text` names, its credential filled, and over TLS the
+    /// authorities it is checked against and the certificate it is shown.
+    fn openProxy(h: *Http, text: []const u8) Error!uplink.Proxy {
+        const settings = h.settings;
+        var proxy = try h.configureProxy(text, settings.proxy_auth_method);
+        if (proxy.kind != .https) return proxy;
+        // curl checks an https proxy on its own terms: always, against
+        // `http.proxySSLCAInfo` or the system's authorities.
+        if (settings.proxy_ssl_ca_info) |file| {
+            var failed: authorities.Failed = undefined;
+            h.proxy_trust = authorities.load(h.gpa, h.io, .{ .ca_info = file }, &failed) catch |err| return switch (err) {
+                error.SslCertificateUnreadable => h.fail(error.SslCertificateUnreadable, "http.proxySSLCAInfo"),
+                else => |e| e,
+            };
+            proxy.tls.trust = .{ .own = h.proxy_trust };
+        } else proxy.tls.trust = .{ .own = null };
+        if (settings.proxy_ssl_cert) |cert| {
+            h.proxy_client_auth = try h.clientCertificate(.{
+                .cert = cert,
+                .key = settings.proxy_ssl_key,
+            }, settings.proxy_ssl_cert_password_protected, &h.proxy_cert_credentials);
+            proxy.tls.client_auth = h.proxy_client_auth;
+        }
+        return proxy;
+    }
+
+    /// The settings read for `url`, and what they give every client of the
+    /// conversation: the extra headers, the cookies, the limits.
+    fn configure(h: *Http, url: url_mod.Url) Error!void {
         const arena = h.arena.allocator();
         h.origin = .of(url);
+        h.started_secure = h.origin.secure;
         var path = url.path;
         while (path.len != 0 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
         h.base_path = path;
 
         const environ: ?*const std.process.Environ.Map = if (h.options.programs) |p| p.environ else null;
-        var settings = try http_settings.resolve(arena, h.io, url, .{ .config = h.options.config, .environ = environ, .remote_name = h.options.remote_name, .base = h.options.base });
-        if (environ) |env| environmentProxy(&settings, env, url);
-        http_settings.chooseProxy(&settings, h.options.proxy);
-        var tls_options: uplink.tls.ClientOptions = .{};
-        if (url.scheme == .https) {
-            tls_options.min_version = try h.sslVersion(settings.ssl_version);
-            // Under `http.sslVerify=false` the pins are checked alone,
-            // the leaf's key and nothing else, as curl checks them.
-            if (settings.pinned_pubkey) |value| {
-                tls_options.pins = try pinned_key.read(arena, h.io, value);
-                // No key that can match fails every handshake, as curl
-                // fails it: refused here.
-                if (tls_options.pins.len == 0) return h.fail(error.PinnedPubkeyMismatch, pin_mismatch);
-            }
-            if (settings.ssl_cert) |cert| {
-                h.client_auth = try h.clientCertificate(.{
-                    .cert = cert,
-                    .key = settings.ssl_key,
-                    .cert_format = client_cert.Format.parse(settings.ssl_cert_type) catch return h.fail(error.SslCertTypeUnsupported, "http.sslCertType"),
-                    .key_format = client_cert.Format.parse(settings.ssl_key_type) catch return h.fail(error.SslCertTypeUnsupported, "http.sslKeyType"),
-                }, settings.ssl_cert_password_protected, &h.cert_credentials);
-                tls_options.client_auth = h.client_auth;
-            }
-            if (!settings.ssl_verify) {
-                tls_options.verify = .none;
-                try warning.note(h.options.warnings, .{ .ssl_verify_disabled = settings.ssl_verify_from orelse "http.sslVerify" });
-            } else if (settings.ca_info != null or settings.ca_path != null) {
-                try h.trustAuthorities(settings);
-                tls_options.trust = h.trust;
-            }
-        }
+        const settings = try http_settings.resolve(arena, h.io, url, .{ .config = h.options.config, .environ = environ, .remote_name = h.options.remote_name, .base = h.options.base });
+        h.settings = settings;
 
         var extra: std.ArrayList(http.Header) = .empty;
         for (settings.extra_headers) |text| {
@@ -769,29 +885,6 @@ const Http = struct {
         }
         h.follow_redirects = settings.follow_redirects;
 
-        var proxy: ?uplink.Proxy = null;
-        if (settings.proxy) |text| proxy = try h.configureProxy(text, settings.proxy_auth_method);
-        if (proxy) |*p| if (p.kind == .https) {
-            // curl checks an https proxy on its own terms: always, against
-            // `http.proxySSLCAInfo` or the system's authorities.
-            if (settings.proxy_ssl_ca_info) |file| {
-                var failed: authorities.Failed = undefined;
-                h.proxy_trust = authorities.load(h.gpa, h.io, .{ .ca_info = file }, &failed) catch |err| return switch (err) {
-                    error.SslCertificateUnreadable => h.fail(error.SslCertificateUnreadable, "http.proxySSLCAInfo"),
-                    else => |e| e,
-                };
-                p.tls.trust = .{ .own = h.proxy_trust };
-            } else p.tls.trust = .{ .own = null };
-            if (settings.proxy_ssl_cert) |cert| {
-                h.proxy_client_auth = try h.clientCertificate(.{
-                    .cert = cert,
-                    .key = settings.proxy_ssl_key,
-                }, settings.proxy_ssl_cert_password_protected, &h.proxy_cert_credentials);
-                p.tls.client_auth = h.proxy_client_auth;
-            }
-        };
-        h.proxied = proxy != null;
-
         for (settings.env_unparsed) |name| try warning.note(h.options.warnings, .{ .http_env_unparsed = name });
         try h.loadCookies(settings);
         h.rate_limit = .{ .retry_after = settings.retry_after, .max_retries = settings.max_retries, .max_retry_time = settings.max_retry_time };
@@ -802,23 +895,19 @@ const Http = struct {
             .bytes_per_second = std.math.cast(u32, settings.low_speed_limit) orelse std.math.maxInt(u32),
             .window = settings.low_speed_time.convert(.nanosecond, u64, .exact) catch .fromRaw(std.math.maxInt(u64)),
         };
-        return .{
-            .settings = settings,
-            .client = .{
-                .proxy = if (proxy) |p| .{ .fixed = p } else .none,
-                .tls = tls_options,
-                .timeouts = timeouts,
-                .http2 = try h.httpVersion(settings.http_version),
-                .cookies = if (h.cookies) |*jar| jar else null,
-                // A conversation's one connection kept, as curl keeps it
-                // for git, or each a dumb fetch keeps under way.
-                .pool = .{ .max_idle_per_route = @intCast(h.max_requests), .max_idle = @intCast(h.max_requests) },
-                // git's redirects and retries are its own, decided here:
-                // a 429 is tried again beside a 401, in one loop, as
-                // git's `http_request_recoverable` does.
-                .redirects = .none,
-                .retries = .none,
-            },
+        h.common = .{
+            .proxy = .none,
+            .timeouts = timeouts,
+            .http2 = try h.httpVersion(settings.http_version),
+            .cookies = if (h.cookies) |*jar| jar else null,
+            // A conversation's one connection kept, as curl keeps it for
+            // git, or each a dumb fetch keeps under way.
+            .pool = .{ .max_idle_per_route = @intCast(h.max_requests), .max_idle = @intCast(h.max_requests) },
+            // git's redirects and retries are its own, decided here: a 429
+            // is tried again beside a 401, in one loop, as git's
+            // `http_request_recoverable` does.
+            .redirects = .none,
+            .retries = .none,
         };
     }
 
@@ -895,7 +984,8 @@ const Http = struct {
     /// Write the jar to `http.cookieFile`, as curl writes its cookie jar
     /// when git cleans up: every cookie that has not expired, those of the
     /// session included. A file that cannot be written is left, as curl
-    /// leaves it.
+    /// leaves it, and one written keeps its permissions, so that a jar only
+    /// its owner reads stays so.
     /// The jar written, as curl writes it when its handle is let go, under
     /// cancel protection: a cancel waits for the caller's next cancelation
     /// point, where it would have been lost with the write's error.
@@ -909,7 +999,7 @@ const Http = struct {
         var out: Io.Writer.Allocating = .init(h.gpa);
         defer out.deinit();
         jar.save(io, &out.writer, .{ .session = true }) catch |err| return h.settleCookieWarning(err);
-        fs.atomicWrite(io, Io.Dir.cwd(), path, out.written(), .{ .prefix = ".cookies-" }) catch |err| return h.settleCookieWarning(err);
+        fs.atomicWrite(io, Io.Dir.cwd(), path, out.written(), .{ .prefix = ".cookies-", .permissions = .destination }) catch |err| return h.settleCookieWarning(err);
         h.settleCookieWarning(null);
     }
 
@@ -1110,17 +1200,13 @@ const Http = struct {
         };
     }
 
-    /// Give back the request in flight, reading what is left of its body
-    /// so its connection can carry the next one. A body left unread costs
-    /// only the connection, which deinit keeps only when the response is
-    /// complete; a cancel that lands in the reading is put back for the
-    /// caller's next cancelation point.
+    /// Give back the request in flight. What is left of its body is read
+    /// so that its connection can carry the next one only when it is little
+    /// (uplink's `Body.Drain`); a longer one costs the connection, never
+    /// the wait for its end. A cancel that lands in the reading is put back
+    /// for the caller's next cancelation point.
     fn endRequest(h: *Http) void {
         if (h.in_flight) |*res| {
-            const rest = responseEnd(res.reader(h.io), res);
-            _ = rest.reader().discardRemaining() catch {
-                if (rest.settle(error.ReadFailed) == error.Canceled) h.io.recancel();
-            };
             res.deinit(h.io);
             h.in_flight = null;
         }
@@ -1263,13 +1349,14 @@ const Http = struct {
             const authorization = h.credentials.authorization();
             const arena = h.arena.allocator();
             const list = try h.headers(arena, false, authorization, false);
-            h.in_flight = h.client.send(h.io, .{
+            const at = try h.side(h.origin);
+            h.in_flight = at.client.send(h.io, .{
                 .url = try h.origin.join(arena, path),
                 .headers = list,
                 .diagnostics = &h.diagnostics,
             }) catch |err| return h.clientFailed(err);
             const res = &h.in_flight.?;
-            if (h.proxied) try h.approveProxy();
+            if (at.proxied) try h.approveProxy();
             const status = @backingInt(res.status);
             if (status == 407) return h.rejectProxy();
             if (status == 301 or status == 302 or status == 303 or status == 307 or status == 308) {
@@ -1287,38 +1374,55 @@ const Http = struct {
                 continue;
             }
             if (res.status == .unauthorized) {
-                try h.keepChallenges(&res.headers);
-                const said = try h.serverText(res);
-                if (authorization != null) {
-                    // A conversation a helper said goes on (`continue=1`)
-                    // asks it again; any other credential is refused.
-                    if (!h.credentials.multistage) {
-                        h.credentials.reject(h.io, h.credentialOptions()) catch |err| return h.authFailed(err, .refused, 401, said);
-                        return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
-                    }
-                    h.credentials.nextRound();
-                }
-                // git's `http_request_recoverable`: three requests at most.
                 reauths += 1;
-                if (reauths > 2) return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
-                const filled = h.credentials.fill(h.io, h.credentialOptions()) catch |err| {
-                    return h.authFailed(err, switch (err) {
-                        error.CredentialHelperQuit => .helper_quit,
-                        error.ProgramsNotGranted => .programs_not_granted,
-                        else => .no_credential,
-                    }, 401, said);
-                };
-                if (!filled) return h.authFailed(error.AuthenticationFailed, .declined, 401, said);
+                try h.authorizeAgain(res, authorization != null, reauths);
                 continue;
             }
-            if (res.status.class() == .success and authorization != null) {
-                try h.credentials.setChallenges(&.{});
-                try h.credentials.approve(h.io, h.credentialOptions());
-            }
-            if (res.status.class() == .success) try h.approveCertificate();
+            if (res.status.class() == .success) try h.accepted(authorization != null);
             if (redirects > 0 and res.status.class() == .success and !h.downloading) try h.rebase(path);
             return res;
         }
+    }
+
+    /// A 401 answered as git's `handle_curl_result` and the callers it
+    /// tells to try again answer it: a credential filled for the next
+    /// request, or the refusal, when the request `carried` one or nobody
+    /// has any. `attempts` is how many were answered 401, three at most.
+    fn authorizeAgain(h: *Http, res: *uplink.Response, carried: bool, attempts: u8) Error!void {
+        try h.keepChallenges(&res.headers);
+        const said = try h.serverText(res);
+        if (carried) {
+            // A conversation a helper said goes on (`continue=1`) asks it
+            // again; any other credential is refused.
+            if (!h.credentials.multistage) {
+                h.credentials.reject(h.io, h.credentialOptions()) catch |err| switch (err) {
+                    // No program may be told of it, so none gave it.
+                    error.ProgramsNotGranted => {},
+                    else => return h.authFailed(err, .refused, 401, said),
+                };
+                return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
+            }
+            h.credentials.nextRound();
+        }
+        if (attempts > 2) return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
+        const filled = h.credentials.fill(h.io, h.credentialOptions()) catch |err| {
+            return h.authFailed(err, switch (err) {
+                error.CredentialHelperQuit => .helper_quit,
+                error.ProgramsNotGranted => .programs_not_granted,
+                else => .no_credential,
+            }, 401, said);
+        };
+        if (!filled) return h.authFailed(error.AuthenticationFailed, .declined, 401, said);
+    }
+
+    /// A request succeeded: the helpers are told of the credential it
+    /// `carried`, if any, and of the certificate's passphrase, each once.
+    fn accepted(h: *Http, carried: bool) Error!void {
+        if (carried) {
+            try h.credentials.setChallenges(&.{});
+            try h.credentials.approve(h.io, h.credentialOptions());
+        }
+        try h.approveCertificate();
     }
 
     /// A 429 answered as git's `http_request_recoverable` answers it: up
@@ -1359,7 +1463,6 @@ const Http = struct {
             if (limit.retry_after.compare(limit.max_retry_time) == .gt) return h.fail(error.RateLimited, std.mem.print(&buf, "configured http.retryAfter exceeds http.maxRetryTime ({d} > {d} seconds)", .{ limit.retry_after.raw(), limit.max_retry_time.raw() }) catch aegis.assert.never("two numbers and a sentence fit"));
             break :delay limit.retry_after;
         };
-        // The 429's body is read so its connection can carry the next.
         h.endRequest();
         if (delay.compare(zero) != .gt) return;
         try warning.note(h.options.warnings, .{ .rate_limited = delay.convert(.second, u64, .exact) catch aegis.assert.never("the delay is above zero, and a second count of an i64 fits a u64") });
@@ -1367,11 +1470,13 @@ const Http = struct {
     }
 
     /// Where a redirect leads: the target and path after it, from a
-    /// `Location` that is a whole URL or a path.
+    /// `Location` that is a whole URL, one without its scheme, which is the
+    /// request's own, or a path.
     fn follow(h: *Http, location: []const u8, from: []const u8) Error![]const u8 {
         const arena = h.arena.allocator();
-        if (std.mem.find(u8, location, "://") != null) {
-            const text = try arena.dupe(u8, location);
+        const schemeless = std.mem.startsWith(u8, location, "//");
+        if (schemeless or namesScheme(location)) {
+            const text = if (schemeless) try arena.print("{s}:{s}", .{ if (h.origin.secure) "https" else "http", location }) else try arena.dupe(u8, location);
             const to = url_mod.Url.parse(text) catch return h.fail(error.HttpStatus, "a redirect to a URL that does not parse");
             if (to.scheme != .http and to.scheme != .https) return h.fail(error.HttpStatus, "a redirect to another protocol");
             const environ: ?*const std.process.Environ.Map = if (h.options.programs) |p| p.environ else null;
@@ -1379,11 +1484,15 @@ const Http = struct {
                 return h.fail(error.TransportNotAllowed, policy.nameOf(to.scheme));
             }
             const moved: Origin = .of(to);
-            // A credential goes only where it was given.
+            // A credential goes only where it was given, and is there again
+            // when a download is over.
             if (!moved.eql(h.origin)) {
-                h.credentials.deinit();
+                const extra_headers = try withoutCredentials(arena, h.extra_headers);
+                if (h.downloading and h.home == null) {
+                    h.home = .{ .origin = h.origin, .credentials = h.credentials, .extra_headers = h.extra_headers };
+                } else h.credentials.deinit();
                 h.credentials = .{ .gpa = h.gpa, .url = to };
-                h.extra_headers = try withoutCredentials(arena, h.extra_headers);
+                h.extra_headers = extra_headers;
             }
             h.origin = moved;
             return if (to.path.len == 0) "/" else to.path;
@@ -1392,6 +1501,24 @@ const Http = struct {
         // Relative to the directory of the request that was redirected.
         const dir_end = (std.mem.findScalarLast(u8, from[0 .. std.mem.findScalar(u8, from, '?') orelse from.len], '/') orelse 0) + 1;
         return arena.print("{s}{s}", .{ from[0..dir_end], location });
+    }
+
+    /// Whether `location` begins with a scheme and `://`; one further on, in
+    /// a query say, is a path's own text.
+    fn namesScheme(location: []const u8) bool {
+        const end = std.mem.findScalar(u8, location, ':') orelse return false;
+        return std.mem.startsWith(u8, location[end..], "://") and std.mem.findAny(u8, location[0..end], "/?#") == null;
+    }
+
+    /// The end of a download: the next one starts at the conversation's own
+    /// origin with what is held for it, as curl starts each at its own URL.
+    fn comeHome(h: *Http) void {
+        const home = h.home orelse return;
+        h.home = null;
+        h.credentials.deinit();
+        h.credentials = home.credentials;
+        h.extra_headers = home.extra_headers;
+        h.origin = home.origin;
     }
 
     /// `headers` without the ones that carry a credential, which curl drops
@@ -1418,29 +1545,22 @@ const Http = struct {
 
     /// The body of a refusal when it is `text/plain`, which is where a forge
     /// explains itself and what git shows as `remote:` lines. At most 4 KiB,
-    /// in the connection's arena.
+    /// in the connection's arena, and no more than that is read.
     fn serverText(h: *Http, res: *uplink.Response) Error![]const u8 {
         const content_type = res.headers.get("content-type") orelse return "";
         if (!std.ascii.startsWithIgnoreCase(content_type, "text/plain")) return "";
         const body = responseEnd(res.reader(h.io), res);
         const reader = body.reader();
         var out: Io.Writer.Allocating = .init(h.arena.allocator());
-        _ = reader.stream(&out.writer, .limited(4096)) catch |err| switch (err) {
-            error.EndOfStream => {},
-            error.ReadFailed => switch (body.settle(error.ReadFailed)) {
-                error.Canceled => return error.Canceled,
-                error.ReadFailed => return out.written(),
-            },
-            else => return out.written(),
-        };
-        // What was read is the text; the rest is read only so the
-        // connection can carry the next request.
-        _ = reader.streamRemaining(&out.writer) catch |err| switch (err) {
-            error.ReadFailed => if (body.settle(error.ReadFailed) == error.Canceled) return error.Canceled,
-            else => {},
-        };
-        const text = out.written();
-        return text[0..@min(text.len, 4096)];
+        const most = 4096;
+        while (out.written().len < most) {
+            _ = reader.stream(&out.writer, .limited(most - out.written().len)) catch |err| switch (err) {
+                // A body cut short leaves the text it had.
+                error.ReadFailed => if (body.settle(error.ReadFailed) == error.Canceled) return error.Canceled else break,
+                error.EndOfStream, error.WriteFailed => break,
+            };
+        }
+        return out.written();
     }
 
     /// End with `err`, describing it in the caller's `auth_failure`.
@@ -1502,8 +1622,7 @@ const Http = struct {
         try h.checkStatus(res);
         var expected_buf: [64]u8 = undefined;
         const expected = std.mem.print(&expected_buf, "application/x-{s}-advertisement", .{h.service.name()}) catch aegis.assert.never("the longest service name, git-upload-archive, makes 46 bytes");
-        const content_type = res.headers.get("content-type") orelse "";
-        if (!std.mem.eql(u8, content_type, expected)) {
+        if (!hasType(res, expected)) {
             // git's `check_smart_http`: anything else is the dumb listing,
             // read whole as git reads it, and every request after it is a
             // download.
@@ -1534,6 +1653,21 @@ const Http = struct {
         }
         h.body_reader = body;
         return .{ .smart = body };
+    }
+
+    /// Whether `res` is of the media type `expected`, its `Content-Type`
+    /// read as git's `extract_content_type` reads it: up to a `;`, white
+    /// space left out, in letters of either case.
+    fn hasType(res: *const uplink.Response, expected: []const u8) bool {
+        const text = res.headers.get("content-type") orelse return false;
+        var left = expected;
+        for (text) |c| {
+            if (c == ';') break;
+            if (ctype.isSpace(c)) continue;
+            if (left.len == 0 or std.ascii.toLower(c) != left[0]) return false;
+            left = left[1..];
+        }
+        return left.len == 0;
     }
 
     /// Where the `GET` that was followed ended: its path is the new base,
@@ -1598,17 +1732,54 @@ const Http = struct {
         h.in_flight = finished catch |err| return h.clientFailed(err);
     }
 
+    /// Begin a request too large to send whole. It cannot be sent again,
+    /// so a server that wants a credential is asked first with an empty
+    /// one, a lone flush, as git's `probe_rpc` asks.
     fn startStreaming(h: *Http) Error!void {
-        var suffix_buf: [64]u8 = undefined;
-        const suffix = std.mem.print(&suffix_buf, "/{s}", .{h.service.name()}) catch aegis.assert.never("a service name is at most 18 bytes");
+        try h.postWhole("0000", false);
+        h.endRequest();
         const arena = h.arena.allocator();
         const list = try h.headers(arena, true, h.credentials.authorization(), false);
-        h.streaming = h.client.begin(h.io, .{
+        h.streaming = h.here().client.begin(h.io, .{
             .method = .post,
-            .url = try h.origin.join(arena, try h.pathFor(suffix)),
+            .url = try h.serviceUrl(arena),
             .headers = list,
             .diagnostics = &h.diagnostics,
         }) catch |err| return h.clientFailed(err);
+    }
+
+    /// The URL a request to the service is posted to.
+    fn serviceUrl(h: *Http, arena: Allocator) Allocator.Error![]const u8 {
+        return h.origin.join(arena, try arena.print("{s}/{s}", .{ h.base_path, h.service.name() }));
+    }
+
+    /// Send `body` as one `POST`, again with the credential a 401 asks
+    /// for, as git's `post_rpc` does, its successful answer in flight.
+    fn postWhole(h: *Http, body: []const u8, gzipped: bool) Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const url = try h.serviceUrl(arena);
+        var refusals: u8 = 0;
+        while (true) {
+            h.endRequest();
+            const authorization = h.credentials.authorization();
+            h.in_flight = h.here().client.send(h.io, .{
+                .method = .post,
+                .url = url,
+                .headers = try h.headers(arena, true, authorization, gzipped),
+                .body = .{ .bytes = body },
+                .diagnostics = &h.diagnostics,
+            }) catch |err| return h.clientFailed(err);
+            const res = &h.in_flight.?;
+            if (res.status == .unauthorized) {
+                refusals += 1;
+                try h.authorizeAgain(res, authorization != null, refusals);
+                continue;
+            }
+            try h.checkStatus(res);
+            return h.accepted(authorization != null);
+        }
     }
 
     fn response(context: *anyopaque, _: *Connection) connection.Error!*Io.Reader {
@@ -1627,42 +1798,32 @@ const Http = struct {
             h.post.end = 0;
             try h.finishStreaming();
             wrote catch return h.fail(error.ConnectionFailed, "write failed");
+            try h.checkStatus(&h.in_flight.?);
         } else {
-            var suffix_buf: [64]u8 = undefined;
-            const suffix = std.mem.print(&suffix_buf, "/{s}", .{h.service.name()}) catch aegis.assert.never("a service name is at most 18 bytes");
-            var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            var body: []const u8 = h.post.buffered();
-            const gzipped = h.service == .upload_pack and body.len > gzip_threshold;
-            if (gzipped) body = try gzip(arena, body);
-            const list = try h.headers(arena, true, h.credentials.authorization(), gzipped);
-            h.in_flight = h.client.send(h.io, .{
-                .method = .post,
-                .url = try h.origin.join(arena, try h.pathFor(suffix)),
-                .headers = list,
-                .body = .{ .bytes = body },
-                .diagnostics = &h.diagnostics,
-            }) catch |err| return h.clientFailed(err);
+            const body = h.post.buffered();
+            if (h.service == .upload_pack and body.len > gzip_threshold) {
+                const zipped = try gzip(h.gpa, body);
+                defer h.gpa.free(zipped);
+                try h.postWhole(zipped, true);
+            } else try h.postWhole(body, false);
             h.post.end = 0;
         }
+        // git asks for a result's type and takes what comes: an answer that
+        // is not the protocol is found out as it is read.
         const res = &h.in_flight.?;
-        try h.checkStatus(res);
-        var expected_buf: [64]u8 = undefined;
-        const expected = std.mem.print(&expected_buf, "application/x-{s}-result", .{h.service.name()}) catch aegis.assert.never("the longest service name, git-upload-archive, makes 39 bytes");
-        if (!std.mem.eql(u8, res.headers.get("content-type") orelse "", expected)) return h.fail(error.ProtocolError, "unexpected content type");
         h.body_reader = res.readerBuffered(h.io, h.body_buffer);
         return h.body_reader;
     }
 
-    fn gzip(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
-        var compress = try warp.Compressor.init(arena, .{ .level = 9, .max_input = .fromRaw(bytes.len) });
+    /// `bytes` as a gzip stream, the caller's.
+    fn gzip(gpa: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+        var compress = try warp.Compressor.init(gpa, .{ .level = 9, .max_input = .fromRaw(bytes.len) });
         defer compress.deinit();
         const frame: warp.Compressor.Frame = .{ .container = .gzip };
-        const out = try arena.alloc(u8, warp.Compressor.bound(bytes.len, frame));
-        errdefer arena.free(out);
+        const out = try gpa.alloc(u8, warp.Compressor.bound(bytes.len, frame));
+        errdefer gpa.free(out);
         const n = compress.compress(bytes, out, frame) catch aegis.assert.never("bound reserves the complete stream of the input it was made for");
-        return arena.realloc(out, n);
+        return gpa.realloc(out, n);
     }
 
     fn failure(context: *anyopaque, c: *Connection) connection.Error {
@@ -1678,11 +1839,11 @@ const Http = struct {
 
     fn deinit(io: Io, context: *anyopaque) void {
         const h = self(context);
-        h.endRequest();
-        h.client.deinit(io);
+        h.closeSides();
         if (h.proxy_secret) |*p| p.deinit(h.gpa);
         h.saveCookies(io);
         if (h.cookies) |*jar| jar.deinit(io);
+        h.comeHome();
         h.credentials.deinit();
         if (h.proxy_credentials) |*p| p.deinit();
         h.freeTls();
@@ -1737,7 +1898,6 @@ test "an https proxy is checked against http.proxySSLCAInfo, or the system's, wh
             .gpa = gpa,
             .io = io,
             .arena = .init(gpa),
-            .client = undefined,
             .origin = undefined,
             .base_path = undefined,
             .service = .upload_pack,
@@ -1754,11 +1914,12 @@ test "an https proxy is checked against http.proxySSLCAInfo, or the system's, wh
             h.credentials.deinit();
             h.arena.deinit();
         }
-        const configured = try h.configure(url);
-        const proxy = configured.client.proxy.fixed;
+        try h.configure(url);
+        const options = try h.clientOptions(h.origin);
+        const proxy = options.proxy.fixed;
         try expect.equal(uplink.Proxy.Kind.https, proxy.kind);
         // `http.sslVerify` is the server's alone.
-        try expect.equal(uplink.tls.ClientOptions.Verify.none, configured.client.tls.verify);
+        try expect.equal(uplink.tls.ClientOptions.Verify.none, options.tls.verify);
         switch (proxy.tls.trust) {
             .own => |own| try expect.equal(with_files, own != null),
             .as_target => return error.TestUnexpectedResult,

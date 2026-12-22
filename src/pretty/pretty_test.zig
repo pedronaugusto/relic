@@ -307,3 +307,89 @@ test "%w wraps what follows it as git log --format wraps it, and a malformed one
         try std.testing.expectEqualStrings(theirs, try std.mem.concat(arena.allocator(), u8, &.{ out.items, "\n" }));
     }
 }
+
+/// `git log --format=<format>` of `HEAD`'s history and `formatCommit` of
+/// each commit in it, compared.
+fn sameLog(gpa: std.mem.Allocator, io: Io, git: *testgit.Repo, formats: []const []const u8) !void {
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const listed = try git.run(io, &.{ "rev-list", "HEAD" });
+    defer gpa.free(listed);
+    for (formats) |format| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const theirs = try git.run(io, &.{ "log", "--no-color", try std.mem.concat(a, u8, &.{ "--format=tformat:", format }), "HEAD" });
+        defer gpa.free(theirs);
+        var ours: std.ArrayList(u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, listed, '\n');
+        while (lines.next()) |hex| {
+            var one: std.ArrayList(u8) = .empty;
+            try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = format }, &one, .{});
+            try ours.appendSlice(a, one.items);
+            try ours.append(a, '\n');
+        }
+        std.testing.expectEqualStrings(theirs, ours.items) catch |err| {
+            std.debug.print("format {s}\n", .{format});
+            return err;
+        };
+    }
+}
+
+test "a mark is > for a commit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(io, &git);
+    try sameLog(gpa, io, &git, &.{ "%m%h", "%+m% m%-m|%s" });
+}
+
+test "%+, %- and % before what is no placeholder go, and the rest is written as git log --format writes it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(io, &git);
+    try sameLog(gpa, io, &git, &.{
+        "100% complete: %s",
+        "a%n%n%-q|z",
+        "x%+q|z",
+        "x% q|z",
+        "x%-q|z",
+        "x%+",
+        "x%-",
+        "x% ",
+        "x%",
+        "x%q|z",
+        "x%+%|z",
+        "x%+%h|z",
+        "x% %%|z",
+        "x%+w|z",
+        "x%-w(0)|z",
+        "x%+x4|z",
+        "x%+x41|z",
+        "x%+a|z",
+        "a%n%-%-s",
+        "x%n%-(no)|z",
+    });
+}
+
+test "the parents of a commit at a shallow boundary are none in a log format, as git log has them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(io, &git);
+    try git.exec(io, &.{ "checkout", "-q", "side" });
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "beside" });
+    try git.exec(io, &.{ "checkout", "-q", "main" });
+    try git.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "merged", "side" });
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "after" });
+    const formats = [_][]const u8{ "%H %P|%p", "%h%+P%-p" };
+    try sameLog(gpa, io, &git, &formats);
+    const merged = try git.run(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(merged);
+    try git.writeFile(io, ".git/shallow", merged);
+    try sameLog(gpa, io, &git, &formats);
+}

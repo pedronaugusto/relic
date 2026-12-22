@@ -158,6 +158,22 @@ pub fn isRepository(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.E
     return true;
 }
 
+/// Whether `<path>/.git` is there and is no repository: a file naming a
+/// directory that is gone, a file or a directory holding neither. git's
+/// status and `diff-index` stop at such a submodule, where one with no
+/// `.git` is only not populated.
+pub fn isBroken(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
+    var buf: [4096]u8 = undefined;
+    const dot_git = std.mem.print(&buf, "{s}/.git", .{path}) catch return false;
+    wt.access(io, dot_git, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    var found = (try open(gpa, io, wt, path)) orelse return true;
+    found.deinit(io);
+    return false;
+}
+
 /// The commit `HEAD` resolves to in the repository whose working tree is
 /// `path`, or `null` when there is no repository there, its format is one
 /// this release does not read, or its `HEAD` does not name a commit.

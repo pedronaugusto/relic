@@ -1849,6 +1849,126 @@ test "a git-lfs-authenticate token is asked for again when it expires, lfs.defau
     }
 }
 
+/// The bytes a transfer reports: what it said last, and the most it said.
+const BytesHeard = struct {
+    bytes: u64 = 0,
+    most: u64 = 0,
+    interface: progress_mod.Reporter = .{ .vtable = &.{ .report = report } },
+
+    fn report(reporter: *progress_mod.Reporter, event: progress_mod.Event) void {
+        const h: *BytesHeard = @fieldParentPtr("interface", reporter);
+        switch (event) {
+            .lfs_bytes => |c| {
+                h.bytes = c.done;
+                h.most = @max(h.most, c.done);
+            },
+            else => {},
+        }
+    }
+};
+
+test "a download that breaks off and goes on adds up to the object's size, and one that fails to nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const content = try noise(gpa, 600 * 1024, 22);
+    defer gpa.free(content);
+    try fx.server.putObject(&testlfs.sha256Hex(content), content);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    try fx.config(ours, "lfs.transfer.maxretries", "1");
+    // Broken off at every attempt, then at the first alone.
+    for ([_]usize{ 2, 1 }, [_]usize{ 1, 0 }) |broken, failures| {
+        try emptyStore(fx, ours);
+        for (0..broken) |_| try fx.server.fail(.{ .route = .download, .cut = true });
+        var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+        defer repo.deinit(io);
+        const server = try openServer(fx, &repo);
+        defer server.deinit(io);
+        var heard: BytesHeard = .{};
+        var fetched = try lfstransfer.fetch(io, server, &repo, .{ .transfer = .{ .progress = .{ .reporter = &heard.interface } } });
+        defer fetched.deinit();
+        try expect.equal(failures, fetched.failures());
+        try testing.expect(heard.most != 0 and heard.most <= content.len);
+        try expect.equal(if (failures == 0) @as(u64, content.len) else 0, heard.bytes);
+    }
+}
+
+test "an upload the server refuses, then sends elsewhere, adds up to the object's size" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const content = try noise(gpa, 200 * 1024, 21);
+    defer gpa.free(content);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    const route = try gpa.print("repo.git/info/lfs/objects/{s}", .{&testlfs.sha256Hex(content)});
+    defer gpa.free(route);
+    const elsewhere = try fx.server.url(gpa, route);
+    defer gpa.free(elsewhere);
+    try fx.server.fail(.{ .route = .upload, .status = 401 });
+    try fx.server.fail(.{ .route = .upload, .status = 307, .location = elsewhere });
+    var heard: BytesHeard = .{};
+    var outcome = try relicUploadHead(fx, ours, .{ .progress = .{ .reporter = &heard.interface } });
+    defer outcome.deinit();
+    try expectNoFailures(&outcome);
+    try expect.equal(@as(usize, 1), fx.server.objectCount());
+    try expect.equal(@as(u64, content.len), heard.bytes);
+    try expect.equal(@as(u64, content.len), heard.most);
+}
+
+test "a git-lfs-authenticate token a batch is refused with is asked for again for the operation it was for" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{ .tokens = &.{.{ .token = "t0k3n", .user = "ada" }} });
+    defer fx.deinit();
+    const fake_ssh = try testremote.fakeSsh(gpa, io, fx.tools);
+    defer gpa.free(fake_ssh);
+    const href = try fx.server.url(gpa, "repo.git/info/lfs");
+    defer gpa.free(href);
+    const script = try testlfs.authenticateScript(gpa, io, fx.tools, href, "t0k3n");
+    defer gpa.free(script);
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var d = try committed(fx, "ours", nobody, &.{.{ "a.bin", "first\n" }});
+    defer d.close(io);
+    try fx.gitIn(d, &.{ "remote", "set-url", "origin", "ssh://git@example.invalid:2222/org/repo.git" });
+    try fx.config(d, "core.sshCommand", fake_ssh);
+    try fx.config(d, "lfs.sshtransfer", "never");
+    // The server takes no token once for each operation, as when the one it
+    // was sent has run out; both batches are POSTs.
+    for ([_][]const u8{ "upload", "download" }) |operation| {
+        fx.tools.deleteFile(io, "git-lfs-authenticate.log") catch |err| if (err != error.FileNotFound) return err;
+        try fx.server.fail(.{ .route = .batch, .status = 401 });
+        if (std.mem.eql(u8, operation, "upload")) {
+            var outcome = try relicUploadHead(fx, d, .{});
+            defer outcome.deinit();
+            try expectNoFailures(&outcome);
+        } else {
+            try emptyStore(fx, d);
+            var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+            defer repo.deinit(io);
+            const server = try openServer(fx, &repo);
+            defer server.deinit(io);
+            var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+            defer fetched.deinit();
+            try expectNoFailures(&fetched);
+        }
+        const log = try fx.tools.readFileAlloc(io, "git-lfs-authenticate.log", gpa, .unlimited);
+        defer gpa.free(log);
+        const line = try gpa.print("/org/repo.git {s}\n", .{operation});
+        defer gpa.free(line);
+        try expect.equal(@as(usize, 2), std.mem.count(u8, log, line));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, log, "\n"));
+    }
+}
+
 test "lfs/tmp is swept of what git-lfs sweeps from it, counted from the time given" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2254,4 +2374,281 @@ test "an upload goes through while another connection holds the test server with
     defer uploaded.deinit();
     try expectNoFailures(&uploaded);
     try expect.equal(lfstransfer.Result.Status.transferred, uploaded.results[0].status);
+}
+
+test "an object at an excluded path and at a fetched one is fetched, as git-lfs fetches it, and its pointer replaced" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const logo = "one logo, two places\n";
+    var seed = try committed(fx, "seed", nobody, &.{
+        .{ "archive/logo.bin", logo },
+        .{ "archive/old.bin", "only in the archive\n" },
+        .{ "site/logo.bin", logo },
+    });
+    defer seed.close(io);
+    try fx.gitIn(seed, &.{ "lfs", "push", "--all", "origin" });
+    try fx.gitIn(seed, &.{ "push", "-q", "--no-verify", "origin", "main" });
+    const want = try gpa.print("{s}\n", .{&testlfs.sha256Hex(logo)});
+    defer gpa.free(want);
+
+    for ([_][2][]const u8{ .{ "lfs.fetchexclude", "archive" }, .{ "lfs.fetchinclude", "site" } }, 0..) |setting, i| {
+        for ([_][]const u8{ "by-git", "by-relic", "by-history" }, 0..) |by, how| {
+            var name_buf: [32]u8 = undefined;
+            var d = try fx.cloneRepo(try std.mem.print(&name_buf, "{s}-{d}", .{ by, i }), nobody);
+            defer d.close(io);
+            try fx.config(d, setting[0], setting[1]);
+            if (how == 0) {
+                try fx.gitIn(d, &.{ "lfs", "pull" });
+            } else {
+                // A bitmap answers for the history without its paths.
+                if (how == 2) try fx.gitIn(d, &.{ "repack", "-q", "-a", "-d", "-b" });
+                var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+                defer repo.deinit(io);
+                const server = try openServer(fx, &repo);
+                defer server.deinit(io);
+                var pulled = try lfstransfer.pull(io, server, &repo, .{ .history = how == 2 });
+                defer pulled.deinit();
+                try expectNoFailures(&pulled.fetched);
+                try expect.equal(@as(usize, 1), pulled.fetched.results.len);
+                try testing.expectEqualStrings("site/logo.bin", pulled.fetched.results[0].name);
+            }
+            const listing = try storeListing(fx, d);
+            defer gpa.free(listing);
+            try testing.expectEqualStrings(want, listing);
+            try expectFile(fx, d, "site/logo.bin", logo);
+        }
+    }
+}
+
+test "a history whose walk names an object at an excluded path finds it at the fetched one, from a commit and from a tree" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const logo = "one logo, two places\n";
+    var seed = try committed(fx, "seed", nobody, &.{ .{ "archive/logo.bin", logo }, .{ "site/logo.bin", logo } });
+    defer seed.close(io);
+    try fx.gitIn(seed, &.{ "lfs", "push", "--all", "origin" });
+    try fx.gitIn(seed, &.{ "push", "-q", "--no-verify", "origin", "main" });
+    const line = try fx.gitOut(seed, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(line);
+    const tree = std.mem.trim(u8, line, " \r\n");
+
+    // Each of the two left out in turn: the walk comes to one of them first.
+    for ([_][2][]const u8{ .{ "site", "archive/logo.bin" }, .{ "archive", "site/logo.bin" } }, 0..) |setting, i| {
+        for ([_][]const u8{ "HEAD", tree }, 0..) |ref, j| {
+            var name_buf: [32]u8 = undefined;
+            var d = try fx.cloneRepo(try std.mem.print(&name_buf, "from-{d}-{d}", .{ i, j }), nobody);
+            defer d.close(io);
+            try fx.config(d, "lfs.fetchexclude", setting[0]);
+            var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+            defer repo.deinit(io);
+            const server = try openServer(fx, &repo);
+            defer server.deinit(io);
+            var fetched = try lfstransfer.fetch(io, server, &repo, .{ .refs = &.{ref}, .history = true });
+            defer fetched.deinit();
+            try expectNoFailures(&fetched);
+            try expect.equal(@as(usize, 1), fetched.results.len);
+            try testing.expectEqualStrings(setting[1], fetched.results[0].name);
+        }
+    }
+}
+
+/// Whether the group may read and write what is at `path`, and search it
+/// when it is a directory.
+fn groupHas(io: Io, d: Io.Dir, path: []const u8) !bool {
+    if (comptime !Io.File.Permissions.has_executable_bit) return true;
+    const found = (try fs.permissionsAt(io, d, path)) orelse return error.FileNotFound;
+    const wanted: u32 = if (found.kind == .directory) 0o070 else 0o060;
+    return @as(u32, @intCast(found.permissions.toMode())) & wanted == wanted;
+}
+
+test "core.sharedRepository gives the group what a download makes: the object, its directories, and what one that broke off left" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const content = "for the group\n";
+    const oid = testlfs.sha256Hex(content);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    try fx.config(ours, "core.sharedRepository", "group");
+    try fx.config(ours, "lfs.transfer.maxretries", "1");
+    try emptyStore(fx, ours);
+    try fx.server.putObject(&oid, content);
+    var buf: [160]u8 = undefined;
+
+    // Broken off at each attempt, then whole.
+    for (0..2) |_| try fx.server.fail(.{ .route = .download, .cut = true });
+    for (0..2) |run| {
+        var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+        defer repo.deinit(io);
+        const server = try openServer(fx, &repo);
+        defer server.deinit(io);
+        var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+        defer fetched.deinit();
+        try expect.equal(1 - run, fetched.failures());
+        try testing.expect(try groupHas(io, ours, ".git/lfs/incomplete"));
+        if (run == 0) try testing.expect(try groupHas(io, ours, try std.mem.print(&buf, ".git/lfs/incomplete/{s}.part", .{&oid})));
+    }
+    const object_path = try std.mem.print(&buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
+    try testing.expect(try groupHas(io, ours, object_path));
+    const dir = Io.Dir.path.dirnamePosix(object_path).?;
+    try testing.expect(try groupHas(io, ours, dir));
+    try testing.expect(try groupHas(io, ours, Io.Dir.path.dirnamePosix(dir).?));
+
+    // One linked from the store of the repository this one borrows from.
+    const from = try fx.path("ours");
+    defer gpa.free(from);
+    const dest = try fx.path("borrower");
+    defer gpa.free(dest);
+    try fx.gitWith(fx.tmp.dir, &.{.{ "GIT_LFS_SKIP_SMUDGE", "1" }}, &.{ "clone", "-q", "--shared", from, dest });
+    var borrower = try fx.tmp.dir.openDir(io, "borrower", .{ .iterate = true });
+    defer borrower.close(io);
+    const u = try fx.url();
+    defer gpa.free(u);
+    try fx.gitIn(borrower, &.{ "remote", "set-url", "origin", u });
+    try fx.config(borrower, "core.sharedRepository", "group");
+    var repo = try repo_mod.Repository.open(gpa, io, borrower, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+    defer fetched.deinit();
+    try expectNoFailures(&fetched);
+    try testing.expect(try groupHas(io, borrower, dir));
+}
+
+test "a 429 to an upload or a download is waited out as long as it asks, and one that asks too long is not tried again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", "limited\n" }});
+    defer ours.close(io);
+    // Past `lfs.transfer.maxretrytime`, which is 300 seconds unless set.
+    for ([_]testlfs.Fault.Route{ .upload, .download }) |route| {
+        fx.server.clearLog();
+        if (route == .download) try emptyStore(fx, ours);
+        try fx.server.fail(.{ .route = route, .status = 429, .retry_after = "301" });
+        var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+        defer repo.deinit(io);
+        const server = try openServer(fx, &repo);
+        defer server.deinit(io);
+        for ([_]lfstransfer.Result.Status{ .failed, .transferred }) |want| {
+            var outcome = if (route == .upload) try relicUploadHead(fx, ours, .{}) else try lfstransfer.fetch(io, server, &repo, .{});
+            defer outcome.deinit();
+            try expect.equal(want, outcome.results[0].status);
+            if (want == .failed) try testing.expect(std.mem.startsWith(u8, outcome.results[0].message.?, "HTTP 429"));
+        }
+        const seen = try fx.server.requests(gpa);
+        defer gpa.free(seen);
+        // One request each time it was asked to move.
+        try expect.equal(@as(usize, 2), std.mem.count(u8, seen, if (route == .upload) "PUT /objects/" else "GET /objects/"));
+    }
+}
+
+test "a pull leaves a read-only pointer's file read-only, as git-lfs's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try committed(fx, "ours", nobody, &.{ .{ "held.bin", "nobody's to edit\n" }, .{ "free.bin", "anybody's to edit\n" } });
+    defer ours.close(io);
+    {
+        var outcome = try relicUploadHead(fx, ours, .{});
+        defer outcome.deinit();
+        try expectNoFailures(&outcome);
+    }
+    try emptyStore(fx, ours);
+    for ([_][]const u8{ "held.bin", "free.bin" }) |name| try ours.deleteFile(io, name);
+    try fx.gitWith(ours, &.{.{ "GIT_LFS_SKIP_SMUDGE", "1" }}, &.{ "checkout", "-q", "--", "." });
+    const was = (try fs.permissionsAt(io, ours, "held.bin")).?;
+    try fs.setFilePermissions(io, ours, "held.bin", fs.withReadOnly(was.permissions, true));
+
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    var pulled = try lfstransfer.pull(io, server, &repo, .{});
+    defer pulled.deinit();
+    try expectNoFailures(&pulled.fetched);
+    try expect.equal(@as(u32, 2), pulled.replaced);
+    try expectFile(fx, ours, "held.bin", "nobody's to edit\n");
+    try expectFile(fx, ours, "free.bin", "anybody's to edit\n");
+    try testing.expect(fs.isReadOnly((try fs.permissionsAt(io, ours, "held.bin")).?.permissions));
+    try testing.expect(!fs.isReadOnly((try fs.permissionsAt(io, ours, "free.bin")).?.permissions));
+    const status = try fx.gitOut(ours, &.{ "status", "--porcelain" });
+    defer gpa.free(status);
+    try testing.expectEqualStrings("", status);
+}
+
+test "a recent fetch reads the recent commits, not the history before them, and what two refs share once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    // The suite reads the clock; the library is handed it.
+    const now: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    const day = 86400;
+    const Recent = struct {
+        fn commit(f: *Fixture, d: Io.Dir, when: i64) !void {
+            var date_buf: [32]u8 = undefined;
+            const date = try std.mem.print(&date_buf, "@{d} +0000", .{when});
+            try f.gitWith(d, &.{ .{ "GIT_AUTHOR_DATE", date }, .{ "GIT_COMMITTER_DATE", date } }, &.{ "commit", "-q", "--allow-empty", "-m", "one more" });
+        }
+
+        /// How many files a recent fetch opens: one for each read of an
+        /// object, all of them loose.
+        fn opens(f: *Fixture, d: Io.Dir, at: i64) !u64 {
+            const faults = try shakedown.FaultIo.init(f.gpa, f.io, .{});
+            defer faults.deinit();
+            var repo = try repo_mod.Repository.open(f.gpa, f.io, d, .{});
+            defer repo.deinit(f.io);
+            const server = try openServer(f, &repo);
+            defer server.deinit(f.io);
+            var fetched = try lfstransfer.fetch(faults.io(), server, &repo, .{ .recent = true, .now = gitdate.timestamp(at) });
+            defer fetched.deinit();
+            return faults.count(.dirOpenFile);
+        }
+    };
+    const files = 40;
+    var seen: [2]u64 = undefined;
+    for ([_]usize{ 5, 45 }, [_][]const u8{ "short", "long" }, &seen) |old, name, *opened| {
+        var d = try fx.workRepo(name, nobody);
+        defer d.close(io);
+        try fx.config(d, "gc.auto", "0");
+        try fx.config(d, "lfs.fetchrecentcommitsdays", "1");
+        for (0..files) |i| {
+            var name_buf: [16]u8 = undefined;
+            const path = try std.mem.print(&name_buf, "{d}.txt", .{i});
+            try d.writeFile(io, .{ .sub_path = path, .data = path });
+        }
+        try fx.gitIn(d, &.{ "add", "-A" });
+        for (0..old) |i| try Recent.commit(fx, d, now - 100 * day + @as(i64, @intCast(i)));
+        for (0..2) |i| try Recent.commit(fx, d, now - 60 + @as(i64, @intCast(i)));
+        opened.* = try Recent.opens(fx, d, now);
+        // Another branch with a commit of its own and the same files.
+        try fx.gitIn(d, &.{ "checkout", "-q", "-b", "also" });
+        try Recent.commit(fx, d, now - 30);
+        try fx.gitIn(d, &.{ "checkout", "-q", "main" });
+        const both = try Recent.opens(fx, d, now);
+        try testing.expect(both < opened.* + files);
+    }
+    try testing.expect(seen[1] < seen[0] + 20);
 }

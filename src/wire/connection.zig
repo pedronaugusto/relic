@@ -63,6 +63,19 @@ pub const Error = error{
     TransportProgramFailed,
 } || Allocator.Error || Io.Cancelable;
 
+/// The last thing said about a failure, kept by the caller of an operation,
+/// whose conversation is over by the time it fails.
+pub const Message = struct {
+    buffer: [256]u8 = undefined,
+    len: usize = 0,
+
+    /// An HTTP status or the server's own words, or what the transport found
+    /// wrong; empty when nothing was said.
+    pub fn text(m: *const Message) []const u8 {
+        return m.buffer[0..m.len];
+    }
+};
+
 /// A conversation, open.
 pub const Connection = struct {
     pub const Error = ErrorNamespace.Error;
@@ -75,6 +88,8 @@ pub const Connection = struct {
     /// an `ERR` line's text, a side-band's last words, an HTTP status.
     message_buffer: [256]u8 = undefined,
     message_len: usize = 0,
+    /// Where the caller keeps the same words past the conversation's end.
+    message_to: ?*Message = null,
     /// This connection, as `requestEnd`'s end reaches it to ask for the
     /// cause of a failed write: set by `requestEnd` each time it hands one
     /// out, so it is the connection where the end is used.
@@ -110,6 +125,19 @@ pub const Connection = struct {
         // The other side's words, kept for a person to read: none of its
         // control characters is kept with them.
         c.message_len = progress.sanitize(trimmed, .none, &c.message_buffer).written;
+        c.hand();
+    }
+
+    /// Nothing is known of the failure: what was said before is not of it.
+    pub fn clearMessage(c: *Connection) void {
+        c.message_len = 0;
+        c.hand();
+    }
+
+    fn hand(c: *const Connection) void {
+        const to = c.message_to orelse return;
+        @memcpy(to.buffer[0..c.message_len], c.message());
+        to.len = c.message_len;
     }
 
     /// The reader for the server's first message.
@@ -397,16 +425,25 @@ pub const Process = struct {
 
     fn advertisement(context: *anyopaque, _: *Connection) Error!*Io.Reader {
         const p: *Process = @ptrCast(@alignCast(context)); // this vtable's context, a Process, from start
+        try p.speaking();
         return &p.reader.interface;
+    }
+
+    /// The program is not waited for yet: from then on its input and output
+    /// are closed, and their numbers may be other files'.
+    fn speaking(p: *const Process) error{ConnectionFailed}!void {
+        if (p.exited) return error.ConnectionFailed;
     }
 
     fn request(context: *anyopaque, _: *Connection) Error!*Io.Writer {
         const p: *Process = @ptrCast(@alignCast(context)); // this vtable's context, a Process, from start
+        try p.speaking();
         return &p.writer.interface;
     }
 
     fn response(context: *anyopaque, c: *Connection) Error!*Io.Reader {
         const p: *Process = @ptrCast(@alignCast(context)); // this vtable's context, a Process, from start
+        try p.speaking();
         p.writer.interface.flush() catch return failure(context, c);
         return &p.reader.interface;
     }
@@ -434,7 +471,7 @@ pub const Process = struct {
         const p: *Process = @ptrCast(@alignCast(context)); // this vtable's context, a Process, from start
         if (p.readEnd().settle(error.ReadFailed) == error.Canceled) return error.Canceled;
         if (p.writeEnd().settle(error.WriteFailed) == error.Canceled) return error.Canceled;
-        c.message_len = 0;
+        c.clearMessage();
         return error.ConnectionFailed;
     }
 
@@ -502,9 +539,11 @@ pub const Process = struct {
     /// Borrow a native process's buffered streams for one exclusive operation.
     /// Buffer contents survive between operations, while reads and writes use
     /// this operation's Io. The caller serializes the entire borrow, including
-    /// consumption of any returned bytes. A foreign transport is refused.
+    /// consumption of any returned bytes. A foreign transport is refused, and
+    /// so is a program already waited for.
     pub fn streams(c: *Connection, io: Io) Self.Error!struct { reader: *Io.Reader, writer: *Io.Writer } {
         const p = of(c) orelse return error.ConnectionFailed;
+        try p.speaking();
         p.reader.io = io;
         p.writer.io = io;
         return .{ .reader = &p.reader.interface, .writer = &p.writer.interface };
@@ -556,7 +595,8 @@ pub const Process = struct {
     /// How a program that ended the conversation early ended: its exit
     /// code, `null` when it was killed or could not be waited for, and the
     /// last of what it wrote on its standard error, empty when that was not
-    /// captured. The program's input is closed and it is waited for.
+    /// captured. The program's input and output are closed and it is waited
+    /// for: one that is writing still stops at the closed pipe.
     pub fn diagnose(c: *Connection, io: Io) Io.Cancelable!struct { code: ?u32, stderr: []const u8 } {
         const p = of(c) orelse return .{ .code = null, .stderr = "" };
         // What it said is the failure's now, not a warning.
@@ -568,6 +608,10 @@ pub const Process = struct {
                 // as `deinit`: a cancelled conversation's program is stopped
                 p.running.kill(io);
                 return error.Canceled;
+            }
+            if (p.running.child.takeStdout()) |stdout| {
+                var owned = stdout;
+                owned.deinit(io);
             }
             p.term = p.running.wait(io) catch |err| switch (err) {
                 error.Canceled => {
@@ -653,6 +697,22 @@ test "a program's standard error is read from its first byte, and stays its own 
     const ended = try Process.diagnose(c, alone);
     try std.testing.expectEqualStrings("", ended.stderr);
     try expect.equal(@as(?u32, 0), ended.code);
+}
+
+test "a program that never stops writing ends when it is asked how it ended, and is neither read nor written after" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // `yes` is the program
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const c = try Process.start(gpa, io, .{ .environ = &env }, .{ .argv = &.{"yes"}, .stderr = .capture });
+    defer c.deinit(io);
+    const ended = try Process.diagnose(c, io);
+    try std.testing.expect(ended.code == null or ended.code.? != 0);
+    try expect.failure(error.ConnectionFailed, Process.streams(c, io));
+    try expect.failure(error.ConnectionFailed, c.advertisement());
+    try expect.failure(error.ConnectionFailed, c.request());
+    try expect.failure(error.ConnectionFailed, c.response());
 }
 
 test "a standard error read on a task of its own is read to its last byte once the program has ended, on every system" {

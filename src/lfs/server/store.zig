@@ -41,7 +41,8 @@ pub const Store = struct {
 
     pub const VTable = struct {
         /// The size of the object `oid` in `repository`'s objects, or
-        /// `null` when there is none.
+        /// `null` when there is none. Asked from several tasks at once, for
+        /// one request as for several.
         size: *const fn (context: *anyopaque, io: Io, repository: []const u8, oid: *const [64]u8) Store.Error!?u64,
         /// Where the client goes to move `pointer` for `operation`, in
         /// `arena`.

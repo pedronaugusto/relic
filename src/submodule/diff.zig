@@ -108,7 +108,12 @@ pub const DiffWriter = struct {
         const old_tree = if (sides.left) |c| try sub.commitTree(io, c) else kind.emptyTree();
         const new_tree = if (sides.right) |c| try sub.commitTree(io, c) else kind.emptyTree();
         const config = sub.configuration();
-        var changes = try diff.tree(d.gpa, io, db, .{ .old = old_tree, .new = new_tree }, .{ .renames = (try diff.RenameSettings.read(config)).options() });
+        var attrs: ?attributes.Attrs = if (sub.workDirectory() != null) try sub.loadAttrs(io) else null;
+        defer if (attrs) |*x| x.deinit();
+        const drivers: driver_mod.Drivers = .{ .attrs = if (attrs) |*x| x else null, .work_dir = if (sub.workDirectory()) |work_tree| .of(work_tree) else null, .config = config };
+        var renames = (try diff.RenameSettings.read(config)).options();
+        if (renames) |*r| r.drivers = drivers;
+        var changes = try diff.tree(d.gpa, io, db, .{ .old = old_tree, .new = new_tree }, .{ .renames = renames });
         defer changes.deinit();
         const colors: ?*const paint.Colors = if (change.options.colors != null) blk: {
             const c = try a.create(paint.Colors);
@@ -124,9 +129,6 @@ pub const DiffWriter = struct {
             .abbrev = abbrev.defaultLength(config, db),
             .submodule = .diff,
         });
-        var attrs: ?attributes.Attrs = if (sub.workDirectory() != null) try sub.loadAttrs(io) else null;
-        defer if (attrs) |*x| x.deinit();
-        const drivers: driver_mod.Drivers = .{ .attrs = if (attrs) |*x| x else null, .work_dir = if (sub.workDirectory()) |work_tree| .of(work_tree) else null, .config = config };
         var nested = try DiffWriter.init(d.gpa, sub, d.programs);
         const textconv: ?textconv_mod.Textconv = if (d.programs) |p| .{ .programs = p } else null;
         const external: ?external_mod.External = if (d.programs) |p| .{ .programs = p, .command = try external_mod.configured(config) } else null;

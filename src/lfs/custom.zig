@@ -33,6 +33,7 @@ const connection = core.wire.connection;
 const lfs_settings = @import("settings.zig");
 const lfsapi = @import("api.zig");
 const time_text = @import("time_text.zig");
+const go_text = @import("go_text.zig");
 
 /// Errors from an adapter's process.
 pub const Error = error{
@@ -184,6 +185,11 @@ pub const Agent = struct {
     gpa: Allocator,
     conn: *connection.Connection,
     line: Io.Writer.Allocating,
+    /// The answer last read, alone: a `progress` line comes for each piece
+    /// of an object, so what is kept of them all would grow with the bytes
+    /// moved.
+    answer: std.heap.ArenaAllocator,
+    /// What each completion names.
     arena_state: std.heap.ArenaAllocator,
 
     /// Start `adapter` in `cwd` and tell it `init`.
@@ -214,7 +220,7 @@ pub const Agent = struct {
             conn.deinit(io);
             return err;
         };
-        a.* = .{ .gpa = gpa, .conn = conn, .line = .init(gpa), .arena_state = .init(gpa) };
+        a.* = .{ .gpa = gpa, .conn = conn, .line = .init(gpa), .answer = .init(gpa), .arena_state = .init(gpa) };
         errdefer {
             a.releaseResources(io);
             gpa.destroy(a);
@@ -279,6 +285,7 @@ pub const Agent = struct {
     fn releaseResources(a: *Agent, io: Io) void {
         a.conn.deinit(io);
         a.line.deinit();
+        a.answer.deinit();
         a.arena_state.deinit();
     }
 
@@ -288,6 +295,7 @@ pub const Agent = struct {
         w.flush() catch return a.conn.failure();
     }
 
+    /// The agent's next line, read; its strings are good until the one after.
     fn receive(a: *Agent, io: Io) ErrorNamespace.Error!Answer {
         const r = (try connection.Process.streams(a.conn, io)).reader;
         a.line.clearRetainingCapacity();
@@ -302,7 +310,9 @@ pub const Agent = struct {
             return error.LfsAdapterProtocolError;
         }
         r.toss(1);
-        return parseAnswer(a.arena_state.allocator(), .init(a.line.written()));
+        // Whether the memory could be kept is all it says.
+        _ = a.answer.reset(.retain_capacity);
+        return parseAnswer(a.answer.allocator(), .init(a.line.written()));
     }
 };
 
@@ -372,52 +382,8 @@ pub fn writeRequest(w: *Io.Writer, request: Request) (Io.Writer.Error || error{U
     try w.writeAll("}\n");
 }
 
-/// A string as Go's `encoding/json` writes it: `<`, `>` and `&` escaped
-/// for HTML, `\b`, `\f`, `\n`, `\r`, `\t` by name and other control bytes
-/// as `\u00XX`, U+2028 and U+2029 escaped, and a byte that is not UTF-8 as
-/// U+FFFD.
-pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    try w.writeByte('"');
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c < 0x80) {
-            switch (c) {
-                '"' => try w.writeAll("\\\""),
-                '\\' => try w.writeAll("\\\\"),
-                '\n' => try w.writeAll("\\n"),
-                '\r' => try w.writeAll("\\r"),
-                '\t' => try w.writeAll("\\t"),
-                0x08 => try w.writeAll("\\b"),
-                0x0c => try w.writeAll("\\f"),
-                '<', '>', '&' => try w.print("\\u00{x:0>2}", .{c}),
-                else => if (c < 0x20) try w.print("\\u00{x:0>2}", .{c}) else try w.writeByte(c),
-            }
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(c) catch {
-            try w.writeAll("\\ufffd");
-            i += 1;
-            continue;
-        };
-        if (i + len > s.len) {
-            try w.writeAll("\\ufffd");
-            i += 1;
-            continue;
-        }
-        const view = std.unicode.Utf8View.init(s[i .. i + len]) catch {
-            try w.writeAll("\\ufffd");
-            i += 1;
-            continue;
-        };
-        var it = view.iterator();
-        const cp = it.nextCodepoint().?; // the view holds one whole sequence
-        if (cp == 0x2028 or cp == 0x2029) try w.print("\\u{x}", .{cp}) else try w.writeAll(s[i .. i + len]);
-        i += len;
-    }
-    try w.writeByte('"');
-}
+/// A string as Go's `encoding/json` writes it.
+pub const writeString = go_text.writeString;
 
 test "messages are written as git-lfs's Go writes them" {
     var out: Io.Writer.Allocating = .init(std.testing.allocator);

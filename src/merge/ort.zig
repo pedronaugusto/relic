@@ -31,7 +31,6 @@ const Self = @This();
 
 const std = @import("std");
 const aegis = @import("aegis");
-const decimal = @import("../text.zig").decimal;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -41,6 +40,7 @@ const odb_mod = @import("../odb/odb.zig");
 const merge = @import("blob_merge.zig");
 const subtree_shift = @import("subtree_shift.zig");
 const rename = @import("../diff/rename.zig");
+const diff_driver = @import("../diff/driver.zig");
 const attributes = @import("../patterns.zig").attributes;
 const rev_walk = @import("../walk/walk.zig");
 const abbrev = @import("../odb/abbrev.zig");
@@ -79,7 +79,7 @@ pub const Error = error{
     /// `process_entry`, and has no answer to give. This stops at the same
     /// two checks.
     DirectoryRenameLostStage,
-} || Allocator.Error || odb_mod.Error || object.TreeParseError || object.ParseError ||
+} || Allocator.Error || odb_mod.Error || object.TreeParseError || object.ParseError || rename.Error ||
     attributes.Error || rev_walk.Error || convert.Error || subtree_shift.Error;
 
 /// When a file one side added lands in a directory the other side renamed:
@@ -170,6 +170,9 @@ pub const Options = struct {
     /// The most sources times destinations the inexact rename search
     /// takes on, squared: `merge.renameLimit`. Zero or less is git's 7000.
     rename_limit: i64 = 0,
+    /// The diff drivers the files take, by which the rename search scores a
+    /// file as text or binary: `rename.Options.drivers`.
+    diff_drivers: diff_driver.Drivers = .{},
     directory_renames: DirectoryRenames = .conflict,
     /// The attributes that decide how a path is merged: `merge` and
     /// `conflict-marker-size`, read along the way from `attributes_dir`.
@@ -476,14 +479,6 @@ const Outcome = struct {
     renames_clean: bool,
 };
 
-/// Keys in byte order, as git's `string_list` sorts them.
-pub const KeyOrder = struct {
-    keys: []const []const u8,
-    pub fn lessThan(o: KeyOrder, a: usize, b: usize) bool {
-        return std.mem.order(u8, o.keys[a], o.keys[b]) == .lt;
-    }
-};
-
 const Merge = struct {
     arena: Allocator,
     io: Io,
@@ -635,15 +630,20 @@ const Merge = struct {
     const Names = [3]struct { mode: Mode, oid: Oid, name: []const u8 };
 
     /// `traverse_trees` over three trees: every name any of them holds,
-    /// in byte order, a file and a directory of one name met together.
+    /// in `meetingOrder`, a file and a directory of one name met together.
     fn traverse(m: *Merge, tree_ids: [3]?Oid, dir: []const u8, depth: u32) Error!void {
         if (depth > max_tree_depth) return error.TreeTooDeep;
         var lists: [3][]TreeItem = undefined;
         for (0..3) |i| lists[i] = try m.readTree(tree_ids[i]);
         var names: std.array_hash_map.String(Names) = .empty;
+        // Each tree's names, in its own order, by where `names` has them.
+        var orders: [3][]const usize = undefined;
         for (lists, 0..) |list, i| {
-            for (list) |item| {
+            const tree = try m.arena.alloc(usize, list.len);
+            orders[i] = tree;
+            for (list, tree) |item, *at| {
                 const slot = try names.getOrPut(m.arena, item.name);
+                at.* = slot.index;
                 if (!slot.found_existing) {
                     for (slot.value_ptr) |*n| n.* = .{ .mode = 0, .oid = m.zero(), .name = item.name };
                 }
@@ -653,7 +653,6 @@ const Merge = struct {
                 slot.value_ptr[i] = .{ .mode = item.mode, .oid = item.oid, .name = item.name };
             }
         }
-        names.sort(KeyOrder{ .keys = names.keys() });
 
         // `traverse_trees_wrapper`: a directory one side removed is read
         // whole first, and a file the other side added anywhere in it means
@@ -671,7 +670,8 @@ const Merge = struct {
                 if (filemask != 0 and filemask == m.dir_rename_mask) m.dir_rename_mask = 7;
             }
         }
-        for (names.keys(), names.values()) |name, n| {
+        for (try m.meetingOrder(names.keys(), orders)) |at| {
+            const n = names.values()[at];
             var mask: u3 = 0;
             var dirmask: u3 = 0;
             for (n, 0..) |e, i| {
@@ -679,8 +679,36 @@ const Merge = struct {
                 mask |= @as(u3, 1) << @intCast(i);
                 if (isDir(e.mode)) dirmask |= @as(u3, 1) << @intCast(i);
             }
-            try m.collectCallback(n, mask, dirmask, dir, name, depth);
+            try m.collectCallback(n, mask, dirmask, dir, names.keys()[at], depth);
         }
+    }
+
+    /// The order `traverse_trees` meets the names of three trees in: each
+    /// time the smallest of the names the trees are at, with it passed in
+    /// every tree that has it. A tree is read in its own order, where a
+    /// directory sorts as though its name ended in `/`, so `lib.txt` comes
+    /// before the directory `lib` unless a tree is at `lib` already. It is
+    /// the order renames are looked for in, which settles a tie.
+    fn meetingOrder(m: *Merge, names: []const []const u8, orders: [3][]const usize) Allocator.Error![]const usize {
+        const sequence = try m.arena.alloc(usize, names.len);
+        const met = try m.arena.alloc(bool, names.len);
+        @memset(met, false);
+        var positions: [3]usize = @splat(0);
+        for (sequence) |*next| {
+            var first: ?usize = null;
+            for (orders, &positions) |tree, *position| {
+                while (position.* < tree.len and met[tree[position.*]]) position.* += 1;
+                if (position.* == tree.len) continue;
+                const here = tree[position.*];
+                if (first) |smallest| {
+                    if (std.mem.order(u8, names[here], names[smallest]) != .lt) continue;
+                }
+                first = here;
+            }
+            next.* = first orelse aegis.assert.never("every name is in a tree, and no more are asked for than there are");
+            met[next.*] = true;
+        }
+        return sequence;
     }
 
     fn fullPath(m: *Merge, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
@@ -935,23 +963,22 @@ const Merge = struct {
     // Content merges
     //---------------------------------------------------------------------
 
-    fn readBlob(m: *Merge, oid: Oid) Error![]const u8 {
+    /// The blob `oid`'s bytes, `a`'s, and none for the zero name.
+    fn readBlob(m: *Merge, a: Allocator, oid: Oid) Error![]const u8 {
         if (oid.isZero()) return "";
         const found = try m.db.read(m.io, oid);
         defer m.db.allocator().free(found.bytes);
         if (found.type != .blob) return error.NotABlob;
-        return m.arena.dupe(u8, found.bytes);
+        return a.dupe(u8, found.bytes);
     }
 
-    const Driver = enum { text, binary, union_ };
-
-    /// What `path`'s attributes say about merging it: the driver and the
-    /// marker size.
     /// The attributes `path` has, the `.gitattributes` on its way down read
-    /// as they are needed. `null` without attributes to read.
+    /// as they are needed, unless `attr.tree`'s stand in for them. `null`
+    /// without attributes to read.
     fn attributesOf(m: *Merge, path: []const u8) Error!?attributes.Attributes {
         const attrs = m.options.attributes orelse return null;
-        if (m.options.attributes_dir) |held| {
+        const files = if (attrs.from_tree) null else m.options.attributes_dir;
+        if (files) |held| {
             const dir = held.get();
             var depth: u32 = 0;
             var at: usize = 0;
@@ -989,18 +1016,18 @@ const Merge = struct {
         else
             return;
         if (!isReg(version.mode)) return;
-        const text = try attrs.arena.allocator().dupe(u8, try m.readBlob(version.oid));
+        const text = try m.readBlob(attrs.arena.allocator(), version.oid);
         try attrs.addText(text, .{ .base = "", .source = ".gitattributes", .precedence = 1, .form = .blob });
         m.merged_attributes_blob = version.oid;
     }
 
-    /// `renormalize_buffer`, when the merge renormalizes; `bytes` as they
-    /// are otherwise.
-    fn renormalized(m: *Merge, path: []const u8, bytes: []const u8) Error![]const u8 {
+    /// `renormalize_buffer`, when the merge renormalizes, the result `a`'s;
+    /// `bytes` as they are otherwise.
+    fn renormalized(m: *Merge, a: Allocator, path: []const u8, bytes: []const u8) Error![]const u8 {
         const session = m.options.renormalize orelse return bytes;
         if (m.options.attributes != null) m.renormalize_read_attributes = true;
         const applied = (try m.attributesOf(path)) orelse attributes.Attributes{ .items = &.{} };
-        return session.renormalize(m.arena, path, bytes, applied);
+        return session.renormalize(a, path, bytes, applied);
     }
 
     /// `blob_unchanged`: whether `side` is `base` once both are
@@ -1008,53 +1035,31 @@ const Merge = struct {
     fn blobUnchanged(m: *Merge, base: Version, side: Version, path: []const u8) Error!bool {
         if (base.mode != side.mode) return false;
         if (base.oid.eql(side.oid)) return true;
-        const one = try m.renormalized(path, try m.readBlob(base.oid));
-        const two = try m.renormalized(path, try m.readBlob(side.oid));
+        var scratch: std.heap.ArenaAllocator = .init(m.db.allocator());
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const one = try m.renormalized(a, path, try m.readBlob(a, base.oid));
+        const two = try m.renormalized(a, path, try m.readBlob(a, side.oid));
         return std.mem.eql(u8, one, two);
     }
 
-    fn driverFor(m: *Merge, path: []const u8) Error!struct { driver: Driver, marker_size: u32 } {
-        var driver: Driver = .text;
-        var marker_size: u32 = 7;
-        const applied = (try m.attributesOf(path)) orelse
-            return .{ .driver = try m.namedDriver(path, m.options.default_driver), .marker_size = marker_size };
-        if (applied.value("conflict-marker-size")) |text| {
-            // git's `atoi`: the number the value starts with.
-            if (std.math.cast(i32, decimal.strtol(text, 10, 32).value)) |size| {
-                if (size > 0) marker_size = @intCast(size);
-            }
-        }
-        // `find_ll_merge_driver`: set is text, unset binary, a name the
-        // driver of that name, and nothing said `merge.default`.
-        driver = if (applied.get("merge")) |state| switch (state) {
-            .unset => .binary,
-            .set => .text,
-            .unspecified => try m.namedDriver(path, m.options.default_driver),
-            .value => |name| try m.namedDriver(path, name),
-        } else try m.namedDriver(path, m.options.default_driver);
-        return .{ .driver = driver, .marker_size = marker_size };
-    }
-
-    /// The driver `name` names: a configured one is a program, refused; a
-    /// built-in one is itself; anything else, or none, is text.
-    fn namedDriver(m: *Merge, path: []const u8, name_in: ?[]const u8) Error!Driver {
-        const name = name_in orelse return .text;
-        for (m.options.configured_drivers) |configured| {
-            if (std.mem.eql(u8, configured, name)) {
-                if (m.options.blocked) |where| where.set(path);
-                return error.UnsupportedMergeDriver;
-            }
-        }
-        if (std.mem.eql(u8, name, "binary")) return .binary;
-        if (std.mem.eql(u8, name, "union")) return .union_;
-        return .text;
+    /// What `path`'s attributes say about merging it: the driver and the
+    /// marker size.
+    fn driverFor(m: *Merge, path: []const u8) Error!merge.Driver {
+        const drivers: merge.Drivers = .{ .configured = m.options.configured_drivers, .default = m.options.default_driver };
+        return drivers.of(try m.attributesOf(path)) catch |err| {
+            if (m.options.blocked) |where| where.set(path);
+            return err;
+        };
     }
 
     const LlStatus = enum { ok, conflict, binary_conflict };
 
-    /// `merge_3way` and `ll_merge`: the blob merge, with git's labels.
+    /// `merge_3way` and `ll_merge`: the blob merge, with git's labels. The
+    /// texts read and made are `scratch`'s.
     fn merge3Way(
         m: *Merge,
+        scratch: Allocator,
         path: []const u8,
         o: Oid,
         a: Oid,
@@ -1068,9 +1073,9 @@ const Merge = struct {
         const name2 = if (same) m.branch2 else try m.arena.print("{s}:{s}", .{ m.branch2, pathnames[2] });
 
         // `ll_merge` renormalizes all three first, when asked to.
-        const orig = try m.renormalized(path, try m.readBlob(o));
-        const src1 = try m.renormalized(path, try m.readBlob(a));
-        const src2 = try m.renormalized(path, try m.readBlob(b));
+        const orig = try m.renormalized(scratch, path, try m.readBlob(scratch, o));
+        const src1 = try m.renormalized(scratch, path, try m.readBlob(scratch, a));
+        const src2 = try m.renormalized(scratch, path, try m.readBlob(scratch, b));
 
         const found = try m.driverFor(path);
         const marker_size = found.marker_size + extra_marker_size;
@@ -1079,7 +1084,7 @@ const Merge = struct {
 
         var status: LlStatus = .ok;
         var bytes: []const u8 = undefined;
-        const binary = found.driver == .binary or
+        const binary = found.kind == .binary or
             !merge.mergesAsText(orig) or
             !merge.mergesAsText(src1) or
             !merge.mergesAsText(src2);
@@ -1096,8 +1101,8 @@ const Merge = struct {
                 },
             }
         } else {
-            if (found.driver == .union_) resolve = .both;
-            var result = merge.blobs(m.arena, m.io, .{ .ancestor = orig, .ours = src1, .theirs = src2 }, .{
+            if (found.kind == .union_) resolve = .both;
+            var result = merge.blobs(scratch, m.io, .{ .ancestor = orig, .ours = src1, .theirs = src2 }, .{
                 .conflict_style = m.options.conflict_style,
                 .labels = .{ .ours = name1, .base = base_label, .theirs = name2 },
                 .marker_size = marker_size,
@@ -1146,7 +1151,11 @@ const Merge = struct {
             result.oid = a.oid;
         } else if (isReg(a.mode)) {
             const two_way = (o.mode & s_ifmt) != (a.mode & s_ifmt);
-            const merged = try m.merge3Way(path, if (two_way) m.zero() else o.oid, a.oid, b.oid, pathnames, extra_marker_size);
+            // The merged text is written here and wanted no more after: what
+            // a merge keeps is its name.
+            var scratch: std.heap.ArenaAllocator = .init(m.db.allocator());
+            defer scratch.deinit();
+            const merged = try m.merge3Way(scratch.allocator(), path, if (two_way) m.zero() else o.oid, a.oid, b.oid, pathnames, extra_marker_size);
             result.oid = try m.db.write(m.io, .blob, merged.bytes);
             if (merged.status != .ok) clean = false;
             try m.pathMsg("Auto-merging {s}", .auto_merging, path, null, null, &.{}, .{path});
@@ -1552,6 +1561,8 @@ const Merge = struct {
             return false;
         }
         m.dir_rename_count[side] = .{};
+        // The contents are merged by attributes the merge reads itself.
+        defer if (m.options.diff_drivers.attrs) |attrs| attrs.leave();
         const outcome = try rename.detect(m.arena, m.io, m.db, &m.pairs[side], .{
             .minimum_score = m.options.rename_score,
             .rename_limit = if (m.options.rename_limit <= 0) 7000 else m.options.rename_limit,
@@ -1560,6 +1571,7 @@ const Merge = struct {
             .dirs_removed = &m.dirs_removed[side],
             .dir_rename_count = &m.dir_rename_count[side],
             .cached_pairs = &m.cached_pairs[side],
+            .drivers = m.options.diff_drivers,
         });
         resolveStatuses(m.pairs[side].items);
         if (outcome.needed_limit > 0) m.redo_after_renames = 0;

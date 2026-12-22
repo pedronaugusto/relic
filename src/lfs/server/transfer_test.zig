@@ -263,3 +263,91 @@ test "a cancel that stops a write of an object going down is its writer's to say
     const down: Down = .{ .dir = tmp.dir, .root = root, .store = store, .asked = asked.written() };
     try testing_io.eachCallCanceled(gpa, io, &down, .file_write_streaming);
 }
+
+/// One connection asked `requests`, each its lines, to the repository
+/// `repo.git` under `root`: everything it answered, a line to a line, `==`
+/// for a flush and `--` for a delimiter. The caller's.
+fn ask(gpa: std.mem.Allocator, io: Io, root: []const u8, options: transfer.Options, requests: []const []const []const u8) ![]u8 {
+    var asked: Io.Writer.Allocating = .init(gpa);
+    defer asked.deinit();
+    for (requests) |lines| {
+        for (lines) |line| try pkt_line.print(&asked.writer, "{s}\n", .{line});
+        try pkt_line.flush(&asked.writer);
+    }
+    var in: Io.Reader = .fixed(asked.written());
+    var in_buffer: [pkt_line.max_line]u8 = undefined;
+    var limited = in.limited(.unlimited, &in_buffer);
+    var answered: Io.Writer.Allocating = .init(gpa);
+    defer answered.deinit();
+    try testing.expect(try serve(gpa, io, .{ .root = root, .path = "/repo.git", .operation = .upload, .in = &limited.interface, .out = &answered.writer }, options));
+    var out: Io.Reader = .fixed(answered.written());
+    var out_buffer: [pkt_line.max_line]u8 = undefined;
+    var out_limited = out.limited(.unlimited, &out_buffer);
+    var said: std.ArrayList(u8) = .empty;
+    errdefer said.deinit(gpa);
+    while (true) {
+        const packet = pkt_line.read(&out_limited.interface) catch break;
+        switch (packet) {
+            .data => |unparsed| try said.appendSlice(gpa, unparsed.readForParse()),
+            .delim => try said.appendSlice(gpa, "--\n"),
+            .flush => try said.appendSlice(gpa, "==\n"),
+            .response_end => break,
+        }
+    }
+    return said.toOwnedSlice(gpa);
+}
+
+test "a lock on a path that is not UTF-8 is kept, found again, and given back" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo.git");
+    var repo_dir = try tmp.dir.openDir(io, "repo.git", .{});
+    var made = try repo_mod.Repository.create(gpa, io, repo_dir, .{ .default_branch = "main", .bare = true });
+    made.deinit(io);
+    repo_dir.close(io);
+    try tmp.dir.createDirPath(io, "objects");
+    var objects = try tmp.dir.openDir(io, "objects", .{});
+    defer objects.close(io);
+    var directory: server.Directory = .{ .dir = .of(objects) };
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const Who = struct {
+        fn authorize(_: *Caller, _: []const u8, _: server.Access) Verdict {
+            return .{ .allow = "ad\xe9" };
+        }
+        fn now(_: *Caller) i64 {
+            return 1790244000;
+        }
+    };
+    var caller: Caller = .{ .vtable = &.{ .authorize = Who.authorize, .now = Who.now } };
+    const options: transfer.Options = .{ .store = directory.store(), .caller = &caller };
+
+    const taken = try ask(gpa, io, root, options, &.{
+        &.{"version 1"},
+        &.{ "lock", "path=a\xff.bin" },
+        &.{ "lock", "path=a\xff.bin" },
+        &.{ "lock", "path=b.bin" },
+        &.{ "list-lock", "path=a\xff.bin" },
+        &.{"quit"},
+    });
+    defer gpa.free(taken);
+    // Taken, held already, the other taken, and the one asked for listed as
+    // the person's own.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, taken, "status 201\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "status 409\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "\nlock "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, " a\u{fffd}.bin\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, " ours\n"));
+
+    const listed = std.mem.find(u8, taken, "\nlock ").? + "\nlock ".len;
+    const id = taken[listed..][0..32];
+    const unlock = try gpa.print("unlock {s}", .{id});
+    defer gpa.free(unlock);
+    const given = try ask(gpa, io, root, options, &.{ &.{"version 1"}, &.{unlock}, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(given);
+    try testing.expect(std.mem.find(u8, given, "status 4") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, "\nlock "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, " b.bin\n"));
+}

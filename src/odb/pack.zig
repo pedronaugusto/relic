@@ -16,6 +16,7 @@ const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
+const airlock_testing = @import("airlock.testing");
 const io_mod = @import("../testing/io.zig");
 const testtmp = @import("../testing/tmp.zig");
 const entry_mod = @import("pack/entry.zig");
@@ -94,7 +95,9 @@ pub const IndexError = error{
     UnknownIndexVersion,
     /// The fanout does not rise, or its last entry is not the object count.
     CorruptIndexFanout,
-    /// The object names are not in ascending order.
+    /// The object names fall somewhere. One given twice running does not: a
+    /// pack may hold an object twice, as git's index-pack takes one that
+    /// does.
     UnsortedIndex,
     /// A 4-byte offset had its high bit set but the 8-byte table has no such
     /// row.
@@ -156,8 +159,17 @@ pub const Index = struct {
 
     pub const OpenOptions = struct {
         kind: Kind,
-        max_bytes: usize = 1 << 30,
+        /// `mostBytes` of the pack's objects, where they are counted.
+        max_bytes: usize = std.math.maxInt(usize),
     };
+
+    /// The most bytes an index of `count` objects takes: version 2's, each
+    /// object with an 8-byte offset of its own.
+    pub fn mostBytes(kind: Kind, count: u32) usize {
+        const raw_len: u64 = kind.rawLen();
+        const row = raw_len + 4 + 4 + 8;
+        return std.math.cast(usize, 8 + 1024 + count * row + 2 * raw_len) orelse std.math.maxInt(usize);
+    }
 
     /// Read `sub_path` in `dir` as a pack index.
     ///
@@ -273,14 +285,15 @@ pub const Index = struct {
     }
 
     /// The fanout must agree with the names it indexes, and the names must
-    /// rise. Both are cheap and both are how a truncated or shuffled index
-    /// is caught before a lookup silently misses.
+    /// never fall: an object the pack holds twice has its name twice running.
+    /// Both are cheap and both are how a truncated or shuffled index is
+    /// caught before a lookup silently misses.
     fn checkOrder(index: Index) Self.IndexError!void {
         var i: u32 = 1;
         while (i < index.count) : (i += 1) {
             const a = try index.rawNameAt(i - 1);
             const b = try index.rawNameAt(i);
-            if (std.mem.order(u8, a, b) != .lt) return error.UnsortedIndex;
+            if (std.mem.order(u8, a, b) == .gt) return error.UnsortedIndex;
         }
         for (0..256) |bucket| {
             const end = index.fanout(@intCast(bucket));
@@ -352,6 +365,27 @@ pub const Index = struct {
     /// `error.AmbiguousPrefix`, which is what a caller resolving a short name
     /// typed by a person needs to hear.
     pub fn findPrefix(index: Index, prefix: []const u8) PrefixError!?Oid {
+        const lo = (try index.prefixStart(prefix)) orelse return null;
+        const found = try index.nameAt(lo);
+        if (!found.startsWithHex(prefix)) return null;
+        // An object the pack holds twice is one match.
+        for (lo + 1..index.count) |next| {
+            const after = try index.nameAt(@intCast(next));
+            if (!after.startsWithHex(prefix)) break;
+            if (!after.eql(found)) return error.AmbiguousPrefix;
+        }
+        return found;
+    }
+
+    /// A walk from the first object whose name begins with `prefix`, if one
+    /// does, on past the last of them; `null` where none can.
+    pub fn iteratePrefix(index: *const Index, prefix: []const u8) IndexError!?Iterator {
+        return .{ .index = index, .i = (try index.prefixStart(prefix)) orelse return null };
+    }
+
+    /// Where the names that begin with `prefix` are, in one run from there,
+    /// if there are any.
+    fn prefixStart(index: Index, prefix: []const u8) IndexError!?u32 {
         if (prefix.len == 0 or prefix.len > index.kind.hexLen()) return null;
         // The smallest name that begins with the prefix: its digits, and
         // zeros after them.
@@ -369,14 +403,8 @@ pub const Index = struct {
             to = index.fanout(raw[0]);
         }
         const at = index.names.lowerBound(from, to, index.name_at, raw) orelse return error.PositionOutOfRange;
-        // Every name that begins with the prefix is in one run from here.
         const lo = std.math.cast(u32, at) orelse return error.PositionOutOfRange;
-        if (lo >= index.count) return null;
-        const found = try index.nameAt(lo);
-        if (!found.startsWithHex(prefix)) return null;
-        const next = std.math.add(u32, lo, 1) catch return found;
-        if (next < index.count and (try index.nameAt(next)).startsWithHex(prefix)) return error.AmbiguousPrefix;
-        return found;
+        return if (lo >= index.count) null else lo;
     }
 
     /// A walk over every object in the index, in name order.
@@ -521,7 +549,10 @@ pub const Pack = struct {
         access: Access = .read,
         max_depth: u32 = default_max_depth,
         max_chain_bytes: u64 = default_max_chain_bytes,
-        max_index_bytes: usize = 1 << 30,
+        /// The longest index read, past which it is `error.StreamTooLong`.
+        /// One longer than the pack's objects ask is another pack's, and is
+        /// `error.PackIndexMismatch`, whatever this says.
+        max_index_bytes: usize = std.math.maxInt(usize),
         /// How many bytes of the pack positional reads keep, in aligned
         /// `read_block_bytes` blocks, at least one and never more than
         /// the pack has, each allocated when first read. A pass over objects
@@ -548,21 +579,31 @@ pub const Pack = struct {
         const file = try dir.openFile(io, pack_name, .{});
         errdefer file.close(io);
 
+        const stat = try file.stat(io);
+        var header: [12]u8 = @splat(0);
+        const header_len = try input.readAt(io, file, 0, &header);
+        const count = std.mem.readInt(u32, header[8..12], .big);
+        const raw_len = kind.rawLen();
+        const whole = header_len == header.len and stat.size >= header.len + raw_len;
+
+        // The index is read to the size the pack's objects ask, each of
+        // which takes a byte of the pack or more.
+        const asked = if (whole and std.mem.eql(u8, header[0..4], "PACK"))
+            Index.mostBytes(kind, @intCast(@min(count, stat.size)))
+        else
+            options.max_index_bytes;
         var name_buf: [512]u8 = undefined;
         const idx_name = std.mem.print(&name_buf, "{s}.idx", .{base}) catch return error.NameTooLong;
-        var index = try Index.open(gpa, io, dir, idx_name, .{ .kind = kind, .max_bytes = options.max_index_bytes });
+        var index = Index.open(gpa, io, dir, idx_name, .{ .kind = kind, .max_bytes = @min(asked, options.max_index_bytes) }) catch |err| switch (err) {
+            error.StreamTooLong => return if (asked < options.max_index_bytes) error.PackIndexMismatch else err,
+            else => |e| return e,
+        };
         errdefer index.deinit();
 
-        const stat = try file.stat(io);
-        const raw_len = kind.rawLen();
-        if (stat.size < 12 + raw_len) return error.TruncatedPack;
-
-        var header: [12]u8 = undefined;
-        if (try input.readAt(io, file, 0, &header) != header.len) return error.TruncatedPack;
+        if (!whole) return error.TruncatedPack;
         if (!std.mem.eql(u8, header[0..4], "PACK")) return error.NotAPack;
         const version = std.mem.readInt(u32, header[4..8], .big);
         if (version != 2 and version != 3) return error.UnsupportedPackVersion;
-        const count = std.mem.readInt(u32, header[8..12], .big);
         // git's `open_packed_git_1`: the pack must be the one the index was
         // made from, by its count and by the checksum ending both.
         if (count != index.count) return error.PackIndexMismatch;
@@ -935,6 +976,10 @@ pub const Pack = struct {
                     };
                     base_bytes = try p.inflateAt(io, header.data_at, header.size);
                     base_type = t;
+                    // A base is kept whether it is whole or a delta itself.
+                    if (chain.items.len != 0) if (cache) |c| {
+                        _ = c.put(pack_id, current, t, base_bytes);
+                    };
                     break;
                 },
                 .ofs_delta => |back| {
@@ -1115,11 +1160,28 @@ pub const Pack = struct {
     };
 
     /// Rehash every object in the pack against the name the index gives it,
-    /// and check every entry against the CRC the index carries.
+    /// and check every entry against the CRC a version 2 index carries; a
+    /// version 1 index has none, and the inflate and the name check the
+    /// entry there, as git's verify does.
     ///
     /// The pack's own trailing checksum is checked first, so a truncated file
     /// is one error and not thousands.
     pub fn verify(p: *Pack, io: Io, options: VerifyOptions) Self.Error!Report {
+        return p.verifyNaming(io, options, .{}) catch |err| switch (err) {
+            error.CollisionAttack => aegis.assert.never("the names are taken with no check for a collision"),
+            else => |e| return e,
+        };
+    }
+
+    /// Errors from `verifyNaming`.
+    pub const NamingError = Self.Error || error{
+        /// An object's bytes carry the signature of a SHA-1 collision,
+        /// where the caller asked for the check.
+        CollisionAttack,
+    };
+
+    /// `verify`, each object's name taken as `naming` says.
+    pub fn verifyNaming(p: *Pack, io: Io, options: VerifyOptions, naming: hash.Hasher.Options) NamingError!Report {
         try p.verifyChecksum(io);
 
         // The compressed span of an entry runs to the next entry's offset, so
@@ -1151,8 +1213,8 @@ pub const Pack = struct {
             if (entry.kind == .object and entry.size > options.stream_past) {
                 var crc: warp.Crc32 = .init;
                 try p.sumStored(io, offset, end, .{ .crc = &crc });
-                if (crc.final() != try p.index.crcAt(position)) return error.ChecksumMismatch;
-                if (!(try p.nameStreamed(io, offset)).eql(try p.index.nameAt(position))) return error.ObjectNameMismatch;
+                if (try p.index.crcAt(position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
+                try p.checkName(position, try p.nameStreamedAs(io, offset, naming));
                 report.objects += 1;
                 report.bytes +|= entry.size;
                 continue;
@@ -1160,16 +1222,22 @@ pub const Pack = struct {
 
             var crc: warp.Crc32 = .init;
             try p.sumStored(io, offset, end, .{ .crc = &crc });
-            if (crc.final() != try p.index.crcAt(position)) return error.ChecksumMismatch;
+            if (try p.index.crcAt(position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
 
             const obj = try p.readAt(io, offset, .{ .cache = options.cache, .pack_id = options.pack_id });
             defer p.gpa.free(obj.bytes);
-            const name = hash.Hasher.object(p.kind, obj.type.name(), obj.bytes);
-            if (!name.eql(try p.index.nameAt(position))) return error.ObjectNameMismatch;
+            try p.checkName(position, hash.Hasher.nameObject(p.kind, naming, obj.type.name(), obj.bytes));
             report.objects += 1;
             report.bytes +|= obj.bytes.len;
         }
         return report;
+    }
+
+    /// Hold the name taken of the object at `position` in the index to the
+    /// one the index gives it.
+    pub fn checkName(p: *const Pack, position: u32, named: hash.Hasher.Named) NamingError!void {
+        if (named.collision_attack) return error.CollisionAttack;
+        if (!named.oid.eql(try p.index.nameAt(position))) return error.ObjectNameMismatch;
     }
 
     /// What `sumStored` sums into: an entry's CRC, and the pack's own
@@ -1194,6 +1262,11 @@ pub const Pack = struct {
     /// bytes inflated and hashed as they are read and never held: how
     /// `verify` checks an object past `core.bigFileThreshold`.
     pub fn nameStreamed(p: *Pack, io: Io, offset: u64) Self.Error!Oid {
+        return (try p.nameStreamedAs(io, offset, .{})).oid;
+    }
+
+    /// `nameStreamed`, the name taken as `naming` says.
+    pub fn nameStreamedAs(p: *Pack, io: Io, offset: u64, naming: hash.Hasher.Options) Self.Error!hash.Hasher.Named {
         const entry = try p.entryHeaderAt(io, offset);
         const t = switch (entry.kind) {
             .object => |t| t,
@@ -1211,7 +1284,7 @@ pub const Pack = struct {
             break :blk &file_reader.interface;
         };
         var inflating = warp.Inflate.Reader.init(source, &window, .{}) catch aegis.assert.never("zlib's default window, and the buffer holds it and a read");
-        var hasher: hash.Hasher = .init(p.kind);
+        var hasher: hash.Hasher = .initOptions(p.kind, naming);
         hasher.updateHeader(t.name(), entry.size);
         var chunk: [16 * 1024]u8 = undefined;
         var left = entry.size;
@@ -1230,7 +1303,8 @@ pub const Pack = struct {
             error.ReadFailed => if (p.memory == null) file_reader.err orelse error.CorruptPackEntry else error.CorruptPackEntry,
         };
         if (!ended) return error.PackEntrySizeMismatch;
-        return hasher.final();
+        const oid = hasher.final();
+        return .{ .oid = oid, .collision_attack = hasher.collisionAttack() };
     }
 
     /// Check the pack's trailing checksum, which names the pack and which the
@@ -1719,6 +1793,67 @@ test "two reference deltas naming each other are a named error, not a hang" {
     var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "cycle", .kind = .sha1 }, .{});
     defer p.deinit(io);
     try expect.failure(error.DeltaCycle, p.readAt(io, a_at, .{}));
+}
+
+test "a pack's index is read as far as the pack's objects ask, however many they are" {
+    // A pack of forty million objects, past any one limit.
+    try std.testing.expect(Index.mostBytes(.sha1, 40_000_000) > 1 << 30);
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var builder = try TestPack.init(gpa);
+    defer builder.deinit();
+    _ = try builder.addObject(hash.Hasher.object(.sha1, "blob", "one"), "one");
+    try builder.write(io, tmp.dir, "one");
+    var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "one", .kind = .sha1 }, .{});
+    const len = p.index.bytes.len;
+    p.deinit(io);
+    // The most is the size of an index whose offsets are all long ones.
+    try expect.equal(len + 8, Index.mostBytes(.sha1, 1));
+    try expect.failure(error.StreamTooLong, Pack.open(gpa, io, tmp.dir, .{ .base = "one", .kind = .sha1 }, .{ .max_index_bytes = len - 1 }));
+
+    // Longer than one object asks: no index of this pack, and not read.
+    const bytes = try tmp.dir.readFileAlloc(io, "one.idx", gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    const longer = try gpa.alloc(u8, len + 9);
+    defer gpa.free(longer);
+    @memset(longer, 0);
+    @memcpy(longer[0..len], bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.idx", .data = longer });
+    try expect.failure(error.PackIndexMismatch, Pack.open(gpa, io, tmp.dir, .{ .base = "one", .kind = .sha1 }, .{}));
+}
+
+test "an object a pack holds twice is found, by its name and by a short one, and is one match of a prefix" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const twice = hash.Hasher.object(.sha1, "blob", "twice");
+    var near = twice;
+    near.bytes[10] ^= 1;
+    for ([_]bool{ false, true }) |beside| {
+        var builder = try TestPack.init(gpa);
+        defer builder.deinit();
+        for (0..3) |_| _ = try builder.addObject(twice, "twice");
+        if (beside) _ = try builder.addObject(near, "near");
+        try builder.write(io, tmp.dir, "twice");
+        var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "twice", .kind = .sha1 }, .{});
+        defer p.deinit(io);
+        const found = (try p.index.find(twice)).?;
+        const read = try p.readAt(io, found.offset, .{});
+        defer gpa.free(read.bytes);
+        try std.testing.expectEqualStrings("twice", read.bytes);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const text = twice.hex(&hex);
+        try std.testing.expect((try p.index.findPrefix(text)).?.eql(twice));
+        if (beside) {
+            try expect.failure(error.AmbiguousPrefix, p.index.findPrefix(text[0..8]));
+        } else {
+            try std.testing.expect((try p.index.findPrefix(text[0..8])).?.eql(twice));
+            try expect.equal(@as(u32, 3), (try p.verify(io, .{})).objects);
+        }
+    }
 }
 
 test "a chain deeper than the cap is refused, and one inside it resolves" {
@@ -2461,6 +2596,65 @@ pub const Writer = struct {
         }
     }
 
+    /// Errors from `read`.
+    pub const ReadBackError = ErrorNamespace.Error || WriteError;
+
+    /// An object added whole to this pack, read back from the file while
+    /// more are still being added, as git's fast-import reads the pack it
+    /// is writing (`gfi_unpack_entry`): `null` where the pack holds none by
+    /// that name, or holds it as a delta. The bytes are the caller's, in
+    /// the allocator the writer was opened with. Only a pack written to a
+    /// file reads back.
+    pub fn read(w: *Writer, io: Io, oid: Oid) ReadBackError!?Object {
+        aegis.assert.invariant(!w.streaming, "only a pack written to a file reads back");
+        const at = w.seen.get(oid) orelse return null;
+        w.file_writer.interface.flush() catch |err| return w.failure(err);
+        var buffer: [read_block_bytes]u8 = undefined;
+        var file_reader = input.readerAt(io, w.file.?.borrow().*, &buffer, at);
+        return w.readEntry(&file_reader.interface) catch |err| return switch (err) {
+            error.ReadFailed => file_reader.err orelse error.ReadFailed,
+            else => |e| e,
+        };
+    }
+
+    /// The whole object whose entry `in` is at, `null` for a delta.
+    fn readEntry(w: *Writer, in: *Io.Reader) ReadBackError!?Object {
+        var byte = try headerByte(in);
+        const t: object.Type = switch (@as(u3, @truncate(byte >> 4))) {
+            1 => .commit,
+            2 => .tree,
+            3 => .blob,
+            4 => .tag,
+            else => return null,
+        };
+        var size: u64 = byte & 0x0f;
+        var shift: u6 = 4;
+        while (byte & 0x80 != 0) {
+            byte = try headerByte(in);
+            if (shift > 57) return error.TruncatedPack;
+            size |= @as(u64, byte & 0x7f) << shift;
+            shift += 7;
+        }
+        const len = try Pack.inflatedLen(size);
+        const out = try w.gpa.alloc(u8, len +| Pack.decode_slack);
+        errdefer w.gpa.free(out);
+        var decoder: warp.Decompressor = .{};
+        const n = decoder.inflateReader(in, out, .{}) catch |err| return switch (err) {
+            error.ReadFailed => error.ReadFailed,
+            error.Truncated, error.InvalidStream, error.ChecksumMismatch, error.DictionaryMismatch, error.OutputTooSmall => error.CorruptPackEntry,
+        };
+        if (n.out_len != len) return error.CorruptPackEntry;
+        const held: Object = .{ .type = t, .bytes = try w.gpa.realloc(out, len) };
+        return held;
+    }
+
+    fn headerByte(in: *Io.Reader) error{ ReadFailed, TruncatedPack }!u8 {
+        return in.takeByte() catch |err| switch (err) {
+            error.ReadFailed => error.ReadFailed,
+            error.EndOfStream => error.TruncatedPack,
+        };
+    }
+
     /// What an entry holds, for `addDeflated`.
     pub const Payload = union(enum) {
         /// A whole object of this type.
@@ -2545,6 +2739,13 @@ pub const Writer = struct {
         try fs.syncFile(io, w.file.?.borrow().*, .{ .policy = w.options.fsync.sync(.pack) });
         w.file.?.deinit(io);
         w.finished = true;
+        // A failure before the pack has its name takes it back, and its error
+        // is the one to report. Once named it stays: the name is its bytes',
+        // so another process may have written the same pack there and be
+        // reading it by an index of its own. With no index it is not read,
+        // and the next to write that pack replaces it.
+        var named = false;
+        errdefer if (!named) fs.removeLeftover(io, w.dir.get(), w.temp[0..w.temp_len]);
 
         var hex: [hash.max_hex_len]u8 = undefined;
         const text = checksum.hex(&hex);
@@ -2579,13 +2780,8 @@ pub const Writer = struct {
         try fs.readOnlyObject(io, w.dir.get(), idx_temp, w.options.shared);
         if (rev_temp) |t| try fs.readOnlyObject(io, w.dir.get(), t, w.options.shared);
         if (mtimes_temp) |t| try fs.readOnlyObject(io, w.dir.get(), t, w.options.shared);
-        fs.rename(io, w.dir.get(), w.temp[0..w.temp_len], pack_name) catch |err| {
-            // The rename's error is the one to report; temporary files left behind are what `git gc` prunes.
-            fs.removeLeftover(io, w.dir.get(), w.temp[0..w.temp_len]);
-            // The rename's error is the one to report; temporary files left behind are what `git gc` prunes.
-            fs.removeLeftover(io, w.dir.get(), idx_temp);
-            return err;
-        };
+        try fs.rename(io, w.dir.get(), w.temp[0..w.temp_len], pack_name);
+        named = true;
         // The reverse index before the index, as git renames them.
         if (rev_temp) |t| {
             var rev_name_buf: [file_name_len]u8 = undefined;
@@ -2597,11 +2793,7 @@ pub const Writer = struct {
             const mtimes_name = fileName(&mtimes_name_buf, w.options.prefix, text, ".mtimes");
             try fs.rename(io, w.dir.get(), t, mtimes_name);
         }
-        fs.rename(io, w.dir.get(), idx_temp, idx_name) catch |err| {
-            // The rename's error is the one to report; a pack without its index is unreachable, and `git gc` prunes it.
-            fs.removeLeftover(io, w.dir.get(), idx_temp);
-            return err;
-        };
+        try fs.rename(io, w.dir.get(), idx_temp, idx_name);
         try syncNames(io, w.dir.get(), w.options.fsync);
 
         return .{
@@ -3026,6 +3218,51 @@ test "a writer that is given the wrong count refuses rather than lying in the he
     try expect.failure(error.DeltaBaseNotWritten, w2.addOfsDelta(testName(3), 1 << 20, identity));
 }
 
+test "a pack being written gives back what was added whole, and finishes as the pack nothing was read from" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const large = try gpa.alloc(u8, 200_000);
+    defer gpa.free(large);
+    var prng: std.Random.DefaultPrng = .init(7);
+    prng.random().bytes(large);
+    const added = [_]struct { t: object.Type, bytes: []const u8 }{
+        .{ .t = .blob, .bytes = "" },
+        .{ .t = .tree, .bytes = "a tree's bytes" },
+        .{ .t = .blob, .bytes = large },
+        .{ .t = .commit, .bytes = "a commit's bytes, past the four bits the first byte holds" },
+        .{ .t = .tag, .bytes = "a tag" },
+    };
+    var names: [2]Oid = undefined;
+    for (&names, [_]bool{ false, true }) |*name, reads| {
+        var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1 }, .{});
+        defer w.deinit(io);
+        var oids: [added.len]Oid = undefined;
+        for (added, &oids, 0..) |entry, *oid, i| {
+            oid.* = hash.Hasher.object(.sha1, entry.t.name(), entry.bytes);
+            _ = try w.add(oid.*, entry.t, entry.bytes);
+            if (!reads) continue;
+            // Every object so far, the one just added among them.
+            for (added[0 .. i + 1], oids[0 .. i + 1]) |want, held| {
+                const got = (try w.read(io, held)).?;
+                defer gpa.free(got.bytes);
+                try expect.equal(want.t, got.type);
+                try expect.equalSlices(u8, want.bytes, got.bytes);
+            }
+        }
+        const other = hash.Hasher.object(.sha1, "blob", "no such object");
+        _ = try w.addRefDelta(other, oids[1], "a delta");
+        if (reads) {
+            try std.testing.expect(try w.read(io, other) == null);
+            try std.testing.expect(try w.read(io, .zero(.sha1)) == null);
+        }
+        const report = try w.finish(io);
+        name.* = report.name;
+    }
+    try std.testing.expect(names[0].eql(names[1]));
+}
+
 test "an aborted pack leaves the directory as it was" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -3039,6 +3276,76 @@ test "an aborted pack leaves the directory as it was" {
     }
     var it = tmp.dir.iterate();
     try std.testing.expect((try it.next(io)) == null);
+}
+
+test "a pack that cannot be finished leaves nothing temporary, whichever file fails, and one already named is never taken away" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var times: Oid.Map(u32) = .empty;
+    defer times.deinit(gpa);
+    const options: WriteOptions = .{ .reverse_index = true, .mtimes = &times };
+    // A file that cannot be made, and one that cannot be given its name,
+    // with how many files have theirs by then.
+    const Failing = union(enum) { create: []const u8, rename: []const u8 };
+    const cases = [_]struct { fail: Failing, named: usize }{
+        .{ .fail = .{ .create = "tmp_idx_" }, .named = 0 },
+        .{ .fail = .{ .create = "tmp_rev_" }, .named = 0 },
+        .{ .fail = .{ .create = "tmp_mtimes_" }, .named = 0 },
+        .{ .fail = .{ .rename = ".pack" }, .named = 0 },
+        .{ .fail = .{ .rename = ".rev" }, .named = 1 },
+        .{ .fail = .{ .rename = ".mtimes" }, .named = 2 },
+        .{ .fail = .{ .rename = ".idx" }, .named = 3 },
+    };
+    for ([_]bool{ false, true }) |there| for (cases) |case| {
+        const fail = case.fail;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        // The same pack, whole, where it was written before.
+        if (there) {
+            var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 1 }, options);
+            defer w.deinit(io);
+            _ = try w.add(testName(7), .blob, "kept");
+            _ = try w.finish(io);
+        }
+        const creates = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirCreateFile, .n = 1, .path = .{ .prefix = switch (fail) {
+            .create => |prefix| prefix,
+            .rename => "none",
+        } } } }, .fault = .{ .fail = error.NoSpaceLeft }, .times = 0 }};
+        const renames = [_]airlock_testing.Plan.Entry{.{ .at = .{ .nth = .{ .n = 1, .path = .{ .suffix = switch (fail) {
+            .create => "none",
+            .rename => |suffix| suffix,
+        } } } }, .fault = .{ .code = airlock_testing.io_error }, .times = 0 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false, .plan = &creates });
+        defer faults.deinit();
+        const seam = try airlock_testing.Seam.over(gpa, faults, .{ .plan = &renames });
+        defer seam.destroy();
+        const failed_io = seam.io();
+        {
+            var w = try Writer.open(gpa, failed_io, tmp.dir, .{ .kind = .sha1, .object_count = 1 }, options);
+            defer w.deinit(failed_io);
+            _ = try w.add(testName(7), .blob, "kept");
+            if (w.finish(failed_io)) |_| return error.TestUnexpectedResult else |_| {}
+        }
+        var files: usize = 0;
+        var it = tmp.dir.iterate();
+        while (try it.next(io)) |entry| {
+            try std.testing.expect(std.mem.startsWith(u8, entry.name, "pack-"));
+            files += 1;
+        }
+        try expect.equal(if (there) @as(usize, 4) else case.named, files);
+        // Written again, it is whole.
+        var w = try Writer.open(gpa, io, tmp.dir, .{ .kind = .sha1, .object_count = 1 }, options);
+        defer w.deinit(io);
+        const at = try w.add(testName(7), .blob, "kept");
+        const report = try w.finish(io);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        var base: [80]u8 = undefined;
+        var p = try Pack.open(gpa, io, tmp.dir, .{ .base = try std.mem.print(&base, "pack-{s}", .{report.name.hex(&hex)}), .kind = .sha1 }, .{});
+        defer p.deinit(io);
+        const read = try p.readAt(io, at, .{});
+        defer gpa.free(read.bytes);
+        try std.testing.expectEqualStrings("kept", read.bytes);
+    };
 }
 
 /// A delta that copies the whole base and then inserts `suffix`, by hand:
@@ -3381,6 +3688,56 @@ const LiveAllocator = struct {
         l.live -= memory.len;
     }
 };
+
+test "a whole object is inflated once for the deltas on it, where the delta-base cache has room" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var prng: std.Random.DefaultPrng = .init(0xba5e);
+    const random = prng.random();
+    const base = try gpa.alloc(u8, 200 * 1024);
+    defer gpa.free(base);
+    random.bytes(base);
+
+    var builder = try TestPack.init(gpa);
+    defer builder.deinit();
+    const base_at = try builder.addObject(testName(0), base);
+    var targets: [16][2001]u8 = undefined;
+    var offsets: [16]u64 = undefined;
+    for (&targets, &offsets, 1..) |*target, *at, i| {
+        @memcpy(target[0..2000], base[0..2000]);
+        target[2000] = @intCast(i);
+        const patch = (try delta.encode(gpa, base, target, .{})).?;
+        defer gpa.free(patch);
+        at.* = try builder.addOfsDelta(testName(@intCast(i)), builder.body.items.len - base_at, patch);
+    }
+    try builder.write(io, tmp.dir, "star");
+
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+    defer faults.deinit();
+    const counted = faults.io();
+    // No block of the pack is kept, so each inflate reads the file.
+    var p = try Pack.open(gpa, counted, tmp.dir, .{ .base = "star", .kind = .sha1 }, .{ .read_cache_bytes = 0 });
+    defer p.deinit(io);
+    var cache = try Cache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    faults.reset();
+    for (&targets, offsets) |*target, at| {
+        const got = try p.readAt(counted, at, .{ .cache = &cache });
+        defer gpa.free(got.bytes);
+        try expect.equalSlices(u8, target, got.bytes);
+    }
+    // Every child's own entry is at the end of the pack, in its last blocks.
+    const read = io_mod.moved(faults, .fileReadPositional);
+    if (read > 2 * base.len + 16 * 4 * read_block_bytes) {
+        std.debug.print("{d} bytes read for a base of {d}\n", .{ read, base.len });
+        return error.TestUnexpectedResult;
+    }
+    // The base itself is read from the cache too.
+    const held = cache.get(0, base_at).?;
+    try expect.equalSlices(u8, base, held.bytes);
+}
 
 test "a pack the default block cache holds is read once in any order, and holds only the blocks read" {
     const io = std.testing.io;

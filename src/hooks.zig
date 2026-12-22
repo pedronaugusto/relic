@@ -11,12 +11,12 @@
 //! there runs only if it is executable; one that is not is passed over, and
 //! `Ran.passed_over` says so where git prints its advice. A hook runs with
 //! the top of the working tree as its directory — the git directory in a
-//! bare repository — directly and never through a shell, with its standard
-//! output sent to standard error so that it cannot be mistaken for anything
-//! the caller prints. Hooks declared in the configuration, with
-//! `hook.<name>.event` and `hook.<name>.command`, run before that file, in
-//! the order the configuration last named them, and through the shell,
-//! because each is a command line.
+//! bare repository — directly, or by `sh` where it is a script with no `#!`
+//! line, with its standard output sent to standard error so that it cannot
+//! be mistaken for anything the caller prints. Hooks declared in the
+//! configuration, with `hook.<name>.event` and `hook.<name>.command`, run
+//! before that file, in the order the configuration last named them, and
+//! through the shell, because each is a command line.
 //!
 //! What a hook starts from is the caller's environment less the variables
 //! that point a `git` at a particular repository — `GIT_DIR`,
@@ -1226,6 +1226,38 @@ test "a hook that is not executable is passed over and said to be" {
     try expect.equal(@as(u32, 0), ran.count);
     try testing.expect(ran.passed_over);
     try testing.expect(!opened.runner.exists(io, "pre-rebase"));
+}
+
+test "an executable hook with no #! line is run by sh, as git's is" {
+    // git for Windows runs only a file that names its interpreter.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    for ([_][]const u8{ "echo \"ran $# $1\"\n", "" }) |text| {
+        for ([_][]const u8{ ".git/hooks/post-merge", ".git/hooks/pre-rebase" }) |path| {
+            try repo.writeFile(io, path, text);
+            const file = try repo.dir.openFile(io, path, .{});
+            defer file.close(io);
+            try file.setPermissions(io, .fromMode(0o755));
+        }
+        const git_said = try gitStderr(gpa, io, &repo, &.{ "hook", "run", "post-merge", "--", "1" });
+        defer gpa.free(git_said);
+
+        var opened = try openRunner(gpa, io, &repo, &environ, "");
+        defer opened.git_dir.deinit(io);
+        defer opened.config.deinit();
+        defer opened.runner.deinit();
+        const ran = try opened.runner.postMerge(io, .{ .squash = true });
+        try testing.expect(ran.succeeded());
+        try testing.expectEqualStrings(git_said, opened.runner.captured.items);
+        const blocking = try opened.runner.preRebase(io, "main", null);
+        try expect.equal(@as(u32, 1), blocking.count);
+        try testing.expect(blocking.succeeded());
+    }
 }
 
 test "a blocking hook that fails is a named refusal carrying its status" {

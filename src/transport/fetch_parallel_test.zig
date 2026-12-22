@@ -91,3 +91,39 @@ test "several remotes are fetched as git fetches them: fetch.all and skipFetchAl
         try testing.expectEqualStrings(heads[0], heads[1]);
     }
 }
+
+test "a depth fetch after several at once goes on from the shallow boundary they wrote" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 4);
+    defer source.deinit();
+    const path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(path);
+    const url = try gpa.print("file://{s}", .{path});
+    defer gpa.free(url);
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    try here.addRemote(io, "a", url);
+    // Nothing is there, so one fetch alone writes the boundary.
+    const absent = try gpa.print("{s}-absent", .{url});
+    defer gpa.free(absent);
+    try here.addRemote(io, "b", absent);
+
+    var repo = try repo_mod.Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+    var options: fetch_mod.Options = .{ .who = test_who, .depth = 1, .refspecs = &.{"main"}, .tags = .none, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } };
+    var many = try fetch_mod.fetchMany(gpa, io, &repo, &.{ "a", "b" }, .{ .fetch = options, .jobs = 2 });
+    defer many.deinit();
+    try testing.expect(many.results[0] == .fetched);
+    try testing.expect(many.results[1] == .failed);
+    try testing.expect(repo.objectDatabase().shallow.count() != 0);
+
+    options.depth = 2;
+    var deeper = try fetch_mod.fetch(gpa, io, &repo, "a", options);
+    defer deeper.deinit();
+    const commits = try here.line(io, &.{ "rev-list", "--count", "refs/remotes/a/main" });
+    defer gpa.free(commits);
+    try testing.expectEqualStrings("2", commits);
+}

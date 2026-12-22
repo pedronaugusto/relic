@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const testgit = @import("git.zig");
 const history = @import("history.zig");
 const replay = @import("../commit/replay.zig");
+const Repository = @import("../repo/repo.zig").Repository;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -167,6 +168,12 @@ test "replay --onto --contained moves every branch on a commit replayed; --ref m
             defer one.deinit();
             try expectSame(&pair, io, &(logs ++ .{"refs/heads/new"}));
 
+            // A base found by its message.
+            try pair.git.exec(io, &.{ "replay", "--onto", ":/three", "--ref", "refs/heads/found", "main..topic" });
+            var found = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = ":/three" } } }, .{ .who = who, .ref = "refs/heads/found" });
+            defer found.deinit();
+            try expectSame(&pair, io, &(logs ++ .{"refs/heads/found"}));
+
             try pair.git.exec(io, &.{ "replay", "--onto", "main", "--contained", "main..topic" });
             var all = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who });
             defer all.deinit();
@@ -193,6 +200,53 @@ test "replay --advance and --revert move the branch they name" {
             var reverted = try run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~2"}, .target = .{ .revert = "main" } }, .{ .who = who });
             defer reverted.deinit();
             try expectSame(&pair, io, &logs);
+        }
+    }.f);
+}
+
+test "replay logs the refs it moves where core.logAllRefUpdates and a bare repository say, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]struct { bare: bool, setting: ?[]const u8 = null }{
+                .{ .bare = true },
+                .{ .bare = true, .setting = "true" },
+                .{ .bare = false, .setting = "false" },
+                .{ .bare = false, .setting = "always" },
+            }) |case| {
+                errdefer std.debug.print("bare {} logAllRefUpdates {?s}\n", .{ case.bare, case.setting });
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, script);
+                defer pair.deinit();
+                // `new` is not a branch: only `always` logs it.
+                const refs = [_][]const u8{ "refs/heads/new", "refs/replayed/new" };
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                    if (case.bare) try r.setConfig(io, "core.bare", "true");
+                    // `git init` writes one where there is a working tree.
+                    if (case.setting) |value| try r.setConfig(io, "core.logAllRefUpdates", value) else {
+                        var unset = try r.capture(io, &.{ "config", "--unset-all", "core.logAllRefUpdates" });
+                        unset.deinit(gpa);
+                    }
+                }
+                // Opened as a bare repository is: the git directory itself.
+                const git_dir = try pair.ours.dir.openDir(io, ".git", .{ .iterate = true });
+                defer git_dir.close(io);
+                var repo = try Repository.open(gpa, io, if (case.bare) git_dir else pair.ours.dir, .{});
+                defer repo.deinit(io);
+                try expect.equal(case.bare, repo.isBare());
+                for (refs) |ref| {
+                    try pair.git.exec(io, &.{ "replay", "--onto", "main", "--ref", ref, "main..topic" });
+                    var moved = try replay.replay(gpa, io, &repo, topic_range, .{ .who = who, .ref = ref });
+                    defer moved.deinit();
+                    try same(&pair, io, &.{ "rev-parse", ref });
+                    var theirs = try pair.git.capture(io, &.{ "reflog", "exists", ref });
+                    defer theirs.deinit(gpa);
+                    var made = try pair.ours.capture(io, &.{ "reflog", "exists", ref });
+                    defer made.deinit(gpa);
+                    try expect.equal(theirs.code, made.code);
+                }
+            }
         }
     }.f);
 }

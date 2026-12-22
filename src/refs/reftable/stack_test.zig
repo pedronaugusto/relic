@@ -1,6 +1,7 @@
 const std = @import("std");
 const expect = @import("../../testing/expect.zig");
 const shakedown = @import("shakedown");
+const seam = @import("airlock.testing");
 const hash_mod = @import("../../hash/hash.zig");
 const reftablestack_mod = @import("stack.zig");
 const Allocator = std.mem.Allocator;
@@ -8,6 +9,7 @@ const Io = std.Io;
 const object = @import("../../object/object.zig");
 const refs = @import("../refs.zig");
 const reflog = @import("../reflog.zig");
+const reftable = @import("table.zig");
 const testgit = @import("../../testing/git.zig");
 const repo_mod = @import("../../repo/repo.zig");
 const config_mod = @import("../../config/config.zig");
@@ -516,6 +518,108 @@ test "a log entry goes into the stack, where git looks for it, and no file is wr
     try std.testing.expectEqualStrings("reset: moving to HEAD", log.entries[log.entries.len - 1].message);
 }
 
+test "whether a ref has a log is told by one entry of it, however long the log" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const oid = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    const moved = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    const names = [_][]const u8{ "refs/heads/main", "refs/tags/v1" };
+    var bytes: [2]usize = undefined;
+    for ([_]usize{ 10, 5_000 }, &bytes) |count, *out| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try threeTables(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        const store = repo.refStore();
+        try addLogTable(gpa, io, tmp.dir, store.reftableOptions(), &names, count);
+
+        var counting: std.testing.FailingAllocator = .init(gpa, .{});
+        const counted = counting.allocator();
+        for (names) |name| try std.testing.expect(try store.logExists(counted, io, name));
+        // One ref every policy logs, and one logged for its log alone.
+        for (names) |name| {
+            var tx = store.begin(counted);
+            defer tx.deinit(io);
+            try tx.update(name, .{ .direct = moved }, .any);
+            try tx.commit(io, .{ .who = fixtureWho(1_700_000_000), .message = "moved" });
+        }
+        const who: refs.LogMessage = .{ .who = fixtureWho(1_700_000_000), .message = "noted" };
+        for (names) |name| try store.appendLog(counted, io, .{ .name = name, .old = oid, .new = oid }, who);
+        for (names) |name| try store.createLog(counted, io, name);
+        out.* = counting.allocated_bytes;
+
+        for (names) |name| {
+            var log = try store.readLog(gpa, io, name);
+            defer log.deinit();
+            try expect.equal(count + 2, log.entries.len);
+        }
+        // A log whose every entry a newer table takes out is none.
+        try store.deleteLog(gpa, io, names[1]);
+        try std.testing.expect(!try store.logExists(gpa, io, names[1]));
+        try store.appendLog(gpa, io, .{ .name = names[1], .old = oid, .new = oid }, who);
+        try std.testing.expect(!try store.logExists(gpa, io, names[1]));
+        try store.createLog(gpa, io, names[1]);
+        try std.testing.expect(try store.logExists(gpa, io, names[1]));
+    }
+    // The longer log is found through an index and in fuller blocks.
+    try std.testing.expect(bytes[1] < bytes[0] + 2 * 1024 * 1024);
+}
+
+test "the directories refs share are looked up once for a transaction that creates them, however deep" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const oid = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    var reads: [2]u64 = undefined;
+    for ([_][]const u8{ "refs/heads", "refs/heads/a/b/c/d/e/f/g/h" }, &reads) |folder, *out| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try threeTables(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
+        defer faults.deinit();
+        var tx = repo.beginRefs();
+        defer tx.deinit(faults.io());
+        for (0..200) |i| {
+            var name: [64]u8 = undefined;
+            try tx.create(try std.mem.print(&name, "{s}/v{d}", .{ folder, i }), .{ .direct = oid });
+        }
+        try tx.prepare(faults.io());
+        out.* = faults.count(.fileReadPositional);
+    }
+    // Eight directories more, each looked for in three tables of a block.
+    try std.testing.expect(reads[1] < reads[0] + 100);
+}
+
+/// Put a table of `count` log entries for each of `names`, sorted, on top of
+/// the stack of the repository in `dir`.
+fn addLogTable(gpa: Allocator, io: Io, dir: Io.Dir, options: reftablestack_mod.Options, names: []const []const u8, count: usize) !void {
+    const oid = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    const first = 100;
+    const logs = try gpa.alloc(reftable.LogRecord, names.len * count);
+    defer gpa.free(logs);
+    for (logs, 0..) |*log, i| log.* = .{ .name = names[i / count], .update_index = first + count - 1 - i % count, .value = .{ .update = .{
+        .old = oid,
+        .new = oid,
+        .name = "Fixture",
+        .email = "fixture@example.com",
+        .time = 1_700_000_000,
+        .tz_offset = 130,
+        .message = "commit: a message as long as the subject of a change is\n",
+    } } };
+    const table = try reftable.write(gpa, .sha1, .{ .updates = .{ .min = first, .max = first + count - 1 }, .refs = &.{}, .logs = logs }, options.write);
+    defer gpa.free(table);
+    var stack_dir = try dir.openDir(io, ".git/reftable", .{});
+    defer stack_dir.close(io);
+    var name_buf: [64]u8 = undefined;
+    const name = try std.mem.print(&name_buf, "0x{x:0>12}-0x{x:0>12}-00000001.ref", .{ first, first + count - 1 });
+    try stack_dir.writeFile(io, .{ .sub_path = name, .data = table });
+    const list = try stack_dir.readFileAlloc(io, "tables.list", gpa, .limited(4096));
+    defer gpa.free(list);
+    const longer = try gpa.print("{s}{s}\n", .{ list, name });
+    defer gpa.free(longer);
+    try stack_dir.writeFile(io, .{ .sub_path = "tables.list", .data = longer });
+}
+
 fn createMain(io: Io, repo: *repo_mod.Repository) refs.TransactionError!void {
     var tx = repo.beginRefs();
     defer tx.deinit(io);
@@ -781,4 +885,93 @@ test "a linked worktree keeps its own HEAD in its own stack, both ways" {
     try std.testing.expect(own.find("refs/bisect/good") != null);
     try std.testing.expect(own.find("refs/heads/ours") != null);
     try refsVerify(io, &git, &.{ "-C", "trees/ours" });
+}
+
+/// A repository of three tables: its `HEAD`'s, and one for each of two
+/// branches, which nothing has merged.
+fn threeTables(gpa: Allocator, io: Io, dir: Io.Dir) !repo_mod.Repository {
+    var repo = try repo_mod.Repository.create(gpa, io, dir, .{ .default_branch = "main", .ref_format = .reftable });
+    errdefer repo.deinit(io);
+    var options = repo.refStore().reftableOptions();
+    options.auto_compact = false;
+    repo.refStore().configureReftable(options);
+    for ([_][]const u8{ "refs/heads/main", "refs/heads/topic" }) |name| {
+        var tx = repo.beginRefs();
+        defer tx.deinit(io);
+        try tx.create(name, .{ .direct = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1'))) });
+        try tx.commit(io, null);
+    }
+    return repo;
+}
+
+/// Every table the list names is there and none besides, unless `spare`
+/// allows old ones, and a repository opened now reads `HEAD` and both
+/// branches of `threeTables`.
+fn expectWholeStack(gpa: Allocator, io: Io, dir: Io.Dir, tables: usize, spare: bool) !void {
+    var stack_dir = try dir.openDir(io, ".git/reftable", .{ .iterate = true });
+    defer stack_dir.close(io);
+    const list = try stack_dir.readFileAlloc(io, "tables.list", gpa, .limited(4096));
+    defer gpa.free(list);
+    var named: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |name| : (named += 1) try stack_dir.access(io, name, .{});
+    try expect.equal(tables, named);
+    var there: usize = 0;
+    var it = stack_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".ref")) there += 1;
+        try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".lock"));
+    }
+    try std.testing.expect(if (spare) there >= named else there == named);
+
+    var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    const head = (try repo.head(io)).?;
+    defer gpa.free(head.name);
+    try std.testing.expectEqualStrings("refs/heads/main", head.name);
+    try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/topic") != null);
+}
+
+test "a compaction that fails or is canceled at a directory sync leaves every table its list names" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // The directory is synced twice: once the merged table has its name, and
+    // once the list that names it is in place.
+    for ([_]u32{ 1, 2 }) |nth| for ([_]bool{ false, true }) |canceled| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try threeTables(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        const store = repo.refStore();
+
+        const cancel = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = nth, .path = .{ .exact = "." } } }, .fault = .cancel, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = if (canceled) &cancel else &.{}, .track_paths = false });
+        defer faults.deinit();
+        const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, nth, seam.io_error)};
+        const h = try seam.Seam.over(gpa, faults, .{ .plan = if (canceled) &.{} else &failed });
+        defer h.destroy();
+        const result = reftablestack_mod.compactIn(gpa, h.io(), store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
+        if (canceled) try expect.failure(error.Canceled, result) else try expect.failure(error.InputOutput, result);
+        // The list is the old one until the second sync, and then the new
+        // one, beside the tables it took the place of.
+        try expectWholeStack(gpa, io, tmp.dir, if (nth == 1) 3 else 1, nth == 2);
+    };
+}
+
+test "a table whose list was never put in place is not left behind" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    const h = try seam.Seam.create(gpa, io, .{ .plan = &.{seam.fail(.sync_dir, 1, seam.io_error)} });
+    defer h.destroy();
+    {
+        var tx = repo.beginRefs();
+        defer tx.deinit(h.io());
+        try tx.create("refs/heads/more", .{ .direct = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2'))) });
+        try expect.failure(error.InputOutput, tx.commit(h.io(), null));
+    }
+    try expectWholeStack(gpa, io, tmp.dir, 3, false);
 }

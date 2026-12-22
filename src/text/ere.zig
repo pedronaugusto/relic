@@ -1,8 +1,10 @@
 //! Git basic and extended regular expressions. Boolean revision-message
 //! searches and leftmost-longest grep searches share the parser and matcher.
 //! Each adapter selects its newline policy; GNU character classes, word
-//! boundaries and backreferences have the same meaning in both. Backreference
-//! searches have bounded work and recursion and fail explicitly at the limit.
+//! boundaries and backreferences have the same meaning in both. A pattern
+//! nests so deep and compiles to so much at most, and a backreference search,
+//! which keeps what it has left to try on the heap, has bounded work; each
+//! fails explicitly at its limit.
 
 const ErrorNamespace = @This();
 
@@ -16,7 +18,8 @@ pub const Error = error{
     /// A pattern POSIX does not allow: an unclosed group or bracket, a
     /// quantifier with nothing before it, a bad interval.
     InvalidPattern,
-    /// A search that took more work than the budget allows.
+    /// A pattern that nests deeper or compiles to more than the limits, or
+    /// a search that took more work than the budget allows.
     PatternTooComplex,
 } || Allocator.Error;
 
@@ -114,7 +117,7 @@ const pattern_examples = [_][]const u8{ "(ab)+c|d*xababc", "[[:alpha:]]{2,}x9" }
 fn checkPattern(all: []const u8) anyerror!void {
     const cut = all.len / 2;
     var p = Pattern.compile(testing.allocator, all[0..cut]) catch |err| switch (err) {
-        error.InvalidPattern => return,
+        error.InvalidPattern, error.PatternTooComplex => return,
         else => return err,
     };
     defer p.deinit();
@@ -168,6 +171,14 @@ const Inst = union(enum) {
 /// cannot blow up.
 const max_program = 1 << 16;
 
+/// The most nodes a compilation may visit, for one whose repeated groups are
+/// empty and so add no instruction.
+const max_visits = 1 << 20;
+
+/// How deep a pattern may nest, so reading and compiling one takes a bounded
+/// stack.
+const max_nesting = 256;
+
 /// A compiled pattern, matched one line at a time as `regexec` with
 /// `REG_NEWLINE` matches: the leftmost match, and of those the longest.
 /// GNU's `\w`, `\W`, `\s`, `\S`, `\b`, `\B`, `\<` and `\>` are understood.
@@ -191,8 +202,7 @@ pub const Regex = struct {
     nullable: bool = true,
 
     pub const CompileError = ErrorNamespace.Error;
-    pub const FindWithError = error{PatternTooComplex};
-    pub const FindError = Allocator.Error || FindWithError;
+    pub const FindError = Allocator.Error || error{PatternTooComplex};
 
     /// Compile `text` under `flags`.
     pub fn compile(gpa: Allocator, text: []const u8, flags: Flags) CompileError!Regex {
@@ -202,16 +212,17 @@ pub const Regex = struct {
         var p: RParser = .{ .a = a, .text = text, .flags = flags };
         const tree = try p.parseAlt(0);
         if (p.at != text.len) return error.InvalidPattern;
+        const first = firstOf(tree, 0);
+        const first_bytes: [4]u64 = if (flags.icase) @splat(std.math.maxInt(u64)) else first.bytes;
         if (p.backrefs) {
             const program = try a.dupe(Inst, &.{.match});
-            return .{ .arena = arena, .program = program, .tree = tree, .pattern = tree, .icase = flags.icase, .newline = flags.newline };
+            return .{ .arena = arena, .program = program, .tree = tree, .pattern = tree, .icase = flags.icase, .newline = flags.newline, .first_bytes = first_bytes, .nullable = first.empty };
         }
         var c: Compiler = .{ .a = a, .icase = flags.icase };
         try c.prog.ensureTotalCapacity(a, @min(text.len + 1, max_program));
         try c.emit(tree);
         try c.push(.match);
-        const first = firstOf(tree);
-        return .{ .arena = arena, .program = c.prog.items, .pattern = tree, .icase = flags.icase, .newline = flags.newline, .first_bytes = if (flags.icase) @splat(std.math.maxInt(u64)) else first.bytes, .nullable = first.empty };
+        return .{ .arena = arena, .program = c.prog.items, .pattern = tree, .icase = flags.icase, .newline = flags.newline, .first_bytes = first_bytes, .nullable = first.empty };
     }
 
     pub fn deinit(r: *Regex) void {
@@ -227,10 +238,14 @@ pub const Regex = struct {
     }
 
     fn findMode(r: *const Regex, gpa: Allocator, line: []const u8, not_bol: bool, boolean: bool) FindError!?Match {
-        if (r.tree) |tree| return Backtrack.find(tree, line, not_bol, r.icase, r.newline);
+        if (r.tree != null) {
+            var room: Backtrack.Room = .{ .gpa = gpa };
+            defer room.deinit();
+            return Backtrack.find(r, &room, line, not_bol);
+        }
         if (r.program.len <= Vm.Scratch.capacity) {
             var scratch: Vm.Scratch = undefined;
-            var vm = scratch.vm(r.program.len);
+            var vm = scratch.vm(gpa, r.program.len);
             vm.boolean = boolean;
             return r.findWith(&vm, line, not_bol);
         }
@@ -242,9 +257,15 @@ pub const Regex = struct {
 
     /// The groups `regexec` reports: the leftmost-longest match in `line`,
     /// or `null`, and in `groups` what each of the first fifteen groups took
-    /// on the way that made it, `null` for one that took no part.
-    pub fn findGroups(r: *const Regex, line: []const u8, groups: *[max_groups]?Match) FindWithError!?Match {
-        return Backtrack.findGroups(r.pattern, line, r.icase, r.newline, groups);
+    /// on the way that made it, `null` for one that took no part. The match
+    /// is `find`'s, and only the ways through it are looked at.
+    pub fn findGroups(r: *const Regex, gpa: Allocator, line: []const u8, groups: *[max_groups]?Match) FindError!?Match {
+        const whole = (try r.find(gpa, line, false)) orelse return null;
+        var room: Backtrack.Room = .{ .gpa = gpa };
+        defer room.deinit();
+        groups.* = try Backtrack.groupsOf(r, &room, line, whole);
+        groups[0] = whole;
+        return whole;
     }
 
     /// How many groups `findGroups` reports, the whole match at 0 among
@@ -252,8 +273,8 @@ pub const Regex = struct {
     pub const max_groups = 16;
 
     /// `find` with scratch space the caller keeps between calls.
-    pub fn findWith(r: *const Regex, vm: *Vm, line: []const u8, not_bol: bool) FindWithError!?Match {
-        if (r.tree) |tree| return Backtrack.find(tree, line, not_bol, r.icase, r.newline);
+    pub fn findWith(r: *const Regex, vm: *Vm, line: []const u8, not_bol: bool) FindError!?Match {
+        if (r.tree != null) return Backtrack.find(r, &vm.room, line, not_bol);
         vm.newline = r.newline;
         vm.first_bytes = r.first_bytes;
         vm.nullable = r.nullable;
@@ -261,148 +282,293 @@ pub const Regex = struct {
     }
 };
 
-/// Every way through a pattern with back-references, one start at a time:
-/// glibc's answer, the leftmost start and of its ways the furthest end.
+/// Whether a match may start at `at`: a pattern that is not `nullable`
+/// starts with one of `first`'s bytes.
+fn mayStart(first: *const [4]u64, nullable: bool, line: []const u8, at: usize) bool {
+    if (nullable) return true;
+    if (at >= line.len) return false;
+    const c = line[at];
+    return first[c >> 6] & (@as(u64, 1) << @as(u6, @truncate(c))) != 0;
+}
+
+/// Every way through a pattern, one start at a time: glibc's answer for one
+/// with back-references, the leftmost start and of its ways the furthest
+/// end, and for any pattern what its groups took. What is left to match and
+/// the ways left to try are kept in `Room`, on the heap, so a long match
+/// takes no more stack than a short one.
 const Backtrack = struct {
     line: []const u8,
     not_bol: bool,
     icase: bool,
     newline: bool,
+    room: *Room,
     /// What the groups last took on the way being tried, and on the way
     /// that ended furthest.
-    caps: [Regex.max_groups]?Match = @splat(null),
-    best: [Regex.max_groups]?Match = @splat(null),
+    caps: Groups = @splat(null),
+    best: Groups = @splat(null),
     end: ?usize = null,
-    steps: usize = 0,
-    depth: usize = 0,
-    over: bool = false,
+    /// The work left to the whole search.
+    budget: usize,
 
-    /// The work a whole search may take, and how deep the way may nest, so a
-    /// pattern cannot run away or run the stack out.
-    const max_steps = 1 << 18;
-    const max_depth = 1 << 9;
+    const Groups = [Regex.max_groups]?Match;
 
-    /// What is left to match after the node in hand.
-    const Cont = struct {
-        item: union(enum) {
-            seq: []const *const RNode,
-            close: struct { index: u32, start: usize },
-            rep: struct { node: *const RNode, min: u32, max: ?u32, count: u32, start: usize },
-        },
-        next: ?*const Cont,
+    /// The work a whole search may take, so a pattern cannot run away: this
+    /// much, and so much for each byte of the line.
+    const base_budget = 1 << 20;
+    const byte_budget = 1 << 6;
+
+    /// What a search keeps, reused from start to start and line to line.
+    const Room = struct {
+        gpa: Allocator,
+        conts: std.ArrayList(Cont) = .empty,
+        untried: std.ArrayList(Untried) = .empty,
+
+        fn deinit(room: *Room) void {
+            room.conts.deinit(room.gpa);
+            room.untried.deinit(room.gpa);
+            room.* = undefined;
+        }
     };
 
-    fn find(tree: *const RNode, line: []const u8, not_bol: bool, icase: bool, newline: bool) Regex.FindWithError!?Match {
-        var b: Backtrack = .{ .line = line, .not_bol = not_bol, .icase = icase, .newline = newline };
-        var start: usize = 0;
-        while (start <= line.len) : (start += 1) {
-            b.end = null;
-            b.caps = @splat(null);
-            b.step(tree, start, null);
-            if (b.over) return error.PatternTooComplex;
+    /// What is left to match after the node in hand, and in `next` the place
+    /// in `Room.conts` of what is left after that.
+    const Cont = struct {
+        item: Item,
+        next: ?usize,
+
+        const Item = union(enum) {
+            seq: []const *const RNode,
+            close: struct { index: u32, start: usize },
+            /// A pass of a repetition: how many there are with it, and where
+            /// it began.
+            pass: struct { of: *const RNode.Repeat, count: usize, start: usize },
+        };
+    };
+
+    /// A place on a way: where in the line, what is left to match there, and
+    /// how many of `Room.conts` were in use.
+    const Place = struct { at: usize, k: ?usize, conts: usize };
+
+    /// What to go back to when the way being tried ends.
+    const Untried = union(enum) {
+        /// The branches of an alternation not taken yet, one at least.
+        branches: struct { rest: []const *const RNode, from: Place },
+        /// What follows a repetition, without another pass.
+        after: Place,
+        /// What follows a repetition of one byte, with one pass fewer each
+        /// time, down to where `least` passes end.
+        fewer: struct { least: usize, from: Place },
+        /// Not a way: what a group had taken before the way took it again.
+        group: struct { index: u32, was: ?Match },
+    };
+
+    /// The next move of a way: match `node`, or with none go on to `k`.
+    const Move = struct { node: ?*const RNode = null, at: usize, k: ?usize };
+
+    fn init(r: *const Regex, room: *Room, line: []const u8, not_bol: bool) Backtrack {
+        return .{ .line = line, .not_bol = not_bol, .icase = r.icase, .newline = r.newline, .room = room, .budget = base_budget +| line.len *| byte_budget };
+    }
+
+    fn find(r: *const Regex, room: *Room, line: []const u8, not_bol: bool) Regex.FindError!?Match {
+        var b: Backtrack = .init(r, room, line, not_bol);
+        for (0..line.len + 1) |start| {
+            if (!mayStart(&r.first_bytes, r.nullable, line, start)) continue;
+            // no way ends past the line's end
+            try b.run(r.pattern, start, line.len);
             if (b.end) |end| return .{ .start = start, .end = end };
         }
         return null;
     }
 
-    fn findGroups(tree: *const RNode, line: []const u8, icase: bool, newline: bool, groups: *[Regex.max_groups]?Match) Regex.FindWithError!?Match {
-        var b: Backtrack = .{ .line = line, .not_bol = false, .icase = icase, .newline = newline };
-        var start: usize = 0;
-        while (start <= line.len) : (start += 1) {
-            b.end = null;
-            b.caps = @splat(null);
-            b.step(tree, start, null);
-            if (b.over) return error.PatternTooComplex;
-            if (b.end) |end| {
-                groups.* = b.best;
-                groups[0] = .{ .start = start, .end = end };
-                return groups[0];
-            }
-        }
-        return null;
+    /// What the groups took on the first way that makes the match `whole`.
+    fn groupsOf(r: *const Regex, room: *Room, line: []const u8, whole: Match) Regex.FindError!Groups {
+        var b: Backtrack = .init(r, room, line, false);
+        try b.run(r.pattern, whole.start, whole.end);
+        return b.best;
     }
 
-    fn step(b: *Backtrack, n: *const RNode, at: usize, k: ?*const Cont) void {
-        if (b.over) return;
-        b.steps += 1;
-        b.depth += 1;
-        defer b.depth -= 1;
-        if (b.steps > max_steps or b.depth > max_depth) {
-            b.over = true;
-            return;
+    /// Try the ways from `start` in order, until one ends at `furthest`.
+    fn run(b: *Backtrack, tree: *const RNode, start: usize, furthest: usize) Regex.FindError!void {
+        b.end = null;
+        b.caps = @splat(null);
+        b.room.conts.clearRetainingCapacity();
+        b.room.untried.clearRetainingCapacity();
+        var way: ?Move = .{ .node = tree, .at = start, .k = null };
+        while (way) |move| {
+            try b.spend(1);
+            const next = if (move.node) |n| try b.step(n, move.at, move.k) else try b.goOn(move.at, move.k);
+            if (b.end == furthest) return;
+            way = next orelse b.goBack();
         }
+    }
+
+    fn spend(b: *Backtrack, work: usize) error{PatternTooComplex}!void {
+        if (work > b.budget) return error.PatternTooComplex;
+        b.budget -= work;
+    }
+
+    /// Match `n` at `at`, then `k`; `null` where the way ends.
+    fn step(b: *Backtrack, n: *const RNode, at: usize, k: ?usize) Regex.FindError!?Move {
+        switch (n.*) {
+            .empty => return .{ .at = at, .k = k },
+            .byte, .set, .any => return if (b.takes(n, at)) .{ .at = at + 1, .k = k } else null,
+            .bol, .eol, .word_boundary, .not_word_boundary, .word_start, .word_end => return if (b.holds(n, at)) .{ .at = at, .k = k } else null,
+            .concat => |items| return try b.sequence(items, at, k),
+            .alt => |branches| {
+                try b.leave(.{ .branches = .{ .rest = branches[1..], .from = b.place(at, k) } });
+                return .{ .node = branches[0], .at = at, .k = k };
+            },
+            .group => |g| return .{ .node = g.node, .at = at, .k = try b.then(.{ .close = .{ .index = g.index, .start = at } }, k) },
+            .backref => |i| {
+                // a group that took nothing on this way matches nothing
+                const cap = b.caps[i] orelse return null;
+                const text = b.line[cap.start..cap.end];
+                if (b.line.len - at < text.len) return null;
+                try b.spend(text.len);
+                const here = b.line[at..][0..text.len];
+                const same = if (b.icase) std.ascii.eqlIgnoreCase(here, text) else std.mem.eql(u8, here, text);
+                return if (same) .{ .at = at + text.len, .k = k } else null;
+            },
+            .repeat => |*r| switch (r.node.*) {
+                .byte, .set, .any => return try b.repeatByte(r, at, k),
+                else => return try b.repeat(r, 0, at, k),
+            },
+        }
+    }
+
+    /// Whether the byte at `at` is one `n`, which matches one byte, takes.
+    fn takes(b: *const Backtrack, n: *const RNode, at: usize) bool {
+        if (at >= b.line.len) return false;
+        const c = b.line[at];
+        return switch (n.*) {
+            .byte => |want| c == want,
+            .set => |s| s[c],
+            .any => !b.newline or c != '\n',
+            else => false,
+        };
+    }
+
+    /// Whether `n`, which matches a place and no byte, holds at `at`.
+    fn holds(b: *const Backtrack, n: *const RNode, at: usize) bool {
         const line = b.line;
         const pw = at > 0 and Vm.isWord(line[at - 1]);
         const nw = at < line.len and Vm.isWord(line[at]);
-        switch (n.*) {
-            .empty => b.cont(at, k),
-            .byte => |c| if (at < line.len and line[at] == c) b.cont(at + 1, k),
-            .set => |s| if (at < line.len and s[line[at]]) b.cont(at + 1, k),
-            .any => if (at < line.len and (!b.newline or line[at] != '\n')) b.cont(at + 1, k),
-            .bol => if ((at == 0 and !b.not_bol) or (b.newline and at > 0 and line[at - 1] == '\n')) b.cont(at, k),
-            .eol => if (at == line.len or (b.newline and line[at] == '\n')) b.cont(at, k),
-            .word_boundary => if (pw != nw) b.cont(at, k),
-            .not_word_boundary => if (pw == nw) b.cont(at, k),
-            .word_start => if (!pw and nw) b.cont(at, k),
-            .word_end => if (pw and !nw) b.cont(at, k),
-            .concat => |items| {
-                const rest: Cont = .{ .item = .{ .seq = items[1..] }, .next = k };
-                b.step(items[0], at, &rest);
-            },
-            .alt => |branches| for (branches) |branch| b.step(branch, at, k),
-            .group => |g| {
-                const close: Cont = .{ .item = .{ .close = .{ .index = g.index, .start = at } }, .next = k };
-                b.step(g.node, at, &close);
-            },
-            .backref => |i| {
-                // a group that took nothing on this way matches nothing
-                const cap = b.caps[i] orelse return;
-                const text = line[cap.start..cap.end];
-                if (line.len - at < text.len) return;
-                const here = line[at..][0..text.len];
-                const same = if (b.icase) std.ascii.eqlIgnoreCase(here, text) else std.mem.eql(u8, here, text);
-                if (same) b.cont(at + text.len, k);
-            },
-            .repeat => |r| b.rep(r.node, r.min, r.max, 0, at, k),
-        }
+        return switch (n.*) {
+            .bol => (at == 0 and !b.not_bol) or (b.newline and at > 0 and line[at - 1] == '\n'),
+            .eol => at == line.len or (b.newline and line[at] == '\n'),
+            .word_boundary => pw != nw,
+            .not_word_boundary => pw == nw,
+            .word_start => !pw and nw,
+            .word_end => pw and !nw,
+            else => false,
+        };
     }
 
-    fn rep(b: *Backtrack, node: *const RNode, min: u32, max: ?u32, count: u32, at: usize, k: ?*const Cont) void {
-        if (max == null or count < max.?) {
-            const again: Cont = .{ .item = .{ .rep = .{ .node = node, .min = min, .max = max, .count = count + 1, .start = at } }, .next = k };
-            b.step(node, at, &again);
-        }
-        if (count >= min) b.cont(at, k);
+    /// Match `items`, one at least, one after the other.
+    fn sequence(b: *Backtrack, items: []const *const RNode, at: usize, k: ?usize) Allocator.Error!?Move {
+        const rest = if (items.len == 1) k else try b.then(.{ .seq = items[1..] }, k);
+        return .{ .node = items[0], .at = at, .k = rest };
     }
 
-    fn cont(b: *Backtrack, at: usize, k: ?*const Cont) void {
-        const c = k orelse {
+    /// After `count` passes of `r`: another first, then none.
+    fn repeat(b: *Backtrack, r: *const RNode.Repeat, count: usize, at: usize, k: ?usize) Allocator.Error!?Move {
+        if (r.max) |max| if (count >= max) return .{ .at = at, .k = k };
+        if (count >= r.min) try b.leave(.{ .after = b.place(at, k) });
+        return .{ .node = r.node, .at = at, .k = try b.then(.{ .pass = .{ .of = r, .count = count + 1, .start = at } }, k) };
+    }
+
+    /// `repeat` for a node of one byte: every pass at once, to be given back
+    /// one at a time.
+    fn repeatByte(b: *Backtrack, r: *const RNode.Repeat, at: usize, k: ?usize) Regex.FindError!?Move {
+        const left = b.line.len - at;
+        const most: usize = if (r.max) |max| @min(left, max) else left;
+        var passes: usize = 0;
+        while (passes < most and b.takes(r.node, at + passes)) passes += 1;
+        try b.spend(passes);
+        if (passes < r.min) return null;
+        if (passes > r.min) try b.leave(.{ .fewer = .{ .least = at + r.min, .from = b.place(at + passes, k) } });
+        return .{ .at = at + passes, .k = k };
+    }
+
+    /// Go on to what `k` holds, or with nothing left take the way's end.
+    fn goOn(b: *Backtrack, at: usize, k: ?usize) Allocator.Error!?Move {
+        const index = k orelse {
             if (b.end == null or at > b.end.?) {
                 b.end = at;
                 b.best = b.caps;
             }
-            return;
+            return null;
         };
+        const c = b.room.conts.items[index];
         switch (c.item) {
-            .seq => |items| {
-                if (items.len == 1) return b.step(items[0], at, c.next);
-                const rest: Cont = .{ .item = .{ .seq = items[1..] }, .next = c.next };
-                b.step(items[0], at, &rest);
+            .seq => |items| return try b.sequence(items, at, c.next),
+            .close => |g| {
+                if (g.index < b.caps.len) {
+                    try b.leave(.{ .group = .{ .index = g.index, .was = b.caps[g.index] } });
+                    b.caps[g.index] = .{ .start = g.start, .end = at };
+                }
+                return .{ .at = at, .k = c.next };
             },
-            .close => |cl| {
-                if (cl.index >= b.caps.len) return b.cont(at, c.next);
-                const old = b.caps[cl.index];
-                b.caps[cl.index] = .{ .start = cl.start, .end = at };
-                b.cont(at, c.next);
-                b.caps[cl.index] = old;
-            },
-            .rep => |r| {
+            .pass => |p| {
                 // a pass that took nothing may set its groups, but another
                 // after it would take nothing again
-                if (at == r.start and r.count >= r.min) return b.cont(at, c.next);
-                b.rep(r.node, r.min, r.max, r.count, at, c.next);
+                if (at == p.start and p.count >= p.of.min) return .{ .at = at, .k = c.next };
+                return try b.repeat(p.of, p.count, at, c.next);
             },
         }
+    }
+
+    /// The next way not tried, the last one left first; `null` when every
+    /// way was.
+    fn goBack(b: *Backtrack) ?Move {
+        const untried = &b.room.untried;
+        while (untried.items.len != 0) {
+            const last = &untried.items[untried.items.len - 1];
+            var move: Move = undefined;
+            var from: Place = undefined;
+            var done = true;
+            switch (last.*) {
+                .group => |g| {
+                    b.caps[g.index] = g.was;
+                    untried.items.len -= 1;
+                    continue;
+                },
+                .after => |kept| {
+                    from = kept;
+                    move = .{ .at = from.at, .k = from.k };
+                },
+                .fewer => |*f| {
+                    f.from.at -= 1;
+                    from = f.from;
+                    move = .{ .at = from.at, .k = from.k };
+                    done = from.at == f.least;
+                },
+                .branches => |*br| {
+                    from = br.from;
+                    move = .{ .node = br.rest[0], .at = from.at, .k = from.k };
+                    br.rest = br.rest[1..];
+                    done = br.rest.len == 0;
+                },
+            }
+            if (done) untried.items.len -= 1;
+            // what the ways after this place added is no longer referred to
+            b.room.conts.items.len = from.conts;
+            return move;
+        }
+        return null;
+    }
+
+    fn place(b: *const Backtrack, at: usize, k: ?usize) Place {
+        return .{ .at = at, .k = k, .conts = b.room.conts.items.len };
+    }
+
+    fn leave(b: *Backtrack, way: Untried) Allocator.Error!void {
+        try b.room.untried.append(b.room.gpa, way);
+    }
+
+    fn then(b: *Backtrack, item: Cont.Item, k: ?usize) Allocator.Error!usize {
+        try b.room.conts.append(b.room.gpa, .{ .item = item, .next = k });
+        return b.room.conts.items.len - 1;
     }
 };
 
@@ -418,6 +584,8 @@ pub const Vm = struct {
     cur: Threads,
     next: Threads,
     stack: []u32,
+    /// What a pattern with a back-reference keeps while it is searched for.
+    room: Backtrack.Room,
 
     const Threads = struct {
         pcs: []u32,
@@ -437,17 +605,18 @@ pub const Vm = struct {
         next_marks: [capacity]u64,
         stack: [capacity * 2 + 2]u32,
 
-        fn vm(s: *Scratch, n: usize) Vm {
+        fn vm(s: *Scratch, gpa: Allocator, n: usize) Vm {
             return .{
                 .cur = .{ .pcs = s.cur_pcs[0..n], .starts = s.cur_starts[0..n], .mark = s.cur_marks[0..n] },
                 .next = .{ .pcs = s.next_pcs[0..n], .starts = s.next_starts[0..n], .mark = s.next_marks[0..n] },
                 .stack = s.stack[0 .. n * 2 + 2],
+                .room = .{ .gpa = gpa },
             };
         }
     };
 
     pub fn init(gpa: Allocator, n: usize) Allocator.Error!Vm {
-        var vm: Vm = .{ .cur = undefined, .next = undefined, .stack = undefined };
+        var vm: Vm = .{ .cur = undefined, .next = undefined, .stack = undefined, .room = .{ .gpa = gpa } };
         vm.cur.pcs = try gpa.alloc(u32, n);
         errdefer gpa.free(vm.cur.pcs);
         vm.cur.starts = try gpa.alloc(usize, n);
@@ -473,6 +642,7 @@ pub const Vm = struct {
             gpa.free(t.mark);
         }
         gpa.free(vm.stack);
+        vm.room.deinit();
         vm.* = undefined;
     }
 
@@ -548,7 +718,7 @@ pub const Vm = struct {
         var at: usize = 0;
         while (true) : (at += 1) {
             // a new thread from here, unless a match already started earlier
-            if (best == null and (vm.nullable or (at < line.len and vm.first_bytes[line[at] >> 6] & (@as(u64, 1) << @as(u6, @truncate(line[at]))) != 0))) vm.add(&vm.cur, gen, prog, 0, at, line, at, not_bol);
+            if (best == null and mayStart(&vm.first_bytes, vm.nullable, line, at)) vm.add(&vm.cur, gen, prog, 0, at, line, at, not_bol);
             if (vm.cur.len == 0 and (best != null or at >= line.len)) break;
             gen += 1;
             vm.next.len = 0;
@@ -600,18 +770,28 @@ const RNode = union(enum) {
     word_end,
     concat: []const *const RNode,
     alt: []const *const RNode,
-    repeat: struct { node: *const RNode, min: u32, max: ?u32 },
+    repeat: Repeat,
     /// A group, numbered from one in the order it opens.
     group: struct { node: *const RNode, index: u32 },
     /// `\1` to `\9`: what that group took.
     backref: u32,
+
+    const Repeat = struct { node: *const RNode, min: u32, max: ?u32 };
 };
 
-const First = struct { bytes: [4]u64 = @splat(0), empty: bool = false };
+const First = struct {
+    bytes: [4]u64 = @splat(0),
+    empty: bool = false,
+
+    /// What rules no start out.
+    const any: First = .{ .bytes = @splat(std.math.maxInt(u64)), .empty = true };
+};
 
 // An impossible first byte cannot start a thread. This is only a pruning
-// hint over the same program, never another expression matcher.
-fn firstOf(n: *const RNode) First {
+// hint over the same program, never another expression matcher. Nodes below
+// `max_nesting` are not looked into.
+fn firstOf(n: *const RNode, depth: u32) First {
+    if (depth >= max_nesting) return .any;
     switch (n.*) {
         .byte => |c| {
             var f: First = .{};
@@ -626,18 +806,18 @@ fn firstOf(n: *const RNode) First {
             return f;
         },
         .any => return .{ .bytes = @splat(std.math.maxInt(u64)) },
-        .backref => return .{ .bytes = @splat(std.math.maxInt(u64)), .empty = true },
-        .group => |g| return firstOf(g.node),
+        .backref => return .any,
+        .group => |g| return firstOf(g.node, depth + 1),
         .repeat => |r| {
             if (r.max == 0) return .{ .empty = true };
-            var f = firstOf(r.node);
+            var f = firstOf(r.node, depth + 1);
             if (r.min == 0) f.empty = true;
             return f;
         },
         .concat, .alt => |children| {
             var f: First = .{ .empty = n.* == .concat };
             for (children) |child| {
-                const one = firstOf(child);
+                const one = firstOf(child, depth + 1);
                 for (&f.bytes, one.bytes) |*word, bits| word.* |= bits;
                 if (n.* == .concat) {
                     if (!one.empty) {
@@ -673,7 +853,9 @@ const RParser = struct {
         return out;
     }
 
-    fn openGroup(p: *RParser) u32 {
+    /// The number of a group opened inside `depth` others.
+    fn openGroup(p: *RParser, depth: u32) error{PatternTooComplex}!u32 {
+        if (depth + 1 >= max_nesting) return error.PatternTooComplex;
         p.groups += 1;
         return p.groups;
     }
@@ -894,7 +1076,7 @@ const RParser = struct {
             },
             '(' => if (!basic) {
                 p.at += 1;
-                const index = p.openGroup();
+                const index = try p.openGroup(depth);
                 const inner = try p.parseAlt(depth + 1);
                 if (p.peek(0) != ')') return error.InvalidPattern;
                 p.at += 1;
@@ -931,7 +1113,7 @@ const RParser = struct {
                 p.at += 2;
                 switch (e) {
                     '(' => if (basic) {
-                        const index = p.openGroup();
+                        const index = try p.openGroup(depth);
                         const inner = try p.parseAlt(depth + 1);
                         if (!(p.peek(0) == '\\' and p.peek(1) == ')')) return error.InvalidPattern;
                         p.at += 2;
@@ -1100,6 +1282,7 @@ const Compiler = struct {
     icase: bool,
     prog: std.ArrayList(Inst) = .empty,
     depth: u32 = 0,
+    visits: u32 = 0,
 
     fn push(c: *Compiler, i: Inst) Error!void {
         if (c.prog.items.len >= max_program) return error.PatternTooComplex;
@@ -1111,7 +1294,8 @@ const Compiler = struct {
     }
 
     fn emit(c: *Compiler, n: *const RNode) Error!void {
-        if (c.depth >= 256) return error.PatternTooComplex;
+        if (c.depth >= max_nesting or c.visits >= max_visits) return error.PatternTooComplex;
+        c.visits += 1;
         c.depth += 1;
         defer c.depth -= 1;
         switch (n.*) {
@@ -1312,6 +1496,8 @@ test "regex allocation failures release compile and search state" {
             var large = try Pattern.compile(gpa, "a{140}");
             defer large.deinit();
             try std.testing.expect(try large.search(gpa, &(@as([140]u8, @splat('a')))));
+            var groups: [Regex.max_groups]?Match = undefined;
+            try std.testing.expect((try p.regex.findGroups(gpa, "ababac", &groups)) != null);
         }
     }.exercise, .{});
 }
@@ -1408,10 +1594,61 @@ test "findGroups reports what each group took, null for one that took no part, a
     defer r.deinit();
     var groups: [Regex.max_groups]?Match = undefined;
     const line = "refs/virtual/12/heads/main";
-    const whole = (try r.findGroups(line, &groups)).?;
+    const whole = (try r.findGroups(testing.allocator, line, &groups)).?;
     try testing.expectEqualStrings("refs/virtual/12/heads/", line[whole.start..whole.end]);
     try testing.expectEqualStrings("12", line[groups[1].?.start..groups[1].?.end]);
     try testing.expectEqualStrings("heads", line[groups[2].?.start..groups[2].?.end]);
     try expect.equal(@as(?Match, null), groups[3]);
-    try expect.equal(@as(?Match, null), try r.findGroups("refs/heads/main", &groups));
+    try expect.equal(@as(?Match, null), try r.findGroups(testing.allocator, "refs/heads/main", &groups));
+}
+
+test "a pattern that nests past the limit, or repeats nothing without end, is refused" {
+    const gpa = testing.allocator;
+    const open: [65_000]u8 = @splat('(');
+    try expect.failure(error.PatternTooComplex, Regex.compile(gpa, &open, .{}));
+    var basic: [65_000]u8 = undefined;
+    for (&basic, 0..) |*c, i| c.* = if (i % 2 == 0) '\\' else '(';
+    try expect.failure(error.PatternTooComplex, Regex.compile(gpa, &basic, .{ .syntax = .basic }));
+    try expect.failure(error.PatternTooComplex, Regex.compile(gpa, "(){32767}{32767}{32767}", .{}));
+    // as deep as a program may nest is read, and what is stacked on a
+    // back-reference's group is
+    const nested = @as([255]u8, @splat('(')) ++ "a".* ++ @as([255]u8, @splat(')'));
+    var deep = try Regex.compile(gpa, &nested, .{});
+    defer deep.deinit();
+    try expect.equal(@as(?Match, .{ .start = 1, .end = 2 }), try deep.find(gpa, "xa", false));
+    const optional = "(a)".* ++ @as([2000]u8, @splat('?')) ++ "\\1".*;
+    var stacked = try Regex.compile(gpa, &optional, .{});
+    defer stacked.deinit();
+    try expect.equal(@as(?Match, .{ .start = 1, .end = 3 }), try stacked.find(gpa, "xaa", false));
+}
+
+test "groups and back-references are matched on a line of any length" {
+    const gpa = testing.allocator;
+    const long: [200_000]u8 = @splat('x');
+    var groups: [Regex.max_groups]?Match = undefined;
+
+    var line = try Regex.compile(gpa, "^((::[[:space:]]*)?[A-Za-z_].*)$", .{});
+    defer line.deinit();
+    const all: ?Match = .{ .start = 0, .end = long.len };
+    try expect.equal(all, try line.findGroups(gpa, &long, &groups));
+    try expect.equal(all, groups[1]);
+    try expect.equal(@as(?Match, null), groups[2]);
+
+    // a repeated group, which keeps its last pass
+    var pairs = try Regex.compile(gpa, "^(xx|y)*$", .{});
+    defer pairs.deinit();
+    try expect.equal(all, try pairs.findGroups(gpa, &long, &groups));
+    try expect.equal(@as(?Match, .{ .start = long.len - 2, .end = long.len }), groups[1]);
+
+    var again = try Regex.compile(gpa, "\\(foo\\).*\\1", .{ .syntax = .basic });
+    defer again.deinit();
+    try expect.equal(@as(?Match, null), try again.find(gpa, &long, false));
+    const between = "ab foo".* ++ @as([2000]u8, @splat('x')) ++ "foo c".*;
+    try expect.equal(@as(?Match, .{ .start = 3, .end = between.len - 2 }), try again.find(gpa, &between, false));
+    // one machine for line after line
+    var vm: Vm = try .init(gpa, again.program.len);
+    defer vm.deinit(gpa);
+    try expect.equal(@as(?Match, .{ .start = 3, .end = between.len - 2 }), try again.findWith(&vm, &between, false));
+    try expect.equal(@as(?Match, null), try again.findWith(&vm, &long, false));
+    try expect.equal(@as(?Match, .{ .start = 0, .end = 6 }), try again.findWith(&vm, "foofoo", false));
 }

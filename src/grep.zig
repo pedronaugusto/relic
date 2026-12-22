@@ -33,7 +33,9 @@ const hash = @import("hash/hash.zig");
 const object = @import("object/object.zig");
 const repo_mod = @import("repo/repo.zig");
 const index_mod = @import("index/index.zig");
+const sparse_index = @import("index/sparse_index.zig");
 const odb_mod = @import("odb/odb.zig");
+const LockedAllocator = @import("odb/locked_allocator.zig").LockedAllocator;
 const attributes = @import("patterns.zig").attributes;
 const ere = @import("text.zig").ere;
 const pathspec_mod = @import("patterns.zig").pathspec;
@@ -79,7 +81,8 @@ pub const Error = error{
     /// The tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
 } || pathspec_mod.Error || index_mod.ReadError || repo_mod.Error || attributes.Error || Io.Writer.Error ||
-    odb_mod.Error || object.TreeParseError || textconv_mod.Error || driver_mod.Error || submodule_mod.Error;
+    odb_mod.Error || object.TreeParseError || textconv_mod.Error || driver_mod.Error || submodule_mod.Error ||
+    sparse_index.ClearSkipFromPresentError;
 
 /// How patterns are read: `-G`, `-E`, `-F`, `-P`.
 pub const Syntax = enum { basic, extended, fixed, perl };
@@ -91,8 +94,9 @@ pub const Match = struct { start: usize, end: usize };
 /// match of one pattern — `index` counts the patterns in the order they
 /// are given — in `line`, which holds no newline; `not_bol` says the
 /// start of `line` is not the start of a line, as when a search resumes
-/// after a match. `-i` is the matcher's to apply. It is called from
-/// several tasks at once. A node its owner embeds, found again from the
+/// after a match. `-i` is the matcher's to apply, and so are the lines of a
+/// pattern that holds newlines, each a pattern of its own to git. It is
+/// called from several tasks at once. A node its owner embeds, found again from the
 /// node by `@fieldParentPtr`.
 pub const Matcher = struct {
     vtable: *const VTable,
@@ -108,7 +112,8 @@ pub const Matcher = struct {
 
 /// One word of a pattern expression, as git's command line has them.
 pub const Term = union(enum) {
-    /// `-e <pattern>`.
+    /// `-e <pattern>`: of several lines, a pattern to a line, side by
+    /// side, as git splits it.
     pattern: []const u8,
     /// `--and`, which binds tighter than the either-or of terms side by
     /// side.
@@ -155,7 +160,8 @@ pub const Show = enum {
 
 /// How a grep runs.
 pub const Options = struct {
-    /// `-e`: a line matches when any of these does.
+    /// `-e`: a line matches when any of these does, each line of one that
+    /// holds newlines a pattern of its own.
     patterns: []const []const u8 = &.{},
     /// The patterns with `--and`, `--or`, `--not` and parentheses, read
     /// instead of `patterns` when given.
@@ -205,6 +211,10 @@ pub const Options = struct {
     /// The colours the output is written in, `null` for none:
     /// `Colors.configured` gives git's.
     colors: ?*const Colors = null,
+    /// Names the working tree's files that are there and could not be read,
+    /// as git names them on standard error and goes on. `null` leaves them
+    /// to `Outcome.unread`'s count.
+    unread: ?*Unread = null,
     /// `--recurse-submodules`: each active submodule the pathspecs reach
     /// is searched too, in its gitlink's place, its files named from the
     /// top -- from its index and working tree, or, in a tree, at the
@@ -254,8 +264,51 @@ pub const Colors = struct {
 pub const Outcome = struct {
     /// Whether anything matched: git's exit status zero.
     matched: bool,
-    /// Files searched.
+    /// Files searched: a tracked file that is gone from the working tree,
+    /// or whose path holds something else, is none of them.
     files: usize,
+    /// The working tree's files that are there and could not be read, so
+    /// that nothing is known of what is in them. `Options.unread` names
+    /// them.
+    unread: usize = 0,
+};
+
+/// Reading a file of the working tree failed.
+pub const ReadError = fs.StatError || fs.ReadSizedError;
+
+/// The working tree's files a grep could not read. The caller owns this
+/// report and hands it in through `Options.unread`.
+pub const Unread = struct {
+    pub const Error = ReadError;
+
+    gpa: Allocator,
+    /// Names and errors in the order the files are searched. The names are
+    /// the report's own, and remain valid after `grep` returns.
+    failures: std.ArrayList(Failure) = .empty,
+
+    pub const Failure = struct {
+        /// The file, as a match in it would be printed after.
+        name: []u8,
+        err: ReadError,
+    };
+
+    /// An empty report allocated from `gpa`.
+    pub fn init(gpa: Allocator) Unread {
+        return .{ .gpa = gpa };
+    }
+
+    /// Release the names and the list.
+    pub fn deinit(r: *Unread) void {
+        for (r.failures.items) |failure| r.gpa.free(failure.name);
+        r.failures.deinit(r.gpa);
+        r.* = undefined;
+    }
+
+    fn record(r: *Unread, name: []const u8, err: ReadError) Allocator.Error!void {
+        const owned = try r.gpa.dupe(u8, name);
+        errdefer r.gpa.free(owned);
+        try r.failures.append(r.gpa, .{ .name = owned, .err = err });
+    }
 };
 
 //=========================================================================
@@ -275,7 +328,7 @@ const Expr = union(enum) {
     @"or": [2]*const Expr,
 };
 
-const MatchError = error{ PatternTooComplex, PerlMatchFailed };
+const MatchError = error{PerlMatchFailed} || ere.Regex.FindError;
 const SearchError = Io.Writer.Error || MatchError;
 
 const Searcher = struct {
@@ -377,15 +430,25 @@ const ExprParser = struct {
     }
 };
 
+/// git's `do_append_grep_pat`: a pattern given as several lines is a
+/// pattern to each. A `Matcher` numbers the patterns as they are given, so
+/// under `-P` one stays whole.
+fn appendPattern(a: Allocator, texts: *std.ArrayList([]const u8), text: []const u8, syntax: Syntax) Allocator.Error!void {
+    if (syntax == .perl) return texts.append(a, text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try texts.append(a, line);
+}
+
 /// The expression and its patterns' texts, in order.
-fn parseExpression(a: Allocator, options: Options) Error!struct { expr: *const Expr, texts: []const []const u8 } {
+fn parseExpression(a: Allocator, options: Options, syntax: Syntax) Error!struct { expr: *const Expr, texts: []const []const u8 } {
     var texts: std.ArrayList([]const u8) = .empty;
     const given = options.expression orelse {
         if (options.patterns.len == 0) return error.NoPattern;
+        for (options.patterns) |text| try appendPattern(a, &texts, text, syntax);
         // right-nested, as git's grammar nests them
         var expr = try a.create(Expr);
-        expr.* = .{ .atom = options.patterns.len - 1 };
-        var i = options.patterns.len - 1;
+        var i = texts.items.len - 1;
+        expr.* = .{ .atom = i };
         while (i > 0) {
             i -= 1;
             const left = try a.create(Expr);
@@ -394,14 +457,15 @@ fn parseExpression(a: Allocator, options: Options) Error!struct { expr: *const E
             both.* = .{ .@"or" = .{ left, expr } };
             expr = both;
         }
-        return .{ .expr = expr, .texts = options.patterns };
+        return .{ .expr = expr, .texts = texts.items };
     };
     var terms: std.ArrayList(Term) = .empty;
     for (given) |t| switch (t) {
         .@"or" => {},
         .pattern => |text| {
-            try texts.append(a, text);
-            try terms.append(a, t);
+            const before = texts.items.len;
+            try appendPattern(a, &texts, text, syntax);
+            for (texts.items[before..]) |line| try terms.append(a, .{ .pattern = line });
         },
         else => try terms.append(a, t),
     };
@@ -413,7 +477,7 @@ fn parseExpression(a: Allocator, options: Options) Error!struct { expr: *const E
 }
 
 fn compile(a: Allocator, gpa: Allocator, options: Options, syntax: Syntax, column: bool) Error!Searcher {
-    const parsed = try parseExpression(a, options);
+    const parsed = try parseExpression(a, options, syntax);
     if (syntax == .perl and options.perl == null) return error.UnsupportedPerlRegex;
     var pats: std.ArrayList(Pat) = .empty;
     errdefer for (pats.items) |*p| switch (p.kind) {
@@ -1033,6 +1097,7 @@ const Collector = struct {
     fn index(c: *const Collector, at: At, cached: bool) Error!void {
         var idx = try c.repo(at).openIndex(c.io);
         defer idx.deinit();
+        if (!cached) try c.unskipPresent(c.repo(at), &idx);
         var modules: ?gitmodules_mod.Gitmodules = null;
         defer if (modules) |*m| m.deinit();
         const entries = idx.items();
@@ -1041,6 +1106,13 @@ const Collector = struct {
             const e = entries[i];
             if (!cached and e.skip_worktree) continue;
             const full = try std.mem.concat(c.a, u8, &.{ at.prefix, e.path });
+            if (e.isSparseDirectory()) {
+                // git's `grep_cache`: the files are the ones in its tree.
+                if (c.spec.couldMatchUnder(full[0 .. full.len - 1])) {
+                    try c.tree(at, .{ .oid = e.oid, .base = e.path[0 .. e.path.len - 1], .name_prefix = "", .root = e.oid });
+                }
+                continue;
+            }
             if ((e.mode == .file or e.mode == .exec) and c.spec.matches(full)) {
                 const path = try c.a.dupe(u8, e.path);
                 if (cached or e.assume_valid) {
@@ -1054,6 +1126,18 @@ const Collector = struct {
                 while (i + 1 < entries.len and std.mem.eql(u8, entries[i + 1].path, e.path)) i += 1;
             }
         }
+    }
+
+    /// git's `clear_skip_worktree_from_present_files`, which it runs over
+    /// each index it reads: in a sparse checkout, a file the patterns leave
+    /// out and the working tree has anyway is a file like any other, the
+    /// index made full where a directory it holds whole is there.
+    fn unskipPresent(c: *const Collector, r: *Repository, idx: *index_mod.Index) Error!void {
+        const config = r.configuration();
+        if (!try config.getBool("core.sparsecheckout", false)) return;
+        if (try config.getBool("sparse.expectfilesoutsideofpatterns", false)) return;
+        const wt = r.workDirectory() orelse return;
+        _ = try sparse_index.clearSkipFromPresent(r.allocator(), c.io, wt, idx, r.objectDatabase());
     }
 
     fn tree(c: *const Collector, at: At, t: TreeAt) Error!void {
@@ -1082,7 +1166,7 @@ const Collector = struct {
                 },
                 // git's `tree_entry_interesting` takes a gitlink only where
                 // a pathspec matches it, not one that names a path in it.
-                .gitlink => if (c.recurse and c.spec.matches(full)) {
+                .gitlink => if (c.recurse and c.spec.matchesEntry(full, true)) {
                     var modules = try submodule_mod.gitmodulesOfTree(c.gpa, c.io, r, t.root);
                     defer modules.deinit();
                     try c.submodule(at, &modules, .{ .path = path, .full = full }, .{ .commit = entry.oid, .name_prefix = t.name_prefix });
@@ -1263,20 +1347,24 @@ fn patternSyntax(repo: *Repository, options: Options) config_mod.ValueError!Synt
 }
 
 /// One batch of files read for the tasks: as many as fit the byte budget,
-/// each with its bytes (`null` for a file that could not be read) and
+/// each with its bytes (`null` for a file that has none to search) and
 /// whether it is binary.
 const Batch = struct {
-    /// Where a batch starts, and what converts its files.
-    const Place = struct { start: usize, textconv: ?*const textconv_mod.Textconv };
+    /// Where a batch starts, what converts its files, and who is told of
+    /// the ones that cannot be read.
+    const Place = struct { start: usize, textconv: ?*const textconv_mod.Textconv, unread: ?*Unread };
 
     contents: std.ArrayList(?[]const u8) = .empty,
     binaries: std.ArrayList(bool) = .empty,
     /// The bytes read, each the allocator's of the object database of the
     /// repository it came from.
     owned: std.ArrayList(struct { bytes: []u8, owner: u16 }) = .empty,
+    /// How many of its files could not be read.
+    unread: usize = 0,
 
     /// Read the files from `start` on until the budget is spent, at least
-    /// one; returns where the batch ends.
+    /// one; returns where the batch ends. `a` holds what is made of them,
+    /// for as long as the batch.
     fn load(batch: *Batch, a: Allocator, gpa: Allocator, io: Io, repos: *const Repos, items: []const Item, at: Place) Error!usize {
         const start = at.start;
         var end = start;
@@ -1284,20 +1372,26 @@ const Batch = struct {
         while (end < items.len and (end == start or bytes < batch_bytes)) : (end += 1) {
             const item = items[end];
             const repo = repos.list.items[item.owner];
+            try batch.owned.ensureUnusedCapacity(gpa, 1);
             const content: ?[]u8 = switch (item.source) {
                 .blob => |oid| blk: {
                     const found = try repo.objectDatabase().read(io, oid);
                     break :blk found.bytes;
                 },
-                // A file that cannot be read is passed over, as git's `grep_file`
-                // passes it; a cancel is returned.
-                .file => fs.readFileAlloc(repo.objectDatabase().allocator(), io, repo.workDirectory().?, item.path, 1 << 31) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
-                    else => null,
+                // A file that cannot be read is told of and passed over, as
+                // git's `grep_source_load_file` does; a cancel or a want of
+                // memory is the grep's own.
+                .file => readTracked(repo, io, item.path) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    else => |e| blk: {
+                        batch.unread += 1;
+                        if (at.unread) |report| try report.record(item.name, e);
+                        break :blk null;
+                    },
                 },
             };
             if (content) |c| {
-                try batch.owned.append(gpa, .{ .bytes = c, .owner = item.owner });
+                batch.owned.appendAssumeCapacity(.{ .bytes = c, .owner = item.owner });
                 bytes += c.len;
             }
             var searched: ?[]const u8 = content;
@@ -1324,6 +1418,20 @@ const Batch = struct {
         return end;
     }
 
+    /// The bytes of the tracked file at `path` in the working tree, the
+    /// object database's allocator's; `null` where there are none to search,
+    /// as git has it: the path is gone, or holds anything but a file, a
+    /// symbolic link among them.
+    fn readTracked(repo: *Repository, io: Io, path: []const u8) ReadError!?[]u8 {
+        const wt = repo.workDirectory().?;
+        const found = (try fs.statAt(io, wt, path)) orelse return null;
+        if (found.kind != .file) return null;
+        return fs.readFileSized(repo.objectDatabase().allocator(), io, wt, path, .{ .size = found.size, .max_bytes = 1 << 31 }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return null,
+            else => |e| return e,
+        };
+    }
+
     fn deinit(batch: *Batch, gpa: Allocator, repos: *const Repos) void {
         for (batch.owned.items) |b| repos.list.items[b.owner].objectDatabase().allocator().free(b.bytes);
         batch.owned.deinit(gpa);
@@ -1331,20 +1439,12 @@ const Batch = struct {
     }
 };
 
-/// `git grep`: write to `w` what git writes, and say whether anything
-/// matched.
-pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: Options) Self.Error!Outcome {
-    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_instance.deinit();
-    const a = arena_instance.allocator();
-    const config = repo.configuration();
-
-    const column = options.column orelse (try config.getBool("grep.column", false));
-    var searcher = try compile(a, gpa, options, try patternSyntax(repo, options), column);
-    defer searcher.deinit();
-    const fmt: Format = .{
+/// How the matches are printed, `line_number` and `column` as the options
+/// or the configuration have them.
+fn formatOf(options: Options, line_number: bool, column: bool) Format {
+    return .{
         .show = options.show,
-        .line_number = options.line_number orelse (try config.getBool("grep.linenumber", false)),
+        .line_number = line_number,
         .column = column,
         .only_matching = options.only_matching,
         .pathname = options.with_filename,
@@ -1357,6 +1457,20 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
         .binary = options.binary,
         .colors = options.colors,
     };
+}
+
+/// `git grep`: write to `w` what git writes, and say whether anything
+/// matched.
+pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: Options) Self.Error!Outcome {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const a = arena_instance.allocator();
+    const config = repo.configuration();
+
+    const column = options.column orelse (try config.getBool("grep.column", false));
+    var searcher = try compile(a, gpa, options, try patternSyntax(repo, options), column);
+    defer searcher.deinit();
+    const fmt = formatOf(options, options.line_number orelse (try config.getBool("grep.linenumber", false)), column);
 
     var spec = try pathspec_mod.parse(gpa, options.pathspecs);
     defer spec.deinit();
@@ -1384,29 +1498,39 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
     for (rules.values()) |rule| func_program = @max(func_program, rule.programLen());
 
     const workers = @max(1, @min(taskCount(options.threads), items.items.len));
+    // a search for a back-reference allocates on the task it is made by
+    var locked: LockedAllocator = .{ .child = .init(gpa), .io = io };
+    const scratch_gpa = locked.allocator();
     const scratch = try a.alloc(Scratch, workers);
     var made: usize = 0;
-    defer for (scratch[0..made]) |*sc| sc.deinit(gpa);
+    defer for (scratch[0..made]) |*sc| sc.deinit(scratch_gpa);
     for (scratch) |*sc| {
-        sc.* = try Scratch.init(gpa, &searcher, func_program);
+        sc.* = try Scratch.init(scratch_gpa, &searcher, func_program);
         made += 1;
     }
     const buffers = try a.alloc([]u8, workers);
     for (buffers) |*b| b.* = try a.alloc(u8, task_output_bytes);
 
-    var matched = false;
+    // What a batch holds beside its files' bytes goes with the batch.
+    var batch_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer batch_arena.deinit();
+    const ba = batch_arena.allocator();
+    var outcome: Outcome = .{ .matched = false, .files = 0 };
     var first_mark = fmt.before != 0 or fmt.after != 0 or fmt.funcbody;
     var start: usize = 0;
     while (start < items.items.len) {
+        defer _ = batch_arena.reset(.{ .retain_with_limit = batch_bytes });
         var batch: Batch = .{};
         defer batch.deinit(gpa, &repos);
-        const end = try batch.load(a, gpa, io, &repos, items.items, .{ .start = start, .textconv = options.textconv });
+        const end = try batch.load(ba, gpa, io, &repos, items.items, .{ .start = start, .textconv = options.textconv, .unread = options.unread });
         const n = end - start;
-        const outputs = try a.alloc(?[]const u8, n);
+        outcome.files += batch.owned.items.len;
+        outcome.unread += batch.unread;
+        const outputs = try ba.alloc(?[]const u8, n);
         @memset(outputs, null);
-        const hits = try a.alloc(bool, n);
+        const hits = try ba.alloc(bool, n);
         @memset(hits, false);
-        const used = try a.alloc(usize, workers);
+        const used = try ba.alloc(usize, workers);
         @memset(used, 0);
         var work: Work = .{
             .searcher = &searcher,
@@ -1425,14 +1549,15 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
         for (0..n) |i| {
             const content = work.contents[i] orelse continue;
             var out: []const u8 = undefined;
-            var redo: Io.Writer.Allocating = .init(a);
+            var redo: Io.Writer.Allocating = .init(gpa);
+            defer redo.deinit();
             if (work.outputs[i]) |o| {
                 out = o;
             } else {
                 work.hits[i] = try searchFile(&searcher, &scratch[0], &fmt, &work.items[i], content, work.binaries[i], &redo.writer);
                 out = redo.written();
             }
-            if (work.hits[i]) matched = true;
+            if (work.hits[i]) outcome.matched = true;
             if (out.len == 0) continue;
             var mark_buf: [mark_max]u8 = undefined;
             const mark = fmt.mark(&mark_buf);
@@ -1442,10 +1567,10 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
             first_mark = false;
             if (fmt.show != .quiet) try w.writeAll(out);
         }
-        if (matched and fmt.show == .quiet) break;
+        if (outcome.matched and fmt.show == .quiet) break;
         start = end;
     }
-    return .{ .matched = matched, .files = items.items.len };
+    return outcome;
 }
 
 test "the leftmost match decides a word match as git's retry does" {

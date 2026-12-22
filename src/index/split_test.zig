@@ -95,7 +95,6 @@ fn apply(theirs: *testgit.Repo, ours: *testgit.Repo, op: Op) !void {
     for (op.remove) |path| {
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        if (locked.index.cache_tree) |*tree| tree.invalidate(path);
         _ = locked.index.remove(path);
         try locked.commit(io);
     }

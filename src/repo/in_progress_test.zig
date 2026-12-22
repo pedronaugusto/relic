@@ -100,6 +100,30 @@ test "what is in progress is what git status says: merge, rebase, interactive re
         try agrees(gpa, io, &r, read);
     }
     {
+        // A rebase stopped at a merge it makes again is both.
+        var r = try conflicting(gpa, io);
+        defer r.deinit();
+        try r.exec(io, &.{ "branch", "onto" });
+        var merged = try r.capture(io, &.{ "merge", "-q", "side" });
+        merged.deinit(gpa);
+        try r.writeFile(io, "f", "both\n");
+        try r.exec(io, &.{ "commit", "-q", "-am", "merge" });
+        try r.exec(io, &.{ "checkout", "-q", "onto" });
+        try r.writeFile(io, "g", "g\n");
+        try r.exec(io, &.{ "add", "g" });
+        try r.exec(io, &.{ "commit", "-q", "-m", "g" });
+        try r.exec(io, &.{ "checkout", "-q", "main" });
+        var stopped = try r.capture(io, &.{ "rebase", "-r", "onto" });
+        stopped.deinit(gpa);
+        const read = try readOf(gpa, io, &r);
+        var status = try r.capture(io, &.{"status"});
+        defer status.deinit(gpa);
+        try std.testing.expect(std.mem.find(u8, status.stdout, "You have unmerged paths") != null);
+        try std.testing.expect(std.mem.find(u8, status.stdout, "interactive rebase in progress") != null);
+        try std.testing.expect(read.merge and read.rebase_merge and read.interactive);
+        try std.testing.expect(!read.rebase and !read.am and !read.cherry_pick and !read.revert);
+    }
+    {
         var r = try conflicting(gpa, io);
         defer r.deinit();
         const read = try readOf(gpa, io, &r);

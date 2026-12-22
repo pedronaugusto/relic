@@ -98,11 +98,10 @@ pub const Painter = struct {
             .incomplete => {},
             .context => {
                 try p.show(w);
-                // The line as git has it: its sign (none for a blank line
-                // under `suppress_blank_empty`), its text, its newline.
-                var buf: [1]u8 = .{line.sign};
-                const sign: []const u8 = if (line.sign != 0) &buf else "";
-                const whole = try std.mem.concat(p.gpa, u8, &.{ sign, line.text, if (ended) "" else "\n" });
+                // The line as git has it: its sign, which a word diff keeps
+                // on a blank line under `suppress_blank_empty` too, its
+                // text, its newline.
+                const whole = try std.mem.concat(p.gpa, u8, &.{ " ", line.text, if (ended) "" else "\n" });
                 defer p.gpa.free(whole);
                 if (p.style == .porcelain) {
                     try writeLine(w, p.colors, whole);
@@ -164,9 +163,11 @@ const Words = struct {
         var spans: std.ArrayList(ere.Match) = .empty;
         var list: std.ArrayList(u8) = .empty;
         try spans.append(a, .{ .start = 0, .end = 0 });
+        // one matcher for every word, let go with the words
+        var vm: ?ere.Vm = if (regex) |re| try ere.Vm.init(a, re.program.len) else null;
         var at: usize = 0;
         while (at < text.len) {
-            const word = (try nextWord(text, regex, at)) orelse break;
+            const word = (try nextWord(text, if (regex) |re| .{ .re = re, .vm = &vm.? } else null, at)) orelse break;
             try spans.append(a, word);
             try list.appendSlice(a, text[word.start..word.end]);
             try list.append(a, '\n');
@@ -186,14 +187,16 @@ const Words = struct {
     }
 };
 
+/// A word regex and the scratch it is matched with.
+const Matcher = struct { re: *const ere.Regex, vm: *ere.Vm };
+
 /// git's `find_word_boundaries`: the next word at or after `begin`, `null`
 /// when there is none.
-fn nextWord(text: []const u8, regex: ?*const ere.Regex, from: usize) Self.Error!?ere.Match {
+fn nextWord(text: []const u8, matcher: ?Matcher, from: usize) Self.Error!?ere.Match {
     var begin = from;
-    if (regex) |re| {
+    if (matcher) |m| {
         while (begin < text.len) {
-            var groups: [ere.Regex.max_groups]?ere.Match = undefined;
-            const found = (try re.findGroups(text[begin..], &groups)) orelse return null;
+            const found = (try m.re.findWith(m.vm, text[begin..], false)) orelse return null;
             const start = begin + found.start;
             var end = begin + found.end;
             if (std.mem.findScalar(u8, text[start..end], '\n')) |nl| end = start + nl;

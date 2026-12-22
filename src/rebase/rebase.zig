@@ -54,6 +54,7 @@ const trailer = @import("../object/trailer.zig");
 const abbrev = @import("../odb/abbrev.zig");
 const todo = @import("../commit/todo.zig");
 const worktree = @import("../checkout/checkout.zig");
+const index_mod = @import("../index/index.zig");
 const merging = @import("../commit/merging.zig");
 const stash = @import("../commit/stash.zig");
 const sequencer = @import("../commit/sequencer.zig");
@@ -73,6 +74,7 @@ const fork_point = @import("../rev_walk/fork_point.zig");
 const am = @import("../patch/am.zig");
 const format_patch = @import("../patch/format.zig");
 const sorting = @import("../sorting.zig");
+const fs = @import("../fs/fs.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -285,9 +287,12 @@ pub const Options = struct {
     rerere_autoupdate: ?bool = null,
     /// The permission to run `exec` lines, and the filters' programs.
     programs: ?program.Programs = null,
+    /// Where what an `exec` line prints goes as it runs.
+    exec_output: ExecOutput = .inherit,
     /// Where messages a person would edit go.
     messages: ?*Messages = null,
-    /// Where a refusal writes the path that caused it.
+    /// Where a refusal writes the path that caused it, or the ref an
+    /// `update-ref` line could not move.
     blocked: ?*three_way.Blocked = null,
     /// The text the reflog lines begin with, before ` (start)`, ` (pick)`
     /// and the rest: git's `GIT_REFLOG_ACTION`, which `git pull` sets.
@@ -300,6 +305,15 @@ pub const Options = struct {
     /// it finishes, is aborted, or fails to begin. `Outcome.autostash` and
     /// `Outcome.restored`.
     autostash: ?bool = null,
+};
+
+/// Where what an `exec` line prints goes.
+pub const ExecOutput = enum {
+    /// This process's standard error, both streams, so that it never mixes
+    /// with what the caller itself prints: as a hook's.
+    inherit,
+    /// Nowhere.
+    ignore,
 };
 
 /// Which of git's two ways a rebase replays the commits.
@@ -440,6 +454,9 @@ const Run = struct {
     reschedule_failed_exec: bool,
     /// What is left to do, the current instruction first.
     items: std.ArrayList(todo.Item) = .empty,
+    /// `git-rebase-todo` as it was last written, in memory used again for
+    /// each instruction.
+    sheet: std.Io.Writer.Allocating,
     done_nr: usize = 0,
     /// `current-fixups`: the fixups and squashes in the chain so far.
     fixups: std.ArrayList(u8) = .empty,
@@ -451,6 +468,10 @@ const Run = struct {
     /// The autostash this run made, and what became of one at its end.
     autostash: ?Oid = null,
     restored: ?stash.Restored = null,
+    /// Whether the working tree has moved to `onto`, and `HEAD` after it:
+    /// from then on a failure leaves the rebase in progress, as only its
+    /// state says what to go back to.
+    moved: bool = false,
 
     /// `name` in the backend's directory.
     fn statePath(r: *const Run, comptime name: []const u8) []const u8 {
@@ -476,9 +497,7 @@ const Run = struct {
     }
 
     fn appendState(r: *Run, comptime name: []const u8, bytes: []const u8) Error!void {
-        const old = (try r.readState(name)) orelse "";
-        const joined = try std.mem.concat(r.arena, u8, &.{ old, bytes });
-        try r.state(name, joined);
+        try state_file.append(r.io, r.repo.gitDirectory(), r.statePath(name), bytes);
     }
 
     fn hex(r: *Run, oid: Oid) Error![]const u8 {
@@ -500,6 +519,11 @@ const Run = struct {
             if (err == error.Canceled) r.io.recancel();
             return oid.hex(buf);
         };
+    }
+
+    /// How the index and the working tree are moved from commit to commit.
+    fn moving(r: *const Run) three_way.Options {
+        return .{ .filters = r.options.filters, .programs = r.options.programs, .blocked = r.options.blocked };
     }
 
     fn head(r: *Run) Error!head_mod.Head {
@@ -528,6 +552,7 @@ fn newRun(gpa: Allocator, io: Io, arena_state: *std.heap.ArenaAllocator, repo: *
     return .{
         .gpa = gpa,
         .arena = arena_state.allocator(),
+        .sheet = .init(arena_state.allocator()),
         .arena_state = arena_state,
         .io = io,
         .repo = repo,
@@ -585,7 +610,6 @@ fn finishOutcome(r: *Run, result: Outcome.Result, stopped: ?Stop, at: ?Oid) Outc
 const Node = struct {
     oid: Oid,
     parents: []const Oid,
-    time: i64,
     tree: Oid,
 };
 
@@ -603,83 +627,61 @@ const Walker = struct {
         if (found.type != .commit) return error.NotACommit;
         var commit = try object.Commit.parse(w.gpa, w.repo.objectFormat(), found.bytes);
         defer commit.deinit();
-        const node: Node = .{
+        try w.keep(.{
             .oid = oid,
-            .parents = try w.arena.dupe(Oid, commit.parents),
-            .time = commit.committer.when_secs,
+            .parents = rev_walk.parentsOf(w.repo.objectDatabase(), oid, commit.parents),
             .tree = commit.tree,
-        };
-        try w.nodes.put(w.arena, oid.bytes, node);
-        return node;
+        });
+        return w.nodes.get(oid.bytes).?;
+    }
+
+    /// Keep what a walk has read, its parents copied.
+    fn keep(w: *Walker, node: Node) Allocator.Error!void {
+        var kept = node;
+        kept.parents = try w.arena.dupe(Oid, node.parents);
+        try w.nodes.put(w.arena, node.oid.bytes, kept);
     }
 };
 
 /// The commits on each side of `left...right`: reachable from one and not
-/// from the other, in the order git's date-ordered walk meets them.
+/// from the other, in the order git's date-ordered walk meets them. The
+/// merge bases are hidden, as git hides them, so no date decides which side
+/// a commit is on.
 fn symmetricDifference(w: *Walker, left: Oid, right: Oid) Error!struct { left: []Oid, right: []Oid } {
-    const Flags = packed struct { left: bool = false, right: bool = false, stale: bool = false };
-    var flags: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, Flags) = .empty;
-    const Queued = struct { oid: Oid, time: i64, order: u64 };
-    const byDate = struct {
-        fn cmp(_: void, a: Queued, b: Queued) std.math.Order {
-            if (a.time != b.time) return std.math.order(b.time, a.time);
-            return std.math.order(a.order, b.order);
-        }
-    }.cmp;
-    var queue: std.PriorityQueue(Queued, void, byDate) = .empty;
-    defer queue.deinit(w.gpa);
-    var order: u64 = 0;
-    try flags.put(w.arena, left.bytes, .{ .left = true });
-    try queue.push(w.gpa, .{ .oid = left, .time = (try w.load(left)).time, .order = order });
-    order += 1;
-    const right_flags = flags.get(right.bytes) orelse Flags{};
-    try flags.put(w.arena, right.bytes, .{ .left = right_flags.left, .right = true });
-    try queue.push(w.gpa, .{ .oid = right, .time = (try w.load(right)).time, .order = order });
-    order += 1;
+    const db = w.repo.objectDatabase();
+    const bases = try rev_walk.mergeBases(w.gpa, w.io, db, .{ .a = left, .b = right }, .{});
+    defer w.gpa.free(bases);
+    var walk: rev_walk.Walk = .init(w.gpa, db);
+    defer walk.deinit();
+    try walk.push(left);
+    try walk.push(right);
+    for (bases) |base| try walk.hide(base);
+    var found: std.ArrayList(Oid) = .empty;
+    while (try walk.next(w.io)) |commit| {
+        try w.keep(.{ .oid = commit.oid, .parents = commit.parents, .tree = commit.tree });
+        try found.append(w.arena, commit.oid);
+    }
+    const sides = try splitReached(w, found.items, right);
+    return .{ .left = sides.rest, .right = sides.reached };
+}
 
-    var lefts: std.ArrayList(Oid) = .empty;
-    var rights: std.ArrayList(Oid) = .empty;
-    var seen: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
-    while (true) {
-        // Stop once only commits behind a common ancestor are left.
-        var live = false;
-        for (queue.items) |item| {
-            if (!(flags.get(item.oid.bytes) orelse Flags{}).stale) live = true;
-        }
-        if (!live) break;
-        const item = queue.pop().?;
-        if ((try seen.getOrPut(w.arena, item.oid.bytes)).found_existing) continue;
-        var f = flags.get(item.oid.bytes) orelse Flags{};
-        if (f.left and f.right) f.stale = true;
-        if (!f.stale) {
-            if (f.left) try lefts.append(w.arena, item.oid) else if (f.right) try rights.append(w.arena, item.oid);
-        }
-        const node = try w.load(item.oid);
-        for (node.parents) |parent| {
-            const gop = try flags.getOrPut(w.arena, parent.bytes);
-            if (!gop.found_existing) gop.value_ptr.* = .{};
-            const before = gop.value_ptr.*;
-            gop.value_ptr.left = before.left or f.left;
-            gop.value_ptr.right = before.right or f.right;
-            gop.value_ptr.stale = before.stale or f.stale;
-            if (seen.contains(parent.bytes)) continue;
-            try queue.push(w.gpa, .{ .oid = parent, .time = (try w.load(parent)).time, .order = order });
-            order += 1;
-        }
+/// The commits of `commits` that `from` reaches through them alone, itself
+/// among them, and the others, each in the order given.
+fn splitReached(w: *Walker, commits: []const Oid, from: Oid) Error!struct { reached: []Oid, rest: []Oid } {
+    var given: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
+    for (commits) |oid| try given.put(w.arena, oid.bytes, {});
+    var met: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
+    var stack: std.ArrayList(Oid) = .empty;
+    try stack.append(w.arena, from);
+    while (stack.pop()) |oid| {
+        if (!given.contains(oid.bytes)) continue;
+        if ((try met.getOrPut(w.arena, oid.bytes)).found_existing) continue;
+        try stack.appendSlice(w.arena, (try w.load(oid)).parents);
     }
-    // A commit met on one side before the other side reached it is not on
-    // that side after all.
-    var final_left: std.ArrayList(Oid) = .empty;
-    for (lefts.items) |oid| {
-        const f = flags.get(oid.bytes).?;
-        if (!f.right and !f.stale) try final_left.append(w.arena, oid);
-    }
-    var final_right: std.ArrayList(Oid) = .empty;
-    for (rights.items) |oid| {
-        const f = flags.get(oid.bytes).?;
-        if (!f.left and !f.stale) try final_right.append(w.arena, oid);
-    }
-    return .{ .left = final_left.items, .right = final_right.items };
+    var reached: std.ArrayList(Oid) = .empty;
+    var rest: std.ArrayList(Oid) = .empty;
+    for (commits) |oid| try (if (met.contains(oid.bytes)) &reached else &rest).append(w.arena, oid);
+    return .{ .reached = reached.items, .rest = rest.items };
 }
 
 /// git's topological sort in graph order, then reversed: parents before
@@ -729,7 +731,7 @@ fn originallyEmpty(w: *Walker, oid: Oid) Error!bool {
 fn makeScript(r: *Run, upstream: Oid, orig_head: Oid) Error![]todo.Item {
     var w: Walker = .{ .gpa = r.gpa, .arena = r.arena, .io = r.io, .repo = r.repo };
     var sides = try symmetricDifference(&w, upstream, orig_head);
-    if (r.restrict) |fork| sides.right = try leavingFrom(r, &w, sides.right, fork);
+    if (r.restrict) |fork| sides.right = try leavingFrom(&w, sides.right, fork);
     const same = try upstreamHas(r, &w, sides.left, sides.right);
     const ordered = try graphOrderOldestFirst(&w, sides.right);
     if (r.merges != .off) return scriptWithMerges(r, &w, .{ .ordered = ordered, .same = &same, .upstream = upstream, .orig_head = orig_head, .cousins = r.merges == .rebase_cousins });
@@ -749,20 +751,8 @@ fn makeScript(r: *Run, upstream: Oid, orig_head: Oid) Error![]todo.Item {
 /// The commits of `right` that `fork` does not reach: git's
 /// `^<restrict_revision>`. What `fork` reaches of them is reached through
 /// them alone, since none of them is the upstream's.
-fn leavingFrom(r: *Run, w: *Walker, right: []Oid, fork: Oid) Error![]Oid {
-    var on_side: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
-    for (right) |oid| try on_side.put(r.arena, oid.bytes, {});
-    var reached: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
-    var stack: std.ArrayList(Oid) = .empty;
-    try stack.append(r.arena, fork);
-    while (stack.pop()) |oid| {
-        if (!on_side.contains(oid.bytes)) continue;
-        if ((try reached.getOrPut(r.arena, oid.bytes)).found_existing) continue;
-        try stack.appendSlice(r.arena, (try w.load(oid)).parents);
-    }
-    var kept: std.ArrayList(Oid) = .empty;
-    for (right) |oid| if (!reached.contains(oid.bytes)) try kept.append(r.arena, oid);
-    return kept.items;
+fn leavingFrom(w: *Walker, right: []const Oid, fork: Oid) Error![]Oid {
+    return (try splitReached(w, right, fork)).rest;
 }
 
 /// git's `get_fork_point` of `upstream_name` and the branch, when the fork
@@ -787,18 +777,23 @@ fn upstreamHas(r: *Run, w: *Walker, left: []const Oid, right: []const Oid) Error
     defer attrs.deinit();
     defer attrs.leave();
     const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
-    var ids: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty;
+    var ids: patch_id.Ids = .init(r.arena, drivers);
     for (left) |oid| {
-        if ((try w.load(oid)).parents.len > 1) continue;
-        const id = (try patch_id.ofCommit(r.gpa, r.io, r.repo.objectDatabase(), oid, drivers)) orelse continue;
-        try ids.put(r.arena, id.bytes, {});
+        if (try changeOf(w, oid)) |change| try ids.add(r.gpa, r.io, r.repo.objectDatabase(), change);
     }
     for (right) |oid| {
-        if ((try w.load(oid)).parents.len > 1) continue;
-        const id = (try patch_id.ofCommit(r.gpa, r.io, r.repo.objectDatabase(), oid, drivers)) orelse continue;
-        if (ids.contains(id.bytes)) try same.put(r.arena, oid.bytes, {});
+        const change = (try changeOf(w, oid)) orelse continue;
+        if (try ids.has(r.gpa, r.io, r.repo.objectDatabase(), change)) try same.put(r.arena, oid.bytes, {});
     }
     return same;
+}
+
+/// The trees a commit goes between, or `null` for a merge, which has no
+/// patch id.
+fn changeOf(w: *Walker, oid: Oid) Error!?diff.TreeInputs {
+    const node = try w.load(oid);
+    if (node.parents.len > 1) return null;
+    return .{ .old = if (node.parents.len == 1) (try w.load(node.parents[0])).tree else null, .new = node.tree };
 }
 
 /// The line git's sheet gives a commit: `rebase.instructionFormat`'s
@@ -1212,35 +1207,65 @@ fn resolveTip(r: *Run) Error!Tip {
     };
 }
 
-/// Whether the index and the working tree are exactly `HEAD`'s, untracked
-/// files aside: `require_clean_work_tree`.
-fn requireClean(r: *Run) Error!void {
-    return requireCleanWorkTree(r.gpa, r.io, r.repo, r.options.blocked);
-}
+/// What the check for a clean working tree is told.
+pub const CleanOptions = struct {
+    /// Where a refusal writes the path that caused it.
+    blocked: ?*three_way.Blocked = null,
+    /// The filter drivers a changed file is read through and the permission
+    /// to run their programs, as `Options.filters` and `Options.programs`:
+    /// without them a filtered file whose stat changed counts as changed.
+    filters: ?*const filter.Drivers = null,
+    programs: ?program.Programs = null,
+
+    /// The ones a rebase was given.
+    pub fn of(options: Options) CleanOptions {
+        return .{ .blocked = options.blocked, .filters = options.filters, .programs = options.programs };
+    }
+};
 
 /// git's `require_clean_work_tree` as a rebase asks it, and `git pull`
 /// before it fetches: nothing staged against `HEAD` and nothing changed
-/// in the working tree, untracked files aside. `error.DirtyWorktree`
-/// otherwise, the first such path in `blocked`.
-pub fn requireCleanWorkTree(gpa: Allocator, io: Io, repo: *Repository, blocked: ?*three_way.Blocked) Self.Error!void {
+/// in the working tree, untracked files and what a submodule's checkout
+/// holds aside. `error.DirtyWorktree` otherwise, the first such path in
+/// `blocked`.
+pub fn requireClean(gpa: Allocator, io: Io, repo: *Repository, options: CleanOptions) Self.Error!void {
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const wt = repo.workDirectory() orelse return error.BareRepository;
-    var rules = try repo.worktreeRules();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
-    const head_tree = try repo.headTree(io);
-    var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
-        .rules = rules,
-        .head_tree = head_tree,
-        .untracked = .no,
-    });
+    var status = try changesIn(gpa, io, repo, &index, options);
     defer status.deinit();
-    if (!status.isClean()) {
-        if (blocked) |b| b.set(status.entries[0].path);
+    for (status.entries) |entry| {
+        if (!entry.conflicted and entry.staged == .unmodified and !isUnstaged(entry)) continue;
+        if (options.blocked) |b| b.set(entry.path);
         return error.DirtyWorktree;
     }
+}
+
+/// The changes in `index` against `HEAD`, and in the working tree against
+/// `index`: the one status every check a rebase makes is read from.
+fn changesIn(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index, options: CleanOptions) Error!worktree.Status {
+    const wt = repo.workDirectory() orelse return error.BareRepository;
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    var rules = try repo.worktreeRules();
+    rules.attrs = &attrs;
+    rules.filters = options.filters;
+    return worktree.status(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{
+        .rules = rules,
+        .head_tree = try repo.headTree(io),
+        .untracked = .no,
+        .programs = options.programs,
+    });
+}
+
+/// Whether the working tree has a change at `entry` that is not staged. A
+/// submodule's checkout at another commit, or with changes of its own, is
+/// none: git's `ignore_submodules`.
+fn isUnstaged(entry: worktree.StatusEntry) bool {
+    if (entry.submodule != null) return false;
+    return switch (entry.unstaged) {
+        .unmodified, .untracked, .ignored => false,
+        else => true,
+    };
 }
 
 /// The sheet a rebase of the current branch onto `upstream` would work
@@ -1260,7 +1285,7 @@ pub fn plan(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: O
         noop[0] = .{ .command = .noop };
         items = noop;
     }
-    if (r.update_refs) items = try addUpdateRefCommands(&r, items, false);
+    if (r.update_refs) items = try addUpdateRefCommands(&r, items, .{ .rebased = tip.head_name, .write = false });
     if (r.autosquash) items = try rearrangeSquash(&r, items);
     items = try addExecCommands(&r, items, options.exec);
     const onto = options.onto orelse upstream;
@@ -1291,7 +1316,9 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 }
 
 /// Rebase the current branch, or `options.branch`, onto `upstream` (or
-/// `options.onto`).
+/// `options.onto`). An error before `HEAD` moves leaves everything as it
+/// was and no rebase in progress; one after it leaves the rebase in
+/// progress (`inProgress`), for `proceed`, `skip` or `abort`, as git's does.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostic);
     const arena_state = try gpa.create(std.heap.ArenaAllocator);
@@ -1316,18 +1343,8 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: 
     if (options.autostash orelse configured_autostash) {
         r.autostash = try stash.createAutostash(io, repo, autostashPlace(&r), .{ .who = options.who, .filters = options.filters, .programs = options.programs });
     }
-    if (r.backend == .apply) return startApply(&r, upstream, tip, onto, onto_name) catch |err| {
-        _ = try restoreAutostash(&r, true);
-        try removeState(&r);
-        return err;
-    };
-    const begun = begin(&r, upstream, tip, onto, onto_name) catch |err| {
-        // git's `cleanup_autostash`: a rebase that does not begin gives the
-        // work back, and leaves no state.
-        _ = try restoreAutostash(&r, true);
-        try removeState(&r);
-        return err;
-    };
+    if (r.backend == .apply) return startApply(&r, upstream, tip, onto, onto_name) catch |err| return failedStart(&r, err);
+    const begun = begin(&r, upstream, tip, onto, onto_name) catch |err| return failedStart(&r, err);
     if (begun == .missing_commits) return finishOutcome(&r, .stopped, .missing_commits, null);
     if (begun == .up_to_date) {
         // `finish_rebase`, with nothing to finish.
@@ -1338,6 +1355,16 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: 
         return finishOutcome(&r, .up_to_date, null, null);
     }
     return runLoop(&r);
+}
+
+/// git's `cleanup_autostash`: a rebase that does not begin gives the work
+/// back, and leaves no state. One whose working tree has moved has
+/// begun, and keeps both.
+fn failedStart(r: *Run, err: Error) Error {
+    if (r.moved) return err;
+    _ = try restoreAutostash(r, true);
+    try removeState(r);
+    return err;
 }
 
 /// Where a rebase keeps its autostash: its backend's directory.
@@ -1366,7 +1393,7 @@ fn prepare(r: *Run, upstream: Oid, tip: Tip, onto: Oid) Error!bool {
     const io = r.io;
     const repo = r.repo;
     const options = r.options;
-    try requireClean(r);
+    try requireClean(gpa, io, repo, .of(options));
     r.restrict = try findForkPoint(r, tip.orig_head);
 
     // Already on top of `onto`, with a straight line from it: nothing to do.
@@ -1376,7 +1403,7 @@ fn prepare(r: *Run, upstream: Oid, tip: Tip, onto: Oid) Error!bool {
         break :blk if (bases.len == 1) bases[0] else null;
     };
     const preemptive = !options.interactive and options.todo == null and options.exec.len == 0 and
-        !r.autosquash and !options.force;
+        !r.autosquash and r.allow_ff;
     if (preemptive and branch_base != null and branch_base.?.eql(onto)) up_to_date: {
         if (r.restrict) |fork| if (!fork.eql(onto)) break :up_to_date;
         const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = upstream, .b = tip.orig_head }, .{});
@@ -1424,7 +1451,7 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
         noop[0] = .{ .command = .noop };
         items = noop;
     }
-    if (r.update_refs) items = try addUpdateRefCommands(r, items, true);
+    if (r.update_refs) items = try addUpdateRefCommands(r, items, .{ .rebased = tip.head_name, .write = true });
     if (r.autosquash) items = try rearrangeSquash(r, items);
     items = try addExecCommands(r, items, options.exec);
     if (countCommands(items) == 0) return error.NothingToDo;
@@ -1451,7 +1478,7 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
     };
     try r.items.appendSlice(r.arena, list.items.items);
     // The refs to move follow the sheet as it was left.
-    try filterUpdateRefs(r);
+    try filterUpdateRefs(r, tip.head_name);
     // A sheet that runs a program is refused before anything moves, not
     // halfway through it.
     if (options.programs == null) {
@@ -1465,7 +1492,7 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
     var base = onto;
     if (r.allow_ff) base = try skipUnnecessaryPicks(r, base);
     try saveTodo(r, 0);
-    try r.state("end", try r.arena.print("{d}\n", .{r.done_nr + countCommands(r.items.items)}));
+    try writeEnd(r);
 
     // Detach at `onto`.
     try checkoutOnto(r, base, tip.orig_head, onto_name);
@@ -1639,8 +1666,9 @@ fn checkoutOnto(r: *Run, base: Oid, orig_head: Oid, onto_name: []const u8) Error
     defer locked_index.deinit(r.io);
     const index = &locked_index.index;
     const from_tree = if (h.oid) |oid| try r.repo.commitTree(r.io, oid) else try r.repo.objectDatabase().write(r.io, .tree, "");
-    var outcome = try three_way.fastForward(r.gpa, r.io, r.repo, .{ .index = index, .old = from_tree, .new = try r.repo.commitTree(r.io, base) }, .{ .blocked = r.options.blocked });
+    var outcome = try three_way.fastForward(r.gpa, r.io, r.repo, .{ .index = index, .old = from_tree, .new = try r.repo.commitTree(r.io, base) }, r.moving());
     outcome.deinit();
+    r.moved = true;
     try locked_index.commit(r.io);
     try r.repo.refStore().root().write(r.repo.allocator(), r.io, .orig_head, orig_head);
     const log = try r.reflogMessage("start", try r.arena.print("checkout {s}", .{onto_name}));
@@ -1658,7 +1686,7 @@ fn checkoutTip(r: *Run, tip: Tip, name: []const u8) Error!void {
     defer locked_index.deinit(r.io);
     const index = &locked_index.index;
     const from_tree = try r.repo.commitTree(r.io, h.oid orelse return error.UnbornBranch);
-    var outcome = try three_way.fastForward(r.gpa, r.io, r.repo, .{ .index = index, .old = from_tree, .new = try r.repo.commitTree(r.io, tip.orig_head) }, .{ .blocked = r.options.blocked });
+    var outcome = try three_way.fastForward(r.gpa, r.io, r.repo, .{ .index = index, .old = from_tree, .new = try r.repo.commitTree(r.io, tip.orig_head) }, r.moving());
     outcome.deinit();
     try locked_index.commit(r.io);
     const log = try r.arena.print("{s}: checkout {s}", .{ r.action(), name });
@@ -1694,14 +1722,40 @@ fn removeState(r: *Run) Error!void {
 /// goes to `git-rebase-todo`, and the current one to `done`. With
 /// `reschedule` the current one stays on the sheet.
 fn saveTodo(r: *Run, current: usize) Error!void {
-    const bytes = try todo.toBytes(r.arena, r.items.items[current..], .{}, todo.full_names);
-    try r.state("git-rebase-todo", bytes);
+    r.sheet.clearRetainingCapacity();
+    todo.format(&r.sheet.writer, r.items.items[current..], .{}, todo.full_names) catch return error.OutOfMemory;
+    try r.state("git-rebase-todo", r.sheet.written());
+}
+
+/// `end`: how many instructions there are, done and left.
+fn writeEnd(r: *Run) Error!void {
+    try r.state("end", try r.arena.print("{d}\n", .{r.done_nr + countCommands(r.items.items)}));
+}
+
+/// The instructions of `text`, a sheet as it is kept, put after `items`.
+fn takeSheet(r: *Run, text: []const u8) Error!void {
+    var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io };
+    const list = try todo.parse(r.arena, text, &context, .{ .comment = r.comment, .rebase = true, .fixup_first_ok = true });
+    try r.items.appendSlice(r.arena, list.items.items);
+}
+
+/// `reread_todo_if_changed`: the sheet as whatever the current instruction
+/// ran left it, taken in place of the one in memory where the two differ.
+fn rereadTodo(r: *Run) Error!void {
+    const path = r.statePath("git-rebase-todo");
+    const text = (try state_file.read(r.gpa, r.io, r.repo.gitDirectory(), path)) orelse return error.MalformedState;
+    defer r.gpa.free(text);
+    if (std.mem.eql(u8, text, r.sheet.written())) return;
+    const current = r.items.items[0];
+    r.items.clearRetainingCapacity();
+    try takeSheet(r, text);
+    try writeEnd(r);
+    try r.items.insert(r.arena, 0, current);
 }
 
 fn advance(r: *Run) Error!void {
     const item = r.items.items[0];
-    const rest = try todo.toBytes(r.arena, r.items.items[1..], .{}, todo.full_names);
-    try r.state("git-rebase-todo", rest);
+    try saveTodo(r, 1);
     const line = try todo.toBytes(r.arena, &.{item}, .{}, todo.full_names);
     try r.appendState("done", line);
 }
@@ -1755,6 +1809,13 @@ fn runLoop(r: *Run) Error!Outcome {
             },
             .update_ref => doUpdateRef(r, item.arg) catch |err| return reschedule(r, item, err),
             .noop, .drop, .comment, .revert => {},
+        }
+        // Those that run a program or an editor of the person's, which may
+        // have left another sheet.
+        switch (item.command) {
+            .exec, .reword, .fixup, .squash => try rereadTodo(r),
+            .merge => if (item.edit_message) try rereadTodo(r),
+            else => {},
         }
         _ = r.items.orderedRemove(0);
     }
@@ -1877,20 +1938,26 @@ fn intendToAmend(r: *Run) Error!void {
 }
 
 /// The commit's diff against its first parent, as `git diff-tree -p`
-/// prints it, in `patch`.
+/// prints it, in `patch`: which files are binary, and what the hunks are
+/// headed by, are the attributes' to say.
 fn writePatch(r: *Run, commit_oid: Oid) Error!void {
     const found = try r.repo.objectDatabase().read(r.io, commit_oid);
     defer r.repo.objectDatabase().allocator().free(found.bytes);
     var commit = try object.Commit.parse(r.gpa, r.repo.objectFormat(), found.bytes);
     defer commit.deinit();
+    const parents = rev_walk.parentsOf(r.repo.objectDatabase(), commit_oid, commit.parents);
     // `log_tree_commit` shows a merge commit no diff at all, so its patch
     // is empty.
-    if (commit.parents.len > 1) return r.state("patch", "");
-    const parent_tree: ?Oid = if (commit.parents.len != 0) try r.repo.commitTree(r.io, commit.parents[0]) else null;
-    var changes = try diff.tree(r.gpa, r.io, r.repo.objectDatabase(), .{ .old = parent_tree, .new = commit.tree }, .{ .renames = .{} });
+    if (parents.len > 1) return r.state("patch", "");
+    const parent_tree: ?Oid = if (parents.len != 0) try r.repo.commitTree(r.io, parents[0]) else null;
+    var attrs = try r.repo.loadAttrs(r.io);
+    defer attrs.deinit();
+    defer attrs.leave();
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
+    var changes = try diff.tree(r.gpa, r.io, r.repo.objectDatabase(), .{ .old = parent_tree, .new = commit.tree }, .{ .renames = .{ .drivers = drivers } });
     defer changes.deinit();
     var out: std.Io.Writer.Allocating = .init(r.arena);
-    diff.unified(r.gpa, r.io, &out.writer, .{ .db = r.repo.objectDatabase(), .changes = changes.items }, .{ .abbrev = r.abbrev_len }) catch |err| switch (err) {
+    diff.unified(r.gpa, r.io, &out.writer, .{ .db = r.repo.objectDatabase(), .changes = changes.items, .drivers = drivers }, .{ .abbrev = r.abbrev_len }) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
@@ -1967,8 +2034,9 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
 
     const source = try readSource(r, item.commit.?);
     const commit = source.commit;
-    if (commit.parents.len > 1) return error.MergeCommit;
-    const parent: ?Oid = if (commit.parents.len == 1) commit.parents[0] else null;
+    const own_parents = rev_walk.parentsOf(repo.objectDatabase(), source.oid, commit.parents);
+    if (own_parents.len > 1) return error.MergeCommit;
+    const parent: ?Oid = if (own_parents.len == 1) own_parents[0] else null;
     const subject = message.subjectLine(commit.message);
     const short_name = try r.short(source.oid);
     const label = try arena.print("{s} ({s})", .{ short_name, subject });
@@ -1977,7 +2045,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
     // The commit sits on `HEAD` already: reuse it.
     if (r.allow_ff and !is_fixup and parent != null and parent.?.eql(head_oid)) {
         try writeAuthorScript(r, commit.author);
-        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = commit.tree }, .{ .blocked = r.options.blocked });
+        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = commit.tree }, r.moving());
         outcome.deinit();
         try locked_index.commit(io);
         try head_mod.advance(io, repo, head, source.oid, .{ .who = r.options.who, .message = "rebase: fast-forward" });
@@ -2022,7 +2090,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
     // A rebase takes care of the commit itself, so a conflict leaves no
     // `CHERRY_PICK_HEAD`, as git's leaves none. rerere runs on the stop.
     if (!outcome.isClean()) {
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
         return .conflict;
     }
     if (command == .pick or command == .reword or command == .edit) {
@@ -2190,8 +2258,9 @@ fn noteConflicts(r: *Run, conflicts: []const three_way.Conflict) Error!void {
     r.conflicts = copied;
 }
 
+/// The parents `oid` has here: none at a shallow repository's boundary.
 fn parentsOf(r: *Run, oid: Oid) Error![]const Oid {
-    return (try readSource(r, oid)).commit.parents;
+    return rev_walk.parentsOf(r.repo.objectDatabase(), oid, (try readSource(r, oid)).commit.parents);
 }
 
 /// The headers an amend carries over: all but the signatures, which would
@@ -2251,10 +2320,18 @@ fn reword(r: *Run, reflog_action: []const u8) Error!void {
     const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, r.io, r.repo, .{ .runner = r.options.hooks, .verify = true });
     var e = try commit_hooks.env(r.arena, current.commit.author);
     e.editor = true;
+    if (commit_hooks.runner) |runner| _ = try runner.preCommit(r.io, e);
+    // The index as `pre-commit` leaves it, which holds what it staged.
+    const tree = tree: {
+        var locked_index = try commit_hooks_mod.stagedIndex(r.io, r.repo, r.options.blocked);
+        defer locked_index.deinit(r.io);
+        const written = try worktree.writeTree(r.gpa, r.io, &locked_index.index, r.repo.objectDatabase());
+        try locked_index.commit(r.io);
+        break :tree written;
+    };
     var proposed = message.fromSubject(current.commit.message);
     const file = try commit_hooks.path(r.arena, "COMMIT_EDITMSG");
     if (commit_hooks.runner) |runner| {
-        _ = try runner.preCommit(r.io, e);
         try state_file.write(r.io, r.repo.gitDirectory(), "COMMIT_EDITMSG", proposed);
         _ = try runner.prepareCommitMsg(r.io, e, file, .{ .source = .commit, .commit = "HEAD" });
         proposed = (try state_file.read(r.arena, r.io, r.repo.gitDirectory(), "COMMIT_EDITMSG")) orelse "";
@@ -2267,11 +2344,12 @@ fn reword(r: *Run, reflog_action: []const u8) Error!void {
         text = try message.cleanup(r.arena, back, try editedCleanup(r), r.comment);
     }
     const made = try r.repo.writeCommit(r.io, .{
-        .tree = current.commit.tree,
-        .parents = current.commit.parents,
+        .tree = tree,
+        .parents = try parentsOf(r, head.oid.?),
         .author = current.commit.author,
         .committer = r.options.who,
         .message = text,
+        .extra = try extraHeadersOf(r, head.oid.?),
         .signing = r.options.signing,
     }, .{ .diagnostic = r.options.diagnostic });
     const log = try r.arena.print("{s}: {s}", .{ reflog_action, firstLine(text) });
@@ -2468,7 +2546,14 @@ fn doExec(r: *Run, command_line: []const u8) Error!?Outcome {
         .shell = true,
         .cwd = .{ .dir = .of(wt) },
         .unset = &.{"GIT_CHERRY_PICK_HELP"},
-        .stderr = .inherit,
+        .stdout = switch (r.options.exec_output) {
+            .inherit => .to_stderr,
+            .ignore => .ignore,
+        },
+        .stderr = switch (r.options.exec_output) {
+            .inherit => .inherit,
+            .ignore => .ignore,
+        },
     }, .{});
     defer outcome.deinit(r.gpa);
     var status: u32 = switch (outcome.term) {
@@ -2476,7 +2561,7 @@ fn doExec(r: *Run, command_line: []const u8) Error!?Outcome {
         else => 1,
     };
     const dirty = blk: {
-        requireClean(r) catch |err| switch (err) {
+        requireClean(r.gpa, r.io, r.repo, .of(r.options)) catch |err| switch (err) {
             error.DirtyWorktree => break :blk true,
             else => |e| return e,
         };
@@ -2531,7 +2616,7 @@ fn doReset(r: *Run, arg: []const u8) Error!void {
     var locked_index = try r.repo.lockIndex(r.io);
     defer locked_index.deinit(r.io);
     const index = &locked_index.index;
-    try reset.toTree(r.gpa, r.io, r.repo, .{ .index = index, .tree = try r.repo.commitTree(r.io, target), .mode = .merge, .blocked = r.options.blocked });
+    try reset.toTree(r.gpa, r.io, r.repo, .{ .index = index, .tree = try r.repo.commitTree(r.io, target), .mode = .merge, .blocked = r.options.blocked, .filters = r.options.filters, .programs = r.options.programs });
     try locked_index.commit(r.io);
     var h = try r.head();
     defer h.deinit(r.gpa);
@@ -2600,17 +2685,30 @@ fn freshUpdateRef(r: *Run, ref: []const u8) Error!UpdateRef {
     return .{ .ref = try r.arena.dupe(u8, ref), .before = before, .after = zero };
 }
 
+/// What `addUpdateRefCommands` is told.
+const UpdateRefLines = struct {
+    /// The branch being rebased, which the rebase moves itself.
+    rebased: ?[]const u8,
+    /// Whether the refs are recorded in `update-refs`, as git records them.
+    write: bool,
+};
+
 /// `--update-refs`: after each instruction that names a commit, an
 /// `update-ref` for every other local branch that points at it -- in the
 /// order git's decorations list them, the last name first -- or a comment
-/// in its place when another worktree has that branch checked out. With
-/// `write`, the refs are recorded in `update-refs` as git records them.
-fn addUpdateRefCommands(r: *Run, items: []todo.Item, write: bool) Error![]todo.Item {
+/// in its place when a worktree has that branch checked out or rebases it.
+fn addUpdateRefCommands(r: *Run, items: []todo.Item, options: UpdateRefLines) Error![]todo.Item {
     var listing = try r.repo.refStore().list(r.gpa, r.io, "refs/heads/");
     defer listing.deinit();
     var head = try r.head();
     defer head.deinit(r.gpa);
     var busy = try head_mod.checkedOutBranches(r.arena, r.io, r.repo);
+    // A plan has no state that says which branch is rebased here.
+    if (options.rebased) |name| if (!busy.contains(name)) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const here = try fs.realPath(r.io, r.repo.workDirectory() orelse r.repo.gitDirectory(), &buf);
+        try busy.put(r.arena, name, try r.arena.dupe(u8, here));
+    };
 
     var out: std.ArrayList(todo.Item) = .empty;
     var records: std.ArrayList(UpdateRef) = .empty;
@@ -2645,7 +2743,7 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, write: bool) Error![]todo.I
             } else try records.append(r.arena, try freshUpdateRef(r, name));
         }
     }
-    if (write) {
+    if (options.write) {
         try sorting.stable(UpdateRef, r.gpa, records.items, {}, lessThanRef);
         try writeUpdateRefs(r, records.items);
     }
@@ -2654,8 +2752,9 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, write: bool) Error![]todo.I
 
 /// `todo_list_filter_update_refs`: after the sheet is edited, forget the
 /// refs whose `update-ref` line was taken out and have not moved, and
-/// record the ones whose line was put in.
-fn filterUpdateRefs(r: *Run) Error!void {
+/// record the ones whose line was put in. A line for `rebased`, the branch
+/// the rebase moves itself, records nothing.
+fn filterUpdateRefs(r: *Run, rebased: ?[]const u8) Error!void {
     const text = (try r.readState("update-refs")) orelse "";
     var records = try parseUpdateRefs(r, text);
     var updated = false;
@@ -2671,6 +2770,7 @@ fn filterUpdateRefs(r: *Run) Error!void {
     }
     for (r.items.items) |item| {
         if (item.command != .update_ref) continue;
+        if (rebased) |name| if (std.mem.eql(u8, name, item.arg)) continue;
         for (records.items) |rec| {
             if (std.mem.eql(u8, rec.ref, item.arg)) break;
         } else {
@@ -2758,7 +2858,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
     for (bases, 0..) |base, i| reversed[bases.len - 1 - i] = base;
     const style = r.options.conflict_style orelse try merge.configuredStyle(repo.configuration());
     const ref_name = try r.arena.print("refs/rewritten/{s}", .{name});
-    var outcome = try three_way.applyCommits(gpa, io, repo, .{ .index = index, .ours = head_oid, .theirs = merge_head, .bases = reversed }, .{
+    var outcome = three_way.applyCommits(gpa, io, repo, .{ .index = index, .ours = head_oid, .theirs = merge_head, .bases = reversed }, .{
         .blob = .{
             .conflict_style = style,
             .labels = .{ .ours = "HEAD", .theirs = if (try lookupRewritten(r, name)) ref_name else name },
@@ -2768,7 +2868,12 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         .filters = r.options.filters,
         .programs = r.options.programs,
         .blocked = r.options.blocked,
-    });
+    }) catch |err| {
+        // As git's, a merge that never began leaves its heads and no
+        // message.
+        try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
+        return err;
+    };
     defer outcome.deinit();
     try locked_index.commit(io);
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
@@ -2776,7 +2881,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);
         for (copied) |*c| c.path = try r.arena.dupe(u8, c.path);
         r.conflicts = copied;
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = r.arena, .autoupdate = r.options.rerere_autoupdate });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = r.arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
         if (item.commit) |original| try errorWithPatch(r, original, false) else if (r.have_message and !(try r.hasState("message"))) try r.state("message", r.msg.items);
         _ = r.items.orderedRemove(0);
         return finishOutcome(r, .stopped, .conflict, item.commit);
@@ -2809,13 +2914,13 @@ fn reuseMerge(r: *Run, h: head_mod.Head, original: Oid, merge_heads: []const Oid
     // `doMerge` refused an unborn branch already.
     const head_oid = h.oid.?;
     const source = try readSource(r, original);
-    const parents = source.commit.parents;
+    const parents = rev_walk.parentsOf(repo.objectDatabase(), original, source.commit.parents);
     if (!r.allow_ff or parents.len != 1 + merge_heads.len or !parents[0].eql(head_oid) or !sameOids(parents[1..], merge_heads)) return false;
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
     const head_tree = try repo.commitTree(io, head_oid);
-    var outcome = try three_way.fastForward(r.gpa, io, repo, .{ .index = index, .old = head_tree, .new = source.commit.tree }, .{ .blocked = r.options.blocked });
+    var outcome = try three_way.fastForward(r.gpa, io, repo, .{ .index = index, .old = head_tree, .new = source.commit.tree }, r.moving());
     outcome.deinit();
     try locked_index.commit(io);
     try head_mod.advance(io, repo, h, original, .{ .who = r.options.who, .message = "rebase: fast-forward" });
@@ -2899,13 +3004,56 @@ fn lookupRewritten(r: *Run, name: []const u8) (Allocator.Error || Io.Cancelable)
 //=========================================================================
 
 /// `move_to_original_branch`: the branch moved to `head_oid`, `HEAD`
-/// naming it again, with git's `(finish)` lines.
+/// naming it again, with git's `(finish)` lines. What a finish that failed
+/// further on did already stays done.
 fn returnToBranch(r: *Run, tip: Tip, onto: Oid, head_oid: Oid) Error!void {
     const branch = tip.head_name orelse return;
     const branch_log = try r.reflogMessage("finish", try r.arena.print("{s} onto {s}", .{ branch, try r.hex(onto) }));
-    try head_mod.moveBranch(r.io, r.repo, branch, .{ .expected = .{ .matches = tip.orig_head }, .new = head_oid }, .{ .who = r.options.who, .message = branch_log });
+    if (!try moveRef(r, .{ .ref = branch, .before = tip.orig_head, .after = head_oid }, branch_log)) {
+        var h = try r.head();
+        defer h.deinit(r.gpa);
+        if (namesBranch(h, branch)) return;
+    }
     const head_log = try r.reflogMessage("finish", try r.arena.print("returning to {s}", .{branch}));
     try head_mod.attach(r.io, r.repo, branch, head_oid, .{ .who = r.options.who, .message = head_log });
+}
+
+/// Move a ref from where the rebase found it to where it goes, refused
+/// when it is at neither. Whether it moved: one that is there already, from
+/// a finish that failed further on, is left.
+fn moveRef(r: *Run, move: UpdateRef, log: []const u8) Error!bool {
+    if (!move.before.eql(move.after)) {
+        if (try r.repo.refStore().resolve(r.gpa, r.io, move.ref)) |found| {
+            defer r.gpa.free(found.name);
+            if (found.oid.eql(move.after)) return false;
+        }
+    }
+    try head_mod.moveBranch(r.io, r.repo, move.ref, .{
+        .expected = if (move.before.isZero()) .must_not_exist else .{ .matches = move.before },
+        .new = move.after,
+    }, .{ .who = r.options.who, .message = log });
+    return true;
+}
+
+/// `do_update_refs`: the refs the `update-ref` lines asked for, moved.
+/// Every one is tried, as git tries them; the first that would not move is
+/// the error, and its name in `blocked`.
+fn moveUpdateRefs(r: *Run) Error!void {
+    const text = (try r.readState("update-refs")) orelse return;
+    const records = try parseUpdateRefs(r, text);
+    var failed: ?Error = null;
+    for (records.items) |rec| {
+        if (rec.after.isZero()) continue;
+        if (moveRef(r, rec, "rewritten during rebase")) |_| {} else |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {
+                if (failed != null) continue;
+                failed = err;
+                if (r.options.blocked) |b| b.set(rec.ref);
+            },
+        }
+    }
+    if (failed) |err| return err;
 }
 
 /// `<old> <new>` lines: a rewritten list.
@@ -2924,15 +3072,33 @@ fn parseRewritten(r: *Run, text: []const u8) Error![]Rewritten {
 
 /// The end of the sheet: the branch moves to where `HEAD` is, `HEAD` names
 /// it again, the refs `update-ref` lines asked for move, and the state goes.
+/// One that fails leaves the state and the autostash, so that `proceed`
+/// does what is left of it once the cause is dealt with, and `abort` puts
+/// the rebased branch back; a ref already moved stays, as git's does.
 fn finish(r: *Run) Error!Outcome {
-    const io = r.io;
-    const repo = r.repo;
     const tip = try readBasicState(r);
     const onto = try ontoOf(r);
     try returnToBranch(r, tip, onto, try r.headOid());
     try flushRewritten(r);
     var rewritten: []Rewritten = &.{};
     if (try r.readState("rewritten-list")) |text| rewritten = try parseRewritten(r, text);
+    if (!try r.hasState("rewritten-told")) {
+        try tellRewritten(r, rewritten);
+        try r.state("rewritten-told", "");
+    }
+    try moveUpdateRefs(r);
+    // The autostash comes back once `post-rewrite` has run, as git's does.
+    r.restored = try restoreAutostash(r, true);
+    try removeState(r);
+    var out = finishOutcome(r, .done, null, null);
+    out.rewritten = rewritten;
+    return out;
+}
+
+/// The notes and the `post-rewrite` hook told what the rebase rewrote.
+fn tellRewritten(r: *Run, rewritten: []const Rewritten) Error!void {
+    const io = r.io;
+    const repo = r.repo;
     // `git notes copy --for-rewrite=rebase` with `rewritten-list`, whose
     // failure git does not mind; then `post-rewrite`, told on its standard
     // input what that list says, once the branch has moved.
@@ -2950,19 +3116,6 @@ fn finish(r: *Run) Error!Outcome {
             if (list.len != 0) _ = try runner.run(io, "post-rewrite", .{ .args = &.{"rebase"}, .input = list });
         }
     }
-    if (try r.readState("update-refs")) |text| {
-        const records = try parseUpdateRefs(r, text);
-        for (records.items) |rec| {
-            if (rec.after.isZero()) continue;
-            try head_mod.moveBranch(io, repo, rec.ref, .{ .expected = .{ .matches = rec.before }, .new = rec.after }, .{ .who = r.options.who, .message = "rewritten during rebase" });
-        }
-    }
-    // The autostash comes back once `post-rewrite` has run, as git's does.
-    r.restored = try restoreAutostash(r, true);
-    try removeState(r);
-    var out = finishOutcome(r, .done, null, null);
-    out.rewritten = rewritten;
-    return out;
 }
 
 //=========================================================================
@@ -3009,6 +3162,9 @@ fn startApply(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8
         try finishApplyState(r);
         return finishOutcome(r, .up_to_date, null, null);
     }
+    // The branch and the autostash are on record before `HEAD` leaves the
+    // branch, whatever stops the rebase after it.
+    try writeApplyState(r, tip, onto);
     try checkoutOnto(r, onto, tip.orig_head, r.options.onto_name orelse onto_name);
     const branch_base = blk: {
         const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = onto, .b = tip.orig_head }, .{});
@@ -3043,10 +3199,7 @@ fn startApply(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8
     series.writeMbox(&mbox.writer) catch return error.OutOfMemory;
     var applied = try am.start(gpa, io, repo, &.{mbox.written()}, try amOptions(r));
     defer applied.deinit();
-    if (applied.stopped) |stop| {
-        try writeApplyState(r, tip, onto);
-        return stoppedApply(r, stop);
-    }
+    if (applied.stopped) |stop| return stoppedApply(r, stop);
     return finishApply(r, tip, onto);
 }
 
@@ -3057,13 +3210,15 @@ fn amOptions(r: *Run) Error!am.Options {
         .rebasing = true,
         .mboxrd = true,
         .reflog_action = try r.arena.print("{s} (pick)", .{r.action()}),
+        .filters = r.options.filters,
+        .programs = r.options.programs,
         .hooks = r.options.hooks,
         .signing = r.options.signing,
         .signoff = r.options.signoff,
     };
 }
 
-/// `rebase_write_basic_state` into `rebase-apply`, once `am` has stopped.
+/// `rebase_write_basic_state` into `rebase-apply`.
 fn writeApplyState(r: *Run, tip: Tip, onto: Oid) Error!void {
     try r.state("head-name", try r.arena.print("{s}\n", .{tip.head_name orelse "detached HEAD"}));
     try r.state("onto", try r.arena.print("{s}\n", .{try r.hex(onto)}));
@@ -3127,24 +3282,11 @@ fn skipApply(r: *Run) Error!Outcome {
 fn hasUnstagedChanges(r: *Run) Error!bool {
     var index = try r.repo.openIndex(r.io);
     defer index.deinit();
-    const wt = r.repo.workDirectory() orelse return error.BareRepository;
-    var rules = try r.repo.worktreeRules();
-    var attrs = try r.repo.loadAttrs(r.io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
-    var status = try worktree.status(r.gpa, r.io, wt, .{ .index = &index, .db = r.repo.objectDatabase() }, .{
-        .rules = rules,
-        .head_tree = try r.repo.headTree(r.io),
-        .untracked = .no,
-    });
+    var status = try changesIn(r.gpa, r.io, r.repo, &index, .of(r.options));
     defer status.deinit();
     for (status.entries) |entry| {
         if (entry.submodule != null) continue;
-        if (entry.conflicted) return true;
-        switch (entry.unstaged) {
-            .unmodified, .untracked, .ignored => {},
-            else => return true,
-        }
+        if (entry.conflicted or isUnstaged(entry)) return true;
     }
     return false;
 }
@@ -3154,13 +3296,11 @@ fn loadRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Error!Ru
     var r = try loadBareRun(gpa, io, repo, options);
     errdefer freeRun(&r);
     _ = try readBasicState(&r);
-    const text = (try r.readState("git-rebase-todo")) orelse "";
-    var context: sequencer.ResolverContext = .{ .repo = repo, .io = io };
-    const list = try todo.parse(r.arena, text, &context, .{ .comment = r.comment, .rebase = true, .fixup_first_ok = true });
-    try r.items.appendSlice(r.arena, list.items.items);
+    try takeSheet(&r, (try r.readState("git-rebase-todo")) orelse "");
     // `read_populate_todo`: how many are done is what `done` lists, or
     // none where it does not parse; `msgnum` is only written.
     if (try r.readState("done")) |done| {
+        var context: sequencer.ResolverContext = .{ .repo = repo, .io = io };
         if (todo.parse(r.arena, done, &context, .{ .comment = r.comment, .rebase = true, .fixup_first_ok = true })) |parsed| {
             r.done_nr = countCommands(parsed.items.items);
         } else |err| switch (err) {
@@ -3170,7 +3310,7 @@ fn loadRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Error!Ru
         }
     }
     // ... and writes the total again, as git's does each time.
-    try r.state("end", try r.arena.print("{d}\n", .{r.done_nr + countCommands(r.items.items)}));
+    try writeEnd(&r);
     return r;
 }
 
@@ -3244,25 +3384,25 @@ fn commitStagedChanges(r: *Run) Error!void {
         }
     }
     // Unstaged changes are refused; staged ones are what gets committed.
-    const wt = repo.workDirectory() orelse return error.BareRepository;
-    var rules = try repo.worktreeRules();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
     var h = try r.head();
     defer h.deinit(r.gpa);
     const head_oid = h.oid orelse return error.UnbornBranch;
-    const head_tree = try repo.commitTree(io, head_oid);
-    var status = try worktree.status(r.gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .head_tree = head_tree, .untracked = .no });
+    var status = try changesIn(r.gpa, io, repo, index, .of(r.options));
     defer status.deinit();
     var staged = false;
     for (status.entries) |entry| {
-        if (entry.unstaged != .unmodified) return error.DirtyWorktree;
+        if (isUnstaged(entry)) {
+            if (r.options.blocked) |b| b.set(entry.path);
+            return error.DirtyWorktree;
+        }
         if (entry.staged != .unmodified) staged = true;
     }
-    const merge_head_text = try repo.refStore().special().readAll(r.arena, io, .merge_head);
+    // A merge that stopped has its message kept; one refused before it began
+    // has only `MERGE_HEAD`, and is made when its line is worked again.
+    const has_message = try r.hasState("message");
+    const merge_head_text = if (has_message) try repo.refStore().special().readAll(r.arena, io, .merge_head) else null;
     const is_clean = !staged and merge_head_text == null;
-    if (!is_clean and !(try r.hasState("message"))) return error.StagedWithoutMessage;
+    if (!is_clean and !has_message) return error.StagedWithoutMessage;
 
     var amend = false;
     var final_fixup: ?FinalFixup = null;
@@ -3445,7 +3585,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         try rerere.clear(gpa, io, repo);
         var locked_index = try repo.lockIndex(io);
         defer locked_index.deinit(io);
-        try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked });
+        try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked, .filters = options.filters, .programs = options.programs });
         try locked_index.commit(io);
         try merging.removeMergeState(io, repo, options.who);
         return skipApply(&r);
@@ -3459,7 +3599,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         var locked_index = try repo.lockIndex(io);
         defer locked_index.deinit(io);
         const index = &locked_index.index;
-        try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked });
+        try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked, .filters = options.filters, .programs = options.programs });
         try locked_index.commit(io);
         try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
         try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
@@ -3483,12 +3623,13 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, tip.orig_head), .mode = .hard, .blocked = null });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, tip.orig_head), .mode = .hard, .blocked = null, .filters = options.filters, .programs = options.programs });
     try locked_index.commit(io);
     const target = tip.head_name orelse try r.hex(tip.orig_head);
     const log = try r.reflogMessage("abort", try r.arena.print("returning to {s}", .{target}));
     if (tip.head_name) |branch| {
-        try head_mod.attach(io, repo, branch, h.oid, .{ .who = who, .message = log });
+        const from = if (try resetBranch(&r, branch, tip.orig_head, log) and namesBranch(h, branch)) tip.orig_head else h.oid;
+        try head_mod.attach(io, repo, branch, from, .{ .who = who, .message = log });
     } else {
         try head_mod.advance(io, repo, h, tip.orig_head, .{ .who = who, .message = log });
     }
@@ -3499,6 +3640,22 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     const restored = try restoreAutostash(&r, true);
     try removeState(&r);
     return restored;
+}
+
+/// Whether `h` names `branch`.
+fn namesBranch(h: head_mod.Head, branch: []const u8) bool {
+    return h.branch != null and std.mem.eql(u8, h.branch.?, branch);
+}
+
+/// `branch` put back at `orig_head` where something moved or deleted it
+/// while the rebase waited, with `log` in its log. Whether it was.
+fn resetBranch(r: *Run, branch: []const u8, orig_head: Oid, log: []const u8) Error!bool {
+    if (try r.repo.refStore().resolve(r.gpa, r.io, branch)) |found| {
+        defer r.gpa.free(found.name);
+        if (found.oid.eql(orig_head)) return false;
+    }
+    try head_mod.moveBranch(r.io, r.repo, branch, .{ .expected = .any, .new = orig_head }, .{ .who = r.options.who, .message = log });
+    return true;
 }
 
 /// Forget the rebase and leave `HEAD`, the index and the working tree as

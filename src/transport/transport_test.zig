@@ -18,6 +18,7 @@ const shakedown = @import("shakedown");
 
 const config_mod = @import("../config/config.zig");
 const credential = @import("../wire.zig").credential;
+const connection = @import("../wire.zig").connection;
 const repo_mod = @import("../repo/repo.zig");
 const fetch_mod = @import("fetch.zig");
 const clone_mod = @import("clone.zig");
@@ -36,6 +37,7 @@ const pull_mod = @import("pull.zig");
 const program = @import("../process.zig").program;
 const input = @import("input.zig");
 const testnet = @import("../testing/net.zig");
+const testing_io = @import("../testing/io.zig");
 const byte_order = @import("../text.zig").order;
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -137,6 +139,28 @@ test "a fetch over smart HTTP leaves what git fetch leaves, in v2 and in v0" {
     }
 }
 
+test "a smart server is known by its media type, whatever its case and parameters, as git knows it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 2);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .loose_content_type = true });
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    var by_git = try testgit.Repo.init(gpa, io, &.{});
+    defer by_git.deinit();
+    var by_relic = try testgit.Repo.init(gpa, io, &.{});
+    defer by_relic.deinit();
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
+    gpa.free(try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true));
+    try relicFetch(gpa, io, by_relic.dir, &env);
+    try expectSameFetch(gpa, io, &by_git, &by_relic);
+}
+
 test "the first request's redirect is followed, and the requests after it go where it led" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -210,9 +234,8 @@ test "a cancel that lands in any read of a refused request comes back as Cancele
     var root = testing.tmpDir(.{ .iterate = true });
     defer root.cleanup();
     try servedRepo(gpa, io, &root, 1);
-    // A refusal with a body to read: the forge's explanation, then the rest
-    // read so the connection can carry the next request.
-    // Long enough that its reads are its own, past the headers'.
+    // A refusal with a body to read: the forge's explanation, whose first
+    // 4 KiB are read, longer than one read of the headers brings.
     const text = try gpa.alloc(u8, 256 * 1024);
     defer gpa.free(text);
     @memset(text, 'x');
@@ -420,6 +443,81 @@ test "credentials come from a helper as git asks for them, are stored when they 
         defer gpa.free(ours);
         try testing.expectEqualStrings(theirs, ours);
     }
+}
+
+test "with no programs granted a URL's own credential is used, and refused, by itself, whatever helper is configured" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 1);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .basic_auth = .{ .user = "ada", .password = "secret" } });
+    defer server.stop();
+    var config = try config_mod.Config.parseText(gpa, "[credential]\n\thelper = store\n", .local);
+    defer config.deinit();
+    const inputs: transport.Session.OpenInputs = .{ .service = .upload_pack, .kind = .sha1 };
+    const right = try gpa.print("http://ada:secret@127.0.0.1:{d}/repo.git", .{server.port});
+    defer gpa.free(right);
+    var session = try transport.Session.open(gpa, io, right, inputs, .{ .means = testnet.means(null), .config = &config });
+    defer session.deinit(io);
+    var refs = try session.listRefs(gpa, io, &.{});
+    defer refs.deinit();
+    try testing.expect(refs.find("refs/heads/main") != null);
+    const wrong = try gpa.print("http://ada:wrong@127.0.0.1:{d}/repo.git", .{server.port});
+    defer gpa.free(wrong);
+    try expect.failure(error.AuthenticationFailed, transport.Session.open(gpa, io, wrong, inputs, .{ .means = testnet.means(null), .config = &config }));
+}
+
+/// A credentials file under `dir` that holds `ada`'s password for
+/// `server`, as git's `store` helper is configured to read it. The result
+/// is the caller's.
+fn storedCredential(gpa: Allocator, io: Io, dir: Io.Dir, server: *const testremote.HttpServer) ![]u8 {
+    const line = try gpa.print("http://ada:secret@127.0.0.1:{d}\n", .{server.port});
+    defer gpa.free(line);
+    try dir.writeFile(io, .{ .sub_path = "credentials", .data = line });
+    const path = try testremote.absolutePath(gpa, io, dir);
+    defer gpa.free(path);
+    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
+    return gpa.print("store --file={s}/credentials", .{path});
+}
+
+test "a server that asks for a credential only at the service's POST is given it there, as git gives it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 2);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .basic_auth = .{ .user = "ada", .password = "secret" }, .post_auth_only = true });
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    const helper = try storedCredential(gpa, io, root.dir, server);
+    defer gpa.free(helper);
+    var by_git = try testgit.Repo.init(gpa, io, &.{});
+    defer by_git.deinit();
+    var by_relic = try testgit.Repo.init(gpa, io, &.{});
+    defer by_relic.deinit();
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
+        try r.addRemote(io, "origin", url);
+        try r.setConfig(io, "credential.helper", helper);
+    }
+    gpa.free(try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true));
+    const before = try server.requests(gpa);
+    defer gpa.free(before);
+    try relicFetch(gpa, io, by_relic.dir, &env);
+    try expectSameFetch(gpa, io, &by_git, &by_relic);
+    // Asked once: the requests after the refusal carry it.
+    const after = try server.requests(gpa);
+    defer gpa.free(after);
+    try testing.expectEqualStrings(
+        \\GET /repo.git/info/refs?service=git-upload-pack -
+        \\POST /repo.git/git-upload-pack -
+        \\POST /repo.git/git-upload-pack auth
+        \\POST /repo.git/git-upload-pack auth
+        \\
+    , after[before.len..]);
 }
 
 test "credentials in the URL, from askpass and from the caller's prompt are what git would send" {
@@ -729,6 +827,136 @@ test "a server's own authority, in http.sslCAInfo or http.sslCAPath, is trusted 
         try relicFetch(gpa, io, by_relic.dir, &case_env);
         try expectSameFetch(gpa, io, &by_git, &by_relic);
     }
+}
+
+test "an http remote that redirects to https is held to the TLS settings, and gone to through https_proxy, as git's is" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 2);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer server.stop();
+    const front = try tlsFront(gpa, io, server, .{});
+    defer front.stop(io);
+    const secure = try gpa.print("https://127.0.0.1:{d}", .{front.port});
+    defer gpa.free(secure);
+    const redirecting = try testremote.HttpServer.start(gpa, io, root.dir, .{ .redirect = true, .redirect_to = secure });
+    defer redirecting.stop();
+    const url = try redirecting.url(gpa, "moved/repo.git");
+    defer gpa.free(url);
+    const proxy = try testremote.Proxy.start(gpa, io, null);
+    defer proxy.stop();
+    const proxy_url = try proxy.url(gpa);
+    defer gpa.free(proxy_url);
+    const Case = struct {
+        config: []const [2][]const u8,
+        /// How relic refuses it, or `null` where both fetch.
+        refused: ?anyerror = null,
+        proxied: bool = false,
+    };
+    for ([_]Case{
+        .{ .config = &.{}, .refused = error.TlsFailed },
+        .{ .config = &.{.{ "http.sslCAInfo", front.cert_path }} },
+        .{ .config = &.{.{ "http.sslVerify", "false" }} },
+        .{ .config = &.{ .{ "http.sslCAInfo", front.cert_path }, .{ "http.pinnedPubkey", "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" } }, .refused = error.PinnedPubkeyMismatch },
+        .{ .config = &.{.{ "http.sslCAInfo", front.cert_path }}, .proxied = true },
+    }, 0..) |case, case_index| {
+        errdefer std.debug.print("redirect case {d}\n", .{case_index});
+        var env = try testremote.environ(gpa);
+        defer env.deinit();
+        testgit.withoutProxies(&env);
+        if (case.proxied) try env.put("https_proxy", proxy_url);
+        var by_git = try testgit.Repo.init(gpa, io, &.{});
+        defer by_git.deinit();
+        var by_relic = try testgit.Repo.init(gpa, io, &.{});
+        defer by_relic.deinit();
+        for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| {
+            try r.addRemote(io, "origin", url);
+            try testremote.alreadyHas(gpa, io, root.dir, r);
+            for (case.config) |pair| try r.setConfig(io, pair[0], pair[1]);
+        }
+        if (case.refused) |err| {
+            gpa.free(try gitFailure(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }));
+            try expect.failure(err, relicFetch(gpa, io, by_relic.dir, &env));
+            continue;
+        }
+        gpa.free(try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true));
+        const theirs = try proxy.take(gpa);
+        defer gpa.free(theirs);
+        try relicFetch(gpa, io, by_relic.dir, &env);
+        const ours = try proxy.take(gpa);
+        defer gpa.free(ours);
+        try expectSameFetch(gpa, io, &by_git, &by_relic);
+        try expect.equal(case.proxied, std.mem.find(u8, ours, "CONNECT ") != null);
+        const theirs_lines = try firstLines(gpa, theirs);
+        defer gpa.free(theirs_lines);
+        const ours_lines = try firstLines(gpa, ours);
+        defer gpa.free(ours_lines);
+        try testing.expectEqualStrings(theirs_lines, ours_lines);
+    }
+}
+
+test "a redirect to //host is followed to that host over the same scheme, as git follows it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 2);
+    // The redirecting host has no repository of its own.
+    var empty = testing.tmpDir(.{ .iterate = true });
+    defer empty.cleanup();
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer server.stop();
+    const elsewhere = try gpa.print("//127.0.0.1:{d}", .{server.port});
+    defer gpa.free(elsewhere);
+    const redirecting = try testremote.HttpServer.start(gpa, io, empty.dir, .{ .redirect = true, .redirect_to = elsewhere });
+    defer redirecting.stop();
+    const url = try redirecting.url(gpa, "moved/repo.git");
+    defer gpa.free(url);
+    var by_git = try testgit.Repo.init(gpa, io, &.{});
+    defer by_git.deinit();
+    var by_relic = try testgit.Repo.init(gpa, io, &.{});
+    defer by_relic.deinit();
+    for ([_]*testgit.Repo{ &by_git, &by_relic }) |r| try r.addRemote(io, "origin", url);
+    gpa.free(try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true));
+    try relicFetch(gpa, io, by_relic.dir, &env);
+    try expectSameFetch(gpa, io, &by_git, &by_relic);
+}
+
+test "a fetch that cannot begin leaves why in the caller's message: the server's status, and what TLS found wrong" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    testgit.withoutProxies(&env);
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 1);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer server.stop();
+    const front = try tlsFront(gpa, io, server, .{});
+    defer front.stop(io);
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    const secure = try gpa.print("https://127.0.0.1:{d}/repo.git", .{front.port});
+    defer gpa.free(secure);
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.addRemote(io, "origin", url);
+    try r.addRemote(io, "secure", secure);
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    server.failFirst("repo.git", 1);
+    var message: connection.Message = .{};
+    const options: fetch_mod.Options = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .message = &message };
+    try expect.failure(error.HttpStatus, fetch_mod.fetch(gpa, io, &repo, "origin", options));
+    try testing.expectEqualStrings("HTTP 500", message.text());
+    message = .{};
+    try expect.failure(error.TlsFailed, fetch_mod.fetch(gpa, io, &repo, "secure", options));
+    try testing.expect(message.text().len != 0);
 }
 
 /// The first line of each request a proxy saw, without the ones that
@@ -1142,6 +1370,8 @@ test "http.cookieFile's cookies are sent, its Set-Cookie lines among them, and h
         try r.writeFile(io, "cookies.txt", "127.0.0.1\tFALSE\t/\tFALSE\t0\tothername\tothervalue\nSet-Cookie: plain=1\nSet-Cookie: scoped=2; Domain=example.com\n");
         try r.setConfig(io, "http.cookieFile", "cookies.txt");
         try r.setConfig(io, "http.saveCookies", "true");
+        // The jar is its owner's alone.
+        if (Io.File.Permissions.has_executable_bit) try r.dir.setFilePermissions(io, "cookies.txt", .fromMode(0o600), .{});
     }
     const fetched = try testremote.gitInputEnv(gpa, io, by_git.dir, &env, &.{ "fetch", "-q", "origin" }, "", true);
     gpa.free(fetched);
@@ -1168,6 +1398,10 @@ test "http.cookieFile's cookies are sent, its Set-Cookie lines among them, and h
     const relic_file = try by_relic.readFile(io, "cookies.txt");
     defer gpa.free(relic_file);
     try testing.expectEqualStrings(try cookieLines(arena, git_file), try cookieLines(arena, relic_file));
+    if (Io.File.Permissions.has_executable_bit) {
+        const stat = try by_relic.dir.statFile(io, "cookies.txt", .{});
+        try expect.equal(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    }
 }
 
 test "http.saveCookies to a file that cannot be written leaves it as curl leaves it, and says so in the warnings" {
@@ -2770,6 +3004,83 @@ test "a clone with --recurse-submodules is git's: submodules at their remote-tra
     });
 }
 
+/// The drivers each repository's configuration names, and a count of the
+/// repositories asked for.
+const CountingFilters = struct {
+    loads: *u32,
+    interface: clone_mod.FilterLoader = .{ .vtable = &.{ .load = load } },
+
+    fn load(seam: *const clone_mod.FilterLoader, _: Allocator, io: Io, repo: *repo_mod.Repository, options: clone_mod.FilterOptions) repo_mod.Repository.LoadFiltersError!clone_mod.Filters {
+        const c: *const CountingFilters = @fieldParentPtr("interface", seam);
+        if (std.mem.eql(u8, options.remote, "origin")) c.loads.* += 1;
+        return .{ .drivers = try repo.loadFilters(io, .{}) };
+    }
+};
+
+test "a clone with --recurse-submodules writes the submodules' files through the caller's filters, required and not, as git's, and through a loader given for them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(smudge);
+    var world = try SubmoduleWorld.init(gpa, io);
+    defer world.deinit(gpa);
+    try world.work.dir.writeFile(io, .{ .sub_path = "inner/.gitattributes", .data = "README filter=up\n" });
+    try world.git(gpa, io, "inner", &.{ "add", ".gitattributes" });
+    try world.advance(gpa, io, "refs/heads/main", true);
+    const super_url = try world.url(gpa, "super");
+    defer gpa.free(super_url);
+    var root = try world.work.dir.openDir(io, ".", .{});
+    defer root.close(io);
+
+    for ([_][]const u8{ "true", "false" }) |required| {
+        for ([_][]const u8{ "by-git", "by-relic" }) |name| try root.deleteTree(io, name);
+        const pairs = [_]config_mod.Sources.Pair{
+            .{ .name = "filter.up.clean", .value = clean },
+            .{ .name = "filter.up.smudge", .value = smudge },
+            .{ .name = "filter.up.required", .value = required },
+        };
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        defer for (argv.items, 0..) |arg, n| if (n < 2 * pairs.len and n % 2 == 1) gpa.free(arg);
+        try argv.ensureTotalCapacity(gpa, 2 * pairs.len + 5);
+        for (pairs) |pair| {
+            const setting = try gpa.print("{s}={s}", .{ pair.name, pair.value.? });
+            argv.appendSliceAssumeCapacity(&.{ "-c", setting });
+        }
+        argv.appendSliceAssumeCapacity(&.{ "clone", "-q", "--recurse-submodules", super_url, "by-git" });
+        gpa.free(try testremote.gitInputEnv(gpa, io, root, &env, argv.items, "", true));
+
+        try root.createDirPath(io, "by-relic");
+        var dir = try root.openDir(io, "by-relic", .{ .iterate = true });
+        defer dir.close(io);
+        var loads: u32 = 0;
+        const filters: CountingFilters = .{ .loads = &loads };
+        var repo = try clone_mod.clone(gpa, io, super_url, dir, .{
+            .who = test_who,
+            .recurse_submodules = &.{},
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .user_config = .{ .pairs = &pairs },
+            .native_filters = &filters.interface,
+        });
+        repo.deinit(io);
+        // The superproject, `lib`, and `inner` in both.
+        try expect.equal(@as(u32, 4), loads);
+        for ([_][]const u8{ "lib/inner/README", "vendor/inner/README" }) |file| {
+            for ([_][]const u8{ "by-git", "by-relic" }) |name| {
+                const path = try gpa.print("{s}/{s}", .{ name, file });
+                defer gpa.free(path);
+                const written = try root.readFileAlloc(io, path, gpa, .limited(1 << 10));
+                defer gpa.free(written);
+                try testing.expectEqualStrings("REFS/HEADS/MAIN", written);
+            }
+        }
+    }
+}
+
 test "a clone with --recurse-submodules makes each submodule from the default template, as git's submodule clones take init.templateDir, and runs the template's post-checkout in each" {
     // The hooks are shell scripts, run as files.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
@@ -3516,6 +3827,43 @@ test "a cancel that lands in one of several remotes' fetches is returned, and th
     const fetched = try into.run(io, &.{ "for-each-ref", "refs/remotes/b/" });
     defer gpa.free(fetched);
     try testing.expectEqualStrings("", fetched);
+}
+
+test "pruning many refs reads packed-refs no more often than pruning a few" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 1);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    const tip = try source.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    var reads: [2]usize = @splat(0);
+    for ([_]usize{ 5, 50 }, &reads) |stale, *count| {
+        var target = try testgit.Repo.init(gpa, io, &.{});
+        defer target.deinit();
+        try target.addRemote(io, "origin", source_path);
+        try target.exec(io, &.{ "fetch", "-q", "origin" });
+        var packed_refs: std.ArrayList(u8) = .empty;
+        defer packed_refs.deinit(gpa);
+        try packed_refs.appendSlice(gpa, "# pack-refs with: peeled fully-peeled sorted \n");
+        for (0..stale) |i| try packed_refs.print(gpa, "{s} refs/remotes/origin/gone-{d:0>3}\n", .{ tip, i });
+        try target.writeFile(io, ".git/packed-refs", packed_refs.items);
+
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+        defer faults.deinit();
+        var repo = try repo_mod.Repository.open(gpa, faults.io(), target.dir, .{});
+        defer repo.deinit(faults.io());
+        var outcome = try fetch_mod.fetch(gpa, faults.io(), &repo, "origin", .{ .means = .none, .who = test_who, .prune = true });
+        defer outcome.deinit();
+        try expect.equal(stale, outcome.pruned.len);
+        count.* = testing_io.opens(faults, "packed-refs");
+        const left = try target.run(io, &.{ "for-each-ref", "refs/remotes/origin/gone-*" });
+        defer gpa.free(left);
+        try testing.expectEqualStrings("", left);
+    }
+    try testing.expect(reads[0] != 0);
+    try expect.equal(reads[0], reads[1]);
 }
 
 test "the input seam: a read past its limit fails, and one within it is the file's bytes" {

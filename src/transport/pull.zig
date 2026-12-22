@@ -191,7 +191,7 @@ pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, opti
     if (plan.mode != .merge) {
         plan.autostash = plan.autostash orelse try repo.configuration().getBool("rebase.autostash", false);
         if (orig.oid == null and !try indexEmpty(io, repo)) return error.UnbornWithStagedChanges;
-        if (!plan.autostash.?) try rebase.requireCleanWorkTree(gpa, io, repo, options.rebasing.blocked);
+        if (!plan.autostash.?) try rebase.requireClean(gpa, io, repo, .of(options.rebasing));
         forked = try forkPointFor(gpa, arena, io, repo, plan, remote, options.fetch.refspecs);
     }
 
@@ -214,7 +214,7 @@ pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, opti
 
     const heads = try merging.fetchHead(io, repo, .{ .arena = arena });
     if (heads.len == 0) return noCandidates(plan, remote, options.fetch.refspecs);
-    const reconciled = try reconcile(gpa, io, repo, .{ .plan = plan, .heads = heads, .current = current, .forked = forked }, options);
+    const reconciled = try reconcile(gpa, io, repo, .{ .plan = plan, .heads = heads, .current = current, .unborn = orig.oid == null, .forked = forked }, options);
     outcome.result = reconciled.result;
     if (plan.submodules and reconciled.finished()) outcome.submodules = try submodule.update(gpa, io, repo, .{
         .recursive = true,
@@ -251,6 +251,9 @@ const Reconciling = struct {
     plan: Plan,
     heads: []const merging.Target,
     current: head_mod.Head,
+    /// The branch had no commit when the pull began: the working tree has
+    /// none of what a fetch into the branch gave it.
+    unborn: bool,
     forked: ?Oid,
 };
 
@@ -258,7 +261,8 @@ const Reconciling = struct {
 /// commit of an unborn branch, a fast-forward, a merge or a rebase.
 fn reconcile(gpa: Allocator, io: Io, repo: *Repository, r: Reconciling, options: Options) Self.Error!Reconciled {
     var plan = r.plan;
-    const ours = r.current.oid orelse {
+    const before: ?Oid = if (r.unborn) null else r.current.oid;
+    const ours = before orelse {
         if (r.heads.len > 1) return error.MultipleHeadsIntoUnborn;
         return .{ .result = .{ .initial = try intoUnborn(gpa, io, repo, r.current, r.heads[0], options.merge) }, .rebasing = false };
     };

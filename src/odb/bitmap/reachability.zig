@@ -32,8 +32,11 @@ pub const Store = struct {
         store.* = undefined;
     }
 
-    /// Open a MIDX bitmap first, then a pack bitmap. A caller may fall back on
-    /// malformed optional data, but IO and allocation errors keep their names.
+    /// Open the bitmap beside the files `objects`' pack directory holds now,
+    /// a multi-pack index's before a pack's: what a writer takes the last
+    /// one's name hashes from. A database reads its own beside the indexes it
+    /// holds (`ofMidx`, `ofPack`). A caller may fall back on malformed
+    /// optional data, but IO and allocation errors keep their names.
     pub fn open(gpa: Allocator, io: Io, objects: Io.Dir, kind: hash.Kind) Self.Error!?Store {
         const dir = objects.openDir(io, "pack", .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -43,65 +46,92 @@ pub const Store = struct {
         if (try midx.Index.open(gpa, io, dir, kind)) |value| {
             var index = value;
             defer index.deinit();
-            try index.verify();
-            var hex: [hash.max_hex_len]u8 = undefined;
-            const path = try gpa.print("multi-pack-index-{s}.bitmap", .{index.checksum().hex(&hex)});
-            defer gpa.free(path);
-            if (try fs.readFileAlloc(gpa, io, dir, path, 1 << 30)) |bytes| {
-                var parsed = try bitmap.Index.parse(gpa, kind, bytes, index.checksum(), index.count);
-                errdefer parsed.deinit();
-                const names = try gpa.alloc(Oid, index.count);
-                errdefer gpa.free(names);
-                const reverse = try gpa.alloc(u32, index.count);
-                errdefer gpa.free(reverse);
-                for (names, reverse, 0..) |*name, *pos, i| {
-                    name.* = try index.nameAt(@intCast(i));
-                    pos.* = (try index.reverseAt(@intCast(i))) orelse return error.CorruptMultiPackIndex;
-                }
+            if (try ofMidx(gpa, io, dir, &index)) |found| {
+                var store = found;
+                errdefer store.deinit();
                 var packs = index.packNames();
                 while (packs.next()) |base| {
-                    const pack_path = try gpa.print("{s}.pack", .{base});
-                    defer gpa.free(pack_path);
-                    dir.access(io, pack_path, .{}) catch |err| switch (err) {
-                        error.FileNotFound => return error.CorruptMultiPackIndex,
-                        else => return err,
-                    };
+                    if (!try standing(gpa, io, dir, base)) return error.CorruptMultiPackIndex;
                 }
-                return .{ .gpa = gpa, .names = names, .reverse = reverse, .bitmap = parsed };
+                return store;
             }
         }
         var iterator = dir.iterate();
         while (try iterator.next(io)) |entry| {
-            if (!std.mem.startsWith(u8, entry.name, "pack-") or !std.mem.endsWith(u8, entry.name, ".bitmap")) continue;
-            const base = entry.name[0 .. entry.name.len - 7];
+            const base = packBase(entry.name) orelse continue;
             const index_path = try gpa.print("{s}.idx", .{base});
             defer gpa.free(index_path);
-            var index = try pack.Index.open(gpa, io, dir, index_path, .{ .kind = kind, .max_bytes = 1 << 30 });
-            defer index.deinit();
-            const pack_path = try gpa.print("{s}.pack", .{base});
-            defer gpa.free(pack_path);
-            dir.access(io, pack_path, .{}) catch |err| switch (err) {
-                error.FileNotFound => return error.CorruptReachabilityBitmap,
+            // A pack is removed from its index on, so a bitmap may be left
+            // with none: it is no pack's.
+            var index = pack.Index.open(gpa, io, dir, index_path, .{ .kind = kind }) catch |err| switch (err) {
+                error.FileNotFound => continue,
                 else => return err,
             };
-            const bytes = (try fs.readFileAlloc(gpa, io, dir, entry.name, 1 << 30)) orelse continue;
-            var parsed = try bitmap.Index.parse(gpa, kind, bytes, index.pack_checksum, index.count);
-            errdefer parsed.deinit();
-            const names = try gpa.alloc(Oid, index.count);
-            errdefer gpa.free(names);
-            const reverse = try gpa.alloc(u32, index.count);
-            errdefer gpa.free(reverse);
-            const offsets = try gpa.alloc(u64, index.count);
-            defer gpa.free(offsets);
-            for (names, reverse, offsets, 0..) |*name, *pos, *offset, i| {
-                name.* = try index.nameAt(@intCast(i));
-                pos.* = @intCast(i);
-                offset.* = try index.offsetAt(@intCast(i));
-            }
-            pack.sortByOffset(reverse, offsets);
-            return .{ .gpa = gpa, .names = names, .reverse = reverse, .bitmap = parsed };
+            defer index.deinit();
+            if (!try standing(gpa, io, dir, base)) return error.CorruptReachabilityBitmap;
+            if (try ofPack(gpa, io, dir, base, index)) |store| return store;
         }
         return null;
+    }
+
+    /// The pack a file named `name` would be the bitmap of, or `null` when
+    /// it is no pack's bitmap by its name.
+    pub fn packBase(name: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, name, "pack-") or !std.mem.endsWith(u8, name, ".bitmap")) return null;
+        return name[0 .. name.len - ".bitmap".len];
+    }
+
+    fn standing(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8) Self.Error!bool {
+        const path = try gpa.print("{s}.pack", .{base});
+        defer gpa.free(path);
+        dir.access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    /// The bitmap beside the multi-pack index `index` in the pack directory
+    /// `dir`, or `null` when there is none.
+    pub fn ofMidx(gpa: Allocator, io: Io, dir: Io.Dir, index: *const midx.Index) Self.Error!?Store {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const path = try gpa.print("multi-pack-index-{s}.bitmap", .{index.checksum().hex(&hex)});
+        defer gpa.free(path);
+        const bytes = (try fs.readFileAlloc(gpa, io, dir, path, std.math.maxInt(usize))) orelse return null;
+        var parsed = try bitmap.Index.parse(gpa, index.kind, bytes, index.checksum(), index.count);
+        errdefer parsed.deinit();
+        const names = try gpa.alloc(Oid, index.count);
+        errdefer gpa.free(names);
+        const reverse = try gpa.alloc(u32, index.count);
+        errdefer gpa.free(reverse);
+        for (names, reverse, 0..) |*name, *pos, i| {
+            name.* = try index.nameAt(@intCast(i));
+            pos.* = (try index.reverseAt(@intCast(i))) orelse return error.CorruptMultiPackIndex;
+        }
+        return .{ .gpa = gpa, .names = names, .reverse = reverse, .bitmap = parsed };
+    }
+
+    /// The bitmap beside the pack `base` in the pack directory `dir`, whose
+    /// index is `index`, or `null` when there is none.
+    pub fn ofPack(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, index: pack.Index) Self.Error!?Store {
+        const path = try gpa.print("{s}.bitmap", .{base});
+        defer gpa.free(path);
+        const bytes = (try fs.readFileAlloc(gpa, io, dir, path, std.math.maxInt(usize))) orelse return null;
+        var parsed = try bitmap.Index.parse(gpa, index.kind, bytes, index.pack_checksum, index.count);
+        errdefer parsed.deinit();
+        const names = try gpa.alloc(Oid, index.count);
+        errdefer gpa.free(names);
+        const reverse = try gpa.alloc(u32, index.count);
+        errdefer gpa.free(reverse);
+        const offsets = try gpa.alloc(u64, index.count);
+        defer gpa.free(offsets);
+        for (names, reverse, offsets, 0..) |*name, *pos, *offset, i| {
+            name.* = try index.nameAt(@intCast(i));
+            pos.* = @intCast(i);
+            offset.* = try index.offsetAt(@intCast(i));
+        }
+        pack.sortByOffset(reverse, offsets);
+        return .{ .gpa = gpa, .names = names, .reverse = reverse, .bitmap = parsed };
     }
 
     /// Find a selected commit by name and return its reachability in pack order.

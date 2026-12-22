@@ -11,6 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const expect = @import("expect.zig");
 const testgit = @import("git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const diff = @import("../diff/diff.zig");
@@ -165,6 +166,8 @@ test "a tree against the index is git diff-index --cached's and git diff --cache
     try setup(gpa, io, &git);
     var dir_spec = try pathspec.parse(gpa, &.{"dir"});
     defer dir_spec.deinit();
+    var copy_spec = try pathspec.parse(gpa, &.{"copy.txt"});
+    defer copy_spec.deinit();
     const variants = [_]Variant{
         // The plumbing sees an intent to add as the empty file it records.
         .{ .args = &.{ "diff-index", "--cached", "HEAD" }, .options = .{} },
@@ -179,6 +182,9 @@ test "a tree against the index is git diff-index --cached's and git diff --cache
         .{ .args = &.{ "diff", "--cached", "-M", "--relative=dir/" }, .options = .{ .renames = .{}, .prefix = "dir/", .hide_intent_to_add = true }, .relative = "dir/" },
         .{ .args = &.{ "diff-index", "--cached", "--relative=dir/", "HEAD" }, .options = .{ .prefix = "dir/" }, .relative = "dir/" },
         .{ .args = &.{ "diff", "--cached", "--no-renames", "--", "dir" }, .options = .{ .paths = &dir_spec, .hide_intent_to_add = true } },
+        // A copy's source is one of the paths asked for.
+        .{ .args = &.{ "diff-index", "--cached", "-C", "--find-copies-harder", "HEAD", "--", "copy.txt" }, .options = .{ .renames = .{ .detect_copies = true, .find_copies_harder = true }, .paths = &copy_spec } },
+        .{ .args = &.{ "diff-index", "--cached", "-C", "--find-copies-harder", "HEAD", "--", "dir" }, .options = .{ .renames = .{ .detect_copies = true, .find_copies_harder = true }, .paths = &dir_spec } },
     };
     for (variants) |v| try expectRaw(gpa, io, &git, v);
 }
@@ -290,4 +296,195 @@ test "a sparse directory of the index is compared as the files of its tree" {
     defer mine.deinit(gpa);
     try writeRaw(gpa, &mine, db.objectFormat(), changes.items, "");
     try std.testing.expectEqualStrings(theirs, mine.items);
+}
+
+test "the changes a tree and an index make keep their paths once the index is gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(gpa, io, &git);
+    const theirs = try git.run(io, &.{ "diff-index", "--cached", "--raw", "--no-abbrev", "HEAD" });
+    defer gpa.free(theirs);
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    var changes = changes: {
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        break :changes try diff.index(gpa, io, db, .{ .tree = try repo.headTree(io), .index = &index }, .{});
+    };
+    defer changes.deinit();
+    var mine: std.ArrayList(u8) = .empty;
+    defer mine.deinit(gpa);
+    try writeRaw(gpa, &mine, db.objectFormat(), changes.items, "");
+    try std.testing.expectEqualStrings(theirs, mine.items);
+}
+
+test "a pathspec ending in a slash names a gitlink of either side, as in git diff-index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const one = "1111111111111111111111111111111111111111";
+    const two = "2222222222222222222222222222222222222222";
+    try git.writeFile(io, "becomes", "a file, then a gitlink\n");
+    try git.exec(io, &.{ "add", "-A" });
+    for ([_][]const u8{ "gone", "moved", "was" }) |path| try cacheinfo(gpa, io, &git, "160000", one, path);
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const file = try blob(io, &git, "a gitlink, then a file\n");
+    defer gpa.free(file);
+    try cacheinfo(gpa, io, &git, "160000", one, "becomes");
+    try cacheinfo(gpa, io, &git, "160000", two, "moved");
+    try cacheinfo(gpa, io, &git, "100644", trimmed(file), "was");
+    try git.exec(io, &.{ "update-index", "--force-remove", "gone" });
+    for ([_][]const u8{ "becomes", "gone", "moved", "was" }) |path| {
+        for ([_][]const u8{ "", "/" }) |end| {
+            const spec = try std.mem.concat(gpa, u8, &.{ path, end });
+            defer gpa.free(spec);
+            var paths = try pathspec.parse(gpa, &.{spec});
+            defer paths.deinit();
+            try expectRaw(gpa, io, &git, .{ .args = &.{ "diff-index", "--cached", "HEAD", "--", spec }, .options = .{ .paths = &paths } });
+        }
+    }
+}
+
+/// Take the tree object at `rev` out of the repository.
+fn dropObject(gpa: Allocator, io: Io, git: *testgit.Repo, rev: []const u8) !void {
+    const oid = try git.line(io, &.{ "rev-parse", rev });
+    defer gpa.free(oid);
+    const path = try gpa.print(".git/objects/{s}/{s}", .{ oid[0..2], oid[2..] });
+    defer gpa.free(path);
+    try git.dir.deleteFile(io, path);
+}
+
+test "a comparison with the index reads the trees on the way to what is staged or asked for, and no other" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const dirs = [_][]const u8{ "a", "a.b", "bb", "c", "staged" };
+    for (dirs) |dir| for ([_][]const u8{ "one", "sub/two", "z" }) |name| {
+        const path = try std.mem.concat(gpa, u8, &.{ dir, "/", name });
+        defer gpa.free(path);
+        try git.writeFile(io, path, path);
+    };
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try git.writeFile(io, "staged/sub/two", "staged\n");
+    try git.writeFile(io, "bz/new", "new\n");
+    try git.exec(io, &.{ "add", "staged", "bz" });
+    const theirs = try git.run(io, &.{ "diff-index", "--cached", "--raw", "--no-abbrev", "HEAD" });
+    defer gpa.free(theirs);
+    for (dirs[0..4]) |dir| for ([_][]const u8{ "", "/sub" }) |sub| {
+        const rev = try std.mem.concat(gpa, u8, &.{ "HEAD:", dir, sub });
+        defer gpa.free(rev);
+        try dropObject(gpa, io, &git, rev);
+    };
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const inputs: diff.IndexInputs = .{ .tree = try repo.headTree(io), .index = &index };
+    var changes = try diff.index(gpa, io, db, inputs, .{ .renames = .{ .detect_copies = true } });
+    defer changes.deinit();
+    var mine: std.ArrayList(u8) = .empty;
+    defer mine.deinit(gpa);
+    try writeRaw(gpa, &mine, db.objectFormat(), changes.items, "");
+    try std.testing.expectEqualStrings(theirs, mine.items);
+
+    // With no cache tree to go by, what was asked for is still all that is
+    // read.
+    (try index.cacheTree()).invalidateAll();
+    var paths = try pathspec.parse(gpa, &.{"staged/sub"});
+    defer paths.deinit();
+    for ([_]diff.IndexOptions{ .{ .prefix = "staged" }, .{ .paths = &paths } }) |options| {
+        var limited = try diff.index(gpa, io, db, inputs, options);
+        defer limited.deinit();
+        try std.testing.expectEqual(@as(usize, 1), limited.items.len);
+        try std.testing.expectEqualStrings("staged/sub/two", limited.items[0].path());
+    }
+    try expect.failure(error.ObjectNotFound, diff.index(gpa, io, db, inputs, .{}));
+}
+
+test "an index edited in memory is compared as git compares it once the same edit is staged" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dirs = [_][]const u8{ "add", "clear", "many", "plain", "remove", "removemany", "whole" };
+    const Edit = enum { stat, add, add_many, remove, remove_many, remove_directory, clear };
+    for (std.enums.values(Edit)) |edit| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        for (dirs) |dir| for ([_][]const u8{ "one", "sub/two" }) |name| {
+            const path = try std.mem.concat(gpa, u8, &.{ dir, "/", name });
+            defer gpa.free(path);
+            try git.writeFile(io, path, path);
+        };
+        try git.exec(io, &.{ "add", "-A" });
+        // The commit leaves the index a cache tree that covers it all.
+        try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+        const text = try blob(io, &git, "staged\n");
+        defer gpa.free(text);
+        const oid = try hash.Oid.parse(.sha1, trimmed(text));
+
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const db = repo.objectDatabase();
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        try std.testing.expect(index.cache_tree.?.root.isValid());
+        switch (edit) {
+            .stat => {
+                var entry = index.find("plain/sub/two").?.*;
+                entry.stat.mtime_sec += 1;
+                try index.add(entry);
+                try index.addMany(&.{entry});
+                try std.testing.expect(index.cache_tree.?.root.isValid());
+            },
+            .add => {
+                try index.add(.{ .path = "add/sub/two", .oid = oid, .mode = .file });
+                try index.add(.{ .path = "add/sub/new", .oid = oid, .mode = .file });
+                try cacheinfo(gpa, io, &git, "100644", trimmed(text), "add/sub/two");
+                try cacheinfo(gpa, io, &git, "100644", trimmed(text), "add/sub/new");
+            },
+            .add_many => {
+                try index.addMany(&.{
+                    .{ .path = "many/sub/two", .oid = oid, .mode = .file },
+                    .{ .path = "many/new", .oid = oid, .mode = .file },
+                });
+                try cacheinfo(gpa, io, &git, "100644", trimmed(text), "many/sub/two");
+                try cacheinfo(gpa, io, &git, "100644", trimmed(text), "many/new");
+            },
+            .remove => {
+                try expect.equal(@as(usize, 1), index.remove("remove/sub/two"));
+                try git.exec(io, &.{ "rm", "-q", "--cached", "remove/sub/two" });
+            },
+            .remove_many => {
+                index.removeMany(&.{ "removemany/one", "removemany/sub/two" });
+                try git.exec(io, &.{ "rm", "-q", "--cached", "removemany/one", "removemany/sub/two" });
+            },
+            .remove_directory => {
+                try expect.equal(@as(usize, 2), try index.removeDirectory("whole"));
+                try git.exec(io, &.{ "rm", "-q", "-r", "--cached", "whole" });
+            },
+            .clear => {
+                index.clear();
+                try git.exec(io, &.{ "rm", "-q", "-r", "--cached", "." });
+            },
+        }
+        const theirs = try git.run(io, &.{ "diff-index", "--cached", "--raw", "--no-abbrev", "HEAD" });
+        defer gpa.free(theirs);
+        var changes = try diff.index(gpa, io, db, .{ .tree = try repo.headTree(io), .index = &index }, .{});
+        defer changes.deinit();
+        var mine: std.ArrayList(u8) = .empty;
+        defer mine.deinit(gpa);
+        try writeRaw(gpa, &mine, db.objectFormat(), changes.items, "");
+        std.testing.expectEqualStrings(theirs, mine.items) catch |err| {
+            std.debug.print("after {t}\n", .{edit});
+            return err;
+        };
+    }
 }

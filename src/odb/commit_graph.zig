@@ -99,6 +99,9 @@ pub const Graph = struct {
     bloom_index: ?[]const u8 = null,
     bloom_data: ?[]const u8 = null,
     bloom_settings: bloom.Settings = .{},
+    /// Private: this reader's hold of a graph others read too, whose tables
+    /// this one's are.
+    held: ?Held = null,
 
     /// `open`, with a graph that does not read as one -- corrupt, split
     /// from its base, or of a version or hash this release does not read
@@ -143,7 +146,7 @@ pub const Graph = struct {
                 const chain_checksum = Oid.parse(kind, name) catch return error.CorruptCommitGraph;
                 const path = try gpa.print("info/commit-graphs/graph-{s}.graph", .{name});
                 defer gpa.free(path);
-                const content = (try fs.readFileAlloc(gpa, io, objects_dir, path, 1 << 30)) orelse return error.CorruptCommitGraph;
+                const content = (try fs.readFileAlloc(gpa, io, objects_dir, path, std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
                 const next = gpa.create(Graph) catch |err| {
                     gpa.free(content);
                     return err;
@@ -166,7 +169,7 @@ pub const Graph = struct {
             base = null;
             return result;
         }
-        const bytes = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graph", 1 << 30)) orelse
+        const bytes = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graph", std.math.maxInt(usize))) orelse
             return null;
         // parse takes ownership on success and failure.
         const value = try parse(gpa, kind, bytes);
@@ -296,14 +299,27 @@ pub const Graph = struct {
         }
     }
 
-    /// Release the graph.
+    /// Release the graph, or this reader's hold of a lent one.
     pub fn deinit(graph: *Graph) void {
+        if (graph.held) |*held| {
+            held.release();
+            graph.* = undefined;
+            return;
+        }
         if (graph.base) |base| {
             base.deinit();
             graph.gpa.destroy(base);
         }
         graph.gpa.free(graph.bytes);
         graph.* = undefined;
+    }
+
+    /// The graph `held` holds, for one more reader, whose `deinit` lets it
+    /// go.
+    pub fn lend(held: *const Held) Graph {
+        var graph = held.get().*;
+        graph.held = held.retain();
+        return graph;
     }
 
     /// Whether the graph carries corrected commit dates.
@@ -336,6 +352,16 @@ pub const Graph = struct {
         return std.mem.readInt(u32, graph.fanout_table[@as(usize, bucket) * 4 ..][0..4], .big);
     }
 
+    /// The topological level the commit at `position` is stored with, git's
+    /// version one generation number: what a writer that keeps the row
+    /// writes again.
+    pub fn levelAt(graph: *const Graph, position: u32) Self.PositionError!u32 {
+        if (position >= graph.count) return error.CorruptCommitGraph;
+        if (position < graph.base_count) return graph.base.?.levelAt(position);
+        const row = graph.data.at(position - graph.base_count) orelse return error.CorruptCommitGraph;
+        return @intCast(std.mem.readInt(u64, row[graph.kind.rawLen() + 8 ..][0..8], .big) >> 34);
+    }
+
     /// The commit at `position`.
     pub fn commitAt(graph: *const Graph, position: u32) Self.PositionError!Commit {
         if (position >= graph.count) return error.CorruptCommitGraph;
@@ -349,7 +375,7 @@ pub const Graph = struct {
         const packed_time = std.mem.readInt(u64, row[raw_len + 8 ..][0..8], .big);
 
         // The low 34 bits are the committer time; the 30 above them are the
-        // version one generation, which this deliberately does not read.
+        // version one generation, which `levelAt` reads and this does not.
         const time_bits: u34 = @truncate(packed_time);
         const time: i64 = time_bits;
 
@@ -434,6 +460,10 @@ pub const Graph = struct {
         return out.toOwnedSlice(gpa);
     }
 };
+
+/// A graph several readers have at once, as a database keeps the one it read
+/// last: the last of its holders to let go frees it.
+pub const Held = aegis.Shared(Graph, Graph.deinit);
 
 test "a graph that is not one is refused by name" {
     const gpa = std.testing.allocator;

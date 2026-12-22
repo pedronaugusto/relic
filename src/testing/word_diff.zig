@@ -2,7 +2,8 @@
 //! `--color-words`: plain, porcelain and colour; words cut at spaces, by
 //! `--word-diff-regex`, by a driver's `wordRegex` (configured or built in,
 //! the old side's before the new one's) and by `diff.wordRegex`; lines only
-//! removed, a last line without a newline, carriage returns, several hunks
+//! removed, a last line without a newline, carriage returns, blank context
+//! lines under `diff.suppressBlankEmpty`, words of any length, several hunks
 //! and runs long enough for xdiff's common tail to be trimmed.
 
 const std = @import("std");
@@ -40,13 +41,17 @@ fn repeated(comptime n: usize) []const u8 {
     return "y" ++ repeat(" x", n) ++ "\n";
 }
 
+/// A tag with a word longer than any line of prose.
+const page = "<img src=" ++ repeat("AbC+", 600);
+
 fn setup(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.setConfig(io, "diff.letters.wordRegex", "[a-z]+");
-    try repo.writeFile(io, ".gitattributes", "*.py diff=python\n*.let diff=letters\n*.swift diff=swift\n");
+    try repo.writeFile(io, ".gitattributes", "*.py diff=python\n*.let diff=letters\n*.html diff=html\n*.swift diff=swift\n");
     try repo.writeFile(io, "prose.txt", "The quick brown fox\njumps over the lazy dog.\n\nA second paragraph here,\nwith words that stay.\nkeep one\nkeep two\nkeep three\nkeep four\nAnd a third one\n");
     try repo.writeFile(io, "code.py", "def f(x):\n    return x+1  # inc\n\nvalue = f(41)\n");
     try repo.writeFile(io, "only.let", "abc123def ghi\n");
     try repo.writeFile(io, "range.swift", "let r = 0..<n ?? 0x1F_FF + 1_000.5e3\nflag &&= a->b\n");
+    try repo.writeFile(io, "page.html", page ++ " alt=one>\n");
     try repo.writeFile(io, "gone.txt", "these lines\nare removed\nentirely\n");
     try repo.writeFile(io, "noeol.txt", "last line without end");
     try repo.writeFile(io, "crlf.txt", "one two\r\nthree four\r\n");
@@ -57,6 +62,7 @@ fn setup(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.writeFile(io, "code.py", "def f(y):\n    return y+2  # inc\n\nvalue = f(41)\n");
     try repo.writeFile(io, "only.let", "abc456xyz ghi\n");
     try repo.writeFile(io, "range.swift", "let r = 0...n ?? 0o17_7 + 1_000.25e3\nflag ||= a->c\n");
+    try repo.writeFile(io, "page.html", page ++ " alt=two>\n");
     try repo.writeFile(io, "gone.txt", "");
     try repo.writeFile(io, "noeol.txt", "last line still without end");
     try repo.writeFile(io, "crlf.txt", "one 2\r\nthree four\r\n");
@@ -129,4 +135,7 @@ test "a word diff is git diff's, in each style, with words cut as each driver an
     try git.setConfig(io, "diff.wordRegex", "[a-z]");
     try expectSame(gpa, io, &git, .{ .args = &.{"--word-diff"}, .style = .plain });
     try expectSame(gpa, io, &git, .{ .args = &.{"--word-diff=porcelain"}, .style = .porcelain });
+    // A blank context line, whose sign a word diff keeps.
+    try git.setConfig(io, "diff.suppressBlankEmpty", "true");
+    for (variants[0..7]) |v| try expectSame(gpa, io, &git, v);
 }

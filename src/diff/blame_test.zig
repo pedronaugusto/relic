@@ -6,6 +6,7 @@ const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const shakedown = @import("shakedown");
 
 const testgit = @import("../testing/git.zig");
 const hash = @import("../hash/hash.zig");
@@ -432,4 +433,50 @@ test "with a driver's textconv each line goes where git blame sends it, by the t
     const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(git.dir), .config = repo.configuration() };
     try expectSameAsGit(gpa, io, &git, &repo, tip, "notes.txt", .{ .textconv = &tc, .drivers = drivers });
     try expectSameAsGit(gpa, io, &git, &repo, tip, "notes.dat", .{ .textconv = &tc, .drivers = drivers });
+}
+
+/// The most memory a blame of a `text_len` file held at once, its history
+/// `commits` long and one line changed in each.
+fn peakOfBlame(gpa: Allocator, io: Io, commits: usize, text_len: usize) !usize {
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+    const line_len = 128;
+    const bytes = try a.alloc(u8, text_len);
+    for (bytes, 0..) |*b, i| b.* = if (i % line_len == line_len - 1) '\n' else 'a' + @as(u8, @intCast(i / line_len % 26));
+    var files: History.Files = .empty;
+    try files.put(a, "f", bytes);
+    var tip = try h.commit(&files, &.{}, 1000);
+    for (1..commits) |n| {
+        bytes[n * line_len] = '#';
+        tip = try h.commit(&files, &.{tip}, 1000 + @as(i64, @intCast(n)));
+    }
+
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var counted = try repo_mod.Repository.open(counting.allocator(), io, git.dir, .{});
+    defer counted.deinit(io);
+    counting.resetPeak();
+    const before = counting.live_bytes;
+    var got = try blame.file(counting.allocator(), io, counted.objectDatabase(), .{ .commit = tip, .path = "f" }, .{});
+    defer got.deinit();
+    // Every version is on the way to the lines the first commit wrote.
+    try std.testing.expect(got.hunks.len >= commits);
+    return counting.peak_bytes - before;
+}
+
+test "a blame holds the versions in play, not every one its history has" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const text_len = 64 << 10;
+    const short = try peakOfBlame(gpa, io, 8, text_len);
+    const long = try peakOfBlame(gpa, io, 40, text_len);
+    // Thirty-two more versions, and room for two of them.
+    if (long > short + 2 * text_len) {
+        std.debug.print("8 commits: {d} bytes at most, 40 commits: {d}\n", .{ short, long });
+        return error.TestUnexpectedResult;
+    }
 }

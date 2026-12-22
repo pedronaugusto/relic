@@ -9,10 +9,10 @@
 //! complete and stops the walk. Each missing object is asked for as a
 //! loose file under `objects/`, inflated and named before it is kept; on a
 //! 404 the server's alternates are read, once, and asked in turn; failing
-//! that, the pack `objects/info/packs` names that holds it is downloaded
-//! and indexed, at the repository and then at each alternate. Nothing is
-//! pushed and no depth is taken, as git's dumb transport neither pushes
-//! (git does over WebDAV) nor deepens.
+//! that, or on any other failure, the pack `objects/info/packs` names that
+//! holds it is downloaded and indexed, at the repository and then at each
+//! alternate. Nothing is pushed and no depth is taken, as git's dumb
+//! transport neither pushes (git does over WebDAV) nor deepens.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,6 +28,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const pack = @import("../odb/pack.zig");
 const index_pack = @import("../odb/index_pack.zig");
+const rev_walk = @import("../walk/walk.zig");
 const warning = @import("../report.zig").warning;
 const aegis = @import("aegis");
 const warp = @import("warp");
@@ -74,7 +75,7 @@ pub const Remote = struct {
     options: Options,
     /// The repository, then each alternate its files name, in order.
     bases: std.ArrayList(Base) = .empty,
-    /// Whether the alternates were asked for: they are, once.
+    /// Whether the alternates were asked for and answered: they are, once.
     alternates_read: bool = false,
     /// The object a fetch could not find.
     missing: ?Oid = null,
@@ -148,7 +149,6 @@ pub const Remote = struct {
     }
 
     const fetchObject = fetchObjectImpl;
-    const loose = looseImpl;
     const fromPack = fromPackImpl;
     const readPacks = readPacksImpl;
     const readAlternates = readAlternatesImpl;
@@ -178,7 +178,12 @@ pub const Remote = struct {
     fn head(r: *Remote, io: Io) Self.Error!?RemoteRef {
         _ = io;
         const a = r.arena.allocator();
-        const body = (try r.files.get("/HEAD")) orelse return null;
+        const found = r.files.get("/HEAD") catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            // Whatever the host says of it, the refs are listed without it.
+            else => return null,
+        };
+        const body = found orelse return null;
         const raw = readWhole(a, body) catch |err| return switch (err) {
             error.ConnectionFailed => null,
             else => |e| e,
@@ -509,7 +514,7 @@ const Walk = struct {
                 try w.popComplete(commit.committer.when_secs);
                 if ((try w.flagsOf(oid)).complete) return;
                 try w.process(commit.tree);
-                for (commit.parents) |parent| try w.process(parent);
+                for (rev_walk.parentsOf(w.db, oid, commit.parents)) |parent| try w.process(parent);
             },
             .tree => {
                 var it = object.Tree.parse(w.r.kind, found.bytes).iterate();
@@ -545,7 +550,7 @@ const Walk = struct {
                 else => continue,
             };
             defer commit.deinit();
-            for (commit.parents) |parent| {
+            for (rev_walk.parentsOf(w.db, top.oid, commit.parents)) |parent| {
                 const pf = try w.flagsOf(parent);
                 if (pf.complete) continue;
                 const parent_found = w.db.read(w.io, parent) catch |err| switch (err) {
@@ -585,12 +590,16 @@ fn readWhole(a: Allocator, body: aegis.io.ReadEnd) Self.Error![]u8 {
     return list.toOwnedSlice(a);
 }
 
-/// What a loose request came to.
-const Loose = enum { written, missing, corrupt };
+/// What a loose object's file came to.
+const Loose = enum { written, corrupt };
 
 fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: index_pack.Options, fetched: *Remote.Fetched) Self.Error!void {
     // Loose, at the repository and on a 404 at each alternate in turn.
     var corrupt = false;
+    // What a loose request failed with, a 404 aside: as git, the packs are
+    // asked for it all the same, and it is why the object is not had when
+    // none holds it.
+    var refused: ?Self.Error = null;
     var i: usize = 0;
     // The repository's request, when it was begun early.
     if (try r.early.take(io, oid)) |taken| {
@@ -612,13 +621,26 @@ fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: inde
             .again => {},
         }
     }
+    var path_buf: LoosePath = undefined;
+    const path = loosePath(&path_buf, oid);
     while (i < r.bases.items.len) : (i += 1) {
-        switch (try r.loose(io, db, i, oid)) {
+        const found = r.filesOf(i).get(path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| {
+                refused = e;
+                break;
+            },
+        };
+        const body = found orelse {
+            try r.readAlternates(io);
+            continue;
+        };
+        // Inflated and named as it is written, git's `http_object_request`.
+        switch (try writeLoose(io, db, oid, body)) {
             .written => {
                 fetched.loose += 1;
                 return;
             },
-            .missing => try r.readAlternates(io),
             .corrupt => {
                 corrupt = true;
                 break;
@@ -635,21 +657,12 @@ fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: inde
         try r.readAlternates(io);
     }
     r.missing = oid;
-    return if (corrupt) error.CorruptObject else error.ObjectMissing;
+    return if (corrupt) error.CorruptObject else refused orelse error.ObjectMissing;
 }
 
 fn filesOfImpl(r: *Remote, i: usize) *smart_http.Files {
     const base = &r.bases.items[i];
     return if (base.files) |*f| f else &r.files;
-}
-
-/// `objects/xx/yyyy…` at base `i`, inflated and named as it is written
-/// (git's `http_object_request`).
-fn looseImpl(r: *Remote, io: Io, db: *odb_mod.Odb, i: usize, oid: Oid) Self.Error!Loose {
-    var path_buf: LoosePath = undefined;
-    const files = r.filesOf(i);
-    const body = (try files.get(loosePath(&path_buf, oid))) orelse return .missing;
-    return writeLoose(io, db, oid, body);
 }
 
 const LoosePath = ["/objects/".len + 1 + hash.max_hex_len]u8;
@@ -773,6 +786,8 @@ fn readPacksImpl(r: *Remote, io: Io, i: usize) Self.Error!void {
 
 /// The alternates the repository names, once: `objects/info/http-alternates`,
 /// else `objects/info/alternates`, as git's `fetch_alternates` reads them.
+/// A second request that fails, a 404 aside, names none for now: they are
+/// asked for again when the next object is not found.
 fn readAlternatesImpl(r: *Remote, io: Io) Self.Error!void {
     if (r.alternates_read) return;
     r.alternates_read = true;
@@ -791,9 +806,19 @@ fn readAlternatesImpl(r: *Remote, io: Io) Self.Error!void {
     }
     if (text.len == 0) {
         http_specific = false;
-        const body = (try r.files.get("/objects/info/alternates")) orelse return;
+        const found = r.files.get("/objects/info/alternates") catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => {
+                r.alternates_read = false;
+                return;
+            },
+        };
+        const body = found orelse return;
         text = readWhole(a, body) catch |err| switch (err) {
-            error.ConnectionFailed => return,
+            error.ConnectionFailed => {
+                r.alternates_read = false;
+                return;
+            },
             else => |e| return e,
         };
     }

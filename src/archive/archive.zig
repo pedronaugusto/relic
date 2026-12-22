@@ -44,6 +44,8 @@ const worktree = @import("../checkout/checkout.zig");
 const attributes = @import("../patterns.zig").attributes;
 const driver_mod = @import("../diff/driver.zig");
 const convert = @import("../checkout/convert.zig");
+const input = @import("../checkout/input.zig");
+const content_filter = @import("../checkout/filter.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const pretty = @import("../pretty/pretty.zig");
 const message = @import("../object/message.zig");
@@ -90,7 +92,7 @@ pub const Error = error{
     /// The filter's command failed: git's "'<command>' filter reported
     /// error".
     FilterFailed,
-} || program.Error || config_mod.ValueError || pretty.Error || pretty.Decorations.LoadError || mailmap_mod.LoadError || pathspec_mod.Error || worktree.Error || convert.Error || attributes.Error ||
+} || program.Error || config_mod.ValueError || Repository.LoadFiltersError || pretty.Error || pretty.Decorations.LoadError || mailmap_mod.LoadError || pathspec_mod.Error || worktree.Error || convert.Error || attributes.Error ||
     repo_mod.Error || Io.Writer.Error || object.TreeParseError;
 
 /// The archive kinds.
@@ -194,8 +196,13 @@ pub const Options = struct {
     /// writes the machine's local time.
     zip_offset_minutes: i32 = 0,
     /// The programs filters run through, and the signature programs
-    /// `%G?` in an `export-subst` file asks of a signed commit.
+    /// `%G?` in an `export-subst` file asks of a signed commit. Without it
+    /// a filter is passed over, and a required one refuses the archive.
     programs: ?program.Programs = null,
+    /// The filter drivers a file's `filter` attribute names, as
+    /// `Repository.loadFilters` gives them with a caller's own LFS. `null`
+    /// takes the ones the configuration defines, each a program.
+    filters: ?*const content_filter.Drivers = null,
     /// Where a tar filter's own diagnostics go; `null` is this process's
     /// standard error, as git's filter writes to git's.
     filter_messages: ?*Io.Writer = null,
@@ -813,9 +820,16 @@ fn zipTrailer(z: *Zip, commit: ?Oid) Error!void {
 
 const Entry = struct { oid: Oid, path: []const u8, mode: u32 };
 
+/// What the entries' arena holds on to from one to the next.
+const entry_kept = 1 << 20;
+
 const Walk = struct {
     gpa: Allocator,
+    /// What lasts as long as the walk: the directories' names.
     a: Allocator,
+    /// What one entry takes, its converted content first, given back once
+    /// it is written.
+    entry: std.heap.ArenaAllocator,
     io: Io,
     repo: *Repository,
     options: Options,
@@ -842,6 +856,7 @@ const Walk = struct {
         if (wk.mailmap) |*m| m.deinit();
         if (wk.decorations) |*d| d.deinit();
         if (wk.signer) |*s| s.deinit();
+        wk.entry.deinit();
         wk.* = undefined;
     }
 
@@ -860,15 +875,15 @@ const Walk = struct {
             .mailmap = if (wk.mailmap) |*m| m else null,
             .decorations = if (wk.decorations) |*d| d else null,
             .signer = if (wk.signer) |*s| s else null,
-            .trailers = try message.trailerSettings(wk.a, wk.repo.configuration()),
+            .trailers = try message.trailerSettings(wk.entry.allocator(), wk.repo.configuration()),
         };
     }
 
-    fn lookup(wk: *Walk, path: []const u8, is_dir: bool) Error!attributes.Attributes {
+    fn lookup(wk: *Walk, a: Allocator, path: []const u8, is_dir: bool) Error!attributes.Attributes {
         if (wk.options.worktree_attributes) {
             if (wk.repo.workDirectory()) |wt| try wk.attrs.enter(wk.io, wt, path);
         }
-        return wk.attrs.lookup(wk.a, path, if (is_dir) .dir else .file);
+        return wk.attrs.lookup(a, path, if (is_dir) .dir else .file);
     }
 
     /// A zip's text flag for a stream, as git's `write_zip_entry` asks
@@ -885,7 +900,7 @@ const Walk = struct {
     }
 
     fn emit(wk: *Walk, oid: Oid, path: []const u8, mode: u32, body: Body) Error!void {
-        if (wk.tar) |t| try tarEntry(t, wk.a, oid, path, mode, body) else try zipEntry(wk.zip.?, path, mode, body);
+        if (wk.tar) |t| try tarEntry(t, wk.entry.allocator(), oid, path, mode, body) else try zipEntry(wk.zip.?, path, mode, body);
     }
 
     fn writeQueued(wk: *Walk) Error!void {
@@ -893,6 +908,22 @@ const Walk = struct {
             const d = wk.queued.items[wk.written_dirs];
             try wk.emit(d.oid, d.path, d.mode, .{});
         }
+    }
+
+    /// The content a native filter keeps in a file of its own, an LFS
+    /// object, whole: what `export-subst` and a zip's checksum ask for
+    /// before any of it is written.
+    fn readKept(wk: *Walk, kept: fs.OwnedFile) Error![]const u8 {
+        var file = kept;
+        defer file.deinit(wk.io);
+        var buffer: [4096]u8 = undefined;
+        var reader = input.fileReader(wk.io, file.borrow().*, &buffer);
+        return reader.interface.allocRemaining(wk.entry.allocator(), .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return reader.err.?,
+            // unreachable: the read has no limit.
+            error.StreamTooLong => unreachable,
+        };
     }
 
     fn walk(wk: *Walk, tree_oid: Oid, base: []const u8) Error!void {
@@ -905,12 +936,12 @@ const Walk = struct {
         const tree = object.Tree.parse(db.objectFormat(), found.bytes);
         var it = tree.iterate();
         while (try it.next()) |entry| {
-            const path = try std.mem.concat(wk.a, u8, &.{ base, entry.name });
             const mode: u32 = @backingInt(entry.mode);
             if (entry.mode == .tree) {
+                const path = try std.mem.concat(wk.a, u8, &.{ base, entry.name });
                 if (!wk.spec.couldMatchUnder(path) and !wk.spec.matchesDir(path)) continue;
                 const dir_path = try std.mem.concat(wk.a, u8, &.{ path, "/" });
-                const applied = try wk.lookup(path, true);
+                const applied = try wk.lookup(wk.a, path, true);
                 if (applied.isTrue("export-ignore")) continue;
                 const depth = wk.queued.items.len;
                 const written = wk.written_dirs;
@@ -921,16 +952,19 @@ const Walk = struct {
                 if (wk.written_dirs > depth) wk.written_dirs = depth else wk.written_dirs = written;
                 continue;
             }
+            defer _ = wk.entry.reset(.{ .retain_with_limit = entry_kept });
+            const a = wk.entry.allocator();
+            const path = try std.mem.concat(a, u8, &.{ base, entry.name });
             if (!wk.spec.matches(path)) continue;
             // the directories above go out before the entry's own
             // attributes are asked, as git's queue writes them
             try wk.writeQueued();
-            const applied = try wk.lookup(path, false);
+            const applied = try wk.lookup(a, path, false);
             if (applied.isTrue("export-ignore")) continue;
             const out_path = if (entry.mode == .gitlink)
-                try std.mem.concat(wk.a, u8, &.{ wk.options.prefix, path, "/" })
+                try std.mem.concat(a, u8, &.{ wk.options.prefix, path, "/" })
             else
-                try std.mem.concat(wk.a, u8, &.{ wk.options.prefix, path });
+                try std.mem.concat(a, u8, &.{ wk.options.prefix, path });
             if (entry.mode == .gitlink) {
                 try wk.emit(entry.oid, out_path, mode, .{});
                 continue;
@@ -952,10 +986,13 @@ const Walk = struct {
             var content: []const u8 = blob.bytes;
             const streamed = may_stream and blob.bytes.len > wk.big_file_bytes;
             if (entry.mode != .symlink and !streamed) {
-                const smudged = try wk.conv.toWorktree(wk.a, .{ .path = path, .blob = content, .applied = applied }, .{ .blob = entry.oid, .treeish = wk.commit });
+                const smudged = try wk.conv.toWorktree(a, .{ .path = path, .blob = content, .applied = applied }, .{ .blob = entry.oid, .treeish = wk.commit });
                 content = switch (smudged) {
                     .bytes => |b| b,
-                    else => return error.UnsupportedAttribute,
+                    .file => |kept| try wk.readKept(kept),
+                    // unreachable: no delay is offered here (`can_delay` is
+                    // false), and none is taken that was not.
+                    .delayed => unreachable,
                 };
                 if (wk.commit) |c| {
                     if (applied.isTrue("export-subst")) content = try formatSubst(wk, c, content);
@@ -991,16 +1028,17 @@ fn hasPlaceholder(format: []const u8, leads: []const u8, letters: []const u8) bo
 }
 
 fn formatSubst(wk: *Walk, commit: Oid, src: []const u8) Error![]const u8 {
+    const a = wk.entry.allocator();
     var out: std.ArrayList(u8) = .empty;
     var rest = src;
     while (true) {
         const b = std.mem.find(u8, rest, "$Format:") orelse break;
         const c = std.mem.findScalarPos(u8, rest, b + 8, '$') orelse break;
-        try out.appendSlice(wk.a, rest[0..b]);
-        try pretty.formatCommit(wk.a, wk.io, .{ .db = wk.repo.objectDatabase(), .oid = commit, .format = rest[b + 8 .. c] }, &out, try wk.formatContext(rest[b + 8 .. c]));
+        try out.appendSlice(a, rest[0..b]);
+        try pretty.formatCommit(a, wk.io, .{ .db = wk.repo.objectDatabase(), .oid = commit, .format = rest[b + 8 .. c] }, &out, try wk.formatContext(rest[b + 8 .. c]));
         rest = rest[c + 1 ..];
     }
-    try out.appendSlice(wk.a, rest);
+    try out.appendSlice(a, rest);
     return out.items;
 }
 
@@ -1101,11 +1139,13 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         try worktree.addTreeAttributes(a, io, db, &attrs, &flat);
     }
     const rules = try repo.worktreeRules();
+    var configured: ?content_filter.Drivers = if (options.filters == null) try repo.loadFilters(io, .{}) else null;
+    defer if (configured) |*drivers| drivers.deinit(io);
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(repo.topDirectory()),
         .kind = db.objectFormat(),
         .core = rules.core,
-        .required_filters = try repo.requiredFilters(a),
+        .drivers = options.filters orelse &configured.?,
         .programs = options.programs,
     });
     defer conv.deinit(io);
@@ -1113,6 +1153,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     var wk: Walk = .{
         .gpa = gpa,
         .a = a,
+        .entry = .init(gpa),
         .io = io,
         .repo = repo,
         .options = options,
@@ -1206,7 +1247,8 @@ const Filter = struct {
     }
 
     /// The archive's end: gzip's, or `<command> [-<level>]` run through
-    /// the shell with the tar on its input and its output the archive.
+    /// the shell with the tar on its input and its output the archive,
+    /// written as it is read.
     fn finish(f: *Filter, gpa: Allocator, io: Io, options: Options, w: *Io.Writer) Error!void {
         if (f.gzip != null) return f.gzip_writer.finish();
         const line = f.command orelse return;
@@ -1215,15 +1257,21 @@ const Filter = struct {
         defer command.deinit(gpa);
         try command.appendSlice(gpa, line);
         if (options.level) |l| try command.print(gpa, " -{d}", .{l});
-        var outcome = try program.run(gpa, io, programs, .{
+        // Not written when nothing is captured.
+        var unheard = Io.Writer.Discarding.init(&.{});
+        const term = try program.runInto(gpa, io, programs, .{
             .argv = &.{command.items},
             .shell = true,
             .stderr = if (options.filter_messages != null) .capture else .inherit,
-        }, .{ .input = f.piped.written() });
-        defer outcome.deinit(gpa);
-        if (options.filter_messages) |messages| try messages.writeAll(outcome.stderr);
-        if (!outcome.succeeded()) return error.FilterFailed;
-        try w.writeAll(outcome.stdout);
+        }, .{
+            .sinks = .{ .stdout = w, .stderr = options.filter_messages orelse &unheard.writer },
+            .run = .{ .input = f.piped.written() },
+        });
+        const succeeded = switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!succeeded) return error.FilterFailed;
     }
 
     fn deinit(f: *Filter) void {

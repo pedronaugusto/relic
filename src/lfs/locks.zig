@@ -13,14 +13,21 @@
 //! show it offline: the listing at `<lfs>/cache/locks/<ref>/remote` and the
 //! split at `<lfs>/cache/locks/<ref>/verifiable`, under the repository's LFS
 //! directory, in git-lfs's own JSON. A lock taken or given back here updates
-//! both. `Table` is the view a program shows a person: a path, who holds it,
-//! since when, and whether it is the person themselves.
+//! those that are there, and makes neither: a file that held one lock would
+//! say it is all the server has. A lock taken with no split to add it to is
+//! kept beside them, in `taken`, a list in the same JSON that git-lfs does
+//! not read, until a verify brings the split. `Table` is the view a program
+//! shows a person: a path, who holds it, since when, and whether it is the
+//! person themselves.
 //!
 //! A path with the `lockable` attribute is kept read-only in the working tree
 //! unless the person holds its lock, which is how git-lfs reminds someone to
 //! take a lock before editing a file nobody can merge. `fixWriteFlags` sets
-//! the bits as git-lfs's post-checkout hook sets them, from the cached split,
-//! and `lock` and `unlock` set them for the path they touch.
+//! the bits as git-lfs's post-checkout hook sets them, from what is cached for
+//! every ref, since a lock is still held once another branch is checked out;
+//! and `lock` and `unlock` set them for the path they touch. A lock taken by
+//! git-lfs is known here once a verify has listed it: the record git-lfs
+//! keeps of its own (`lockcache.db`) is not read.
 //! `lfs.setlockablereadonly` false turns all of it off, as in git-lfs.
 
 const ErrorNamespace = @This();
@@ -41,6 +48,7 @@ const lfsapi = @import("api.zig");
 const lfs_settings = @import("settings.zig");
 const lfsssh = @import("ssh.zig");
 const time_text = @import("time_text.zig");
+const go_text = @import("go_text.zig");
 const index_mod = core.index;
 
 const Repository = repo_mod.Repository;
@@ -62,7 +70,7 @@ pub const Error = error{
     /// A path that is not inside the working tree, or is a directory.
     InvalidLockPath,
 } || attributes.Error || lfsapi.Error || fs.AtomicWriteError || Io.Dir.CreateDirPathError || Io.Dir.StatFileError ||
-    Io.Dir.SetFilePermissionsError || repo_mod.Error || index_mod.ReadError ||
+    Io.Dir.SetFilePermissionsError || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.DeleteFileError || repo_mod.Error || index_mod.ReadError ||
     lfs_settings.Settings.LoadRepoError || lfs.Lfs.LoadError;
 
 /// A lock, as the server reports it. Every slice is owned by whatever
@@ -206,17 +214,25 @@ fn nonEmpty(text: []const u8) ?[]const u8 {
 /// Errors from writing a lock as git-lfs's `json.Encoder` writes one.
 const WriteLockError = Io.Writer.Error || error{UnwritableTime};
 
+/// A string value as git-lfs's Go writes it. A path or an owner need not be
+/// UTF-8, and is a string all the same.
+fn writeText(s: *std.json.Stringify, text: []const u8) Io.Writer.Error!void {
+    try s.beginWriteRaw();
+    try go_text.writeString(s.writer, text);
+    s.endWriteRaw();
+}
+
 fn writeLock(s: *std.json.Stringify, l: Lock) WriteLockError!void {
     try s.beginObject();
     try s.objectField("id");
-    try s.write(l.id);
+    try writeText(s, l.id);
     try s.objectField("path");
-    try s.write(l.path);
+    try writeText(s, l.path);
     if (l.owner) |o| {
         try s.objectField("owner");
         try s.beginObject();
         try s.objectField("name");
-        try s.write(o);
+        try writeText(s, o);
         try s.endObject();
     }
     try s.objectField("locked_at");
@@ -306,7 +322,7 @@ pub fn writeLockAnswer(w: *Io.Writer, l: ?Lock, message: ?[]const u8) WriteAnswe
     }
     if (message) |text| {
         try s.objectField("message");
-        try s.write(text);
+        try writeText(&s, text);
     }
     try s.endObject();
 }
@@ -319,7 +335,7 @@ pub fn writeListPage(w: *Io.Writer, page: []const Lock, next_cursor: ?[]const u8
     try writeLockArray(&s, page);
     if (next_cursor) |c| {
         try s.objectField("next_cursor");
-        try s.write(c);
+        try writeText(&s, c);
     }
     try s.endObject();
 }
@@ -334,7 +350,7 @@ pub fn writeVerifyPage(w: *Io.Writer, ours: []const Lock, theirs: []const Lock, 
     try writeLockArray(&s, theirs);
     if (next_cursor) |c| {
         try s.objectField("next_cursor");
-        try s.write(c);
+        try writeText(&s, c);
     }
     try s.endObject();
 }
@@ -412,13 +428,13 @@ fn writeRef(s: *std.json.Stringify, ref: ?[]const u8) Io.Writer.Error!void {
     try s.objectField("ref");
     try s.beginObject();
     try s.objectField("name");
-    try s.write(name);
+    try writeText(s, name);
     try s.endObject();
 }
 
 /// Take the lock on `path`, as `git lfs lock <path>` takes it. On success the
-/// file, when it is there, is made writable, and the caches say the lock is
-/// the person's.
+/// file, when it is there, is made writable, and what is cached says the lock
+/// is the person's.
 pub const LockOptions = struct { path: []const u8, request: Options = .{} };
 pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, with: LockOptions) Self.Error!Acquired {
     const path = with.path;
@@ -438,7 +454,7 @@ pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
         var s: std.json.Stringify = .{ .writer = &body.writer };
         s.beginObject() catch return error.OutOfMemory;
         s.objectField("path") catch return error.OutOfMemory;
-        s.write(path) catch return error.OutOfMemory;
+        writeText(&s, path) catch return error.OutOfMemory;
         writeRef(&s, ref) catch return error.OutOfMemory;
         s.endObject() catch return error.OutOfMemory;
     }
@@ -464,7 +480,7 @@ pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
     return .{ .locked = taken };
 }
 
-/// A lock taken: the caches say it is the person's, and the file asked
+/// A lock taken: what is cached says it is the person's, and the file asked
 /// for — `path`, never the path the server answered with — is made
 /// writable, as git-lfs's `LockFile` makes the path it asked about writable.
 fn tookLock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, taken: Lock, path: []const u8, ref: ?[]const u8) Error!void {
@@ -489,7 +505,7 @@ fn unlockAsked(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Reposito
     const ref = try refFor(arena, io, repo, options);
     if (try server.client.sshTransfer(io, .upload)) |t| {
         const released = try sshUnlock(arena, io, server, t, id, ref);
-        try gaveBack(arena, io, server, repo, released, asked, id, ref);
+        try gaveBack(arena, io, server, repo, released, asked, id);
         return released;
     }
     var body: Io.Writer.Allocating = .init(arena);
@@ -529,19 +545,20 @@ fn unlockAsked(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Reposito
         }
     }
     const released = answer.lock orelse return error.LockRefused;
-    try gaveBack(arena, io, server, repo, released, asked, id, ref);
+    try gaveBack(arena, io, server, repo, released, asked, id);
     return released;
 }
 
-/// A lock given back: the caches forget it, and the file is read-only
-/// again when it is lockable. The file is the one the caller `asked` about;
-/// for a lock given back by id, the path the server answered with, only
-/// when it is a plain path inside the working tree — a server cannot
-/// reach any other file.
-fn gaveBack(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, released: Lock, asked: ?[]const u8, id: []const u8, ref: ?[]const u8) Error!void {
-    var cache = try Cache.load(arena, io, server, ref);
-    try cache.remove(arena, id);
-    try cache.save(arena, io, server, ref);
+/// A lock given back: the caches forget it, whichever ref it was cached
+/// for, and the file is read-only again when it is lockable. The file is the
+/// one the caller `asked` about; for a lock given back by id, the path the
+/// server answered with, only when it is a plain path inside the working
+/// tree — a server cannot reach any other file.
+fn gaveBack(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, released: Lock, asked: ?[]const u8, id: []const u8) Error!void {
+    for (try Cache.refs(arena, io, server.store())) |ref| {
+        var cache = try Cache.load(arena, io, server, ref);
+        if (try cache.remove(arena, id)) try cache.save(arena, io, server, ref);
+    }
     // A path the server answered with that is no plain path inside the
     // working tree names no file here.
     const path = asked orelse (if (checkPath(released.path)) released.path else |_| null) orelse return;
@@ -661,6 +678,8 @@ pub fn list(io: Io, server: *lfsapi.Server, repo: *Repository, filter: Filter, o
         var cache = try Cache.load(arena, io, server, ref);
         cache.remote = out.locks;
         cache.have_remote = true;
+        // One the server does not list any more was broken.
+        cache.taken = try Cache.within(arena, cache.taken, out.locks);
         try cache.save(arena, io, server, ref);
     }
     return out;
@@ -697,7 +716,7 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
             writeRef(&s, ref) catch return error.OutOfMemory;
             if (cursor) |c| {
                 s.objectField("cursor") catch return error.OutOfMemory;
-                s.write(c) catch return error.OutOfMemory;
+                writeText(&s, c) catch return error.OutOfMemory;
             }
             s.endObject() catch return error.OutOfMemory;
         }
@@ -724,6 +743,7 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
     cache.ours = out.ours;
     cache.theirs = out.theirs;
     cache.have_verifiable = true;
+    cache.taken = &.{};
     try cache.save(arena, io, server, ref);
     return out;
 }
@@ -907,11 +927,15 @@ fn checkPath(path: []const u8) Error!void {
 // The cache git-lfs keeps
 //=====================================================================
 
-/// The last listing and the last split, as git-lfs keeps them.
+/// The last listing and the last split, as git-lfs keeps them, and the locks
+/// taken since that no split holds.
 pub const Cache = struct {
     remote: []const Lock = &.{},
     ours: []const Lock = &.{},
     theirs: []const Lock = &.{},
+    /// Locks taken here with no split cached to add them to: the person's.
+    /// None once there is a split.
+    taken: []const Lock = &.{},
     have_remote: bool = false,
     have_verifiable: bool = false,
 
@@ -927,18 +951,9 @@ pub const Cache = struct {
     pub fn read(a: Allocator, io: Io, store: *const lfs.Store, ref: ?[]const u8) Self.Error!Cache {
         var c: Cache = .{};
         const dir = try dirPath(a, store, ref);
-        const remote_path = try a.print("{s}/remote", .{dir});
-        if (try fs.readFileAlloc(a, io, store.base.get(), remote_path, 64 << 20)) |bytes| {
-            const parsed: ?ListPage = parseListPage(a, .init(bytes)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // A cached page that does not parse is no cache: the
-                // locks are asked for again.
-                error.MalformedResponse => null,
-            };
-            if (parsed) |page| {
-                c.remote = page.locks;
-                c.have_remote = true;
-            }
+        if (try readList(a, io, store, try a.print("{s}/remote", .{dir}))) |held| {
+            c.remote = held;
+            c.have_remote = true;
         }
         const verifiable_path = try a.print("{s}/verifiable", .{dir});
         if (try fs.readFileAlloc(a, io, store.base.get(), verifiable_path, 64 << 20)) |bytes| {
@@ -954,25 +969,86 @@ pub const Cache = struct {
                 c.have_verifiable = true;
             }
         }
+        if (!c.have_verifiable) {
+            c.taken = (try readList(a, io, store, try a.print("{s}/taken", .{dir}))) orelse &.{};
+        }
         return c;
+    }
+
+    /// The locks in the file at `path`, or null when there is none or it
+    /// does not parse, which is no cache: the locks are asked for again.
+    fn readList(a: Allocator, io: Io, store: *const lfs.Store, path: []const u8) Error!?[]const Lock {
+        const bytes = (try fs.readFileAlloc(a, io, store.base.get(), path, 64 << 20)) orelse return null;
+        const page = parseListPage(a, .init(bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MalformedResponse => return null,
+        };
+        return page.locks;
     }
 
     fn load(a: Allocator, io: Io, server: *lfsapi.Server, ref: ?[]const u8) Error!Cache {
         return read(a, io, server.store(), ref);
     }
 
-    fn addOurs(c: *Cache, a: Allocator, l: Lock) Allocator.Error!void {
-        try c.remove(a, l.id);
-        c.ours = try std.mem.concat(a, Lock, &.{ c.ours, &.{l} });
-        c.remote = try std.mem.concat(a, Lock, &.{ c.remote, &.{l} });
-        c.have_verifiable = true;
-        c.have_remote = true;
+    /// The refs something is cached for, in no order; null is no ref's own.
+    fn refs(a: Allocator, io: Io, store: *const lfs.Store) Error![]const ?[]const u8 {
+        var out: std.ArrayList(?[]const u8) = .empty;
+        var dir = store.base.get().openDir(io, try dirPath(a, store, null), .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return &.{},
+            else => |e| return e,
+        };
+        defer dir.close(io);
+        try refsUnder(a, io, dir, null, &out);
+        return out.items;
     }
 
-    fn remove(c: *Cache, a: Allocator, id: []const u8) Allocator.Error!void {
-        c.ours = try without(a, c.ours, id);
-        c.theirs = try without(a, c.theirs, id);
-        c.remote = try without(a, c.remote, id);
+    /// The refs cached in `dir`, which is `ref`'s own, and below it.
+    fn refsUnder(a: Allocator, io: Io, dir: Io.Dir, ref: ?[]const u8, out: *std.ArrayList(?[]const u8)) Error!void {
+        var cached = false;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const named = for ([_][]const u8{ "remote", "verifiable", "taken" }) |name| {
+                if (std.mem.eql(u8, entry.name, name)) break true;
+            } else false;
+            // A filesystem that does not say what an entry is leaves it to
+            // the open.
+            if (entry.kind != .directory and entry.kind != .unknown) {
+                if (named) cached = true;
+                continue;
+            }
+            const below = if (ref) |r| try a.print("{s}/{s}", .{ r, entry.name }) else try a.dupe(u8, entry.name);
+            var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.NotDir => {
+                    if (named) cached = true;
+                    continue;
+                },
+                else => |e| return e,
+            };
+            defer sub.close(io);
+            try refsUnder(a, io, sub, below, out);
+        }
+        if (cached) try out.append(a, ref);
+    }
+
+    /// A lock taken: in the listing and the split where they are cached,
+    /// and kept apart where there is no split to say it is the person's.
+    fn addOurs(c: *Cache, a: Allocator, l: Lock) Allocator.Error!void {
+        _ = try c.remove(a, l.id);
+        if (c.have_remote) c.remote = try std.mem.concat(a, Lock, &.{ c.remote, &.{l} });
+        const own = if (c.have_verifiable) &c.ours else &c.taken;
+        own.* = try std.mem.concat(a, Lock, &.{ own.*, &.{l} });
+    }
+
+    /// Forget the lock with `id`: whether anything held it.
+    fn remove(c: *Cache, a: Allocator, id: []const u8) Allocator.Error!bool {
+        var found = false;
+        for ([_]*[]const Lock{ &c.ours, &c.theirs, &c.remote, &c.taken }) |held| {
+            const left = try without(a, held.*, id);
+            if (left.len != held.len) found = true;
+            held.* = left;
+        }
+        return found;
     }
 
     fn without(a: Allocator, locks: []const Lock, id: []const u8) Allocator.Error![]const Lock {
@@ -983,24 +1059,49 @@ pub const Cache = struct {
         return out.items;
     }
 
+    /// Those of `locks` that `listed` holds too, by id.
+    fn within(a: Allocator, locks: []const Lock, listed: []const Lock) Allocator.Error![]const Lock {
+        var out: std.ArrayList(Lock) = .empty;
+        for (locks) |l| {
+            for (listed) |other| {
+                if (!std.mem.eql(u8, l.id, other.id)) continue;
+                try out.append(a, l);
+                break;
+            }
+        }
+        return out.items;
+    }
+
     fn save(c: *const Cache, a: Allocator, io: Io, server: *lfsapi.Server, ref: ?[]const u8) Error!void {
         const store = server.store();
         const dir_path = try dirPath(a, store, ref);
-        try store.base.get().createDirPath(io, dir_path);
+        try store.makeDirs(io, dir_path);
         var dir = try store.base.get().openDir(io, dir_path, .{});
         defer dir.close(io);
-        if (c.have_remote) {
-            var out: Io.Writer.Allocating = .init(a);
-            var s: std.json.Stringify = .{ .writer = &out.writer };
-            const written = encoded(&out, writeLockArray(&s, c.remote)) catch return error.OutOfMemory;
-            try fs.atomicWrite(io, dir, "remote", written, .{ .prefix = ".relic-locks-", .sync = .none });
-        }
+        if (c.have_remote) try saveList(a, io, dir, "remote", c.remote, store.shared);
         if (c.have_verifiable) {
             var out: Io.Writer.Allocating = .init(a);
             var s: std.json.Stringify = .{ .writer = &out.writer };
             const written = encoded(&out, writeVerifiable(&s, c.ours, c.theirs)) catch return error.OutOfMemory;
-            try fs.atomicWrite(io, dir, "verifiable", written, .{ .prefix = ".relic-locks-", .sync = .none });
+            try saveFile(io, dir, "verifiable", written, store.shared);
         }
+        if (c.taken.len != 0) return saveList(a, io, dir, "taken", c.taken, store.shared);
+        dir.deleteFile(io, "taken") catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+    }
+
+    fn saveList(a: Allocator, io: Io, dir: Io.Dir, name: []const u8, held: []const Lock, shared: fs.Shared) Error!void {
+        var out: Io.Writer.Allocating = .init(a);
+        var s: std.json.Stringify = .{ .writer = &out.writer };
+        const written = encoded(&out, writeLockArray(&s, held)) catch return error.OutOfMemory;
+        try saveFile(io, dir, name, written, shared);
+    }
+
+    fn saveFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, shared: fs.Shared) Error!void {
+        try fs.atomicWrite(io, dir, name, bytes, .{ .prefix = ".relic-locks-", .sync = .none });
+        try fs.adjustShared(io, dir, name, shared);
     }
 };
 
@@ -1040,13 +1141,17 @@ pub const Table = struct {
     }
 
     /// The table from what is cached for `ref`, with no network: the split
-    /// when there is one, else the listing. What a program shows offline.
+    /// when there is one, else the listing and the locks taken here, which
+    /// are the person's. What a program shows offline.
     pub fn cached(gpa: Allocator, io: Io, store: *const lfs.Store, ref: ?[]const u8) Self.Error!Table {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         const c = try Cache.read(scratch.allocator(), io, store, ref);
         if (c.have_verifiable) return fromVerified(gpa, c.ours, c.theirs);
-        return fromListing(gpa, c.remote);
+        var t = try fromListing(gpa, c.remote);
+        errdefer t.deinit();
+        for (c.taken) |l| try t.put(l, true);
+        return t;
     }
 
     fn put(t: *Table, l: Lock, ours: ?bool) Allocator.Error!void {
@@ -1059,9 +1164,14 @@ pub const Table = struct {
         });
     }
 
-    /// Who holds `path`, or `null` when nobody does.
+    /// Who holds `path`, or `null` when nobody does. A path that is not
+    /// UTF-8 is found by what the server's JSON made of it.
     pub fn find(t: *const Table, path: []const u8) ?Entry {
-        return t.entries.get(path);
+        if (t.entries.get(path)) |e| return e;
+        if (std.unicode.utf8ValidateSlice(path)) return null;
+        var it = t.entries.iterator();
+        while (it.next()) |e| if (go_text.same(e.key_ptr.*, path)) return e.value_ptr.*;
+        return null;
     }
 
     /// Release everything.
@@ -1123,6 +1233,50 @@ pub const Fixed = struct {
     writable: u32 = 0,
 };
 
+/// The paths whose locks the person holds, by what is cached for every ref: a
+/// lock is held whatever branch is checked out. The split of the ref asked
+/// about is taken at its word; from the others the newest lock on a path
+/// decides, since each is as old as the last time its ref was asked about.
+/// Paths are as JSON keeps them.
+const Holding = struct {
+    here: std.StringHashMapUnmanaged(void) = .empty,
+    newest: std.StringHashMapUnmanaged(Newest) = .empty,
+
+    const Newest = struct { at: time_text.GoTime.Instant, ours: bool };
+
+    fn load(arena: Allocator, io: Io, store: *const lfs.Store, ref: ?[]const u8) Error!Holding {
+        var h: Holding = .{};
+        const own = try Cache.read(arena, io, store, ref);
+        for ([_][]const Lock{ own.ours, own.taken }) |held| {
+            for (held) |l| try h.here.put(arena, try go_text.replaced(arena, l.path), {});
+        }
+        for (try Cache.refs(arena, io, store)) |cached| {
+            const c = try Cache.read(arena, io, store, cached);
+            for ([_][]const Lock{ c.ours, c.taken }) |held| {
+                for (held) |l| try h.note(arena, l, true);
+            }
+            for (c.theirs) |l| try h.note(arena, l, false);
+        }
+        return h;
+    }
+
+    fn note(h: *Holding, arena: Allocator, l: Lock, ours: bool) Allocator.Error!void {
+        const at = l.locked_at.instant();
+        const gop = try h.newest.getOrPut(arena, try go_text.replaced(arena, l.path));
+        if (gop.found_existing) switch (at.compare(gop.value_ptr.at)) {
+            .lt => return,
+            .eq => if (gop.value_ptr.ours) return,
+            .gt => {},
+        };
+        gop.value_ptr.* = .{ .at = at, .ours = ours };
+    }
+
+    fn has(h: *const Holding, path: []const u8) bool {
+        if (h.here.contains(path)) return true;
+        return if (h.newest.get(path)) |lock_on| lock_on.ours else false;
+    }
+};
+
 /// What `fixWriteFlags` fixes, and how it decides.
 pub const Fix = struct {
     /// Only these files, or every lockable one when null.
@@ -1130,16 +1284,17 @@ pub const Fix = struct {
     /// The environment git-lfs would run in, for
     /// `GIT_LFS_SET_LOCKABLE_READONLY`.
     environ: *const std.process.Environ.Map,
-    /// The ref whose cached split of the locks says whose each is.
+    /// The ref whose cached split of the locks is taken at its word that a
+    /// lock is the person's, whatever a newer one of another ref's says.
     request: Options = .{},
 };
 
 /// Make every lockable file in the working tree — or only `fix.paths` —
 /// read-only unless the person holds its lock, and writable if they do, as
 /// git-lfs's post-checkout hook does after a checkout. Whose a lock is comes
-/// from the cached split for `fix.request.ref`; nothing is sent. Nothing is
-/// done when `lfs.setlockablereadonly` is false, or
-/// `GIT_LFS_SET_LOCKABLE_READONLY` in `fix.environ`.
+/// from what is cached (`Holding`); nothing is sent. Nothing is done when
+/// `lfs.setlockablereadonly` is false, or `GIT_LFS_SET_LOCKABLE_READONLY` in
+/// `fix.environ`.
 pub fn fixWriteFlags(gpa: Allocator, io: Io, repo: *Repository, fix: Fix) Self.Error!Fixed {
     var fixed: Fixed = .{};
     const wt = repo.workDirectory() orelse return fixed;
@@ -1152,22 +1307,19 @@ pub fn fixWriteFlags(gpa: Allocator, io: Io, repo: *Repository, fix: Fix) Self.E
     var store_settings = try lfs.Lfs.load(gpa, &settings, .{ .common_dir = .of(repo.commonDirectory()), .shared = repo.sharedPermissions() });
     defer store_settings.deinit();
     const ref = try refFor(arena, io, repo, fix.request);
-    const cache = try Cache.read(arena, io, &store_settings.store, ref);
-    var ours: std.StringHashMapUnmanaged(void) = .empty;
-    for (cache.ours) |l| try ours.put(arena, l.path, {});
-
+    const holding: Holding = try .load(arena, io, &store_settings.store, ref);
     var lockables = try Lockables.load(io, repo);
     defer lockables.deinit();
-    var index = try repo.openIndex(io);
-    defer index.deinit();
     const candidates: []const []const u8 = fix.paths orelse blk: {
+        var index = try repo.openIndex(io);
+        defer index.deinit();
         const all = try arena.alloc([]const u8, index.entries.items.len);
         for (index.entries.items, all) |e, *p| p.* = try arena.dupe(u8, e.path);
         break :blk all;
     };
     for (candidates) |path| {
         if (!try lockables.isLockable(arena, io, path)) continue;
-        const writable = ours.contains(path);
+        const writable = holding.has(try go_text.replaced(arena, path));
         if (try setWritable(io, wt, path, writable)) {
             if (writable) fixed.writable += 1 else fixed.read_only += 1;
         }
@@ -1230,6 +1382,28 @@ test "a lock is written to the cache as git-lfs writes it" {
     var r: std.json.Stringify = .{ .writer = &refused.writer };
     const late = time_text.GoTime.parse("2006-01-02T15:04:05+24:00").?;
     try testing.expectEqualStrings("", try encoded(&refused, writeLockArray(&r, &.{.{ .id = "1", .path = "x", .locked_at = late }})));
+}
+
+test "a lock whose path and owner are not UTF-8 is read back, and its path finds it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const held: Lock = .{ .id = "1", .path = "a\xff.bin", .owner = "ad\xe9", .locked_at = time_text.GoTime.parse("2026-09-24T10:01:00Z").? };
+    const other: Lock = .{ .id = "2", .path = "b.bin", .locked_at = held.locked_at };
+    var list_text: Io.Writer.Allocating = .init(a);
+    try writeLockList(&list_text.writer, &.{ held, other });
+    const page = try parseListPage(a, .init(list_text.written()));
+    try testing.expectEqual(@as(usize, 2), page.locks.len);
+    try testing.expectEqualStrings("a\u{fffd}.bin", page.locks[0].path);
+    try testing.expectEqualStrings("ad\u{fffd}", page.locks[0].owner.?);
+    var split_text: Io.Writer.Allocating = .init(a);
+    try writeVerifyPage(&split_text.writer, &.{held}, &.{other}, "\xff");
+    const split = try parseVerifyPage(a, .init(split_text.written()));
+    var table = try Table.fromVerified(testing.allocator, split.ours, split.theirs);
+    defer table.deinit();
+    try testing.expectEqualStrings("1", table.find("a\xff.bin").?.id);
+    try testing.expectEqualStrings("2", table.find("b.bin").?.id);
+    try testing.expect(table.find("a\xffb.bin") == null);
 }
 
 test "a lock path is inside the tree" {

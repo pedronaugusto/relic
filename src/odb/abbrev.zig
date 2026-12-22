@@ -10,6 +10,7 @@
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
+const shakedown = @import("shakedown");
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
@@ -66,7 +67,7 @@ pub fn unique(io: Io, db: *odb_mod.Odb, oid: Oid, min_len: usize, buf: *[hash.ma
     const full = oid.hex(buf);
     var len = @min(@max(min_len, minimum), full.len);
     while (len < full.len) : (len += 1) {
-        _ = db.findPrefix(io, full[0..len]) catch |err| switch (err) {
+        _ = db.findPrefixOpen(io, full[0..len]) catch |err| switch (err) {
             error.AmbiguousPrefix => continue,
             // An object the database does not hold is named by any prefix;
             // git prints the shortest.
@@ -113,7 +114,46 @@ test "a short name grows until it names one object" {
     try expect.equal(pair.?[0], try db.findPrefix(io, short));
 }
 
-test "a packed object is found by any prefix that names it alone" {
+test "shortening names lists each loose object directory once, and sees what was written since" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "objects/pack");
+    const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
+    defer objects.close(io);
+    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
+    defer db.deinit(io);
+    const oids = try gpa.alloc(Oid, 1000);
+    defer gpa.free(oids);
+    for (oids, 0..) |*oid, n| {
+        var text: [32]u8 = undefined;
+        oid.* = try db.write(io, .blob, try std.mem.print(&text, "{d}\n", .{n}));
+    }
+
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    const counted = faults.io();
+    var buf: [hash.max_hex_len]u8 = undefined;
+    for (oids) |oid| _ = try unique(counted, &db, oid, 4, &buf);
+    try std.testing.expect(faults.count(.dirOpenDir) != 0);
+    try std.testing.expect(faults.count(.dirOpenDir) <= 256);
+    for (oids) |oid| try expect.equal(oid, try db.findPrefix(io, try unique(io, &db, oid, 4, &buf)));
+
+    // One more, by this database and by another, is told from the rest.
+    var other = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
+    defer other.deinit(io);
+    for (0..200) |n| {
+        var text: [32]u8 = undefined;
+        const content = try std.mem.print(&text, "more {d}\n", .{n});
+        const by_other = n % 2 == 1;
+        const oid = try (if (by_other) &other else &db).write(io, .blob, content);
+        if (by_other) try db.refresh(io);
+        try expect.equal(oid, try db.findPrefix(io, try unique(io, &db, oid, 4, &buf)));
+    }
+}
+
+test "an object, loose or in a pack, is found by any prefix that names it alone" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -129,40 +169,42 @@ test "a packed object is found by any prefix that names it alone" {
         var text: [32]u8 = undefined;
         oid.* = try db.write(io, .blob, try std.mem.print(&text, "{d}\n", .{n}));
     }
-    _ = try db.repack(io, .{});
+    for ([_]enum { loose, in_pack }{ .loose, .in_pack }) |where| {
+        if (where == .in_pack) _ = try db.repack(io, .{});
 
-    // Every length from one digit, odd ones too, and in capitals, against
-    // the answer a look at every name gives.
-    var prng: std.Random.DefaultPrng = .init(0x5eed);
-    const random = prng.random();
-    for (0..400) |_| {
-        var hex_buf: [hash.max_hex_len]u8 = undefined;
-        const full = oids[random.uintLessThan(usize, oids.len)].hex(&hex_buf);
-        var prefix_buf: [hash.max_hex_len]u8 = undefined;
-        const prefix = prefix_buf[0 .. 1 + random.uintLessThan(usize, 8)];
-        @memcpy(prefix, full[0..prefix.len]);
-        // Sometimes a prefix that names nothing.
-        if (random.boolean()) prefix[prefix.len - 1] = "0123456789abcdef"[random.uintLessThan(usize, 16)];
-        if (random.boolean()) for (prefix) |*c| {
-            c.* = std.ascii.toUpper(c.*);
-        };
-        var expected: ?Oid = null;
-        var ambiguous = false;
-        for (oids) |oid| {
-            if (!oid.startsWithHex(prefix)) continue;
-            if (expected != null) ambiguous = true;
-            expected = oid;
-        }
-        const got = db.findPrefix(io, prefix);
-        if (prefix.len < 2) {
-            // The database asks for two digits at least.
-            try expect.failure(error.ObjectNotFound, got);
-        } else if (ambiguous) {
-            try expect.failure(error.AmbiguousPrefix, got);
-        } else if (expected) |oid| {
-            try std.testing.expect((try got).eql(oid));
-        } else {
-            try expect.failure(error.ObjectNotFound, got);
+        // Every length from one digit, odd ones too, and in capitals, against
+        // the answer a look at every name gives.
+        var prng: std.Random.DefaultPrng = .init(0x5eed);
+        const random = prng.random();
+        for (0..400) |_| {
+            var hex_buf: [hash.max_hex_len]u8 = undefined;
+            const full = oids[random.uintLessThan(usize, oids.len)].hex(&hex_buf);
+            var prefix_buf: [hash.max_hex_len]u8 = undefined;
+            const prefix = prefix_buf[0 .. 1 + random.uintLessThan(usize, 8)];
+            @memcpy(prefix, full[0..prefix.len]);
+            // Sometimes a prefix that names nothing.
+            if (random.boolean()) prefix[prefix.len - 1] = "0123456789abcdef"[random.uintLessThan(usize, 16)];
+            if (random.boolean()) for (prefix) |*c| {
+                c.* = std.ascii.toUpper(c.*);
+            };
+            var expected: ?Oid = null;
+            var ambiguous = false;
+            for (oids) |oid| {
+                if (!oid.startsWithHex(prefix)) continue;
+                if (expected != null) ambiguous = true;
+                expected = oid;
+            }
+            const got = db.findPrefix(io, prefix);
+            if (prefix.len < 2) {
+                // The database asks for two digits at least.
+                try expect.failure(error.ObjectNotFound, got);
+            } else if (ambiguous) {
+                try expect.failure(error.AmbiguousPrefix, got);
+            } else if (expected) |oid| {
+                try std.testing.expect((try got).eql(oid));
+            } else {
+                try expect.failure(error.ObjectNotFound, got);
+            }
         }
     }
 }

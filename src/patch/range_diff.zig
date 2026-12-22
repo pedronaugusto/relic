@@ -262,15 +262,18 @@ const Reader = struct {
         }
 
         var patch: Patch = .{ .oid = oid, .text = "", .diff_offset = 0, .diff_size = 0 };
-        if (commit.parents.len > 0 or r.show_root) {
-            const parent_tree: ?Oid = if (commit.parents.len == 0) null else blk: {
-                const p = try db.read(r.io, commit.parents[0]);
+        const parents = rev_walk.parentsOf(db, oid, commit.parents);
+        if (parents.len > 0 or r.show_root) {
+            const parent_tree: ?Oid = if (parents.len == 0) null else blk: {
+                const p = try db.read(r.io, parents[0]);
                 defer db.allocator().free(p.bytes);
                 var parent = try object.Commit.parse(r.gpa, db.objectFormat(), p.bytes);
                 defer parent.deinit();
                 break :blk parent.tree;
             };
-            var changes = try diff.tree(r.gpa, r.io, db, .{ .old = parent_tree, .new = commit.tree }, .{ .renames = r.renames, .order = r.order });
+            var renames = r.renames;
+            if (renames) |*pairing| pairing.drivers = r.drivers();
+            var changes = try diff.tree(r.gpa, r.io, db, .{ .old = parent_tree, .new = commit.tree }, .{ .renames = renames, .order = r.order });
             defer changes.deinit();
             for (changes.items) |change| {
                 if (change.old != null and change.new != null and typeChanged(change.old.?.mode, change.new.?.mode)) {
@@ -284,6 +287,11 @@ const Reader = struct {
         return patch;
     }
 
+    /// The drivers the files take.
+    fn drivers(r: *Reader) driver.Drivers {
+        return .{ .attrs = if (r.attrs) |*attrs| attrs else null, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
+    }
+
     /// One file of the commit: ` ## <name> ##` for its `diff --git` header,
     /// then its hunks, an `@@` line carrying the file's name before the
     /// function's, and each line with its own sign.
@@ -295,8 +303,7 @@ const Reader = struct {
         const same = (if (old) |o| o.oid else zero).eql(if (new) |n| n.oid else zero);
         var pair: diff.FilePair = undefined;
         if (!same) {
-            const drivers: driver.Drivers = .{ .attrs = if (r.attrs) |*attrs| attrs else null, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
-            try pair.init(r.gpa, r.io, .{ .db = r.repo.objectDatabase(), .drivers = drivers, .textconv = r.textconv }, sides);
+            try pair.init(r.gpa, r.io, .{ .db = r.repo.objectDatabase(), .drivers = r.drivers(), .textconv = r.textconv }, sides);
             if (pair.silent(change.status)) {
                 pair.deinit();
                 return;
@@ -547,11 +554,12 @@ fn diffSize(differ: *parallax.Differ, io: Io, a: []const u8, b: []const u8) diff
     return @intCast(@min(count, std.math.maxInt(i32)));
 }
 
-/// `cost[column + n * row]`, as `computeAssignment` reads it.
+/// `cost[column + n * row]`, as `computeAssignment` reads it: wider than
+/// it is kept, so that the prices taken from the costs always fit.
 const Costs = struct {
     cost: []const i32,
     n: usize,
-    fn at(s: Costs, column: i32, row: i32) i32 {
+    fn at(s: Costs, column: i32, row: i32) i64 {
         return s.cost[@as(usize, @intCast(column)) + s.n * @as(usize, @intCast(row))];
     }
 };
@@ -572,7 +580,7 @@ fn computeAssignment(gpa: Allocator, column_count: usize, row_count: usize, cost
 
     @memset(column2row, -1);
     @memset(row2column, -1);
-    const v = try gpa.alloc(i32, column_count);
+    const v = try gpa.alloc(i64, column_count);
     defer gpa.free(v);
     const free_row = try gpa.alloc(i32, row_count);
     defer gpa.free(free_row);
@@ -599,7 +607,7 @@ const Assignment = struct {
     rc: i32,
     column2row: []i32,
     row2column: []i32,
-    v: []i32,
+    v: []i64,
     free_row: []i32,
     free_count: i32 = 0,
 
@@ -668,7 +676,7 @@ const Assignment = struct {
                 k += 1;
                 var u_1 = m.at(j_1, i) - v[@intCast(j_1)];
                 var j_2: i32 = -1;
-                var u_2: i32 = std.math.maxInt(i32);
+                var u_2: i64 = std.math.maxInt(i64);
                 var j: i32 = 1;
                 while (j < l.cc) : (j += 1) {
                     const c = m.at(j, i) - v[@intCast(j)];
@@ -716,7 +724,7 @@ const Assignment = struct {
     /// column, the prices updated and the path's assignments flipped.
     fn augmentation(l: *Assignment, gpa: Allocator) Allocator.Error!void {
         const column_count: usize = @intCast(l.cc);
-        const d = try gpa.alloc(i32, column_count);
+        const d = try gpa.alloc(i64, column_count);
         defer gpa.free(d);
         const pred = try gpa.alloc(i32, column_count);
         defer gpa.free(pred);
@@ -750,13 +758,13 @@ const Assignment = struct {
     /// The search of `augmentation` from free row `i_1`: the free column it
     /// reached, the reduced cost of the path there, and how many columns
     /// were scanned before it.
-    fn shortestPath(l: *Assignment, i_1: i32, d: []i32, pred: []i32, col: []i32) struct { column: i32, min: i32, last: i32 } {
+    fn shortestPath(l: *Assignment, i_1: i32, d: []i64, pred: []i32, col: []i32) struct { column: i32, min: i64, last: i32 } {
         const m = l.m;
         const v = l.v;
         var low: i32 = 0;
         var up: i32 = 0;
         var last: i32 = undefined;
-        var min: i32 = undefined;
+        var min: i64 = undefined;
 
         var j: i32 = 0;
         while (j < l.cc) : (j += 1) {

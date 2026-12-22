@@ -10,8 +10,12 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const diff = @import("diff.zig");
 const driver = @import("driver.zig");
+const stat = @import("stat.zig");
+const pathspec = @import("../patterns.zig").pathspec;
+const simplify = @import("../walk/simplify.zig");
 const parallax = @import("parallax");
 const object = @import("../object/object.zig");
+const shakedown = @import("shakedown");
 
 const Oid = hash.Oid;
 
@@ -81,6 +85,7 @@ fn setupMixed(io: Io, repo: *testgit.Repo) anyerror!void {
 
 test {
     _ = @import("input.zig");
+    _ = @import("rename.zig");
 }
 
 test "name-status agrees with git diff-tree" {
@@ -176,6 +181,118 @@ test "a walk of two random trees lists what git diff-tree lists, with and withou
                 return err;
             };
         }
+    }
+}
+
+fn setupCopies(io: Io, repo: *testgit.Repo) anyerror!void {
+    const body = "one\ntwo\nthree\nfour\nfive\n";
+    try repo.writeFile(io, "lib/a.c", body);
+    try repo.writeFile(io, "src/b.c", "six\nseven\neight\nnine\nten\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.writeFile(io, "src/a.c", body);
+    try repo.writeFile(io, "src/deep/b.c", "six\nseven\neight\nnine\nten\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "an unchanged file is a copy's source only among the paths the diff is over, as in git diff-tree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupCopies, gpa, io);
+    defer pair.deinit(gpa, io);
+    var src = try pathspec.parse(gpa, &.{"src"});
+    defer src.deinit();
+    const renames: diff.RenameOptions = .{ .detect_copies = true, .find_copies_harder = true };
+    for ([_]diff.TreeOptions{ .{ .renames = renames }, .{ .renames = renames, .paths = &src }, .{ .renames = renames, .prefix = "src" } }) |options| {
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, options);
+        defer changes.deinit();
+        const whole = options.paths == null and options.prefix.len == 0;
+        const expected = try pair.repo.run(io, &.{ "diff-tree", "--name-status", "-r", "-C", "--find-copies-harder", pair.old_text, pair.new_text, "--", if (whole) "." else "src" });
+        defer gpa.free(expected);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        for (changes.items) |change| {
+            if (change.status == .copied) {
+                try out.writer.print("C{d:0>3}\t{s}\t{s}\n", .{ change.similarity, change.old.?.path, change.new.?.path });
+            } else try out.writer.print("{c}\t{s}\n", .{ change.letter(), change.path() });
+        }
+        try std.testing.expectEqualStrings(expected, out.written());
+    }
+}
+
+fn setupCases(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][]const u8{ "1\n", "2\n" }) |text| {
+        for ([_][]const u8{ "src/deep/a.c", "src/Main", "lib/a.c", "srcs/a.c" }) |path| try repo.writeFile(io, path, text);
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", trimmed(text) });
+    }
+}
+
+fn trimmed(text: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, text, "\n");
+}
+
+test "a pathspec without regard to case reaches into the directories git diff-tree enters for it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupCases, gpa, io);
+    defer pair.deinit(gpa, io);
+    for ([_][]const u8{ ":(icase)SRC/", ":(icase)SRC", ":(icase)SRC/main", ":(icase)Src/DEEP", ":(icase)SRC/D*", ":(icase)S*/deep", ":(icase,glob)SRC/**/A.c", ":(exclude,icase)SRC/DEEP", ":(icase)sr", "SRC/", "src/deep", "src/d*" }) |spec| {
+        var paths = try pathspec.parse(gpa, &.{spec});
+        defer paths.deinit();
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .paths = &paths });
+        defer changes.deinit();
+        const expected = try pair.repo.run(io, &.{ "diff-tree", "--name-status", "-r", pair.old_text, pair.new_text, "--", spec });
+        defer gpa.free(expected);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        for (changes.items) |change| try out.writer.print("{c}\t{s}\n", .{ change.letter(), change.path() });
+        std.testing.expectEqualStrings(expected, out.written()) catch |err| {
+            std.debug.print("-- {s}\n", .{spec});
+            return err;
+        };
+    }
+}
+
+fn setupMovedGitlinks(io: Io, repo: *testgit.Repo) anyerror!void {
+    const one = "1111111111111111111111111111111111111111";
+    const two = "2222222222222222222222222222222222222222";
+    try repo.writeFile(io, "file", "x\n");
+    try repo.writeFile(io, "becomes", "a file, then a gitlink\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "update-index", "--add", "--cacheinfo", "160000," ++ one ++ ",sub", "--cacheinfo", "160000," ++ one ++ ",vendor/lib", "--cacheinfo", "160000," ++ one ++ ",was" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.writeFile(io, "file", "y\n");
+    try repo.writeFile(io, "was", "a gitlink, then a file\n");
+    try repo.exec(io, &.{ "update-index", "--force-remove", "was" });
+    try repo.exec(io, &.{ "add", "file", "was" });
+    try repo.exec(io, &.{ "update-index", "--cacheinfo", "160000," ++ two ++ ",sub", "--cacheinfo", "160000," ++ two ++ ",vendor/lib", "--cacheinfo", "160000," ++ one ++ ",becomes" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "a pathspec ending in a slash names a gitlink and no file, in a diff of two trees and the history of a path as in git diff-tree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupMovedGitlinks, gpa, io);
+    defer pair.deinit(gpa, io);
+    for ([_][]const u8{ "sub/", "sub", "vendor/lib/", "vendor/", "file/", "was/", "becomes/", ":(glob)sub/", ":!sub/" }) |spec| {
+        var paths = try pathspec.parse(gpa, &.{spec});
+        defer paths.deinit();
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .paths = &paths });
+        defer changes.deinit();
+        const expected = try pair.repo.run(io, &.{ "diff-tree", "--name-status", "-r", pair.old_text, pair.new_text, "--", spec });
+        defer gpa.free(expected);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        for (changes.items) |change| try out.writer.print("{c}\t{s}\n", .{ change.letter(), change.path() });
+        std.testing.expectEqualStrings(expected, out.written()) catch |err| {
+            std.debug.print("-- {s}\n", .{spec});
+            return err;
+        };
+        // The history of the paths takes the commit for the same reason.
+        const same = try simplify.sameWithin(gpa, io, &pair.db, pair.old, pair.new, .{ .paths = &paths, .max_depth = object.max_tree_depth });
+        try expect.equal(expected.len == 0, same);
     }
 }
 
@@ -480,6 +597,16 @@ test "rename detection finds what git -M finds" {
         try expect.equal(diff.Status.renamed, change.status);
         try std.testing.expect(change.similarity >= 50);
     }
+    // A limit of any size is one.
+    for ([_]usize{ 0, 1, std.math.maxInt(usize) }) |limit| {
+        var limited = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{ .limit = limit } });
+        defer limited.deinit();
+        try expect.equal(renamed.items.len, limited.items.len);
+        for (renamed.items, limited.items) |want, got| {
+            try expect.equal(want.status, got.status);
+            try std.testing.expectEqualStrings(want.path(), got.path());
+        }
+    }
     const exact = renamed.find("elsewhere.txt").?;
     try expect.equal(@as(u8, 100), exact.similarity);
     try std.testing.expectEqualStrings("exact.txt", exact.old.?.path);
@@ -493,6 +620,142 @@ test "rename detection finds what git -M finds" {
     // git prints `R<score>`; the score is the similarity this computed.
     try std.testing.expect(std.mem.find(u8, expected, "before.txt\tafter.txt") != null);
     try std.testing.expect(std.mem.find(u8, expected, "exact.txt\telsewhere.txt") != null);
+}
+
+/// The files of `changes` as `git diff-tree --name-status` writes them, the
+/// caller's to free.
+fn nameStatus(gpa: std.mem.Allocator, changes: []const diff.Change) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (changes) |change| switch (change.status) {
+        .copied, .renamed => try out.writer.print("{c}{d:0>3}\t{s}\t{s}\n", .{ change.letter(), change.similarity, change.old.?.path, change.new.?.path }),
+        else => try out.writer.print("{c}\t{s}\n", .{ change.letter(), change.path() }),
+    };
+    return out.toOwnedSlice();
+}
+
+fn setupUnlikeSizes(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "large.bin", shakedown.corpus.repeat("a line of the large file\n", 4096));
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.dir.deleteFile(io, "large.bin");
+    try repo.writeFile(io, "small.txt", "a line of the large file\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "files whose sizes rule out a rename are not read to look for one" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupUnlikeSizes, gpa, io);
+    defer pair.deinit(gpa, io);
+    // Reading the large file is refused, so a diff that does fails.
+    var db = try odb_mod.Odb.open(gpa, io, pair.git_dir, .sha1, .{ .max_object_bytes = .fromRaw(16 << 10) });
+    defer db.deinit(io);
+    var changes = try diff.tree(gpa, io, &db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{ .detect_copies = true } });
+    defer changes.deinit();
+    const ours = try nameStatus(gpa, changes.items);
+    defer gpa.free(ours);
+    const theirs = try pair.repo.run(io, &.{ "diff-tree", "--name-status", "-r", "-C", pair.old_text, pair.new_text });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(theirs, ours);
+}
+
+/// The most bytes held to find `files` renames, each of a file of `size`
+/// bytes given another name and a last line of its own.
+fn peakOfRenames(gpa: std.mem.Allocator, io: Io, files: usize, size: usize) !usize {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const text = try gpa.alloc(u8, size);
+    defer gpa.free(text);
+    for ([_][]const u8{ "from", "to" }, [_]u8{ '-', '+' }) |dir, last| {
+        for (0..files) |i| {
+            const line_len = 64;
+            for (text, 0..) |*b, at| b.* = if (at % line_len == line_len - 1) '\n' else 'a' + @as(u8, @intCast(i));
+            text[size - 2] = last;
+            var path: [32]u8 = undefined;
+            try repo.writeFile(io, try std.mem.print(&path, "{s}{d}.txt", .{ dir, i }), text);
+        }
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", dir });
+        if (last == '+') break;
+        for (0..files) |i| {
+            var path: [32]u8 = undefined;
+            try repo.dir.deleteFile(io, try std.mem.print(&path, "from{d}.txt", .{i}));
+        }
+    }
+    const old_text = try repo.line(io, &.{ "rev-parse", "HEAD~1^{tree}" });
+    defer gpa.free(old_text);
+    const new_text = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(new_text);
+
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    const counted = counting.allocator();
+    var git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(counted, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    const before = counting.live_bytes;
+    counting.resetPeak();
+    var changes = try diff.tree(counted, io, &db, .{ .old = try Oid.parse(.sha1, old_text), .new = try Oid.parse(.sha1, new_text) }, .{ .renames = .{} });
+    defer changes.deinit();
+    try expect.equal(files, changes.items.len);
+    for (changes.items) |change| try expect.equal(diff.Status.renamed, change.status);
+    return counting.peak_bytes - before;
+}
+
+test "a search for renames holds a file no longer than it takes to count it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const size = 256 << 10;
+    const few = try peakOfRenames(gpa, io, 3, size);
+    const many = try peakOfRenames(gpa, io, 15, size);
+    // Twenty-four more files are read, and there is room for one.
+    if (many > few + size) {
+        std.debug.print("3 renames: {d} bytes at most, 15 renames: {d}\n", .{ few, many });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn setupManyUnchanged(io: Io, repo: *testgit.Repo) anyerror!void {
+    const body = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+    for (0..60) |i| {
+        var path: [32]u8 = undefined;
+        var text: [32]u8 = undefined;
+        try repo.writeFile(io, try std.mem.print(&path, "kept/{d}.txt", .{i}), try std.mem.print(&text, "unchanged {d}\n", .{i}));
+    }
+    try repo.writeFile(io, "kept/body.txt", "nine\nten\neleven\ntwelve\nthirteen\nfourteen\n");
+    try repo.writeFile(io, "before.txt", body);
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.dir.deleteFile(io, "before.txt");
+    try repo.writeFile(io, "after.txt", body ++ "and one more\n");
+    // A copy of an unchanged file, edited.
+    try repo.writeFile(io, "copy.txt", "nine\nten\neleven\ntwelve\nthirteen\nfifteen\n");
+    for (0..4) |i| {
+        var path: [32]u8 = undefined;
+        var text: [32]u8 = undefined;
+        try repo.writeFile(io, try std.mem.print(&path, "new/{d}.txt", .{i}), try std.mem.print(&text, "another {d}\n", .{i}));
+    }
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "past the limit with every unchanged file, copies and renames are looked for among the changed ones, as git does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupManyUnchanged, gpa, io);
+    defer pair.deinit(gpa, io);
+    // All of them within the limit, the changed alone, and neither.
+    for ([_][]const u8{ "-l1000", "-l10", "-l2" }, [_]usize{ 1000, 10, 2 }) |flag, limit| {
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{ .detect_copies = true, .find_copies_harder = true, .limit = limit } });
+        defer changes.deinit();
+        const ours = try nameStatus(gpa, changes.items);
+        defer gpa.free(ours);
+        const theirs = try pair.repo.run(io, &.{ "diff-tree", "--name-status", "-r", "-C", "--find-copies-harder", flag, pair.old_text, pair.new_text });
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings(theirs, ours);
+    }
 }
 
 test "a diff against the empty tree is every file added" {
@@ -824,6 +1087,66 @@ test "an anchored patience patch is what git diff --anchored prints" {
     );
 }
 
+fn setupDriverAlgorithm(io: Io, repo: *testgit.Repo) anyerror!void {
+    // Texts Myers, patience and histogram each cut their own way.
+    const before = "int f(){\n  x;\n}\n\nint g(){\n  y;\n}\n\nA\nA\nB\nC\nA\nB\nB\nA\n";
+    const after = "int g(){\n  y;\n}\n\nint h(){\n  x;\n  z;\n}\n\nint f(){\n  x;\n}\n\nC\nB\nA\nB\nA\nC\n";
+    const names = [_][]const u8{ "a.txt", "b.json", "c.hist", "d.odd", "e.plain" };
+    try repo.writeFile(io, ".gitattributes", "*.json diff=json\n*.hist diff=hist\n*.odd diff=odd\n*.plain diff\n");
+    for (names) |name| try repo.writeFile(io, name, before);
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for (names) |name| try repo.writeFile(io, name, after);
+    try repo.exec(io, &.{ "commit", "-q", "-am", "two" });
+}
+
+test "a file is diffed with its driver's algorithm, unless one was asked for, as git diff does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const config_mod = @import("../config/config.zig");
+    const attributes = @import("../patterns.zig").attributes;
+    var pair = try buildPair(setupDriverAlgorithm, gpa, io);
+    defer pair.deinit(gpa, io);
+    try pair.repo.setConfig(io, "diff.json.algorithm", "Patience");
+    try pair.repo.setConfig(io, "diff.hist.algorithm", "histogram");
+    try pair.repo.setConfig(io, "diff.odd.algorithm", "no such algorithm");
+    try pair.repo.setConfig(io, "diff.default.algorithm", "patience");
+    var config = try config_mod.Config.parseText(gpa, "[diff \"json\"]\n\talgorithm = Patience\n[diff \"hist\"]\n\talgorithm = histogram\n" ++
+        "[diff \"odd\"]\n\talgorithm = no such algorithm\n[diff \"default\"]\n\talgorithm = patience\n", .local);
+    defer config.deinit();
+    var attrs = try attributes.Attrs.init(gpa, .{});
+    defer attrs.deinit();
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.repo.dir), .config = &config };
+    var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{});
+    defer changes.deinit();
+    try expect.equal(@as(usize, 5), changes.items.len);
+
+    const Case = struct { flag: []const u8, options: diff.Options };
+    for ([_]Case{
+        .{ .flag = "--no-color", .options = .{} },
+        .{ .flag = "--diff-algorithm=myers", .options = .{ .driver_algorithm = false } },
+        .{ .flag = "--histogram", .options = .{ .algorithm = .histogram, .driver_algorithm = false } },
+    }) |case| for (changes.items) |change| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try diff.unified(gpa, io, &out.writer, .{ .db = &pair.db, .changes = &.{change}, .drivers = drivers }, case.options);
+        const counts = try diff.numstat(gpa, io, .{ .db = &pair.db, .changes = &.{change}, .drivers = drivers }, case.options);
+        defer gpa.free(counts);
+        // Each path by itself: git goes on with a driver's algorithm for
+        // the files after it.
+        const expected = try pair.repo.run(io, &.{ "diff", case.flag, pair.old_text, pair.new_text, "--", change.path() });
+        defer gpa.free(expected);
+        std.testing.expectEqualStrings(expected, out.written()) catch |err| {
+            std.debug.print("git diff {s} -- {s}\n", .{ case.flag, change.path() });
+            return err;
+        };
+        const counted = try pair.repo.run(io, &.{ "diff", "--numstat", case.flag, pair.old_text, pair.new_text, "--", change.path() });
+        defer gpa.free(counted);
+        try out.writer.print("{d}\t{d}\t{s}\n", .{ counts[0].plus, counts[0].minus, change.path() });
+        try std.testing.expectEqualStrings(counted, out.written()[expected.len..]);
+    };
+}
+
 test "diff.algorithm picks the algorithm git picks when none is asked for" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -881,6 +1204,67 @@ test "under a whitespace option a context line is the new side's, \\v and \\f ar
             std.debug.print("git diff {s}\n", .{case.flag});
             return err;
         };
+    }
+}
+
+fn setupReindented(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "indent.c", "f()\n\tone\nend\n");
+    try repo.writeFile(io, "eol.txt", "one\ntwo\n");
+    try repo.writeFile(io, "mode.sh", "echo  hi\n");
+    try repo.writeFile(io, "moved.txt", "a\nb\nc\nd\ne\nf \n");
+    try repo.writeFile(io, "word.txt", "one two\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.writeFile(io, "indent.c", "f()\n    one\nend\n");
+    try repo.writeFile(io, "eol.txt", "one  \ntwo\t\n");
+    try repo.writeFile(io, "mode.sh", "echo hi\n");
+    try repo.exec(io, &.{ "mv", "moved.txt", "there.txt" });
+    try repo.writeFile(io, "there.txt", "a\nb\nc\nd\ne\nf\n");
+    try repo.writeFile(io, "word.txt", "onetwo\n");
+    try repo.writeFile(io, "new.txt", "new\n");
+    try repo.writeFile(io, "empty.txt", "");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "update-index", "--chmod=+x", "mode.sh" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "a file changed only in whitespace not looked at is in neither the patch nor the stat, unless its name or mode moved, as in git diff" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupReindented, gpa, io);
+    defer pair.deinit(gpa, io);
+    var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{} });
+    defer changes.deinit();
+    const Case = struct { flags: []const []const u8, options: diff.Options };
+    for ([_]Case{
+        .{ .flags = &.{}, .options = .{} },
+        .{ .flags = &.{"-w"}, .options = .{ .ignore_all_whitespace = true } },
+        .{ .flags = &.{"-b"}, .options = .{ .ignore_whitespace_change = true } },
+        .{ .flags = &.{"--ignore-space-at-eol"}, .options = .{ .ignore_trailing_whitespace = true } },
+        .{ .flags = &.{ "-w", "--word-diff" }, .options = .{ .ignore_all_whitespace = true, .word_diff = .plain } },
+    }) |case| {
+        for ([_][]const u8{ "--patch", "--stat" }) |form| {
+            var argv: std.ArrayList([]const u8) = .empty;
+            defer argv.deinit(gpa);
+            try argv.appendSlice(gpa, &.{ "diff", "--no-color", "-M", form });
+            try argv.appendSlice(gpa, case.flags);
+            try argv.appendSlice(gpa, &.{ pair.old_text, pair.new_text });
+            const expected = try pair.repo.run(io, argv.items);
+            defer gpa.free(expected);
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var out: std.Io.Writer.Allocating = .init(a);
+            if (std.mem.eql(u8, form, "--patch")) {
+                try diff.unified(gpa, io, &out.writer, .{ .db = &pair.db, .changes = changes.items }, case.options);
+            } else try stat.write(a, &out.writer, try stat.files(a, io, .{ .db = &pair.db, .changes = changes.items }, case.options), .{});
+            std.testing.expectEqualStrings(expected, out.written()) catch |err| {
+                std.debug.print("git diff {s}", .{form});
+                for (case.flags) |flag| std.debug.print(" {s}", .{flag});
+                std.debug.print("\n", .{});
+                return err;
+            };
+        }
     }
 }
 
@@ -1316,14 +1700,8 @@ test "diff.colorMoved and diff.colorMovedWS values git dies on are refused" {
 const x_two = "x two\n";
 
 fn collidingFiller(buf: []u8) ![]const u8 {
-    var want: [hash.max_hex_len]u8 = undefined;
-    const target = hash.Hasher.object(.sha1, "blob", x_two).hex(&want)[0..4];
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        const text = try std.mem.print(buf, "filler {d}\n", .{i});
-        var hex: [hash.max_hex_len]u8 = undefined;
-        if (std.mem.eql(u8, hash.Hasher.object(.sha1, "blob", text).hex(&hex)[0..4], target)) return text;
-    }
+    var hex: [hash.max_hex_len]u8 = undefined;
+    return testgit.textNamed(buf, "filler ", hash.Hasher.object(.sha1, "blob", x_two).hex(&hex)[0..4]);
 }
 
 fn setupHeaders(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -1412,4 +1790,58 @@ test "a patch's headers are git diff's: a change of kind split, binary files by 
             return err;
         };
     }
+}
+
+fn setupCarriageReturns(io: Io, repo: *testgit.Repo) anyerror!void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(repo.gpa);
+    for (0..60) |i| try body.print(repo.gpa, "{d}\r\n", .{i % 10});
+    for ([_][]const u8{ "a.csv", "a.txt" }, 0..) |name, n| {
+        try body.print(repo.gpa, "file {d}\r\n", .{n});
+        try repo.writeFile(io, name, body.items);
+    }
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][2][]const u8{ .{ "a.csv", "b.csv" }, .{ "a.txt", "b.txt" } }) |moved| {
+        const was = try repo.dir.readFileAlloc(io, moved[0], repo.gpa, .limited(1 << 16));
+        defer repo.gpa.free(was);
+        try repo.dir.deleteFile(io, moved[0]);
+        const now = try repo.gpa.print("{s}more\r\n", .{was});
+        defer repo.gpa.free(now);
+        try repo.writeFile(io, moved[1], now);
+    }
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "a rename is scored with the carriage returns of a file its driver says is binary, as git diff -M scores it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const attributes = @import("../patterns.zig").attributes;
+    const config_mod = @import("../config/config.zig");
+    var pair = try buildPair(setupCarriageReturns, gpa, io);
+    defer pair.deinit(gpa, io);
+    var config = try config_mod.Config.parseText(gpa, "[diff \"kept\"]\n\tbinary = true\n[diff \"read\"]\n\tbinary = false\n", .local);
+    defer config.deinit();
+    var scored: [2]u8 = undefined;
+    for ([_][]const u8{ "*.csv -diff\n", "*.csv diff=kept\n", "*.csv diff=read\n", "" }, 0..) |rules, i| {
+        try pair.repo.writeFile(io, ".gitattributes", rules);
+        const expected = try pair.repo.run(io, &.{ "-c", "diff.kept.binary=true", "-c", "diff.read.binary=false", "diff", "-M1%", "--name-status", pair.old_text, pair.new_text });
+        defer gpa.free(expected);
+        var attrs = try attributes.Attrs.init(gpa, .{});
+        defer attrs.deinit();
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{ .renames = .{
+            .threshold = 1,
+            .drivers = .{ .attrs = &attrs, .work_dir = .of(pair.repo.dir), .config = &config },
+        } });
+        defer changes.deinit();
+        const got = try nameStatus(gpa, changes.items);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(expected, got);
+        for (changes.items) |change| {
+            if (std.mem.eql(u8, change.path(), "b.csv") and i % 3 == 0) scored[i / 3] = change.similarity;
+        }
+    }
+    // The attribute decided: the same file by its bytes is less alike.
+    try std.testing.expect(scored[0] > scored[1]);
 }

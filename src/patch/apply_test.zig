@@ -3,6 +3,7 @@
 //! refusal with nothing changed.
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const repeat = @import("shakedown").corpus.repeat;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -11,6 +12,7 @@ const Io = std.Io;
 const apply_mod = @import("apply.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const suite = @import("../testing/helpers.zig");
 
 const Repository = repo_mod.Repository;
 
@@ -672,7 +674,7 @@ test "line endings, the whitespace attribute, intent to add, no-add and include 
     try compare(&p, io, no_eol, &.{"--inaccurate-eof"}, .{ .inaccurate_eof = true });
 }
 
-test "under --unsafe-paths a patch's name still reaches the working tree only as a checked path" {
+test "a patch's name reaches the working tree only as a checked path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var p = try Pair.init(gpa, io);
@@ -686,7 +688,7 @@ test "under --unsafe-paths a patch's name still reaches the working tree only as
     const patch = "diff --git a/.git/victim b/.git/victim\ndeleted file mode 100644\n--- a/.git/victim\n+++ /dev/null\n@@ -1 +0,0 @@\n-kept\n";
     var repo = try Repository.open(gpa, io, p.ours.dir, .{});
     defer repo.deinit(io);
-    if (apply_mod.apply(gpa, io, &repo, patch, .{ .unsafe_paths = true })) |outcome_const| {
+    if (apply_mod.apply(gpa, io, &repo, patch, .{})) |outcome_const| {
         var outcome = outcome_const;
         outcome.deinit();
     } else |err| switch (err) {
@@ -696,4 +698,486 @@ test "under --unsafe-paths a patch's name still reaches the working tree only as
     const kept = try p.ours.readFile(io, ".git/victim");
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("kept\n", kept);
+}
+
+/// Apply `patch` with `options` in `r` and require `PatchDoesNotApply`,
+/// `path` refused for `reason`, with nothing in the repository moved.
+fn expectRefused(io: Io, r: *testgit.Repo, patch: []const u8, options: apply_mod.Options, path: []const u8, reason: apply_mod.Reason) !void {
+    const gpa = std.testing.allocator;
+    const before = try snapshot(gpa, io, r);
+    defer gpa.free(before);
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var diagnostic: apply_mod.Diagnostic = .init(gpa);
+    defer diagnostic.deinit();
+    var asked = options;
+    asked.diagnostic = &diagnostic;
+    try expect.failure(error.PatchDoesNotApply, apply_mod.apply(gpa, io, &repo, patch, asked));
+    try expect.equal(@as(usize, 1), diagnostic.failures.items.len);
+    try std.testing.expectEqualStrings(path, diagnostic.failures.items[0].path);
+    try expect.equal(reason, diagnostic.failures.items[0].reason);
+    const after = try snapshot(gpa, io, r);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+const change_b = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n-one\n+ONE\n two\n three\n";
+
+fn creation(comptime path: []const u8) []const u8 {
+    return "diff --git a/" ++ path ++ " b/" ++ path ++ "\nnew file mode 100644\n--- /dev/null\n+++ b/" ++ path ++ "\n@@ -0,0 +1 @@\n+new\n";
+}
+
+test "a file with no room in the working tree refuses the patch before any file moves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    // Changes of its own that no object holds.
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\nfour, uncommitted\n");
+    try r.writeFile(io, "a/keep", "untracked\n");
+    try r.writeFile(io, "a.file", "untracked\n");
+    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{}, "a", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("a.file/y") ++ change_b, .{}, "a.file/y", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("n") ++ creation("n/y") ++ change_b, .{}, "n", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{ .check = true }, "a", .already_in_worktree);
+    // Under `reject` the file with no room is the one left out.
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var outcome = try apply_mod.apply(gpa, io, &repo, comptime creation("a") ++ change_b, .{ .reject = true });
+    defer outcome.deinit();
+    try expect.equal(apply_mod.File.Status.rejected, outcome.files[0].status);
+    try expect.equal(apply_mod.File.Status.applied, outcome.files[1].status);
+    const kept = try r.readFile(io, "a/keep");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("untracked\n", kept);
+    const changed = try r.readFile(io, "b.txt");
+    defer gpa.free(changed);
+    try std.testing.expectEqualStrings("ONE\ntwo\nthree\nfour, uncommitted\n", changed);
+}
+
+test "a file takes the place of a directory the patch empties, and a directory a file's, as git's apply has them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "b.txt", "one\n");
+    try p.write(io, "dir/sub/c.txt", "c\n");
+    try p.write(io, "dir/d.txt", "d\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    const swapped = "diff --git a/dir/sub/c.txt b/dir/sub/c.txt\ndeleted file mode 100644\n--- a/dir/sub/c.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n" ++
+        "diff --git a/dir/d.txt b/dir/d.txt\ndeleted file mode 100644\n--- a/dir/d.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-d\n" ++
+        "diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-one\n" ++
+        comptime creation("dir") ++ creation("b.txt/in");
+    try compare(&p, io, swapped, &.{}, .{});
+    try reset(&p, io);
+    try compare(&p, io, swapped, &.{"--index"}, .{ .target = .index });
+}
+
+test "under reject a deletion with a hunk that finds no place leaves its file, and the rest of the patch applies" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "f", "");
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    const deletion = "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-hello\n";
+    const reversed_creation = "diff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+hello\n";
+    for ([_]bool{ false, true }) |reverse| {
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        var outcome = try apply_mod.apply(gpa, io, &repo, if (reverse) reversed_creation else deletion ++ change_b, .{ .reject = true, .reverse = reverse });
+        defer outcome.deinit();
+        try expect.equal(apply_mod.File.Status.rejected, outcome.files[0].status);
+        const left = try r.readFile(io, "f");
+        defer gpa.free(left);
+        try std.testing.expectEqualStrings("", left);
+        const changed = try r.readFile(io, "b.txt");
+        defer gpa.free(changed);
+        try std.testing.expectEqualStrings("ONE\ntwo\nthree\n", changed);
+    }
+}
+
+test "context is trimmed only as far as the hunk's images hold it, whatever the hunk counts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    const head = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n";
+    // An empty context line a marker follows is counted by the header and
+    // is in neither image, as in git.
+    const unheld = "\n\\ No newline at end of file\n";
+    const hunks = [_]struct { text: []const u8, min_context: usize }{
+        .{ .text = head ++ "@@ -1,2 +1 @@\n-x\n" ++ unheld, .min_context = 0 },
+        .{ .text = head ++ "@@ -1,3 +1,2 @@\n-x\n" ++ unheld ++ unheld, .min_context = 1 },
+        .{ .text = head ++ "@@ -1,2 +1 @@\n" ++ unheld ++ "-x\n", .min_context = 0 },
+        // The line to remove is no context, and is not trimmed as one.
+        .{ .text = head ++ "@@ -1,2 +1,2 @@\n-x\n+y\n" ++ unheld, .min_context = 0 },
+    };
+    for (hunks) |hunk| try expectRefused(io, &r, hunk.text, .{ .min_context = hunk.min_context }, "b.txt", .does_not_apply);
+    // A hunk of context alone, which `recount` lets through.
+    try expectRefused(io, &r, head ++ "@@ -1,2 +1,2 @@\n p\n q\n", .{ .min_context = 1, .recount = true }, "b.txt", .does_not_apply);
+}
+
+test "with the index a file past a symbolic link does not match its entry, and what the link holds stays" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "data/f", "one\n");
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try r.dir.rename("data", r.dir, ".git/outside", io);
+    try r.dir.symLink(io, ".git/outside", "data", .{ .is_directory = true });
+    const patches = [_][]const u8{
+        "diff --git a/data/f b/data/f\ndeleted file mode 100644\n--- a/data/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-one\n",
+        "diff --git a/data/f b/data/f\n--- a/data/f\n+++ b/data/f\n@@ -1 +1 @@\n-one\n+ONE\n",
+        "diff --git a/data/f b/moved\nsimilarity index 100%\nrename from data/f\nrename to moved\n",
+    };
+    for (patches) |patch| {
+        const with_b = try std.mem.concat(gpa, u8, &.{ patch, change_b });
+        defer gpa.free(with_b);
+        try expectRefused(io, &r, with_b, .{ .target = .index }, "data/f", .does_not_match_index);
+        const outside = try r.readFile(io, ".git/outside/f");
+        defer gpa.free(outside);
+        try std.testing.expectEqualStrings("one\n", outside);
+    }
+}
+
+test "intent to add says nothing with the index as a target, as in git's apply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try setupBase(&p, io);
+    const patch = change_b ++ "diff --git a/run.sh b/run.sh\ndeleted file mode 100644\n--- a/run.sh\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-#!/bin/sh\n-echo hi\n" ++
+        comptime creation("n.txt");
+    try compare(&p, io, patch, &.{ "--index", "-N" }, .{ .target = .index, .intent_to_add = true });
+    try reset(&p, io);
+    try compare(&p, io, patch, &.{ "--cached", "-N" }, .{ .target = .cached, .intent_to_add = true });
+    try reset(&p, io);
+    try compare(&p, io, patch, &.{ "--3way", "-N" }, .{ .three_way = true, .intent_to_add = true });
+}
+
+test "a path outside the working tree refuses the patch with nothing written" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try r.writeFile(io, "b.txt", "one\ntwo\nthree\nfour, uncommitted\n");
+    try expectRefused(io, &r, comptime creation("../x") ++ change_b, .{}, "../x", .invalid_path);
+}
+
+test "with a hunk or a file rejected the index stays as it was, as git's apply leaves it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try setupBase(&p, io);
+    const two_hunks = try makePatch(&p, io, &.{}, changeA);
+    defer gpa.free(two_hunks);
+    const patch = try std.mem.concat(gpa, u8, &.{ two_hunks, change_b, comptime creation("n.txt") });
+    defer gpa.free(patch);
+    const variants = [_]struct { args: []const []const u8, options: apply_mod.Options }{
+        .{ .args = &.{ "--index", "--reject" }, .options = .{ .target = .index, .reject = true } },
+        .{ .args = &.{ "-N", "--reject" }, .options = .{ .intent_to_add = true, .reject = true } },
+    };
+    for (variants) |v| {
+        // the second hunk's context is gone
+        try p.write(io, "a.txt", "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nLAMBDA\nMU\nnu\nXI\nomicron\npi\nrho\nsigma\ntau\nupsilon\n");
+        try p.both(io, &.{ "add", "a.txt" });
+        try compare(&p, io, patch, v.args, v.options);
+        try reset(&p, io);
+        // a whole file is left out: it is there already
+        try p.write(io, "n.txt", "mine\n");
+        try p.both(io, &.{ "add", "n.txt" });
+        try compare(&p, io, patch, v.args, v.options);
+        try reset(&p, io);
+        // nothing is, and the index takes it all
+        try compare(&p, io, patch, v.args, v.options);
+        try reset(&p, io);
+    }
+    // the index alone, with a file left out
+    try p.ours.writeFile(io, "n.txt", "mine\n");
+    try p.ours.exec(io, &.{ "add", "n.txt" });
+    const before = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(before);
+    var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+    defer repo.deinit(io);
+    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .cached, .reject = true });
+    defer outcome.deinit();
+    try std.testing.expect(!outcome.clean());
+    const after = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a file the patch creates and the index has is merged for the index alone, with a working tree and without" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "new.txt", "ours\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    const patch = comptime creation("new.txt");
+    const options: apply_mod.Options = .{ .target = .cached, .three_way = true };
+    try compare(&p, io, patch, &.{ "--cached", "--3way" }, options);
+    try reset(&p, io);
+    try p.write(io, "new.txt", "changed\n");
+    try compare(&p, io, patch, &.{ "--cached", "--3way" }, options);
+    try reset(&p, io);
+
+    // The file is not there: nothing puts it back.
+    try p.ours.dir.deleteFile(io, "new.txt");
+    {
+        var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+        defer repo.deinit(io);
+        var outcome = try apply_mod.apply(gpa, io, &repo, patch, options);
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 1), outcome.conflicted.len);
+        try std.testing.expectError(error.FileNotFound, p.ours.dir.access(io, "new.txt", .{}));
+    }
+
+    try p.ours.exec(io, &.{ "clone", "-q", "--bare", ".", "bare.git" });
+    try p.ours.exec(io, &.{ "-C", "bare.git", "read-tree", "HEAD" });
+    var dir = try p.ours.dir.openDir(io, "bare.git", .{});
+    defer dir.close(io);
+    var repo = try Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    var outcome = try apply_mod.apply(gpa, io, &repo, patch, options);
+    defer outcome.deinit();
+    try expect.equal(@as(usize, 1), outcome.conflicted.len);
+    try std.testing.expectEqualStrings("new.txt", outcome.conflicted[0]);
+    const staged = try p.ours.run(io, &.{ "-C", "bare.git", "ls-files", "-s" });
+    defer gpa.free(staged);
+    try std.testing.expectEqualStrings("100644 b19a1e93bec1317dc6097229e12afaffbfa74dc2 2\tnew.txt\n100644 3e757656cf36eca53338e520d134963a44f793f8 3\tnew.txt\n", staged);
+}
+
+test "a three-way rename or copy onto a file no object holds is refused, and onto the index's own replaces it as git does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try setupBase(&p, io);
+    const renamed = "diff --git a/dir/c.txt b/dir/moved.txt\nsimilarity index 80%\nrename from dir/c.txt\nrename to dir/moved.txt\n";
+    const copied = "diff --git a/dir/c.txt b/dir/moved.txt\nsimilarity index 80%\ncopy from dir/c.txt\ncopy to dir/moved.txt\n";
+    const oid = try p.git.line(io, &.{ "rev-parse", "HEAD:dir/c.txt" });
+    defer gpa.free(oid);
+    const body = try gpa.print("index {s}..1111111 100644\n--- a/dir/c.txt\n+++ b/dir/moved.txt\n@@ -1,3 +1,3 @@\n-c1\n+C1\n c2\n c3\n", .{oid});
+    defer gpa.free(body);
+    for ([_][]const u8{ renamed, copied }) |head| {
+        const patch = try std.mem.concat(gpa, u8, &.{ head, body });
+        defer gpa.free(patch);
+        const options: apply_mod.Options = .{ .three_way = true };
+        // the index's own file, unchanged
+        try p.write(io, "dir/moved.txt", "tracked\n");
+        try p.both(io, &.{ "add", "-A" });
+        try compare(&p, io, patch, &.{"--3way"}, options);
+        try reset(&p, io);
+        // the index's, with changes of its own
+        try p.ours.writeFile(io, "dir/moved.txt", "tracked\n");
+        try p.ours.exec(io, &.{ "add", "-A" });
+        try p.ours.writeFile(io, "dir/moved.txt", "tracked, and notes\n");
+        try expectRefused(io, &p.ours, patch, options, "dir/c.txt", .already_in_index);
+        try reset(&p, io);
+        // one git does not track
+        try p.ours.writeFile(io, "dir/moved.txt", "notes\n");
+        try expectRefused(io, &p.ours, patch, options, "dir/c.txt", .already_in_worktree);
+        try reset(&p, io);
+    }
+}
+
+test "a three-way merge follows the merge and conflict-marker-size attributes as git's apply does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, ".gitattributes", "*.union merge=union\n*.lock -merge\n*.wide conflict-marker-size=11\n*.named merge=binary\n");
+    try p.write(io, "sub/.gitattributes", "plain merge=union\n");
+    const names = [_][]const u8{ "a.union", "a.lock", "a.wide", "a.named", "sub/plain", "z" };
+    for (names) |name| try p.write(io, name, "one\ntwo\nthree\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    for (names) |name| try p.git.writeFile(io, name, "one\ntheirs\nthree\n");
+    const patch = try p.git.run(io, &.{ "diff", "--full-index", "base" });
+    defer gpa.free(patch);
+    try reset(&p, io);
+    const variants = [_]struct { args: []const []const u8, resolve: @FieldType(apply_mod.Options, "resolve") }{
+        .{ .args = &.{"--3way"}, .resolve = .markers },
+        .{ .args = &.{ "--3way", "--ours" }, .resolve = .ours },
+        .{ .args = &.{ "--3way", "--theirs" }, .resolve = .theirs },
+        .{ .args = &.{ "--3way", "--union" }, .resolve = .both },
+    };
+    for (variants) |v| {
+        for (names) |name| try p.write(io, name, "one\nours\nthree\n");
+        try p.both(io, &.{ "add", "-A" });
+        try compare(&p, io, patch, v.args, .{ .three_way = true, .resolve = v.resolve });
+        try reset(&p, io);
+    }
+    // A driver that is a program is refused by name, with nothing written.
+    try p.ours.setConfig(io, "merge.tool.driver", "true");
+    try p.ours.writeFile(io, ".git/info/attributes", "z merge=tool\n");
+    try p.ours.writeFile(io, "z", "one\nours\nthree\n");
+    try p.ours.exec(io, &.{ "add", "z" });
+    const before = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(before);
+    var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+    defer repo.deinit(io);
+    try expect.failure(error.UnsupportedMergeDriver, apply_mod.apply(gpa, io, &repo, patch, .{ .three_way = true }));
+    const after = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a patch with CRLF lines applies to a file in another encoding and to one with ident as git applies it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, ".gitattributes", "*.rc -text working-tree-encoding=UTF-16LE\n*.id -text ident\n");
+    try p.write(io, "x.rc", comptime utf16("one\r\ntwo\r\nthree\r\n"));
+    try p.write(io, "x.id", "$Id$\r\ntwo\r\nthree\r\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    // Checked out again, `x.id` holds its blob's name.
+    for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| try r.dir.deleteFile(io, "x.id");
+    try p.both(io, &.{ "checkout", "-q", "--", "x.id" });
+    const encoded = "diff --git a/x.rc b/x.rc\n--- a/x.rc\n+++ b/x.rc\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n";
+    const named = "diff --git a/x.id b/x.id\n--- a/x.id\n+++ b/x.id\n@@ -1,3 +1,3 @@\n $Id$\r\n-two\r\n+TWO\r\n three\r\n";
+    try compare(&p, io, encoded ++ named, &.{}, .{});
+    const changed = try p.ours.readFile(io, "x.rc");
+    defer gpa.free(changed);
+    try std.testing.expectEqualStrings(comptime utf16("one\r\nTWO\r\nthree\r\n"), changed);
+}
+
+/// ASCII `text` as UTF-16LE.
+fn utf16(comptime text: []const u8) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (text) |c| out = out ++ [_]u8{ c, 0 };
+    return out;
+}
+
+test "a file a required filter writes goes through it, and where it cannot run the patch is refused before any file moves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, ".gitattributes", "*.up filter=up\n");
+    try p.write(io, "gone.txt", "gone\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+        try r.setConfig(io, "filter.up.clean", clean);
+        try r.setConfig(io, "filter.up.smudge", smudge);
+        try r.setConfig(io, "filter.up.required", "true");
+    }
+    const patch = "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n" ++
+        "diff --git a/new.up b/new.up\nnew file mode 100644\n--- /dev/null\n+++ b/new.up\n@@ -0,0 +1 @@\n+NEW\n";
+
+    var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+    defer repo.deinit(io);
+    var drivers = try repo.loadFilters(io, .{});
+    defer drivers.deinit(io);
+    const before = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(before);
+    for ([_]apply_mod.Options{ .{}, .{ .target = .index }, .{ .target = .index, .filters = &drivers } }) |options| {
+        try expect.failure(error.UnsupportedAttribute, apply_mod.apply(gpa, io, &repo, patch, options));
+        const after = try snapshot(gpa, io, &p.ours);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+
+    try p.git.writeFile(io, ".git/relic-test.patch", patch);
+    try p.git.exec(io, &.{ "apply", "--index", ".git/relic-test.patch" });
+    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .index, .filters = &drivers, .programs = .{ .environ = p.ours.environMap() } });
+    defer outcome.deinit();
+    try std.testing.expect(outcome.clean());
+    const theirs = try snapshot(gpa, io, &p.git);
+    defer gpa.free(theirs);
+    const ours = try snapshot(gpa, io, &p.ours);
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+    const written = try p.ours.readFile(io, "new.up");
+    defer gpa.free(written);
+    try std.testing.expectEqualStrings("new\n", written);
+}
+
+test "a write that fails brings back every file the patch renamed or deleted, with what no commit holds of it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, ".gitattributes", "*.bad filter=bad\n");
+    for ([_][]const u8{ "b.txt", "one.txt", "two.txt", "dir/sub/c.txt", "file" }) |name| try r.writeFile(io, name, "base\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    // Changes of their own that no object holds.
+    try r.writeFile(io, "b.txt", "base\nb, uncommitted\n");
+    try r.writeFile(io, "one.txt", "base\none, uncommitted\n");
+    try r.writeFile(io, "two.txt", "base\ntwo, uncommitted\n");
+    try r.writeFile(io, "gone.txt", "gone, uncommitted\n");
+    try r.setConfig(io, "filter.bad.required", "true");
+    const patch = "diff --git a/b.txt b/moved/b.txt\nsimilarity index 100%\nrename from b.txt\nrename to moved/b.txt\n" ++
+        "diff --git a/one.txt b/two.txt\nsimilarity index 100%\nrename from one.txt\nrename to two.txt\n" ++
+        "diff --git a/two.txt b/one.txt\nsimilarity index 100%\nrename from two.txt\nrename to one.txt\n" ++
+        "diff --git a/dir/sub/c.txt b/dir/sub/c.txt\ndeleted file mode 100644\n--- a/dir/sub/c.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-base\n" ++
+        "diff --git a/file b/file\ndeleted file mode 100644\n--- a/file\n+++ /dev/null\n@@ -1 +0,0 @@\n-base\n" ++
+        "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone, uncommitted\n" ++
+        comptime creation("dir") ++ creation("file/in") ++ creation("last.bad");
+    const before = try snapshot(gpa, io, &r);
+    defer gpa.free(before);
+
+    var diagnostic: apply_mod.Diagnostic = .init(gpa);
+    defer diagnostic.deinit();
+    // The filter of the last file written fails; the second time another
+    // process has a file of its own at an old name by then.
+    for ([_][]const u8{ "exit 1", "echo theirs >b.txt; exit 1" }, 0..) |smudge, round| {
+        try r.setConfig(io, "filter.bad.smudge", smudge);
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = &drivers, .programs = .{ .environ = r.environMap() }, .diagnostic = &diagnostic })) |applied| {
+            var outcome = applied;
+            outcome.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        if (round == 0) {
+            const after = try snapshot(gpa, io, &r);
+            defer gpa.free(after);
+            try std.testing.expectEqualStrings(before, after);
+            try expect.equal(@as(usize, 0), diagnostic.failures.items.len);
+            continue;
+        }
+        const theirs = try r.readFile(io, "b.txt");
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings("theirs\n", theirs);
+        try expect.equal(@as(usize, 1), diagnostic.failures.items.len);
+        try expect.equal(apply_mod.Reason.old_file_kept_here, diagnostic.failures.items[0].reason);
+        const kept = try r.readFile(io, diagnostic.failures.items[0].path);
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("base\nb, uncommitted\n", kept);
+    }
 }

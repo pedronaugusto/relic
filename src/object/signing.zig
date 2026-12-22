@@ -43,6 +43,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const object = @import("object.zig");
+const crud = @import("crud.zig");
 const config_mod = @import("../config/config.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
@@ -290,7 +291,7 @@ pub const Signer = struct {
     /// Read the settings from a repository's configuration. `base` is
     /// where git runs, the top of the working tree, else the git
     /// directory: the programs run there and a relative path setting is
-    /// found from there.
+    /// found from there. `config` is read here and not kept.
     pub fn init(gpa: Allocator, io: Io, config: *const config_mod.Config, base: Io.Dir, programs: program.Programs) Self.Error!Signer {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_instance.deinit();
@@ -344,6 +345,10 @@ pub const Signer = struct {
         var format_programs: std.EnumArray(Format, []const u8) = undefined;
         for (std.enums.values(Format)) |each| format_programs.set(each, chosen.get(each) orelse each.defaultProgram());
         const program_name = format_programs.get(format);
+        // The signer's own copies: the configuration may go before it.
+        const kept_key: ?[]const u8 = if (signing_key) |value| try arena.dupe(u8, value) else null;
+        const kept_command: ?[]const u8 = if (default_key_command) |value| try arena.dupe(u8, value) else null;
+        const kept_home: ?[]const u8 = if (home) |value| try arena.dupe(u8, value) else null;
 
         // The arena's state is taken after its last allocation: a copy taken
         // earlier would not hold the blocks allocated after it, and they
@@ -355,9 +360,9 @@ pub const Signer = struct {
             .format = format,
             .program = program_name,
             .format_programs = format_programs,
-            .signing_key = signing_key,
-            .home = home,
-            .default_key_command = default_key_command,
+            .signing_key = kept_key,
+            .home = kept_home,
+            .default_key_command = kept_command,
             .allowed_signers = allowed_signers,
             .revocation_file = revocation_file,
             .min_trust = min_trust,
@@ -397,7 +402,7 @@ pub const Signer = struct {
         return switch (signer.format) {
             .openpgp, .x509 => signer.signGpg(io, payload, chosen orelse blk: {
                 const who = identity orelse return error.NoSigningKey;
-                break :blk try arena.print("{s} <{s}>", .{ who.name, who.email });
+                break :blk try crud.person(arena, who.name, who.email);
             }),
             .ssh => signer.signSsh(arena, io, payload, chosen orelse try signer.defaultSshKey(arena, io)),
         };
@@ -475,7 +480,7 @@ pub const Signer = struct {
             .openpgp, .x509 => {
                 if (signer.signing_key) |key| return signer.gpa.dupe(u8, key);
                 const who = identity orelse return error.NoSigningKey;
-                return signer.gpa.print("{s} <{s}>", .{ who.name, who.email });
+                return crud.person(signer.gpa, who.name, who.email);
             },
             .ssh => {
                 const key = signer.signing_key orelse try signer.defaultSshKey(arena, io);
@@ -997,6 +1002,39 @@ test "a signer whose settings outgrow the arena's first block frees every one of
     defer signer.deinit();
     try std.testing.expectEqualStrings(long ++ "/id", signer.signing_key.?);
     try std.testing.expectEqualStrings(long ++ "/revoked", signer.revocation_file.?);
+}
+
+test "a signer outlives the configuration it was made from" {
+    const gpa = std.testing.allocator;
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var signer = made: {
+        const home = try gpa.dupe(u8, "/home/ada");
+        defer gpa.free(home);
+        var config = try config_mod.Config.parseText(gpa, "[gpg]\n\tformat = ssh\n" ++
+            "[user]\n\tsigningKey = ~/.ssh/id\n" ++
+            "[gpg \"ssh\"]\n\tdefaultKeyCommand = ssh-add -L\n", .local);
+        defer config.deinit();
+        config.context.home = home;
+        break :made try Signer.init(gpa, std.testing.io, &config, Io.Dir.cwd(), .{ .environ = &environ });
+    };
+    defer signer.deinit();
+    try std.testing.expectEqualStrings("~/.ssh/id", signer.signing_key.?);
+    try std.testing.expectEqualStrings("ssh-add -L", signer.default_key_command.?);
+    try std.testing.expectEqualStrings("/home/ada", signer.home.?);
+}
+
+test "with no key named, the key is the person a commit's ident names" {
+    const gpa = std.testing.allocator;
+    var config = try config_mod.Config.parseText(gpa, "", .local);
+    defer config.deinit();
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var signer = try Signer.init(gpa, std.testing.io, &config, Io.Dir.cwd(), .{ .environ = &environ });
+    defer signer.deinit();
+    const id = try signer.keyId(std.testing.io, .{ .name = "Ada,", .email = " a@b ", .when_secs = 0, .offset_minutes = 0 });
+    defer gpa.free(id);
+    try std.testing.expectEqualStrings("Ada <a@b>", id);
 }
 
 test "a commit's signature comes out as git takes it out, other hashes' too" {

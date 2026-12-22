@@ -302,12 +302,13 @@ rules; another character set is refused by name.
 `O_CREAT|O_EXCL` on `<file>.lock`, write, make durable, rename. No advisory
 lock is taken, because git takes none and a lock that is not git's lock does
 not stop it, and a reader never blocks: it sees either the whole old file or
-the whole new one. A lock another writer holds is `error.LockHeld` and is left
-exactly where it was found. `repo.fs.staleReport` says whether it is held, which
-process id is in `<file>~pid.lock`, and whether that process still exists —
-process ids are reused, so that is a report for a person and not permission to
-remove anything. `repo.fs.OnContention` chooses between failing at once and waiting
-with git's own backoff.
+the whole new one. A file that is a symbolic link is locked and written where
+it leads, as git does it; a ref is replaced itself. A lock another writer holds
+is `error.LockHeld` and is left exactly where it was found. `repo.fs.staleReport`
+says whether it is held, which process id is in `<file>~pid.lock`, and whether
+that process still exists — process ids are reused, so that is a report for a
+person and not permission to remove anything. `repo.fs.OnContention` chooses
+between failing at once and waiting with git's own backoff.
 
 **A lookup narrows before it searches.** A repository with many packs has one
 binary search per pack on every lookup unless something narrows it, and
@@ -536,12 +537,13 @@ cold cache and costs two things: on macOS a pack replaced underneath a mapping
 is a signal rather than an error value, and on Windows a live mapping stops
 the `gc` that wants to replace the file.
 
-**Collision detection is off, and there are three things to know before
-turning it on.** A SHA-1 collision is public and buildable, so two different
+**Collision detection is on, as git's is, and there are three things to know
+about it.** A SHA-1 collision is public and buildable, so two different
 objects can be made to carry one name.
 `Odb.Options.detect_sha1_collisions`, which `Repository.open` and
-`Repository.init` both forward, turns on the check the counter-cryptanalysis
-paper describes: the identical-prefix attacks all follow one of thirty-two
+`Repository.init` both forward, runs the check the counter-cryptanalysis
+paper describes on every name taken, of an object written, received or
+verified, loose or packed; `false` turns it off. The identical-prefix attacks all follow one of thirty-two
 known disturbance vectors, and a block that could have come from such a pair
 is recognisable from the block alone. Per block it is a few dozen masked
 comparisons that reject nearly everything; a block that survives them has its
@@ -565,6 +567,8 @@ an operation is held by the object database: the pack indexes, read whole at
 open so a lookup costs no syscall; the multi-pack index, when there is one,
 for the same reason; the delta base cache, keyed by pack offset and kept in
 least-recently-used order under a byte budget named in `Odb.Options`; the
+names of the loose objects in each directory a name was shortened against; the
+commit-graph, once one was asked for, until its files change; the
 blocks positional pack reads keep, up to 32 MiB or the pack's size for each
 pack read, as they are read, under `Odb.Options.pack_read_cache_bytes`; one
 deflate window, which is sixty-four kilobytes and is taken at `open` whether or
@@ -581,15 +585,18 @@ task, and a decoder and a read buffer for each when objects come from packs. The
 doc comment says who owns it.
 
 **The index is read and written at three versions.** Versions 2, 3 and
-4 are read; version 2 or 3 is written, 3 only when an entry needs an extended
-flag, and 4 on request. The `TREE` and `REUC` extensions are understood. An
-extension whose signature begins with an upper-case letter is optional and is
-kept byte for byte and written back; a lower-case one is mandatory and is
-either understood or a named refusal, because quietly dissolving one loses
-entries. `link` — the split index — is understood: both of its bitmaps are
-decoded and the shared file is merged, so nothing is invisible, and what is
-written back is one complete index rather than a split one, which git
-re-splits on its next write if `core.splitIndex` is still set. `EOIE` and
+4 are read, and an index is written back in the version it has: a version 4
+one stays 4, and 2 and 3 are each written as the other, 3 only when an entry
+needs an extended flag. `WriteOptions.version` asks for another. `TREE`,
+`REUC`, `UNTR` and `FSMN` are understood. Any other extension whose signature
+begins with an upper-case letter is optional: it is read, kept in
+`Index.unknown` for a caller to look at, and not written back, as git writes
+back none it does not know. A lower-case one is mandatory and is either
+understood or a named refusal, because quietly dissolving one loses entries.
+`link` — the split index — is understood: both of its bitmaps are decoded and
+the shared file is merged, so nothing is invisible, and it is written back
+split, as git keeps it, over a `sharedindex` file that has to stay beside it;
+`Index.dropSplit` makes the next write one complete index. `EOIE` and
 `IEOT` are caches of byte offsets into the very file being rewritten, so what
 is copied is nothing and what is kept is that they were there: the offsets are
 taken again from the file being written. An index that carried them gets them
@@ -608,7 +615,8 @@ nanoseconds need opposite answers here, and guessing either way is a bug.
 zeros there is what makes the next `git status` treat every entry as needing a
 refresh and re-hash the whole working tree.
 
-Reachability bitmaps are opened on first use and kept until `Odb.refresh`.
+Reachability bitmaps are opened on first use, beside the indexes held already,
+and kept while the packs they were found beside are the ones there.
 `rev_walk.object.walk.missing` uses their wanted-minus-hidden object set for unfiltered,
 non-shallow requests, including upload-pack's enumeration; their name hashes
 remain delta hints. `rev_walk.count` intersects that set with the commit type
@@ -638,10 +646,10 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `repo.rev_parse` | git's revision grammar, `@{<date>}` with git's approximate dates included. |
 | `hash` | `Kind` (`sha1`, `sha256`), `Oid`, `Hasher` with `Options` and `nameObject`. The hash is a parameter from the first line, not a width bolted on later. |
 | `hash.sha1` | SHA-1 over the processor's own instructions, with the eighty rounds as the fallback and the choice made at run time. |
-| `hash.sha1dc` | SHA-1 that checks each block for the signature of a collision attack. Off unless asked for. |
+| `hash.sha1dc` | SHA-1 that checks each block for the signature of a collision. A database asks for it unless `Odb.Options.detect_sha1_collisions` is false; a bare `Hasher` does not. |
 | `object` | `Type`, `Mode`, `Tree` and `Tree.Builder`, `Commit`, `Tag`, `Signature`, `ExtraHeader`. Parsing and writing, with git's tree sort rule and header order. |
 | `object.fsck` | What git's `fsck` finds wrong with an object's bytes, every message id at git's level: `Rules` from `fsck.*`, `fetch.fsck.*` and `receive.fsck.*` with skip lists, `forTransfer` for `transfer.fsckObjects` and `fetch.fsckObjects`, and the `.gitmodules` and `.gitattributes` a tree names (`checkBlob`). |
-| `odb` | `Odb.open`, `read`, `readInto`, `readHeader`, `exists`, `existsOwn`, `own`, `findPrefix`, `write`, `writeStream`, `listObjects`, `listAlternates`, `addAlternate`, `removeAlternate`, `verify`, `refresh`, `syncBatch`, `placement`, and the `stats` counters. Loose objects, the packs, `objects/info/alternates` and the multi-pack index. Writing packs: `collectReachable`, `collectLoose`, `collectAll`, `writePack`, `packLoose`, `repack`, and `beginPack` / `writeInto` / `finishPack` for a caller filling one as it goes. |
+| `odb` | `Odb.open`, `read`, `readInto`, `readHeader`, `exists`, `existsOwn`, `own`, `findPrefix`, `listPrefix`, `write`, `writeStream`, `listObjects`, `listAlternates`, `addAlternate`, `removeAlternate`, `removeAlternates`, `verify`, `refresh`, `syncBatch`, `placement`, and the `stats` counters. Loose objects, the packs, `objects/info/alternates` and the multi-pack index. Writing packs: `collectReachable`, `collectLoose`, `collectAll`, `writePack`, `packLoose`, `repack`, and `beginPack` / `writeInto` / `finishPack` for a caller filling one as it goes. |
 | `odb.abbrev` | Short object names as git prints them. |
 | `odb.bitmap` | Pack and multi-pack reachability bitmap files, and git's EWAH/XOR encoding. |
 | `odb.commit_graph` | The commit-graph, read and encoded as an accelerator. |
@@ -654,7 +662,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `odb.delta` | The delta encoding a packfile uses. |
 | `odb.midx` | The multi-pack index, read and encoded as an accelerator. |
 | `odb.quarantine` | `Quarantine` — objects held apart until accepted, git's `tmp_objdir`: begun, read through, migrated or discarded. |
-| `refs` | `Store`, `Ref`, `Resolved`, `Transaction`, `Expected`, `packed-refs` read and write. `Store.root` and `Store.special` own the root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, ...) and the special refs (`FETCH_HEAD`, `MERGE_HEAD`) in either ref format; `deleteRefs` removes refs by any safe name; `writeInitial` writes a new repository's first refs; `list` keeps what is no ref apart in `broken`; `main-worktree/` and `worktrees/<id>/` read another worktree's refs; `create` lays down a new ref store. Logs in either format through the store: `readLog` (`Log.at` for `HEAD@{n}`), `logExists`, `appendLog` under a `LogPolicy` (`core.logAllRefUpdates`), `createLog`, `expireLog` (git's `reflog expire` and `reflog delete`, `--rewrite` and `--updateref`), `deleteLog`. |
+| `refs` | `Store`, `Ref`, `Resolved`, `Transaction`, `Expected`, `packed-refs` read and write. `Store.root` and `Store.special` own the root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, ...) and the special refs (`FETCH_HEAD`, `MERGE_HEAD`) in either ref format; `deleteRefs` removes refs by any safe name; `writeInitial` writes a new repository's first refs and `writeInitialLogs` a new store's logs; `list` keeps what is no ref apart in `broken`; `main-worktree/` and `worktrees/<id>/` read another worktree's refs; `create` lays down a new ref store. Logs in either format through the store: `readLog` (`Log.at` for `HEAD@{n}`), `logExists`, `appendLog` under a `LogPolicy` (`core.logAllRefUpdates`), `createLog`, `expireLog` (git's `reflog expire` and `reflog delete`, `--rewrite` and `--updateref`), `deleteLog`. |
 | `refs.reftable` | Reftable: the table format, and the stack of tables `tables.list` names, which is the ref store. |
 | `refs.reftable.table` | The reftable format: one table read and written. |
 | `refs.reftable.stack` | The stack of tables `tables.list` names: the ref store. |
@@ -674,7 +682,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `worktree.remove` | `git rm`: the index entries a pathspec names removed, and their files and submodules, after git's check for what the removal would lose. |
 | `worktree.move` | `git mv`: files, directories and submodules renamed in the working tree and the index together, after git's checks of every source. |
 | `worktree.sparse` | Sparse checkout: which tracked paths belong in the working tree. |
-| `worktree.ignore` | `Rules.init` / `loadGlobal` / `addDirectory` / `addText` / `popTo` / `match` / `matchPath`, with the pattern that decided. |
+| `worktree.ignore` | sweep's ignore stacks (`Stack`, `Checker`) for a working tree: `init`, `loadGlobal`, `addDirectory`; then the stack's `addText` / `mark` / `popTo` / `match` / `matchPath`, with the line that decided. |
 | `worktree.attributes` | `Attrs`, `Attributes`, `unsupported`, `toGit`, `toWorktree`, `isBinaryForDiff`, `isBinaryForCheckIn`. |
 | `worktree.convert` | What happens to a file's bytes between the working tree and the object database, in git's order. |
 | `worktree.encoding` | Character sets, converted as git converts them through iconv: one place for both of git's jobs. |
@@ -858,12 +866,17 @@ reread the affected refs before retrying.
 - **A fetch that takes packs by URI keeps none of them after.** git 2.56's fetch leaves its main pack's `.keep` when packfile URIs came (it records that lock for removal only when the fetch asked to keep the pack), so gc never repacks it; relic removes it as after any fetch. Nor does relic keep a pack of no objects, as git's fetch does when every object it asked for came by URI.
 - **Dumb HTTP** is cloned and fetched from as git's walker does (loose objects, packs, alternates), never pushed to: git pushes there over WebDAV, `DumbHttpPushUnsupported`. A depth, a date or an exclusion is `DumbHttpShallow`; git refuses the first two and silently fetches everything for an exclusion (remote-curl.c:1175), which relic refuses on purpose. A remote helper is spoken to through `connect`, `fetch`, `import`, `push` and `export`; one with only `stateless-connect` or `get` cannot fetch here, `HelperCannotFetch`.
 - **No editor for a note.** Refused by name.
-- **`apply` with the index compares content where a stat differs.** git says "does not match index" until the index is refreshed; this reads the file and agrees when its content does.
+- **A merge or a fast-forward never replaces a populated submodule by a file.** It is refused as `UntrackedWouldBeOverwritten`, as a checkout refuses it, where git deletes the submodule's directory, uncommitted work included.
+- **`apply` with the index compares content where a stat differs.** git says "does not match index" until the index is refreshed; this reads the file and agrees when its content does. A tracked file past a symbolic link never matches.
+- **`apply --3way` never replaces a file it did not read.** A rename or a copy onto an untracked file, or a tracked one with changes of its own, is refused as it is without `--3way`, where git replaces the file. With `--cached`, a file missing from the working tree stays missing, where git writes it back.
+- **`apply` writes no path outside the working tree.** Such a path is refused as invalid with nothing written; there is no `--unsafe-paths`.
 - **A binary hunk in a written patch is this package's deflate.** It decodes to the same file; the compressed bytes are not zlib's. A cover letter's shortlog under a mailmap is refused by name.
 - **`am` reads mailboxes only.** StGit and Mercurial patches are refused by name, as is a mail in a character set other than UTF-8, US-ASCII or ISO-8859-1.
+- **A driver's `algorithm` is its own files' alone.** git, once one file's `diff.<driver>.algorithm` is taken, goes on with it for the files after it in the same diff.
 - **`grep -P` only through a caller's matcher.** Without one, Perl expressions are refused by name; back-references follow glibc's matcher, which git uses on Linux and builds in for Windows, where macOS's differs.
 - **A deflated zip entry is this package's deflate,** decoding to the same file; a stored zip and every tar are git's bytes. `export-subst` leaves `%N` as it stands, as git does, and refuses `%(describe)`, relative and human dates, wrapping and padding by name; colour is written only where a `%C(always,...)` asks, as git's.
 - **No interactive `clean`.**
+- **`mv` leaves whole what it cannot move.** Under `-k`, a directory the filesystem will not rename keeps its files and its entries, where git 2.56 moves the entries and removes the directory; a missing or unusable parent of the new name is found by the checks, a dry run's too. Without `-k`, a move that fails at a later source puts the earlier ones back, where git leaves them renamed. A directory moved out of the sparse cone keeps the files no entry has, where git removes them with it.
 - **`range-diff` over commits that are not merges.** `--diff-merges` and `--remerge-diff` are not offered; the notes compared are `core.notesRef`'s (or `refs/notes/commits`), not `--notes=<ref>` or `notes.displayRef`, and no `git log` arguments follow the ranges.
 - **Ref listings in columns.** `--column` is not offered.
 - **`info/` is made by `init` with or without a template,** where git makes it only from one. A template's configuration keeps the spelling of a key `init` sets again, where git writes its own.

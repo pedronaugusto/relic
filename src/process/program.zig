@@ -16,8 +16,10 @@
 //! `gpg.program` and its per-format siblings directly, as the path of one
 //! program, so a path with a space in it works and a pipeline does not, and
 //! `gpg.ssh.defaultKeyCommand` is split into words with no shell at all. A
-//! hook is a file and runs directly. Running a command line needs `sh`,
-//! which is every Unix's and which git for Windows installs. On Windows a
+//! hook is a file and runs directly. A program run directly that the system
+//! does not know how to run, a script with no `#!` line, is run by `sh`, as
+//! git's `start_command` has it. Running a command line needs `sh`, which is
+//! every Unix's and which git for Windows installs. On Windows a
 //! program run directly that is a script is started as git for Windows
 //! starts one: through the interpreter its `#!` line names.
 
@@ -51,7 +53,9 @@ pub const Programs = struct {
     /// which `Repository.programsWith` fills from the configuration.
     unset: []const []const u8 = &.{},
     /// Override process creation for every program relic runs. The hook
-    /// receives the fully prepared argv, environment, cwd and streams.
+    /// receives the fully prepared argv, environment, cwd and streams, and
+    /// is called again with `sh` before the argv where it answers
+    /// `error.InvalidExe`, which a script with no `#!` line gives on POSIX.
     /// Supply `terminate` as well when a timeout must end descendants.
     spawn: ?*SpawnHook = null,
 };
@@ -313,7 +317,7 @@ pub fn start(gpa: Allocator, io: Io, programs: Programs, invocation: Invocation)
     };
     // Keep the default descendant policy: git helpers may deliberately leave
     // a credential-cache daemon running after their normal, reaped exit.
-    const options: Child.SpawnOptions = .{
+    var options: Child.SpawnOptions = .{
         .argv = line.argv,
         .cwd = cwd,
         .environ = &environ,
@@ -334,8 +338,23 @@ pub fn start(gpa: Allocator, io: Io, programs: Programs, invocation: Invocation)
         } },
         .synchronous_reads = .{ .stderr = invocation.stderr == .capture and invocation.stderr_on_own_task },
     };
-    const child = if (programs.spawn) |hook| try hook.start(gpa, io, options) else try Child.spawn(gpa, io, options);
+    const child = spawnChild(gpa, io, programs, options) catch |err| again: {
+        // git's `start_command` on `ENOEXEC`, for a script with no `#!` line.
+        if (builtin.target.os.tag == .windows or err != error.InvalidExe) return err;
+        // `sh` looks for a bare name in the directory it starts in first.
+        if (isBare(line.argv[0])) {
+            line.program = try lookupOnPath(gpa, io, pathOf(&environ), line.argv[0]) orelse return err;
+            line.argv[0] = line.program;
+        }
+        try line.runThrough(gpa, try gpa.dupe(u8, "sh"));
+        options.argv = line.argv;
+        break :again try spawnChild(gpa, io, programs, options);
+    };
     return .{ .child = child, .spawn = programs.spawn, .environ = environ, .line = line, .gpa = gpa };
+}
+
+fn spawnChild(gpa: Allocator, io: Io, programs: Programs, options: Child.SpawnOptions) Child.SpawnError!Child {
+    return if (programs.spawn) |hook| hook.start(gpa, io, options) else Child.spawn(gpa, io, options);
 }
 
 /// The argv a process is started with. A command line with nothing a shell
@@ -431,7 +450,8 @@ fn pathOf(environ: *const Environ.Map) ?[]const u8 {
 }
 
 /// git's `path_lookup`: the first entry of `path` holding `name` -- on
-/// Windows `name.exe`, then `name` -- and nowhere else: not the current
+/// Windows `name.exe`, then `name`; elsewhere a `name` that may be run, as
+/// `locate_in_PATH` has it -- and nowhere else: not the current
 /// directory, which is often a working tree someone else wrote. An empty
 /// entry is skipped. The result is `gpa`'s; `null` when no entry has it.
 pub fn lookupOnPath(gpa: Allocator, io: Io, path: ?[]const u8, name: []const u8) (Allocator.Error || Io.Cancelable)!?[]u8 {
@@ -452,11 +472,20 @@ pub fn lookupOnPath(gpa: Allocator, io: Io, path: ?[]const u8, name: []const u8)
                 },
                 else => null,
             };
-            if (stat) |found| if (found.kind != .directory) return candidate;
+            const usable = if (stat) |found| found.kind != .directory and (windows or mayRun(io, candidate) catch |err| {
+                gpa.free(candidate);
+                return err;
+            }) else false;
+            if (usable) return candidate;
             gpa.free(candidate);
         }
     }
     return null;
+}
+
+fn mayRun(io: Io, path: []const u8) Io.Cancelable!bool {
+    Io.Dir.cwd().access(io, path, .{ .execute = true }) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    return true;
 }
 
 /// The variables that point a git at one particular repository. A program
@@ -603,6 +632,45 @@ test "a command line with nothing to interpret runs directly" {
     try expect.equal(@as(usize, 4), alone.argv.len);
     try testing.expectEqualStrings("cat | wc", alone.argv[2]);
     try testing.expectEqualStrings("cat | wc", alone.argv[3]);
+}
+
+test "a script with no #! line is run by sh, found by its path or on PATH, as git runs one" {
+    // Windows starts a script by the interpreter it names, and no other.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+    // Not to be taken for the one on `PATH`.
+    for ([_]Io.Dir{ tmp.dir, work.dir }, [_][]const u8{ "printf '%s|' \"$@\"\ncat\nexit 3\n", "echo wrong\n" }) |dir, text| {
+        try dir.writeFile(io, .{ .sub_path = "relic-plain", .data = text });
+        const file = try dir.openFile(io, "relic-plain", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o755));
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const path = try gpa.print("{s}/relic-plain", .{dir_path});
+    defer gpa.free(path);
+    var environ = try testEnviron();
+    defer environ.deinit();
+    const search = try gpa.print("{s}:{s}", .{ dir_path, environ.get("PATH") orelse "/usr/bin:/bin" });
+    defer gpa.free(search);
+    try environ.put("PATH", search);
+    for ([_][]const u8{ path, "relic-plain" }) |name| {
+        for ([_]bool{ false, true }) |shell| {
+            var outcome = try run(gpa, io, .{ .environ = &environ }, .{
+                .argv = &.{ name, "a b", "$HOME" },
+                .shell = shell,
+                .cwd = .{ .dir = .of(work.dir) },
+            }, .{ .input = "in" });
+            defer outcome.deinit(gpa);
+            try testing.expectEqualStrings("a b|$HOME|in", outcome.stdout);
+            try expect.equal(Term{ .exited = 3 }, outcome.term);
+        }
+    }
 }
 
 test "input larger than a pipe goes in while output larger than a pipe comes out" {

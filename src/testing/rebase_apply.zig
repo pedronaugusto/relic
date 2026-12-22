@@ -14,6 +14,7 @@ const Io = std.Io;
 
 const testgit = @import("git.zig");
 const history = @import("history.zig");
+const suite = @import("helpers.zig");
 const rebase = @import("../rebase/rebase.zig");
 const hash = @import("../hash/hash.zig");
 
@@ -119,6 +120,84 @@ test "the apply backend rebases as git's does: patches, renames and binaries app
     }.f);
 }
 
+/// `side` holds a commit whose author has a name and no address.
+fn addresslessScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try commitFile(io, repo, "base", "base\n", "base");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try repo.writeFile(io, "s", "s\n");
+    try repo.exec(io, &.{ "add", "s" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "side", "--author=alice <>" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try commitFile(io, repo, "m", "m\n", "main moves");
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+}
+
+test "the apply backend keeps an author who has no address, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, addresslessScript);
+    defer pair.deinit();
+    try pair.git.exec(io, &.{ "rebase", "--apply", "main" });
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply });
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    try expectSame(&pair, io);
+}
+
+/// `side`: two commits of its own, the first at a shallow repository's
+/// boundary with what came before it gone, and `main` a history apart.
+fn boundaryScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    for ([_][]const u8{ "1\n", "2\n", "3\n" }) |text| try commitFile(io, repo, "line", text, text[0..1]);
+    try repo.exec(io, &.{ "checkout", "-q", "--orphan", "main" });
+    try repo.exec(io, &.{ "rm", "-rfq", "." });
+    try commitFile(io, repo, "m", "m\n", "main apart");
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+    const boundary = try repo.run(io, &.{ "rev-parse", "side~1" });
+    defer repo.gpa.free(boundary);
+    try repo.writeFile(io, ".git/shallow", boundary);
+    try repo.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+    try repo.exec(io, &.{ "gc", "-q", "--prune=now" });
+}
+
+test "a commit at a shallow repository's boundary is replayed and amended as one without parents, as git's rebase does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]rebase.Backend{ .merge, .apply }) |backend| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, boundaryScript);
+        defer pair.deinit();
+        try pair.git.exec(io, &.{ "rebase", if (backend == .apply) "--apply" else "--merge", "main" });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = backend });
+        defer outcome.deinit();
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        try expect.equal(@as(usize, 2), outcome.rewritten.len);
+        try expectSame(&pair, io);
+    }
+
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, boundaryScript);
+    defer pair.deinit();
+    const first = try pair.git.line(io, &.{ "rev-parse", "side~1" });
+    defer gpa.free(first);
+    const second = try pair.git.line(io, &.{ "rev-parse", "side" });
+    defer gpa.free(second);
+    const sheet = try gpa.print("reset {s}\nfixup {s}\n", .{ first, second });
+    defer gpa.free(sheet);
+    try history.gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .todo = sheet });
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    try expectSame(&pair, io);
+}
+
 test "an apply rebase that stops leaves git's rebase-apply, and each side continues, skips or aborts the other's" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -175,6 +254,78 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
     }
 }
 
+/// `side`: a commit that conflicts with `main` in `f` and changes, takes
+/// away and adds files with a filter, and one that adds another. Every blob
+/// is as the filter cleans it.
+fn filteredScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try repo.writeFile(io, "a.up", "HELLO\n");
+    try repo.writeFile(io, "gone.up", "GONE\n");
+    try repo.writeFile(io, "f", "a\nb\nc\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try repo.exec(io, &.{ "rm", "-q", "gone.up" });
+    try repo.writeFile(io, "a.up", "SIDE\n");
+    try repo.writeFile(io, "new.up", "NEW\n");
+    try repo.writeFile(io, "f", "a\nS\nc\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "side" });
+    try commitFile(io, repo, "last.up", "LAST\n", "side adds another");
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try commitFile(io, repo, "f", "a\nM\nc\n", "main");
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+}
+
+test "an apply rebase applies, merges, skips and aborts through a required filter, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    for ([_]bool{ true, false }) |skips| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, filteredScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "filter.up.clean", clean);
+            try r.setConfig(io, "filter.up.smudge", smudge);
+            try r.setConfig(io, "filter.up.required", "true");
+        }
+        try history.gitMayFail(io, &pair.git, &.{ "rebase", "--apply", "main" });
+
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        const options: rebase.Options = .{ .who = who, .onto_name = "main", .backend = .apply, .filters = &drivers, .programs = .{ .environ = &pair.env } };
+        {
+            var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
+        }
+        try expectSame(&pair, io);
+        const merged = try pair.ours.readFile(io, "a.up");
+        defer gpa.free(merged);
+        try std.testing.expectEqualStrings("side\n", merged);
+
+        if (skips) {
+            try pair.git.exec(io, &.{ "rebase", "--skip" });
+            var outcome = try rebase.skip(gpa, io, &repo, options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        } else {
+            try pair.git.exec(io, &.{ "rebase", "--abort" });
+            _ = try rebase.abort(gpa, io, &repo, options);
+        }
+        try expectSame(&pair, io);
+        const last = try pair.ours.readFile(io, "last.up");
+        defer gpa.free(last);
+        try std.testing.expectEqualStrings("last\n", last);
+    }
+}
+
 test "the backend is git's choice: rebase.backend, the options only merge has, and what --apply refuses" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -215,4 +366,33 @@ test "the backend is git's choice: rebase.backend, the options only merge has, a
         if (case.config.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", "--unset", case.config[0] });
     }
     try expectSame(&pair, io);
+}
+
+test "an apply rebase a hook refuses halfway stays in progress, with the branch and the autostash on record, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, script);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try testgit.fixtureHook(gpa, io, r.dir, ".git/hooks/pre-applypatch", "status", "1\n");
+                try r.writeFile(io, "new-name", "not committed\n");
+            }
+            try history.gitMayFail(io, &pair.git, &.{ "-c", "core.hooksPath=.git/hooks", "rebase", "--apply", "--autostash", "main" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
+            defer runner.deinit();
+            try expect.failure(error.HookRejected, rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .autostash = true, .hooks = &runner }));
+            try std.testing.expect(try rebase.inProgress(io, &repo));
+            try expectSame(&pair, io);
+
+            try pair.git.exec(io, &.{ "rebase", "--abort" });
+            _ = try rebase.abort(gpa, io, &repo, .{ .who = who });
+            try std.testing.expect(!try rebase.inProgress(io, &repo));
+            try expectSame(&pair, io);
+        }
+    }.f);
 }

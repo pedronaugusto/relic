@@ -199,3 +199,34 @@ test "a log's format is read as git's get_commit_format reads --pretty and forma
     try expect.failure(error.MailFormat, log.parse(a, &config, "email"));
     try std.testing.expectEqualDeep(log.Choice{ .format = .{ .user = "%h" }, .terminator = true }, try log.configured(a, &config));
 }
+
+test "a merge at a shallow boundary has no Merge: line, and its parents in raw, as in git log --pretty" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(io, &git);
+    const tip = try git.run(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    try git.writeFile(io, ".git/shallow", tip);
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var config = try config_mod.Config.parseText(gpa, "", .local);
+    defer config.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "medium", "fuller", "raw" }) |name| {
+        const theirs = try git.run(io, &.{ "log", "--no-decorate", "--no-notes", "--no-color", try a.print("--pretty={s}", .{name}), "main" });
+        defer gpa.free(theirs);
+        const choice = try log.parse(a, &config, name);
+        var ours: Io.Writer.Allocating = .init(a);
+        try log.writeEntry(a, io, &ours.writer, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, std.mem.trimEnd(u8, tip, "\n")) }, .{
+            .context = .{ .date_mode = try pretty.configuredDateMode(&config) },
+            .format = choice.format.builtin,
+            .expand_tabs = choice.expand_tabs,
+            .terminator = choice.terminator,
+        });
+        try std.testing.expectEqualStrings(theirs, ours.written());
+    }
+}

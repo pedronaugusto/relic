@@ -212,7 +212,7 @@ pub fn updateRefs(io: Io, repo: *Repository, updates: []const Update, options: U
     for (updates) |u| {
         try tx.update(u.ref, .{ .direct = u.new }, if (u.old.isZero()) .must_not_exist else .{ .matches = u.old });
     }
-    try tx.commit(io, .{ .who = options.who, .message = options.message });
+    try tx.commit(io, .{ .who = options.who, .message = options.message, .policy = repo.reflogPolicy() });
 }
 
 /// git's `replay_revisions`: the commits made and the refs that would
@@ -423,8 +423,16 @@ const Run = struct {
         }, .{ .diagnostic = r.options.diagnostic });
     }
 
-    /// The commit `name` peels to.
     fn commitOf(r: *Run, name: []const u8) Error!Oid {
-        return rev_parse.resolve(r.gpa, r.io, r.repo.revisionSource(), try r.a.print("{s}^{{commit}}", .{name}));
+        return commitNamed(r.a, r.io, r.repo, name);
     }
 };
+
+/// The commit `name` peels to: git's
+/// `lookup_commit_reference_by_name`.
+pub fn commitNamed(a: Allocator, io: Io, repo: *Repository, name: []const u8) Self.Error!Oid {
+    // All of a name after `:/` is searched for, a suffix too, and what it
+    // finds is a commit.
+    const peeled = if (std.mem.startsWith(u8, name, ":/")) name else try a.print("{s}^{{commit}}", .{name});
+    return rev_parse.resolve(a, io, repo.revisionSource(), peeled);
+}

@@ -53,6 +53,7 @@ const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const program = @import("../process.zig").program;
+const filter = @import("../checkout/filter.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const remote_mod = @import("../wire.zig").remote;
 const url_mod = @import("../wire.zig").url;
@@ -90,6 +91,7 @@ pub const Error = error{
     /// The submodule has changes this operation would throw away: its
     /// `HEAD` moved, content modified, untracked files, or a gitlink change
     /// staged in the superproject. `force` is what discards them.
+    /// `Refusal.setting` names the file where one stood in the way.
     LocalModifications,
     /// `merge` or `rebase` with no `UpdateOptions.merge` or `.rebasing` to
     /// run it with. The setting names it.
@@ -161,9 +163,66 @@ pub const Error = error{
     /// `UpdateOptions.hooks` without `UpdateOptions.programs`: a hook is
     /// a program.
     ProgramsNotGranted,
-} || hooks_mod.InitError || branch_mod.Error || merging.Error || rebase_mod.Error || pathspec_mod.Error || repo_mod.Error || worktree.Error || gitmodules.ParseError || url_mod.RelativeError ||
+} || hooks_mod.InitError || branch_mod.Error || merging.Error || rebase_mod.Error || pathspec_mod.Error || repo_mod.Error || Repository.LoadFiltersError || worktree.Error || gitmodules.ParseError || url_mod.RelativeError ||
     Repository.WriteConfigError || refs_mod.TransactionError || program.Error || gitlink.Error ||
     Io.Dir.RealPathError || Io.Dir.RenameError || Io.Dir.DeleteTreeError;
+
+/// The filters one submodule's files go through. The drivers are released
+/// before what they borrow.
+pub const Filters = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    drivers: filter.Drivers,
+    /// What the drivers borrow, released after them.
+    held: ?*Held = null,
+
+    /// A resource the loader made for the drivers: a node its owner
+    /// embeds, found again from the node by `@fieldParentPtr`.
+    pub const Held = struct {
+        vtable: *const VTable,
+
+        pub const VTable = struct {
+            release: *const fn (held: *Held, io: Io) void,
+        };
+
+        pub fn release(h: *Held, io: Io) void {
+            h.vtable.release(h, io);
+        }
+    };
+
+    pub fn deinit(f: *Filters, io: Io) void {
+        f.drivers.deinit(io);
+        if (f.held) |held| held.release(io);
+        f.* = undefined;
+    }
+};
+
+/// What loads a repository's filters where its configuration alone does
+/// not say them, a native format's: a node its owner embeds, found again
+/// from the node by `@fieldParentPtr`. An operation takes one for the
+/// repositories it opens itself: the submodules it goes into, or the one a
+/// push checks its branch out in.
+pub const FilterLoader = struct {
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// The filters of `repo`, whose default remote is `remote`. Both
+        /// outlive them.
+        load: *const fn (loader: *const FilterLoader, gpa: Allocator, io: Io, repo: *Repository, remote: []const u8) Repository.LoadFiltersError!Filters,
+    };
+
+    pub fn load(l: *const FilterLoader, gpa: Allocator, io: Io, repo: *Repository, remote: []const u8) Repository.LoadFiltersError!Filters {
+        return l.vtable.load(l, gpa, io, repo, remote);
+    }
+};
+
+/// The filters of `repo`, a repository an operation opened itself:
+/// `loader`'s, else the drivers its configuration names. What they borrow
+/// is in `arena`.
+pub fn loadFilters(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, loader: ?*const FilterLoader) Error!Filters {
+    const l = loader orelse return .{ .drivers = try repo.loadFilters(io, .{}) };
+    return l.load(gpa, io, repo, try defaultRemote(arena, io, repo));
+}
 
 /// Where a refusal says which submodule and which setting, without
 /// allocating.
@@ -754,7 +813,8 @@ fn statusInto(
 ///
 /// The ignore setting comes from `ProbeOptions.ignore` when given, which is
 /// `--ignore-submodules`; else `submodule.<name>.ignore` from the
-/// configuration, else from `.gitmodules`; else `diff.ignoreSubmodules`.
+/// configuration, else from `.gitmodules`; else `ProbeOptions.unset`, else
+/// `diff.ignoreSubmodules`.
 /// `all` reports nothing, `dirty` only a moved `HEAD`, `untracked`
 /// everything but untracked files. Content is a status run inside the
 /// submodule with a probe of its own, so a change two submodules down shows
@@ -780,8 +840,36 @@ pub const StatusProbe = struct {
         /// leaves out a staged gitlink change as well, which no setting
         /// does.
         ignore: ?gitmodules.Ignore = null,
+        /// Asks what taking a submodule away would lose, as git asks it with
+        /// `--ignore-submodules=none` before it does: no setting is followed
+        /// at any level, `ignore` included, and a submodule's directory that
+        /// holds something but no repository has untracked content.
+        for_removal: bool = false,
+        /// What loads each submodule's filters, which a file its stat does
+        /// not settle is compared through; `null` takes the drivers its
+        /// configuration names.
+        filters: ?*const FilterLoader = null,
+        /// The permission to run the filters' programs. Without it a
+        /// required one is `error.SubmoduleUnreadable`.
+        programs: ?program.Programs = null,
+        /// What a submodule with no ignore setting of its own has, in place
+        /// of `diff.ignoreSubmodules`, which git's plumbing does not read:
+        /// `untracked` is `git diff-index`'s and `git describe`'s.
+        unset: ?gitmodules.Ignore = null,
+        /// What a submodule is whose `.git` is there and is no repository.
+        unreadable: Unreadable = .unchanged,
         /// What each submodule's repository is opened with.
         open: Repository.OpenOptions = .{},
+    };
+
+    /// What to make of a submodule whose `.git` is there and is no
+    /// repository, a file naming a directory that is gone among them.
+    pub const Unreadable = enum {
+        /// Unchanged, as one nobody populated is.
+        unchanged,
+        /// `error.SubmoduleUnreadable`, as `git status` and `git describe`
+        /// stop at it, unless its ignore setting leaves its content out.
+        refused,
     };
 
     /// A submodule that could not be read, and why.
@@ -810,7 +898,7 @@ pub const StatusProbe = struct {
             .modules = try loadGitmodules(gpa, io, repo, index),
             .options = options,
             .depth = depth,
-            .interface = .{ .vtable = &.{ .inspect = inspect }, .ignore_staged = options.ignore == .all },
+            .interface = .{ .vtable = &.{ .inspect = inspect }, .ignore_staged = options.ignore == .all and !options.for_removal },
         };
     }
 
@@ -832,7 +920,7 @@ pub const StatusProbe = struct {
     }
 
     fn fail(p: *StatusProbe, path: []const u8, err: ErrorNamespace.Error) worktree.Error {
-        if (err == error.SubmoduleUnreadable) return error.SubmoduleUnreadable;
+        if (err == error.SubmoduleUnreadable and p.failure != null) return error.SubmoduleUnreadable;
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Canceled) return error.Canceled;
         var failure: Failure = .{ .err = err };
@@ -850,7 +938,11 @@ pub const StatusProbe = struct {
         const ignore = try p.ignoreFor(arena, path);
         if (ignore == .all) return .{};
         const wt = p.repo.workDirectory() orelse return error.BareRepository;
-        var found = (try gitlink.open(p.gpa, io, wt, path)) orelse return .{};
+        var found = (try gitlink.open(p.gpa, io, wt, path)) orelse {
+            const refused = p.options.unreadable == .refused and ignore != .dirty and try gitlink.isBroken(p.gpa, io, wt, path);
+            if (refused) return error.SubmoduleUnreadable;
+            return .{ .untracked_content = p.options.for_removal and !try emptyOrAbsent(io, wt, path) };
+        };
         found.deinit(io);
         if (p.depth >= max_depth) return error.NestingTooDeep;
 
@@ -872,6 +964,7 @@ pub const StatusProbe = struct {
     }
 
     fn ignoreFor(p: *StatusProbe, arena: Allocator, path: []const u8) ErrorNamespace.Error!gitmodules.Ignore {
+        if (p.options.for_removal) return .none;
         if (p.options.ignore) |forced| return forced;
         if (p.modules.byPath(path)) |module| {
             if (try configString(arena, p.repo.configuration(), try configKey(arena, module.name, "ignore"))) |text| {
@@ -879,6 +972,7 @@ pub const StatusProbe = struct {
             }
             if (module.ignore) |from_file| return from_file;
         }
+        if (p.options.unset) |unset| return unset;
         if (try configString(arena, p.repo.configuration(), "diff.ignoresubmodules")) |text| {
             return gitmodules.Ignore.parse(text) orelse error.InvalidIgnore;
         }
@@ -888,7 +982,8 @@ pub const StatusProbe = struct {
 
 /// What a submodule's working tree holds against `recorded`, under
 /// `ignore`: git's `is_submodule_modified`, which reads a
-/// `status --porcelain=2` run inside it.
+/// `status --porcelain=2` run inside it. A submodule further down follows
+/// its own settings, unless `options.for_removal`.
 fn inspectRepository(
     gpa: Allocator,
     io: Io,
@@ -899,6 +994,9 @@ fn inspectRepository(
     depth: u32,
     failure: *?StatusProbe.Failure,
 ) Error!worktree.SubmoduleState {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
     var state: worktree.SubmoduleState = .{};
     if (try headOf(gpa, io, sub)) |checked_out| state.new_commits = !checked_out.eql(recorded);
     if (ignore == .dirty or ignore == .all) return state;
@@ -909,20 +1007,24 @@ fn inspectRepository(
     defer ignore_rules.deinit();
     var attrs = try sub.loadAttrs(io);
     defer attrs.deinit();
-    const required = try sub.requiredFilters(gpa);
-    defer gpa.free(required);
+    var filters = try loadFilters(arena, gpa, io, sub, options.filters);
+    defer filters.deinit(io);
     var rules = try sub.worktreeRules();
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
-    rules.required_filters = required;
+    rules.filters = &filters.drivers;
 
-    var child = try StatusProbe.initAt(gpa, io, sub, &index, .{ .open = options.open }, depth);
+    var child_options = options;
+    child_options.ignore = null;
+    child_options.unset = null;
+    var child = try StatusProbe.initAt(gpa, io, sub, &index, child_options, depth);
     defer child.deinit();
     var result = worktree.status(gpa, io, sub.workDirectory() orelse return error.BareRepository, .{ .index = &index, .db = sub.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try sub.headTree(io),
         .untracked = if (ignore == .untracked) .no else .normal,
         .submodules = child.probe(),
+        .programs = options.programs,
     }) catch |err| {
         failure.* = child.failure;
         return err;
@@ -1106,6 +1208,10 @@ pub const DeinitOptions = struct {
     /// What each submodule's repository is opened with, to look for local
     /// changes.
     open: Repository.OpenOptions = .{},
+    /// The filters local changes are looked for through, and the permission
+    /// to run their programs, as `StatusProbe.ProbeOptions` takes them.
+    filters: ?*const FilterLoader = null,
+    programs: ?program.Programs = null,
     refusal: ?*Refusal = null,
 };
 
@@ -1127,9 +1233,12 @@ pub const DeinitOutcome = struct {
 ///
 /// Without `force` a submodule with anything to lose is refused, which is
 /// what git decides by asking `git rm -n`: a `HEAD` moved from the recorded
-/// commit, modified content, untracked files, or a gitlink change staged in
-/// the superproject. A `.git` directory inside the working tree is moved
-/// into `modules/` first, as git does.
+/// commit, modified content, untracked files, a gitlink change staged in
+/// the superproject, or files in a directory with no repository. Every
+/// submodule is asked before anything is moved or removed, so a refusal
+/// leaves them all as they were. A `.git` directory inside a working tree
+/// that goes is moved into `modules/` first, as `absorbGitDirs` moves it,
+/// with those of the submodules inside.
 pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions) Self.Error!DeinitOutcome {
     var outcome: DeinitOutcome = .{};
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1144,26 +1253,35 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
     const head_tree = try repo.headTree(io);
 
     for (listing.entries) |entry| {
-        const module = entry.module orelse continue;
+        if (entry.module == null) continue;
         try validatePath(io, wt, entry.path, entry.path, options.refusal, repo.settings().protect);
+        if (options.force) continue;
+        const on_disk = try fs.statAt(io, wt, entry.path);
+        if (on_disk == null or on_disk.?.kind != .directory) continue;
+        if (try hasLocalChanges(gpa, io, repo, entry, head_tree, .{
+            .open = options.open,
+            .for_removal = true,
+            .filters = options.filters,
+            .programs = options.programs,
+        })) {
+            return refuse(options.refusal, entry.path, "", error.LocalModifications);
+        }
+    }
 
+    for (listing.entries) |entry| {
+        const module = entry.module orelse continue;
         const on_disk = try fs.statAt(io, wt, entry.path);
         if (on_disk != null and on_disk.?.kind == .directory) {
-            const dot_git = try arena.print("{s}/.git", .{entry.path});
-            if (try fs.statAt(io, wt, dot_git)) |git_entry| {
-                if (git_entry.kind == .directory) {
-                    try relocate(arena, io, repo, module, entry.path, entry.path, options.refusal);
-                    outcome.absorbed += 1;
-                }
+            const git_entry = try fs.statAt(io, wt, try arena.print("{s}/.git", .{entry.path}));
+            const in_place = git_entry != null and git_entry.?.kind == .directory;
+            // `git rm -n` moves the ones nested in an absorbed submodule too.
+            if ((in_place or !options.force) and try gitlink.isRepository(gpa, io, wt, entry.path)) {
+                const absorbed = try absorbGitDirs(gpa, io, repo, .{ .paths = &.{entry.path}, .open = options.open, .refusal = options.refusal });
+                outcome.absorbed += absorbed.moved;
             }
-            if (!options.force) {
-                if (try hasLocalChanges(gpa, io, repo, entry, head_tree, options.open)) {
-                    return refuse(options.refusal, entry.path, "", error.LocalModifications);
-                }
-            }
+            const where = try moduleDir(arena, io, repo, module.name, entry.path, options.refusal);
             try wt.deleteTree(io, entry.path);
             outcome.cleared += 1;
-            const where = try moduleDir(arena, io, repo, module.name, entry.path, options.refusal);
             var module_dir = where.base.get().openDir(io, where.path, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => null,
@@ -1357,25 +1475,26 @@ fn percentEncoded(arena: Allocator, name: []const u8, fold: bool) Allocator.Erro
 
 /// What `git rm -n` refuses a submodule for: a staged gitlink change, a
 /// `HEAD` other than the recorded commit, modified content, or untracked
-/// files.
+/// files, in it or in a submodule of its own, whatever `ignore` says; and
+/// for holding anything when no repository is there.
 fn hasLocalChanges(
     gpa: Allocator,
     io: Io,
     repo: *Repository,
     entry: Entry,
     head_tree: ?Oid,
-    open: Repository.OpenOptions,
+    options: StatusProbe.ProbeOptions,
 ) Error!bool {
     const recorded = entry.recorded orelse return true;
     const in_head = if (head_tree) |tree| try lookupPath(io, repo, tree, entry.path) else null;
     if (in_head == null or !in_head.?.eql(recorded)) return true;
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var found = (try gitlink.open(gpa, io, wt, entry.path)) orelse return false;
+    var found = (try gitlink.open(gpa, io, wt, entry.path)) orelse return !try emptyOrAbsent(io, wt, entry.path);
     found.deinit(io);
-    var sub = try openSubmodule(gpa, io, repo, entry.path, open);
+    var sub = try openSubmodule(gpa, io, repo, entry.path, options.open);
     defer sub.deinit(io);
     var failure: ?StatusProbe.Failure = null;
-    const state = try inspectRepository(gpa, io, &sub, recorded, .none, .{ .open = open }, 1, &failure);
+    const state = try inspectRepository(gpa, io, &sub, recorded, .none, options, 1, &failure);
     return !state.isClean();
 }
 
@@ -1526,7 +1645,14 @@ fn relocate(
 pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const Index) Self.Error!bool {
     const wt = repo.workDirectory() orelse return true;
     const entry = index.find(".gitmodules") orelse return true;
-    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.* }, try repo.worktreeRules());
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    const required = try repo.requiredFilters(gpa);
+    defer gpa.free(required);
+    var rules = try repo.worktreeRules();
+    rules.attrs = &attrs;
+    rules.required_filters = required;
+    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase() }, rules);
 }
 
 /// Take the `submodule.<name>` section whose path is `path` out of
@@ -1771,9 +1897,15 @@ pub const UpdateOptions = struct {
     /// takes `submodule.fetchJobs`, else one; 0 is one per processor (git
     /// stops on a `--jobs=0` it was handed as a bug).
     jobs: ?u32 = null,
-    /// The permission to run a `!command` update. Without it one is
-    /// `error.UpdateCommandRefused`.
+    /// The permission to run a `!command` update, and the programs of the
+    /// filters each submodule's files are written through. Without it a
+    /// command is `error.UpdateCommandRefused`, a required filter
+    /// `error.UnsupportedAttribute`, and any other is passed over.
     programs: ?program.Programs = null,
+    /// What loads each submodule's filters; `null` takes the drivers its
+    /// configuration names. A merge or a rebase given `filters` of its own
+    /// keeps them.
+    filters: ?*const FilterLoader = null,
     /// What a `merge` update merges the commit with, as git's `git merge
     /// <commit>` inside the submodule. Without it one is
     /// `error.UnsupportedUpdate`.
@@ -1869,7 +2001,8 @@ pub const UpdateOutcome = struct {
 /// with `programs`, in the submodule, with the commit as its argument, as
 /// git runs it.
 ///
-/// A checkout refused for local changes in the way, or failed by its
+/// A checkout refused for local changes or an untracked file in the way (an
+/// ignored one is replaced, as git replaces it), or failed by its
 /// `post-checkout`, is git's `git checkout` exiting 1: the update goes on
 /// to the next submodule, leaves that one's own submodules be, and once
 /// every one is done returns the first such error, with its refusal, each
@@ -1936,7 +2069,10 @@ fn updateIn(
         }
         const url = try resolvedUrl(arena, io, repo, module, display, options.refusal);
         try validatePath(io, wt, entry.path, display, options.refusal, repo.settings().protect);
-        try validateGitDir(arena, io, repo.gitDirectory(), module.name, display, options.refusal);
+        // Under `extensions.submodulePathConfig` one name inside another is
+        // two directories beside each other; `populate` checks the setting
+        // that names the one it uses.
+        if (!repo.submodulePathConfig()) try validateGitDir(arena, io, repo.gitDirectory(), module.name, display, options.refusal);
         try pending.append(arena, .{
             .path = entry.path,
             .module = module,
@@ -1997,13 +2133,16 @@ fn updateOne(
     const target = if (options.remote) try remoteTip(arena, gpa, io, repo, &sub, item, options) else item.recorded;
 
     if (current == null or !current.?.eql(target) or options.force) {
+        var filters = try loadFilters(arena, gpa, io, &sub, options.filters);
+        defer filters.deinit(io);
+        const using: Using = .{ .hooks = hooks, .filters = &filters.drivers };
         try ensureCommit(arena, gpa, io, repo, &sub, item.module, target, display, options);
         switch (strategy) {
             .checkout => {
                 var refusal: Refusal = .{};
                 var own = options;
                 own.refusal = &refusal;
-                checkoutCommit(arena, gpa, io, &sub, target, current == null or options.force, display, hooks, own) catch |err| switch (err) {
+                checkoutCommit(arena, gpa, io, &sub, target, current == null or options.force, display, using, own) catch |err| switch (err) {
                     // `git checkout` exiting 1: the update goes on, past
                     // this submodule's own.
                     error.LocalModifications, error.HookRejected => {
@@ -2016,8 +2155,8 @@ fn updateOne(
                     },
                 };
             },
-            .merge => try mergeCommit(arena, gpa, io, &sub, target, display, hooks, options),
-            .rebase => try rebaseOnto(arena, gpa, io, &sub, target, display, hooks, options),
+            .merge => try mergeCommit(arena, gpa, io, &sub, target, display, using, options),
+            .rebase => try rebaseOnto(arena, gpa, io, &sub, target, display, using, options),
             .command => |command| try runUpdateCommand(arena, gpa, io, &sub, command, target, display, item.update_key, options),
             .none => {
                 outcome.skipped += 1;
@@ -2033,6 +2172,10 @@ fn updateOne(
         try updateIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome, failed);
     }
 }
+
+/// What a submodule is brought to its commit with: its own hooks and its
+/// own filters.
+const Using = struct { hooks: ?*hooks_mod.Runner, filters: *const filter.Drivers };
 
 /// A submodule `update` brings to its commit, as its first pass over the
 /// list finds it.
@@ -2164,7 +2307,8 @@ fn populateKept(gpa: Allocator, io: Io, repo: *Repository, item: *Pending, optio
 
 /// Give a submodule with no working tree its repository: the one already
 /// in `modules/<name>`, with its stale index removed as git removes it, or
-/// one the transport clones there, `beside` others when it is.
+/// one the transport clones there, `beside` others when it is. A clone that
+/// fails leaves nothing there for the next to take for a repository.
 fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *const Pending, options: UpdateOptions, beside: bool) Error!Populated {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const display = item.display;
@@ -2195,7 +2339,9 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
         // git's `clone_submodule` under `--init`: a path that is there and
         // is not an empty directory is not cloned into.
         if (options.init and !try emptyOrAbsent(io, wt, item.path)) return refuse(options.refusal, display, url, error.DirectoryNotEmpty);
+        const was_empty = try emptyOrAbsent(io, where.base.get(), target);
         try fs.makeDirs(io, where.base.get(), target, repo.sharedPermissions());
+        errdefer if (was_empty) fs.removeLeftoverTree(io, where.base.get(), target);
         const dir = try where.base.get().openDir(io, target, .{ .iterate = true });
         errdefer dir.close(io);
         transport.clone(gpa, io, .{ .url = url, .git_dir = .of(dir), .within = .{ .name = item.module.name, .superproject = repo }, .beside = beside }) catch |err| switch (err) {
@@ -2326,7 +2472,7 @@ fn checkoutCommit(
     commit: Oid,
     force: bool,
     display: []const u8,
-    hooks: ?*hooks_mod.Runner,
+    using: Using,
     options: UpdateOptions,
 ) Error!void {
     const work = sub.workDirectory() orelse return error.BareRepository;
@@ -2338,18 +2484,17 @@ fn checkoutCommit(
     defer ignore_rules.deinit();
     var attrs = try sub.loadAttrs(io);
     defer attrs.deinit();
-    const required = try sub.requiredFilters(gpa);
-    defer gpa.free(required);
     var rules = try sub.worktreeRules();
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
-    rules.required_filters = required;
+    rules.filters = using.filters;
 
     if (!force) {
         var current = try worktree.status(gpa, io, work, .{ .index = index, .db = sub.objectDatabase() }, .{
             .rules = rules,
             .head_tree = try sub.headTree(io),
             .untracked = .no,
+            .programs = options.programs,
         });
         defer current.deinit();
         for (current.entries) |entry| {
@@ -2362,9 +2507,19 @@ fn checkoutCommit(
     }
 
     var refusal: worktree.Refusal = .{};
+    var obstructions: worktree.Obstructions = .init(gpa);
+    defer obstructions.deinit();
     // `git checkout`, or with `--force` `git checkout -f`, as git's
     // submodule update runs it.
-    _ = worktree.checkout(gpa, io, work, .{ .index = index, .db = sub.objectDatabase(), .tree = tree }, .{ .rules = rules, .refusal = &refusal, .force = force }) catch |err| switch (err) {
+    _ = worktree.checkout(gpa, io, work, .{ .index = index, .db = sub.objectDatabase(), .tree = tree }, .{
+        .rules = rules,
+        .ignore = &ignore_rules,
+        .obstructions = &obstructions,
+        .refusal = &refusal,
+        .force = force,
+        .programs = options.programs,
+    }) catch |err| switch (err) {
+        error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => return refuse(options.refusal, display, obstructions.first() orelse "", error.LocalModifications),
         error.UnsafePath => return refuse(options.refusal, display, refusal.path(), error.UnsafePath),
         else => |e| return e,
     };
@@ -2391,7 +2546,7 @@ fn checkoutCommit(
     } else null;
     try tx.commit(io, log);
 
-    const runner = hooks orelse return;
+    const runner = using.hooks orelse return;
     const ran = try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch);
     if (ran.failure) |failure| {
         if (options.hook_failure) |out| out.* = failure;
@@ -2401,10 +2556,12 @@ fn checkoutCommit(
 
 /// `git merge <commit>` inside the submodule, with `UpdateOptions.merge`:
 /// the commit named by its full name, as git names it.
-fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, hooks: ?*hooks_mod.Runner, options: UpdateOptions) Error!void {
+fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, using: Using, options: UpdateOptions) Error!void {
     var given = options.merge orelse return refuse(options.refusal, display, "merge", error.UnsupportedUpdate);
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.hooks = hooks orelse given.hooks;
+    given.hooks = using.hooks orelse given.hooks;
+    given.filters = given.filters orelse using.filters;
+    given.programs = given.programs orelse options.programs;
     var hex: [hash.max_hex_len]u8 = undefined;
     const name = try arena.dupe(u8, commit.hex(&hex));
     var outcome = try merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given);
@@ -2415,14 +2572,16 @@ fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commi
 /// `git rebase <commit>` inside the submodule, with
 /// `UpdateOptions.rebasing`: its `HEAD`, on a branch or detached, onto the
 /// commit, which is its upstream too.
-fn rebaseOnto(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, hooks: ?*hooks_mod.Runner, options: UpdateOptions) Error!void {
+fn rebaseOnto(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, using: Using, options: UpdateOptions) Error!void {
     var given = options.rebasing orelse return refuse(options.refusal, display, "rebase", error.UnsupportedUpdate);
     given.onto = null;
     given.onto_name = null;
     given.upstream_name = null;
     given.branch = null;
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.hooks = hooks orelse given.hooks;
+    given.hooks = using.hooks orelse given.hooks;
+    given.filters = given.filters orelse using.filters;
+    given.programs = given.programs orelse options.programs;
     var outcome = try rebase_mod.start(gpa, io, sub, commit, given);
     defer outcome.deinit();
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -2485,6 +2644,9 @@ pub const MoverOptions = struct {
     /// The permission to run the filters a submodule's files are written
     /// through.
     programs: ?program.Programs = null,
+    /// What loads each submodule's filters; `null` takes the drivers its
+    /// configuration names.
+    filters: ?*const FilterLoader = null,
     refusal: ?*Refusal = null,
 };
 
@@ -2665,6 +2827,8 @@ pub const Mover = struct {
             .prefix = try arena.print("{s}/", .{target.display}),
             .depth = m.depth + 1,
         };
+        var filters = try loadFilters(arena, m.gpa, io, sub, m.options.filters);
+        defer filters.deinit(io);
         if (request.force) {
             var ignore_rules = try sub.loadIgnore(io);
             defer ignore_rules.deinit();
@@ -2673,10 +2837,11 @@ pub const Mover = struct {
             var rules = try sub.worktreeRules();
             rules.ignore = &ignore_rules;
             rules.attrs = &attrs;
-            rules.required_filters = try sub.requiredFilters(arena);
+            rules.filters = &filters.drivers;
             rules.submodules = nested.submodules();
             _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
                 .rules = rules,
+                .ignore = &ignore_rules,
                 .force = true,
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);
@@ -2688,6 +2853,7 @@ pub const Mover = struct {
             var outcome = three_way.fastForward(m.gpa, io, sub, .{ .index = index, .old = old_tree, .new = new_tree }, .{
                 .submodules = nested.submodules(),
                 .dry_run = request.dry_run,
+                .filters = &filters.drivers,
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);
             outcome.deinit();

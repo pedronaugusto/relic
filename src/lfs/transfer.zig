@@ -556,7 +556,7 @@ const Run = struct {
     done_objects: u64 = 0,
     total_objects: u64 = 0,
     /// Told of an upload's bytes as they go out.
-    bytes_sent: lfsapi.Client.BytesSent = .{ .vtable = &.{ .add = addBytes } },
+    bytes_sent: lfsapi.Client.BytesSent = .{ .vtable = &.{ .add = addBytes, .takeBack = takeBackBytes } },
 
     fn io(r: *const Run) Io {
         return r.operation_io;
@@ -595,10 +595,11 @@ const Run = struct {
 
     /// Say something to the calling task: through the queue from a worker,
     /// or straight to the caller's `Progress` when this is the calling task.
+    /// A calling task that was canceled hears nothing more.
     fn say(r: *Run, event: Event) void {
         if (r.events) |q| {
             q.putOneUncancelable(r.io(), event) catch |err| switch (err) {
-                error.Closed => aegis.assert.never("runJobs makes the queue and closes it nowhere"),
+                error.Closed => {},
             };
             return;
         }
@@ -666,7 +667,7 @@ fn fromReference(io: Io, store: *const lfs.Store, references: []const []const u8
             else => continue,
         };
         if (stat.kind != .file or stat.size != pointer.size) continue;
-        try store.base.get().createDirPath(io, std.Io.Dir.path.dirnamePosix(object_path).?);
+        try store.makeDirs(io, std.Io.Dir.path.dirnamePosix(object_path).?);
         if (fs.hardLink(io, store.base.get(), ref_path, object_path)) {
             return true;
         } else |err| if (err == error.Canceled) return error.Canceled;
@@ -1038,7 +1039,8 @@ fn stopAgents(state: *Run) void {
 }
 
 /// One transfer through the worker's own process.
-fn attemptCustom(state: *Run, worker: usize, r: *Result, action: ?Action, verify: ?Action, authenticated: bool) Error!Attempt {
+fn attemptCustom(moved: *Moved, worker: usize, r: *Result, action: ?Action, verify: ?Action, authenticated: bool) Error!Attempt {
+    const state = moved.state;
     const server = state.server;
     const io = state.io();
     const store = server.store();
@@ -1059,9 +1061,9 @@ fn attemptCustom(state: *Run, worker: usize, r: *Result, action: ?Action, verify
     const Progress = struct {
         pub const Self = @This();
 
-        state: *Run,
+        moved: *Moved,
         pub fn bytes(p: Self, n: u64) void {
-            p.state.say(.{ .bytes = n });
+            p.moved.add(n);
         }
     };
     const ended = state.agents[worker].transfer(io, .{
@@ -1070,7 +1072,7 @@ fn attemptCustom(state: *Run, worker: usize, r: *Result, action: ?Action, verify
         .size = r.size,
         .path = upload_path,
         .action = request_action,
-    }, Progress{ .state = state }) catch |err| switch (err) {
+    }, Progress{ .moved = moved }) catch |err| switch (err) {
         // The object fails as git-lfs's does when it cannot marshal the
         // request, with Go's words.
         error.UnwritableTime => return .{ .fail = "json: error calling MarshalJSON for type *time.Time: timezone hour outside of range [0,23]" },
@@ -1140,12 +1142,15 @@ fn runJobs(state: *Run) Error!void {
     }
     var finished: usize = 0;
     while (finished < spawned) {
-        const event = queue.getOne(io) catch |err| {
-            group.cancel(io);
-            return switch (err) {
-                error.Canceled => error.Canceled,
-                error.Closed => aegis.assert.never("the queue is never closed"),
-            };
+        const event = queue.getOne(io) catch |err| switch (err) {
+            error.Canceled => {
+                // Nothing is read from here on, and a worker with something
+                // to say would wait for room in the queue: closed, it ends.
+                queue.close(io);
+                group.cancel(io);
+                return error.Canceled;
+            },
+            error.Closed => aegis.assert.never("only this task closes the queue, and returns"),
         };
         switch (event) {
             .worker_done => finished += 1,
@@ -1153,6 +1158,68 @@ fn runJobs(state: *Run) Error!void {
         }
     }
     try group.await(io);
+}
+
+test "a canceled transfer ends however many workers still have something to say" {
+    const testing_io = @import("../testing/io.zig");
+    // Each says that its object and then itself is done, which together is
+    // more than the queue holds.
+    const workers = 130;
+    const Waiting = struct {
+        const Layer = shakedown.Layer(State, .{ .sleep = sleep });
+        const State = struct { arrived: Io.Semaphore = .{} };
+
+        /// The wait before a retry: until the worker is canceled.
+        fn sleep(userdata: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {
+            const l = Layer.of(userdata);
+            l.state.arrived.post(l.base);
+            var never: Io.Event = .unset;
+            return never.wait(l.base);
+        }
+
+        fn cancel(running: *Io.Future(Error!void), io: Io) Error!void {
+            return running.cancel(io);
+        }
+    };
+    const io = testing.io;
+    var server: lfsapi.Server = undefined;
+    server.client.options.now = date.timestamp(0);
+    var results: [workers]Result = undefined;
+    var jobs: [workers]Job = undefined;
+    for (&results, &jobs) |*r, *job| {
+        r.* = .{ .oid = @splat('0'), .size = 1, .name = "", .status = .failed };
+        // Already expiring: each worker's first step is to wait and ask
+        // again.
+        job.* = .{ .result = r, .action = .{ .expires_in = 1 }, .verify = null, .authenticated = false };
+    }
+    var state: Run = .{
+        .operation_io = undefined,
+        .server = &server,
+        .operation = .download,
+        .options = .{},
+        .limits = .{ .batch_size = 100, .max_retries = 8, .max_retry_delay = .fromRaw(10), .max_retry_time = .fromRaw(300), .max_verifies = 3, .concurrency = workers, .allow_incomplete_push = false },
+        .arena = .init(testing.allocator),
+        .jobs = &jobs,
+    };
+    var layer: Waiting.Layer = .init(io, .{});
+    state.operation_io = layer.io();
+    var running = io.concurrent(runJobs, .{&state}) catch return error.SkipZigTest;
+    for (0..workers) |_| layer.state.arrived.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {
+        // An `Io` with no room for so many tasks has too few to fill the
+        // queue.
+        running.cancel(io) catch {};
+        return error.SkipZigTest;
+    };
+    var canceling: testing_io.Watched(Waiting.cancel) = .{ .io = io };
+    try canceling.start(.{ &running, io });
+    canceling.wait(.fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake })) catch |err| {
+        // The workers wait for room: read what they say, so that they end.
+        const queue = state.events.?;
+        for (0..2 * workers) |_| _ = queue.getOneUncancelable(io) catch break;
+        canceling.finish() catch {};
+        return err;
+    };
+    try testing.expectError(error.Canceled, canceling.finish());
 }
 
 test "a transfer worker observes a fatal error under its publication lock" {
@@ -1209,6 +1276,26 @@ fn work(state: *Run, worker: usize) void {
     }
 }
 
+/// The bytes one attempt has said it moved. An attempt that fails takes
+/// them back off the count, as git-lfs rewinds its meter: the next says
+/// them again, those of a partial file it goes on from among them.
+const Moved = struct {
+    state: *Run,
+    said: u64 = 0,
+
+    fn add(m: *Moved, n: u64) void {
+        if (n == 0) return;
+        m.said += n;
+        m.state.say(.{ .bytes = n });
+    }
+
+    fn takeBack(m: *Moved) void {
+        if (m.said == 0) return;
+        m.state.say(.{ .unsent = m.said });
+        m.said = 0;
+    }
+};
+
 /// Why one attempt at a transfer failed, and whether to try again.
 const Attempt = union(enum) {
     ok,
@@ -1229,6 +1316,7 @@ fn runJob(state: *Run, job: *Job, worker: usize) Error!void {
             (if (action.expiredAt(now)) (if (state.operation == .download) Rel.download else Rel.upload) else if (verify != null and verify.?.expiredAt(now)) Rel.verify else null)
         else
             null;
+        var moved: Moved = .{ .state = state };
         const attempt: Attempt = if (expired) |rel|
             .{ .retry = .{ .message = switch (rel) {
                 .download => "the download action has expired",
@@ -1236,15 +1324,16 @@ fn runJob(state: *Run, job: *Job, worker: usize) Error!void {
                 .verify => "the verify action has expired",
             } } }
         else if (job.custom)
-            try attemptCustom(state, worker, r, if (job.standalone) null else action, verify, authenticated)
+            try attemptCustom(&moved, worker, r, if (job.standalone) null else action, verify, authenticated)
         else if (state.ssh) |t| switch (state.operation) {
             // One connection per worker, as git-lfs runs them.
-            .download => try attemptDownloadSsh(state, t, worker, r, action),
-            .upload => try attemptUploadSsh(state, t, worker, r, action),
+            .download => try attemptDownloadSsh(&moved, t, worker, r, action),
+            .upload => try attemptUploadSsh(&moved, t, worker, r, action),
         } else switch (state.operation) {
-            .download => try attemptDownload(state, r, action, authenticated),
-            .upload => try attemptUpload(state, r, action, verify, authenticated),
+            .download => try attemptDownload(&moved, r, action, authenticated),
+            .upload => try attemptUpload(&moved, r, action, verify, authenticated),
         };
+        if (attempt != .ok) moved.takeBack();
         switch (attempt) {
             .ok => {
                 r.status = .transferred;
@@ -1346,7 +1435,8 @@ fn accessUrl(href: []const u8, oid: []const u8) []const u8 {
     return href[0..at];
 }
 
-fn attemptDownload(state: *Run, r: *Result, action: Action, authenticated: bool) Error!Attempt {
+fn attemptDownload(moved: *Moved, r: *Result, action: Action, authenticated: bool) Error!Attempt {
+    const state = moved.state;
     const server = state.server;
     const io = state.io();
     const store = server.store();
@@ -1367,7 +1457,7 @@ fn attemptDownload(state: *Run, r: *Result, action: Action, authenticated: bool)
     // download that breaks off leaves `<oid>.part` there for the next
     // attempt — this operation's or a later one's — to go on from.
     const incomplete = try scratch.print("{s}/incomplete", .{store.root});
-    try store.base.get().createDirPath(io, incomplete);
+    try store.makeDirs(io, incomplete);
     const part_path = try scratch.print("{s}/{s}.part", .{ incomplete, &r.oid });
     var name_buf: [64]u8 = undefined;
     const temp_path = try scratch.print("{s}/{s}", .{ incomplete, fs.tempName(io, &name_buf, "dl-") });
@@ -1398,7 +1488,9 @@ fn attemptDownload(state: *Run, r: *Result, action: Action, authenticated: bool)
             }
         }
     }
-    if (resumed) try partial.hashResumed(io, r.size);
+    // What this attempt leaves is opened for writing by whoever goes on
+    // from it.
+    if (resumed) try partial.hashResumed(io, r.size) else try fs.adjustShared(io, store.base.get(), temp_path, store.shared);
     const resumed_from = partial.from;
 
     const ex = switch (try requestFrom(state, scratch, &partial, .{
@@ -1414,7 +1506,7 @@ fn attemptDownload(state: *Run, r: *Result, action: Action, authenticated: bool)
         .done => |attempt| return attempt,
     };
     defer ex.deinit(io);
-    if (try partial.receive(scratch, state, ex, r.size, action.href)) |attempt| return attempt;
+    if (try partial.receive(scratch, moved, ex, r.size, action.href)) |attempt| return attempt;
 
     var digest: [32]u8 = undefined;
     partial.sha.final(&digest);
@@ -1427,13 +1519,7 @@ fn attemptDownload(state: *Run, r: *Result, action: Action, authenticated: bool)
         return .{ .fail = "the bytes the server sent are not the object" };
     }
 
-    var object_buf: [lfs.Store.max_path]u8 = undefined;
-    const pointer: lfs.Pointer = .{ .oid = r.oid, .size = r.size };
-    const object_path = try store.objectPath(&object_buf, &pointer.oid);
-    if (try store.contains(io, &pointer)) return .ok;
-    try store.base.get().createDirPath(io, std.Io.Dir.path.dirnamePosix(object_path).?);
-    try fs.rename(io, store.base.get(), temp_path, object_path);
-    installed = true;
+    installed = try store.place(io, temp_path, &.{ .oid = r.oid, .size = r.size });
     return .ok;
 }
 
@@ -1484,7 +1570,8 @@ const Partial = struct {
     /// Read the body of the answer from `href` onto the file after what is
     /// there: `null` once the whole object has come, else why the attempt
     /// ends.
-    fn receive(p: *Partial, scratch: Allocator, state: *Run, ex: *lfsapi.Exchange, size: u64, href: []const u8) Error!?Attempt {
+    fn receive(p: *Partial, scratch: Allocator, moved: *Moved, ex: *lfsapi.Exchange, size: u64, href: []const u8) Error!?Attempt {
+        const state = moved.state;
         const io = state.io();
         const status = ex.status();
         if (status.class() != .success) {
@@ -1493,12 +1580,12 @@ const Partial = struct {
             if (status == .too_many_requests) return .{ .retry = .{ .message = try state.dupe(why), .after = ex.retryAfter() } };
             return .{ .retry = .{ .message = try state.dupe(why) } };
         }
-        if (p.from > 0) state.say(.{ .bytes = p.from });
+        moved.add(p.from);
         const body = ex.reader(io) catch |err| switch (err) {
             error.LfsZstdWindowTooLarge => return .{ .fail = "the server's zstd frame asks for a window wider than 512 MiB" },
             else => |e| return e,
         };
-        var counting: Counting = .init(body.reader(), state);
+        var counting: Counting = .init(body.reader(), moved);
         var buf: [64 * 1024]u8 = undefined;
         var at = p.from;
         while (true) {
@@ -1621,7 +1708,8 @@ fn requestFrom(state: *Run, scratch: Allocator, partial: *Partial, req: Download
     }
 }
 
-fn attemptUpload(state: *Run, r: *Result, action: Action, verify: ?Action, authenticated: bool) Error!Attempt {
+fn attemptUpload(moved: *Moved, r: *Result, action: Action, verify: ?Action, authenticated: bool) Error!Attempt {
+    const state = moved.state;
     const server = state.server;
     var scratch_state: std.heap.ArenaAllocator = .init(server.gpa);
     defer scratch_state.deinit();
@@ -1631,7 +1719,6 @@ fn attemptUpload(state: *Run, r: *Result, action: Action, verify: ?Action, authe
         error.InvalidHttpHeader => return .{ .fail = "the server's action has a header with a line break in it" },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    var sent: u64 = 0;
     const ex = server.client.send(state.io(), .{
         .method = .PUT,
         .url = href,
@@ -1640,27 +1727,21 @@ fn attemptUpload(state: *Run, r: *Result, action: Action, verify: ?Action, authe
         .authenticated = authenticated,
         .access_url = accessUrl(action.href, &r.oid),
         .on_bytes = &state.bytes_sent,
-        .sent = &sent,
+        .sent = &moved.said,
     }) catch |err| switch (err) {
         // Nothing answered, as for a download.
-        error.ConnectionFailed, error.AuthenticationFailed, error.TooManyRedirects, error.ClientCertificateRejected, error.ClientCertificateSchemeUnsupported, error.ProxyRefused, error.ProxyAuthenticationRequired, error.ProxyAuthMethodUnsupported, error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError, error.MalformedResponse => {
-            // What went out of an attempt that failed is taken back off the
-            // count, as git-lfs rewinds its meter.
-            state.say(.{ .unsent = sent });
-            return .{ .retry = .{ .message = try state.message() } };
-        },
+        error.ConnectionFailed, error.AuthenticationFailed, error.TooManyRedirects, error.ClientCertificateRejected, error.ClientCertificateSchemeUnsupported, error.ProxyRefused, error.ProxyAuthenticationRequired, error.ProxyAuthMethodUnsupported, error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError, error.MalformedResponse => return .{ .retry = .{ .message = try state.message() } },
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| return .{ .fail = @errorName(e) },
     };
     const status = ex.status();
+    const after = if (status == .too_many_requests) ex.retryAfter() else null;
     ex.deinit(state.io());
     if (status.class() != .success) {
-        state.say(.{ .unsent = sent });
         const why = try state.dupe(try scratch.print("HTTP {d} from {s}", .{ @backingInt(status), lfsapi.stripQuery(action.href) }));
         return switch (status) {
             .unprocessable_entity => .{ .fail = why },
-            .too_many_requests => .{ .retry = .{ .message = why } },
-            else => .{ .retry = .{ .message = why } },
+            else => .{ .retry = .{ .message = why, .after = after } },
         };
     }
     const v = verify orelse return .ok;
@@ -1704,6 +1785,11 @@ fn verifyUpload(state: *Run, r: *Result, action: Action, authenticated: bool) Er
     return .{ .fail = try state.dupe(last) };
 }
 
+fn takeBackBytes(sent: *lfsapi.Client.BytesSent, n: u64) void {
+    const state: *Run = @fieldParentPtr("bytes_sent", sent);
+    state.say(.{ .unsent = n });
+}
+
 fn addBytes(sent: *lfsapi.Client.BytesSent, n: u64) void {
     const state: *Run = @fieldParentPtr("bytes_sent", sent);
     state.say(.{ .bytes = n });
@@ -1712,14 +1798,14 @@ fn addBytes(sent: *lfsapi.Client.BytesSent, n: u64) void {
 /// A reader that counts what passes through it, for a download's progress.
 const Counting = struct {
     inner: *Io.Reader,
-    state: *Run,
+    moved: *Moved,
     pending: u64 = 0,
     interface: Io.Reader,
 
-    fn init(inner: *Io.Reader, state: *Run) Counting {
+    fn init(inner: *Io.Reader, moved: *Moved) Counting {
         return .{
             .inner = inner,
-            .state = state,
+            .moved = moved,
             .interface = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
         };
     }
@@ -1738,8 +1824,7 @@ const Counting = struct {
     }
 
     fn flush(c: *Counting) void {
-        if (c.pending == 0) return;
-        c.state.say(.{ .bytes = c.pending });
+        c.moved.add(c.pending);
         c.pending = 0;
     }
 };
@@ -1923,7 +2008,8 @@ fn sshRetry(state: *Run, err: anyerror) Error!Attempt {
     return .{ .retry = .{ .message = try state.dupe(@errorName(err)) } };
 }
 
-fn attemptDownloadSsh(state: *Run, t: *lfsssh.Transfer, worker: usize, r: *Result, action: Action) Error!Attempt {
+fn attemptDownloadSsh(moved: *Moved, t: *lfsssh.Transfer, worker: usize, r: *Result, action: Action) Error!Attempt {
+    const state = moved.state;
     const io = state.io();
     var scratch_state: std.heap.ArenaAllocator = .init(state.server.gpa);
     defer scratch_state.deinit();
@@ -1950,21 +2036,59 @@ fn attemptDownloadSsh(state: *Run, t: *lfsssh.Transfer, worker: usize, r: *Resul
         return .{ .fail = "the server's answer gave a size that is not one" };
     };
     var data: SshData = .init(conn, state);
-    var counting: Counting = .init(&data.interface, state);
+    var counting: Counting = .init(&data.interface, moved);
     const pointer: lfs.Pointer = .{ .oid = r.oid, .size = r.size };
     const installed = state.server.store().install(io, &counting.interface, &pointer);
     counting.flush();
     if (data.failed) |err| return sshRetry(state, err);
-    if (!data.done) conn.skipData(io) catch |err| return sshRetry(state, err);
-    _ = installed catch |err| switch (err) {
-        error.LfsObjectMismatch => return .{ .fail = "the bytes the server sent are not the object" },
-        error.ReadFailed => return .{ .retry = .{ .message = "the download broke off" } },
-        else => |e| return e,
+    const attempt: Attempt = if (installed) |_| .ok else |err| switch (err) {
+        error.LfsObjectMismatch => .{ .fail = "the bytes the server sent are not the object" },
+        error.ReadFailed => .{ .retry = .{ .message = "the download broke off" } },
+        // Nothing more is asked after one of these, so what the server has
+        // still to send is not read for it.
+        else => |e| {
+            if (!data.done) conn.ended = true;
+            return e;
+        },
     };
-    return .ok;
+    // The next request's answer comes after the rest of this one's.
+    if (!data.done) conn.skipData(io) catch |err| return sshRetry(state, err);
+    return attempt;
 }
 
-fn attemptUploadSsh(state: *Run, t: *lfsssh.Transfer, worker: usize, r: *Result, action: Action) Error!Attempt {
+/// Send the `size` bytes of `file` as the data of the request begun on
+/// `conn`, to its end: `null` once they are sent, else why the attempt
+/// ends. A conversation whose data stopped before that is over: the server
+/// would take the next request for more of it.
+fn sendObject(moved: *Moved, conn: *lfsssh.Connection, file: Io.File, size: u64) Error!?Attempt {
+    const state = moved.state;
+    const io = state.io();
+    var whole = false;
+    defer if (!whole) {
+        conn.ended = true;
+    };
+    var chunk: [32 * 1024]u8 = undefined;
+    var fr = lfs_input.stream(io, file, &.{});
+    const object_end: aegis.io.ReadEnd = .fromFile(&fr);
+    var left = size;
+    while (left > 0) {
+        const want: usize = @intCast(@min(left, chunk.len));
+        const n = object_end.reader().readSliceShort(chunk[0..want]) catch |err| switch (object_end.settle(err)) {
+            error.Canceled => return error.Canceled,
+            error.ReadFailed => return .{ .fail = "upload: reading the object" },
+        };
+        if (n == 0) return .{ .fail = "upload: the object is shorter than its pointer" };
+        conn.writeData(io, chunk[0..n]) catch |err| return try sshRetry(state, err);
+        left -= n;
+        moved.add(n);
+    }
+    conn.endData(io) catch |err| return try sshRetry(state, err);
+    whole = true;
+    return null;
+}
+
+fn attemptUploadSsh(moved: *Moved, t: *lfsssh.Transfer, worker: usize, r: *Result, action: Action) Error!Attempt {
+    const state = moved.state;
     const io = state.io();
     var scratch_state: std.heap.ArenaAllocator = .init(state.server.gpa);
     defer scratch_state.deinit();
@@ -1978,40 +2102,11 @@ fn attemptUploadSsh(state: *Run, t: *lfsssh.Transfer, worker: usize, r: *Result,
     defer held.deinit(io);
     const conn = held.value();
     const args = try sshObjectArgs(scratch, r, action);
-    var sent: u64 = 0;
     const put = try scratch.print("put-object {s}", .{&r.oid});
-    {
-        conn.beginData(io, put, args) catch |err| return sshRetry(state, err);
-        var chunk: [32 * 1024]u8 = undefined;
-        var fr = lfs_input.stream(io, file, &.{});
-        const object_end: aegis.io.ReadEnd = .fromFile(&fr);
-        var left = r.size;
-        while (left > 0) {
-            const want: usize = @intCast(@min(left, chunk.len));
-            const n = object_end.reader().readSliceShort(chunk[0..want]) catch |err| return switch (object_end.settle(err)) {
-                error.Canceled => error.Canceled,
-                error.ReadFailed => .{ .fail = "upload: reading the object" },
-            };
-            if (n == 0) return .{ .fail = "upload: the object is shorter than its pointer" };
-            conn.writeData(io, chunk[0..n]) catch |err| {
-                state.say(.{ .unsent = sent });
-                return sshRetry(state, err);
-            };
-            left -= n;
-            sent += n;
-            state.say(.{ .bytes = n });
-        }
-        conn.endData(io) catch |err| {
-            state.say(.{ .unsent = sent });
-            return sshRetry(state, err);
-        };
-    }
-    const status = conn.readAnswer(scratch, io) catch |err| {
-        state.say(.{ .unsent = sent });
-        return sshRetry(state, err);
-    };
+    conn.beginData(io, put, args) catch |err| return sshRetry(state, err);
+    if (try sendObject(moved, conn, file, r.size)) |attempt| return attempt;
+    const status = conn.readAnswer(scratch, io) catch |err| return sshRetry(state, err);
     if (!status.ok()) {
-        state.say(.{ .unsent = sent });
         // A 403 is likely a token that expired, and a 429 a server that
         // asks for a pause: both are tried again, as git-lfs tries them.
         const why = try state.dupe(try scratch.print("got status {d} when uploading OID {s}{s}{s}", .{
@@ -2251,7 +2346,7 @@ pub const FetchError = Error || object_walk.Error || repo_mod.Error || error{
     LfsRecentNeedsTime,
     /// A tree nests deeper than `object.max_tree_depth`.
     TreeTooDeep,
-} || rev_walk.Error || diff_mod.Error || index_mod.ReadError || index_mod.WriteError || fs.AtomicWriteError || fs.StatError;
+} || rev_walk.Error || diff_mod.Error || index_mod.ReadError || index_mod.WriteError || fs.AtomicWriteError || fs.StatError || Io.Dir.SetFilePermissionsError;
 
 /// Bring the LFS objects the trees at `options.refs` point at into the
 /// store, as `git lfs fetch <remote> <refs>` does. A path
@@ -2262,31 +2357,138 @@ pub fn fetch(io: Io, server: *lfsapi.Server, repo: *Repository, options: FetchOp
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tips: std.ArrayList(Oid) = .empty;
-    var pointers: std.ArrayList(Object) = .empty;
-    try pointers.appendSlice(arena, try scan(arena, io, repo, options, &tips));
+    var pointers: Pointers = .{ .arena = arena, .io = io, .repo = repo, .paths = if (options.all_paths) null else &server.lfs.settings };
+    const tips = try scan(&pointers, options);
     const recent = options.recent orelse server.settings.getBool("lfs.fetchrecentalways", false);
     if (recent and !options.history) {
-        try pointers.appendSlice(arena, try recentPointers(arena, io, server, repo, tips.items, options.now orelse server.client.options.now));
+        try addRecent(&pointers, server, tips, options.now orelse server.client.options.now);
     }
-    var objects: std.ArrayList(Object) = .empty;
-    for (pointers.items) |p| {
-        if (!options.all_paths and !server.lfs.settings.fetchAllowed(p.name)) continue;
-        try objects.append(arena, p);
-    }
-    return download(io, server, objects.items, options.transfer);
+    return download(io, server, pointers.found.items, options.transfer);
 }
+
+/// The LFS objects the trees and blobs shown to it point at, each once,
+/// under the first path fetched that it was found at. A path is judged
+/// before its blob is looked at: an object at several paths is found when
+/// any of them is fetched, as git-lfs filters the entries of a tree and not
+/// the objects they come to.
+const Pointers = struct {
+    arena: Allocator,
+    io: Io,
+    repo: *Repository,
+    /// What says which paths are fetched; `null` fetches every one.
+    paths: ?*const lfs.Settings,
+    found: std.ArrayList(Object) = .empty,
+    /// The LFS objects in `found`, by name.
+    listed: std.StringHashMapUnmanaged(void) = .empty,
+    /// The blobs looked at, and the trees gone through: what is under a
+    /// tree depends on where it is when paths are judged, so each is kept
+    /// with its path then.
+    blobs: Oid.Set = .empty,
+    trees: std.StringHashMapUnmanaged(void) = .empty,
+    /// Where `addTree` is, and the key it looks a tree up by.
+    path: std.ArrayList(u8) = .empty,
+    key: std.ArrayList(u8) = .empty,
+
+    fn fetched(p: *const Pointers, path: []const u8) bool {
+        return if (p.paths) |settings| settings.fetchAllowed(path) else true;
+    }
+
+    /// The object the blob `oid` points at, when `path` is fetched and the
+    /// blob is a pointer.
+    fn addBlob(p: *Pointers, oid: Oid, path: []const u8) FetchError!void {
+        if (!p.fetched(path)) return;
+        const looked = try p.blobs.getOrPut(p.arena, oid);
+        if (looked.found_existing) return;
+        const db = p.repo.objectDatabase();
+        const header = try db.readHeader(p.io, oid);
+        if (!maybePointer(header)) return;
+        const read = try db.read(p.io, oid);
+        defer db.allocator().free(read.bytes);
+        const pointer = lfs.Pointer.recognize(read.bytes) orelse return;
+        if (pointer.size == 0) return;
+        const gop = try p.listed.getOrPut(p.arena, try p.arena.dupe(u8, &pointer.oid));
+        if (gop.found_existing) return;
+        try p.found.append(p.arena, .of(pointer, try p.arena.dupe(u8, path)));
+    }
+
+    /// The objects under `tree`, which is at `path`; with `only`, those of
+    /// its blobs alone.
+    fn addTree(p: *Pointers, tree: Oid, only: ?*const Oid.Set, depth: u32) FetchError!void {
+        if (depth > object_mod.max_tree_depth) return error.TreeTooDeep;
+        p.key.clearRetainingCapacity();
+        try p.key.appendSlice(p.arena, tree.raw());
+        if (p.paths != null) try p.key.appendSlice(p.arena, p.path.items);
+        if (p.trees.contains(p.key.items)) return;
+        try p.trees.put(p.arena, try p.arena.dupe(u8, p.key.items), {});
+        const db = p.repo.objectDatabase();
+        const read = try db.read(p.io, tree);
+        defer db.allocator().free(read.bytes);
+        const top = p.path.items.len;
+        defer p.path.shrinkRetainingCapacity(top);
+        var entries = object_mod.Tree.parse(p.repo.objectFormat(), read.bytes).iterate();
+        while (try entries.next()) |entry| {
+            p.path.shrinkRetainingCapacity(top);
+            if (top != 0) try p.path.append(p.arena, '/');
+            try p.path.appendSlice(p.arena, entry.name);
+            switch (entry.mode) {
+                .tree => try p.addTree(entry.oid, only, depth + 1),
+                .file, .exec => {
+                    if (only) |wanted| if (!wanted.contains(entry.oid)) continue;
+                    try p.addBlob(entry.oid, p.path.items);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// The objects reachable from `tips` and not from `exclude`, as git-lfs
+    /// has them of `rev-list --objects`.
+    fn addHistory(p: *Pointers, tips: []const Oid, exclude: []const Oid) FetchError!void {
+        const db = p.repo.objectDatabase();
+        // A bitmap answers with no paths, and it is the paths that say what
+        // is fetched and what the objects are called.
+        var collected = try object_walk.missing(p.arena, p.io, db, tips, .{ .exclude = exclude, .use_bitmaps = false, .whole_edges = true });
+        defer collected.deinit();
+        // The walk names each object once, by one path it is at. A blob
+        // that path does not fetch may be at one that is.
+        var elsewhere: Oid.Set = .empty;
+        for (collected.entries) |e| {
+            if (e.hint.len == 0) continue;
+            const header = try db.readHeader(p.io, e.oid);
+            if (header.type != .blob or !maybePointer(header)) continue;
+            if (p.fetched(e.hint)) try p.addBlob(e.oid, e.hint) else try elsewhere.put(p.arena, e.oid, {});
+        }
+        if (elsewhere.count() == 0) return;
+        for (collected.entries) |e| {
+            if (e.hint.len != 0) continue;
+            const tree = switch ((try db.readHeader(p.io, e.oid)).type) {
+                .commit => try treeOfCommit(p.arena, p.io, p.repo, e.oid),
+                // A commit's, gone through once, or one of `tips` itself.
+                .tree => e.oid,
+                else => continue,
+            };
+            try p.addTree(tree, &elsewhere, 0);
+        }
+    }
+
+    /// git-lfs's scanners look at a blob only when it is short enough to be
+    /// a pointer.
+    fn maybePointer(header: object_mod.Header) bool {
+        return header.size != 0 and header.size < lfs.pointer_size_cutoff;
+    }
+};
 
 /// What `git lfs fetch --recent` adds: the tips of the recent refs, and the
 /// versions the recent commits before each tip replaced.
-fn recentPointers(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, tips: []const Oid, now_at: ?Io.Timestamp) FetchError![]Object {
+fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now_at: ?Io.Timestamp) FetchError!void {
+    const arena = pointers.arena;
+    const io = pointers.io;
+    const repo = pointers.repo;
     const now: ?i64 = if (now_at) |t| date.seconds(t) else null;
     const settings = &server.settings;
     const refs_days = settings.getInt("lfs.fetchrecentrefsdays", 7);
     const commits_days = settings.getInt("lfs.fetchrecentcommitsdays", 0);
     const remote_refs = settings.getBool("lfs.fetchrecentremoterefs", true);
-    var out: std.ArrayList(Object) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
     var unique: std.ArrayList(Oid) = .empty;
     for (tips) |t| {
         if (!containsOid(unique.items, t)) try unique.append(arena, t);
@@ -2309,26 +2511,26 @@ fn recentPointers(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repos
             if (when < since) continue;
             if (containsOid(unique.items, resolved.oid)) continue;
             try unique.append(arena, resolved.oid);
-            const found = try repo.objectDatabase().read(io, resolved.oid);
-            defer repo.objectDatabase().allocator().free(found.bytes);
-            var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
-            defer commit.deinit();
-            try scanTree(arena, io, repo, commit.tree, "", &out, &seen, 0);
+            try pointers.addTree(try treeOfCommit(arena, io, repo, resolved.oid), null, 0);
         }
     }
 
     if (commits_days > 0) {
+        // The commits compared with what they replaced, for whichever tip.
+        var compared: Oid.Set = .empty;
         for (unique.items) |tip| {
             const tip_time = commitTime(arena, io, repo, tip) orelse continue;
             const since = daysBefore(tip_time, commits_days);
             var walk = rev_walk.Walk.init(server.gpa, repo.objectDatabase());
             defer walk.deinit();
+            // The `--since` git-lfs gives git log: the walk ends there.
+            walk.max_age = since;
             try walk.push(tip);
             while (try walk.next(io)) |c| {
-                if (c.time < since) continue;
                 // git log -p shows no diff for a merge, and a root commit
                 // replaced nothing.
                 if (c.parents.len != 1) continue;
+                if ((try compared.getOrPut(arena, c.oid)).found_existing) continue;
                 const old_tree = try treeOfCommit(arena, io, repo, c.parents[0]);
                 const new_tree = try treeOfCommit(arena, io, repo, c.oid);
                 var changes = try diff_mod.tree(server.gpa, io, repo.objectDatabase(), .{ .old = old_tree, .new = new_tree }, .{});
@@ -2336,13 +2538,11 @@ fn recentPointers(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repos
                 for (changes.items) |change| {
                     const old = change.old orelse continue;
                     if (old.mode != .file and old.mode != .exec) continue;
-                    const header = try repo.objectDatabase().readHeader(io, old.oid);
-                    try addPointer(arena, io, repo, old.oid, header.size, try arena.dupe(u8, old.path), &out, &seen);
+                    try pointers.addBlob(old.oid, old.path);
                 }
             }
         }
     }
-    return out.items;
 }
 
 fn containsOid(list: []const Oid, oid: Oid) bool {
@@ -2378,75 +2578,32 @@ fn treeOfCommit(arena: Allocator, io: Io, repo: *Repository, oid: Oid) FetchErro
     return commit.tree;
 }
 
-/// The pointers in the trees `options` asks for, each with a path it is at.
-fn scan(arena: Allocator, io: Io, repo: *Repository, options: FetchOptions, tips_out: *std.ArrayList(Oid)) FetchError![]Object {
-    const tips = tips_out;
+/// The pointers in the trees `options` asks for, or in the history. Returns
+/// what `options.refs` name, in `pointers.arena`.
+fn scan(pointers: *Pointers, options: FetchOptions) FetchError![]const Oid {
+    const arena = pointers.arena;
+    const io = pointers.io;
+    const repo = pointers.repo;
+    var tips: std.ArrayList(Oid) = .empty;
     for (options.refs) |name| {
         const found = try resolve(arena, io, repo, name);
         try tips.append(arena, try repo.peel(io, found.oid));
     }
-    var out: std.ArrayList(Object) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
     if (options.history) {
         var exclude: std.ArrayList(Oid) = .empty;
         for (options.exclude) |name| try exclude.append(arena, (try resolve(arena, io, repo, name)).oid);
-        var collected = try object_walk.missing(arena, io, repo.objectDatabase(), tips.items, .{ .exclude = exclude.items });
-        defer collected.deinit();
-        for (collected.entries) |e| {
-            if (e.hint.len == 0) continue;
-            const header = try repo.objectDatabase().readHeader(io, e.oid);
-            if (header.type != .blob) continue;
-            try addPointer(arena, io, repo, e.oid, header.size, e.hint, &out, &seen);
-        }
-        return out.items;
+        try pointers.addHistory(tips.items, exclude.items);
+        return tips.items;
     }
     for (tips.items) |tip| {
-        const found = try repo.objectDatabase().read(io, tip);
-        defer repo.objectDatabase().allocator().free(found.bytes);
-        const tree = switch (found.type) {
-            .commit => blk: {
-                var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
-                defer commit.deinit();
-                break :blk commit.tree;
-            },
+        const tree = switch ((try repo.objectDatabase().readHeader(io, tip)).type) {
+            .commit => try treeOfCommit(arena, io, repo, tip),
             .tree => tip,
             else => continue,
         };
-        try scanTree(arena, io, repo, tree, "", &out, &seen, 0);
+        try pointers.addTree(tree, null, 0);
     }
-    return out.items;
-}
-
-fn scanTree(arena: Allocator, io: Io, repo: *Repository, tree: Oid, prefix: []const u8, out: *std.ArrayList(Object), seen: *std.StringHashMapUnmanaged(void), depth: u32) FetchError!void {
-    if (depth > object_mod.max_tree_depth) return error.TreeTooDeep;
-    const found = try repo.objectDatabase().read(io, tree);
-    defer repo.objectDatabase().allocator().free(found.bytes);
-    var entries = object_mod.Tree.parse(repo.objectFormat(), found.bytes).iterate();
-    while (try entries.next()) |entry| {
-        const path = if (prefix.len == 0) try arena.dupe(u8, entry.name) else try arena.print("{s}/{s}", .{ prefix, entry.name });
-        switch (entry.mode) {
-            .tree => try scanTree(arena, io, repo, entry.oid, path, out, seen, depth + 1),
-            .file, .exec => {
-                const header = try repo.objectDatabase().readHeader(io, entry.oid);
-                try addPointer(arena, io, repo, entry.oid, header.size, path, out, seen);
-            },
-            else => {},
-        }
-    }
-}
-
-fn addPointer(arena: Allocator, io: Io, repo: *Repository, oid: Oid, size: u64, path: []const u8, out: *std.ArrayList(Object), seen: *std.StringHashMapUnmanaged(void)) FetchError!void {
-    // git-lfs's scanners look at a blob only when it is short enough to be
-    // a pointer.
-    if (size >= lfs.pointer_size_cutoff or size == 0) return;
-    const found = try repo.objectDatabase().read(io, oid);
-    defer repo.objectDatabase().allocator().free(found.bytes);
-    const pointer = lfs.Pointer.recognize(found.bytes) orelse return;
-    if (pointer.size == 0 or pointer.extension_count != 0) return;
-    const key = try arena.dupe(u8, &pointer.oid);
-    const gop = try seen.getOrPut(arena, key);
-    if (gop.found_existing) return;
-    try out.append(arena, .of(pointer, path));
+    return tips.items;
 }
 
 const Resolved = struct { oid: Oid, ref: ?[]const u8 };
@@ -2469,8 +2626,9 @@ pub const PullOutcome = struct {
     fetched: Outcome,
     /// Pointer files in the working tree replaced by their content.
     replaced: u32 = 0,
-    /// Pointer files left as they are, because the object is still not in
-    /// the store.
+    /// Pointer files left as they are: the object is still not in the
+    /// store, or the pointer names an extension, whose program would have
+    /// to make the content from the object.
     left: u32 = 0,
 
     /// Release everything.
@@ -2497,7 +2655,8 @@ pub fn pull(io: Io, server: *lfsapi.Server, repo: *Repository, options: FetchOpt
 /// `git lfs checkout`: every file in the working tree that is still the
 /// pointer its index entry names is replaced by the object, when the store
 /// has it, and its index entry is refreshed so git and relic both call it
-/// clean.
+/// clean. `left` counts those that stay their pointer, as
+/// `PullOutcome.left`.
 pub fn checkoutPointers(gpa: Allocator, io: Io, repo: *Repository, store: *const lfs.Store) transfer.FetchError!struct { replaced: u32, left: u32 } {
     const wt = repo.workDirectory() orelse return .{ .replaced = 0, .left = 0 };
     var locked_index = try repo.lockIndex(io);
@@ -2519,20 +2678,15 @@ pub fn checkoutPointers(gpa: Allocator, io: Io, repo: *Repository, store: *const
         const found = try repo.objectDatabase().read(io, entry.oid);
         defer repo.objectDatabase().allocator().free(found.bytes);
         const pointer = lfs.Pointer.recognize(found.bytes) orelse continue;
-        if (pointer.size == 0 or pointer.extension_count != 0) continue;
+        if (pointer.size == 0) continue;
         // Only a file that is still exactly its pointer is replaced.
-        const disk = (try fs.statAt(io, wt, entry.path)) orelse continue;
-        if (disk.kind != .file or disk.size >= lfs.pointer_size_cutoff) continue;
-        // Bounded too: the file may have grown since.
-        const on_disk = (fs.readFileAlloc(gpa, io, wt, entry.path, lfs.pointer_size_cutoff) catch |err| switch (err) {
-            error.StreamTooLong => continue,
-            else => |e| return e,
-        }) orelse continue;
-        defer gpa.free(on_disk);
-        if (!std.mem.eql(u8, on_disk, found.bytes)) {
-            var canonical_buf: [lfs.Pointer.max_encoded_len]u8 = undefined;
-            const canonical = pointer.encodeBuf(&canonical_buf) catch aegis.assert.never("a pointer decode made fits its encoding");
-            if (!std.mem.eql(u8, on_disk, canonical)) continue;
+        const unsmudged: PointerFile = .{ .path = entry.path, .blob = found.bytes, .pointer = &pointer };
+        if (!try unsmudged.stands(gpa, io, wt)) continue;
+        // The content of a pointer with extensions is made by programs run
+        // on the object, which is not that content by itself.
+        if (pointer.extension_count != 0) {
+            left += 1;
+            continue;
         }
         var owned = (try store.open(io, &pointer)) orelse {
             left += 1;
@@ -2540,15 +2694,59 @@ pub fn checkoutPointers(gpa: Allocator, io: Io, repo: *Repository, store: *const
         };
         defer owned.deinit(io);
         const file = owned.borrow().*;
-        try replaceWith(io, wt, entry.path, file, entry.mode == .exec);
-        if (try fs.statAt(io, wt, entry.path)) |after| entry.stat = after.stat;
+        switch (try replaceWith(gpa, io, wt, &unsmudged, file, entry.mode == .exec)) {
+            .left => continue,
+            .replaced => |stat| if (stat) |now| {
+                entry.stat = now;
+            },
+        }
         replaced += 1;
     }
     if (replaced != 0) try locked_index.commit(io);
     return .{ .replaced = replaced, .left = left };
 }
 
-fn replaceWith(io: Io, wt: Io.Dir, path: []const u8, source: Io.File, executable: bool) FetchError!void {
+/// A file of the working tree that has to be its pointer still to be
+/// replaced.
+const PointerFile = struct {
+    path: []const u8,
+    /// The index's blob, which is the pointer, and what it says.
+    blob: []const u8,
+    pointer: *const lfs.Pointer,
+
+    /// Whether the file is exactly its pointer now, as the blob has it or
+    /// as git-lfs writes it.
+    fn stands(p: *const PointerFile, gpa: Allocator, io: Io, wt: Io.Dir) FetchError!bool {
+        const disk = (try fs.statAt(io, wt, p.path)) orelse return false;
+        if (disk.kind != .file or disk.size >= lfs.pointer_size_cutoff) return false;
+        // Bounded too: the file may have grown since.
+        const on_disk = (fs.readFileAlloc(gpa, io, wt, p.path, lfs.pointer_size_cutoff) catch |err| switch (err) {
+            error.StreamTooLong => return false,
+            else => |e| return e,
+        }) orelse return false;
+        defer gpa.free(on_disk);
+        if (std.mem.eql(u8, on_disk, p.blob)) return true;
+        var canonical_buf: [lfs.Pointer.max_encoded_len]u8 = undefined;
+        const canonical = p.pointer.encodeBuf(&canonical_buf) catch aegis.assert.never("a pointer decode made fits its encoding");
+        return std.mem.eql(u8, on_disk, canonical);
+    }
+};
+
+/// What became of a pointer file.
+const Replaced = union(enum) {
+    /// It was no longer its pointer once the content was ready.
+    left,
+    /// It holds the content, with this stat, or `null` where someone has
+    /// changed it since.
+    replaced: ?fs.Stat,
+};
+
+/// Put `source`'s content in the place of `file`, which stays read-only when
+/// it is, as a lockable file nobody here holds the lock of is. The content
+/// may take long to copy, so the file is looked at again right before it is
+/// replaced.
+fn replaceWith(gpa: Allocator, io: Io, wt: Io.Dir, file: *const PointerFile, source: Io.File, executable: bool) FetchError!Replaced {
+    const path = file.path;
     var name_buf: [64]u8 = undefined;
     const temp_name = fs.tempName(io, &name_buf, ".relic-lfs-");
     const dir_path = std.Io.Dir.path.dirnamePosix(path);
@@ -2573,8 +2771,19 @@ fn replaceWith(io: Io, wt: Io.Dir, path: []const u8, source: Io.File, executable
         };
         fw.interface.flush() catch return fw.err.?;
     }
+    const replaced = try fs.permissionsAt(io, wt, path);
+    if (replaced != null and fs.isReadOnly(replaced.?.permissions)) {
+        const made = (try fs.permissionsAt(io, wt, temp_path)) orelse return error.FileNotFound;
+        try fs.setFilePermissions(io, wt, temp_path, fs.withReadOnly(made.permissions, true));
+    }
+    const written = (try fs.statAt(io, wt, temp_path)) orelse return error.FileNotFound;
+    if (!try file.stands(gpa, io, wt)) return .left;
     try fs.rename(io, wt, temp_path, path);
     done = true;
+    // A rename changes no more than the status-change time.
+    const now = (try fs.statAt(io, wt, path)) orelse return .{ .replaced = null };
+    const same = written.stat.matches(now.stat, .{ .trust_ctime = false, .resolution = .nanosecond });
+    return .{ .replaced = if (same) now.stat else null };
 }
 
 /// Upload the LFS objects among `pushed` — the objects a push is about to
@@ -2594,7 +2803,7 @@ pub fn pushObjects(io: Io, server: *lfsapi.Server, db: *odb_mod.Odb, pushed: []c
         const found = try db.read(io, e.oid);
         defer db.allocator().free(found.bytes);
         const pointer = lfs.Pointer.recognize(found.bytes) orelse continue;
-        if (pointer.size == 0 or pointer.extension_count != 0) continue;
+        if (pointer.size == 0) continue;
         try objects.append(arena, .of(pointer, e.hint));
     }
     return upload(io, server, objects.items, options);

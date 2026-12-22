@@ -16,6 +16,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
 const worktree = @import("checkout.zig");
+const convert = @import("convert.zig");
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
 const fs = @import("../fs/fs.zig");
@@ -229,6 +230,58 @@ test "without ignore-errors the first unreadable file stops add" {
     try std.testing.expect(h.index.find("z-good") == null);
 }
 
+test "an add that stops part way leaves the index as it was, naming no object the pack it gave up was to hold" {
+    // Windows needs ACL changes, not chmod, to deny reading a file.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]worktree.NewBlobs{ .loose, .pack }) |new_blobs| {
+        var h = try Harness.init(gpa, io, &.{});
+        defer h.deinit(io);
+        const lib: Step = .{ .repository = "lib" };
+        try lib.take(io, &h.repo);
+        for ([_][]const u8{ "changed", "touched", "z-unreadable" }) |path| try h.repo.writeFile(io, path, "one\n");
+        try h.repo.exec(io, &.{ "add", "-A" });
+        try h.reload(gpa, io);
+        const before = try gpa.dupe(index_mod.Entry, h.index.entries.items);
+        defer gpa.free(before);
+
+        const more: Step = .{ .commit = "lib" };
+        try more.take(io, &h.repo);
+        try h.repo.writeFile(io, "changed", "the second\n");
+        try fs.setTimestamps(io, h.repo.dir, "touched", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+        try h.repo.writeFile(io, "new", "new\n");
+        try h.repo.writeFile(io, "z-unreadable", "cannot be read\n");
+        const read_error = (try makeUnreadable(io, h.repo.dir, "z-unreadable")).err;
+        defer h.repo.dir.setFilePermissions(io, "z-unreadable", .default_file, .{}) catch {};
+        try expect.failure(read_error, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .new_blobs = new_blobs }));
+        try expect.equal(before.len, h.index.entries.items.len);
+        for (before, h.index.entries.items) |was, is| {
+            try std.testing.expectEqualStrings(was.path, is.path);
+            try std.testing.expect(was.oid.eql(is.oid));
+            try expect.equal(was.stat, is.stat);
+        }
+    }
+}
+
+test "an add that meets a path the index does not take leaves the entries it has as they were" {
+    // A link needs a privilege on Windows.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "changed", "one\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.reload(gpa, io);
+    const before = h.index.find("changed").?.oid;
+    try h.repo.writeFile(io, "changed", "the second\n");
+    try h.repo.dir.symLink(io, "changed", ".gitmodules", .{});
+    try expect.failure(error.UnsafePath, worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() }));
+    try expect.equal(@as(usize, 1), h.index.entries.items.len);
+    try std.testing.expect(h.index.find("changed").?.oid.eql(before));
+}
+
 test "add.ignoreErrors and add.ignore-errors decide git add's default as git reads them" {
     // Windows needs ACL changes, not chmod, to deny reading a file.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
@@ -360,6 +413,80 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     try expect.equal(@as(u64, 0), all.find("same.txt").?.stat.size);
 }
 
+test "a smudged entry matches no file, one emptied since among them, as git's racy check has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+
+    try h.repo.writeFile(io, "emptied.txt", "AAAA\n");
+    try h.repo.writeFile(io, "empty.txt", "");
+    _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    // Emptied within the tick it was staged in, then smudged by a write of
+    // the index: the recorded stat is the empty file's own, and the index is
+    // newer than both.
+    try h.repo.writeFile(io, "emptied.txt", "");
+    const entry = h.index.find("emptied.txt").?;
+    entry.stat = try statOf(io, h.repo.dir, "emptied.txt");
+    try expect.equal(@as(u32, 0), entry.stat.size);
+    h.index.racy_cutoff_sec = entry.stat.mtime_sec + 10;
+    try std.testing.expect(!h.index.isRacy(entry.*));
+
+    // By the stat alone, and with the content read.
+    for ([_]bool{ true, false }) |stat_only| {
+        var options: worktree.StatusOptions = .{ .rules = h.worktreeRules() };
+        if (stat_only) options.stat_only = .report;
+        var status = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, options);
+        defer status.deinit();
+        try expect.equal(worktree.Change.modified, status.find("emptied.txt").?.unstaged);
+        // A file staged empty is its own entry's.
+        if (status.find("empty.txt")) |empty| try expect.equal(worktree.Change.unmodified, empty.unstaged);
+    }
+    try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.* }, h.worktreeRules()));
+
+    const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    try expect.equal(@as(u32, 1), outcome.modified);
+    try expect.equal(@as(u32, 1), outcome.unchanged);
+    try std.testing.expect(h.index.find("emptied.txt").?.oid.eql(hash.Hasher.object(.sha1, "blob", "")));
+}
+
+test "an entry smudged as the index is written stays smudged in the index kept, so its file is looked at again" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // The file rewritten with the same size, and cut to nothing, which is
+    // the size a smudged entry has.
+    for ([_][]const u8{ "BBBB\n", "" }) |now| {
+        var h = try Harness.init(gpa, io, &.{});
+        defer h.deinit(io);
+        var rules = h.worktreeRules();
+        // What moves is the content alone: the status-change time is not
+        // for the caller to put back.
+        rules.trust_ctime = false;
+        try h.repo.writeFile(io, "f", "AAAA\n");
+        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+        // The entry racy: the index is dated to its own second.
+        const added = h.index.find("f").?.stat;
+        h.index.racy_cutoff_sec = added.mtime_sec;
+        h.index.racy_cutoff_nsec = added.mtime_nsec;
+        try h.repo.writeFile(io, "f", now);
+        try fs.setTimestamps(io, h.repo.dir, "f", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, added.mtime_sec) * std.time.ns_per_s + added.mtime_nsec } } });
+
+        // Written twice, the second time long after the entry's second.
+        try h.index.write(io, h.git_dir, "index", .{});
+        h.index.racy_cutoff_sec = added.mtime_sec + 10;
+        try std.testing.expect(!h.index.isRacy(h.index.find("f").?.*));
+        try h.index.write(io, h.git_dir, "index", .{});
+        var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
+        defer back.deinit();
+        try expect.equal(@as(u64, 0), back.find("f").?.stat.size);
+
+        h.index.racy_cutoff_sec = added.mtime_sec + 10;
+        const outcome = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
+        try expect.equal(@as(u32, 1), outcome.modified);
+        try std.testing.expect(h.index.find("f").?.oid.eql(hash.Hasher.object(.sha1, "blob", now)));
+    }
+}
+
 test "sparse checkout keeps a racily clean modified file" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -468,6 +595,46 @@ test "checkout sets the tree and leaves untracked and ignored files alone" {
     const porcelain = try h.repo.run(io, &.{ "status", "--porcelain", "--untracked-files=no" });
     defer gpa.free(porcelain);
     try std.testing.expectEqualStrings("", porcelain);
+}
+
+test "the entries a checkout or a write of paths removes go in one pass over the index" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // Twice the files, each other one removed: twice the entries moved.
+    for ([_]usize{ 40, 80 }) |count| {
+        var h = try Harness.init(gpa, io, &.{});
+        defer h.deinit(io);
+        const names = try gpa.alloc([8]u8, count);
+        defer gpa.free(names);
+        for (names, 0..) |*name, i| {
+            _ = try std.mem.print(name, "d/f{d:0>5}", .{i});
+            if (i % 2 == 0) try h.repo.writeFile(io, name, name);
+        }
+        const options: worktree.AddOptions = .{ .rules = h.worktreeRules() };
+        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, options);
+        const half = try worktree.writeTree(gpa, io, &h.index, &h.db);
+        for (names, 0..) |*name, i| if (i % 2 == 1) try h.repo.writeFile(io, name, name);
+        _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, options);
+        const full = try worktree.writeTree(gpa, io, &h.index, &h.db);
+
+        var before = h.index.entries_moved;
+        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = half }, .{ .rules = h.worktreeRules() });
+        try expect.equal(@as(usize, count / 2), out.removed);
+        try std.testing.expect(h.index.entries_moved - before <= count);
+        try std.testing.expect((try worktree.writeTree(gpa, io, &h.index, &h.db)).eql(half));
+
+        _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = full }, .{ .rules = h.worktreeRules() });
+        try expect.equal(count, h.index.entries.items.len);
+        const writes = try gpa.alloc(worktree.PathWrite, count / 2);
+        defer gpa.free(writes);
+        // Last first: the paths are the caller's, in any order.
+        for (writes, 0..) |*w, i| w.* = .{ .path = &names[count - 1 - 2 * i], .blob = null };
+        before = h.index.entries_moved;
+        const written = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{ .rules = h.worktreeRules() });
+        try expect.equal(@as(usize, count / 2), written.removed);
+        try std.testing.expect(h.index.entries_moved - before <= count);
+        try std.testing.expect((try worktree.writeTree(gpa, io, &h.index, &h.db)).eql(half));
+    }
 }
 
 test "checkout replaces a tracked directory with a file" {
@@ -631,6 +798,77 @@ test "list is the index's paths plus the untracked ones" {
     try expect.equal(count, listing.paths.len);
 }
 
+test "a conflicted path is neither staged as deleted nor untracked, to status and to list, as git has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "both", "base\n");
+    try h.repo.writeFile(io, "dir/gone", "base\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try h.repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try h.repo.writeFile(io, "both", "theirs\n");
+    try h.repo.writeFile(io, "dir/gone", "theirs\n");
+    try h.repo.writeFile(io, "added", "theirs\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "theirs" });
+    try h.repo.exec(io, &.{ "checkout", "-q", "main" });
+    try h.repo.writeFile(io, "both", "ours\n");
+    try h.repo.writeFile(io, "added", "ours\n");
+    try h.repo.dir.deleteTree(io, "dir");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "ours" });
+    var merged = try h.repo.capture(io, &.{ "merge", "-q", "side" });
+    defer merged.deinit(gpa);
+    try std.testing.expect(merged.code != 0);
+    try h.repo.writeFile(io, "mine", "untracked\n");
+
+    try h.reload(gpa, io);
+    var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
+        .rules = h.worktreeRules(),
+        .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+    });
+    defer result.deinit();
+    var ours: std.ArrayList(u8) = .empty;
+    defer ours.deinit(gpa);
+    for (result.entries) |entry| {
+        try ours.print(gpa, "{s}{s}\n", .{ entry.path, if (entry.conflicted) " unmerged" else "" });
+        if (!entry.conflicted) continue;
+        try expect.equal(worktree.Change.unmodified, entry.staged);
+        try expect.equal(worktree.Change.unmodified, entry.unstaged);
+    }
+    const porcelain = try h.repo.run(io, &.{ "status", "--porcelain=v2", "--untracked-files=all" });
+    defer gpa.free(porcelain);
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |path| gpa.free(path);
+        paths.deinit(gpa);
+    }
+    var lines = std.mem.tokenizeScalar(u8, porcelain, '\n');
+    while (lines.next()) |line| {
+        const path = line[std.mem.findScalarLast(u8, line, ' ').? + 1 ..];
+        const text = try gpa.print("{s}{s}\n", .{ path, if (line[0] == 'u') " unmerged" else "" });
+        errdefer gpa.free(text);
+        try paths.append(gpa, text);
+    }
+    order.bytes([]u8, paths.items);
+    const theirs = try std.mem.concat(gpa, u8, paths.items);
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(theirs, ours.items);
+
+    var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
+    defer listing.deinit();
+    const tracked = try joined(gpa, listing.tracked());
+    defer gpa.free(tracked);
+    const cached = try h.repo.run(io, &.{ "ls-files", "--cached", "--deduplicate" });
+    defer gpa.free(cached);
+    try std.testing.expectEqualStrings(cached, tracked);
+    const untracked = try joined(gpa, listing.untracked());
+    defer gpa.free(untracked);
+    try std.testing.expectEqualStrings("mine\n", untracked);
+}
+
 test "core.autocrlf with text=auto stores the blob git stores" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -704,6 +942,33 @@ test "core.safecrlf refuses irreversible staging and reports warnings" {
     const warned = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = rules });
     try expect.equal(@as(u32, 1), warned.safecrlf_warnings);
     try std.testing.expect(h.index.find("mixed.txt") != null);
+}
+
+test "core.safecrlf refuses the files git add refuses, whose endings are all of one kind" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    inline for (.{ "true", "input" }) |autocrlf| {
+        for ([_]struct { path: []const u8, bytes: []const u8 }{
+            .{ .path = "lf.txt", .bytes = "one\ntwo\n" },
+            .{ .path = "crlf.txt", .bytes = "one\r\ntwo\r\n" },
+        }) |file| {
+            try h.repo.writeFile(io, file.path, file.bytes);
+            var theirs = try h.repo.capture(io, &.{ "-c", "core.autocrlf=" ++ autocrlf, "-c", "core.safecrlf=true", "add", "--", file.path });
+            defer theirs.deinit(gpa);
+
+            var index = index_mod.Index.initEmpty(gpa, .sha1);
+            defer index.deinit();
+            var rules = h.worktreeRules();
+            rules.core.autocrlf = @field(attributes.CoreSettings.AutoCrlf, autocrlf);
+            rules.core.safecrlf = .true;
+            const added = worktree.addAll(gpa, io, h.repo.dir, .{ .index = &index, .db = &h.db }, .{ .rules = rules });
+            if (theirs.code == 0) _ = try added else try expect.failure(error.IrreversibleConversion, added);
+            try expect.equal(theirs.code == 0, index.find(file.path) != null);
+            try h.repo.dir.deleteFile(io, file.path);
+        }
+    }
 }
 
 test "a tree naming .git is refused rather than written" {
@@ -868,7 +1133,7 @@ fn listedUnder(gpa: std.mem.Allocator, text: []const u8, heading: []const u8) ![
     return out.toOwnedSlice(gpa);
 }
 
-fn joined(gpa: std.mem.Allocator, paths: []const []u8) ![]u8 {
+fn joined(gpa: std.mem.Allocator, paths: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (paths) |p| {
@@ -953,6 +1218,601 @@ test "checkout refuses to lose local changes or untracked files, lists them as g
     try std.testing.expectEqualStrings("two\n", try h.repo.dir.readFile(io, "change", &buf));
 }
 
+test "paths that join or leave the index move its entries once, not once each" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var moved: [2]u64 = undefined;
+    for ([_]usize{ 64, 128 }, &moved) |n, *cost| {
+        var h = try Harness.init(gpa, io, &.{});
+        defer h.deinit(io);
+        // Those that go and those that come all sort before those that stay.
+        var name: [32]u8 = undefined;
+        for (0..n) |i| {
+            try h.repo.writeFile(io, try std.mem.print(&name, "b/{d}", .{i}), "goes\n");
+            try h.repo.writeFile(io, try std.mem.print(&name, "z/{d}", .{i}), "stays\n");
+        }
+        try h.repo.exec(io, &.{ "add", "-A" });
+        try h.repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+        try h.repo.dir.deleteTree(io, "b");
+        for (0..n) |i| try h.repo.writeFile(io, try std.mem.print(&name, "a/{d}", .{i}), "comes\n");
+        try h.repo.exec(io, &.{ "add", "-A" });
+        try h.repo.exec(io, &.{ "commit", "-q", "-m", "b" });
+        const target = try treeNamed(gpa, io, &h.repo, "HEAD");
+        try h.repo.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
+        try h.reload(gpa, io);
+
+        const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{});
+        try expect.equal(@as(u32, @intCast(n)), out.removed);
+        try expect.equal(@as(u32, @intCast(n)), out.written);
+        try expect.equal(2 * n, h.index.entries.items.len);
+
+        // The same by name, back again.
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const oid = try h.db.write(io, .blob, "goes\n");
+        const writes = try arena.allocator().alloc(worktree.PathWrite, 2 * n);
+        for (0..n) |i| {
+            writes[2 * i] = .{ .path = try arena.allocator().print("a/{d}", .{i}), .blob = null };
+            writes[2 * i + 1] = .{ .path = try arena.allocator().print("b/{d}", .{i}), .blob = .{ .mode = .file, .oid = oid } };
+        }
+        _ = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = writes }, .{});
+        try expect.equal(2 * n, h.index.entries.items.len);
+        try std.testing.expect(h.index.find("a/0") == null);
+        try std.testing.expect(h.index.find("b/0") != null);
+        cost.* = h.index.entries_moved;
+        try h.index.write(io, h.git_dir, "index", .{});
+        const status = try h.repo.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(status);
+        try std.testing.expectEqualStrings("", status);
+    }
+    // Twice the paths, twice the moves.
+    try std.testing.expect(moved[1] <= 2 * moved[0]);
+}
+
+/// The paths a checkout of `target` in `h` is refused for, one a line,
+/// changed ones first, with git's rules for the file as the caller has them.
+fn refusedPaths(gpa: std.mem.Allocator, io: Io, h: *Harness, target: Oid) ![]u8 {
+    try h.reload(gpa, io);
+    var ignore_rules = ignore.init(gpa, .{});
+    defer ignore_rules.deinit();
+    var obstructions: worktree.Obstructions = .init(gpa);
+    defer obstructions.deinit();
+    _ = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = target }, .{
+        .rules = h.worktreeRules(),
+        .ignore = &ignore_rules,
+        .obstructions = &obstructions,
+    }) catch |err| switch (err) {
+        error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => {
+            const changed = try joined(gpa, obstructions.changed.items);
+            defer gpa.free(changed);
+            const untracked = try joined(gpa, obstructions.untracked.items);
+            defer gpa.free(untracked);
+            return std.mem.concat(gpa, u8, &.{ changed, untracked });
+        },
+        else => |e| return e,
+    };
+    return gpa.dupe(u8, "");
+}
+
+/// The name of the tree `rev` has.
+fn treeNamed(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, comptime rev: []const u8) !Oid {
+    const text = try repo.line(io, &.{ "rev-parse", rev ++ "^{tree}" });
+    defer gpa.free(text);
+    return Oid.parse(.sha1, text);
+}
+
+test "checkout refuses to lose a file standing at a skip-worktree path, as git does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "changes", "one\n");
+    try h.repo.writeFile(io, "goes", "goes\n");
+    try h.repo.writeFile(io, "stays", "stays\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+    try h.repo.writeFile(io, "changes", "two\n");
+    try h.repo.exec(io, &.{ "rm", "-q", "goes" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-am", "b" });
+    try h.repo.exec(io, &.{ "tag", "b" });
+    const target = try treeNamed(gpa, io, &h.repo, "b");
+    try h.repo.exec(io, &.{ "checkout", "-q", "HEAD~1" });
+    try h.repo.exec(io, &.{ "update-index", "--skip-worktree", "changes", "goes", "stays" });
+    for ([_][]const u8{ "changes", "goes", "stays" }) |path| try h.repo.writeFile(io, path, "mine\n");
+
+    var git = try h.repo.capture(io, &.{ "checkout", "-q", "b" });
+    defer git.deinit(gpa);
+    try std.testing.expect(git.code != 0);
+    const theirs = try listedUnder(gpa, git.stderr, "error: Your local changes to the following files would be overwritten");
+    defer gpa.free(theirs);
+    const ours = try refusedPaths(gpa, io, &h, target);
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+    var buf: [16]u8 = undefined;
+    for ([_][]const u8{ "changes", "goes", "stays" }) |path| try std.testing.expectEqualStrings("mine\n", try h.repo.dir.readFile(io, path, &buf));
+
+    // As the index has them there is nothing to lose, and the tree is put.
+    try h.repo.writeFile(io, "changes", "one\n");
+    try h.repo.writeFile(io, "goes", "goes\n");
+    const none = try refusedPaths(gpa, io, &h, target);
+    defer gpa.free(none);
+    try std.testing.expectEqualStrings("", none);
+    try std.testing.expectEqualStrings("two\n", try h.repo.dir.readFile(io, "changes", &buf));
+    try expect.failure(error.FileNotFound, h.repo.dir.access(io, "goes", .{}));
+    try std.testing.expectEqualStrings("mine\n", try h.repo.dir.readFile(io, "stays", &buf));
+}
+
+/// One thing done to a working tree.
+const Step = union(enum) {
+    /// A file holding its own path.
+    file: []const u8,
+    text: struct { path: []const u8, bytes: []const u8 },
+    dir: []const u8,
+    /// A link to `elsewhere`, a directory holding `x`.
+    link: []const u8,
+    /// A repository of its own, with a commit.
+    repository: []const u8,
+    /// Another commit in one.
+    commit: []const u8,
+    /// A submodule recorded in the index alone.
+    gitlink: []const u8,
+    remove: []const u8,
+
+    fn take(step: Step, io: Io, repo: *testgit.Repo) !void {
+        switch (step) {
+            .file => |path| try repo.writeFile(io, path, path),
+            .text => |file| try repo.writeFile(io, file.path, file.bytes),
+            .commit => |path| try repo.exec(io, &.{ "-C", path, "commit", "-q", "--allow-empty", "-m", "more" }),
+            .dir => |path| try repo.dir.createDirPath(io, path),
+            .link => |path| {
+                try repo.writeFile(io, "elsewhere/x", "elsewhere\n");
+                try repo.dir.symLink(io, "elsewhere", path, .{ .is_directory = true });
+            },
+            .repository => |path| {
+                try repo.exec(io, &.{ "init", "-q", path });
+                var name: [64]u8 = undefined;
+                try repo.writeFile(io, try std.mem.print(&name, "{s}/inner", .{path}), "inner\n");
+                try repo.exec(io, &.{ "-C", path, "add", "inner" });
+                try repo.exec(io, &.{ "-C", path, "commit", "-q", "-m", "inner" });
+            },
+            .gitlink => |path| {
+                var info: [128]u8 = undefined;
+                try repo.exec(io, &.{ "update-index", "--add", "--cacheinfo", try std.mem.print(&info, "160000,1111111111111111111111111111111111111111,{s}", .{path}) });
+            },
+            .remove => |path| try repo.dir.deleteTree(io, path),
+        }
+    }
+};
+
+/// A prefix to stage from: a commit, what the user did since, and the path
+/// `git add -A` is given.
+const Under = struct {
+    base: []const Step = &.{},
+    mine: []const Step = &.{},
+    prefix: []const u8,
+    deletions: bool = true,
+    /// Refused, naming this path.
+    refused: ?[]const u8 = null,
+};
+
+fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
+    var ours = try testgit.Repo.init(gpa, io, &.{});
+    defer ours.deinit();
+    try ours.writeFile(io, "keep", "keep\n");
+    for (case.base) |step| try step.take(io, &ours);
+    try ours.exec(io, &.{ "add", "-A", "-f" });
+    try ours.exec(io, &.{ "commit", "-q", "-m", "a" });
+    var theirs = try testgit.Repo.copyOfUnrefreshed(gpa, io, &ours);
+    defer theirs.deinit();
+    for (case.mine) |step| {
+        try step.take(io, &ours);
+        try step.take(io, &theirs);
+    }
+    // git refuses an ignored path it was given, having staged the rest.
+    var git = try theirs.capture(io, &.{ "add", if (case.deletions) "-A" else "--ignore-removal", case.prefix });
+    defer git.deinit(gpa);
+
+    var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer native.deinit(io);
+    var rules = try native.worktreeRules();
+    var ignore_rules = try native.loadIgnore(io);
+    defer ignore_rules.deinit();
+    rules.ignore = &ignore_rules;
+    var attrs = try native.loadAttrs(io);
+    defer attrs.deinit();
+    rules.attrs = &attrs;
+    var refusal: worktree.Refusal = .{};
+    {
+        var locked = try native.lockIndex(io);
+        defer locked.deinit(io);
+        const result = worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{
+            .rules = rules,
+            .prefix = case.prefix,
+            .stage_deletions = case.deletions,
+            .refusal = &refusal,
+        });
+        if (case.refused) |path| {
+            try expect.equal(@as(u8, 128), git.code);
+            try expect.failure(error.UnsafePath, result);
+            try std.testing.expectEqualStrings(path, refusal.path());
+        } else {
+            _ = try result;
+            try locked.commit(io);
+        }
+    }
+    const expected = try theirs.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(expected);
+    const actual = try ours.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "a prefix is staged as git add stages it, under every rule on the way down to it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const rules = [_]Step{
+        .{ .text = .{ .path = ".gitignore", .bytes = "*.log\nbuild/\nsrc/\n" } },
+        .{ .text = .{ .path = "one/.gitignore", .bytes = "skip\n!keep.log\n" } },
+        .{ .text = .{ .path = ".gitattributes", .bytes = "*.txt text\n" } },
+        .{ .text = .{ .path = "one/.gitattributes", .bytes = "*.dat text\nraw.txt -text\n" } },
+    };
+    const files = [_]Step{
+        .{ .text = .{ .path = "one/two/a.txt", .bytes = "a\r\n" } },
+        .{ .text = .{ .path = "one/two/raw.txt", .bytes = "a\r\n" } },
+        .{ .text = .{ .path = "one/two/b.dat", .bytes = "b\r\n" } },
+        .{ .file = "one/two/x.log" },
+        .{ .file = "one/two/keep.log" },
+        .{ .file = "one/two/skip" },
+        .{ .file = "build/deep/out" },
+        .{ .file = "other" },
+    };
+    const cases = [_]Under{
+        .{ .base = &rules, .mine = &files, .prefix = "one/two" },
+        .{ .base = &rules, .mine = &files, .prefix = "one" },
+        .{ .base = &rules, .mine = &files, .prefix = "one/two/a.txt" },
+        .{ .base = &rules, .mine = &files, .prefix = "one/two/b.dat" },
+        // Ignored, by its own name or one above it.
+        .{ .base = &rules, .mine = &files, .prefix = "one/two/skip" },
+        .{ .base = &rules, .mine = &files, .prefix = "build" },
+        .{ .base = &rules, .mine = &files, .prefix = "build/deep" },
+        .{ .base = &rules, .mine = &files, .prefix = "build/deep/out" },
+        // An ignored directory the index has a file in.
+        .{ .base = &(rules ++ [_]Step{.{ .file = "src/t" }}), .mine = &.{ .{ .text = .{ .path = "src/t", .bytes = "new\n" } }, .{ .file = "src/n" } }, .prefix = "src" },
+        .{ .base = &(rules ++ [_]Step{.{ .file = "src/t" }}), .mine = &.{ .{ .text = .{ .path = "src/t", .bytes = "new\n" } }, .{ .file = "src/n" } }, .prefix = "src/n" },
+        // A submodule, and a repository the index has nothing for.
+        .{ .base = &.{.{ .repository = "lib" }}, .mine = &.{.{ .commit = "lib" }}, .prefix = "lib" },
+        .{ .base = &.{.{ .repository = "lib" }}, .mine = &.{.{ .commit = "lib" }}, .prefix = "lib/inner", .refused = "lib" },
+        .{ .mine = &.{.{ .repository = "lib" }}, .prefix = "lib" },
+        .{ .mine = &.{.{ .repository = "lib" }}, .prefix = "lib/inner" },
+        // A file where a directory was, and a directory where a file was.
+        .{ .base = &.{.{ .file = "a" }}, .mine = &.{ .{ .remove = "a" }, .{ .file = "a/b.txt" } }, .prefix = "a/b.txt" },
+        .{ .base = &.{.{ .file = "a" }}, .mine = &.{ .{ .remove = "a" }, .{ .file = "a/b.txt" } }, .prefix = "a", .deletions = false },
+        .{ .base = &.{ .{ .file = "a/b/c" }, .{ .file = "a/d" } }, .mine = &.{ .{ .remove = "a" }, .{ .file = "a" } }, .prefix = "a", .deletions = false },
+        .{ .base = &.{.{ .file = "h/1" }}, .mine = &.{ .{ .remove = "h" }, .{ .file = "h" } }, .prefix = "h/1" },
+    };
+    for (cases, 0..) |case, n| expectStagedAsGit(gpa, io, case) catch |err| {
+        std.debug.print("case {d}\n", .{n});
+        return err;
+    };
+}
+
+test "a prefix past a symbolic link is refused and stages nothing, as git add refuses it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try expectStagedAsGit(gpa, io, .{ .mine = &.{.{ .link = "ln" }}, .prefix = "ln/x", .refused = "ln" });
+    try expectStagedAsGit(gpa, io, .{
+        .base = &.{.{ .file = "d/x" }},
+        .mine = &.{ .{ .remove = "d" }, .{ .link = "d" } },
+        .prefix = "d/x",
+        .refused = "d",
+    });
+}
+
+test "an untracked file in an ignored directory the index has files in is ignored, to status, list and add, as git has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, ".gitignore", "src/\n");
+    try h.repo.writeFile(io, "src/tracked", "tracked\n");
+    try h.repo.exec(io, &.{ "add", "-A", "-f" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+    try h.repo.writeFile(io, "src/new", "new\n");
+    try h.repo.writeFile(io, "src/deep/new", "new\n");
+    try h.reload(gpa, io);
+
+    var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
+        .rules = h.worktreeRules(),
+        .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+    });
+    defer result.deinit();
+    const porcelain = try h.repo.run(io, &.{ "status", "--porcelain", "--untracked-files=all" });
+    defer gpa.free(porcelain);
+    try std.testing.expectEqualStrings("", porcelain);
+    try expect.equal(@as(usize, 0), result.entries.len);
+    var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
+    defer listing.deinit();
+    try expect.equal(@as(usize, 0), listing.untracked().len);
+    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    try expect.equal(@as(u32, 0), out.added);
+}
+
+test "a change, a deletion or a moved submodule at an assume-unchanged path is neither reported nor staged, as git leaves it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    const lib: Step = .{ .repository = "lib" };
+    try lib.take(io, &h.repo);
+    for ([_][]const u8{ "changed", "deleted", "d/f" }) |path| try h.repo.writeFile(io, path, "one\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+    try h.repo.exec(io, &.{ "update-index", "--assume-unchanged", "changed", "deleted", "d/f", "lib" });
+    try h.repo.writeFile(io, "changed", "two\n");
+    try h.repo.dir.deleteFile(io, "deleted");
+    try h.repo.dir.deleteTree(io, "d");
+    const more: Step = .{ .commit = "lib" };
+    try more.take(io, &h.repo);
+    const before = try h.repo.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(before);
+
+    try h.reload(gpa, io);
+    var result = try worktree.status(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{
+        .rules = h.worktreeRules(),
+        .head_tree = try treeNamed(gpa, io, &h.repo, "HEAD"),
+    });
+    defer result.deinit();
+    const porcelain = try h.repo.run(io, &.{ "status", "--porcelain" });
+    defer gpa.free(porcelain);
+    try std.testing.expectEqualStrings("", porcelain);
+    try expect.equal(@as(usize, 0), result.entries.len);
+
+    const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules() });
+    try expect.equal(@as(u32, 0), out.modified);
+    try expect.equal(@as(u32, 0), out.removed);
+    try h.index.write(io, h.git_dir, "index", .{});
+    const ours = try h.repo.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(before, ours);
+    try h.repo.exec(io, &.{ "add", "-A" });
+    const theirs = try h.repo.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(theirs, ours);
+}
+
+/// What git and relic are asked to go through: a commit, the change to the
+/// one that is checked out, and what the user did in between.
+const Way = struct {
+    base: []const Step = &.{},
+    target: []const Step,
+    mine: []const Step = &.{},
+    ignored: []const u8 = "",
+    force: bool = false,
+};
+
+/// Every file under `dir` with what it holds, and what the index has.
+fn standing(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo) ![]u8 {
+    var lines: std.ArrayList([]u8) = .empty;
+    defer {
+        for (lines.items) |line| gpa.free(line);
+        lines.deinit(gpa);
+    }
+    var walker = try repo.dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |item| {
+        if (std.mem.startsWith(u8, item.path, ".git") or std.mem.find(u8, item.path, "/.git") != null or std.mem.find(u8, item.path, "\\.git") != null) continue;
+        const text = if (item.kind == .file) try repo.readFile(io, item.path) else try gpa.dupe(u8, "");
+        defer gpa.free(text);
+        try lines.append(gpa, try gpa.print("{t} {s}: {s}", .{ item.kind, item.path, text }));
+    }
+    order.bytes([]u8, lines.items);
+    const index = try repo.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(index);
+    const files = try std.mem.join(gpa, "\n", lines.items);
+    defer gpa.free(files);
+    return std.mem.concat(gpa, u8, &.{ files, "\n", index });
+}
+
+/// Whether relic refused to check out `b` in `repo`.
+fn refusesCheckout(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, force: bool) !bool {
+    const target = try treeNamed(gpa, io, repo, "b");
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    var ignore_rules = try native.loadIgnore(io);
+    defer ignore_rules.deinit();
+    var locked = try native.lockIndex(io);
+    defer locked.deinit(io);
+    _ = worktree.checkout(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = target }, .{
+        .rules = try native.worktreeRules(),
+        .ignore = &ignore_rules,
+        .force = force,
+    }) catch |err| switch (err) {
+        error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => return true,
+        else => |e| return e,
+    };
+    try locked.commit(io);
+    return false;
+}
+
+fn expectGitsWay(gpa: std.mem.Allocator, io: Io, way: Way) !void {
+    var ours = try testgit.Repo.init(gpa, io, &.{});
+    defer ours.deinit();
+    try ours.writeFile(io, "keep", "keep\n");
+    for (way.base) |step| try step.take(io, &ours);
+    try ours.exec(io, &.{ "add", "-A" });
+    try ours.exec(io, &.{ "commit", "-q", "-m", "a" });
+    for (way.target) |step| {
+        try step.take(io, &ours);
+        // The recorded submodule has no directory for this to find.
+        if (step != .gitlink) try ours.exec(io, &.{ "add", "-A" });
+    }
+    try ours.exec(io, &.{ "commit", "-q", "-m", "b" });
+    try ours.exec(io, &.{ "tag", "b" });
+    try ours.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
+    try ours.writeFile(io, ".git/info/exclude", way.ignored);
+    var theirs = try testgit.Repo.copyOf(gpa, io, &ours);
+    defer theirs.deinit();
+    for (way.mine) |step| {
+        try step.take(io, &ours);
+        try step.take(io, &theirs);
+    }
+    const before = try standing(gpa, io, &ours);
+    defer gpa.free(before);
+
+    var git = try theirs.capture(io, if (way.force) &.{ "checkout", "-q", "-f", "b" } else &.{ "checkout", "-q", "b" });
+    defer git.deinit(gpa);
+    const refused = try refusesCheckout(gpa, io, &ours, way.force);
+    try expect.equal(git.code != 0, refused);
+    const expected = try standing(gpa, io, &theirs);
+    defer gpa.free(expected);
+    const actual = try standing(gpa, io, &ours);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    if (refused) try std.testing.expectEqualStrings(before, actual);
+}
+
+test "what gives way to a checkout, and what stops it with nothing touched, is what git's lets go" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // A link needs a privilege Windows may not grant.
+    const links = builtin.target.os.tag != .windows;
+    const ways = [_]Way{
+        // An ignored file or link where a directory goes.
+        .{ .target = &.{.{ .file = "out/x" }}, .mine = &.{.{ .file = "out" }}, .ignored = "out\n" },
+        .{ .target = &.{.{ .file = "out/x" }}, .mine = &.{.{ .link = "out" }}, .ignored = "out\n" },
+        .{ .target = &.{.{ .file = "out/x" }}, .mine = &.{.{ .file = "out" }} },
+        // What a directory holds where a file goes.
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{ .{ .file = "d/a.o" }, .{ .file = "d/build/a" } }, .ignored = "*.o\nbuild/\n" },
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{ .{ .file = "d/a.o" }, .{ .file = "d/mine" } }, .ignored = "*.o\n" },
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{.{ .repository = "d/tool" }}, .ignored = "tool\n" },
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{.{ .repository = "d/tool" }} },
+        .{ .target = &.{.{ .file = "tool" }}, .mine = &.{.{ .file = "tool/a" }}, .ignored = "tool/\n" },
+        // A tracked file whose directory is something else now.
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{.{ .remove = "d" }}, .mine = &.{ .{ .remove = "d" }, .{ .file = "d" } } },
+        .{ .base = &.{.{ .file = "d/x" }}, .target = &.{.{ .remove = "d" }}, .mine = &.{ .{ .remove = "d" }, .{ .link = "d" } } },
+        // Whatever stands where a submodule goes.
+        .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub/mine" }} },
+        .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .repository = "sub" }} },
+        .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub" }} },
+        .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub" }}, .ignored = "sub\n" },
+        .{ .base = &.{.{ .file = "sub" }}, .target = &.{ .{ .remove = "sub" }, .{ .gitlink = "sub" } } },
+        // A forced one replaces the same ignored files.
+        .{ .target = &.{.{ .file = "out/x" }}, .mine = &.{.{ .file = "out" }}, .ignored = "out\n", .force = true },
+        .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{ .{ .file = "d/a.o" }, .{ .file = "d/build/a" } }, .ignored = "*.o\nbuild/\n", .force = true },
+        .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub/mine" }}, .force = true },
+    };
+    for (ways, 0..) |way, n| {
+        const linked = for (way.mine) |step| {
+            if (step == .link) break true;
+        } else false;
+        if (linked and !links) continue;
+        expectGitsWay(gpa, io, way) catch |err| {
+            std.debug.print("way {d}\n", .{n});
+            return err;
+        };
+    }
+}
+
+/// A repository stopped in a merge: `both` changed on both sides, `gone`
+/// deleted on ours and `dir/gone` too, `added` added on both.
+fn conflictedFixture(gpa: std.mem.Allocator, io: Io) !testgit.Repo {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    errdefer repo.deinit();
+    for ([_][]const u8{ "both", "gone", "dir/gone", "keep" }) |path| try repo.writeFile(io, path, "base\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    for ([_][]const u8{ "both", "gone", "dir/gone", "added" }) |path| try repo.writeFile(io, path, "theirs\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "theirs" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    for ([_][]const u8{ "both", "added" }) |path| try repo.writeFile(io, path, "ours\n");
+    try repo.exec(io, &.{ "rm", "-q", "gone", "dir/gone" });
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "ours" });
+    try repo.exec(io, &.{ "tag", "b" });
+    var merged = try repo.capture(io, &.{ "merge", "-q", "side" });
+    defer merged.deinit(gpa);
+    try std.testing.expect(merged.code != 0);
+    return repo;
+}
+
+test "a forced checkout ends a conflict: no stage of it left, and its file gone where the tree has none, as read-tree --reset -u does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var ours = try conflictedFixture(gpa, io);
+    defer ours.deinit();
+    var theirs = try testgit.Repo.copyOf(gpa, io, &ours);
+    defer theirs.deinit();
+    try std.testing.expect(!try refusesCheckout(gpa, io, &ours, true));
+    try theirs.exec(io, &.{ "read-tree", "--reset", "-u", "b" });
+    const expected = try standing(gpa, io, &theirs);
+    defer gpa.free(expected);
+    const actual = try standing(gpa, io, &ours);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "writePaths leaves a path it brings the index along for at stage zero alone" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var repo = try conflictedFixture(gpa, io);
+    defer repo.deinit();
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    var index = try native.openIndex(io);
+    defer index.deinit();
+    const db = native.objectDatabase();
+    const oid = try db.write(io, .blob, "settled\n");
+    _ = try worktree.writePaths(gpa, io, repo.dir, .{ .index = &index, .db = db, .writes = &.{
+        .{ .path = "both", .blob = .{ .mode = .file, .oid = oid } },
+        .{ .path = "added", .blob = .{ .mode = .file, .oid = oid }, .index = false },
+        .{ .path = "gone", .blob = null },
+    } }, .{});
+    try std.testing.expect(index.find("both").?.oid.eql(oid));
+    for ([_]u2{ 1, 2, 3 }) |stage| {
+        try std.testing.expect(index.findStage("both", stage) == null);
+        try std.testing.expect(index.findStage("gone", stage) == null);
+    }
+    try std.testing.expect(index.find("added") == null);
+    try std.testing.expect(index.findStage("added", 2) != null);
+}
+
+test "empty directories inside a directory give way with it, as git's checkout takes them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |force| try expectGitsWay(gpa, io, .{
+        .base = &.{.{ .file = "d/t" }},
+        .target = &.{ .{ .remove = "d" }, .{ .file = "d" } },
+        .mine = &.{ .{ .dir = "d/e/f" }, .{ .dir = "d/g" } },
+        .force = force,
+    });
+}
+
+test "a populated submodule stays where the tree has a file, and the checkout is refused" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const module: Step = .{ .repository = "sub" };
+    try module.take(io, &repo);
+    try repo.exec(io, &.{ "-c", "advice.addEmbeddedRepo=false", "add", "sub" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+    const blob = try repo.runInput(io, &.{ "hash-object", "-w", "--stdin" }, "file\n");
+    defer gpa.free(blob);
+    var info: [128]u8 = undefined;
+    try repo.exec(io, &.{ "update-index", "--cacheinfo", try std.mem.print(&info, "100644,{s},sub", .{std.mem.trimEnd(u8, blob, "\n")}) });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "b" });
+    try repo.exec(io, &.{ "tag", "b" });
+    try repo.exec(io, &.{ "reset", "-q", "HEAD~1" });
+    for ([_]bool{ false, true }) |force| {
+        try std.testing.expect(try refusesCheckout(gpa, io, &repo, force));
+        try repo.dir.access(io, "sub/.git", .{});
+        try repo.dir.access(io, "sub/inner", .{});
+    }
+}
+
 test "a forced checkout overwrites local changes and untracked files, as read-tree --reset -u does" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1028,6 +1888,117 @@ test "a file whose stat went stale is compared as it would be added, under the a
     try h.repo.writeFile(io, "sub/crlf.txt", "one\r\nTWO\r\n");
     const changed = h.index.find("sub/crlf.txt").?;
     try std.testing.expect(try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = changed.* }, h.worktreeRules()));
+}
+
+test "a touched file whose blob has CRLF endings is no change, to a checkout that changes it, as in git" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "a.txt", "one\r\ntwo\r\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "crlf" });
+    try h.repo.writeFile(io, ".gitattributes", "* text=auto\n");
+    try h.repo.exec(io, &.{ "add", ".gitattributes" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "auto" });
+    try h.repo.exec(io, &.{ "branch", "auto" });
+    try h.repo.writeFile(io, "a.txt", "one\r\nTWO\r\n");
+    try h.repo.exec(io, &.{ "commit", "-q", "-a", "-m", "change" });
+    try h.repo.exec(io, &.{ "tag", "change" });
+    try h.repo.exec(io, &.{ "checkout", "-q", "auto" });
+    try fs.setTimestamps(io, h.repo.dir, "a.txt", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+    try h.reload(gpa, io);
+    const entry = h.index.find("a.txt").?;
+    try std.testing.expect(!entry.stat.matches(try statOf(io, h.repo.dir, "a.txt"), .{ .resolution = .nanosecond }));
+    try std.testing.expect(!try worktree.differsFromIndex(gpa, io, h.repo.dir, .{ .index = &h.index, .entry = entry.*, .db = &h.db }, h.worktreeRules()));
+    _ = try worktree.checkout(gpa, io, h.repo.dir, .{
+        .index = &h.index,
+        .db = &h.db,
+        .tree = try treeNamed(gpa, io, &h.repo, "change"),
+    }, .{ .rules = h.worktreeRules() });
+    const now = try h.repo.readFile(io, "a.txt");
+    defer gpa.free(now);
+    try std.testing.expectEqualStrings("one\r\nTWO\r\n", now);
+}
+
+test "a submodule sparse patterns leave out loses its empty directory, and keeps one that holds something, as git's sparse-checkout does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "A/a", "a\n");
+    try h.repo.writeFile(io, "B/b", "b\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    const commit = "160000,1111111111111111111111111111111111111111,";
+    try h.repo.exec(io, &.{ "update-index", "--add", "--cacheinfo", commit ++ "sub", "--cacheinfo", commit ++ "E/sub", "--cacheinfo", commit ++ "full" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try h.repo.dir.createDirPath(io, "sub");
+    try h.repo.dir.createDirPath(io, "E/sub");
+    try h.repo.writeFile(io, "full/x", "x\n");
+    var theirs = try testgit.Repo.copyOf(gpa, io, &h.repo);
+    defer theirs.deinit();
+    try theirs.exec(io, &.{ "sparse-checkout", "set", "--no-cone", "/A/" });
+
+    try h.reload(gpa, io);
+    var narrow = try sparse.Patterns.fromText(gpa, "/A/\n", .{});
+    defer narrow.deinit();
+    const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{ .rules = h.worktreeRules() });
+    try expect.equal(@as(u32, 4), out.skipped);
+    try expect.equal(@as(u32, 0), out.kept_dirty);
+    try h.index.write(io, h.git_dir, "index", .{});
+    try h.repo.setConfig(io, "core.sparseCheckout", "true");
+    const expected = try theirs.run(io, &.{ "ls-files", "-t" });
+    defer gpa.free(expected);
+    const actual = try h.repo.run(io, &.{ "ls-files", "-t" });
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    for ([_]*testgit.Repo{ &h.repo, &theirs }) |r| {
+        for ([_][]const u8{ "sub", "E", "B" }) |path| try std.testing.expect(try fs.statAt(io, r.dir, path) == null);
+        try std.testing.expect(try fs.statAt(io, r.dir, "full/x") != null);
+    }
+}
+
+test "a checkout that changes the attributes compares a file under the ones it has, not the ones it brings, as git does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const Case = struct { before: []const u8, after: []const u8, edited: ?[]const u8 };
+    for ([_]Case{
+        // Endings changed by hand are a change, though the tree checked out
+        // would normalise them.
+        .{ .before = "# none\n", .after = "*.txt text\n", .edited = "one\r\n" },
+        // A file only touched is none, though the tree checked out keeps
+        // endings as they are.
+        .{ .before = "*.txt text eol=crlf\n", .after = "*.txt -text\n", .edited = null },
+    }) |case| {
+        var h = try Harness.init(gpa, io, &.{});
+        defer h.deinit(io);
+        try h.repo.writeFile(io, ".gitattributes", case.before);
+        try h.repo.writeFile(io, "a.txt", "one\n");
+        try h.repo.exec(io, &.{ "add", "-A" });
+        try h.repo.exec(io, &.{ "commit", "-q", "-m", "before" });
+        try h.repo.exec(io, &.{ "branch", "before" });
+        try h.repo.writeFile(io, ".gitattributes", case.after);
+        try h.repo.writeFile(io, "a.txt", "two\n");
+        try h.repo.exec(io, &.{ "commit", "-q", "-a", "-m", "after" });
+        try h.repo.exec(io, &.{ "tag", "after" });
+        try h.repo.exec(io, &.{ "checkout", "-q", "before" });
+        if (case.edited) |text| try h.repo.writeFile(io, "a.txt", text);
+        try fs.setTimestamps(io, h.repo.dir, "a.txt", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+        try h.reload(gpa, io);
+        const standing_text = try h.repo.readFile(io, "a.txt");
+        defer gpa.free(standing_text);
+        try std.testing.expectEqualStrings("one\r\n", standing_text);
+
+        const result = worktree.checkout(gpa, io, h.repo.dir, .{
+            .index = &h.index,
+            .db = &h.db,
+            .tree = try treeNamed(gpa, io, &h.repo, "after"),
+        }, .{ .rules = h.worktreeRules() });
+        if (case.edited != null) try expect.failure(error.LocalChangesWouldBeOverwritten, result) else _ = try result;
+        const now = try h.repo.readFile(io, "a.txt");
+        defer gpa.free(now);
+        try std.testing.expectEqualStrings(case.edited orelse "two\n", now);
+    }
 }
 
 fn statOf(io: Io, dir: Io.Dir, path: []const u8) !fs.Stat {
@@ -1149,6 +2120,52 @@ test "checkout writes files with git's modes, trimmed by the umask as git's are"
     const run = try h.repo.dir.statFile(io, "run.sh", .{});
     try expect.equal(@as(std.posix.mode_t, 0o640), @as(std.posix.mode_t, @intCast(@backingInt(plain.permissions))) & 0o777);
     try expect.equal(@as(std.posix.mode_t, 0o750), @as(std.posix.mode_t, @intCast(@backingInt(run.permissions))) & 0o777);
+}
+
+test "an executable file is written as one when core.fileMode is off, by every way of writing it, as git writes it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    try h.repo.writeFile(io, "run.sh", "#!/bin/sh\n");
+    try h.repo.exec(io, &.{ "add", "-A" });
+    try h.repo.exec(io, &.{ "update-index", "--chmod=+x", "run.sh" });
+    try h.repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try h.repo.setConfig(io, "core.fileMode", "false");
+    const tree = try treeNamed(gpa, io, &h.repo, "HEAD");
+    try h.reload(gpa, io);
+    const oid = h.index.find("run.sh").?.oid;
+    var rules = h.worktreeRules();
+    rules.file_mode = false;
+
+    var wide = try sparse.Patterns.fromText(gpa, "/*\n", .{});
+    defer wide.deinit();
+    const Writer = enum { git, checkout, paths, entry, sparse };
+    for ([_]Writer{ .git, .checkout, .paths, .entry, .sparse }) |way| {
+        h.repo.dir.deleteFile(io, "run.sh") catch |err| if (err != error.FileNotFound) return err;
+        switch (way) {
+            .git => try h.repo.exec(io, &.{ "checkout", "-q", "--", "run.sh" }),
+            .checkout => _ = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .force = true }),
+            .paths => _ = try worktree.writePaths(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .writes = &.{
+                .{ .path = "run.sh", .blob = .{ .mode = .exec, .oid = oid } },
+            } }, .{ .rules = rules }),
+            .entry => {
+                var conv: convert.Session = .open(gpa, io, .{ .wt = .of(h.repo.dir), .kind = .sha1 });
+                defer conv.deinit(io);
+                _ = try worktree.writeEntry(gpa, io, h.repo.dir, .{ .db = &h.db, .conv = &conv, .path = "run.sh", .mode = .exec, .oid = oid, .rules = rules });
+            },
+            .sparse => {
+                h.index.find("run.sh").?.skip_worktree = true;
+                _ = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &wide }, .{ .rules = rules });
+            },
+        }
+        const run = try h.repo.dir.statFile(io, "run.sh", .{});
+        expect.equal(@as(std.posix.mode_t, 0o100), @as(std.posix.mode_t, @intCast(@backingInt(run.permissions))) & 0o100) catch |err| {
+            std.debug.print("way {t}\n", .{way});
+            return err;
+        };
+    }
 }
 
 test "checkout writes the same files, index and error whatever the number of tasks" {
@@ -1942,6 +2959,67 @@ test "add --resolved stages the resolved conflicts and nothing else, and refuses
             return err;
         };
     }
+}
+
+test "a conflicted submodule is staged as the commit it has checked out, and refused with its stages kept where it has none, as in git" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |populated| for ([_]bool{ true, false }) |resolved| {
+        var theirs = try conflictedSubmodule(gpa, io, populated);
+        defer theirs.deinit();
+        var ours = try conflictedSubmodule(gpa, io, populated);
+        defer ours.deinit();
+        theirs.report_failures = false;
+        var ran = try theirs.capture(io, &.{ "add", if (resolved) "--resolved" else "-A" });
+        defer ran.deinit(gpa);
+        try expect.equal(populated, ran.code == 0);
+
+        var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer repo.deinit(io);
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        var refusal: worktree.Refusal = .{};
+        const options: worktree.AddOptions = .{ .rules = try repo.worktreeRules(), .refusal = &refusal };
+        const inputs: worktree.Inputs = .{ .index = &locked.index, .db = repo.objectDatabase() };
+        const failed: ?anyerror = if (resolved) blk: {
+            var outcome = worktree.addResolved(gpa, io, ours.dir, inputs, options) catch |err| break :blk err;
+            outcome.deinit();
+            break :blk null;
+        } else if (worktree.addAll(gpa, io, ours.dir, inputs, options)) |_| null else |err| err;
+        if (populated) {
+            try expect.equal(@as(?anyerror, null), failed);
+        } else {
+            try expect.equal(@as(?anyerror, error.NoCommitCheckedOut), failed);
+            try std.testing.expectEqualStrings("sub", refusal.path());
+        }
+        // Written either way: the stages of a refused one are still there.
+        try locked.commit(io);
+        const expected = try theirs.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(expected);
+        const actual = try ours.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    };
+}
+
+/// A repository whose index has a submodule `sub` at stages 1 to 3, its
+/// directory empty or holding a repository with a commit.
+fn conflictedSubmodule(gpa: std.mem.Allocator, io: Io, populated: bool) !testgit.Repo {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    errdefer repo.deinit();
+    try repo.writeFile(io, "keep", "keep\n");
+    try repo.exec(io, &.{ "add", "keep" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    const none = try repo.runInput(io, &.{ "update-index", "--index-info" }, "160000 1111111111111111111111111111111111111111 1\tsub\n" ++
+        "160000 2222222222222222222222222222222222222222 2\tsub\n" ++
+        "160000 3333333333333333333333333333333333333333 3\tsub\n");
+    gpa.free(none);
+    try repo.dir.createDirPath(io, "sub");
+    if (populated) {
+        try repo.exec(io, &.{ "init", "-q", "sub" });
+        try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "--allow-empty", "-m", "sub" });
+    }
+    return repo;
 }
 
 test "a cancel that lands in waiting for the write tasks is returned, though every file was written" {

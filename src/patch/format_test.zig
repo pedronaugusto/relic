@@ -3,7 +3,8 @@
 
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
-const repeat = @import("shakedown").corpus.repeat;
+const shakedown = @import("shakedown");
+const repeat = shakedown.corpus.repeat;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -13,6 +14,7 @@ const apply_mod = @import("apply.zig");
 const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const io_mod = @import("../testing/io.zig");
 const object = @import("../object/object.zig");
 
 const Repository = repo_mod.Repository;
@@ -157,6 +159,7 @@ test "a cover letter is written as git writes one, with its shortlog, its diffst
         .thread = .shallow,
         .who = fixture,
     });
+    try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--start-number=0" }, "base..HEAD", range, .{ .cover_letter = .on, .cover = .{ .sender = sender }, .start_number = 0 });
     // `--commit-list-format` came in 2.54
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--cover-letter", "--commit-list-format=modern" }, "base..HEAD", range, .{ .cover_letter = .on, .cover = .{ .sender = sender, .format = .modern } });
     try git.setConfig(io, "branch.main.description", "The series subject\n\nAnd what it is for.");
@@ -322,6 +325,19 @@ test "the files format-patch -o writes are named as git names them" {
     try std.testing.expectEqualStrings(names, ours.items);
 }
 
+test "a file name with no limit on its length holds the whole subject" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "a subject " ++ repeat("long ", 40) ++ "and its end" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var series = try formatpatch.format(gpa, io, &repo, .{ .tip = try oidOf(gpa, io, &git, "HEAD") }, .{ .signature = .off, .filename_max_length = std.math.maxInt(usize) });
+    defer series.deinit();
+    try std.testing.expectEqualStrings("0001-a-subject-" ++ repeat("long-", 40) ++ "and-its-end.patch", series.mails[0].name);
+}
+
 fn binaryBase(io: Io, git: *testgit.Repo) !void {
     try git.writeFile(io, "blob.bin", repeat("\x00\x01\x02 binary data ", 64));
     try git.exec(io, &.{ "add", "-A" });
@@ -451,6 +467,69 @@ test "a commit already upstream is left out, and copies are found when diff.rena
     const range: formatpatch.Range = .{ .upstream = try oidOf(gpa, io, &git, "upstream"), .tip = try oidOf(gpa, io, &git, "main") };
     try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--ignore-if-in-upstream" }, "upstream..main", range, .{ .ignore_if_in_upstream = true });
     try compare(gpa, io, &git, &repo, &.{"--no-signature"}, "upstream..main", range, .{});
+}
+
+test "a series without a cover letter reads a commit to list it and to write it, and no more" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one\n", "two\n", "three\n" }) |text| {
+        try git.writeFile(io, "f", text);
+        try git.exec(io, &.{ "add", "f" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "a change" });
+    }
+    const tip = try oidOf(gpa, io, &git, "main");
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+    defer faults.deinit();
+    const counted = faults.io();
+    var repo = try Repository.open(gpa, counted, git.dir, .{});
+    defer repo.deinit(counted);
+
+    faults.reset();
+    const found = try repo.objectDatabase().read(counted, tip);
+    repo.objectDatabase().allocator().free(found.bytes);
+    const once = io_mod.objectOpens(faults, tip);
+    try std.testing.expect(once != 0);
+
+    faults.reset();
+    var series = try formatpatch.format(gpa, counted, &repo, .{ .tip = tip }, .{ .signature = .off, .numbered_files = true });
+    defer series.deinit();
+    try expect.equal(@as(usize, 3), series.mails.len);
+    try expect.equal(2 * once, io_mod.objectOpens(faults, tip));
+}
+
+test "what is already upstream is told from the paths a commit changes, and only files that change in both are read" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a.txt", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try git.exec(io, &.{ "branch", "upstream" });
+    for ([_][]const u8{ "one\ntwo\n", "one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n" }) |text| {
+        try git.writeFile(io, "a.txt", text);
+        try git.exec(io, &.{ "commit", "-q", "-am", "ours" });
+    }
+    // Upstream: files this repository refuses to read, and two commits to
+    // `a.txt`, of which one is the series' own.
+    try git.exec(io, &.{ "checkout", "-q", "upstream" });
+    for (0..4) |i| {
+        var path: [16]u8 = undefined;
+        try git.writeFile(io, try std.mem.print(&path, "large{d}", .{i}), @import("shakedown").corpus.repeat("a line of a large file\n", 1024));
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "large" });
+    }
+    try git.exec(io, &.{ "cherry-pick", "main~2" });
+    try git.writeFile(io, "a.txt", "one\ntwo\nand something else\n");
+    try git.exec(io, &.{ "commit", "-q", "-am", "theirs" });
+    try git.exec(io, &.{ "checkout", "-q", "main" });
+
+    var repo = try Repository.open(gpa, io, git.dir, .{ .odb = .{ .max_object_bytes = .fromRaw(8 << 10) } });
+    defer repo.deinit(io);
+    const range: formatpatch.Range = .{ .upstream = try oidOf(gpa, io, &git, "upstream"), .tip = try oidOf(gpa, io, &git, "main") };
+    try compare(gpa, io, &git, &repo, &.{ "--no-signature", "--ignore-if-in-upstream" }, "upstream..main", range, .{ .ignore_if_in_upstream = true });
 }
 
 test "format-patch takes an order file and --relative, given or from diff.orderFile and diff.relative, as git does" {

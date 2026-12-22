@@ -152,7 +152,7 @@ pub const Patterns = struct {
         var added: std.ArrayList(Pattern) = .empty;
         defer added.deinit(p.gpa);
         var line_number: u32 = 0;
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        var lines = std.mem.splitScalar(u8, afterByteOrderMark(text), '\n');
         while (lines.next()) |raw| {
             line_number += 1;
             const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
@@ -300,7 +300,7 @@ pub const Cone = struct {
         errdefer cone.deinit(gpa);
         const c = cone.ctx();
 
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        var lines = std.mem.splitScalar(u8, afterByteOrderMark(text), '\n');
         while (lines.next()) |raw| {
             const line = trimPattern(raw);
             if (line.len == 0 or line[0] == '#') continue;
@@ -382,6 +382,12 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
         try out.append(arena, text[i]);
     }
     return out.items;
+}
+
+/// A pattern file's text past the UTF-8 byte order mark it may begin with,
+/// which git's `add_patterns_from_buffer` passes over.
+pub fn afterByteOrderMark(text: []const u8) []const u8 {
+    return std.mem.cutPrefix(u8, text, "\xef\xbb\xbf") orelse text;
 }
 
 /// A pattern file's line, without its newline, as git's
@@ -507,6 +513,25 @@ test "a cone compares without case when the filesystem folds it" {
     try std.testing.expect(patterns.cone != null);
     try std.testing.expect(patterns.includes("docs/page.md", .file));
     try std.testing.expect(!patterns.includes("src/main.zig", .file));
+}
+
+test "a byte order mark before the first line is no part of its pattern" {
+    const gpa = std.testing.allocator;
+    const text = "\xef\xbb\xbf/*\n!/*/\n/src/\n";
+    for ([_]bool{ true, false }) |cone| {
+        var patterns = try Patterns.fromText(gpa, text, .{ .cone = cone });
+        defer patterns.deinit();
+        try expect.equal(cone, patterns.cone != null);
+        try std.testing.expect(patterns.includes("top.txt", .file));
+        try std.testing.expect(patterns.includes("src/main.zig", .file));
+        try std.testing.expect(!patterns.includes("docs/page.md", .file));
+        try std.testing.expectEqualStrings("/*", patterns.items.items[0].text);
+    }
+    // Only at the start of the text, and only once.
+    var later = try Patterns.fromText(gpa, "/a\n\xef\xbb\xbf/b\n", .{});
+    defer later.deinit();
+    try std.testing.expect(!later.includes("b", .file));
+    try std.testing.expectEqualStrings("\xef\xbb\xbf/a", afterByteOrderMark("\xef\xbb\xbf\xef\xbb\xbf/a"));
 }
 
 test "git's trimming keeps an escaped trailing space" {

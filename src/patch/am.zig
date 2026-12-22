@@ -26,17 +26,23 @@ const quote = @import("../text.zig").quote;
 const decimal = @import("../text.zig").decimal;
 const config_mod = @import("../config/config.zig");
 const state_file = @import("../repo/state.zig");
+const rev_walk = @import("../walk/walk.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
+const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const head_mod = @import("../repo/head.zig");
 const message = @import("../object/message.zig");
 const mailinfo = @import("../mail/mail.zig");
+const input = @import("input.zig");
 const apply_mod = @import("apply.zig");
 const patchparse = @import("patch.zig");
 const three_way = @import("../merge/three_way.zig");
@@ -85,7 +91,8 @@ pub const Error = error{
     UnsupportedApplyOption,
     /// A mail's `Date:` is not a date git reads.
     InvalidDate,
-    /// The author or committer name or address is empty.
+    /// A mail or a commit names no author: git's "empty ident name". An
+    /// empty address is an author's as any other.
     EmptyIdent,
     /// `proceed` with nothing staged and nothing to record.
     NothingToCommit,
@@ -144,6 +151,12 @@ pub const Options = struct {
     quiet: bool = false,
     /// What is passed to `apply`.
     apply: ApplyOptions = .{},
+    /// The filter drivers and relic's own LFS the mails' files are read and
+    /// written through, as `Repository.loadFilters` gives them. `null`
+    /// passes every driver over and refuses a required one.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs = null,
     /// The hooks; `null` runs none.
     hooks: ?*hooks_mod.Runner = null,
     /// `--no-verify`: `applypatch-msg` and `pre-applypatch` are not run.
@@ -216,7 +229,11 @@ pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!bool {
 
 const Session = struct {
     gpa: Allocator,
+    /// What the mail in hand needs, `mail`'s, gone with it at `next`.
     a: Allocator,
+    mail: *std.heap.ArenaAllocator,
+    /// What the session keeps from mail to mail and hands to the outcome.
+    kept: Allocator,
     io: Io,
     repo: *Repository,
     options: Options,
@@ -264,6 +281,12 @@ const Session = struct {
     fn read(s: *Session, name: []const u8) Error!?[]const u8 {
         const bytes = (try state_file.read(s.a, s.io, s.repo.gitDirectory(), try s.path(name))) orelse return null;
         return bytes;
+    }
+
+    /// The mail or the patch `name`, which its own limit holds, not a state
+    /// file's.
+    fn readMail(s: *Session, name: []const u8, limit: input.Limit) Error![]const u8 {
+        return input.file(s.io, s.repo.gitDirectory(), try s.path(name), s.a, limit);
     }
 
     fn readTrim(s: *Session, name: []const u8) Error![]const u8 {
@@ -328,15 +351,15 @@ fn isMail(text: []const u8) bool {
     return true;
 }
 
-fn detectFormat(input: []const u8) Error!Format {
-    const lines = firstLines(input);
+fn detectFormat(text: []const u8) Error!Format {
+    const lines = firstLines(text);
     const l1 = lines[0];
     if (std.mem.startsWith(u8, l1, "From ") or std.mem.startsWith(u8, l1, "From: ")) return .mbox;
     if (std.mem.startsWith(u8, l1, "# This series applies on GIT commit")) return error.UnsupportedPatchFormat;
     if (std.mem.eql(u8, l1, "# HG changeset patch")) return error.UnsupportedPatchFormat;
     if (l1.len > 0 and lines[1].len == 0 and (std.mem.startsWith(u8, lines[2], "From:") or
         std.mem.startsWith(u8, lines[2], "Author:") or std.mem.startsWith(u8, lines[2], "Date:"))) return error.UnsupportedPatchFormat;
-    if (l1.len > 0 and isMail(input)) return .mbox;
+    if (l1.len > 0 and isMail(text)) return .mbox;
     return error.PatchFormatUnknown;
 }
 
@@ -402,8 +425,10 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
     const a = arena_instance.allocator();
+    var mail_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer mail_arena.deinit();
     const config = repo.configuration();
-    var s: Session = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options, .rebasing = options.rebasing };
+    var s: Session = .{ .gpa = gpa, .a = mail_arena.allocator(), .mail = &mail_arena, .kept = a, .io = io, .repo = repo, .options = options, .rebasing = options.rebasing };
 
     const format: Format = if (options.mboxrd) .mboxrd else if (mailboxes.len == 0) .mbox else try detectFormat(mailboxes[0]);
 
@@ -416,8 +441,9 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     for (mailboxes) |box| {
         var cut = mailinfo.split(gpa, box, .{ .keep_cr = keep_cr, .mboxrd = format == .mboxrd, .allow_bare = true }) catch |err| {
             // The split's error is the one to report; a state directory left
-            // behind is what `am --abort` removes. A cancel is put back.
-            destroy(io, repo) catch |e| switch (e) {
+            // behind is what `am --abort` removes. A rebase's directory is
+            // the rebase's to remove. A cancel is put back.
+            if (!options.rebasing) destroy(io, repo) catch |e| switch (e) {
                 error.Canceled => io.recancel(),
                 else => {},
             };
@@ -484,9 +510,13 @@ fn destroy(io: Io, repo: *Repository) Error!void {
 // Loading a session
 //=========================================================================
 
-fn load(gpa: Allocator, a: Allocator, io: Io, repo: *Repository, options: Options) Error!Session {
+/// The arenas a session allocates from: the outcome's, and one emptied
+/// with every mail.
+const Arenas = struct { kept: *std.heap.ArenaAllocator, mail: *std.heap.ArenaAllocator };
+
+fn load(gpa: Allocator, arenas: Arenas, io: Io, repo: *Repository, options: Options) Error!Session {
     if (!(try inProgress(io, repo))) return error.NoAmInProgress;
-    var s: Session = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
+    var s: Session = .{ .gpa = gpa, .a = arenas.mail.allocator(), .mail = arenas.mail, .kept = arenas.kept.allocator(), .io = io, .repo = repo, .options = options };
     try reload(&s);
     return s;
 }
@@ -534,7 +564,7 @@ fn reload(s: *Session) Error!void {
     s.scissors = if (std.mem.eql(u8, scissors, "t")) true else if (std.mem.eql(u8, scissors, "f")) false else null;
     const qcr = try s.readTrim("quoted-cr");
     s.quoted_cr = if (qcr.len == 0) null else std.meta.stringToEnum(mailinfo.QuotedCr, qcr) orelse return error.MalformedState;
-    s.apply_opt = (try quote.sqDequoteWords(s.a, try s.readTrim("apply-opt"))) orelse return error.MalformedState;
+    s.apply_opt = (try quote.sqDequoteWords(s.kept, try s.readTrim("apply-opt"))) orelse return error.MalformedState;
     s.rebasing = try s.exists("rebasing");
     s.orig_commit = null;
     if (try s.read("original-commit")) |text| {
@@ -566,7 +596,7 @@ fn authorScript(w: *std.Io.Writer, s: *const Session) std.Io.Writer.Error!void {
 /// and set the author and the message. `false` for a mail to pass over.
 fn parseMail(s: *Session, name: []const u8) Error!bool {
     const config = s.repo.configuration();
-    const mail = (try s.read(name)).?;
+    const mail = try s.readMail(name, .mail);
     var options: mailinfo.InfoOptions = .{
         .charset = if (s.utf8) try message.commitEncoding(config) else null,
         .keep_subject = s.keep == .subject,
@@ -616,7 +646,7 @@ fn parseMail(s: *Session, name: []const u8) Error!bool {
 /// `parse_mail_rebase`: the mail is the commit its `From <commit>` line
 /// names, and the author, the message and the patch are that commit's.
 fn parseMailRebase(s: *Session, name: []const u8) Error!bool {
-    const mail = (try s.read(name)).?;
+    const mail = try s.readMail(name, .mail);
     const line = mail[0 .. std.mem.findScalar(u8, mail, '\n') orelse mail.len];
     if (!std.mem.startsWith(u8, line, "From ")) return error.MalformedState;
     const hex_len = s.repo.objectFormat().hexLen();
@@ -640,7 +670,7 @@ fn parseMailRebase(s: *Session, name: []const u8) Error!bool {
     s.author_date = try date.toOwnedSlice();
     const body = std.mem.find(u8, shown.bytes, "\n\n") orelse return error.MalformedState;
     s.msg = shown.bytes[body + 2 ..];
-    try writeCommitPatch(s, commit.parents, commit.tree);
+    try writeCommitPatch(s, rev_walk.parentsOf(s.repo.objectDatabase(), oid, commit.parents), commit.tree);
     s.orig_commit = oid;
     var hex: [hash.max_hex_len]u8 = undefined;
     try s.writeText("original-commit", oid.hex(&hex));
@@ -683,20 +713,14 @@ fn subjectOf(msg: []const u8) []const u8 {
 
 /// The index against `HEAD`'s tree, or the empty tree on an unborn
 /// branch: whether anything is staged.
-fn indexHasChanges(s: *Session, index: *const Index) Error!bool {
+fn indexHasChanges(s: *Session, index: *Index) Error!bool {
+    if (hasUnmerged(index)) return true;
     var head = try head_mod.read(s.gpa, s.io, s.repo);
     defer head.deinit(s.gpa);
     var scratch: std.heap.ArenaAllocator = .init(s.gpa);
     defer scratch.deinit();
-    const entries = if (head.oid) |oid| try worktree.flatten(scratch.allocator(), s.io, s.repo.objectDatabase(), try s.repo.commitTree(s.io, oid)) else std.StringHashMapUnmanaged(worktree.TreeEntry).empty;
-    var count: usize = 0;
-    for (index.entries.items) |e| {
-        if (e.stage != 0) return true;
-        const want = entries.get(e.path) orelse return true;
-        if (want.mode != e.mode or !want.oid.eql(e.oid) or e.intent_to_add) return true;
-        count += 1;
-    }
-    return count != entries.count();
+    const tree: ?Oid = if (head.oid) |oid| try s.repo.commitTree(s.io, oid) else null;
+    return try three_way.indexDiffers(scratch.allocator(), s.io, s.repo.objectDatabase(), index, tree) != null;
 }
 
 fn hasUnmerged(index: *const Index) bool {
@@ -736,12 +760,19 @@ fn patchFailure(err: anyerror) bool {
 
 /// `run_apply` with the index, then `fall_back_threeway` when allowed.
 fn applyPatch(s: *Session, outcome_conflicts: *[]const []const u8) Error!Applied {
-    const patch = (try s.read("patch")) orelse "";
+    const patch = s.readMail("patch", .patch) catch |err| switch (err) {
+        error.FileNotFound => "",
+        // git's "patch too large", which `apply` says of a shorter one.
+        error.StreamTooLong => return .failed,
+        else => |e| return e,
+    };
     var options = try applyOptionsFrom(s.a, s.apply_opt);
     options.whitespace = options.whitespace orelse blk: {
         // apply's default under am is warn, as git apply's is
         break :blk null;
     };
+    options.filters = s.options.filters;
+    options.programs = s.options.programs;
     if (apply_mod.apply(s.gpa, s.io, s.repo, patch, options)) |result| {
         var r = result;
         defer r.deinit();
@@ -754,9 +785,57 @@ fn applyPatch(s: *Session, outcome_conflicts: *[]const []const u8) Error!Applied
     return fallBackThreeway(s, patch, options, outcome_conflicts);
 }
 
+/// The one blob whose name begins with `prefix`, as git's
+/// `repo_get_oid_blob` finds what an `index` line names: an object of
+/// another type that begins so too does not make the name ambiguous.
+fn blobNamed(io: Io, db: *odb_mod.Odb, prefix: []const u8) odb_mod.Odb.PrefixError!Oid {
+    const oid = db.findPrefix(io, prefix) catch |err| switch (err) {
+        error.AmbiguousPrefix => return blobAmong(io, db, prefix),
+        else => |e| return e,
+    };
+    if ((try db.readHeader(io, oid)).type != .blob) return error.ObjectNotFound;
+    return oid;
+}
+
+/// `blobNamed` where several objects begin with `prefix`: the only blob among
+/// them.
+fn blobAmong(io: Io, db: *odb_mod.Odb, prefix: []const u8) odb_mod.Odb.PrefixError!Oid {
+    var named = try db.listPrefix(io, prefix);
+    defer named.deinit(db.allocator());
+    var found: ?Oid = null;
+    var it = named.keyIterator();
+    while (it.next()) |oid| {
+        if ((try db.readHeader(io, oid.*)).type != .blob) continue;
+        if (found != null) return error.AmbiguousPrefix;
+        found = oid.*;
+    }
+    return found orelse error.ObjectNotFound;
+}
+
+/// The commit a submodule's patch starts from, as git's
+/// `preimage_oid_in_gitlink_patch` reads it: the patch's one hunk takes the
+/// one line `Subproject commit <name>` away, the name in full and the one the
+/// `index` line begins. Failing that, an `index` line that names it in full.
+fn submoduleCommit(format: hash.Kind, f: *const patchparse.FilePatch) ?Oid {
+    const hex_len = format.hexLen();
+    if (f.fragments.len == 1 and f.fragments[0].old_pos == 1 and f.fragments[0].old_lines == 1) {
+        const text = f.fragments[0].text;
+        const heading = "-Subproject commit ";
+        const first = if (std.mem.findScalar(u8, text, '\n')) |end| end + 1 else text.len;
+        const line = text[first .. std.mem.findScalarPos(u8, text, first, '\n') orelse text.len];
+        if (line.len == heading.len + hex_len and std.mem.startsWith(u8, line, heading)) {
+            const name = line[heading.len..];
+            if (std.mem.startsWith(u8, name, f.old_oid_prefix)) {
+                if (Oid.parse(format, name)) |oid| return oid else |_| {}
+            }
+        }
+    }
+    return Oid.parse(format, f.old_oid_prefix) catch null;
+}
+
 /// git's `fall_back_threeway`: a base built from the blobs the patch's
-/// `index` lines name, the patch applied to it, and the two merged into
-/// `HEAD`.
+/// `index` lines name and the commits its submodules start from, the patch
+/// applied to it, and the two merged into `HEAD`.
 fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Options, conflicts: *[]const []const u8) Error!Applied {
     const gpa = s.gpa;
     const io = s.io;
@@ -775,22 +854,23 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
     var locked_current = try repo.lockIndex(io);
     defer locked_current.deinit(io);
     const current = &locked_current.index;
+    try sparse_index.expand(current.gpa, io, current, db, null);
     var fake: Index = .initEmpty(gpa, repo.objectFormat());
     defer fake.deinit();
     for (parsed.files) |f| {
         if (f.is_new == .yes) continue;
         const name = f.old_name orelse f.new_name.?;
-        var oid: Oid = undefined;
-        if (patchparse.isGitlink(f.old_mode)) return .failed;
-        if (db.findPrefix(io, f.old_oid_prefix)) |found| {
-            oid = found;
-        } else |err| {
-            if (err == error.Canceled) return error.Canceled;
-            if (f.lines_added == 0 and f.lines_deleted == 0) {
-                const e = current.find(name) orelse return .failed;
-                oid = e.oid;
-            } else return .failed;
-        }
+        const oid = if (patchparse.isGitlink(f.old_mode))
+            submoduleCommit(repo.objectFormat(), &f) orelse return .failed
+        else
+            blobNamed(io, db, f.old_oid_prefix) catch |err| switch (err) {
+                error.ObjectNotFound, error.AmbiguousPrefix => blk: {
+                    if (f.lines_added != 0 or f.lines_deleted != 0) return .failed;
+                    const e = current.find(name) orelse return .failed;
+                    break :blk e.oid;
+                },
+                else => |e| return e,
+            };
         const mode: object.Mode = switch (patchparse.kind(f.old_mode)) {
             0o120000 => .symlink,
             0o160000 => .gitlink,
@@ -799,8 +879,9 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
         try fake.add(.{ .path = name, .oid = oid, .mode = mode });
     }
     const base_tree = worktree.writeTree(gpa, io, &fake, db) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return .failed,
+        // The names the patch gives make no tree.
+        error.DuplicateEntry, error.InvalidEntryName => return .failed,
+        else => |e| return e,
     };
     // the patch applied to it
     var cached = apply_options;
@@ -808,7 +889,8 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
     cached.index = &fake;
     if (apply_mod.apply(gpa, io, repo, patch, cached)) |result| {
         var r = result;
-        r.deinit();
+        defer r.deinit();
+        if (!r.clean()) return .failed;
     } else |err| {
         if (patchFailure(err)) return .failed;
         return err;
@@ -821,6 +903,8 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
     var outcome = try three_way.apply(gpa, io, repo, .{ .index = current, .base = base_tree, .ours = our_tree, .theirs = their_tree }, .{
         .blob = .{ .algorithm = .histogram, .labels = .{ .ours = "HEAD", .base = "constructed fake ancestor", .theirs = label } },
         .directory_renames = .off,
+        .filters = s.options.filters,
+        .programs = s.options.programs,
     });
     defer outcome.deinit();
     try locked_current.commit(io);
@@ -828,9 +912,9 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
         // merge-ort's `merge_switch_to_result` records the conflicted
         // result; `am` never removes it.
         try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null, .filters = s.options.filters, .programs = s.options.programs });
         var paths: std.ArrayList([]const u8) = .empty;
-        for (outcome.conflicts) |c| try paths.append(s.a, try s.a.dupe(u8, c.path));
+        for (outcome.conflicts) |c| try paths.append(s.kept, try s.kept.dupe(u8, c.path));
         conflicts.* = paths.items;
         return .conflicts;
     }
@@ -854,7 +938,7 @@ fn doCommit(s: *Session) Error!void {
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
 
-    if (s.author_name.?.len == 0 or s.author_email.?.len == 0) return error.EmptyIdent;
+    if (s.author_name.?.len == 0) return error.EmptyIdent;
     const committer = s.options.committer;
     var author: object.Signature = .{ .name = s.author_name.?, .email = s.author_email.?, .when_secs = committer.when_secs, .offset_minutes = committer.offset_minutes };
     if (!s.options.ignore_date and s.author_date.?.len > 0) {
@@ -879,12 +963,12 @@ fn doCommit(s: *Session) Error!void {
     }, .{});
     const log_message = try s.a.print("{s}: {s}", .{ s.options.reflog_action orelse "am", subjectOf(s.msg.?) });
     try head_mod.advance(io, repo, head, commit, .{ .who = committer, .message = log_message });
-    try s.commits.append(s.a, commit);
+    try s.commits.append(s.kept, commit);
     if (s.rebasing) try recordRewritten(s, commit);
     _ = try runHook(s, "post-applypatch", &.{});
 }
 
-/// `am_next`.
+/// `am_next`. Everything of the mail in hand is let go.
 fn next(s: *Session) Error!void {
     s.author_name = null;
     s.author_email = null;
@@ -902,11 +986,21 @@ fn next(s: *Session) Error!void {
     } else try s.writeText("abort-safety", "");
     s.cur += 1;
     try s.writeText("next", try s.a.print("{d}", .{s.cur}));
+    _ = s.mail.reset(.retain_capacity);
 }
 
 fn isEmptyOrMissing(s: *Session, name: []const u8) Error!bool {
-    const bytes = (try s.read(name)) orelse return true;
-    return bytes.len == 0;
+    const found = s.repo.gitDirectory().statFile(s.io, try s.path(name), .{}) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => |e| return e,
+    };
+    return found.size == 0;
+}
+
+/// The outcome of a session stopped at the mail in hand.
+fn stopAt(s: *Session, arena: *std.heap.ArenaAllocator, reason: StopReason, conflicted: []const []const u8) Error!Outcome {
+    const subject = try s.kept.dupe(u8, subjectOf(s.msg.?));
+    return finish(s, arena, .{ .number = s.cur, .reason = reason, .subject = subject, .conflicted = conflicted });
 }
 
 fn finish(s: *Session, arena: *std.heap.ArenaAllocator, stopped: ?Stop) Outcome {
@@ -955,7 +1049,7 @@ fn run(s: *Session, arena: *std.heap.ArenaAllocator, resume_in: bool) Error!Outc
                 switch (s.options.empty) {
                     .drop => pass = true,
                     .keep => commit_now = true,
-                    .stop => return finish(s, arena, .{ .number = s.cur, .reason = .empty_patch, .subject = subjectOf(s.msg.?) }),
+                    .stop => return stopAt(s, arena, .empty_patch, &.{}),
                 }
             }
         }
@@ -970,8 +1064,8 @@ fn run(s: *Session, arena: *std.heap.ArenaAllocator, resume_in: bool) Error!Outc
                 switch (try applyPatch(s, &conflicts)) {
                     .applied => commit_now = true,
                     .no_changes => pass = true,
-                    .failed => return finish(s, arena, .{ .number = s.cur, .reason = .does_not_apply, .subject = subjectOf(s.msg.?) }),
-                    .conflicts => return finish(s, arena, .{ .number = s.cur, .reason = .conflicts, .subject = subjectOf(s.msg.?), .conflicted = conflicts }),
+                    .failed => return stopAt(s, arena, .does_not_apply, &.{}),
+                    .conflicts => return stopAt(s, arena, .conflicts, conflicts),
                 }
             }
             if (commit_now) try doCommit(s);
@@ -994,8 +1088,7 @@ fn recordRewritten(s: *Session, made: Oid) Error!void {
     var old_hex: [hash.max_hex_len]u8 = undefined;
     var new_hex: [hash.max_hex_len]u8 = undefined;
     const line = try s.a.print("{s} {s}\n", .{ orig.hex(&old_hex), made.hex(&new_hex) });
-    const before = (try s.read("rewritten")) orelse "";
-    try s.write("rewritten", try std.mem.concat(s.a, u8, &.{ before, line }));
+    try state_file.append(s.io, s.repo.gitDirectory(), try s.path("rewritten"), line);
 }
 
 /// git's `copy_notes_for_rebase` and `run_post_rewrite_hook` once a
@@ -1026,7 +1119,9 @@ fn rewriteDone(s: *Session) Error!void {
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
-    var s = try load(gpa, arena_instance.allocator(), io, repo, options);
+    var mail_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer mail_arena.deinit();
+    var s = try load(gpa, .{ .kept = &arena_instance, .mail = &mail_arena }, io, repo, options);
     if (s.msg == null or s.author_name == null) return error.MalformedState;
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -1034,7 +1129,7 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         if (!(options.allow_empty and try isEmptyOrMissing(&s, "patch"))) return error.NothingToCommit;
     }
     if (hasUnmerged(&index)) return error.UnmergedIndex;
-    var rr = try rerere.run(gpa, io, repo, &index, .{});
+    var rr = try rerere.run(gpa, io, repo, &index, .{ .filters = options.filters, .programs = options.programs });
     rr.deinit();
     try doCommit(&s);
     try next(&s);
@@ -1047,7 +1142,9 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
-    var s = try load(gpa, arena_instance.allocator(), io, repo, options);
+    var mail_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer mail_arena.deinit();
+    var s = try load(gpa, .{ .kept = &arena_instance, .mail = &mail_arena }, io, repo, options);
     try rerere.clear(gpa, io, repo);
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
@@ -1055,7 +1152,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .blocked = null });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .filters = options.filters, .programs = options.programs });
     try locked_index.commit(io);
     // A skipped commit is rewritten as the commit it was skipped on.
     if (s.rebasing) try recordRewritten(&s, head.oid orelse return error.MalformedState);
@@ -1066,12 +1163,12 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
 
 /// `git am --abort`: put `HEAD`, the index and the working tree back where
 /// the session started, unless `HEAD` moved since it stopped, and end it.
-pub fn abort(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature) Self.Error!void {
+pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!void {
     if (!(try inProgress(io, repo))) return destroyStray(io, repo);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const a = arena_instance.allocator();
-    var s: Session = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = .{ .committer = who } };
+    var s: Session = .{ .gpa = gpa, .a = a, .mail = &arena_instance, .kept = a, .io = io, .repo = repo, .options = options };
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
     // safe to abort only when the index was clean and HEAD has not moved
@@ -1092,13 +1189,13 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature) S
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    reset.toTree(gpa, io, repo, .{ .index = index, .tree = target_tree, .mode = .merge, .blocked = null }) catch |err| switch (err) {
+    reset.toTree(gpa, io, repo, .{ .index = index, .tree = target_tree, .mode = .merge, .filters = options.filters, .programs = options.programs }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten => return error.LocalChangesWouldBeOverwritten,
         else => |e| return e,
     };
     try locked_index.commit(io);
     if (orig) |o| {
-        try head_mod.advance(io, repo, head, o, .{ .who = who, .message = "am --abort" });
+        try head_mod.advance(io, repo, head, o, .{ .who = options.committer, .message = "am --abort" });
     } else if (head.branch) |branch| {
         var tx = repo.beginRefs();
         defer tx.deinit(io);

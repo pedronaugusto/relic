@@ -206,6 +206,57 @@ test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don
     }
 }
 
+test "CVE-2021-21300 by named paths: writePaths writes no delayed file through a link that took its directory's name" {
+    if (!links) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
+    const filter = try testgit.fixtureCommand(gpa, suite.path(.filter_helper), "--delay");
+    defer gpa.free(filter);
+    const Names = struct { dir: []const u8, file: []const u8, link: []const u8 };
+    for ([_]Names{
+        .{ .dir = "A", .file = "A/z", .link = "a" },
+        .{ .dir = "a\u{308}", .file = "a\u{308}/z", .link = "\u{e4}" },
+    }) |names| for ([_]bool{ false, true }) |force| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try git.exec(io, &.{ "config", "filter.delay.process", filter });
+        try git.exec(io, &.{ "config", "filter.delay.required", "true" });
+        try git.dir.createDirPath(io, "target-dir");
+        try git.writeFile(io, ".gitattributes", "z filter=delay\n");
+        // Whether this filesystem folds the two names into one.
+        try git.dir.createDir(io, names.dir, .default_dir);
+        const folds = if (git.dir.access(io, names.link, .{})) |_| true else |_| false;
+        try git.dir.deleteDir(io, names.dir);
+
+        var repo = try Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const db = repo.objectDatabase();
+        var attrs = try repo.loadAttrs(io);
+        defer attrs.deinit();
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        var rules = try repo.worktreeRules();
+        rules.attrs = &attrs;
+        rules.filters = &drivers;
+        var index = index_mod.Index.initEmpty(gpa, .sha1);
+        defer index.deinit();
+        const result = worktree.writePaths(gpa, io, git.dir, .{ .index = &index, .db = db, .writes = &.{
+            .{ .path = names.file, .blob = .{ .mode = .exec, .oid = try db.write(io, .blob, "payload\n") } },
+            .{ .path = names.link, .blob = .{ .mode = .symlink, .oid = try db.write(io, .blob, "target-dir") } },
+        } }, .{ .rules = rules, .force = force, .programs = .{ .environ = &env } });
+        try expect.failure(error.FileNotFound, git.dir.access(io, "target-dir/z", .{}));
+        if (folds) {
+            try expect.failure(error.UnsafePath, result);
+            try expect.equal(Io.File.Kind.sym_link, (try git.dir.statFile(io, names.link, .{ .follow_symlinks = false })).kind);
+        } else {
+            _ = try result;
+            try git.dir.access(io, names.file, .{});
+        }
+    };
+}
+
 /// Every file under `dir`, as one string of paths, failing on a link and
 /// on a file holding `needle`.
 fn expectNoLink(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, needle: []const u8) !void {

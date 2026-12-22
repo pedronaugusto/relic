@@ -46,6 +46,23 @@ pub fn without(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![
     return out.toOwnedSlice();
 }
 
+/// `Name <email>` as git's `fmt_ident` writes a person, each field without
+/// its crud.
+pub fn writePerson(w: *Io.Writer, name: []const u8, email: []const u8) Io.Writer.Error!void {
+    try writeWithout(w, trimmed(name));
+    try w.writeAll(" <");
+    try writeWithout(w, trimmed(email));
+    try w.writeAll(">");
+}
+
+/// `writePerson`, in `a`.
+pub fn person(a: std.mem.Allocator, name: []const u8, email: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    writePerson(&out.writer, name, email) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 test "crud is cut from the ends, up to the first NUL, and the delimiters from inside" {
     try std.testing.expectEqualStrings("A, B", trimmed(" \t,A, B;'\"\\"));
     try std.testing.expectEqualStrings("", trimmed(" ,:; <>"));

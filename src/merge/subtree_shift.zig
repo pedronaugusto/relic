@@ -45,7 +45,7 @@ pub fn shift(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: 
     const prefix = options.prefix;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const s: Shifter = .{ .arena = arena_state.allocator(), .io = io, .db = db };
+    const s: Shifter = .{ .gpa = gpa, .arena = arena_state.allocator(), .io = io, .db = db };
     if (prefix.len == 0) return s.shiftTree(one, two);
     return s.shiftTreeBy(one, two, prefix);
 }
@@ -101,33 +101,33 @@ fn baseNameOrder(a: Entry, b: Entry) std.math.Order {
 }
 
 const Shifter = struct {
+    gpa: Allocator,
+    /// What the whole shift keeps.
     arena: Allocator,
     io: Io,
     db: *odb_mod.Odb,
 
-    /// A tree's entries in its own order; the empty tree needs no object.
-    fn entries(s: Shifter, oid: Oid) Error![]Entry {
-        if (oid.eql(s.db.objectFormat().emptyTree())) return &.{};
-        const bytes = try s.treeBytes(oid);
+    /// A tree's entries in its own order, `arena`'s; the empty tree needs
+    /// no object.
+    fn entries(s: Shifter, arena: Allocator, oid: Oid) Error![]const Entry {
+        const bytes = try s.treeBytes(arena, oid);
         var out: std.ArrayList(Entry) = .empty;
         var it = object.Tree.parse(s.db.objectFormat(), bytes).iterate();
-        while (try it.next()) |e| try out.append(s.arena, .{ .name = e.name, .mode = e.mode.raw(), .oid = e.oid });
+        while (try it.next()) |e| try out.append(arena, .{ .name = e.name, .mode = e.mode.raw(), .oid = e.oid });
         return out.items;
     }
 
-    fn treeBytes(s: Shifter, oid: Oid) Error![]const u8 {
+    fn treeBytes(s: Shifter, arena: Allocator, oid: Oid) Error![]const u8 {
         if (oid.eql(s.db.objectFormat().emptyTree())) return "";
         const found = try s.db.read(s.io, oid);
         defer s.db.allocator().free(found.bytes);
         if (found.type != .tree) return error.NotATree;
-        return s.arena.dupe(u8, found.bytes);
+        return arena.dupe(u8, found.bytes);
     }
 
     /// `score_trees`: the two trees' top levels walked together, each
     /// name scored by whether both have it and with what.
-    fn scoreTrees(s: Shifter, oid1: Oid, oid2: Oid) Error!i64 {
-        const one = try s.entries(oid1);
-        const two = try s.entries(oid2);
+    fn scoreTrees(one: []const Entry, two: []const Entry) i64 {
         var i: usize = 0;
         var j: usize = 0;
         // Wide enough for any tree: an `int` overflows at a couple of
@@ -156,20 +156,25 @@ const Shifter = struct {
         return score;
     }
 
-    /// `match_trees`: every directory of `oid1`, `limit` levels further
-    /// down too, scored against `oid2`; a strictly better score takes
-    /// `best`, so the first found keeps a tie.
-    fn matchTrees(s: Shifter, oid1: Oid, oid2: Oid, best_score: *i64, best: *[]const u8, base: []const u8, limit: u32) Error!void {
-        for (try s.entries(oid1)) |e| {
+    /// `match_trees`: every directory of `one`, `limit` levels further
+    /// down too, scored against `two`; a strictly better score takes
+    /// `best`, so the first found keeps a tie. A directory is read once,
+    /// and held only while it is looked through.
+    fn matchTrees(s: Shifter, one: []const Entry, two: []const Entry, best_score: *i64, best: *[]const u8, base: []const u8, limit: u32) Error!void {
+        var held: std.heap.ArenaAllocator = .init(s.gpa);
+        defer held.deinit();
+        for (one) |e| {
             if (!isDir(e.mode)) continue;
-            const score = try s.scoreTrees(e.oid, oid2);
+            _ = held.reset(.retain_capacity);
+            const inside = try s.entries(held.allocator(), e.oid);
+            const score = scoreTrees(inside, two);
             if (best_score.* < score) {
                 best.* = try s.arena.print("{s}{s}", .{ base, e.name });
                 best_score.* = score;
             }
             if (limit != 0) {
-                const deeper = try s.arena.print("{s}{s}/", .{ base, e.name });
-                try s.matchTrees(e.oid, oid2, best_score, best, deeper, limit - 1);
+                const deeper = try held.allocator().print("{s}{s}/", .{ base, e.name });
+                try s.matchTrees(inside, two, best_score, best, deeper, limit - 1);
             }
         }
     }
@@ -180,7 +185,7 @@ const Shifter = struct {
         const slash = std.mem.findScalar(u8, prefix, '/');
         const top = prefix[0 .. slash orelse prefix.len];
         const rest = if (slash) |at| prefix[at + 1 ..] else "";
-        const bytes = try s.arena.dupe(u8, try s.treeBytes(oid1));
+        const bytes = try s.arena.dupe(u8, try s.treeBytes(s.arena, oid1));
         const raw_len = s.db.objectFormat().rawLen();
         var it = object.Tree.parse(s.db.objectFormat(), bytes).iterate();
         while (try it.next()) |e| {
@@ -198,7 +203,7 @@ const Shifter = struct {
     /// `null`. An empty path is the tree itself.
     fn treeEntry(s: Shifter, tree: Oid, path: []const u8) Error!?Entry {
         if (path.len == 0) return .{ .name = "", .mode = s_ifdir, .oid = tree };
-        for (try s.entries(tree)) |e| {
+        for (try s.entries(s.arena, tree)) |e| {
             if (e.name.len > path.len) continue;
             switch (std.mem.order(u8, path[0..e.name.len], e.name)) {
                 .gt => continue,
@@ -220,12 +225,14 @@ const Shifter = struct {
     fn shiftTree(s: Shifter, one: Oid, two: Oid) Error!Oid {
         // git's depth limit.
         const depth_limit = 2;
-        var add_score = try s.scoreTrees(one, two);
+        const in_one = try s.entries(s.arena, one);
+        const in_two = try s.entries(s.arena, two);
+        var add_score = scoreTrees(in_one, in_two);
         var del_score = add_score;
         var add_prefix: []const u8 = "";
         var del_prefix: []const u8 = "";
-        try s.matchTrees(one, two, &add_score, &add_prefix, "", depth_limit);
-        try s.matchTrees(two, one, &del_score, &del_prefix, "", depth_limit);
+        try s.matchTrees(in_one, in_two, &add_score, &add_prefix, "", depth_limit);
+        try s.matchTrees(in_two, in_one, &del_score, &del_prefix, "", depth_limit);
         if (add_score < del_score) {
             if (del_prefix.len == 0) return two;
             const found = (try s.treeEntry(two, del_prefix)) orelse return error.NotATree;
@@ -246,13 +253,15 @@ const Shifter = struct {
         const up = if (sub2) |e| isDir(e.mode) else false;
         var candidate: enum { none, down, up } = if (down and up) .none else if (down) .down else if (up) .up else .none;
         if (down and up) {
-            var best = try s.scoreTrees(one, two);
-            const score1 = try s.scoreTrees(sub1.?.oid, two);
+            const in_one = try s.entries(s.arena, one);
+            const in_two = try s.entries(s.arena, two);
+            var best = scoreTrees(in_one, in_two);
+            const score1 = scoreTrees(try s.entries(s.arena, sub1.?.oid), in_two);
             if (score1 > best) {
                 candidate = .down;
                 best = score1;
             }
-            if (try s.scoreTrees(sub2.?.oid, one) > best) candidate = .up;
+            if (scoreTrees(try s.entries(s.arena, sub2.?.oid), in_one) > best) candidate = .up;
         }
         return switch (candidate) {
             .none => two,

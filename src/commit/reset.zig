@@ -7,10 +7,12 @@
 //! tree keeps whatever the working tree has, so changes a person made before
 //! the command started survive it; a conflicted path is put back whatever it
 //! holds, because its markers were written by the command being undone; and
-//! any other path is put back only if the file still matches the index,
-//! since otherwise the only copy of something would be lost. `hard` puts
-//! everything back and asks nothing, which is what `git rebase --abort` does.
-//! Neither moves `HEAD`.
+//! any other path is put back only if the file still matches the index and
+//! nothing untracked stands in its way, since otherwise the only copy of
+//! something would be lost. `hard` puts everything back and asks nothing,
+//! which is what `git rebase --abort` does. Neither moves `HEAD`, and neither
+//! removes a submodule's checkout from where a submodule goes back. In a
+//! sparse checkout a path left out of the working tree stays out of it.
 
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
@@ -21,16 +23,25 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
+const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const three_way = @import("../merge/three_way.zig");
+const losses = @import("losses.zig");
+const object = @import("../object/object.zig");
 const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
 const Index = index_mod.Index;
 const Repository = repo_mod.Repository;
+const LeftOut = three_way.LeftOut;
+/// The working tree, which the repository opened and closes.
+const WorkTree = aegis.own.Unowned(Io.Dir);
 
 /// Errors from a reset.
 pub const Error = three_way.Error;
@@ -49,19 +60,28 @@ pub const Options = struct {
     tree: Oid,
     mode: Mode = .merge,
     blocked: ?*three_way.Blocked = null,
+    /// The filter drivers and relic's own LFS the files are compared and
+    /// written through, as `Repository.loadFilters` gives them. `null`
+    /// passes every driver over and refuses a required one, so it is said
+    /// and never left out.
+    filters: ?*const filter.Drivers,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs,
     /// `--recurse-submodules`: what moves the submodules, as
     /// `worktree.Rules.submodules`. `hard` moves every one to the commit
     /// the tree records, forced, as git's `read-tree --reset`; `merge`
     /// moves those whose gitlink changes, refused where a submodule would
-    /// lose work. Without one a submodule's checkout is left where it is.
+    /// lose work or a file would go over its checkout. Without one a submodule's checkout is left where it is.
     submodules: ?*worktree.SubmoduleMover = null,
     /// Where a refused submodule is listed.
     obstructions: ?*worktree.Obstructions = null,
 };
 
 /// Make `index` and the working tree hold `tree`, as `mode` allows.
-/// `blocked`, when given, is where a refusal writes the path that caused it.
-/// The caller writes the index.
+/// `blocked`, when given, is where a refusal writes the path that caused it;
+/// what is refused is refused before anything is touched.
+/// The caller writes the index, which a sparse one leaves here full: an
+/// entry for each file, marked `skip-worktree` where it is left out.
 pub fn toTree(
     gpa: Allocator,
     io: Io,
@@ -70,8 +90,6 @@ pub fn toTree(
 ) Error!void {
     const index = options.index;
     const tree = options.tree;
-    const mode = options.mode;
-    const blocked = options.blocked;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -80,67 +98,40 @@ pub fn toTree(
 
     var rules = try repo.worktreeRules();
     rules.submodules = options.submodules;
+    rules.filters = options.filters;
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;
 
-    var wanted = try worktree.flatten(arena, io, db, tree);
+    var plan: Plan = .{ .wanted = try worktree.flatten(arena, io, db, tree) };
     // Every path of the tree, before any reaches the working tree: one git
     // refuses would otherwise be deleted below or written through.
-    _ = try worktree.refuseUnsafePaths(arena, &wanted, rules.protect, null);
-
-    var conflicted: std.StringHashMapUnmanaged(void) = .empty;
-    var current: std.array_hash_map.String(?index_mod.Entry) = .empty;
-    try readCurrent(arena, index, &current, &conflicted);
-
-    // Paths to rewrite, remove, or leave as the index has them.
-    var rewrite: std.ArrayList([]const u8) = .empty;
-    var remove: std.ArrayList([]const u8) = .empty;
-    for (current.keys(), current.values()) |path, entry| {
-        const want = wanted.get(path);
-        const is_conflicted = conflicted.contains(path);
-        if (!is_conflicted) {
-            const e = entry.?;
-            if (want != null and want.?.mode == e.mode and want.?.oid.eql(e.oid)) {
-                // `read-tree --reset` brings every submodule to its commit,
-                // and a file back where it is gone (`oneway_merge`'s failed
-                // `lstat`).
-                const moved = e.mode == .gitlink and rules.submodules != null;
-                if (mode == .hard and !e.skip_worktree and (moved or try gone(io, wt, e) or try differs(gpa, io, wt, index, e, rules))) {
-                    try rewrite.append(arena, path);
-                }
-                continue;
-            }
-            if (mode == .merge and !e.skip_worktree and try differs(gpa, io, wt, index, e, rules)) {
-                if (blocked) |b| b.set(path);
-                return error.LocalChangesWouldBeOverwritten;
-            }
-        }
-        if (want == null) try remove.append(arena, path) else try rewrite.append(arena, path);
-    }
-    var wanted_it = wanted.keyIterator();
-    while (wanted_it.next()) |path| {
-        if (current.contains(path.*)) continue;
-        if (mode == .merge) {
-            if (try fs.statAt(io, wt, path.*)) |found| {
-                if (found.kind != .directory) {
-                    if (blocked) |b| b.set(path.*);
-                    return error.UntrackedWouldBeOverwritten;
-                }
-            }
-        }
-        try rewrite.append(arena, path.*);
-    }
-    order.bytes([]const u8, rewrite.items);
-    order.bytes([]const u8, remove.items);
+    _ = try worktree.refuseUnsafePaths(arena, &plan.wanted, rules.protect, null);
+    var left_out: LeftOut = try .read(gpa, io, repo);
+    defer left_out.deinit();
+    // As git reads the index: full, with no entry marked `skip-worktree` in
+    // a sparse checkout whose file is there after all.
+    if (left_out.enabled) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
+    try sparse_index.expand(gpa, io, index, db, null);
+    try readCurrent(arena, index, &plan.current);
+    try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.programs, .rules = rules, .left_out = &left_out });
+    const updates = try plan.updates(arena);
+    var replaced: worktree.Replaced = .init(gpa);
+    defer replaced.deinit();
+    if (options.mode == .merge) try losses.refuse(gpa, io, repo, .{ .index = index, .updates = &updates, .db = db }, .{
+        .rules = rules,
+        .programs = options.programs,
+        .replaced = &replaced,
+        .blocked = options.blocked,
+    });
     if (rules.submodules) |mover| {
-        try worktree.verifySubmoduleMoves(gpa, io, wt, .{ .index = index, .updates = &try changedPaths(arena, &wanted, &current, remove.items, rewrite.items) }, .{
+        try worktree.verifySubmoduleMoves(gpa, io, wt, .{ .index = index, .updates = &updates }, .{
             .mover = mover,
-            .force = mode == .hard,
+            .force = options.mode == .hard,
             .obstructions = options.obstructions,
         });
-        worktree.gitmodulesFirst([]const u8, rewrite.items);
+        worktree.gitmodulesFirst([]const u8, plan.rewrite.items);
     }
 
     // Git's checkout reads attributes from the index it is installing.
@@ -148,52 +139,158 @@ pub fn toTree(
     // target tree's files for every path written below.
     var write_attrs = try repo.loadAttrs(io);
     defer write_attrs.deinit();
-    try worktree.addTreeAttributes(arena, io, db, &write_attrs, &wanted);
+    try worktree.addTreeAttributes(arena, io, db, &write_attrs, &plan.wanted);
     rules.attrs = &write_attrs;
-
-    try removeAll(io, wt, remove.items, &current, rules);
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = rules.core,
         .required_filters = rules.required_filters,
         .drivers = rules.filters,
+        .programs = options.programs,
     });
     defer conv.deinit(io);
+    // A required filter that cannot run is found before anything goes.
+    for (plan.rewrite.items) |path| {
+        const mode = plan.wanted.get(path).?.mode;
+        if (mode == .gitlink or mode == .symlink) continue;
+        conv.verifyToWorktree(path, try write_attrs.lookup(arena, path, .file)) catch |err| {
+            if (options.blocked) |b| b.set(path);
+            return err;
+        };
+    }
+
+    try replaced.remove(io, wt);
+    try removeAll(io, wt, plan.remove.items, &plan.current, rules);
     var stats: std.StringHashMapUnmanaged(fs.Stat) = .empty;
-    for (rewrite.items) |path| {
-        const want = wanted.get(path).?;
-        const old = current.get(path) orelse null;
-        const was_gitlink = old != null and old.?.mode == .gitlink;
-        // Past a symbolic link nothing is removed; `writeEntry` refuses the
-        // write.
-        const in_tree = try worktree.realLeadingPath(io, wt, path);
-        if (if (in_tree) try fs.statAt(io, wt, path) else null) |found| {
-            // A submodule's checkout stays, for the mover to move or, with
-            // none, as git leaves it.
-            if (found.kind == .directory and !(want.mode == .gitlink and was_gitlink)) try wt.deleteTree(io, path);
-        }
+    for (plan.rewrite.items) |path| {
+        const want = plan.wanted.get(path).?;
+        try makeWay(io, wt, path, want.mode, options.mode);
         try write_attrs.enter(io, wt, path);
         const written = try worktree.writeEntry(gpa, io, wt, .{ .db = db, .conv = &conv, .path = path, .mode = want.mode, .oid = want.oid, .rules = rules });
         try stats.put(arena, path, written.stat);
     }
 
-    try install(arena, index, tree, &wanted, &current, &stats);
+    try install(arena, index, tree, &plan, &stats);
+}
+
+/// What a reset does to each path. Everything in it lives in the reset's
+/// arena.
+const Plan = struct {
+    /// The tree, flattened.
+    wanted: std.StringHashMapUnmanaged(worktree.TreeEntry),
+    /// What the index has, `null` for a path in conflict.
+    current: std.array_hash_map.String(?index_mod.Entry) = .empty,
+    /// The paths written, and the paths removed, each sorted.
+    rewrite: std.ArrayList([]const u8) = .empty,
+    remove: std.ArrayList([]const u8) = .empty,
+    /// The paths new to the index that the sparse patterns leave out of the
+    /// working tree.
+    skipped: std.StringHashMapUnmanaged(void) = .empty,
+
+    const Inputs = struct {
+        wt: WorkTree,
+        index: *const Index,
+        mode: Mode,
+        db: *odb_mod.Odb,
+        programs: ?program.Programs,
+        rules: worktree.Rules,
+        left_out: *const LeftOut,
+
+        /// Whether nothing is written or removed for an entry marked
+        /// `skip-worktree`: one the sparse checkout leaves out, and for
+        /// `merge` one a merge leaves alone, so that what a merge changed
+        /// is put back.
+        fn staysOut(inputs: Inputs, io: Io, entry: index_mod.Entry) Error!bool {
+            return switch (inputs.mode) {
+                .merge => three_way.staysOut(io, inputs.wt.get(), entry),
+                .hard => entry.skip_worktree and inputs.left_out.enabled,
+            };
+        }
+    };
+
+    /// Sort every path of the index and of the tree into the ones written,
+    /// the ones removed and the ones left as they are.
+    fn choose(plan: *Plan, gpa: Allocator, arena: Allocator, io: Io, inputs: Inputs) Error!void {
+        const wt = inputs.wt.get();
+        for (plan.current.keys(), plan.current.values()) |path, entry| {
+            if (entry) |e| if (try inputs.staysOut(io, e)) continue;
+            const want = plan.wanted.get(path) orelse {
+                try plan.remove.append(arena, path);
+                continue;
+            };
+            if (entry) |e| if (want.mode == e.mode and want.oid.eql(e.oid)) {
+                // `read-tree --reset` brings every submodule to its commit,
+                // and a file back where it is gone (`oneway_merge`'s failed
+                // `lstat`).
+                const moved = e.mode == .gitlink and inputs.rules.submodules != null;
+                if (inputs.mode == .merge or e.skip_worktree) continue;
+                if (!moved and !try worktree.missingOrDiffers(gpa, io, wt, .{ .index = inputs.index, .entry = e, .db = inputs.db, .programs = inputs.programs }, inputs.rules)) continue;
+            };
+            try plan.rewrite.append(arena, path);
+        }
+        var wanted_it = plan.wanted.keyIterator();
+        while (wanted_it.next()) |path| {
+            if (plan.current.contains(path.*)) continue;
+            if (inputs.left_out.names(path.*)) {
+                try plan.skipped.put(arena, path.*, {});
+            } else try plan.rewrite.append(arena, path.*);
+        }
+        order.bytes([]const u8, plan.rewrite.items);
+        order.bytes([]const u8, plan.remove.items);
+    }
+
+    /// The paths whose index entry the reset changes, each to what the tree
+    /// has there, `null` for the ones it removes. A path rewritten only
+    /// because its file changed is not one.
+    fn updates(plan: *const Plan, arena: Allocator) Allocator.Error!losses.Updates {
+        var out: losses.Updates = .empty;
+        for (plan.remove.items) |path| try out.put(arena, path, null);
+        for (plan.rewrite.items) |path| {
+            const want = plan.wanted.get(path).?;
+            if (plan.current.get(path)) |maybe| {
+                if (maybe) |old| {
+                    if (old.mode == want.mode and old.oid.eql(want.oid)) continue;
+                }
+            }
+            try out.put(arena, path, want);
+        }
+        return out;
+    }
+};
+
+/// Take away what stands where `path` is about to be written as `mode`:
+/// a directory where a file goes, a file or a link where a directory goes.
+/// A submodule's checkout stays where a submodule goes, for the mover to
+/// move or, with none, as git leaves it. `hard` takes a directory with all
+/// it holds; `merge` only one the reset has emptied, and no file above, which
+/// was put there since the reset looked. Nothing is reached through a symbolic
+/// link.
+fn makeWay(io: Io, wt: Io.Dir, path: []const u8, mode: object.Mode, how: Mode) Error!void {
+    if (try worktree.notDirectoryAbove(io, wt, path)) |above| return switch (how) {
+        .hard => fs.deleteFile(io, wt, above),
+        .merge => error.UntrackedWouldBeOverwritten,
+    };
+    const found = (try fs.statAt(io, wt, path)) orelse return;
+    if (mode == .gitlink) {
+        if (found.kind != .directory) try fs.deleteFile(io, wt, path);
+    } else if (found.kind == .directory) switch (how) {
+        .hard => try wt.deleteTree(io, path),
+        .merge => try worktree.removeEmptyTree(io, wt, path),
+    };
 }
 
 /// Every path the index has, at any stage, into `current`, `null` for a
-/// conflicted one, which `conflicted` also names.
+/// conflicted one.
 fn readCurrent(
     arena: Allocator,
     index: *const Index,
     current: *std.array_hash_map.String(?index_mod.Entry),
-    conflicted: *std.StringHashMapUnmanaged(void),
 ) Allocator.Error!void {
     for (index.entries.items) |entry| {
         const path = try arena.dupe(u8, entry.path);
         if (entry.stage != 0) {
-            try conflicted.put(arena, path, {});
-            if (!current.contains(path)) try current.put(arena, path, null);
+            try current.put(arena, path, null);
             continue;
         }
         var copy = entry;
@@ -208,22 +305,22 @@ fn install(
     arena: Allocator,
     index: *Index,
     tree: Oid,
-    wanted: *const std.StringHashMapUnmanaged(worktree.TreeEntry),
-    current: *const std.array_hash_map.String(?index_mod.Entry),
+    plan: *const Plan,
     stats: *const std.StringHashMapUnmanaged(fs.Stat),
 ) Error!void {
     var fresh: std.ArrayList(index_mod.Entry) = .empty;
-    var it = wanted.iterator();
+    var it = plan.wanted.iterator();
     while (it.next()) |pair| {
         const path = pair.key_ptr.*;
         const want = pair.value_ptr.*;
         var entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode };
-        if (current.get(path)) |maybe| {
+        if (plan.current.get(path)) |maybe| {
             if (maybe) |old| {
                 if (old.oid.eql(want.oid) and old.mode == want.mode) entry = old;
                 entry.skip_worktree = old.skip_worktree;
             }
         }
+        if (plan.skipped.contains(path)) entry.skip_worktree = true;
         if (stats.get(path)) |stat| entry.stat = stat;
         entry.path = path;
         try fresh.append(arena, entry);
@@ -231,17 +328,10 @@ fn install(
     index.clear();
     try index.addMany(fresh.items);
     // One entry for each path of the tree, at stage 0.
-    aegis.assert.invariant(index.entries.items.len == wanted.count(), "the index holds one entry for each path of the tree");
-    const cache_tree = try index.cacheTree();
-    cache_tree.invalidateAll();
-    cache_tree.root.entry_count = @intCast(index.entries.items.len);
-    cache_tree.root.oid = tree;
-    // As git's `unpack_trees` leaves it: no resolutions remembered.
-    index.dropResolveUndo();
+    aegis.assert.invariant(index.entries.items.len == plan.wanted.count(), "the index holds one entry for each path of the tree");
+    try index.recordTree(tree);
 }
 
-/// Whether the file for `entry` is something other than the index says. A
-/// missing file loses nothing.
 /// Remove `paths`, sorted, last first: a submodule as `rules.submodules`
 /// takes it away, anything else as a file.
 fn removeAll(io: Io, wt: Io.Dir, paths: []const []const u8, current: *const std.array_hash_map.String(?index_mod.Entry), rules: worktree.Rules) Error!void {
@@ -255,42 +345,6 @@ fn removeAll(io: Io, wt: Io.Dir, paths: []const []const u8, current: *const std.
             try worktree.removeEntry(io, wt, paths[i], rules.protect);
         }
     }
-}
-
-/// The paths whose index entry the reset changes, each to what `wanted`
-/// has there, `null` for the ones it removes: what git checks a
-/// submodule's move over. A path rewritten only because its file changed
-/// is not one.
-fn changedPaths(
-    arena: Allocator,
-    wanted: *const std.StringHashMapUnmanaged(worktree.TreeEntry),
-    current: *const std.array_hash_map.String(?index_mod.Entry),
-    remove: []const []const u8,
-    rewrite: []const []const u8,
-) Allocator.Error!std.array_hash_map.String(?worktree.TreeEntry) {
-    var updates: std.array_hash_map.String(?worktree.TreeEntry) = .empty;
-    for (remove) |path| try updates.put(arena, path, null);
-    for (rewrite) |path| {
-        const want = wanted.get(path).?;
-        if (current.get(path)) |maybe| {
-            if (maybe) |old| {
-                if (old.mode == want.mode and old.oid.eql(want.oid)) continue;
-            }
-        }
-        try updates.put(arena, path, want);
-    }
-    return updates;
-}
-
-/// Whether `entry`'s file is missing from the working tree. A gitlink's
-/// directory is the submodule's to have or not.
-fn gone(io: Io, wt: Io.Dir, entry: index_mod.Entry) Error!bool {
-    if (entry.mode == .gitlink) return false;
-    return try fs.statAt(io, wt, entry.path) == null;
-}
-
-fn differs(gpa: Allocator, io: Io, wt: Io.Dir, index: *const Index, entry: index_mod.Entry, rules: worktree.Rules) Error!bool {
-    return worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry }, rules);
 }
 
 test "reset writes through the target tree's attributes as git reset hard does" {
@@ -323,8 +377,32 @@ test "reset writes through the target tree's attributes as git reset hard does" 
     defer repo.deinit(io);
     var idx = try repo.openIndex(io);
     defer idx.deinit();
-    try toTree(gpa, io, &repo, .{ .index = &idx, .tree = tree, .mode = .hard, .blocked = null });
+    try toTree(gpa, io, &repo, .{ .index = &idx, .tree = tree, .mode = .hard, .filters = null, .programs = null });
     const actual = try fixture.dir.readFileAlloc(io, "file", gpa, .limited(100));
     defer gpa.free(actual);
     try expect.equalSlices(u8, expected, actual);
+}
+
+test "only an emptied directory makes way for a file in a merge reset, and no file for a directory" {
+    const io = std.testing.io;
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "x/empty");
+    try tmp.dir.createDirPath(io, "x/deep/er");
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/deep/er/notes", .data = "mine\n" });
+    try expect.failure(error.UntrackedWouldBeOverwritten, makeWay(io, tmp.dir, "x", .file, .merge));
+    const kept = try tmp.dir.readFileAlloc(io, "x/deep/er/notes", arena, .limited(100));
+    try std.testing.expectEqualStrings("mine\n", kept);
+    try tmp.dir.deleteFile(io, "x/deep/er/notes");
+    try makeWay(io, tmp.dir, "x", .file, .merge);
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "x", .{}));
+    // A file where a directory goes, which the reset found nothing at.
+    try tmp.dir.writeFile(io, .{ .sub_path = "y", .data = "mine\n" });
+    try expect.failure(error.UntrackedWouldBeOverwritten, makeWay(io, tmp.dir, "y/in", .file, .merge));
+    try std.testing.expectEqualStrings("mine\n", try tmp.dir.readFileAlloc(io, "y", arena, .limited(100)));
+    try makeWay(io, tmp.dir, "y/in", .file, .hard);
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "y", .{}));
 }

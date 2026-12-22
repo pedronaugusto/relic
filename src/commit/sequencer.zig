@@ -29,6 +29,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const merge = @import("../merge/merge.zig");
 const three_way = @import("../merge/three_way.zig");
+const rev_walk = @import("../walk/walk.zig");
 const diff = @import("../diff/diff.zig");
 const signing_mod = @import("../object/signing.zig");
 const hooks_mod = @import("../hooks.zig");
@@ -48,6 +49,7 @@ const merging = @import("merging.zig");
 const rerere = @import("../merge/rerere.zig");
 const config_mod = @import("../config/config.zig");
 const repo_mod = @import("../repo/repo.zig");
+const rev_parse = @import("../repo/rev_parse.zig");
 const refs_mod = @import("../refs/refs.zig");
 const diagnostic = @import("../report.zig").diagnostic;
 
@@ -481,7 +483,8 @@ const Picked = enum { committed, conflicted, empty, dropped, staged };
 /// A commit read into the arena: its bytes, and the commit with its
 /// message and people in `i18n.commitEncoding`, as git's `get_message`
 /// converts a picked commit (`log` for the log's encoding, which the
-/// instruction sheet's subjects are in).
+/// instruction sheet's subjects are in), and the parents it has here: none
+/// at a shallow repository's boundary.
 fn readCommit(r: *Replay, oid: Oid, in: enum { commit, log }) Error!struct { bytes: []const u8, commit: object.Commit } {
     const found = try r.repo.objectDatabase().read(r.io, oid);
     defer r.repo.objectDatabase().allocator().free(found.bytes);
@@ -493,7 +496,8 @@ fn readCommit(r: *Replay, oid: Oid, in: enum { commit, log }) Error!struct { byt
         .log => try message.logOutputEncoding(config),
     };
     const shown = try pretty.reencodeCommit(r.arena, bytes, output);
-    const commit = try object.Commit.parse(r.arena, r.repo.objectFormat(), shown.bytes);
+    var commit = try object.Commit.parse(r.arena, r.repo.objectFormat(), shown.bytes);
+    commit.parents = rev_walk.parentsOf(r.repo.objectDatabase(), oid, commit.parents);
     return .{ .bytes = bytes, .commit = commit };
 }
 
@@ -538,7 +542,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
         const ff = if (parent) |p| (head.oid != null and p.eql(head.oid.?)) else head.oid == null;
         if (ff) {
             const their_tree = commit.tree;
-            var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked });
+            var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .filters = r.options.filters, .programs = r.options.programs });
             defer outcome.deinit();
             try locked_index.commit(io);
             const log = try arena.print("{s}: fast-forward", .{r.action.name()});
@@ -610,7 +614,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     if (!clean) {
         try updateAbortSafety(gpa, io, repo);
         // git runs rerere once the pick has stopped.
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
         return .conflicted;
     }
 
@@ -803,8 +807,9 @@ fn start(gpa: Allocator, io: Io, repo: *Repository, action: Action, commits: []c
 /// `pick_commits` does; the sequencer's directory goes when the last one is
 /// done.
 fn runSequence(r: *Replay, arena_instance: *std.heap.ArenaAllocator, items: []const todo.Item) Error!Outcome {
+    const sheet: Sheet = try .of(r, items);
     for (items, 0..) |item, at| {
-        try saveTodo(r, items[at..]);
+        try sheet.save(r, at);
         const picked = try pickOne(r, item.commit.?);
         switch (picked) {
             .committed, .dropped, .staged => {},
@@ -831,22 +836,41 @@ fn finishOutcome(r: *Replay, arena_instance: *std.heap.ArenaAllocator, picked: P
     };
 }
 
-fn saveTodo(r: *Replay, items: []const todo.Item) Error!void {
-    const Short = struct {
-        replay: *Replay,
+/// The sheet of a sequence as it begins, and where each instruction starts
+/// in it: what is left at any step is the end of it, as git's `save_todo`
+/// writes it.
+const Sheet = struct {
+    bytes: []const u8,
+    starts: []const usize,
 
-        pub fn shorten(s: @This(), oid: Oid, buf: *[hash.max_hex_len]u8) []const u8 {
-            // The full name where no short one is found, which reads back
-            // as well; a cancel is put back for the write that follows.
-            return abbrev.unique(s.replay.io, s.replay.repo.objectDatabase(), oid, s.replay.abbrev_len, buf) catch |err| {
-                if (err == error.Canceled) s.replay.io.recancel();
-                return oid.hex(buf);
-            };
+    /// `items` with the short names git writes, in `r.arena`.
+    fn of(r: *Replay, items: []const todo.Item) Error!Sheet {
+        const Short = struct {
+            replay: *Replay,
+
+            pub fn shorten(s: @This(), oid: Oid, buf: *[hash.max_hex_len]u8) []const u8 {
+                // The full name where no short one is found, which reads back
+                // as well; a cancel is put back for the write that follows.
+                return abbrev.unique(s.replay.io, s.replay.repo.objectDatabase(), oid, s.replay.abbrev_len, buf) catch |err| {
+                    if (err == error.Canceled) s.replay.io.recancel();
+                    return oid.hex(buf);
+                };
+            }
+        };
+        const starts = try r.arena.alloc(usize, items.len);
+        var out: std.Io.Writer.Allocating = .init(r.arena);
+        for (items, starts) |item, *at| {
+            at.* = out.written().len;
+            todo.formatItem(&out.writer, item, .{}, Short{ .replay = r }) catch return error.OutOfMemory;
         }
-    };
-    const bytes = try todo.toBytes(r.arena, items, .{}, Short{ .replay = r });
-    try state_file.write(r.io, r.repo.gitDirectory(), todo_path, bytes);
-}
+        return .{ .bytes = out.written(), .starts = starts };
+    }
+
+    /// Write what is left from instruction `at` on to `sequencer/todo`.
+    fn save(sheet: Sheet, r: *Replay, at: usize) Error!void {
+        try state_file.write(r.io, r.repo.gitDirectory(), todo_path, sheet.bytes[sheet.starts[at]..]);
+    }
+};
 
 /// How a sheet's names are resolved: any name a commit goes by, with its
 /// tags peeled.
@@ -875,7 +899,7 @@ pub const ResolverContext = struct {
                 oid = resolved.oid;
             }
         }
-        if (oid == null) oid = c.repo.objectDatabase().findPrefix(c.io, text) catch |err| switch (err) {
+        if (oid == null) oid = rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => null,
         };
@@ -892,7 +916,7 @@ pub const ResolverContext = struct {
         if (read.type != .commit) return null;
         var commit = object.Commit.parse(gpa, c.repo.objectFormat(), read.bytes) catch return null;
         defer commit.deinit();
-        return .{ .oid = peeled, .parents = commit.parents.len };
+        return .{ .oid = peeled, .parents = rev_walk.parentsOf(c.repo.objectDatabase(), peeled, commit.parents).len };
     }
 };
 
@@ -917,31 +941,25 @@ fn commitStaged(r: *Replay) Error!Oid {
     const io = r.io;
     const repo = r.repo;
     const arena = r.arena;
-    var locked_index = try repo.lockIndex(io);
-    defer locked_index.deinit(io);
-    const index = &locked_index.index;
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) {
-            if (r.options.blocked) |b| b.set(entry.path);
-            return error.UnresolvedConflicts;
-        }
-    }
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
-    const tree = try worktree.writeTree(gpa, io, index, repo.objectDatabase());
-    try locked_index.commit(io);
-
     const picked = try repo.refStore().root().read(gpa, io, .cherry_pick_head);
     var author = r.options.who;
     if (picked) |oid| author = (try readCommit(r, oid, .commit)).commit.author;
+
+    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.hooks, .verify = r.options.verify });
+    commit_hooks.preCommit(arena, io, repo, .{ .author = author, .blocked = r.options.blocked }) catch |err| return unresolved(err);
+    var locked_index = commit_hooks_mod.stagedIndex(io, repo, r.options.blocked) catch |err| return unresolved(err);
+    defer locked_index.deinit(io);
+    const tree = try worktree.writeTree(gpa, io, &locked_index.index, repo.objectDatabase());
+    try locked_index.commit(io);
     const head_tree = if (head.oid) |h| try repo.commitTree(io, h) else repo.objectFormat().emptyTree();
     if (tree.eql(head_tree) and !r.options.allow_empty and r.options.empty != .keep) return error.EmptyCommit;
 
-    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.hooks, .verify = r.options.verify });
     const given = (try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MSG")) orelse "";
-    const raw = try commit_hooks.beforeCommit(arena, io, repo, .{ .text = given, .source = .merge, .author = author });
+    const raw = try commit_hooks.messageHooks(arena, io, repo, .{ .text = given, .source = .merge, .author = author });
     const cleaned = try message.cleanup(arena, raw, .strip, r.comment);
-    if (cleaned.len == 0 and !r.options.allow_empty_message) return error.EmptyMessage;
+    if (commit_hooks_mod.saysNothing(cleaned, .strip) and !r.options.allow_empty_message) return error.EmptyMessage;
     const made = try repo.writeCommit(io, .{
         .tree = tree,
         .parents = if (head.oid) |h| &.{h} else &.{},
@@ -962,6 +980,14 @@ fn commitStaged(r: *Replay) Error!Oid {
     try commit_hooks.postCommit(arena, io, author);
     try r.made.append(arena, made);
     return made;
+}
+
+/// A conflict left in the index by the name a stop gives it.
+fn unresolved(err: commit_hooks_mod.StagedError) Error {
+    return switch (err) {
+        error.UnmergedIndex => error.UnresolvedConflicts,
+        else => |e| e,
+    };
 }
 
 /// Continue the cherry-pick or revert that stopped, whoever stopped it:
@@ -1028,7 +1054,12 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     if (!(try repo.refStore().root().exists(repo.allocator(), io, action.headRef()))) {
         if (!try abortIsSafe(gpa, io, repo)) return error.NothingToSkip;
     }
-    try resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), .{ .who = options.who, .blocked = options.blocked });
+    try resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), .{
+        .who = options.who,
+        .blocked = options.blocked,
+        .filters = options.filters,
+        .programs = options.programs,
+    });
     if (!try state_file.exists(io, repo.gitDirectory(), seq_dir)) {
         const arena_instance: std.heap.ArenaAllocator = .init(gpa);
         return .{ .gpa = gpa, .arena = arena_instance.state };
@@ -1040,19 +1071,19 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
 /// working tree back to where it began -- unless something else has moved
 /// `HEAD` since the sequence last did, in which case `HEAD` is left where it
 /// is, as git leaves it. The state goes either way.
-pub fn abort(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature, blocked: ?*three_way.Blocked) Self.Error!void {
+pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: ResetOptions) Self.Error!void {
     try initConfig(repo);
     const text = (try state_file.read(gpa, io, repo.gitDirectory(), head_path)) orelse {
         if (!(try repo.refStore().root().exists(repo.allocator(), io, .cherry_pick_head)) and
             !(try repo.refStore().root().exists(repo.allocator(), io, .revert_head))) return error.NoSequencerInProgress;
-        return resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), .{ .who = who, .blocked = blocked });
+        return resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), options);
     };
     defer gpa.free(text);
     // `sequencer_rollback`: the first line, all of it one object name.
     const nl = std.mem.findScalar(u8, text, '\n') orelse if (text.len == 0) return error.MalformedState else text.len;
     const start_oid = Oid.parse(repo.objectFormat(), text[0..nl]) catch return error.MalformedState;
     if (start_oid.isZero()) return error.UnbornBranch;
-    if (try abortIsSafe(gpa, io, repo)) try resetMerge(gpa, io, repo, start_oid, .{ .who = who, .blocked = blocked });
+    if (try abortIsSafe(gpa, io, repo)) try resetMerge(gpa, io, repo, start_oid, options);
     try removeSequencerState(io, repo);
 }
 
@@ -1085,10 +1116,14 @@ fn abortIsSafe(gpa: Allocator, io: Io, repo: *Repository) Error!bool {
     return head.oid != null and head.oid.?.eql(expected);
 }
 
-/// Ref identity and diagnostics for a merge reset.
+/// Ref identity, diagnostics and filters for a merge reset and an abort.
 pub const ResetOptions = struct {
     who: object.Signature,
     blocked: ?*three_way.Blocked = null,
+    /// The filter drivers the files put back go through, and the permission
+    /// to run their programs: `reset.Options.filters`.
+    filters: ?*const filter.Drivers,
+    programs: ?program.Programs,
 };
 
 /// `git reset --merge <commit>`, `HEAD` when `target` is `null`: the index
@@ -1111,7 +1146,7 @@ pub fn resetMerge(
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked, .filters = options.filters, .programs = options.programs });
     try locked_index.commit(io);
     try repo.refStore().root().write(repo.allocator(), io, .orig_head, current);
     var buf: ["reset: moving to ".len + hash.max_hex_len]u8 = undefined;
@@ -1223,7 +1258,7 @@ test "a reset to a SHA-256 commit records its whole name in the reflog" {
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1700000000, .offset_minutes = 0 };
-    try resetMerge(gpa, io, &repo, try Oid.parse(.sha256, hex), .{ .who = who, .blocked = null });
+    try resetMerge(gpa, io, &repo, try Oid.parse(.sha256, hex), .{ .who = who, .filters = null, .programs = null });
     const subject = try fixture.line(io, &.{ "reflog", "-1", "--format=%gs" });
     defer gpa.free(subject);
     const expected = try gpa.print("reset: moving to {s}", .{hex});

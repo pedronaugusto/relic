@@ -28,7 +28,7 @@
 //!
 //! An LFS extension (`lfs.extension.<name>.clean`) is a program run around
 //! the content, and a pointer that names one is refused by name rather than
-//! smudged without it.
+//! smudged without it. Its object is moved to and from a server as any other.
 
 const ErrorNamespace = @This();
 const core = @import("relic_core");
@@ -416,7 +416,7 @@ pub const Store = struct {
     pub fn install(store: *const Store, io: Io, source: *Io.Reader, expected: ?*const Pointer) InstallError!Pointer {
         var tmp_dir_buf: [max_path]u8 = undefined;
         const tmp_dir = std.mem.print(&tmp_dir_buf, "{s}/tmp", .{store.root}) catch return error.NameTooLong;
-        try fs.makeDirs(io, store.base.get(), tmp_dir, store.shared);
+        try store.makeDirs(io, tmp_dir);
         var name_buf: [64]u8 = undefined;
         const name = fs.tempName(io, &name_buf, "relic-");
         var tmp_buf: [max_path]u8 = undefined;
@@ -442,14 +442,32 @@ pub const Store = struct {
             if (!std.mem.eql(u8, &want.oid, &pointer.oid) or want.size != pointer.size) return error.LfsObjectMismatch;
         }
 
+        installed = try store.place(io, tmp_path, &pointer);
+        return pointer;
+    }
+
+    /// Errors from `place`.
+    pub const PlaceError = OpenError || Io.Dir.CreateDirPathError || Io.Dir.RenameError;
+
+    /// Rename the file at `path`, a path from `base` whose bytes the caller
+    /// has found to be the object `pointer` names, to the object's own, with
+    /// the permissions the store gives its objects. Whether it was renamed:
+    /// an object already there at the right size is kept, and the file is
+    /// still the caller's.
+    pub fn place(store: *const Store, io: Io, path: []const u8, pointer: *const Pointer) PlaceError!bool {
+        if (try store.contains(io, pointer)) return false;
         var object_buf: [max_path]u8 = undefined;
         const object_path = try store.objectPath(&object_buf, &pointer.oid);
-        if (try store.contains(io, &pointer)) return pointer;
-        try fs.makeDirs(io, store.base.get(), std.Io.Dir.path.dirnamePosix(object_path).?, store.shared);
-        try fs.adjustShared(io, store.base.get(), tmp_path, store.shared);
-        try fs.rename(io, store.base.get(), tmp_path, object_path);
-        installed = true;
-        return pointer;
+        try store.makeDirs(io, std.Io.Dir.path.dirnamePosix(object_path).?);
+        try fs.adjustShared(io, store.base.get(), path, store.shared);
+        try fs.rename(io, store.base.get(), path, object_path);
+        return true;
+    }
+
+    /// Make `path`, a directory of the store as a path from `base`, and
+    /// those above it, with the permissions the store gives.
+    pub fn makeDirs(store: *const Store, io: Io, path: []const u8) Io.Dir.CreateDirPathError!void {
+        return fs.makeDirs(io, store.base.get(), path, store.shared);
     }
 };
 

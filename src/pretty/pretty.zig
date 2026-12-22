@@ -5,7 +5,8 @@
 //! Names, emails, dates in git's formats, object names whole and
 //! abbreviated, subject, body, the `%+`, `%-` and `% ` modifiers, `%n`,
 //! `%%` and `%xNN`, each as git's `pretty.c` writes it; an unknown
-//! placeholder is written as it stands, as git writes it. The mailmap's
+//! placeholder is written as it stands, as git writes it, less a modifier
+//! before it, which git takes whatever follows. The mailmap's
 //! names (`%aN`, `%aE`, `%aL`), decorations (`%d`, `%D`, `%(decorate)`),
 //! notes (`%N`) and signatures (`%G?` and the rest) come from what the
 //! `Context` holds, and `%(trailers)` with every option reads trailers as
@@ -38,6 +39,7 @@ const decimal = @import("../text.zig").decimal;
 const repo_mod = @import("../repo/repo.zig");
 const refs_mod = @import("../refs/refs.zig");
 const shallow = @import("../walk/shallow.zig");
+const walk_commit = @import("../walk/commit.zig");
 const signing = @import("../object/signing.zig");
 const trailer = @import("../object/trailer.zig");
 const ref_names = @import("../names.zig").ref;
@@ -953,7 +955,11 @@ fn one(st: *State, out: *std.ArrayList(u8), ph: []const u8) Error!usize {
             }
             return 1;
         },
-        'm' => return 0,
+        // git's `get_revision_mark` of a commit no walk has marked.
+        'm' => {
+            try out.append(a, '>');
+            return 1;
+        },
         'd', 'D' => {
             if (ctx.decorations) |d| {
                 var w: std.Io.Writer.Allocating = .fromArrayList(a, out);
@@ -1047,7 +1053,8 @@ pub fn formatCommit(a: Allocator, io: Io, inputs: CommitInputs, out: *std.ArrayL
     const raw = try a.dupe(u8, found.bytes);
     // the placeholders are expanded in UTF-8, the commit converted first
     const utf8 = try reencodeCommit(a, raw, "UTF-8");
-    const commit = try object.Commit.parse(a, db.objectFormat(), utf8.bytes);
+    var commit = try object.Commit.parse(a, db.objectFormat(), utf8.bytes);
+    commit.parents = walk_commit.parentsOf(db, oid, commit.parents);
     var st: State = .{ .a = a, .io = io, .db = db, .ctx = ctx, .p = .{ .oid = oid, .commit = commit, .raw = raw, .message = commit.message, .encoding = utf8.encoding }, .wrap_start = out.items.len };
     defer if (st.verdict) |*v| v.deinit();
     var at: usize = 0;
@@ -1076,7 +1083,9 @@ pub fn formatCommit(a: Allocator, io: Io, inputs: CommitInputs, out: *std.ArrayL
         }
         const orig_len = out.items.len;
         const consumed = try one(&st, out, ph);
-        if (consumed == 0) {
+        // A modifier is taken whatever follows it, as `format_commit_item`
+        // takes it, and what follows is then read anew.
+        if (consumed == 0 and magic == 0) {
             try out.append(a, '%');
             at = pct + 1;
             continue;

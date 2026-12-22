@@ -19,6 +19,7 @@ const config_mod = @import("../config/config.zig");
 const clone_mod = @import("clone.zig");
 const fetch_mod = @import("fetch.zig");
 const push_mod = @import("push.zig");
+const remote_helper = @import("remote_helper.zig");
 const transport = @import("transport.zig");
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
@@ -28,6 +29,7 @@ const testnet = @import("../testing/net.zig");
 const order = @import("../text.zig").order;
 
 const Repository = repo_mod.Repository;
+const Oid = @import("../hash/hash.zig").Oid;
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
@@ -509,6 +511,50 @@ test "a helper's push answers are read as git reads them: the states its reasons
         try std.testing.expectEqualStrings(their_private, our_private);
         try std.testing.expectEqualStrings(try Scripted.gitWarnings(arena, theirs.stderr), try Scripted.relicWarnings(arena, &warnings));
     }
+}
+
+test "a helper's refs are found by name, however many are fetched and pushed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    const main_oid = try s.scratch.line(io, &.{ "rev-parse", "refs/heads/main" });
+    defer gpa.free(main_oid);
+    const oid = try Oid.parse(.sha1, main_oid);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Half of them name another, as a remote's HEADs do.
+    const count = 200;
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "== capabilities\nfetch\npush\nrefspec refs/heads/*:refs/testscript/heads/*\n\n== list\n");
+    for (0..count) |i| try text.print(arena, "{s} refs/heads/b{d}\n@refs/heads/b{d} refs/remotes/o{d}/HEAD\n", .{ main_oid, i, count - 1 - i, i });
+    try text.appendSlice(arena, "\n== fetch\n\n== push\n");
+    for (0..count) |i| try text.print(arena, "ok refs/heads/b{d}\n", .{i});
+    try text.appendSlice(arena, "\n");
+    try s.script(io, text.items);
+
+    var repo = try Repository.open(gpa, io, s.scratch.dir, .{});
+    defer repo.deinit(io);
+    const h = try remote_helper.Helper.open(gpa, io, .{ .name = "testscript", .remote = "x", .address = "x" }, .{ .programs = s.helpers.programs() });
+    defer h.deinit(io);
+    var refs = try h.list(gpa, null, .{});
+    defer refs.deinit();
+    try expect.equal(@as(usize, 2 * count), refs.refs.len);
+    var wants: std.ArrayList(remote_helper.Want) = .empty;
+    var commands: std.ArrayList(remote_helper.PushCommand) = .empty;
+    for (refs.refs) |ref| {
+        try std.testing.expect(ref.oid.eql(oid));
+        try wants.append(arena, .{ .name = ref.name, .oid = ref.oid });
+        if (ref.symref_target == null) try commands.append(arena, .{ .src = null, .dst = ref.name, .old = oid, .new = oid });
+    }
+    try h.fetch(wants.items, .{ .repo = &repo });
+    var report = try h.push(gpa, commands.items, .{ .repo = &repo });
+    defer report.deinit();
+    try expect.equal(@as(usize, count), report.refs.len);
+    for (report.refs) |ref| try std.testing.expect(ref.ok());
+    // A few for each name, and none for the ones it is not.
+    try std.testing.expect(h.compared < 16 * count);
 }
 
 /// `git push --porcelain`'s lines as `<ref> <state>`: `ok`, `forced`, `up

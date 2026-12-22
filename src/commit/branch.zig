@@ -250,7 +250,7 @@ pub const Start = struct { oid: Oid, ref: ?[]const u8 };
 /// is when it is one a branch can track; `explicit`, as `--track`, it must
 /// be one. The ref is `a`'s.
 pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, start: []const u8, explicit: bool) Self.Error!Start {
-    _ = rev_parse.resolve(a, io, repo.revisionSource(), start) catch |err| switch (err) {
+    const named = rev_parse.resolve(a, io, repo.revisionSource(), start) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return if (explicit) error.UpstreamNotBranch else error.NotAValidObjectName,
@@ -265,7 +265,9 @@ pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, start: []const u8, 
             real_ref = null;
         }
     } else if (explicit) return error.UpstreamNotBranch;
-    const commit = rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{start})) catch |err| switch (err) {
+    // The object already found: after `:/` a suffix would be searched for.
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const commit = rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{named.hex(&hex)})) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.NotAValidBranchPoint,

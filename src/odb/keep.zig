@@ -125,6 +125,22 @@ pub const Token = struct {
     }
 };
 
+/// Whether a fetch or a push under way holds the pack `base` in `pack_dir`:
+/// a marker of tokens beside it. Until it lets go, that pack may be unpacked
+/// and taken away, so nothing else is to count on it for what it holds.
+pub fn underWay(gpa: Allocator, io: Io, pack_dir: Io.Dir, base: []const u8) (Allocator.Error || aegis.own.ReadFileError)!bool {
+    var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+    // A name past the longest a file can have names none.
+    const name = std.mem.print(&name_buf, "{s}.keep", .{base}) catch return false;
+    const marker = store_input.file(io, pack_dir, name, gpa, .keep_marker) catch |err| switch (err) {
+        // No marker of relic's is that long.
+        error.FileNotFound, error.StreamTooLong => return false,
+        else => |e| return e,
+    };
+    defer gpa.free(marker);
+    return std.mem.startsWith(u8, marker, Token.header);
+}
+
 test "keep tokens retain shared and foreign markers" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -134,11 +150,15 @@ test "keep tokens retain shared and foreign markers" {
     const name = "pack-1111111111111111111111111111111111111111.keep";
     var a = try Token.open(gpa, io, tmp.dir, oid);
     var b = try Token.open(gpa, io, tmp.dir, oid);
+    const base = name[0 .. name.len - ".keep".len];
     a.deinit(io);
     try tmp.dir.access(io, name, .{});
+    try std.testing.expect(try underWay(gpa, io, tmp.dir, base));
     b.deinit(io);
     try expect.failure(error.FileNotFound, tmp.dir.access(io, name, .{}));
+    try std.testing.expect(!try underWay(gpa, io, tmp.dir, base));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "external keep\n" });
+    try std.testing.expect(!try underWay(gpa, io, tmp.dir, base));
     var c = try Token.open(gpa, io, tmp.dir, oid);
     c.deinit(io);
     const bytes = try tmp.dir.readFileAlloc(io, name, gpa, .unlimited);

@@ -23,11 +23,12 @@ const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
 const hooks_mod = @import("../hooks.zig");
 const message = @import("../object/message.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const pretty = @import("../pretty/pretty.zig");
 const replay = @import("replay.zig");
 const worktree = @import("../checkout/checkout.zig");
 const rev_walk = @import("../walk/walk.zig");
-const rev_parse = @import("../repo/rev_parse.zig");
 const repo_mod = @import("../repo/repo.zig");
 
 const Oid = hash.Oid;
@@ -82,6 +83,11 @@ pub const Options = struct {
     dry_run: bool = false,
     /// The `reference-transaction` hook, or `null` for none.
     hooks: ?*hooks_mod.Runner = null,
+    /// The filter drivers the files `drop` changes go through, and the
+    /// permission to run their programs: `three_way.Options.filters`. A
+    /// required one that cannot run is refused before a ref moves.
+    filters: ?*const filter.Drivers = null,
+    programs: ?program.Programs = null,
     diagnostic: ?*repo_mod.Diagnostic = null,
 };
 
@@ -126,8 +132,8 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
     if (repo.workDirectory() == null) return error.BareRepository;
-    const original = try commitOf(a, io, repo, inputs.commit);
-    const head = try commitOf(a, io, repo, "HEAD");
+    const original = try replay.commitNamed(a, io, repo, inputs.commit);
+    const head = try replay.commitNamed(a, io, repo, "HEAD");
     const head_tree = try repo.commitTree(io, head);
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -172,7 +178,7 @@ pub fn reword(gpa: Allocator, io: Io, repo: *Repository, inputs: RewordInputs, o
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try commitOf(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
     const range = try h.descendants(original);
     const rewritten = try h.commit(original, .{
@@ -200,7 +206,7 @@ pub fn split(gpa: Allocator, io: Io, repo: *Repository, inputs: SplitInputs, opt
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try commitOf(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
     const range = try h.descendants(original);
     const parents = try parentsOf(a, io, repo, original);
@@ -234,7 +240,7 @@ pub fn drop(gpa: Allocator, io: Io, repo: *Repository, inputs: DropInputs, optio
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try commitOf(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit);
     const parents = try parentsOf(a, io, repo, original);
     if (parents.len == 0) return error.CannotDropRoot;
     if (parents.len > 1) return error.MergeCommit;
@@ -252,14 +258,11 @@ pub fn drop(gpa: Allocator, io: Io, repo: *Repository, inputs: DropInputs, optio
     });
 }
 
-/// The commit `name` peels to.
-fn commitOf(a: Allocator, io: Io, repo: *Repository, name: []const u8) Self.Error!Oid {
-    return rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{name}));
-}
-
+/// The parents `oid` has here, `a`'s: none at a shallow repository's
+/// boundary, as git's parsed commit has.
 fn parentsOf(a: Allocator, io: Io, repo: *Repository, oid: Oid) Self.Error![]const Oid {
     const info = try repo.commitInfo(io, oid, a);
-    return info.parents;
+    return rev_walk.parentsOf(repo.objectDatabase(), oid, info.parents);
 }
 
 /// git's `setup_revwalk`: what is replayed onto the rewrite.
@@ -300,7 +303,7 @@ const History = struct {
         var include: std.ArrayList([]const u8) = .empty;
         switch (h.options.update_refs) {
             .head => {
-                const head = try commitOf(h.a, h.io, h.repo, "HEAD");
+                const head = try replay.commitNamed(h.a, h.io, h.repo, "HEAD");
                 if (!try rev_walk.isAncestor(h.gpa, h.io, h.repo.objectDatabase(), .{ .ancestor = original, .descendant = head }, .{})) return error.NotAncestorOfHead;
             },
             .branches => {
@@ -313,7 +316,7 @@ const History = struct {
         var walk: rev_walk.Walk = .init(h.gpa, h.repo.objectDatabase());
         defer walk.deinit();
         walk.ancestry_path = &.{original};
-        for (include.items) |rev| try walk.push(try commitOf(h.a, h.io, h.repo, rev));
+        for (include.items) |rev| try walk.push(try replay.commitNamed(h.a, h.io, h.repo, rev));
         try walk.hide(original);
         while (try walk.next(h.io)) |walked| {
             if (walked.parents.len > 1) return error.MergeCommit;
@@ -423,7 +426,11 @@ const History = struct {
     fn moveWorktree(h: *History, move: Move, check: bool) Error!void {
         var locked = try h.repo.lockIndex(h.io);
         defer locked.deinit(h.io);
-        var moved = try three_way.fastForward(h.gpa, h.io, h.repo, .{ .index = &locked.index, .old = move.old, .new = move.new }, .{ .dry_run = check });
+        var moved = try three_way.fastForward(h.gpa, h.io, h.repo, .{ .index = &locked.index, .old = move.old, .new = move.new }, .{
+            .filters = h.options.filters,
+            .programs = h.options.programs,
+            .dry_run = check,
+        });
         defer moved.deinit();
         if (!check) try locked.commit(h.io);
     }

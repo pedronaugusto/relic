@@ -4,7 +4,8 @@
 //! per process, so git-lfs and relic can be handed the same agent and what
 //! each said to it compared.
 //!
-//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init]`
+//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init | --pieces=<n>]`:
+//! `--pieces` says a download's progress in that many lines, a byte each.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 3) return error.MissingArguments;
     const objects = args[1];
+    const pieces: u32 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--pieces=")) try std.fmt.parseInt(u32, args[3]["--pieces=".len..], 10) else 0;
     const refuse_init = args.len > 3 and std.mem.eql(u8, args[3], "refuse-init");
 
     var raw: [12]u8 = undefined;
@@ -58,7 +60,9 @@ pub fn main(init: std.process.Init) !void {
             const from = try arena.print("{s}/{s}", .{ objects, msg.oid });
             const tmp = try arena.print("{s}/tmp-{s}-{x}", .{ objects, msg.oid, &raw });
             if (Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), tmp, io, .{})) |_| {
-                try w.print("{{\"event\":\"progress\",\"oid\":\"{s}\",\"bytesSoFar\":{d},\"bytesSinceLast\":{d}}}\n", .{ msg.oid, msg.size, msg.size });
+                for (0..pieces) |i| try w.print("{{\"event\":\"progress\",\"oid\":\"{s}\",\"bytesSoFar\":{d},\"bytesSinceLast\":1}}\n", .{ msg.oid, i + 1 });
+                if (pieces == 0)
+                    try w.print("{{\"event\":\"progress\",\"oid\":\"{s}\",\"bytesSoFar\":{d},\"bytesSinceLast\":{d}}}\n", .{ msg.oid, msg.size, msg.size });
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"path\":", .{msg.oid});
                 try std.json.Stringify.value(tmp, .{}, w);
                 try w.writeAll("}\n");

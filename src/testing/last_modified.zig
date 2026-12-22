@@ -155,6 +155,35 @@ test "last_modified walks by generation, and places every path where the clock a
     try compareAll(gpa, io, &repo);
 }
 
+test "last_modified's result holds its paths, however many commits were walked for them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var held: [2]usize = undefined;
+    for ([_]usize{ 20, 400 }, &held) |commits, *bytes| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(gpa);
+        // `old` is the first commit's; every other changes `new`.
+        for (1..commits + 1) |mark| {
+            try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter C <c@example.com> {d} +0000\ndata 0\n", .{ mark, 1_700_000_000 + mark * 60 });
+            if (mark > 1) try stream.print(gpa, "from :{d}\n", .{mark - 1});
+            const text = try gpa.print("{d}\n", .{mark});
+            defer gpa.free(text);
+            try stream.print(gpa, "M 100644 inline {s}\ndata {d}\n{s}\n", .{ if (mark == 1) "old" else "new", text.len, text });
+        }
+        try stream.appendSlice(gpa, "done\n");
+        gpa.free(try testremote.gitInput(gpa, io, repo.dir, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+        var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer opened.deinit(io);
+        var result = try last_modified.lastModified(gpa, io, &opened, .{}, .{});
+        defer result.deinit();
+        try expect.equal(@as(usize, 2), result.entries.len);
+        bytes.* = result.arena.promote(gpa).queryCapacity();
+    }
+    try expect.equal(held[0], held[1]);
+}
+
 test "last_modified refuses a wildcard pathspec with a depth, as git does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

@@ -271,7 +271,7 @@ pub fn refresh(gpa: Allocator, io: Io, wt: Io.Dir, index: *Index, source: Source
     if (answer) |a| {
         token = a.token;
         if (a.paths) |paths| {
-            for (paths) |path| invalidate(index, path);
+            try invalidateNamed(arena, index, paths);
             // git's `fsmonitor_force_update_threshold`.
             if (paths.len > 100) index.fsmonitor_changed = true;
         } else invalidateAll(index);
@@ -505,11 +505,47 @@ fn splitPaths(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const []co
     return out.items;
 }
 
-/// `fsmonitor_refresh_callback`: a path the monitor names is no longer
-/// vouched for, and neither is anything under it -- a directory may come
-/// with its `/` or without.
-fn invalidate(index: *Index, path: []const u8) void {
-    const dir = if (std.mem.endsWith(u8, path, "/")) path[0 .. path.len - 1] else path;
+/// `fsmonitor_refresh_callback` over an answer's paths: a path the monitor
+/// names is no longer vouched for, and neither is anything under it. One
+/// that names no entry is asked for again without case, as a monitor spells
+/// a name the way the disk does and the index may not. git asks again only
+/// under `core.ignoreCase`; here an entry taken out for nothing costs one
+/// look at its file, whatever the setting.
+fn invalidateNamed(arena: Allocator, index: *Index, paths: []const []const u8) Allocator.Error!void {
+    var unmatched: std.StringHashMapUnmanaged(void) = .empty;
+    // The bytes the unmatched names begin with: most entries begin with
+    // none of them.
+    var begins: [256]bool = @splat(false);
+    for (paths) |path| {
+        if (invalidate(index, path)) continue;
+        const name = try std.ascii.allocLowerString(arena, withoutSlash(path));
+        if (name.len == 0) continue;
+        try unmatched.put(arena, name, {});
+        begins[name[0]] = true;
+    }
+    if (unmatched.count() == 0) return;
+    var buffer: std.ArrayList(u8) = .empty;
+    for (index.entries.items) |*entry| {
+        if (!entry.fsmonitor_valid or !begins[std.ascii.toLower(entry.path[0])]) continue;
+        try buffer.resize(arena, entry.path.len);
+        // The entry's own name, then each directory above it.
+        var name: []const u8 = std.ascii.lowerString(buffer.items, entry.path);
+        while (!unmatched.contains(name)) {
+            name = name[0 .. std.mem.findScalarLast(u8, name, '/') orelse break];
+        } else entry.fsmonitor_valid = false;
+    }
+}
+
+/// A directory may be named with its `/` or without.
+fn withoutSlash(path: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, path, "/")) path[0 .. path.len - 1] else path;
+}
+
+/// Take the entry at `path` and those under it out of what is vouched for,
+/// and say whether there was any.
+fn invalidate(index: *Index, path: []const u8) bool {
+    const dir = withoutSlash(path);
+    var matched = false;
     const items = index.entries.items;
     // The entries for `dir` and those under `dir/` are together in order.
     var at = lowerBound(items, dir);
@@ -519,8 +555,10 @@ fn invalidate(index: *Index, path: []const u8) void {
         const rest = name[dir.len..];
         if (rest.len == 0 or rest[0] == '/') {
             items[at].fsmonitor_valid = false;
+            matched = true;
         } else if (rest[0] > '/') break;
     }
+    return matched;
 }
 
 fn invalidateAll(index: *Index) void {
@@ -561,8 +599,9 @@ test "an answer's paths and a directory's entries are taken out of what is vouch
         .{ .path = "d/y/z", .oid = z, .mode = .file, .fsmonitor_valid = true },
         .{ .path = "e", .oid = z, .mode = .file, .fsmonitor_valid = true },
     });
-    invalidate(&index, "d");
-    invalidate(&index, "a");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try invalidateNamed(arena.allocator(), &index, &.{ "d", "a", "D.TX", "none/x" });
     // In index order: a, d.txt, d/x, d/y/z, e.
     var got: [5]bool = undefined;
     for (index.entries.items, &got) |e, *g| g.* = e.fsmonitor_valid;

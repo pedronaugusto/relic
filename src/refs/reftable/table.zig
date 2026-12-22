@@ -353,6 +353,7 @@ pub const Table = struct {
                     next.deinit(gpa);
                     break;
                 }
+                errdefer next.deinit(gpa);
                 const first = try next.firstKey(gpa);
                 defer gpa.free(first);
                 if (std.mem.order(u8, first, key) == .gt) {
@@ -432,7 +433,6 @@ pub const Table = struct {
             .data = undefined,
             .owned = null,
             .restart_off = 0,
-            .restart_count = 0,
             .restarts = .empty,
             .full_size = 0,
         };
@@ -527,7 +527,6 @@ pub const Block = struct {
     owned: ?[]u8,
     /// Where the records end and the restart table begins.
     restart_off: usize,
-    restart_count: u16,
     /// The restart table: where each restart point's record starts.
     restarts: codec.Rows,
     /// How far the next block starts from this one.
@@ -637,7 +636,7 @@ pub const Iterator = struct {
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(it.gpa);
         var lo: usize = 0;
-        var hi: usize = block.restart_count;
+        var hi: usize = block.restarts.count();
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             scratch.clearRetainingCapacity();
@@ -1479,6 +1478,93 @@ test "a table read from its file a block at a time reads what its bytes read" {
     var log_it = try on_disk.iterate(gpa, .log);
     defer log_it.deinit();
     try std.testing.expectEqualStrings("m\n", (try log_it.nextLog()).?.value.update.message);
+}
+
+test "a seek that a damaged block or an allocation stops keeps nothing" {
+    const gpa = std.testing.allocator;
+    var refs: [20]RefRecord = undefined;
+    var names: [20][32]u8 = undefined;
+    for (&refs, 0..) |*r, i| r.* = .{
+        .name = try std.mem.print(&names[i], "refs/heads/b{d:0>3}", .{i}),
+        .update_index = 1,
+        .value = .{ .direct = oidOf(@intCast(i)) },
+    };
+    const bytes = try write(gpa, .sha1, .{ .updates = .one(1), .refs = &refs, .logs = &.{} }, .{ .block_size = 256 });
+    defer gpa.free(bytes);
+    const table = try Table.parse(bytes, .sha1);
+    // Too few blocks for an index: the seek asks each block's first key.
+    try expect.equal(@as(u64, 0), table.ref_index_offset);
+    const Seek = struct {
+        fn run(allocator: Allocator, t: *const Table, name: []const u8) !void {
+            var it = try t.seek(allocator, .ref, name);
+            defer it.deinit();
+            try std.testing.expectEqualStrings(name, (try it.nextRef()).?.name);
+        }
+    };
+    {
+        var no_resize = shakedown.alloc.NoResize.init(gpa);
+        try std.testing.checkAllAllocationFailures(no_resize.allocator(), Seek.run, .{ &table, refs[refs.len - 1].name });
+    }
+    const second = blk: {
+        var first = (try table.loadBlock(gpa, 0)).?;
+        defer first.deinit(gpa);
+        break :blk try first.next(0);
+    };
+    // A first key that shares bytes with one before it.
+    bytes[@intCast(second + 4)] = 0x7f;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.ref", .data = bytes });
+    const file = try tmp.dir.openFile(io, "t.ref", .{});
+    defer file.close(io);
+    for ([_]Table{ table, try Table.open(io, file, .sha1) }) |damaged| {
+        try expect.failure(error.CorruptRecord, damaged.seek(gpa, .ref, refs[refs.len - 1].name));
+    }
+}
+
+test "a seek in a block reads the records after one restart point alone, and finds what is there or comes next" {
+    const gpa = std.testing.allocator;
+    var refs: [1000]RefRecord = undefined;
+    var names: [1000][32]u8 = undefined;
+    for (&refs, 0..) |*r, i| r.* = .{
+        .name = try std.mem.print(&names[i], "refs/heads/b{d:0>4}", .{i}),
+        .update_index = 1,
+        .value = .{ .direct = oidOf(@truncate(i)) },
+    };
+    const bytes = try write(gpa, .sha1, .{ .updates = .one(1), .refs = &refs, .logs = &.{} }, .{ .block_size = 1 << 16 });
+    defer gpa.free(bytes);
+    const table = try Table.parse(bytes, .sha1);
+    for (refs, 0..) |ref, i| {
+        var at = try table.seek(gpa, .ref, ref.name);
+        defer at.deinit();
+        try std.testing.expectEqualStrings(ref.name, (try at.nextRef()).?.name);
+        var buf: [40]u8 = undefined;
+        var past = try table.seek(gpa, .ref, try std.mem.print(&buf, "{s}+", .{ref.name}));
+        defer past.deinit();
+        const next = try past.nextRef();
+        if (i + 1 < refs.len) try std.testing.expectEqualStrings(refs[i + 1].name, next.?.name) else try std.testing.expect(next == null);
+    }
+
+    // Every record that follows a restart point, but for the last point's,
+    // made one no reader takes: only a walk past it would say so.
+    var block = (try table.loadBlock(gpa, 0)).?;
+    defer block.deinit(gpa);
+    const points = block.restarts.count();
+    try std.testing.expect(points > 32);
+    for (0..points - 1) |i| {
+        var r = block.records();
+        r.seek = try block.restart(i);
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(gpa);
+        const extra = try takeKey(gpa, &r, &key);
+        try skipValue(&table, block.typ, &r, extra, key.items);
+        bytes[r.seek] = 0x7f;
+    }
+    const last = refs[refs.len - 1].name;
+    var it = try table.seek(gpa, .ref, last);
+    defer it.deinit();
+    try std.testing.expectEqualStrings(last, (try it.nextRef()).?.name);
 }
 
 test "an empty table is a header and a footer" {

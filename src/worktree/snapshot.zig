@@ -181,12 +181,15 @@ pub const Store = struct {
 
     /// Write every tree the index describes into one pack, rather than only
     /// the ones its cache tree says changed: the rest would otherwise be
-    /// borrowed from the source and copied in one loose object at a time.
+    /// borrowed from the source, and read from it to be copied in.
     fn writeEveryTree(store: *Store, io: Io, staged: *index.Index) ErrorNamespace.Error!hash.Oid {
         (try staged.cacheTree()).invalidateAll();
         const filling = try store.db.beginPack(io, .{ .delta = .none });
-        errdefer store.db.abortPack(io, filling);
-        const tree = try worktree.writeTreeInto(store.gpa, io, staged, &store.db, filling);
+        const tree = worktree.writeTreeInto(store.gpa, io, staged, &store.db, filling) catch |err| {
+            store.db.abortPack(io, filling);
+            return err;
+        };
+        // Closing it releases it whether it succeeds or not.
         _ = try store.db.finishPack(io, filling);
         return tree;
     }
@@ -196,56 +199,26 @@ pub const Store = struct {
     /// between the store and source; the source is borrowed for this call.
     /// Migrate retained IDs while their old objects still exist. Gitlinks
     /// and LFS payloads keep their separate owners, as with capture.
+    /// Past git's unpack limit what is copied goes into one pack, and a blob
+    /// past the source's `core.bigFileThreshold` is copied as it is read,
+    /// never held. A failed adoption leaves no pack; the objects it copied
+    /// loose are harmless and reusable by the next.
     pub fn adoptTree(store: *Store, io: Io, source: *odb.Odb, tree: hash.Oid) Self.Error!Snapshot {
         if (source.objectFormat() != store.db.objectFormat() or tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
         return store.recordTree(io, tree, source);
     }
 
     fn recordTree(store: *Store, io: Io, tree: hash.Oid, source: ?*odb.Odb) ErrorNamespace.Error!Snapshot {
-        try store.ownTree(io, tree, source, 0);
+        var adoption: Adoption = .{ .store = store, .io = io, .source = source };
+        defer adoption.deinit();
+        try adoption.takeTree(tree, 0);
+        try adoption.finish();
         try store.db.syncBatch(io);
         if (store.durability == .durable) {
             try store.db.makeDurable(io, &.{tree});
             try fs.syncDirectory(io, store.dir.borrow().*, ".");
         }
         return .{ .tree = tree };
-    }
-
-    // A tree being present is not a certificate for its descendants: writeTree
-    // can have just written it while its unchanged children remain borrowed.
-    // Only a completed walk may put a tree in the shortcut cache.
-    fn ownTree(store: *Store, io: Io, oid: hash.Oid, source_db: ?*odb.Odb, depth: u32) ErrorNamespace.Error!void {
-        if (store.complete.contains(oid)) return;
-        if (depth > object.max_tree_depth) return error.TreeDepthExceeded;
-        try store.ownObject(io, oid, source_db, .tree);
-        const found = try store.db.read(io, oid);
-        defer store.db.allocator().free(found.bytes);
-        if (found.type != .tree) return error.UnexpectedObjectType;
-        var tree = object.Tree.parse(store.db.objectFormat(), found.bytes);
-        var entries = tree.iterate();
-        while (try entries.next()) |entry| switch (entry.mode) {
-            .tree => try store.ownTree(io, entry.oid, source_db, depth + 1),
-            .gitlink => {},
-            .file, .exec, .symlink => try store.ownObject(io, entry.oid, source_db, .blob),
-        };
-        // A cache must not turn the caller's retained history into an
-        // unbounded amount of live memory. Missing entries only cost a walk.
-        if (store.complete.count() < 4096) try store.complete.put(store.gpa, oid, {});
-    }
-
-    // The source is a reader for this capture alone. Attaching it to db
-    // would let a live restore prefer a source pack over our own loose copy.
-    fn ownObject(store: *Store, io: Io, oid: hash.Oid, source_db: ?*odb.Odb, expected: object.Type) ErrorNamespace.Error!void {
-        if (try store.db.existsOwn(io, oid)) {
-            if ((try store.db.readHeader(io, oid)).type != expected) return error.UnexpectedObjectType;
-            return;
-        }
-        const source = source_db orelse return error.ObjectNotFound;
-        const found = try source.read(io, oid);
-        defer source.allocator().free(found.bytes);
-        if (found.type != expected) return error.UnexpectedObjectType;
-        const written = try store.db.write(io, found.type, found.bytes);
-        if (!written.eql(oid)) return error.ObjectNameMismatch;
     }
 
     /// Materialize a snapshot using checkout's path checks and overwrite
@@ -271,5 +244,116 @@ pub const Store = struct {
         if (before) |s| if (s.tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
         if (after) |s| if (s.tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
         return diff_mod.tree(store.gpa, io, &store.db, .{ .old = if (before) |s| s.tree else null, .new = if (after) |s| s.tree else null }, options);
+    }
+};
+
+/// One tree's closure being taken into a store. The source is a reader for
+/// this alone. Attaching it to the store's database would let a live restore
+/// prefer a source pack over the store's own loose copy.
+const Adoption = struct {
+    store: *Store,
+    io: Io,
+    source: ?*odb.Odb,
+    /// Objects copied as loose files. At `NewBlobs.unpack_limit` the rest go
+    /// into `filling`.
+    loose: usize = 0,
+    filling: ?odb.Odb.OpenPack = null,
+    /// What `filling` holds, which the store cannot read before `finish`.
+    held: std.AutoHashMapUnmanaged(hash.Oid, object.Type) = .empty,
+
+    /// Without `finish`, the pack is given up, and what the store counted
+    /// complete by it.
+    fn deinit(a: *Adoption) void {
+        if (a.filling) |open| {
+            a.store.db.abortPack(a.io, open);
+            a.store.complete.clearRetainingCapacity();
+        }
+        a.held.deinit(a.store.gpa);
+    }
+
+    fn finish(a: *Adoption) Error!void {
+        const open = a.filling orelse return;
+        errdefer a.store.complete.clearRetainingCapacity();
+        // Closing it releases it whether it succeeds or not.
+        a.filling = null;
+        _ = try a.store.db.finishPack(a.io, open);
+    }
+
+    // A tree being present is not a certificate for its descendants: writeTree
+    // can have just written it while its unchanged children remain borrowed.
+    // Only a completed walk may put a tree in the shortcut cache.
+    fn takeTree(a: *Adoption, oid: hash.Oid, depth: u32) Error!void {
+        const store = a.store;
+        if (store.complete.contains(oid)) return;
+        if (depth > object.max_tree_depth) return error.TreeDepthExceeded;
+        // One in the pack was walked when it was put there.
+        if (try a.holds(oid, .tree)) return;
+        const present = try store.db.existsOwn(a.io, oid);
+        const from: *odb.Odb = if (present) &store.db else a.source orelse return error.ObjectNotFound;
+        const found = try from.read(a.io, oid);
+        defer from.allocator().free(found.bytes);
+        if (found.type != .tree) return error.UnexpectedObjectType;
+        if (!present) try a.put(oid, .tree, found.bytes);
+        var entries = object.Tree.parse(store.db.objectFormat(), found.bytes).iterate();
+        while (try entries.next()) |entry| switch (entry.mode) {
+            .tree => try a.takeTree(entry.oid, depth + 1),
+            .gitlink => {},
+            .file, .exec, .symlink => try a.takeBlob(entry.oid),
+        };
+        // A cache must not turn the caller's retained history into an
+        // unbounded amount of live memory. Missing entries only cost a walk.
+        if (store.complete.count() < 4096) try store.complete.put(store.gpa, oid, {});
+    }
+
+    fn takeBlob(a: *Adoption, oid: hash.Oid) Error!void {
+        const db = &a.store.db;
+        if (try a.holds(oid, .blob)) return;
+        if (try db.existsOwn(a.io, oid)) {
+            if ((try db.readHeader(a.io, oid)).type != .blob) return error.UnexpectedObjectType;
+            return;
+        }
+        const source = a.source orelse return error.ObjectNotFound;
+        switch (try source.readOrStream(a.io, oid, source.packOptions().big_file_bytes.raw())) {
+            .whole => |found| {
+                defer source.allocator().free(found.bytes);
+                if (found.type != .blob) return error.UnexpectedObjectType;
+                try a.put(oid, .blob, found.bytes);
+            },
+            .stream => |from| {
+                defer from.close(a.io);
+                if (from.type != .blob) return error.UnexpectedObjectType;
+                const open = try a.pack();
+                _ = db.writeIntoFrom(a.io, open, from.reader(), .{ .type = .blob, .size = from.size, .expect = oid }) catch |err| return switch (err) {
+                    error.ReadFailed => from.err() orelse error.ReadFailed,
+                    else => |e| e,
+                };
+                try a.held.put(a.store.gpa, oid, .blob);
+            },
+        }
+    }
+
+    /// Whether the pack holds `oid`, which is then to be an `expected`.
+    fn holds(a: *const Adoption, oid: hash.Oid, expected: object.Type) error{UnexpectedObjectType}!bool {
+        const held = a.held.get(oid) orelse return false;
+        return if (held == expected) true else error.UnexpectedObjectType;
+    }
+
+    fn put(a: *Adoption, oid: hash.Oid, t: object.Type, bytes: []const u8) Error!void {
+        const db = &a.store.db;
+        if (a.filling == null and a.loose < worktree.NewBlobs.unpack_limit) {
+            if (!(try db.write(a.io, t, bytes)).eql(oid)) return error.ObjectNameMismatch;
+            a.loose += 1;
+            return;
+        }
+        const open = try a.pack();
+        if (!(try db.writeInto(a.io, open, t, bytes)).eql(oid)) return error.ObjectNameMismatch;
+        try a.held.put(a.store.gpa, oid, t);
+    }
+
+    fn pack(a: *Adoption) Error!odb.Odb.OpenPack {
+        if (a.filling) |open| return open;
+        const open = try a.store.db.beginPack(a.io, .{ .delta = .none });
+        a.filling = open;
+        return open;
     }
 };

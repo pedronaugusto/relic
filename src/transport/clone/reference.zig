@@ -160,14 +160,12 @@ pub fn borrow(arena: Allocator, io: Io, repo: *Repository, references: []const R
 }
 
 /// git's `dissociate_from_references`: what the lenders hold copied in --
-/// `repack -a -d` -- and the alternates file removed.
+/// `repack -a -d` -- and the alternates file removed. `repo` reads and
+/// writes its own objects alone from then on.
 pub fn dissociate(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     if (!repo.objectDatabase().hasAlternates()) return;
     _ = try repack_mod.repack(gpa, io, repo, .{ .mode = .all, .delete = true });
-    repo.gitDirectory().deleteFile(io, "objects/info/alternates") catch |e| switch (e) {
-        error.FileNotFound => {},
-        else => |other| return other,
-    };
+    try repo.objectDatabase().removeAlternates(io);
 }
 
 /// What `submodule.alternateErrorStrategy` does with a lender that cannot

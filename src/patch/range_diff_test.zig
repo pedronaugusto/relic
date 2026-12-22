@@ -10,6 +10,7 @@ const range_diff = @import("range_diff.zig");
 const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
+const repeat = @import("shakedown").corpus.repeat;
 
 const Repository = repo_mod.Repository;
 const Oid = hash.Oid;
@@ -192,6 +193,27 @@ test "patches alike are paired as git's hash map pairs them, and a large series 
     try compare(gpa, io, &git, &.{ "-s", "base", "long", "long2" }, try range(gpa, io, &git, "base", "long"), try range(gpa, io, &git, "base", "long2"), .{ .patch = false });
 }
 
+test "the commit a shallow repository ends at is paired by its whole tree, as git range-diff shows a root commit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |name| {
+        try git.writeFile(io, name, name);
+        try commitAll(io, &git, name);
+    }
+    try git.exec(io, &.{ "branch", "series" });
+    try git.exec(io, &.{ "checkout", "-q", "--orphan", "other" });
+    try commitAll(io, &git, "another history");
+    const boundary = try git.run(io, &.{ "rev-parse", "series~1" });
+    defer gpa.free(boundary);
+    try git.writeFile(io, ".git/shallow", boundary);
+    const whole = try range(gpa, io, &git, "other", "series");
+    const last = try range(gpa, io, &git, "series~1", "series");
+    try compare(gpa, io, &git, &.{ "other..series", "series~1..series" }, whole, last, .{});
+    try compare(gpa, io, &git, &.{ "--creation-factor=200", "other..series", "series..other" }, whole, try range(gpa, io, &git, "series", "other"), .{ .creation_factor = 200 });
+}
+
 /// Two random series from one base: each commit of the old one writes a
 /// file of its own, and the new one keeps it, changes a line of it or of
 /// its message, drops it, or moves it, with commits of its own between.
@@ -265,6 +287,39 @@ test "random series are paired as git pairs them" {
         try compare(gpa, io, &git, &.{ "base", "old", "new" }, old, new, .{});
         try compare(gpa, io, &git, &.{ "--creation-factor=100", "-s", "base", "old", "new" }, old, new, .{ .creation_factor = 100, .patch = false });
     }
+}
+
+test "a creation factor of any size pairs patches that share nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var series: Series = .{ .gpa = gpa };
+    defer series.deinit();
+    try series.commit("base", null, "a", "a\n", "base");
+    try series.commit("old", "refs/heads/base", "a", repeat("one\n", 60), "old");
+    try series.commit("new", "refs/heads/base", "a", repeat("two\n", 60), "new");
+    try series.import(io, &git);
+    const old = try range(gpa, io, &git, "base", "old");
+    const new = try range(gpa, io, &git, "base", "new");
+    // git's `int` holds this one, and pairs them.
+    try compare(gpa, io, &git, &.{ "--creation-factor=99999", "base..old", "base..new" }, old, new, .{ .creation_factor = 99999 });
+
+    const most = try written(gpa, io, &git, old, new, .{ .creation_factor = 99999 });
+    defer gpa.free(most);
+    const any = try written(gpa, io, &git, old, new, .{ .creation_factor = std.math.maxInt(u32) });
+    defer gpa.free(any);
+    try std.testing.expectEqualStrings(most, any);
+}
+
+/// What `write` writes; the caller's.
+fn written(gpa: Allocator, io: Io, git: *testgit.Repo, old: range_diff.Range, new: range_diff.Range, options: range_diff.Options) ![]u8 {
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try range_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .old = old, .new = new }, options);
+    return out.toOwnedSlice();
 }
 
 test "a cost matrix past the limit is refused, as git refuses it" {

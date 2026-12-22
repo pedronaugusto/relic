@@ -122,6 +122,9 @@ const Line = struct {
     /// quotes removed and escapes applied, borrowed from the text when it
     /// has neither or from the file's `names`.
     value: []const u8 = "",
+    /// For a `.variable` line whose include was read: the file it brought
+    /// in, whose values stand straight after this line's.
+    includes: ?FileId = null,
 
     const Kind = enum { section, variable, other };
 
@@ -192,6 +195,9 @@ pub const SourceFile = struct {
     lines: std.ArrayList(Line),
     /// Whether this file is one `set` may write to.
     writable: bool,
+    /// Whether a line of another file brought this one in: its values
+    /// stand where that line does, and go with it.
+    included: bool = false,
     /// Whether an `includeIf`, directly or through further includes,
     /// brought this file in.
     conditional: bool = false,
@@ -325,6 +331,10 @@ pub const Context = struct {
     /// for `gitdir:` and `gitdir/i:`. A linked worktree's is its own
     /// administrative directory.
     git_dir: ?[]const u8 = null,
+    /// The absolute path the `.git` directory was reached by, `/`-separated
+    /// and its symbolic links as they are, which git matches a `gitdir:`
+    /// condition against when `git_dir` does not match it.
+    git_dir_given: ?[]const u8 = null,
     /// The work tree's absolute path, `/`-separated and with every symbolic
     /// link resolved, for `worktree:` and `worktree/i:`; `null` in a bare
     /// repository, where neither holds.
@@ -357,6 +367,10 @@ pub const Config = struct {
     context: Context = .{},
     /// The bytes `context` points into, when `open` or `openFile` copied it.
     context_storage: []u8 = &.{},
+    /// `context.home` with every symbolic link resolved, which is what git
+    /// matches a condition's `~/` with; `null` when it cannot be, or when
+    /// nothing was opened, and the home as given stands. Owned.
+    real_home: ?[]u8 = null,
     /// What `open` was asked to read, kept so the same files can be read
     /// again. The paths and the command-line values are owned; the
     /// directories are the caller's, and stay open while the configuration
@@ -415,6 +429,7 @@ pub const Config = struct {
         var config: Config = .{ .gpa = gpa };
         errdefer config.deinit();
         try config.keepContext(context);
+        try config.resolveHome(io);
         try config.keepSources(sources);
         try config.readPlan(io, .{ .sources = sources });
         return config;
@@ -430,21 +445,16 @@ pub const Config = struct {
         }
         switch (plan) {
             .sources => |sources| {
-                if (sources.system) |p| try config.addFile(io, p, .system, false, 0, false);
-                if (sources.xdg) |p| try config.addFile(io, p, .global, false, 0, false);
-                if (sources.global) |p| try config.addFile(io, p, .global, false, 0, false);
-                if (sources.local) |p| try config.addFile(io, p, .local, true, 0, false);
-                if (sources.worktree) |p| try config.addFile(io, p, .worktree, true, 0, false);
+                if (sources.system) |p| _ = try config.addFile(io, p, .{ .level = .system });
+                if (sources.xdg) |p| _ = try config.addFile(io, p, .{ .level = .global });
+                if (sources.global) |p| _ = try config.addFile(io, p, .{ .level = .global });
+                if (sources.local) |p| _ = try config.addFile(io, p, .{ .level = .local, .writable = true });
+                if (sources.worktree) |p| _ = try config.addFile(io, p, .{ .level = .worktree, .writable = true });
                 if (sources.command.len != 0 or sources.pairs.len != 0) {
-                    const first_entry = config.entries.items.len;
-                    try config.addCommandValues(sources.command, sources.pairs);
-                    // `-c include.path=` is followed as git follows it:
-                    // only to an absolute path or one under `~/`, there
-                    // being no file for a relative one to be relative to.
-                    try config.followIncludes(io, Io.Dir.cwd(), .command, first_entry, 0);
+                    try config.addCommandValues(io, sources.command, sources.pairs);
                 }
             },
-            .file => |f| try config.addFile(io, f.path, f.level, true, 0, false),
+            .file => |f| _ = try config.addFile(io, f.path, .{ .level = f.level, .writable = true }),
         }
     }
 
@@ -461,6 +471,7 @@ pub const Config = struct {
         var config: Config = .{ .gpa = gpa };
         errdefer config.deinit();
         try config.keepContext(context);
+        try config.resolveHome(io);
         try config.readPlan(io, .{ .file = .{ .path = path, .level = level } });
         return config;
     }
@@ -474,7 +485,7 @@ pub const Config = struct {
             gpa.free(owned_text);
             return err;
         };
-        try config.addParsedFile(owned_path, owned_text, level, false);
+        try config.indexFile(try config.addParsedFile(owned_path, owned_text, level, false));
         return config;
     }
 
@@ -542,12 +553,13 @@ pub const Config = struct {
         }
         config.gpa.free(config.sources.pairs);
         config.gpa.free(config.context_storage);
+        if (config.real_home) |home| config.gpa.free(home);
         config.freeRemoteUrls();
         config.* = undefined;
     }
 
     fn keepContext(config: *Config, context: Context) Allocator.Error!void {
-        const parts = [_]?[]const u8{ context.git_dir, context.work_tree, context.branch, context.home };
+        const parts = [_]?[]const u8{ context.git_dir, context.work_tree, context.branch, context.home, context.git_dir_given };
         var total: usize = 0;
         for (parts) |part| total += if (part) |p| p.len else 0;
         const storage = try config.gpa.alloc(u8, total);
@@ -563,7 +575,18 @@ pub const Config = struct {
             at += p.len;
         }
         config.context_storage = storage;
-        config.context = .{ .git_dir = kept[0], .work_tree = kept[1], .branch = kept[2], .home = kept[3] };
+        config.context = .{ .git_dir = kept[0], .work_tree = kept[1], .branch = kept[2], .home = kept[3], .git_dir_given = kept[4] };
+    }
+
+    /// Find `real_home`. A home that is not there is left as given.
+    fn resolveHome(config: *Config, io: Io) (Allocator.Error || Io.Cancelable)!void {
+        const home = config.context.home orelse return;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const real = fs.realPathFile(io, Io.Dir.cwd(), home, &buffer) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            else => {},
+        };
+        config.real_home = try config.gpa.dupe(u8, real);
     }
 
     fn keepSources(config: *Config, sources: Sources) Allocator.Error!void {
@@ -623,6 +646,7 @@ pub const Config = struct {
         var out: Config = .{ .gpa = gpa };
         errdefer out.deinit();
         try out.keepContext(config.context);
+        if (config.real_home) |home| out.real_home = try gpa.dupe(u8, home);
         var sources = config.sources;
         sources.command = command;
         sources.pairs = pairs;
@@ -635,9 +659,15 @@ pub const Config = struct {
                 return err;
             };
             // `addParsedFile` takes both, and its own errdefer frees them.
-            try out.addParsedFile(path, text, file.level, file.writable);
-            out.files.items[out.files.items.len - 1].conditional = file.conditional;
+            const file_index = try out.addParsedFile(path, text, file.level, file.writable);
+            const copy = &out.files.items[file_index.raw()];
+            copy.included = file.included;
+            copy.conditional = file.conditional;
+            // The command line's files are the last read, so every file
+            // kept has the place it had.
+            keepIncludes(file.lines.items, copy.lines.items);
         }
+        try out.reindex();
         for (config.read.items) |read| {
             const sub_path = try gpa.dupe(u8, read.sub_path);
             errdefer gpa.free(sub_path);
@@ -649,9 +679,7 @@ pub const Config = struct {
                 out.plan = null;
                 out.freeRemoteUrls();
             }
-            const first_entry = out.entries.items.len;
-            try out.addCommandValues(command, pairs);
-            try out.followIncludes(io, Io.Dir.cwd(), .command, first_entry, 0);
+            try out.addCommandValues(io, command, pairs);
         }
         return out;
     }
@@ -681,28 +709,37 @@ pub const Config = struct {
         return false;
     }
 
-    fn addFile(config: *Config, io: Io, path: Sources.Path, level: Level, writable: bool, depth: u8, conditional: bool) ParseError!void {
-        if (depth > max_include_depth) return error.IncludeTooDeep;
+    /// How `addFile` reads a file.
+    const FileRole = struct {
+        level: Level,
+        writable: bool = false,
+        depth: u8 = 0,
+        /// Whether a line of another file brings it in.
+        included: bool = false,
+        conditional: bool = false,
+    };
+
+    /// Read `path` and what it includes. Its place in `files`, or `null`
+    /// when it is not there.
+    fn addFile(config: *Config, io: Io, path: Sources.Path, role: FileRole) ParseError!?FileId {
+        if (role.depth > max_include_depth) return error.IncludeTooDeep;
         const read = if (path.contents) |bytes|
             try config.gpa.dupe(u8, bytes)
         else
             try fs.readFileAlloc(config.gpa, io, path.dir.get(), path.sub_path, max_file_bytes);
         try config.remember(path, read);
-        const text = read orelse return;
+        const text = read orelse return null;
         const owned_path = config.gpa.dupe(u8, path.sub_path) catch |err| {
             config.gpa.free(text);
             return err;
         };
         // `addParsedFile` takes both, and its own errdefer frees them.
-        const first_entry = config.entries.items.len;
-        try config.addParsedFile(owned_path, text, level, writable);
-        config.files.items[config.files.items.len - 1].conditional = conditional;
-        if (conditional and config.gathering_urls) {
-            for (config.entries.items[first_entry..]) |entry| {
-                if (isRemoteUrl(entry)) return error.RemoteUrlInConditionalInclude;
-            }
-        }
-        try config.followIncludes(io, path.dir.get(), level, first_entry, depth);
+        const file_index = try config.addParsedFile(owned_path, text, role.level, role.writable);
+        const file = &config.files.items[file_index.raw()];
+        file.included = role.included;
+        file.conditional = role.conditional;
+        try config.readVariables(io, path.dir.get(), file_index, role.depth);
+        return file_index;
     }
 
     /// Keep what a read found, so `isStale` can ask again.
@@ -716,7 +753,9 @@ pub const Config = struct {
         try config.read.append(config.gpa, .{ .dir = path.dir, .sub_path = sub_path, .digest = digest });
     }
 
-    fn addParsedFile(config: *Config, path: []const u8, text: []const u8, level: Level, writable: bool) ParseError!void {
+    /// `text` parsed as the next of `files`, its place returned. Nothing of
+    /// it is in `entries` yet. Takes `path` and `text`.
+    fn addParsedFile(config: *Config, path: []const u8, text: []const u8, level: Level, writable: bool) ParseError!FileId {
         var file: SourceFile = .{
             .gpa = config.gpa,
             .level = level,
@@ -732,38 +771,59 @@ pub const Config = struct {
             try parseLines(config.gpa, names.allocator(), text, &file.lines);
         }
         try config.files.append(config.gpa, file);
-        errdefer _ = config.files.pop();
-        try config.indexFile(FileId.fromRaw(@intCast(config.files.items.len - 1)));
+        return FileId.fromRaw(@intCast(config.files.items.len - 1));
     }
 
+    /// The variables of `file_index` appended to `entries` in the order git
+    /// reads them, those of a file it includes where the include stands.
     fn indexFile(config: *Config, file_index: FileId) Allocator.Error!void {
+        var header: Line = .{ .kind = .section, .text = "" };
+        for (config.files.items[file_index.raw()].lines.items, 0..) |line, i| switch (line.kind) {
+            .section => header = line,
+            .variable => {
+                try config.entries.append(config.gpa, config.entryAt(file_index, header, i));
+                if (line.includes) |included| try config.indexFile(included);
+            },
+            .other => {},
+        };
+    }
+
+    /// The entry of the variable line `i` of `file_index`, under `header`:
+    /// before any header, a section line naming nothing.
+    fn entryAt(config: *const Config, file_index: FileId, header: Line, i: usize) Entry {
         const file = &config.files.items[file_index.raw()];
-        var section: []const u8 = "";
-        var subsection: []const u8 = "";
-        var has_subsection = false;
-        for (file.lines.items, 0..) |line, i| {
-            switch (line.kind) {
-                .section => {
-                    section = line.section;
-                    subsection = line.subsection;
-                    has_subsection = line.has_subsection;
-                },
-                .variable => try config.entries.append(config.gpa, .{
-                    .section = section,
-                    .subsection = subsection,
-                    .has_subsection = has_subsection,
-                    .name = line.name,
-                    .value = if (line.has_value) line.value else null,
-                    .level = file.level,
-                    .file_index = file_index,
-                    .line_index = @intCast(i),
-                }),
-                .other => {},
+        const line = file.lines.items[i];
+        return .{
+            .section = header.section,
+            .subsection = header.subsection,
+            .has_subsection = header.has_subsection,
+            .name = line.name,
+            .value = if (line.has_value) line.value else null,
+            .level = file.level,
+            .file_index = file_index,
+            .line_index = @intCast(i),
+        };
+    }
+
+    /// Give the lines of a file parsed again the files its lines brought in
+    /// before: every variable line of `before` is still in `after`, in the
+    /// same order, others perhaps between them.
+    fn keepIncludes(before: []const Line, after: []Line) void {
+        var at: usize = 0;
+        for (before) |line| {
+            if (line.kind != .variable) continue;
+            while (at < after.len) : (at += 1) {
+                const candidate = &after[at];
+                if (candidate.kind != .variable or !std.mem.eql(u8, candidate.name, line.name) or
+                    candidate.has_value != line.has_value or !std.mem.eql(u8, candidate.value, line.value)) continue;
+                candidate.includes = line.includes;
+                at += 1;
+                break;
             }
         }
     }
 
-    fn addCommandValues(config: *Config, values: []const []const u8, pairs: []const Sources.Pair) ParseError!void {
+    fn addCommandValues(config: *Config, io: Io, values: []const []const u8, pairs: []const Sources.Pair) ParseError!void {
         // A command-line value is `section.name=value` or
         // `section.sub.name=value`; it is turned into a one-line file so it
         // goes through exactly the same parser as everything else. The value
@@ -796,52 +856,64 @@ pub const Config = struct {
             config.gpa.free(owned_text);
             return err;
         };
-        try config.addParsedFile(owned_path, owned_text, .command, false);
+        const file_index = try config.addParsedFile(owned_path, owned_text, .command, false);
+        // `-c include.path=` is followed as git follows it: only to an
+        // absolute path or one under `~/`, there being no file for a
+        // relative one to be relative to.
+        try config.readVariables(io, Io.Dir.cwd(), file_index, 0);
     }
 
-    fn followIncludes(config: *Config, io: Io, dir: Io.Dir, level: Level, from: usize, depth: u8) ParseError!void {
-        if (from == config.entries.items.len) return;
-        const source_file_index = config.entries.items[from].file_index;
-        const source_conditional = config.files.items[source_file_index.raw()].conditional;
-        var i = from;
-        while (i < config.entries.items.len) : (i += 1) {
-            const entry = config.entries.items[i];
-            if (!entry.file_index.eql(source_file_index)) break;
-            const value = entry.value orelse continue;
-            var include_path: ?[]const u8 = null;
-            var conditional = source_conditional;
-            if (std.ascii.eqlIgnoreCase(entry.section, "include") and
-                std.ascii.eqlIgnoreCase(entry.name, "path"))
-            {
-                include_path = value;
-            } else if (std.ascii.eqlIgnoreCase(entry.section, "includeif") and
-                std.ascii.eqlIgnoreCase(entry.name, "path"))
-            {
-                // A `gitdir:./` condition is the including file's
-                // directory's, absolute and with its links resolved.
-                var dir_buf: [4096]u8 = undefined;
-                const including_dir = if (std.mem.find(u8, entry.subsection, ":./") != null)
-                    try absoluteDirOf(io, dir, config.files.items[entry.file_index.raw()].path, &dir_buf)
-                else
-                    null;
-                // A `gitdir:./` pattern needs a file to be relative to.
-                if (level == .command and relativeCondition(entry.subsection)) return error.RelativeIncludeOutsideFile;
-                if (try config.includeHolds(io, entry.subsection, including_dir)) include_path = value;
-                conditional = true;
-            }
-            const raw_path = include_path orelse continue;
-            // git's `handle_path_include`: the path expanded, then taken
-            // beside the including file unless absolute, and read when it is
-            // there. A missing file is skipped; one that cannot be expanded,
-            // read or parsed is an error, as git's is.
-            const path = try interpolatePath(config.gpa, raw_path, config.context.home);
-            defer config.gpa.free(path);
-            if (!std.Io.Dir.path.isAbsolute(path) and level == .command) return error.RelativeIncludeOutsideFile;
-            const including_path = config.files.items[entry.file_index.raw()].path;
-            const resolved = try resolveIncludePath(config.gpa, path, including_path);
-            defer config.gpa.free(resolved);
-            try config.addFile(io, .{ .dir = .of(dir), .sub_path = resolved }, level, false, depth + 1, conditional);
-        }
+    /// The variables of `file_index`, just parsed, appended to `entries` in
+    /// the order git reads them: a file an include brings in is read where
+    /// the include stands, so a value written after it wins over the
+    /// file's.
+    fn readVariables(config: *Config, io: Io, dir: Io.Dir, file_index: FileId, depth: u8) ParseError!void {
+        // `files` may move as an include joins it; a file's lines do not.
+        const lines = config.files.items[file_index.raw()].lines.items;
+        const conditional = config.files.items[file_index.raw()].conditional;
+        var header: Line = .{ .kind = .section, .text = "" };
+        for (lines, 0..) |*line, i| switch (line.kind) {
+            .section => header = line.*,
+            .variable => {
+                const entry = config.entryAt(file_index, header, i);
+                if (conditional and config.gathering_urls and isRemoteUrl(entry)) return error.RemoteUrlInConditionalInclude;
+                try config.entries.append(config.gpa, entry);
+                line.includes = try config.readInclude(io, dir, entry, depth);
+            },
+            .other => {},
+        };
+    }
+
+    /// The file `entry` brings in, read, or `null` when it is no include,
+    /// its condition does not hold or the file is not there.
+    fn readInclude(config: *Config, io: Io, dir: Io.Dir, entry: Entry, depth: u8) ParseError!?FileId {
+        const value = entry.value orelse return null;
+        if (!std.ascii.eqlIgnoreCase(entry.name, "path")) return null;
+        const level = entry.level;
+        var conditional = config.files.items[entry.file_index.raw()].conditional;
+        if (std.ascii.eqlIgnoreCase(entry.section, "includeif")) {
+            // A `gitdir:./` condition is the including file's
+            // directory's, absolute and with its links resolved.
+            var dir_buf: [4096]u8 = undefined;
+            const including_dir = if (std.mem.find(u8, entry.subsection, ":./") != null)
+                try absoluteDirOf(io, dir, config.files.items[entry.file_index.raw()].path, &dir_buf)
+            else
+                null;
+            // A `gitdir:./` pattern needs a file to be relative to.
+            if (level == .command and relativeCondition(entry.subsection)) return error.RelativeIncludeOutsideFile;
+            if (!try config.includeHolds(io, entry.subsection, including_dir)) return null;
+            conditional = true;
+        } else if (!std.ascii.eqlIgnoreCase(entry.section, "include")) return null;
+        // git's `handle_path_include`: the path expanded, then taken
+        // beside the including file unless absolute, and read when it is
+        // there. A missing file is skipped; one that cannot be expanded,
+        // read or parsed is an error, as git's is.
+        const path = try interpolatePath(config.gpa, value, config.context.home);
+        defer config.gpa.free(path);
+        if (!std.Io.Dir.path.isAbsolute(path) and level == .command) return error.RelativeIncludeOutsideFile;
+        const resolved = try resolveIncludePath(config.gpa, path, config.files.items[entry.file_index.raw()].path);
+        defer config.gpa.free(resolved);
+        return config.addFile(io, .{ .dir = .of(dir), .sub_path = resolved }, .{ .level = level, .depth = depth + 1, .included = true, .conditional = conditional });
     }
 
     /// Whether a condition's pattern starts from the including file.
@@ -874,7 +946,10 @@ pub const Config = struct {
     ///
     /// `gitdir:` and `gitdir/i:` match the `.git` directory against a glob,
     /// with git's own rules: a pattern ending `/` gains `**`, a pattern that
-    /// is neither absolute nor `~/` nor `./` gains a leading `**/`.
+    /// is neither absolute nor `~/` nor `./` gains a leading `**/`, and a
+    /// `~/` is the home directory with its symbolic links resolved, as the
+    /// `.git` directory's are. One that does not match is tried again on
+    /// the path the `.git` directory was reached by.
     /// `worktree:` and `worktree/i:` match the work tree the same way.
     /// `onbranch:` matches the branch `HEAD` is on.
     /// `hasconfig:remote.*.url:` matches every `remote.<name>.url` this
@@ -891,33 +966,14 @@ pub const Config = struct {
         var buffer: [4096]u8 = undefined;
         const a = config.gpa;
         if (pathCondition(condition)) |path_condition| {
-            const case_fold = path_condition.case_fold;
-            const pattern_raw = path_condition.pattern;
-            const path = (switch (path_condition.of) {
-                .git_dir => config.context.git_dir,
-                .work_tree => config.context.work_tree,
-            }) orelse return false;
-            if (std.mem.startsWith(u8, pattern_raw, "./")) {
-                // git's `prepare_include_condition_pattern`: the including
-                // file's directory, compared as it is, and the rest of the
-                // pattern matched below it.
-                const base = including_dir orelse return false;
-                if (path.len <= base.len or path[base.len] != '/') return false;
-                const same = if (case_fold) std.ascii.eqlIgnoreCase(path[0..base.len], base) else std.mem.eql(u8, path[0..base.len], base);
-                if (!same) return false;
-                const rest = pattern_raw[2..];
-                const rest_pattern = if (std.mem.endsWith(u8, rest, "/"))
-                    try joinCondition(a, &buffer, &.{ rest, "**" })
-                else
-                    rest;
-                defer if (rest_pattern.ptr != rest.ptr and rest_pattern.ptr != &buffer) a.free(rest_pattern);
-                return glob_mod.matches(config.gpa, rest_pattern, path[base.len + 1 ..], .{ .case_fold = case_fold });
+            const paths: [2]?[]const u8 = switch (path_condition.of) {
+                .git_dir => .{ config.context.git_dir, config.context.git_dir_given },
+                .work_tree => .{ config.context.work_tree, null },
+            };
+            for (paths) |path| {
+                if (try config.pathMatches(path_condition, path orelse continue, including_dir)) return true;
             }
-            const pattern = (try config.expandCondition(&buffer, pattern_raw)) orelse return false;
-            defer if (pattern.ptr != &buffer) a.free(pattern);
-            // Git normalizes expanded patterns to forward slashes on Windows.
-            if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, pattern, '\\', '/');
-            return glob_mod.matches(config.gpa, pattern, path, .{ .case_fold = case_fold });
+            return false;
         }
         if (std.mem.startsWith(u8, condition, "onbranch:")) {
             const pattern_raw = condition["onbranch:".len..];
@@ -940,6 +996,35 @@ pub const Config = struct {
         // Any other condition never holds, which is git's rule for one it
         // does not know.
         return false;
+    }
+
+    /// Whether `path` is what the condition's pattern names.
+    fn pathMatches(config: *const Config, condition: PathCondition, path: []const u8, including_dir: ?[]const u8) ParseError!bool {
+        var buffer: [4096]u8 = undefined;
+        const a = config.gpa;
+        const case_fold = condition.case_fold;
+        const pattern_raw = condition.pattern;
+        if (std.mem.startsWith(u8, pattern_raw, "./")) {
+            // git's `prepare_include_condition_pattern`: the including
+            // file's directory, compared as it is, and the rest of the
+            // pattern matched below it.
+            const base = including_dir orelse return false;
+            if (path.len <= base.len or path[base.len] != '/') return false;
+            const same = if (case_fold) std.ascii.eqlIgnoreCase(path[0..base.len], base) else std.mem.eql(u8, path[0..base.len], base);
+            if (!same) return false;
+            const rest = pattern_raw[2..];
+            const rest_pattern = if (std.mem.endsWith(u8, rest, "/"))
+                try joinCondition(a, &buffer, &.{ rest, "**" })
+            else
+                rest;
+            defer if (rest_pattern.ptr != rest.ptr and rest_pattern.ptr != &buffer) a.free(rest_pattern);
+            return glob_mod.matches(a, rest_pattern, path[base.len + 1 ..], .{ .case_fold = case_fold });
+        }
+        const pattern = (try config.expandCondition(&buffer, pattern_raw)) orelse return false;
+        defer if (pattern.ptr != &buffer) a.free(pattern);
+        // Git normalizes expanded patterns to forward slashes on Windows.
+        if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, pattern, '\\', '/');
+        return glob_mod.matches(a, pattern, path, .{ .case_fold = case_fold });
     }
 
     const hasconfig_url = "hasconfig:remote.*.url:";
@@ -983,9 +1068,10 @@ pub const Config = struct {
     }
 
     fn gatherRemoteUrls(config: *const Config, io: Io, plan: Plan) ParseError![][]u8 {
-        var gathering: Config = .{ .gpa = config.gpa, .context = config.context, .gathering_urls = true };
+        var gathering: Config = .{ .gpa = config.gpa, .context = config.context, .real_home = config.real_home, .gathering_urls = true };
         defer {
             gathering.context = .{};
+            gathering.real_home = null;
             gathering.deinit();
         }
         try gathering.readPlan(io, plan);
@@ -1011,9 +1097,10 @@ pub const Config = struct {
 
     fn expandCondition(config: *const Config, buffer: []u8, pattern_raw: []const u8) Allocator.Error!?[]u8 {
         // git's `prepare_include_condition_pattern`: the pattern through
-        // `interpolate_path`, kept as it is where that gives up.
+        // `interpolate_path` with the home's real path, kept as it is where
+        // that gives up.
         const expanded: ?[]u8 = if (pattern_raw.len != 0 and pattern_raw[0] == '~')
-            interpolatePath(config.gpa, pattern_raw, config.context.home) catch |err| switch (err) {
+            interpolatePath(config.gpa, pattern_raw, config.real_home orelse config.context.home) catch |err| switch (err) {
                 error.UnexpandablePath => null,
                 error.OutOfMemory => return error.OutOfMemory,
             }
@@ -1643,6 +1730,7 @@ pub const Config = struct {
             }
             try parseLines(gpa, names.allocator(), text, &lines);
         }
+        keepIncludes(file.lines.items, lines.items);
         for (file.lines.items) |line| {
             if (line.owned) gpa.free(line.text);
         }
@@ -1673,7 +1761,9 @@ pub const Config = struct {
 
     fn reindex(config: *Config) Allocator.Error!void {
         config.entries.clearRetainingCapacity();
-        for (0..config.files.items.len) |file_index| try config.indexFile(FileId.fromRaw(@intCast(file_index)));
+        for (config.files.items, 0..) |file, i| {
+            if (!file.included) try config.indexFile(FileId.fromRaw(@intCast(i)));
+        }
     }
 
     /// The permissions `core.sharedRepository` asks for here; a value git
@@ -2735,6 +2825,66 @@ test "an include is read as git's handle_path_include reads it: a missing file s
     try expect.failure(error.RelativeIncludeOutsideFile, Config.open(gpa, io, .{ .pairs = &.{.{ .name = "includeIf.gitdir:./x/.path", .value = "/child" }} }, .{}));
 }
 
+test "an included file is read where its include stands, and a value written after it wins, as in git" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "inc", "[probe]\n\tv = inc one\n[include]\n\tpath = deeper\n[probe]\n\tv = inc two\n");
+    try git.writeFile(io, "deeper", "[probe]\n\tv = deeper\n");
+    for ([_][]const u8{
+        "[include]\n\tpath = inc\n[probe]\n\tv = after\n",
+        "[probe]\n\tv = before\n[include]\n\tpath = inc\n",
+        "[probe]\n\tv = before\n[include]\n\tpath = inc\n\tpath = missing\n\tpath = deeper\n[probe]\n\tv = after\n",
+        "[includeIf \"onbranch:none\"]\n\tpath = inc\n[include]\n\tpath = deeper\n[probe]\n\tv = after\n",
+    }) |text| {
+        try git.writeFile(io, "main", text);
+        const theirs = try git.run(io, &.{ "config", "--includes", "-f", "main", "--get-all", "probe.v" });
+        defer gpa.free(theirs);
+        var config = try Config.openFile(gpa, io, .{ .dir = .of(git.dir), .sub_path = "main" }, .local, .{});
+        defer config.deinit();
+        try expectAll(&config, "probe.v", theirs);
+        // The last value git reads is the one that decides.
+        const last = std.mem.trimEnd(u8, theirs, "\n");
+        const start = if (std.mem.findScalarLast(u8, last, '\n')) |nl| nl + 1 else 0;
+        try std.testing.expectEqualStrings(last[start..], config.get("probe.v").?);
+    }
+}
+
+/// Every value of `name` in `config`, a line each, against `want`.
+fn expectAll(config: *const Config, name: []const u8, want: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const values = try config.all(name);
+    defer gpa.free(values);
+    var ours: std.Io.Writer.Allocating = .init(gpa);
+    defer ours.deinit();
+    for (values) |value| try ours.writer.print("{s}\n", .{value});
+    try std.testing.expectEqualStrings(want, ours.written());
+}
+
+test "an included file's values keep their place through an edit, a renamed section and new command-line values" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc", .data = "[probe]\n\tv = included\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main", .data = "[old]\n\tpath = inc\n[include]\n\tpath = inc\n[probe]\n\tv = after\n" });
+    var config = try Config.open(gpa, io, .{ .local = .{ .dir = .of(tmp.dir), .sub_path = "main" } }, .{});
+    defer config.deinit();
+    try config.setIn(.local, "old.other", "x");
+    try expectAll(&config, "probe.v", "included\nafter\n");
+    _ = try config.renameSectionIn(.local, "old", "new");
+    try expectAll(&config, "probe.v", "included\nafter\n");
+
+    var published = try config.withCommandValues(io, &.{}, &.{.{ .name = "probe.v", .value = "command" }});
+    defer published.deinit();
+    try expectAll(&published, "probe.v", "included\nafter\ncommand\n");
+
+    // The file goes with the line that brought it in.
+    try config.unsetIn(.local, "include.path");
+    try expectAll(&config, "probe.v", "after\n");
+}
+
 test "a full name splits at the first dot and the last" {
     const a = splitFullName("core.autocrlf").?;
     try std.testing.expectEqualStrings("core", a.section);
@@ -2901,7 +3051,7 @@ test "a value set at one level lands in that level's file, not the last writable
         gpa.free(text);
         return err;
     };
-    try config.addParsedFile(path, text, .worktree, true);
+    _ = try config.addParsedFile(path, text, .worktree, true);
 
     try config.setIn(.local, "submodule.lib.url", "../lib");
     const local = try config.files.items[0].render();

@@ -223,7 +223,7 @@ const Socket = struct {
         const s = of(context);
         if (aegis.io.ReadEnd.fromStream(&s.reader).settle(error.ReadFailed) == error.Canceled) return error.Canceled;
         if (aegis.io.WriteEnd.fromStream(&s.writer).settle(error.WriteFailed) == error.Canceled) return error.Canceled;
-        c.message_len = 0;
+        c.clearMessage();
         return error.ConnectionFailed;
     }
 

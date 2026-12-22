@@ -135,8 +135,10 @@ pub fn locate(gpa: Allocator, io: Io, environ: *const Environ.Map, programs: ?pr
     if (environ.get("GIT_CONFIG_GLOBAL")) |path| {
         if (path.len != 0 and try exists(io, path)) try global.append(arena, try arena.dupe(u8, path));
     } else {
-        const xdg: ?[]const u8 = if (environ.get("XDG_CONFIG_HOME")) |base|
-            if (base.len != 0) try std.Io.Dir.path.join(arena, &.{ base, "git", "config" }) else null
+        // An empty one is as good as unset, git's `xdg_config_home`.
+        const base = environ.get("XDG_CONFIG_HOME") orelse "";
+        const xdg: ?[]const u8 = if (base.len != 0)
+            try std.Io.Dir.path.join(arena, &.{ base, "git", "config" })
         else if (l.home) |home|
             try std.Io.Dir.path.join(arena, &.{ home, ".config", "git", "config" })
         else
@@ -508,6 +510,21 @@ test "the XDG file and ~/.gitconfig are both read, the second winning, as git re
         try testing.expectEqualStrings(outcome.stdout, joined.items);
     }
     try testing.expectEqualStrings("home", config.get("x.a").?);
+
+    // An empty `XDG_CONFIG_HOME` is as good as unset.
+    try env.put("XDG_CONFIG_HOME", "");
+    var emptied = try locate(gpa, io, &env, null);
+    defer emptied.deinit();
+    var again = try config_mod.Config.open(gpa, io, emptied.sources(), .{ .home = emptied.home });
+    defer again.deinit();
+    var outcome = try program.run(gpa, io, .{ .environ = &env }, .{
+        .argv = &.{ "git", "config", "--get-all", "x.b" },
+        .cwd = .{ .dir = .of(home.dir) },
+        .unset = &program.repository_variables,
+    }, .{});
+    defer outcome.deinit(gpa);
+    try testing.expectEqualStrings("xdg only\n", outcome.stdout);
+    try testing.expectEqualStrings("xdg only", again.get("x.b") orelse "");
 }
 
 test "fuzz: any GIT_CONFIG_PARAMETERS is read into pairs or refused by name" {

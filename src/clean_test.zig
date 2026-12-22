@@ -97,14 +97,20 @@ fn sortedLines(gpa: Allocator, text: []const u8) ![]const u8 {
     return joined.toOwnedSlice(gpa);
 }
 
-/// Clean one copy with git and the other with `options`, and compare.
+/// Clean one copy of `fixture` with git and the other with `options`, and
+/// compare.
 fn compare(gpa: Allocator, io: Io, args: []const []const u8, options: clean_mod.Options) !void {
+    return compareIn(gpa, io, fixture, args, options);
+}
+
+/// `compare` over the working tree `build` makes.
+fn compareIn(gpa: Allocator, io: Io, comptime build: anytype, args: []const []const u8, options: clean_mod.Options) !void {
     var theirs = try testgit.Repo.init(gpa, io, &.{});
     defer theirs.deinit();
-    try fixture(io, &theirs);
+    try build(io, &theirs);
     var mine = try testgit.Repo.init(gpa, io, &.{});
     defer mine.deinit();
-    try fixture(io, &mine);
+    try build(io, &mine);
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -181,6 +187,25 @@ test "clean with pathspecs takes only what they name, directories included" {
     try compare(gpa, io, &.{ "-n", "-x", "--", "build/" }, .{ .dry_run = true, .ignored = .too, .pathspecs = &.{"build/"} });
 }
 
+test "clean refuses an absolute pathspec as git does, and removes nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try fixture(io, &git);
+    git.report_failures = false;
+    try expect.failure(error.GitFailed, git.run(io, &.{ "clean", "-f", "-d", "/untracked-dir" }));
+
+    const before = try listTree(gpa, io, git.dir);
+    defer gpa.free(before);
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try expect.failure(error.PathspecOutsideRepository, clean_mod.clean(gpa, io, &repo, .{ .force = .yes, .directories = true, .pathspecs = &.{"/untracked-dir"} }));
+    const after = try listTree(gpa, io, git.dir);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
 test "clean refuses without force as git does, and names a bare repository" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -237,4 +262,57 @@ test "clean leaves a directory whose .git file cannot be read, as git takes it f
     try std.testing.expectEqualStrings(outs[0], outs[1]);
     try std.testing.expectEqualStrings(trees[0], trees[1]);
     try std.testing.expect(std.mem.find(u8, trees[1], "nested/work.txt") != null);
+}
+
+/// Tracked files and directories whose names on the disk differ from the
+/// index's only in case, one of them edited, under `core.ignoreCase`.
+fn renamedByCase(io: Io, git: *testgit.Repo) !void {
+    try git.setConfig(io, "core.ignorecase", "true");
+    try git.writeFile(io, "README.md", "readme\n");
+    try git.writeFile(io, "Src/a.c", "int a;\n");
+    try git.writeFile(io, "Src/Deep/b.c", "int b;\n");
+    try git.writeFile(io, "Sub/s", "in a repository of its own\n");
+    try git.exec(io, &.{ "init", "-q", "Sub" });
+    try git.exec(io, &.{ "-C", "Sub", "add", "s" });
+    try git.exec(io, &.{ "-C", "Sub", "commit", "-q", "-m", "s" });
+    try git.exec(io, &.{ "add", "README.md", "Src", "Sub" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try git.dir.rename("README.md", git.dir, "readme.md", io);
+    try git.dir.rename("Src/Deep", git.dir, "Src/deep", io);
+    try git.dir.rename("Src", git.dir, "src", io);
+    try git.dir.rename("Sub", git.dir, "sub", io);
+    try git.writeFile(io, "readme.md", "edited\n");
+    try git.writeFile(io, "src/new.c", "untracked\n");
+    try git.writeFile(io, "other/new.c", "untracked\n");
+}
+
+test "clean keeps a tracked file whose name differs from the index's only in case, under core.ignoreCase" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try compareIn(gpa, io, renamedByCase, &.{"-f"}, .{ .force = .yes });
+    try compareIn(gpa, io, renamedByCase, &.{ "-f", "-d" }, .{ .force = .yes, .directories = true });
+    try compareIn(gpa, io, renamedByCase, &.{ "-ff", "-d", "-x" }, .{ .force = .nested_repositories, .directories = true, .ignored = .too });
+    try compareIn(gpa, io, renamedByCase, &.{ "-f", "--", "src", "readme.md" }, .{ .force = .yes, .pathspecs = &.{ "src", "readme.md" } });
+}
+
+/// A sparse index with `out/` one entry of it, a tracked file under it
+/// back on the disk and edited, and an untracked one beside it.
+fn backUnderSparseDirectory(io: Io, git: *testgit.Repo) !void {
+    try git.writeFile(io, "in/a", "a\n");
+    try git.writeFile(io, "out/b", "b\n");
+    try git.writeFile(io, "out/deep/c", "c\n");
+    try git.writeFile(io, "far/d", "d\n");
+    try git.exec(io, &.{ "add", "in", "out", "far" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try git.exec(io, &.{ "sparse-checkout", "set", "--cone", "--sparse-index", "in" });
+    try git.writeFile(io, "out/b", "edited\n");
+    try git.writeFile(io, "out/deep/c", "c\n");
+    try git.writeFile(io, "out/new", "untracked\n");
+}
+
+test "clean keeps a tracked file that stands under a sparse directory of the index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try compareIn(gpa, io, backUnderSparseDirectory, &.{"-f"}, .{ .force = .yes });
+    try compareIn(gpa, io, backUnderSparseDirectory, &.{ "-f", "-d", "-x" }, .{ .force = .yes, .directories = true, .ignored = .too });
 }

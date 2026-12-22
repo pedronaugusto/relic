@@ -31,6 +31,7 @@ const odb_mod = @import("../odb/odb.zig");
 const commit_graph = @import("../odb/commit_graph.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const simplify = @import("simplify.zig");
+const commit_mod = @import("commit.zig");
 
 const Oid = hash.Oid;
 
@@ -144,10 +145,17 @@ pub const Walk = struct {
     /// The commits given, in the order given: git's pending list.
     pending: std.ArrayList(Pending) = .empty,
     nodes: std.AutoHashMapUnmanaged(OidKey, *Node) = .empty,
-    /// Filled by `prepare`, consumed by `next`.
+    /// The commits found, in order: every one once `prepare` returns, or
+    /// where the date order alone decides, those `next` has asked for.
     ordered: std.ArrayList(Commit) = .empty,
     position: usize = 0,
     prepared: bool = false,
+    /// What is met and not taken yet, newest first.
+    queue: Queue = .empty,
+    seq: u64 = 0,
+    /// The commit taken from the queue whose parents are not all met: a
+    /// step that failed goes on from it.
+    taken: ?*Node = null,
 
     const Pending = struct { oid: Oid, hidden: bool };
 
@@ -170,6 +178,7 @@ pub const Walk = struct {
     };
 
     const Queued = struct { node: *Node, seq: u64 };
+    const Queue = std.PriorityQueue(Queued, void, byDate);
 
     fn byDate(_: void, a: Queued, b: Queued) std.math.Order {
         if (a.node.time != b.node.time) return std.math.order(b.node.time, a.node.time);
@@ -185,6 +194,7 @@ pub const Walk = struct {
     pub fn deinit(walk: *Walk) void {
         walk.clearNodes();
         walk.nodes.deinit(walk.gpa);
+        walk.queue.deinit(walk.gpa);
         walk.ordered.deinit(walk.gpa);
         walk.pending.deinit(walk.gpa);
         walk.* = undefined;
@@ -226,25 +236,10 @@ pub const Walk = struct {
     /// `repo_parse_commit`: the parents and the date.
     fn parse(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         if (n.parsed) return;
-        // A commit-graph knows the parents a shallow repository does not
-        // have, so a shallow walk reads the commits themselves.
-        if (walk.db.shallow.count() == 0) if (walk.graph) |graph| {
-            if (try fromGraph(graph, walk.gpa, n.oid)) |cached| {
-                n.parents = cached.parents;
-                n.time = cached.entry.time;
-                n.tree = cached.entry.tree;
-                n.parsed = true;
-                return;
-            }
-        };
-        const found = try walk.db.read(io, n.oid);
-        defer walk.db.allocator().free(found.bytes);
-        if (found.type != .commit) return error.NotACommit;
-        var commit = try object.Commit.parse(walk.gpa, walk.db.objectFormat(), found.bytes);
-        defer commit.deinit();
-        n.parents = try walk.gpa.dupe(Oid, parentsOf(walk.db, n.oid, commit.parents));
-        n.time = commit.committer.when_secs;
-        n.tree = commit.tree;
+        const followed = try commit_mod.read(walk.gpa, io, walk.db, n.oid, walk.graph);
+        n.parents = followed.parents;
+        n.time = followed.time;
+        n.tree = followed.tree;
         n.parsed = true;
     }
 
@@ -266,10 +261,19 @@ pub const Walk = struct {
         return if (walk.exclude_first_parent_only and parents.len > 1) parents[0..1] else parents;
     }
 
+    /// Put a commit in the date queue, unless it was there before.
+    fn enqueue(walk: *Walk, n: *Node) Allocator.Error!void {
+        if (n.seen) return;
+        try walk.queue.push(walk.gpa, .{ .node = n, .seq = walk.seq });
+        n.seen = true;
+        walk.seq += 1;
+    }
+
     /// `process_parents`, into the date queue.
-    fn processParents(walk: *Walk, io: Io, n: *Node, queue: anytype, seq: *u64) ErrorNamespace.Error!void {
+    fn processParents(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         if (n.added) return;
         n.added = true;
+        errdefer n.added = false;
         if (!n.uninteresting) try walk.simplifyCommit(io, n);
         for (n.parents) |parent_oid| {
             const p = try walk.nodeOf(parent_oid);
@@ -278,11 +282,7 @@ pub const Walk = struct {
             if (n.ancestry and !n.uninteresting) p.ancestry = true;
             try walk.parse(io, p);
             if (n.uninteresting and p.parents.len != 0) try walk.markParentsUninteresting(p);
-            if (!p.seen) {
-                p.seen = true;
-                try queue.push(walk.gpa, .{ .node = p, .seq = seq.* });
-                seq.* += 1;
-            }
+            try walk.enqueue(p);
             if (walk.first_parent and !n.uninteresting) break;
             if (walk.exclude_first_parent_only and n.uninteresting) break;
         }
@@ -331,23 +331,39 @@ pub const Walk = struct {
         return false;
     }
 
-    fn everybodyUninteresting(queue: anytype) bool {
-        for (queue.items) |q| {
-            if (!q.node.uninteresting) return false;
-        }
-        return true;
-    }
+    /// git's `everybody_uninteresting` and its `interesting_cache`: whether
+    /// a wanted commit is queued, the one found last asked first, so the
+    /// queue is gone through only when that one is taken or hidden.
+    const Interesting = struct {
+        found: ?*const Node = null,
 
-    /// Load and order the commits. `next` does this itself the first time.
+        fn queued(s: *Interesting, items: []const Queued) bool {
+            if (s.found) |n| if (!n.uninteresting) return true;
+            s.found = for (items) |q| {
+                if (!q.node.uninteresting) break q.node;
+            } else null;
+            return s.found != null;
+        }
+
+        /// `n` is in the queue no more.
+        fn taken(s: *Interesting, n: *const Node) void {
+            if (s.found == n) s.found = null;
+        }
+    };
+
+    /// Start the walk: load and order the commits, or where the date order
+    /// alone decides, with nothing hidden and no `reverse`, only the ones
+    /// given, as `next` then loads the rest one at a time. `next` does this
+    /// itself the first time.
     pub fn prepare(walk: *Walk, io: Io) Self.Error!void {
         if (walk.prepared) return;
         walk.ordered.clearRetainingCapacity();
         walk.position = 0;
         walk.clearNodes();
+        walk.queue.clearRetainingCapacity();
+        walk.seq = 0;
+        walk.taken = null;
 
-        var queue: std.PriorityQueue(Queued, void, byDate) = .empty;
-        defer queue.deinit(walk.gpa);
-        var seq: u64 = 0;
         var limited = false;
         for (walk.ancestry_path) |oid| (try walk.nodeOf(oid)).ancestry = true;
         for (walk.pending.items) |given| {
@@ -359,67 +375,85 @@ pub const Walk = struct {
                 try walk.markParentsUninteresting(n);
                 limited = true;
             }
-            if (n.seen) continue;
-            n.seen = true;
-            try queue.push(walk.gpa, .{ .node = n, .seq = seq });
-            seq += 1;
+            try walk.enqueue(n);
         }
 
-        var list: std.ArrayList(*Node) = .empty;
-        defer list.deinit(walk.gpa);
         if (walk.ancestry_path.len != 0) limited = true;
         // A topological order is git's limited walk where no commit-graph
         // gives generation numbers, the one walk both have.
         if (walk.sort != .date) limited = true;
         if (limited) {
-            // `limit_list`.
-            const slop_start = 5;
-            var slop: u32 = slop_start;
-            var date: i64 = std.math.maxInt(i64);
-            while (queue.pop()) |q| {
-                try io.checkCancel();
-                const n = q.node;
-                if (walk.max_age) |age| if (n.time < age) {
-                    n.uninteresting = true;
-                };
-                try walk.processParents(io, n, &queue, &seq);
-                if (n.uninteresting) {
-                    try walk.markParentsUninteresting(n);
-                    // `still_interesting`.
-                    if (queue.items.len == 0) break;
-                    const top = queue.peek().?;
-                    if (date <= top.node.time or !everybodyUninteresting(&queue)) {
-                        slop = slop_start;
-                    } else {
-                        slop -= 1;
-                        if (slop == 0) break;
-                    }
-                    continue;
-                }
-                if (walk.outOfDates(n)) continue;
-                date = n.time;
-                try list.append(walk.gpa, n);
-            }
-        } else {
-            while (queue.pop()) |q| {
-                try io.checkCancel();
-                const n = q.node;
-                if (walk.max_age) |age| if (n.time < age) continue;
-                try walk.processParents(io, n, &queue, &seq);
-                if (walk.outOfDates(n)) continue;
-                try list.append(walk.gpa, n);
-            }
+            try walk.limit(io);
+        } else if (walk.reverse) {
+            while (try walk.advance(io)) {}
         }
+        if (walk.reverse) std.mem.reverse(Commit, walk.ordered.items);
+        walk.prepared = true;
+    }
+
+    /// git's `limit_list`, and what is ordered over what it found: every
+    /// commit into `ordered`.
+    fn limit(walk: *Walk, io: Io) Self.Error!void {
+        var list: std.ArrayList(*Node) = .empty;
+        defer list.deinit(walk.gpa);
+        const slop_start = 5;
+        var slop: u32 = slop_start;
+        var date: i64 = std.math.maxInt(i64);
+        var interesting: Interesting = .{};
+        while (walk.queue.pop()) |q| {
+            try io.checkCancel();
+            const n = q.node;
+            interesting.taken(n);
+            if (walk.max_age) |age| if (n.time < age) {
+                n.uninteresting = true;
+            };
+            try walk.processParents(io, n);
+            if (n.uninteresting) {
+                try walk.markParentsUninteresting(n);
+                // `still_interesting`.
+                const top = walk.queue.peek() orelse break;
+                if (date <= top.node.time or interesting.queued(walk.queue.items)) {
+                    slop = slop_start;
+                } else {
+                    slop -= 1;
+                    if (slop == 0) break;
+                }
+                continue;
+            }
+            if (walk.outOfDates(n)) continue;
+            date = n.time;
+            try list.append(walk.gpa, n);
+        }
+        walk.queue.clearRetainingCapacity();
 
         if (walk.ancestry_path.len != 0) try walk.limitToAncestry(io, list.items);
         if (walk.sort != .date) try walk.sortTopologically(io, &list);
         try walk.ordered.ensureTotalCapacity(walk.gpa, list.items.len);
         for (list.items) |n| {
             if (n.uninteresting) continue;
-            walk.ordered.appendAssumeCapacity(.{ .oid = n.oid, .parents = n.parents, .time = n.time, .tree = n.tree.?, .treesame = n.treesame });
+            walk.ordered.appendAssumeCapacity(commitOf(n));
         }
-        if (walk.reverse) std.mem.reverse(Commit, walk.ordered.items);
-        walk.prepared = true;
+    }
+
+    /// The next commit of the queue into `ordered`, as git's unlimited walk
+    /// takes it; whether there was one. After an error the walk goes on
+    /// from where it was.
+    fn advance(walk: *Walk, io: Io) Self.Error!bool {
+        while (true) {
+            try io.checkCancel();
+            const n = walk.taken orelse if (walk.queue.pop()) |q| q.node else return false;
+            walk.taken = n;
+            const past = if (walk.max_age) |age| n.time < age else false;
+            if (!past) try walk.processParents(io, n);
+            const shown = !past and !walk.outOfDates(n);
+            if (shown) try walk.ordered.append(walk.gpa, commitOf(n));
+            walk.taken = null;
+            if (shown) return true;
+        }
+    }
+
+    fn commitOf(n: *const Node) Commit {
+        return .{ .oid = n.oid, .parents = n.parents, .time = n.time, .tree = n.tree.?, .treesame = n.treesame };
     }
 
     /// git's `limit_to_ancestry`: the commits in `list` that reach one of
@@ -512,16 +546,17 @@ pub const Walk = struct {
     /// The next commit, or `null` at the end.
     pub fn next(walk: *Walk, io: Io) Self.Error!?Commit {
         try walk.prepare(io);
-        if (walk.position >= walk.ordered.items.len) return null;
+        if (walk.position >= walk.ordered.items.len and !try walk.advance(io)) return null;
         try io.checkCancel();
         const commit = walk.ordered.items[walk.position];
         walk.position += 1;
         return commit;
     }
 
-    /// How many commits the walk covers. Prepares it.
+    /// How many commits the walk covers. Prepares it, and loads every one.
     pub fn count(walk: *Walk, io: Io) Self.Error!usize {
         try walk.prepare(io);
+        while (try walk.advance(io)) {}
         return walk.ordered.items.len;
     }
 
@@ -551,32 +586,7 @@ const OidKey = struct {
 
 /// A commit's parents as a walk sees them: none for a commit at a shallow
 /// repository's boundary, whose parents are not in it.
-pub fn parentsOf(db: *const odb_mod.Odb, oid: Oid, parents: []const Oid) []const Oid {
-    return if (db.shallow.contains(oid)) &.{} else parents;
-}
-
-/// A commit as a commit-graph gives it: its row and its parents, which are
-/// the caller's.
-const GraphCommit = struct { entry: commit_graph.Commit, parents: []Oid };
-
-/// git's `parse_commit_in_graph`: `oid` from the commit-graph, or `null`
-/// where the graph does not have it or cannot give it (a row past one of
-/// its own tables), when the commit is read from its object instead, as
-/// git falls back. A graph is a shortcut, so only running out of memory
-/// fails here.
-fn fromGraph(graph: *const commit_graph.Graph, gpa: Allocator, oid: Oid) Allocator.Error!?GraphCommit {
-    const position = (graph.find(oid) catch |err| switch (err) {
-        error.CorruptCommitGraph => return null,
-    }) orelse return null;
-    const entry = graph.commitAt(position) catch |err| switch (err) {
-        error.CorruptCommitGraph => return null,
-    };
-    const parents = graph.parentsOf(gpa, position) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => return null,
-    };
-    return .{ .entry = entry, .parents = parents };
-}
+pub const parentsOf = commit_mod.parentsOf;
 
 /// Every merge base of `a` and `b`: the common ancestors none of whose
 /// descendants is also a common ancestor, newest committer date first.
@@ -623,13 +633,26 @@ pub fn isAncestor(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Ancestry, op
 }
 
 /// What `reachableSubset` asks: which of `to` any of `from` reaches.
-pub const Subset = struct { from: []const Oid, to: []const Oid };
+pub const Subset = struct {
+    from: []const Oid,
+    to: []const Oid,
+    /// What a commit the walk comes to and the repository does not hold is.
+    missing: Missing = .ends_line,
+
+    pub const Missing = enum {
+        /// The end of its line of history: what a push asks of a remote's
+        /// refs, which may be past what is here.
+        ends_line,
+        /// `error.ObjectNotFound`: what is behind it is not known.
+        refused,
+    };
+};
 
 /// git's `get_reachable_subset`: for each of `inputs.to`, by position,
 /// whether any of `inputs.from` reaches it, itself included. The ancestry
-/// is walked once, no lower than the oldest generation among `to` when the
-/// graph gives generations. A commit missing from the repository ends its
-/// line. The result is the caller's.
+/// is walked once, newest first, until the last of `to` is met, and no
+/// lower than the oldest generation among `to` when the graph gives
+/// generations. The result is the caller's.
 pub fn reachableSubset(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Subset, options: BaseOptions) Self.Error![]bool {
     const out = try gpa.alloc(bool, inputs.to.len);
     errdefer gpa.free(out);
@@ -657,26 +680,34 @@ pub fn reachableSubset(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Subset,
     var left = wanted.count();
     var seen: Oid.Set = .empty;
     defer seen.deinit(gpa);
-    var stack: std.ArrayList(Oid) = .empty;
-    defer stack.deinit(gpa);
-    for (inputs.from) |oid| try stack.append(gpa, oid);
-    while (stack.pop()) |oid| {
-        try io.checkCancel();
-        if ((try seen.getOrPut(gpa, oid)).found_existing) continue;
-        if (wanted.get(oid)) |positions| {
-            for (positions.items) |i| out[i] = true;
-            left -= 1;
-            if (left == 0) break;
+    // The commits met whose parents are still to be walked to.
+    var queue: std.PriorityQueue(Painter.Queued, void, Painter.byGenerationThenDate) = .empty;
+    defer queue.deinit(gpa);
+    var order: u64 = 0;
+    var met: std.ArrayList(Oid) = .empty;
+    defer met.deinit(gpa);
+    try met.appendSlice(gpa, inputs.from);
+    while (true) {
+        while (met.pop()) |oid| {
+            try io.checkCancel();
+            if ((try seen.getOrPut(gpa, oid)).found_existing) continue;
+            if (wanted.get(oid)) |positions| {
+                for (positions.items) |i| out[i] = true;
+                left -= 1;
+                if (left == 0) return out;
+            }
+            if (inputs.missing == .ends_line and !try db.exists(io, oid)) continue;
+            const item = painter.queued(oid, order) catch |err| switch (err) {
+                error.NotACommit => continue,
+                else => |e| return e,
+            };
+            if (item.generation < min_generation) continue;
+            order += 1;
+            try queue.push(gpa, item);
         }
-        if (!try db.exists(io, oid)) continue;
-        const loaded = painter.load(oid) catch |err| switch (err) {
-            error.NotACommit => continue,
-            else => |e| return e,
-        };
-        if (loaded.generation < min_generation) continue;
-        for (loaded.parents) |parent| try stack.append(gpa, parent);
+        const next = queue.pop() orelse return out;
+        try met.appendSlice(gpa, (try painter.load(next.oid)).parents);
     }
-    return out;
 }
 
 pub const BaseOptions = struct {
@@ -834,20 +865,8 @@ const Painter = struct {
             try p.commits.put(p.gpa, OidKey.of(oid), loaded);
             return loaded;
         }
-        if (p.db.shallow.count() == 0) if (p.graph) |graph| {
-            if (try fromGraph(graph, p.gpa, oid)) |cached| {
-                const loaded: Loaded = .{ .parents = cached.parents, .time = cached.entry.time, .generation = cached.entry.generation orelse infinity };
-                errdefer p.gpa.free(loaded.parents);
-                try p.commits.put(p.gpa, OidKey.of(oid), loaded);
-                return loaded;
-            }
-        };
-        const found = try p.db.read(p.io, oid);
-        defer p.db.allocator().free(found.bytes);
-        if (found.type != .commit) return error.NotACommit;
-        var commit = try object.Commit.parse(p.gpa, p.db.objectFormat(), found.bytes);
-        defer commit.deinit();
-        const loaded: Loaded = .{ .parents = try p.gpa.dupe(Oid, parentsOf(p.db, oid, commit.parents)), .time = commit.committer.when_secs };
+        const followed = try commit_mod.read(p.gpa, p.io, p.db, oid, p.graph);
+        const loaded: Loaded = .{ .parents = followed.parents, .time = followed.time, .generation = followed.generation orelse infinity };
         errdefer p.gpa.free(loaded.parents);
         try p.commits.put(p.gpa, OidKey.of(oid), loaded);
         return loaded;
@@ -1397,4 +1416,21 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
             }
         }
     }
+}
+
+test "a wanted commit found in the queue is asked again before the queue is, until it is taken or hidden" {
+    var hidden: Walk.Node = .{ .oid = .zero(.sha1), .uninteresting = true };
+    var wanted: Walk.Node = .{ .oid = .zero(.sha1) };
+    const queue = [_]Walk.Queued{ .{ .node = &hidden, .seq = 0 }, .{ .node = &wanted, .seq = 1 } };
+    var interesting: Walk.Interesting = .{};
+    try std.testing.expect(interesting.queued(&queue));
+    // Nothing is looked through to answer again.
+    try std.testing.expect(interesting.queued(&.{}));
+    interesting.taken(&hidden);
+    try std.testing.expect(interesting.queued(&.{}));
+    interesting.taken(&wanted);
+    try std.testing.expect(!interesting.queued(queue[0..1]));
+    try std.testing.expect(interesting.queued(&queue));
+    wanted.uninteresting = true;
+    try std.testing.expect(!interesting.queued(&queue));
 }

@@ -22,6 +22,8 @@ pub const Apart = struct {
             own.warnings = &apart.warnings.?;
         }
         if (shared.auth_failure != null) own.auth_failure = &apart.auth_failure;
+        // Two that fail at once would write over each other's words.
+        own.message = null;
         own.progress = null;
         own.prompt = null;
         return own;

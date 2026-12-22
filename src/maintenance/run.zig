@@ -24,6 +24,7 @@ const collect = @import("collect.zig");
 const repack_mod = @import("repack.zig");
 const ops = @import("maintenance.zig");
 const rev_index = @import("../odb/rev_index.zig");
+const rev_walk = @import("../walk/walk.zig");
 const Repository = repo_mod.Repository;
 
 /// git's maintenance tasks, in the order it runs them.
@@ -426,7 +427,7 @@ fn condition(gpa: Allocator, io: Io, repo: *Repository, task: Task, options: Run
 
 /// `dfs_on_ref`: the commits the refs reach that the commit graph does
 /// not hold, counted up to `limit`, the walk stopping at each commit it
-/// holds.
+/// holds and at a shallow repository's boundary.
 fn notInGraph(gpa: Allocator, io: Io, repo: *Repository, limit: usize) Self.Error!usize {
     const db = repo.objectDatabase();
     var graph = try db.commitGraph(io);
@@ -449,7 +450,7 @@ fn notInGraph(gpa: Allocator, io: Io, repo: *Repository, limit: usize) Self.Erro
             defer db.allocator().free(found.bytes);
             var commit = try object.Commit.parse(gpa, repo.objectFormat(), found.bytes);
             defer commit.deinit();
-            for (commit.parents) |parent| {
+            for (rev_walk.parentsOf(db, oid, commit.parents)) |parent| {
                 if (graph) |*g| if ((try g.find(parent)) != null) continue;
                 if ((try seen.getOrPut(gpa, parent)).found_existing) continue;
                 count += 1;

@@ -765,7 +765,7 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
     options.output_directory = try a.dupe(u8, options.output_directory);
 
     var diff_options = try patchDiffOptions(config, options);
-    const renames = try renameOptions(config, options.renames);
+    var renames = try renameOptions(config, options.renames);
 
     const prefix = try subjectPrefix(a, options);
 
@@ -774,6 +774,7 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
     if (repo.workDirectory() != null) own_attrs = try repo.loadAttrs(io);
     defer if (own_attrs) |*x| x.leave();
     const drivers: driver.Drivers = .{ .attrs = if (own_attrs) |*x| x else null, .work_dir = if (repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = config };
+    if (renames) |*r| r.drivers = drivers;
 
     const selected = try selectCommits(gpa, a, io, db, range, options, drivers) orelse return emptySeries(gpa, &arena_instance, options.output_directory);
     const list = selected.list;
@@ -781,12 +782,7 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
         options.cover_letter = null;
     };
 
-    // the boundary: the one commit outside the range the range grew from
-    const origin = try findOrigin(gpa, io, db, selected.in_list, selected.walked);
-
-    var total = list.len;
-    var start_number = options.start_number;
-    const numbered = if (options.keep_subject) false else options.numbered orelse (total > 1 or options.cover_letter != null);
+    const numbered = if (options.keep_subject) false else options.numbered orelse (list.len > 1 or options.cover_letter != null);
 
     const quote_path = options.quote_path orelse configuredQuotePath(config);
 
@@ -812,7 +808,7 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
         .quote_path = quote_path,
         .attrs = if (own_attrs) |*x| x else null,
         .prefix = prefix,
-        .total = if (options.keep_subject) -1 else if (numbered) @intCast(total + start_number - 1) else 0,
+        .total = if (options.keep_subject) -1 else if (numbered) @intCast(list.len - 1 + options.start_number) else 0,
     };
 
     var display: ?notes_mod.DisplayNotes = if (options.notes) |which| try .load(gpa, io, repo, which) else null;
@@ -838,19 +834,17 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
         if (options.thread) |t| ctx.message_id = try genMessageId(a, "cover", t);
         var text: std.ArrayList(u8) = .empty;
         ctx.nr = 0;
-        try coverLetter(&ctx, &text, cover, origin, list);
+        try coverLetter(&ctx, &text, cover, selected.origin, list);
         if (bases) |*b| try printBases(&ctx, &text, b);
         try printSignature(a, &text, options.signature);
         try mails.append(a, .{ .name = try fileName(&ctx, null, "cover-letter"), .text = text.items, .commit = null });
-        total += 1;
-        start_number -= 1;
     }
 
     var idx = list.len;
     while (idx > 0) {
         idx -= 1;
         const commit = list[idx];
-        ctx.nr = total + start_number - 1 - idx;
+        ctx.nr = list.len - 1 - idx + options.start_number;
         if (options.thread) |t| {
             if (ctx.message_id) |prev| {
                 if (t.style == .shallow and ctx.ref_ids.items.len > 0 and (options.cover_letter == null or ctx.nr > 1)) {
@@ -871,14 +865,11 @@ pub fn format(gpa: Allocator, io: Io, repo: *Repository, range: Range, given: Op
     return .{ .gpa = gpa, .arena = arena_instance.state, .mails = mails.items, .directory = options.output_directory };
 }
 
-/// What a series formats: its commits, newest first, those of them a
-/// merge does not leave out, and every commit the walk met, for finding
-/// where the range grew from.
-const Selected = struct { list: []const Oid, in_list: []const Oid, walked: []const Oid };
+/// What a series formats: its commits, newest first, and, for a cover
+/// letter, the one commit outside the range the range grew from, if it is
+/// one.
+const Selected = struct { list: []const Oid, origin: ?Oid };
 
-/// The commits of `range`, newest first, as `git format-patch` takes them:
-/// merges left out, at most `max_count`, and under `ignore_if_in_upstream`
-/// those whose patch id upstream has. `null` when there are none.
 /// How renames are found: as asked, or as `diff.renames` says.
 fn renameOptions(config: *const config_mod.Config, renames: Renames) Error!?diff.RenameOptions {
     return switch (renames) {
@@ -929,6 +920,9 @@ fn patchDiffOptions(config: *const config_mod.Config, options: Plan) Error!diff.
     });
 }
 
+/// The commits of `range`, newest first, as `git format-patch` takes them:
+/// merges left out, at most `max_count`, and under `ignore_if_in_upstream`
+/// those whose patch id upstream has. `null` when there are none.
 fn selectCommits(gpa: Allocator, a: Allocator, io: Io, db: *odb_mod.Odb, range: Range, options: Plan, drivers: driver.Drivers) Error!?Selected {
     var list: std.ArrayList(Oid) = .empty;
     var walk = rev_walk.Walk.init(gpa, db);
@@ -937,27 +931,29 @@ fn selectCommits(gpa: Allocator, a: Allocator, io: Io, db: *odb_mod.Odb, range: 
     if (range.upstream) |u| try walk.hide(u);
     for (range.exclude) |x| try walk.hide(x);
     if (options.topo_order) walk.sort = .topological;
-    var upstream_ids: std.ArrayList(Oid) = .empty;
+    var upstream: patch_id.Ids = .init(a, drivers);
     if (options.ignore_if_in_upstream and range.upstream != null) {
         if (range.upstream.?.eql(range.tip)) return null;
-        try upstreamPatchIds(gpa, a, io, db, range, drivers, &upstream_ids);
+        try upstreamChanges(gpa, io, db, range, &upstream);
     }
-    var in_list: std.ArrayList(Oid) = .empty;
-    var walked: std.ArrayList(Oid) = .empty;
+    var count: usize = 0;
+    var walked: Oid.Set = .empty;
+    var parents: std.ArrayList(Oid) = .empty;
     while (try walk.next(io)) |c| {
-        if (range.max_count) |n| if (in_list.items.len >= n) break;
-        try walked.append(a, c.oid);
+        if (range.max_count) |n| if (count >= n) break;
+        if (options.cover_letter != null) try walked.put(a, c.oid, {});
         if (c.parents.len > 1) continue;
-        try in_list.append(a, c.oid);
-        if (upstream_ids.items.len != 0) {
-            if (try patch_id.ofCommit(gpa, io, db, c.oid, drivers)) |id| {
-                if (containsOid(upstream_ids.items, id)) continue;
+        count += 1;
+        if (options.cover_letter != null) try parents.appendSlice(a, c.parents);
+        if (upstream.slots.count() != 0) {
+            if (try changeOf(gpa, io, db, c)) |change| {
+                if (try upstream.has(gpa, io, db, change)) continue;
             }
         }
         try list.append(a, c.oid);
     }
     if (list.items.len == 0) return null;
-    return .{ .list = list.items, .in_list = in_list.items, .walked = walked.items };
+    return .{ .list = list.items, .origin = findOrigin(parents.items, &walked) };
 }
 
 /// The subject prefix, as git builds it: `PATCH` or the caller's, with the
@@ -980,23 +976,33 @@ fn subjectPrefix(a: Allocator, options: Plan) Allocator.Error![]const u8 {
     return prefix.items;
 }
 
-/// The patch ids of the upstream's own commits, which
+/// The changes the upstream's own commits make, which
 /// `--ignore-if-in-upstream` leaves out of the series.
-fn upstreamPatchIds(gpa: Allocator, a: Allocator, io: Io, db: *odb_mod.Odb, range: Range, drivers: driver.Drivers, out: *std.ArrayList(Oid)) Error!void {
+fn upstreamChanges(gpa: Allocator, io: Io, db: *odb_mod.Odb, range: Range, out: *patch_id.Ids) Error!void {
     var back = rev_walk.Walk.init(gpa, db);
     defer back.deinit();
     // Asked only of a range with an upstream.
     try back.push(range.upstream.?);
     try back.hide(range.tip);
     while (try back.next(io)) |c| {
-        if (c.parents.len > 1) continue;
-        if (try patch_id.ofCommit(gpa, io, db, c.oid, drivers)) |id| try out.append(a, id);
+        if (try changeOf(gpa, io, db, c)) |change| try out.add(gpa, io, db, change);
     }
 }
 
-fn containsOid(oids: []const Oid, oid: Oid) bool {
-    for (oids) |o| if (o.eql(oid)) return true;
-    return false;
+/// The trees `c` goes between, or `null` for a merge, which has no patch
+/// id.
+fn changeOf(gpa: Allocator, io: Io, db: *odb_mod.Odb, c: rev_walk.Commit) Error!?diff.TreeInputs {
+    if (c.parents.len > 1) return null;
+    return .{ .old = if (c.parents.len == 1) try treeOf(gpa, io, db, c.parents[0]) else null, .new = c.tree };
+}
+
+fn treeOf(gpa: Allocator, io: Io, db: *odb_mod.Odb, oid: Oid) Error!Oid {
+    const found = try db.read(io, oid);
+    defer db.allocator().free(found.bytes);
+    if (found.type != .commit) return error.NotACommit;
+    var c = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
+    defer c.deinit();
+    return c.tree;
 }
 
 fn emptySeries(gpa: Allocator, arena: *std.heap.ArenaAllocator, directory: []const u8) Series {
@@ -1020,35 +1026,14 @@ fn autoBase(ctx: *Ctx, list: []const Oid, strict: bool) Error!?Oid {
 
 const mime_boundary_leader = "------------";
 
-fn findOrigin(gpa: Allocator, io: Io, db: *odb_mod.Odb, commits: []const Oid, walked: []const Oid) Error!?Oid {
-    var boundary: ?Oid = null;
-    var count: usize = 0;
-    for (commits) |c| {
-        const parents = try commitParents(gpa, io, db, c);
-        defer gpa.free(parents);
-        for (parents) |p| {
-            var inside = false;
-            for (walked) |o| {
-                if (o.eql(p)) inside = true;
-            }
-            if (inside) continue;
-            if (boundary) |b| {
-                if (b.eql(p)) continue;
-            }
-            count += 1;
-            if (boundary == null) boundary = p;
-        }
+fn findOrigin(parents: []const Oid, walked: *const Oid.Set) ?Oid {
+    var origin: ?Oid = null;
+    for (parents) |p| {
+        if (walked.contains(p)) continue;
+        if (origin) |known| if (!known.eql(p)) return null;
+        origin = p;
     }
-    return if (count == 1) boundary else null;
-}
-
-fn commitParents(gpa: Allocator, io: Io, db: *odb_mod.Odb, oid: Oid) Error![]Oid {
-    const found = try db.read(io, oid);
-    defer db.allocator().free(found.bytes);
-    if (found.type != .commit) return error.NotACommit;
-    var c = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
-    defer c.deinit();
-    return gpa.dupe(Oid, c.parents);
+    return origin;
 }
 
 fn genMessageId(a: Allocator, base: []const u8, t: MessageIds) Allocator.Error![]const u8 {
@@ -1099,14 +1084,13 @@ fn prepareBases(ctx: *Ctx, base: Oid, list: []const Oid) Error!Bases {
     walk.sort = .topological;
     for (list) |c| try walk.push(c);
     try walk.hide(base);
+    var listed: Oid.Set = .empty;
+    defer listed.deinit(gpa);
+    for (list) |c| try listed.put(gpa, c, {});
     var ids: std.ArrayList(Oid) = .empty;
     while (try walk.next(ctx.io)) |c| {
         if (c.parents.len > 1) continue;
-        var listed = false;
-        for (list) |l| {
-            if (l.eql(c.oid)) listed = true;
-        }
-        if (listed) continue;
+        if (listed.contains(c.oid)) continue;
         const id = (try patch_id.ofCommit(gpa, ctx.io, ctx.db, c.oid, ctx.drivers())) orelse continue;
         try ids.append(ctx.a, id);
     }
@@ -1401,11 +1385,11 @@ fn formatOne(ctx: *Ctx, out: *std.ArrayList(u8), oid: Oid) Error!void {
     try out.append(a, '\n');
     if (out.items.len <= beginning_of_body) try out.append(a, '\n');
     if (ctx.options.signoff) |who| {
-        const line = try a.print("Signed-off-by: {s} <{s}>\n", .{ who.name, who.email });
+        const sig: object.Signature = .{ .name = who.name, .email = who.email, .when_secs = 0, .offset_minutes = 0 };
+        const line = try message.signoffLine(a, sig);
         const trailers = try message.trailerSettings(a, ctx.repo.configuration());
         const footer: message.Footer = if (std.mem.eql(u8, out.items, line)) .ends_with_line else try message.conformingFooter(a, out.items, line, trailers);
         if (footer != .has_line) {
-            const sig: object.Signature = .{ .name = who.name, .email = who.email, .when_secs = 0, .offset_minutes = 0 };
             try message.appendSignoff(a, out, sig, trailers);
         }
     }
@@ -1424,8 +1408,9 @@ fn formatOne(ctx: *Ctx, out: *std.ArrayList(u8), oid: Oid) Error!void {
     }
 
     // the diff
-    const parent_tree: ?Oid = if (commit.parents.len == 0) null else blk: {
-        var parent = try readCommit(ctx, commit.parents[0]);
+    const parents = rev_walk.parentsOf(ctx.db, oid, commit.parents);
+    const parent_tree: ?Oid = if (parents.len == 0) null else blk: {
+        var parent = try readCommit(ctx, parents[0]);
         defer parent.deinit();
         break :blk parent.tree;
     };
@@ -1459,8 +1444,7 @@ fn sanitizedSubject(a: Allocator, subject: []const u8) Allocator.Error![]const u
 fn fileNameFor(ctx: *Ctx, subject: []const u8) Allocator.Error![]const u8 {
     const a = ctx.a;
     var name: std.ArrayList(u8) = .empty;
-    const max_len_signed: i64 = @as(i64, @intCast(ctx.options.filename_max_length)) - @as(i64, @intCast(ctx.options.suffix.len + 1));
-    var max_len: usize = if (max_len_signed < 0) 0 else @intCast(max_len_signed);
+    var max_len = ctx.options.filename_max_length -| (ctx.options.suffix.len + 1);
     const min_len = "0000-".len + ctx.options.suffix.len;
     if (ctx.options.filename_max_length <= min_len) max_len = min_len - ctx.options.suffix.len - 1;
     if (ctx.options.reroll_count) |v| {

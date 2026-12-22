@@ -7,6 +7,7 @@ const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const shakedown = @import("shakedown");
 
 const fast_import = @import("importer.zig");
 const object = @import("../object/object.zig");
@@ -376,6 +377,12 @@ test "what git's fast-import refuses is refused by name" {
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nM 100644 inline .git/config\ndata 0\n", .err = error.InvalidPath },
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nR nope there\n", .err = error.PathNotInBranch },
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 10\nshort", .err = error.TruncatedData },
+        // The stream ends, or goes on, where a file's or a note's inline data
+        // would begin.
+        .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nM 100644 inline f\n", .err = error.MissingData },
+        .{ .stream = "blob\nmark :1\ndata 0\ncommit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nM 100644 inline f\ncat-blob :1\n", .err = error.MissingData },
+        .{ .stream = "commit refs/heads/x\nmark :1\ncommitter A <a> 1 +0000\ndata 0\n\ncommit refs/notes/commits\ncommitter A <a> 1 +0000\ndata 0\nN inline :1\n", .err = error.MissingData },
+        .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nM 100644 inline f\nM 100644 inline g\ndata 0\n", .err = error.MissingData },
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nfrom refs/heads/x\n", .err = error.BranchFromItself },
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nfrom no-such-thing\n", .err = error.BadRevision },
         .{ .stream = "feature export-marks=m\n", .err = error.UnsafeFeature },
@@ -401,6 +408,10 @@ test "what git's fast-import refuses is refused by name" {
             return e;
         };
     }
+    // Nothing refused moved a ref.
+    const left = try refs(io, &git);
+    defer gpa.free(left);
+    try std.testing.expectEqualStrings("", left);
 }
 
 /// A commit stream writing one file `levels` directories down, `a/` each.
@@ -487,5 +498,47 @@ test "a pack of no more objects than fastimport.unpackLimit, else transfer.unpac
             std.debug.print("unpack limit case {d}\n", .{n});
             return err;
         };
+    }
+}
+
+/// The most bytes an import holds at once for a stream of `jumps` commits to
+/// one branch, each on from the other of two commits whose trees hold two
+/// hundred files, as the commits of an export with merges are.
+fn peakOfJumps(jumps: usize) !usize {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
+    defer repo.deinit(io);
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, "blob\nmark :1\ndata 2\na\n");
+    for (0..2) |line| {
+        try stream.print(gpa, "commit refs/heads/line{d}\nmark :{d}\ncommitter A <a> 1 +0000\ndata 0\n", .{ line, line + 2 });
+        for (0..200 + line) |i| try stream.print(gpa, "M 100644 :1 a-directory-of-many-files-with-names-of-some-length-{d}\n", .{i});
+        try stream.append(gpa, '\n');
+    }
+    for (0..jumps) |i| {
+        try stream.print(gpa, "commit refs/heads/main\ncommitter A <a> {d} +0000\ndata 0\nfrom :{d}\n", .{ i + 2, i % 2 + 2 });
+        try stream.appendSlice(gpa, "M 100644 :1 a-directory-of-many-files-with-names-of-some-length-7\n\n");
+    }
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var input: Io.Reader = .fixed(stream.items);
+    var report = try fast_import.import(counting.allocator(), io, &repo, &input, .{ .who = who });
+    defer report.deinit();
+    try expect.equal(@as(usize, 0), report.rejected.len);
+    return counting.peak_bytes;
+}
+
+test "an import lets go of the trees its branches leave, so what it holds does not grow with a tree per commit" {
+    const jumps = 60;
+    const once = try peakOfJumps(jumps);
+    const twice = try peakOfJumps(2 * jumps);
+    // Each commit's own object and its places in the tables are held; the
+    // two hundred entries of the tree it starts from are far more.
+    if (twice > once + jumps * 4096) {
+        std.debug.print("{d} commits hold {d} bytes, {d} hold {d}\n", .{ jumps, once, 2 * jumps, twice });
+        return error.TestUnexpectedResult;
     }
 }

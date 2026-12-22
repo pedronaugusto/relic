@@ -84,7 +84,8 @@ pub const Conflict = struct {
     /// What git leaves in the working tree for the path, and records in
     /// `AUTO_MERGE`, when content merging was requested: the conflict-marked
     /// blob, the surviving side of a modify/delete, our side where nothing
-    /// could be merged. `null` where the merged tree has nothing there.
+    /// could be merged. `null` where the merged tree has nothing there, and
+    /// in a stage-only merge.
     result: ?Side = null,
 
     /// Which stages the index holds for the path -- the shapes `git status`
@@ -196,7 +197,8 @@ pub const TreeOptions = struct {
 ///
 /// A path only one side changed takes that side; a path both changed the
 /// same way takes it once; every other path is left at stages 1, 2 and 3,
-/// contents unread. That is not what any git command does -- git's merge
+/// contents unread, and so is a file where the merge leaves a directory of
+/// its name. That is not what any git command does -- git's merge
 /// follows renames and merges files, and `content_merge` asks for that --
 /// but a caller that wants to decide every changed path itself starts
 /// here. `base` may be `null`, which is what an unrelated-histories merge
@@ -268,66 +270,38 @@ pub fn trees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: TreeInputs, optio
     var index: index_mod.Index = .initEmpty(gpa, db.objectFormat());
     errdefer index.deinit();
     var conflicts: std.ArrayList(Conflict) = .empty;
-    const our_dirs = try directoriesOf(arena, &our_entries);
-    const their_dirs = try directoriesOf(arena, &their_entries);
+    // The directories the merge leaves something in. A path that stays a
+    // file and is one of these is a conflict, whichever sides the two came
+    // from: one path cannot be both.
+    var directories: std.StringHashMapUnmanaged(void) = .empty;
+    for (paths.items) |path| {
+        const stays = switch (decide(base_entries.get(path), our_entries.get(path), their_entries.get(path))) {
+            .take => |side| side != null,
+            .conflict => true,
+        };
+        if (stays) try addDirectories(arena, &directories, path);
+    }
 
     for (paths.items) |path| {
         const b = base_entries.get(path);
         const o = our_entries.get(path);
         const t = their_entries.get(path);
-
-        // A directory on one side and a file on the other is a conflict
-        // whatever the contents are, because one path cannot be both.
-        if (our_dirs.contains(path) and t != null) {
-            try conflicts.append(arena, .{
-                .path = path,
-                .base = b,
-                .ours = o,
-                .theirs = t,
-                .kind = Conflict.Kind.of(b != null, o != null, t != null),
-            });
-            try stageAll(&index, path, b, o, t);
-            continue;
+        switch (decide(b, o, t)) {
+            .take => |taken| {
+                const side = taken orelse continue;
+                if (!directories.contains(path)) {
+                    try stage(&index, path, side, 0);
+                    continue;
+                }
+            },
+            .conflict => {},
         }
-        if (their_dirs.contains(path) and o != null) {
-            try conflicts.append(arena, .{
-                .path = path,
-                .base = b,
-                .ours = o,
-                .theirs = t,
-                .kind = Conflict.Kind.of(b != null, o != null, t != null),
-            });
-            try stageAll(&index, path, b, o, t);
-            continue;
-        }
-
-        if (sameSide(o, t)) {
-            if (o) |side| try stage(&index, path, side, 0);
-            continue;
-        }
-        if (sameSide(o, b)) {
-            // Only their side moved.
-            if (t) |side| try stage(&index, path, side, 0);
-            continue;
-        }
-        if (sameSide(t, b)) {
-            // Only our side moved.
-            if (o) |side| try stage(&index, path, side, 0);
-            continue;
-        }
-
-        const kind: Conflict.Kind = if (b == null)
-            .both_added
-        else if (o == null or t == null)
-            .modify_delete
-        else
-            .both_modified;
         try conflicts.append(arena, .{
             .path = path,
             .base = b,
             .ours = o,
             .theirs = t,
-            .kind = kind,
+            .kind = Conflict.Kind.of(b != null, o != null, t != null),
         });
         try stageAll(&index, path, b, o, t);
     }
@@ -399,22 +373,43 @@ fn sameSide(a: ?Side, b: ?Side) bool {
     return a.?.mode == b.?.mode and a.?.oid.eql(b.?.oid);
 }
 
-/// Every directory a side's paths are under, each once: a path is a
-/// directory on that side when it is one of these. Built once, so the
-/// check is not a walk of every path for every path.
-fn directoriesOf(arena: Allocator, entries: *const Entries) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var dirs: std.StringHashMapUnmanaged(void) = .empty;
-    var it = entries.keyIterator();
-    while (it.next()) |key| {
-        var end = key.len;
-        while (std.mem.findScalarLast(u8, key.*[0..end], '/')) |slash| {
-            const slot = try dirs.getOrPut(arena, key.*[0..slash]);
-            // A directory already met has its parents in already.
-            if (slot.found_existing) break;
-            end = slash;
-        }
+/// What a stage-only merge makes of a path by its three sides alone.
+const Decision = union(enum) {
+    /// The side the path takes, `null` where it goes.
+    take: ?Side,
+    /// Both sides changed it, differently.
+    conflict,
+};
+
+fn decide(base: ?Side, ours: ?Side, theirs: ?Side) Decision {
+    // The same on both sides, or only our side moved.
+    if (sameSide(ours, theirs) or sameSide(theirs, base)) return .{ .take = ours };
+    // Only their side moved.
+    if (sameSide(ours, base)) return .{ .take = theirs };
+    return .conflict;
+}
+
+/// Put every directory `path` is under in `directories`, which holds a
+/// directory's parents wherever it holds the directory.
+fn addDirectories(arena: Allocator, directories: *std.StringHashMapUnmanaged(void), path: []const u8) Allocator.Error!void {
+    var end = path.len;
+    while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
+        const slot = try directories.getOrPut(arena, path[0..slash]);
+        // A directory already met has its parents in already.
+        if (slot.found_existing) return;
+        end = slash;
     }
-    return dirs;
+}
+
+/// Whether `path` is under one of `files`.
+fn isUnder(files: *const std.StringHashMapUnmanaged(void), path: []const u8) bool {
+    if (files.count() == 0) return false;
+    var end = path.len;
+    while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
+        if (files.contains(path[0..slash])) return true;
+        end = slash;
+    }
+    return false;
 }
 
 fn stage(index: *index_mod.Index, path: []const u8, side: Side, at: u2) index_mod.Index.AddError!void {
@@ -481,19 +476,25 @@ pub fn tree(
 /// The tree of what a merge leaves behind, conflicts and all: for a
 /// content merge the tree it wrote, which is the one git records as
 /// `AUTO_MERGE` and `git merge-tree --write-tree` prints; for a stage-only
-/// one, every resolved path and our side of every conflicted one.
+/// one, every resolved path and our side of every conflicted one. Where
+/// our side of a conflict is a file and theirs a directory, that is our
+/// file, without what their side put under its name.
 pub fn conflictedTree(gpa: Allocator, io: Io, db: *odb_mod.Odb, result: *const Result) Self.Error!Oid {
     if (result.tree) |merged| return merged;
     var index: index_mod.Index = .initEmpty(gpa, db.objectFormat());
     defer index.deinit();
     var entries: std.ArrayList(index_mod.Entry) = .empty;
     defer entries.deinit(gpa);
-    for (result.index.entries.items) |entry| {
-        if (entry.stage == 0) try entries.append(gpa, .{ .path = entry.path, .oid = entry.oid, .mode = entry.mode });
-    }
+    var our_files: std.StringHashMapUnmanaged(void) = .empty;
+    defer our_files.deinit(gpa);
     for (result.conflicts) |conflict| {
-        const side = conflict.result orelse continue;
+        const side = conflict.ours orelse continue;
         try entries.append(gpa, .{ .path = conflict.path, .oid = side.oid, .mode = side.mode });
+        try our_files.put(gpa, conflict.path, {});
+    }
+    for (result.index.entries.items) |entry| {
+        if (entry.stage != 0 or isUnder(&our_files, entry.path)) continue;
+        try entries.append(gpa, .{ .path = entry.path, .oid = entry.oid, .mode = entry.mode });
     }
     try index.addMany(entries.items);
     const cache_tree = try index.cacheTree();
@@ -927,6 +928,84 @@ test "the content merge takes blob.whitespace, and reads a file 66 directories d
     try std.testing.expect(result.isClean());
     var hex: [hash.max_hex_len]u8 = undefined;
     try std.testing.expectEqualStrings(git_tree, (try tree(io, &db, &result)).hex(&hex));
+}
+
+/// The tree of `files`, each a path and its content, written to `db`.
+fn treeOfFiles(gpa: Allocator, io: Io, db: *odb_mod.Odb, files: []const [2][]const u8) !Oid {
+    var index: index_mod.Index = .initEmpty(gpa, db.objectFormat());
+    defer index.deinit();
+    for (files) |file| {
+        const oid = try db.write(io, .blob, file[1]);
+        try index.add(.{ .path = file[0], .oid = oid, .mode = .file });
+    }
+    const cache_tree = try index.cacheTree();
+    return cache_tree.rebuild(io, index.entries.items, db);
+}
+
+test "the tree of a stage-only merge holds our side of every conflicted path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+
+    const base = try treeOfFiles(gpa, io, &db, &.{ .{ "both", "base\n" }, .{ "file", "base\n" }, .{ "gone", "base\n" }, .{ "same", "same\n" } });
+    const ours = try treeOfFiles(gpa, io, &db, &.{ .{ "both", "ours\n" }, .{ "dir/in", "ours\n" }, .{ "file", "ours\n" }, .{ "same", "same\n" } });
+    // `file` is a directory here and `dir` a file, and `gone` is changed.
+    const theirs = try treeOfFiles(gpa, io, &db, &.{ .{ "both", "theirs\n" }, .{ "dir", "theirs\n" }, .{ "file/in", "theirs\n" }, .{ "gone", "theirs\n" }, .{ "new", "theirs\n" }, .{ "same", "same\n" } });
+    var result = try trees(gpa, io, &db, .{ .base = base, .ours = ours, .theirs = theirs }, .{});
+    defer result.deinit();
+    try expect.equal(@as(usize, 4), result.conflicts.len);
+
+    const expected = try treeOfFiles(gpa, io, &db, &.{ .{ "both", "ours\n" }, .{ "dir/in", "ours\n" }, .{ "file", "ours\n" }, .{ "new", "theirs\n" }, .{ "same", "same\n" } });
+    var expected_hex: [hash.max_hex_len]u8 = undefined;
+    var hex: [hash.max_hex_len]u8 = undefined;
+    try std.testing.expectEqualStrings(expected.hex(&expected_hex), (try conflictedTree(gpa, io, &db, &result)).hex(&hex));
+}
+
+test "a stage-only merge takes a file and a directory only one side exchanged, and conflicts where both are left" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+
+    const file = try treeOfFiles(gpa, io, &db, &.{ .{ "d", "file\n" }, .{ "keep", "k\n" } });
+    const directory = try treeOfFiles(gpa, io, &db, &.{ .{ "d/x", "x\n" }, .{ "keep", "k\n" } });
+    const neither = try treeOfFiles(gpa, io, &db, &.{.{ "keep", "k\n" }});
+    var expected_hex: [hash.max_hex_len]u8 = undefined;
+    var hex: [hash.max_hex_len]u8 = undefined;
+    for ([_][2]Oid{ .{ file, directory }, .{ directory, file } }) |change| {
+        const before, const after = change;
+        for ([_]TreeInputs{
+            .{ .base = before, .ours = after, .theirs = before },
+            .{ .base = before, .ours = before, .theirs = after },
+        }) |inputs| {
+            var result = try trees(gpa, io, &db, inputs, .{});
+            defer result.deinit();
+            try std.testing.expect(result.isClean());
+            try std.testing.expectEqualStrings(after.hex(&expected_hex), (try tree(io, &db, &result)).hex(&hex));
+        }
+    }
+
+    // Each side put its own there: the file is the conflict, and what the
+    // directory holds is resolved.
+    var ours = try trees(gpa, io, &db, .{ .base = neither, .ours = file, .theirs = directory }, .{});
+    defer ours.deinit();
+    var theirs = try trees(gpa, io, &db, .{ .base = neither, .ours = directory, .theirs = file }, .{});
+    defer theirs.deinit();
+    for ([_]*const Result{ &ours, &theirs }, [_]Conflict.Kind{ .added_by_ours, .added_by_theirs }) |result, kind| {
+        try expect.equal(@as(usize, 1), result.conflicts.len);
+        try std.testing.expectEqualStrings("d", result.conflicts[0].path);
+        try expect.equal(kind, result.conflicts[0].kind);
+        try std.testing.expect(result.index.find("d/x") != null);
+    }
 }
 
 test "fuzz: three-way blob merges never crash and an unchanged theirs preserves ours" {

@@ -64,7 +64,7 @@ pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     const dir = owned.borrow().*;
     try refs_mod.create(io, dir, options.format, .{ .shared = old.sharedPermissions() });
     {
-        var store = try refs_mod.Store.init(gpa, repo.objectFormat(), owned.borrow().*, owned.borrow().*, .{ .format = options.format, .reftable = old.reftableOptions(), .shared = old.sharedPermissions() });
+        var store = try refs_mod.Store.init(gpa, repo.objectFormat(), owned.borrow().*, owned.borrow().*, .{ .format = options.format, .reftable = old.reftableOptions(), .shared = old.sharedPermissions(), .fsync = old.reftableOptions().fsync });
         defer store.deinit();
         try copyRefs(gpa, io, repo, &store);
         if (options.reflogs) try copyLogs(gpa, io, old, &store);
@@ -73,22 +73,20 @@ pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     }
     if (options.dry_run) return .{ .dry_run_dir = try gpa.dupe(u8, dir_name) };
 
-    try refs_mod.removeOnDisk(gpa, io, old);
-    var it = dir.iterate();
+    // What moves is known before the old store goes: from there on, only a
+    // rename that fails leaves a ref behind, in the new store's directory.
     var moved: std.ArrayList([]u8) = .empty;
     defer {
         for (moved.items) |n| gpa.free(n);
         moved.deinit(gpa);
     }
+    var it = dir.iterate();
     while (try it.next(io)) |entry| {
         try moved.ensureUnusedCapacity(gpa, 1);
         moved.appendAssumeCapacity(try gpa.dupe(u8, entry.name));
     }
-    for (moved.items) |entry| {
-        var from_buf: [64]u8 = undefined;
-        const from = std.mem.print(&from_buf, "{s}/{s}", .{ dir_name, entry }) catch return error.NameTooLong;
-        try git_dir.rename(from, git_dir, entry, io);
-    }
+    try refs_mod.removeOnDisk(gpa, io, old);
+    for (moved.items) |entry| try dir.rename(entry, git_dir, entry, io);
     try git_dir.deleteDir(io, dir_name);
     try writeFormat(gpa, io, repo, options.format);
     return .{};
@@ -173,13 +171,15 @@ fn copyRefs(gpa: Allocator, io: Io, repo: *Repository, store: *refs_mod.Store) S
 fn copyLogs(gpa: Allocator, io: Io, old: *refs_mod.Store, store: *refs_mod.Store) Self.Error!void {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
-    const names = try old.logNames(gpa, arena_instance.allocator(), io, .{});
-    for (names) |name| {
-        var log = try old.readLog(gpa, io, name);
-        defer log.deinit();
-        try store.createLog(gpa, io, name);
-        for (log.entries) |entry| {
-            try store.appendLog(gpa, io, .{ .name = name, .old = entry.old, .new = entry.new }, .{ .who = entry.who, .message = entry.message, .policy = .always });
-        }
+    const arena = arena_instance.allocator();
+    const names = try old.logNames(gpa, arena, io, .{});
+    var read: std.ArrayList(refs_mod.Log) = .empty;
+    defer for (read.items) |*log| log.deinit();
+    const logs = try arena.alloc(refs_mod.Store.InitialLog, names.len);
+    for (names, logs) |name, *log| {
+        try read.ensureUnusedCapacity(arena, 1);
+        read.appendAssumeCapacity(try old.readLog(gpa, io, name));
+        log.* = .{ .name = name, .entries = read.items[read.items.len - 1].entries };
     }
+    try store.writeInitialLogs(gpa, io, logs);
 }

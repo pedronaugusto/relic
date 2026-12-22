@@ -259,11 +259,13 @@ test {
         _ = @import("index/guarantees_test.zig");
         _ = @import("object/guarantees_test.zig");
         _ = @import("odb/guarantees_test.zig");
+        _ = @import("odb/odb_test.zig");
         _ = @import("wire/guarantees_test.zig");
         _ = @import("diff/diff_test.zig");
         _ = @import("diff/blame_test.zig");
         _ = @import("diff/blame/ignore.zig");
         _ = @import("submodule/submodule_test.zig");
+        _ = @import("rev_walk/describe_test.zig");
         _ = @import("submodule/move_test.zig");
         _ = @import("submodule/diff_test.zig");
         _ = @import("submodule/branch_test.zig");
@@ -274,7 +276,11 @@ test {
         _ = @import("transport/transport_test.zig");
         _ = @import("transport/fetch_parallel_test.zig");
         _ = @import("commit/stash_test.zig");
+        _ = @import("commit/reset_test.zig");
+        _ = @import("commit/merging_test.zig");
+        _ = @import("commit/sequencer_test.zig");
         _ = @import("worktree/snapshot_test.zig");
+        _ = @import("worktree/sparse_checkout_test.zig");
         _ = @import("worktree/renames_test.zig");
         _ = @import("object/signing_test.zig");
         _ = @import("testing/embedded_repo.zig");
@@ -353,6 +359,7 @@ test {
         _ = @import("wire/promisors.zig");
         _ = @import("wire/promisors_test.zig");
         _ = @import("wire/url_test.zig");
+        _ = @import("wire/smart_http_test.zig");
         _ = @import("wire/credential_test.zig");
         _ = @import("wire/credential/cache.zig");
         _ = @import("testing/shared.zig");
@@ -362,6 +369,7 @@ test {
 
 test {
     _ = @import("odb/rev_index_test.zig");
+    _ = @import("index/cache_tree_test.zig");
     _ = @import("index/sparse_index_test.zig");
     _ = @import("index/untracked.zig");
     _ = @import("index/untracked_test.zig");
@@ -462,6 +470,7 @@ test {
     _ = @import("transport/upload_pack.zig");
     _ = @import("transport/receive_pack.zig");
     _ = @import("transport/alternate_refs.zig");
+    _ = @import("transport/connected.zig");
     _ = @import("archive/archive.zig");
     _ = @import("archive/remote.zig");
     _ = @import("transport/http_backend.zig");

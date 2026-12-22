@@ -3,6 +3,7 @@
 //! working tree's files, a submodule's `.git` file and `core.worktree`,
 //! and whether it refused.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
@@ -193,4 +194,168 @@ test "mv moves across the sparse cone only when asked, as git's does" {
     defer ours.deinit();
     for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.writeFile(io, "keep/k.txt", "changed\n");
     try compare(&theirs, &ours, 100, .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true } });
+}
+
+/// `fixture` under `core.ignoreCase`, with an untracked file in `dir`, and
+/// `DIR` there as `dir` itself or, where the filesystem tells them apart,
+/// beside it.
+fn foldedFixture() !testgit.Repo {
+    var repo = try fixture();
+    errdefer repo.deinit();
+    try repo.setConfig(io, "core.ignoreCase", "true");
+    try repo.writeFile(io, "dir/mine", "untracked\n");
+    repo.dir.createDir(io, "DIR", .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+    return repo;
+}
+
+/// What `foldedFixture` has in `dir` and in the index is still there.
+fn expectWhole(repo: *testgit.Repo, listed: []const u8) !void {
+    for ([_][]const u8{ "dir/b.txt", "dir/sub/c.txt", "dir/mine", "a.txt" }) |path| try repo.dir.access(io, path, .{});
+    const now = try repo.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(now);
+    try std.testing.expectEqualStrings(listed, now);
+}
+
+test "mv of a directory out of the sparse cone leaves what no entry has where it is" {
+    var ours = try remove_test.sparse();
+    defer ours.deinit();
+    try ours.writeFile(io, "keep/mine", "untracked\n");
+    try ours.dir.createDirPath(io, "keep/empty/deep");
+    var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer native.deinit(io);
+    var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"keep"}, .destination = "out", .sparse = true });
+    defer outcome.deinit();
+    try std.testing.expect(!outcome.refused());
+    const listed = try ours.run(io, &.{ "ls-files", "-t" });
+    defer gpa.free(listed);
+    try std.testing.expectEqualStrings("S out/keep/k.txt\nS out/o.txt\nH top.txt\n", listed);
+    const kept = try ours.readFile(io, "keep/mine");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("untracked\n", kept);
+    try expect.failure(error.FileNotFound, ours.dir.access(io, "keep/k.txt", .{}));
+}
+
+test "mv under -k leaves a directory it cannot rename whole, on the disk and in the index" {
+    for ([_]struct { destination: []const u8, reason: move_mod.Reason }{
+        .{ .destination = "nodir/new", .reason = .destination_directory_missing },
+        .{ .destination = "a.txt/new", .reason = .destination_parent_not_directory },
+        .{ .destination = "DIR", .reason = .into_itself },
+    }) |c| {
+        var ours = try foldedFixture();
+        defer ours.deinit();
+        const listed = try ours.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(listed);
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"dir"}, .destination = c.destination, .skip_errors = true });
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 0), outcome.renamed.len);
+        try expect.equal(@as(usize, 1), outcome.skipped.len);
+        try expect.equal(c.reason, outcome.skipped[0].reason);
+        try expectWhole(&ours, listed);
+    }
+}
+
+test "mv that fails at a later source puts the earlier ones back" {
+    var ours = try foldedFixture();
+    defer ours.deinit();
+    const listed = try ours.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(listed);
+    var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer native.deinit(io);
+    try expect.failure(error.DirectoryIntoItself, move_mod.move(gpa, io, &native, .{ .sources = &.{ "a.txt", "dir" }, .destination = "DIR" }));
+    try expectWhole(&ours, listed);
+}
+
+test "mv takes a source named twice once, or refuses it" {
+    const cases = [_]Case{
+        .{ .args = &.{ "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other" } },
+        .{ .args = &.{ "-k", "dir", "dir", "other" }, .options = .{ .sources = &.{ "dir", "dir" }, .destination = "other", .skip_errors = true } },
+        .{ .args = &.{ "a.txt", "a.txt", "other" }, .options = .{ .sources = &.{ "a.txt", "a.txt" }, .destination = "other" } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try fixture();
+        defer theirs.deinit();
+        var ours = try fixture();
+        defer ours.deinit();
+        try compare(&theirs, &ours, n, case);
+    }
+
+    // Outside the sparse cone, where git 2.56 aborts.
+    for ([_]bool{ false, true }) |skip_errors| {
+        var ours = try remove_test.sparse();
+        defer ours.deinit();
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{ "out/o.txt", "out/o.txt" }, .destination = "keep/", .sparse = true, .skip_errors = skip_errors });
+        defer outcome.deinit();
+        const refusal = if (skip_errors) outcome.skipped[0] else outcome.refusal.?;
+        try expect.equal(move_mod.Reason.multiple_sources, refusal.reason);
+        try expect.equal(@as(usize, @intFromBool(skip_errors)), outcome.renamed.len);
+        const listed = try ours.run(io, &.{ "ls-files", "keep", "out" });
+        defer gpa.free(listed);
+        try std.testing.expectEqualStrings(if (skip_errors) "keep/k.txt\nkeep/o.txt\n" else "keep/k.txt\nout/o.txt\n", listed);
+    }
+}
+
+test "mv writes what comes into the sparse cone under its attributes, and over nothing untracked, as git's does" {
+    const case: Case = .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/", .sparse = true } };
+    for ([_]bool{ false, true }, 0..) |in_the_way, n| {
+        var theirs = try remove_test.sparse();
+        defer theirs.deinit();
+        var ours = try remove_test.sparse();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            if (in_the_way) {
+                try repo.writeFile(io, "keep/o.txt", "mine\n");
+                continue;
+            }
+            try repo.writeFile(io, ".gitattributes", "*.txt text eol=crlf\n");
+            try repo.exec(io, &.{ "add", ".gitattributes" });
+            try repo.exec(io, &.{ "commit", "-qm", "attributes" });
+        }
+        try compare(&theirs, &ours, n, case);
+        const expected = try theirs.dir.readFileAlloc(io, "keep/o.txt", gpa, .unlimited);
+        defer gpa.free(expected);
+        const actual = try ours.dir.readFileAlloc(io, "keep/o.txt", gpa, .unlimited);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "mv into the sparse cone leaves a file or a link where it needs a directory, as git's does" {
+    for ([_]bool{ false, true }, 0..) |link, n| {
+        if (link and builtin.target.os.tag == .windows) continue;
+        var theirs = try remove_test.sparse();
+        defer theirs.deinit();
+        var ours = try remove_test.sparse();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            if (link) try repo.dir.symLink(io, "..", "keep/at", .{}) else try repo.writeFile(io, "keep/at", "mine\n");
+        }
+        try compare(&theirs, &ours, n, .{
+            .args = &.{ "--sparse", "out/o.txt", "keep/at/o.txt" },
+            .options = .{ .sources = &.{"out/o.txt"}, .destination = "keep/at/o.txt", .sparse = true },
+        });
+        const found = try ours.dir.statFile(io, "keep/at", .{ .follow_symlinks = false });
+        try expect.equal(if (link) std.Io.File.Kind.sym_link else .file, found.kind);
+    }
+}
+
+test "mv that fails after a directory moved connects the submodules in it where they were" {
+    var ours = try withSubmodules(true);
+    defer ours.deinit();
+    try ours.exec(io, &.{ "mv", "sub", "other", "deps" });
+    try ours.exec(io, &.{ "commit", "-qm", "nested" });
+    try ours.setConfig(io, "core.configLockTimeout", "0");
+    const before = try remove_test.state(&ours);
+    defer gpa.free(before);
+    // `deps/other` is connected at its new path before `deps/sub` cannot be.
+    try ours.writeFile(io, ".git/modules/sub/config.lock", "");
+    var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer native.deinit(io);
+    try expect.failure(error.LockHeld, move_mod.move(gpa, io, &native, .{ .sources = &.{"deps"}, .destination = "moved" }));
+    const after = try remove_test.state(&ours);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
 }

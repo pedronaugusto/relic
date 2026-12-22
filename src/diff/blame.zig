@@ -14,7 +14,8 @@
 //!
 //! Commits are taken newest first by committer date, as git takes them; a
 //! commit that receives suspects after it was taken is taken again, so the
-//! answer does not depend on the order.
+//! answer does not depend on the order. A shallow repository's boundary has
+//! no parents here, so the lines that reach it are its own.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -35,6 +36,7 @@ const driver_mod = @import("driver.zig");
 const attributes = @import("../patterns.zig").attributes;
 const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
+const rev_walk = @import("../walk/walk.zig");
 const sorting = @import("../sorting.zig");
 const parallax = @import("parallax");
 
@@ -130,14 +132,14 @@ pub fn file(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: O
 
     // One workspace for every diff the walk takes: after the first, a diff
     // allocates only where it needs more room than any before it.
-    var s: Scoreboard = .{ .gpa = gpa, .arena = work.allocator(), .io = io, .db = db, .options = options, .differ = .init(gpa) };
-    defer s.differ.deinit();
+    var s: Scoreboard = .{ .gpa = gpa, .arena = work.allocator(), .io = io, .db = db, .options = options, .differ = .init(gpa), .scratch = .init(gpa) };
+    defer s.deinit();
     const start = try s.node(commit);
     const found = (try s.entryAt(start.tree, path)) orelse return error.PathNotFound;
     if (!found.mode.isBlob()) return error.PathNotFound;
     const origin = try s.origin(start, path, found.oid);
     const line_count = try lineCount(try s.textFor(origin));
-    try origin.suspects.ensureTotalCapacity(s.arena, line_count);
+    try origin.suspects.ensureTotalCapacity(s.gpa, line_count);
     for (0..line_count) |i| origin.suspects.appendAssumeCapacity(.{ .final = @intCast(i), .at = @intCast(i) });
     try s.enqueue(start);
 
@@ -300,7 +302,11 @@ const Origin = struct {
     commit: Oid,
     path: []const u8,
     blob: Oid,
+    /// The walk's `gpa`'s, freed once every line is passed on or settled.
     suspects: std.ArrayList(Suspect) = .empty,
+    /// What `textFor` found, the database's allocator's; held while the
+    /// walk has the file in hand (`Scoreboard.finished`).
+    text: ?[]u8 = null,
 };
 
 /// A commit as the walk knows it.
@@ -330,21 +336,35 @@ fn newerFirst(_: void, a: *Node, b: *Node) std.math.Order {
     return std.math.order(b.time, a.time);
 }
 
+/// The walk. What it holds of the file's content is what the commits still
+/// to be taken need: a version's text and its suspected lines go when its
+/// commit is done, so a long history costs no more than a short one but for
+/// the commits' names.
 const Scoreboard = struct {
     gpa: Allocator,
+    /// What lasts as long as the walk: the commits, their paths, and the
+    /// lines settled.
     arena: Allocator,
+    /// What lasts one `pass`.
+    scratch: std.heap.ArenaAllocator,
     io: Io,
     db: *odb_mod.Odb,
     options: Options,
     nodes: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, *Node) = .empty,
-    /// Each blob's bytes, read once.
-    texts: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, []const u8) = .empty,
-    /// Each origin's converted text, by blob and path.
-    converted: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The workspace every diff of the walk is taken in.
     differ: parallax.Differ,
     queue: std.PriorityQueue(*Node, void, newerFirst) = .empty,
     guilty: std.ArrayList(Guilty) = .empty,
+
+    fn deinit(s: *Scoreboard) void {
+        var it = s.nodes.valueIterator();
+        while (it.next()) |n| for (n.*.origins.items) |o| {
+            o.suspects.deinit(s.gpa);
+            s.dropText(o);
+        };
+        s.scratch.deinit();
+        s.differ.deinit();
+    }
 
     fn node(s: *Scoreboard, oid: Oid) Error!*Node {
         if (s.nodes.get(oid.bytes)) |n| return n;
@@ -357,7 +377,7 @@ const Scoreboard = struct {
         n.* = .{
             .oid = oid,
             .tree = parsed.tree,
-            .parents = try s.arena.dupe(Oid, parsed.parents),
+            .parents = try s.arena.dupe(Oid, rev_walk.parentsOf(s.db, oid, parsed.parents)),
             .time = parsed.committer.when_secs,
         };
         try s.nodes.put(s.arena, oid.bytes, n);
@@ -382,30 +402,42 @@ const Scoreboard = struct {
     }
 
     /// An origin's text: its blob's bytes, or as its driver's `textconv`
-    /// writes them (git's `textconv_object`), each made once.
-    fn textFor(s: *Scoreboard, o: *const Origin) Error![]const u8 {
-        const tc = s.options.textconv orelse return s.textOf(o.blob);
-        const key = try s.arena.print("{x}:{s}", .{ &o.blob.bytes, o.path });
-        if (s.converted.get(key)) |t| return t;
-        const bytes = try s.textOf(o.blob);
-        const drivers = s.options.drivers;
-        const driver = try drivers.of(s.arena, s.io, .{ .path = o.path, .mode = try s.modeAt(o) });
-        const text = if (try driver.conversion(drivers.config)) |conversion|
-            try tc.convert(s.arena, s.io, .{ .conversion = conversion, .path = o.path, .blob = o.blob, .bytes = bytes })
-        else
-            bytes;
-        try s.converted.put(s.arena, key, text);
+    /// writes them (git's `textconv_object`), the origin's until the walk
+    /// is done with it.
+    fn textFor(s: *Scoreboard, o: *Origin) Error![]const u8 {
+        if (o.text) |text| return text;
+        const owner = s.db.allocator();
+        const found = try s.db.read(s.io, o.blob);
+        const converted: ?[]u8 = convert: {
+            errdefer owner.free(found.bytes);
+            const tc = s.options.textconv orelse break :convert null;
+            const a = s.scratch.allocator();
+            const drivers = s.options.drivers;
+            const driver = try drivers.of(a, s.io, .{ .path = o.path, .mode = try s.modeAt(o) });
+            const conversion = (try driver.conversion(drivers.config)) orelse break :convert null;
+            const written = try tc.convert(a, s.io, .{ .conversion = conversion, .path = o.path, .blob = o.blob, .bytes = found.bytes });
+            break :convert try owner.dupe(u8, written);
+        };
+        if (converted != null) owner.free(found.bytes);
+        const text = converted orelse found.bytes;
+        o.text = text;
         return text;
     }
 
-    /// A blob's bytes, read once.
-    fn textOf(s: *Scoreboard, blob: Oid) Error![]const u8 {
-        if (s.texts.get(blob.bytes)) |t| return t;
-        const found = try s.db.read(s.io, blob);
-        defer s.db.allocator().free(found.bytes);
-        const bytes = try s.arena.dupe(u8, found.bytes);
-        try s.texts.put(s.arena, blob.bytes, bytes);
-        return bytes;
+    fn dropText(s: *Scoreboard, o: *Origin) void {
+        if (o.text) |text| s.db.allocator().free(text);
+        o.text = null;
+    }
+
+    /// git's end of `pass_blame`: `o`'s lines are settled or passed on, and
+    /// its text goes, as does that of a parent's copy that took none.
+    fn finished(s: *Scoreboard, o: *Origin, scapegoats: []const ?*Origin) void {
+        for (scapegoats) |maybe| {
+            const p_origin = maybe orelse continue;
+            if (p_origin.suspects.items.len == 0) s.dropText(p_origin);
+        }
+        s.dropText(o);
+        o.suspects.clearAndFree(s.gpa);
     }
 
     /// The entry at `path` under `tree`, or `null`.
@@ -426,8 +458,11 @@ const Scoreboard = struct {
 
     /// git's `pass_blame` for one origin.
     fn pass(s: *Scoreboard, n: *Node, o: *Origin) Error!void {
-        const scapegoats = try s.arena.alloc(?*Origin, n.parents.len);
+        // A rename's candidates are not kept for the next pass.
+        _ = s.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        const scapegoats = try s.scratch.allocator().alloc(?*Origin, n.parents.len);
         @memset(scapegoats, null);
+        defer s.finished(o, scapegoats);
         const passes: usize = if (s.options.follow_renames) 2 else 1;
         for (0..passes) |round| {
             for (n.parents, 0..) |parent_oid, i| {
@@ -436,9 +471,11 @@ const Scoreboard = struct {
                 const found = if (round == 0) try s.samePath(parent, o) else try s.renamedFrom(n, parent, o);
                 const p_origin = found orelse continue;
                 if (p_origin.blob.eql(o.blob)) {
-                    // The parent has this very file: everything is its.
-                    try p_origin.suspects.appendSlice(s.arena, o.suspects.items);
-                    o.suspects.clearRetainingCapacity();
+                    // The parent has this very file: everything is its, the
+                    // text too, where the same driver converts it.
+                    try p_origin.suspects.appendSlice(s.gpa, o.suspects.items);
+                    if (p_origin.text == null and (s.options.textconv == null or std.mem.eql(u8, p_origin.path, o.path)))
+                        std.mem.swap(?[]u8, &p_origin.text, &o.text);
                     try s.enqueue(parent);
                     return;
                 }
@@ -464,7 +501,6 @@ const Scoreboard = struct {
         };
         // What no parent took is this commit's.
         for (o.suspects.items) |l| try s.guilty.append(s.arena, .{ .final = l.final, .at = l.at, .origin = o, .ignored = l.ignored, .unblamable = l.unblamable });
-        o.suspects.clearRetainingCapacity();
     }
 
     /// git's `find_origin`: the file at the same path in the parent, when
@@ -490,6 +526,7 @@ const Scoreboard = struct {
         if (try s.entryAt(parent.tree, o.path)) |entry| {
             if (!entry.mode.isTree()) return null;
         }
+        const a = s.scratch.allocator();
         var changes = try diff.tree(s.gpa, s.io, s.db, .{ .old = parent.tree, .new = n.tree }, .{});
         defer changes.deinit();
         var queue: std.ArrayList(*rename.Pair) = .empty;
@@ -498,22 +535,22 @@ const Scoreboard = struct {
             const is_source = c.status == .deleted;
             const is_target = c.status == .added and std.mem.eql(u8, c.new.?.path, o.path);
             if (!is_source and !is_target) continue;
-            const one = try s.arena.create(rename.Spec);
-            const two = try s.arena.create(rename.Spec);
+            const one = try a.create(rename.Spec);
+            const two = try a.create(rename.Spec);
             if (is_source) {
-                one.* = .{ .path = try s.arena.dupe(u8, c.old.?.path), .mode = c.old.?.mode.raw(), .oid = c.old.?.oid };
+                one.* = .{ .path = try a.dupe(u8, c.old.?.path), .mode = c.old.?.mode.raw(), .oid = c.old.?.oid };
                 two.* = .{ .path = one.path, .oid = Oid.zero(s.db.objectFormat()) };
             } else {
                 two.* = .{ .path = o.path, .mode = c.new.?.mode.raw(), .oid = c.new.?.oid };
                 one.* = .{ .path = o.path, .oid = Oid.zero(s.db.objectFormat()) };
             }
-            const p = try s.arena.create(rename.Pair);
+            const p = try a.create(rename.Pair);
             p.* = .{ .one = one, .two = two };
-            try queue.append(s.arena, p);
+            try queue.append(a, p);
             if (is_target) target = p;
         }
         const wanted = target orelse return null;
-        _ = try rename.detect(s.arena, s.io, s.db, &queue, .{});
+        _ = try rename.detect(a, s.io, s.db, &queue, .{ .drivers = s.options.drivers });
         if (!wanted.renamed) return null;
         const found = try s.origin(parent, wanted.one.path, wanted.one.oid);
         return found;
@@ -538,10 +575,11 @@ const Scoreboard = struct {
         var target_prints: []const blame_ignore.Fingerprint = &.{};
         var guesses: []const []const blame_ignore.Guess = &.{};
         if (ignoring) {
-            parent_prints = try blame_ignore.fingerprints(s.arena, old);
-            target_prints = try blame_ignore.fingerprints(s.arena, new);
-            const all = try s.arena.alloc([]const blame_ignore.Guess, changes.len);
-            for (changes, all) |ch, *g| g.* = try blame_ignore.guess(s.arena, parent_prints, target_prints, .{
+            const a = s.scratch.allocator();
+            parent_prints = try blame_ignore.fingerprints(a, old);
+            target_prints = try blame_ignore.fingerprints(a, new);
+            const all = try a.alloc([]const blame_ignore.Guess, changes.len);
+            for (changes, all) |ch, *g| g.* = try blame_ignore.guess(a, parent_prints, target_prints, .{
                 .target_start = ch.new_start,
                 .target_end = ch.new_start + ch.new_len,
                 .parent_start = ch.old_start,
@@ -560,7 +598,7 @@ const Scoreboard = struct {
             if (c < changes.len and changes[c].new_start <= l.at) {
                 if (ignoring) {
                     if (guesses[c][l.at - changes[c].new_start]) |at| {
-                        try parent.suspects.append(s.arena, .{ .final = l.final, .at = at, .ignored = true, .unblamable = l.unblamable });
+                        try parent.suspects.append(s.gpa, .{ .final = l.final, .at = at, .ignored = true, .unblamable = l.unblamable });
                         continue;
                     }
                     var stays = l;
@@ -574,7 +612,7 @@ const Scoreboard = struct {
                 kept += 1;
                 continue;
             }
-            try parent.suspects.append(s.arena, .{ .final = l.final, .at = @intCast(@as(i64, l.at) + offset), .ignored = l.ignored, .unblamable = l.unblamable });
+            try parent.suspects.append(s.gpa, .{ .final = l.final, .at = @intCast(@as(i64, l.at) + offset), .ignored = l.ignored, .unblamable = l.unblamable });
         }
         target.suspects.shrinkRetainingCapacity(kept);
     }

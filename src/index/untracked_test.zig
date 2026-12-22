@@ -157,10 +157,7 @@ test "a path that joins or leaves the index invalidates git's directories, and g
             var locked = try native.lockIndex(io);
             defer locked.deinit(io);
             for (change.add) |path| _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(), .prefix = path });
-            for (change.remove) |path| {
-                if (locked.index.cache_tree) |*tree| tree.invalidate(path);
-                _ = locked.index.remove(path);
-            }
+            for (change.remove) |path| _ = locked.index.remove(path);
             try locked.commit(io);
         }
 
@@ -181,4 +178,37 @@ test "a path that joins or leaves the index invalidates git's directories, and g
         defer gpa.free(got);
         try std.testing.expectEqualStrings(want, got);
     };
+}
+
+test "an untracked cache nested past any tree is dropped, and the index read" {
+    var index: index_mod.Index = .initEmpty(gpa, .sha1);
+    defer index.deinit();
+    const plain = try index.toBytes(.{});
+    defer gpa.free(plain);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    // No ident, the two exclude files' stats, the flags, their objects and
+    // no per-directory file.
+    try data.append(gpa, 0);
+    try data.appendNTimes(gpa, 0, 36 + 36 + 4 + 20 + 20);
+    try data.append(gpa, 0);
+    // One directory counted, then each holding nothing untracked and one
+    // more directory.
+    try data.append(gpa, 1);
+    for (0..300_000) |_| try data.appendSlice(gpa, "\x00\x01x\x00");
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try bytes.appendSlice(gpa, plain[0 .. plain.len - 20]);
+    try bytes.appendSlice(gpa, "UNTR");
+    var size: [4]u8 = undefined;
+    std.mem.writeInt(u32, &size, @intCast(data.items.len), .big);
+    try bytes.appendSlice(gpa, &size);
+    try bytes.appendSlice(gpa, data.items);
+    var hasher: hash.Hasher = .init(.sha1);
+    hasher.update(bytes.items);
+    try bytes.appendSlice(gpa, hasher.final().raw());
+    var read = try index_mod.Index.parse(gpa, .sha1, bytes.items);
+    defer read.deinit();
+    try std.testing.expect(read.untracked == null);
+    try std.testing.expect(read.dropped.untracked_cache);
 }

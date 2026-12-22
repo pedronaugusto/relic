@@ -17,8 +17,8 @@
 //!   turns that off with `push.Options.lfs.mode = .off` should not hand
 //!   `Native` to the runner it runs `pre-push` with.
 //!
-//! Whose a lock is comes from the cache `lfslocks` keeps, so none of these
-//! asks the server, as none of git-lfs's does.
+//! Whose a lock is comes from the cache `lfslocks` keeps, every ref's of it,
+//! so none of these asks the server, as none of git-lfs's does.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +29,7 @@ const hash = core.hash;
 const object = core.object;
 const repo_mod = core.repo;
 const diff = core.diff;
+const rev_walk = core.walk.engine;
 const hooks = core.hooks;
 const lfslocks = @import("locks.zig");
 
@@ -84,14 +85,15 @@ pub const Native = struct {
             }
         } else if (std.mem.eql(u8, event, "post-commit")) {
             const head = (try n.repo.head(io)) orelse return;
-            defer n.gpa.free(head.name);
+            defer n.repo.allocator().free(head.name);
             const found = try n.repo.objectDatabase().read(io, head.oid);
             defer n.repo.objectDatabase().allocator().free(found.bytes);
             var commit = try object.Commit.parse(arena, n.repo.objectFormat(), found.bytes);
             defer commit.deinit();
             // git's diff-tree of a root commit lists nothing.
-            if (commit.parents.len == 0) return;
-            paths = try n.changed(arena, io, commit.parents[0], head.oid);
+            const parents = rev_walk.parentsOf(n.repo.objectDatabase(), head.oid, commit.parents);
+            if (parents.len == 0) return;
+            paths = try n.changed(arena, io, parents[0], head.oid);
         } else if (!std.mem.eql(u8, event, "post-merge")) return;
         n.fixed = try lfslocks.fixWriteFlags(n.gpa, io, n.repo, .{ .paths = paths, .environ = environ });
     }

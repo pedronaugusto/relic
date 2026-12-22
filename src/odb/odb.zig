@@ -11,6 +11,8 @@ const reachability = @import("bitmap/reachability.zig");
 const midx = @import("midx.zig");
 const mtimes = @import("mtimes.zig");
 const store_input = @import("store_input.zig");
+const retention = @import("keep.zig");
+const warning = @import("../report.zig").warning;
 // The modules relic's API puts under this one, as `relic.odb.<name>`.
 const pack = @import("pack.zig");
 const delta = @import("../codec.zig").delta;
@@ -76,6 +78,7 @@ const AlternateEntry = struct {
 };
 
 const c_quote = @import("../text.zig").c_quote;
+const percent = @import("../text.zig").percent;
 const date = @import("../text.zig").date;
 
 fn nextAlternate(gpa: Allocator, text: []const u8, cursor: *usize) Allocator.Error!?AlternateEntry {
@@ -142,6 +145,7 @@ fn appendAlternatePath(gpa: Allocator, out: *std.ArrayList(u8), path: []const u8
 }
 
 const storage = @import("state.zig");
+const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
 const Source = storage.Source;
 const DeflateState = storage.DeflateState;
 
@@ -189,7 +193,7 @@ pub const Odb = struct {
     /// are not.
     replacements: Replacements = .{},
     /// What `index_pack` reads this database's objects through.
-    reception: database.Source = .{ .vtable = &.{ .read = receptionRead, .header = receptionHeader, .exists = receptionExists, .same = receptionSame } },
+    reception: database.Source = .{ .vtable = &.{ .read = receptionRead, .header = receptionHeader, .exists = receptionExists, .same = receptionSame, .in_pack = receptionInPack, .loose_fans = receptionLooseFans, .loose_names = receptionLooseNames } },
 
     /// What reads take in place of what.
     pub const Replacements = struct {
@@ -296,6 +300,33 @@ pub const Odb = struct {
             left -= n;
         }
         return true;
+    }
+
+    fn receptionInPack(source: *database.Source, oid: Oid) policy_mod.Error!bool {
+        const odb: *Odb = @fieldParentPtr("reception", source);
+        return odb.isEmptyTree(oid) or try odb.isPacked(oid);
+    }
+
+    fn receptionLooseFans(source: *database.Source, io: Io) policy_mod.Error!database.Fans {
+        const odb: *Odb = @fieldParentPtr("reception", source);
+        var fans: database.Fans = .empty;
+        for (odb.backendData().sources.items) |s| fans.setUnion(try listFans(io, s.directory()));
+        return fans;
+    }
+
+    fn receptionLooseNames(source: *database.Source, io: Io, gpa: Allocator, fan: u8, names: *Oid.Set) policy_mod.Error!void {
+        const odb: *Odb = @fieldParentPtr("reception", source);
+        const hex = std.fmt.hex(fan);
+        for (odb.backendData().sources.items) |s| {
+            var opened = (try opening.openDirectory(io, s.directory(), &hex)) orelse continue;
+            defer opened.deinit(io);
+            var it = opened.borrow().*.iterate();
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .directory) continue;
+                const oid = looseFileOid(odb.backendData().kind, &hex, entry.name) orelse continue;
+                try names.put(gpa, oid, {});
+            }
+        }
     }
 
     /// Read every object as stored until `resumeReplacements` is given what
@@ -405,19 +436,54 @@ pub const Odb = struct {
         unreachable;
     }
 
-    /// The optional reachability bitmap, opened on first use and kept until refresh.
+    /// The optional reachability bitmap, opened on first use and kept while
+    /// the packs and the multi-pack index it was found beside are the ones
+    /// there.
     /// Malformed or unsupported optional data falls back to object traversal.
     pub fn reachabilityBitmap(db: *Odb, io: Io) ErrorNamespace.Error!?*const reachability.Store {
         const data = db.backendData();
         if (!data.options.use_bitmaps or db.shallow.count() != 0) return null;
+        const packs_at = db.writableSource().changes;
+        if (data.bitmap_at != packs_at) db.clearBitmap();
         if (!data.bitmap_checked) {
-            data.bitmap = reachability.Store.open(data.gpa, io, db.objectsDirectory(), data.kind) catch |err| blk: {
-                if (opening.readRefusal(err)) return @errorCast(err);
-                break :blk null;
-            };
+            data.bitmap = try db.openBitmap(io);
             data.bitmap_checked = true;
+            data.bitmap_at = packs_at;
         }
         return if (data.bitmap) |*value| value else null;
+    }
+
+    /// The first bitmap that reads, as git looks for one: beside the
+    /// multi-pack index, then beside a pack, of those held open. A bitmap of
+    /// a pack not held is no one's, and is not opened.
+    fn openBitmap(db: *Odb, io: Io) ErrorNamespace.Error!?reachability.Store {
+        const gpa = db.backendData().gpa;
+        const source = db.writableSource();
+        const dir = source.packDirectory() orelse return null;
+        if (source.midx_matched) if (source.midx) |*index| {
+            const all_held = for (source.midx_packs.items) |at| {
+                if (at == null) break false;
+            } else true;
+            if (all_held) if (try usableBitmap(reachability.Store.ofMidx(gpa, io, dir, index))) |store| return store;
+        };
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const base = reachability.Store.packBase(entry.name) orelse continue;
+            const named = for (source.packs.items) |named| {
+                if (std.mem.eql(u8, named.name, base)) break named;
+            } else continue;
+            if (try usableBitmap(reachability.Store.ofPack(gpa, io, dir, base, named.pack.index))) |store| return store;
+        }
+        return null;
+    }
+
+    /// `opened`, a bitmap that does not read as one taken as none. A refusal
+    /// to read its file is still an error.
+    fn usableBitmap(opened: reachability.Error!?reachability.Store) ErrorNamespace.Error!?reachability.Store {
+        return opened catch |err| {
+            if (opening.readRefusal(err)) return @errorCast(err);
+            return null;
+        };
     }
 
     fn clearBitmap(db: *Odb) void {
@@ -520,10 +586,20 @@ pub const Odb = struct {
         return .{ .gpa = gpa, .text = file, .paths = try paths.toOwnedSlice(gpa) };
     }
 
+    /// Errors from changing the alternates file.
+    pub const AlternatesError = ErrorNamespace.Error || fs.LockError || fs.CommitError;
+
     /// Append one object-directory path if it is not already named. The
     /// newly named objects are available through this open database at once.
-    pub fn addAlternate(odb: *Odb, io: Io, path: []const u8) ErrorNamespace.Error!void {
+    /// The file is read and replaced under `info/alternates.lock`, as git's
+    /// `add_to_alternates_file` does: while another process holds it,
+    /// `error.LockHeld`, and the file is as it was.
+    pub fn addAlternate(odb: *Odb, io: Io, path: []const u8) AlternatesError!void {
         if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidAlternatePath;
+        var buffer: [1024]u8 = undefined;
+        try odb.backendData().sources.items[0].directory().createDirPath(io, "info");
+        var lock = try odb.lockAlternates(io, &buffer);
+        defer lock.deinit(io);
         var listed = try odb.listAlternates(odb.backendData().gpa, io);
         defer listed.deinit();
         for (listed.paths) |existing| if (std.mem.eql(u8, existing, path)) return;
@@ -533,7 +609,7 @@ pub const Odb = struct {
         if (content.items.len != 0 and content.items[content.items.len - 1] != '\n') try content.append(odb.backendData().gpa, '\n');
         try appendAlternatePath(odb.backendData().gpa, &content, path);
         try content.append(odb.backendData().gpa, '\n');
-        try odb.writeAlternates(io, content.items);
+        try odb.writeAlternates(io, &lock, content.items);
     }
 
     /// Read the objects of `objects_dir` too, after this database's own and
@@ -562,8 +638,16 @@ pub const Odb = struct {
     }
 
     /// Remove every direct line naming `path`, preserving other paths and
-    /// comments. A path absent from the file changes nothing.
-    pub fn removeAlternate(odb: *Odb, io: Io, path: []const u8) ErrorNamespace.Error!void {
+    /// comments. A path absent from the file changes nothing. Under the lock
+    /// `addAlternate` takes.
+    pub fn removeAlternate(odb: *Odb, io: Io, path: []const u8) AlternatesError!void {
+        var buffer: [1024]u8 = undefined;
+        var lock = odb.lockAlternates(io, &buffer) catch |err| switch (err) {
+            // No `info` directory, so no file in it.
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer lock.deinit(io);
         var listed = try odb.listAlternates(odb.backendData().gpa, io);
         defer listed.deinit();
         var content: std.ArrayList(u8) = .empty;
@@ -580,21 +664,56 @@ pub const Odb = struct {
             }
             try content.appendSlice(odb.backendData().gpa, listed.text[entry.start..entry.end]);
         }
-        if (changed) try odb.writeAlternates(io, content.items);
+        if (changed) try odb.writeAlternates(io, &lock, content.items);
     }
 
-    fn writeAlternates(odb: *Odb, io: Io, content: []const u8) ErrorNamespace.Error!void {
-        if (content.len > 1 << 20) return error.AlternatesTooLarge;
-        const dir = odb.backendData().sources.items[0].directory();
-        try dir.createDirPath(io, "info");
+    /// The lock on `info/alternates`, held from before the file is read to
+    /// the rename or the removal that ends it, so no other's line is lost
+    /// between; `error.FileNotFound` where there is no `info` directory.
+    fn lockAlternates(odb: *Odb, io: Io, buffer: []u8) AlternatesError!fs.LockFile {
+        const data = odb.backendData();
+        const dir = data.sources.items[0].directory();
         // git syncs `info/alternates` under no `core.fsync` component.
-        try fs.atomicWrite(io, dir, "info/alternates", content, .{ .prefix = "alternates-", .sync = .none });
-        // The own source remains open; rebuild the chain below it so reads
-        // immediately see additions and stop seeing removed alternates.
+        return fs.LockFile.open(data.gpa, io, dir, .{ .sub_path = "info/alternates", .buffer = buffer }, .{ .sync = .none, .shared = data.options.shared, .write_pid = data.options.pid_file });
+    }
+
+    fn writeAlternates(odb: *Odb, io: Io, lock: *fs.LockFile, content: []const u8) AlternatesError!void {
+        if (content.len > 1 << 20) return error.AlternatesTooLarge;
+        try lock.writeAll(content);
+        try lock.commit(io);
+        try odb.rebuildChain(io);
+    }
+
+    /// Remove `objects/info/alternates` whole, comments with it, as git's
+    /// `clone --dissociate` does once what was borrowed is copied in: from
+    /// here on only this database's own objects are read, and an object an
+    /// alternate held is written here like any other. With no such file
+    /// nothing changes. Under the lock `addAlternate` takes.
+    pub fn removeAlternates(odb: *Odb, io: Io) AlternatesError!void {
+        var buffer: [64]u8 = undefined;
+        var lock = odb.lockAlternates(io, &buffer) catch |err| switch (err) {
+            // No `info` directory, so no file in it.
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer lock.deinit(io);
+        odb.backendData().sources.items[0].directory().deleteFile(io, "info/alternates") catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        try odb.rebuildChain(io);
+    }
+
+    /// The own source remains open; the chain below it is read again from
+    /// `info/alternates`, so lookups see additions at once and stop seeing
+    /// removed alternates.
+    fn rebuildChain(odb: *Odb, io: Io) ErrorNamespace.Error!void {
         for (odb.backendData().sources.items[1..]) |source| odb.closeSource(io, source);
         odb.backendData().sources.items.len = 1;
         odb.backendData().cache.clear();
-        try odb.readAlternates(io, dir, 0);
+        // The names listed are of the alternates that were, too.
+        odb.backendData().loose_list.forgetAll();
+        try odb.readAlternates(io, odb.backendData().sources.items[0].directory(), 0);
         odb.backendData().generation += 1;
     }
 
@@ -650,25 +769,45 @@ pub const Odb = struct {
         return false;
     }
 
+    /// Read one source's pack directory again: a pack that came is opened,
+    /// and one that went is searched no more. The loose objects are listed
+    /// again too, when they are next looked for by a prefix.
     fn scanPacks(odb: *Odb, io: Io, source_index: usize) ErrorNamespace.Error!void {
+        odb.backendData().loose_list.forgetAll();
         const source = odb.backendData().sources.items[source_index];
         // A `pack` directory made since the database was opened is found
         // here, as git reads `objects/pack` again on every scan.
         if (source.pack_dir == null) source.pack_dir = try opening.openDirectory(io, source.directory(), "pack");
         const pack_dir = source.packDirectory() orelse return;
+        // What replaced a pack that went may have come after the listing
+        // passed its place: the directory is listed until no pack is gone.
+        while (try odb.listPacksIn(io, source, pack_dir)) {}
+        // `core.multiPackIndex` off: no index is read, as git reads none.
+        if (odb.backendData().options.packing.multi_pack_index) try odb.loadMidx(io, source_index);
+    }
+
+    /// List `source`'s pack directory once, opening each pack not open yet
+    /// and retiring each open one whose files are gone; whether one was.
+    fn listPacksIn(odb: *Odb, io: Io, source: *Source, pack_dir: Io.Dir) ErrorNamespace.Error!bool {
+        var open_packs: std.StringHashMapUnmanaged(*storage.NamedPack) = .empty;
+        defer open_packs.deinit(odb.backendData().gpa);
+        for (source.packs.items) |named| {
+            named.listed = .{};
+            try open_packs.put(odb.backendData().gpa, named.name, named);
+        }
         var it = pack_dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind == .directory) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".idx")) continue;
-            const base = entry.name[0 .. entry.name.len - 4];
-            var already = false;
-            for (source.packs.items) |named| {
-                if (std.mem.eql(u8, named.name, base)) {
-                    already = true;
-                    break;
-                }
+            const dot = std.mem.findScalarLast(u8, entry.name, '.') orelse continue;
+            const base = entry.name[0..dot];
+            const extension = entry.name[dot..];
+            if (open_packs.get(base)) |named| {
+                if (std.mem.eql(u8, extension, ".idx")) named.listed.idx = true;
+                if (std.mem.eql(u8, extension, ".pack")) named.listed.pack = true;
+                if (std.mem.eql(u8, extension, ".mtimes")) named.listed.mtimes = true;
+                continue;
             }
-            if (already) continue;
+            if (!std.mem.eql(u8, extension, ".idx")) continue;
             // As git lists packs: by their `.pack`, which a pack being
             // written has not got yet, and leaving out, as git warns and
             // leaves out, one whose files do not read as a pack; `verify`
@@ -681,15 +820,81 @@ pub const Odb = struct {
             const gpa = odb.backendData().gpa;
             const name = try gpa.dupe(u8, base);
             errdefer gpa.free(name);
+            const cruft = try hasCompanion(io, pack_dir, name, ".mtimes");
             const named = try gpa.create(storage.NamedPack);
             errdefer gpa.destroy(named);
             try source.packs.ensureUnusedCapacity(gpa, 1);
-            named.* = .{ .pack = opened, .name = name, .id = odb.backendData().next_pack_id };
+            try open_packs.ensureUnusedCapacity(gpa, 1);
+            named.* = .{
+                .pack = opened,
+                .name = name,
+                .id = odb.backendData().next_pack_id,
+                .cruft = cruft,
+                .listed = .{ .idx = true, .pack = true, .mtimes = cruft },
+            };
             source.packs.appendAssumeCapacity(named);
+            // A listing taken while the directory changes may give it twice.
+            open_packs.putAssumeCapacity(name, named);
+            source.packsChanged();
             odb.backendData().next_pack_id += 1;
         }
-        // `core.multiPackIndex` off: no index is read, as git reads none.
-        if (odb.backendData().options.packing.multi_pack_index) try odb.loadMidx(io, source_index);
+        return odb.retirePacks(io, source);
+    }
+
+    /// Take each pack of `source` whose files are gone out of its lookups;
+    /// whether one was. A listing taken while the directory changes may miss
+    /// a name, so a pack it did not hold is asked for by name.
+    fn retirePacks(odb: *Odb, io: Io, source: *Source) ErrorNamespace.Error!bool {
+        var gone = false;
+        var at: usize = 0;
+        while (at < source.packs.items.len) {
+            const named = source.packs.items[at];
+            if (named.listed.idx and named.listed.pack) {
+                named.cruft = named.listed.mtimes;
+                at += 1;
+                continue;
+            }
+            if (try packStands(io, source, named)) {
+                at += 1;
+                continue;
+            }
+            try source.retired.append(odb.backendData().gpa, named);
+            _ = source.packs.orderedRemove(at);
+            source.packsChanged();
+            gone = true;
+        }
+        return gone;
+    }
+
+    /// Whether `named`'s index and pack are in `source`'s directory still.
+    /// Another process may have removed a pack that is open here, which
+    /// reads on through its open file and is there for nobody else.
+    fn packStands(io: Io, source: *Source, named: *const storage.NamedPack) ErrorNamespace.Error!bool {
+        const pack_dir = source.packDirectory() orelse return false;
+        return try hasCompanion(io, pack_dir, named.name, ".idx") and
+            try hasCompanion(io, pack_dir, named.name, ".pack");
+    }
+
+    /// Which packs are taken to hold an object.
+    const Counted = enum {
+        /// Those whose files are in their directory.
+        standing,
+        /// Of those, the ones that stay there: no fetch or push under way
+        /// holds them, which may store what is in one loose and take it away
+        /// (`unpackPack`). Asked for wherever another copy of an object is
+        /// let go, or not made, because a pack holds it: two packs that wait
+        /// to be unpacked would each count on the other.
+        staying,
+    };
+
+    /// Whether `named` is one of the `counted` packs.
+    fn counts(odb: *Odb, io: Io, source: *Source, named: *const storage.NamedPack, counted: Counted) ErrorNamespace.Error!bool {
+        const pack_dir = source.packDirectory() orelse return false;
+        if (!try packStands(io, source, named)) return false;
+        return switch (counted) {
+            .standing => true,
+            .staying => !try retention.underWay(odb.backendData().gpa, io, pack_dir, named.name),
+        };
     }
 
     /// The pack named `base` in `pack_dir`, or `null` when its `.idx` or
@@ -725,41 +930,51 @@ pub const Odb = struct {
     /// Read `pack/multi-pack-index` and match its pack names to the packs
     /// open here.
     ///
-    /// Re-read on every scan, because a `gc` replaces it along with the packs
-    /// it names. An index that does not parse is left out: it is an
-    /// accelerator, and a repository reads the same without one.
+    /// Looked at on every scan, because a `gc` replaces it along with the
+    /// packs it names, and read again only when it is another file. An index
+    /// that does not parse is left out: it is an accelerator, and a
+    /// repository reads the same without one.
     fn loadMidx(odb: *Odb, io: Io, source_index: usize) ErrorNamespace.Error!void {
         const source = odb.backendData().sources.items[source_index];
-        if (source.midx) |*old| old.deinit();
-        source.midx = null;
-        source.midx_packs.clearRetainingCapacity();
-
         const pack_dir = source.packDirectory() orelse return;
-        var index = (midx.Index.open(odb.backendData().gpa, io, pack_dir, odb.backendData().kind) catch |err| switch (err) {
-            error.NotAMultiPackIndex, error.UnsupportedMidxVersion, error.ObjectFormatMismatch, error.CorruptMultiPackIndex, error.ChainUnsupported => return,
-            else => |failure| return failure,
-        }) orelse return;
-        errdefer index.deinit();
-
-        var names = index.packNames();
-        while (names.next()) |text| {
-            var at: ?u32 = null;
-            for (source.packs.items, 0..) |named, i| {
-                if (std.mem.eql(u8, named.name, text)) {
-                    at = @intCast(i);
-                    break;
-                }
-            }
-            source.midx_packs.append(odb.backendData().gpa, at) catch return error.OutOfMemory;
+        // Taken before the read: an index put in place since is another one
+        // to the next scan.
+        const found = try fs.validityAt(io, pack_dir, "multi-pack-index");
+        if (!std.meta.eql(found, source.midx_stat)) {
+            source.dropMidx();
+            source.midx = midx.Index.open(odb.backendData().gpa, io, pack_dir, odb.backendData().kind) catch |err| switch (err) {
+                error.NotAMultiPackIndex, error.UnsupportedMidxVersion, error.ObjectFormatMismatch, error.CorruptMultiPackIndex, error.ChainUnsupported => null,
+                else => |failure| return failure,
+            };
+            source.midx_stat = found;
         }
-        source.midx = index;
+        if (source.midx_matched) return;
+        // A scan that failed part way left some of them.
+        source.midx_packs.clearRetainingCapacity();
+        if (source.midx) |*index| {
+            var names = index.packNames();
+            while (names.next()) |text| {
+                var at: ?u32 = null;
+                for (source.packs.items, 0..) |named, i| {
+                    if (std.mem.eql(u8, named.name, text)) {
+                        at = @intCast(i);
+                        break;
+                    }
+                }
+                source.midx_packs.append(odb.backendData().gpa, at) catch return error.OutOfMemory;
+            }
+        }
+        source.midx_matched = true;
     }
 
     /// Re-scan every pack directory, picking up packs written since the last
     /// scan. `read` does this once on a miss; a caller watching a repository
-    /// a `gc` runs in may call it.
+    /// a `gc` runs in may call it. A pack taken away since is searched no
+    /// more: only a stream already open over it reads on.
     pub fn refresh(odb: *Odb, io: Io) ErrorNamespace.Error!void {
-        odb.clearBitmap();
+        // That there was no bitmap is asked again; one that was read stays
+        // while its packs do (`reachabilityBitmap`).
+        if (odb.backendData().bitmap == null) odb.backendData().bitmap_checked = false;
         for (0..odb.backendData().sources.items.len) |i| try odb.scanPacks(io, i);
         odb.backendData().generation += 1;
     }
@@ -767,6 +982,7 @@ pub const Odb = struct {
     /// Close every pack and release everything held.
     pub fn deinit(odb: *Odb, io: Io) void {
         odb.clearBitmap();
+        odb.dropCommitGraph();
         for (odb.backendData().sources.items) |source| odb.closeSource(io, source);
         odb.backendData().sources.deinit(odb.backendData().gpa);
         if (odb.backendData().deflate_state) |state| {
@@ -776,6 +992,7 @@ pub const Odb = struct {
             odb.backendData().gpa.free(state.input);
         }
         odb.backendData().cache.deinit();
+        odb.backendData().loose_list.deinit(odb.backendData().gpa);
         odb.shallow.deinit(odb.backendData().gpa);
         odb.forgetReplacements();
         const owned = odb.backendData();
@@ -785,11 +1002,12 @@ pub const Odb = struct {
 
     fn closeSource(odb: *Odb, io: Io, source: *Source) void {
         const gpa = odb.backendData().gpa;
-        for (source.packs.items) |named| {
+        for ([_][]const *storage.NamedPack{ source.packs.items, source.retired.items }) |list| for (list) |named| {
             named.deinit(gpa, io);
             gpa.destroy(named);
-        }
+        };
         source.packs.deinit(gpa);
+        source.retired.deinit(gpa);
         if (source.midx) |*index| index.deinit();
         source.midx_packs.deinit(gpa);
         if (source.pack_dir) |*d| d.deinit(io);
@@ -1332,28 +1550,15 @@ pub const Odb = struct {
         const oid = try odb.replacementOf(io, asked);
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            const p = &source.packs.items[located.at].pack;
-            const entry = try p.entryHeaderAt(io, located.offset);
-            // the entry ends where the next one starts
-            var end = p.bodyEnd();
-            const count = p.index.count;
-            var base: ?Oid = null;
-            const base_offset: ?u64 = switch (entry.kind) {
+            const named = source.packs.items[located.at];
+            const gpa = odb.backendData().gpa;
+            const entry = try named.pack.entryHeaderAt(io, located.offset);
+            const base: ?Oid = switch (entry.kind) {
                 .object => null,
-                .ofs_delta => |back| std.math.sub(u64, located.offset, back) catch return error.BadDeltaOffset,
-                .ref_delta => |name| blk: {
-                    base = name;
-                    break :blk null;
-                },
+                .ofs_delta => |back| try named.nameAt(gpa, std.math.sub(u64, located.offset, back) catch return error.BadDeltaOffset),
+                .ref_delta => |name| name,
             };
-            var i: u32 = 0;
-            while (i < count) : (i += 1) {
-                const at = try p.index.offsetAt(i);
-                if (at > located.offset and at < end) end = at;
-                if (base_offset) |want| if (at == want) {
-                    base = try p.index.nameAt(i);
-                };
-            }
+            const end = (try named.entryOrder(gpa)).endOf(located.offset);
             return .{ .disk_size = std.math.sub(u64, end, located.offset) catch return error.TruncatedPack, .delta_base = base };
         }
         var path_buf: [hash.max_hex_len + 2]u8 = undefined;
@@ -1419,14 +1624,13 @@ pub const Odb = struct {
         return error.ObjectNotFound;
     }
 
+    /// The packs first, then the loose objects, as `findOnce` looks: a
+    /// packed object costs no failed `open`.
     fn tryReadHeaderForPack(odb: *Odb, io: Io, oid: Oid, cache_available: usize) ErrorNamespace.Error!?PackHeader {
+        if (try odb.packedHeader(io, oid)) |header| return .{ .header = header };
         const want: LooseWant = if (cache_available == 0) .header else .{ .cache = cache_available };
-        if (try odb.readLooseFor(io, oid, want)) |found| return .{ .header = found.header, .bytes = found.bytes, .loose = true };
-        for (odb.backendData().sources.items) |source| {
-            const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            return .{ .header = try source.packs.items[located.at].pack.headerAt(io, located.offset) };
-        }
-        return null;
+        const found = (try odb.readLooseFor(io, oid, want)) orelse return null;
+        return .{ .header = found.header, .bytes = found.bytes, .loose = true };
     }
 
     /// What `readLooseFor` reads besides the header.
@@ -1521,21 +1725,58 @@ pub const Odb = struct {
     /// writing it wants an answer, not a directory scan. The empty tree is
     /// there, as `read` reads it.
     pub fn exists(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
-        return odb.isEmptyTree(oid) or try odb.onDisk(io, oid);
-    }
-
-    /// Whether a file of the database holds `oid`: what a write asks, as
-    /// git's `odb_freshen_object` asks only its sources.
-    fn onDisk(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        if (odb.isEmptyTree(oid)) return true;
         var path_buf: [hash.max_hex_len + 2]u8 = undefined;
         const path = odb.loosePath(oid, &path_buf);
         for (odb.backendData().sources.items) |source| {
             if (try opening.exists(io, source.directory(), path)) return true;
         }
+        return odb.isPacked(oid);
+    }
+
+    /// What every write asks, git's `odb_freshen_object`: whether a file of
+    /// the database holds `oid`, its time set to now, so that a prune by age
+    /// leaves the object a caller is about to name. A file whose time cannot
+    /// be set holds nothing for a write -- one another process removed, or
+    /// an alternate's that is not this user's -- and neither does a cruft
+    /// pack, which gives each object a time of its own: the object is then
+    /// written. A pack a fetch or a push under way holds counts, as whoever
+    /// unpacks it leaves the object in the database.
+    fn freshen(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        return odb.freshenIn(io, oid, .standing);
+    }
+
+    /// `freshen`, by the `counted` packs.
+    fn freshenIn(odb: *Odb, io: Io, oid: Oid, counted: Counted) ErrorNamespace.Error!bool {
         for (odb.backendData().sources.items) |source| {
-            if ((try source.findPack(oid, &odb.stats)) != null) return true;
+            for (source.packs.items) |named| {
+                if (named.cruft) continue;
+                if ((try named.pack.index.find(oid)) == null) continue;
+                if (!try odb.counts(io, source, named, counted)) continue;
+                var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+                const name = companionName(&name_buf, named.name, ".pack") orelse continue;
+                if (try touch(io, source.packDirectory().?, name)) return true;
+            }
+        }
+        var path_buf: [hash.max_hex_len + 2]u8 = undefined;
+        const path = odb.loosePath(oid, &path_buf);
+        for (odb.backendData().sources.items) |source| {
+            const stat = source.directory().statFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => |e| return e,
+            };
+            if (stat.kind == .file and try touch(io, source.directory(), path)) return true;
         }
         return false;
+    }
+
+    /// Set the time of the file at `path` to now; whether it could be.
+    fn touch(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!bool {
+        fs.setTimestamps(io, dir, path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return false,
+        };
+        return true;
     }
 
     /// Errors from resolving an abbreviated name.
@@ -1549,27 +1790,50 @@ pub const Odb = struct {
     /// The one object whose name begins with `prefix`.
     ///
     /// Loose objects and every pack are searched. This is what turns a short
-    /// name a person typed into a name; nothing else in the package accepts
-    /// an abbreviation.
+    /// name a person typed into a name, its digits in either case; nothing
+    /// else in the package accepts an abbreviation. On a miss the pack
+    /// directories are scanned again once, as `read` scans them.
     pub fn findPrefix(odb: *Odb, io: Io, prefix: []const u8) PrefixError!Oid {
-        if (prefix.len < 2 or prefix.len > odb.backendData().kind.hexLen()) return error.ObjectNotFound;
+        if (!odb.isPrefix(prefix)) return error.ObjectNotFound;
+        // What another program wrote since the directory was listed counts.
+        odb.backendData().loose_list.forget(fanOf(prefix));
+        return odb.findPrefixOpen(io, prefix) catch |err| switch (err) {
+            error.ObjectNotFound => {
+                try odb.refresh(io);
+                return odb.findPrefixOpen(io, prefix);
+            },
+            else => |e| return e,
+        };
+    }
+
+    /// Whether `prefix` is two digits of an object's name or more.
+    fn isPrefix(odb: *const Odb, prefix: []const u8) bool {
+        if (prefix.len < 2 or prefix.len > odb.backendData().kind.hexLen()) return false;
+        for (prefix) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+
+    /// The fan-out directory of the names `prefix`, two digits or more,
+    /// begins.
+    fn fanOf(prefix: []const u8) u8 {
+        return percent.hexPair(prefix[0], prefix[1]) orelse aegis.assert.never("isPrefix found two hex digits");
+    }
+
+    /// `findPrefix` among the loose objects and the packs known here, with
+    /// no other scan on a miss: for a caller shortening the names of
+    /// objects it may not hold, for whom a miss is an answer. Each fan-out
+    /// directory is listed once between two scans of the packs, as git
+    /// lists it.
+    pub fn findPrefixOpen(odb: *Odb, io: Io, prefix: []const u8) PrefixError!Oid {
+        if (!odb.isPrefix(prefix)) return error.ObjectNotFound;
         var found: ?Oid = null;
+        for (try odb.looseIn(io, fanOf(prefix))) |oid| {
+            if (!oid.startsWithHex(prefix)) continue;
+            if (found) |f| {
+                if (!f.eql(oid)) return error.AmbiguousPrefix;
+            } else found = oid;
+        }
         for (odb.backendData().sources.items) |source| {
-            var dir_name: [3]u8 = .{ prefix[0], prefix[1], 0 };
-            var sub = try opening.openDirectory(io, source.directory(), dir_name[0..2]);
-            if (sub) |*opened_sub| {
-                defer opened_sub.deinit(io);
-                const d = opened_sub.borrow().*;
-                var it = d.iterate();
-                while (try it.next(io)) |entry| {
-                    if (entry.kind == .directory) continue;
-                    const oid = looseFileOid(odb.backendData().kind, prefix[0..2], entry.name) orelse continue;
-                    if (!oid.startsWithHex(prefix)) continue;
-                    if (found) |f| {
-                        if (!f.eql(oid)) return error.AmbiguousPrefix;
-                    } else found = oid;
-                }
-            }
             for (source.packs.items) |named| {
                 const p = &named.pack;
                 const hit = p.index.findPrefix(prefix) catch |err| switch (err) {
@@ -1586,15 +1850,64 @@ pub const Odb = struct {
         return found orelse error.ObjectNotFound;
     }
 
+    /// The loose objects in the fan-out directory `fan` of every source,
+    /// listed when it has not been. Lent until one is written or the packs
+    /// are scanned.
+    fn looseIn(odb: *Odb, io: Io, fan: u8) ErrorNamespace.Error![]const Oid {
+        const data = odb.backendData();
+        const list = &data.loose_list;
+        const names = &list.names[fan];
+        if (list.listed.isSet(fan)) return names.items;
+        errdefer names.clearRetainingCapacity();
+        const dir_name = std.fmt.hex(fan);
+        for (data.sources.items) |source| {
+            var sub = (try opening.openDirectory(io, source.directory(), &dir_name)) orelse continue;
+            defer sub.deinit(io);
+            var it = sub.borrow().*.iterate();
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .directory) continue;
+                const oid = looseFileOid(data.kind, &dir_name, entry.name) orelse continue;
+                try names.append(data.gpa, oid);
+            }
+        }
+        list.listed.set(fan);
+        return names.items;
+    }
+
+    /// Every object whose name begins with `prefix`, two digits or more, as
+    /// a set the caller owns: what `findPrefix` finds ambiguous.
+    pub fn listPrefix(odb: *Odb, io: Io, prefix: []const u8) ErrorNamespace.Error!Oid.Set {
+        const data = odb.backendData();
+        var set: Oid.Set = .empty;
+        errdefer set.deinit(data.gpa);
+        if (!odb.isPrefix(prefix)) return set;
+        // What another program wrote since the directory was listed counts.
+        data.loose_list.forget(fanOf(prefix));
+        for (try odb.looseIn(io, fanOf(prefix))) |oid| {
+            if (oid.startsWithHex(prefix)) try set.put(data.gpa, oid, {});
+        }
+        for (data.sources.items) |source| {
+            for (source.packs.items) |named| {
+                var it = (try named.pack.index.iteratePrefix(prefix)) orelse continue;
+                while (try it.next()) |found| {
+                    if (!found.oid.startsWithHex(prefix)) break;
+                    try set.put(data.gpa, found.oid, {});
+                }
+            }
+        }
+        return set;
+    }
+
     /// Write a loose object and return its name.
     ///
     /// An object already in the database is not written again, which is what
-    /// git does and what keeps `addAll` from rewriting a tree every frame.
+    /// git does and what keeps `addAll` from rewriting a tree every frame:
+    /// the file that holds it has its time set to now, as git's has.
     pub fn write(odb: *Odb, io: Io, t: object.Type, bytes: []const u8) ErrorNamespace.Error!Oid {
         const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), t.name(), bytes);
         if (named.collision_attack) return error.CollisionAttack;
         const oid = named.oid;
-        if (try odb.onDisk(io, oid)) {
+        if (try odb.freshen(io, oid)) {
             odb.stats.loose_present += 1;
             return oid;
         }
@@ -1605,11 +1918,31 @@ pub const Odb = struct {
     /// Whether `oid` is in this database's own objects, loose or packed,
     /// and not only in an alternate.
     pub fn existsOwn(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        return odb.existsOwnIn(io, oid, .standing);
+    }
+
+    /// `existsOwn`, by the `counted` packs.
+    fn existsOwnIn(odb: *Odb, io: Io, oid: Oid, counted: Counted) ErrorNamespace.Error!bool {
         const source = odb.writableSource();
+        for (source.packs.items) |named| {
+            if ((try named.pack.index.find(oid)) == null) continue;
+            if (try odb.counts(io, source, named, counted)) return true;
+        }
+        return odb.isLooseOwn(io, oid);
+    }
+
+    /// `existsOwn` as of the last scan of the packs, so that a packed object
+    /// costs no call to the disk: for a caller that has just scanned them
+    /// and asks of every object there is.
+    pub fn holdsOwn(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        if ((try odb.writableSource().findPack(oid, &odb.stats)) != null) return true;
+        return odb.isLooseOwn(io, oid);
+    }
+
+    /// Whether a loose file of this database's own holds `oid`.
+    fn isLooseOwn(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
         var path_buf: [hash.max_hex_len + 2]u8 = undefined;
-        const path = odb.loosePath(oid, &path_buf);
-        if (try opening.exists(io, source.directory(), path)) return true;
-        return (try source.findPack(oid, &odb.stats)) != null;
+        return opening.exists(io, odb.writableSource().directory(), odb.loosePath(oid, &path_buf));
     }
 
     /// Take `oid` into this database's own objects when only an alternate
@@ -1617,7 +1950,8 @@ pub const Odb = struct {
     /// alternate: a repository that borrows another's objects owns what it
     /// cannot afford to lose. An object already here is left as it is.
     pub fn own(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!void {
-        if (try odb.existsOwn(io, oid)) return;
+        // A pack unpacked leaves an object an alternate holds to it.
+        if (try odb.existsOwnIn(io, oid, .staying)) return;
         try odb.copyLoose(io, oid, null);
     }
 
@@ -1659,6 +1993,7 @@ pub const Odb = struct {
         try odb.writeStream(io, from.type, from.size, &to);
         defer to.deinit(io);
         to.time = time;
+        to.copy = true;
         from.reader().streamExact64(to.writer(), from.size) catch |err| return switch (err) {
             error.ReadFailed => from.err() orelse error.ReadFailed,
             error.EndOfStream => error.CorruptLooseObject,
@@ -1668,32 +2003,44 @@ pub const Odb = struct {
         if (!(try to.finish(io)).eql(oid)) return error.ObjectNameMismatch;
     }
 
-    /// A pack this database holds, `pack-<name>`, stored as git's
+    /// What `unpackPack` is told beside the pack's name.
+    pub const UnpackOptions = struct {
+        /// The caller's tokens over the pack, which hold it until every
+        /// object of it is stored, and hold nothing after. With none it
+        /// takes one of its own.
+        held: []retention.Token = &.{},
+        /// Where a token that could not be released is noted; the pack then
+        /// stays.
+        warnings: ?*warning.Warnings = null,
+    };
+
+    /// The pack `pack-<name>` of this database's own, stored as git's
     /// `unpack-objects` stores what it receives: each object no loose file
-    /// and no other pack here or in an alternate holds written loose -- what
-    /// `unpack-objects` writes, its object store freshening what it has --
-    /// then the pack taken away. A failure part way leaves the pack, every
-    /// object still in it. A `.keep` beside the pack holds it, and is the
-    /// caller's to remove first.
-    pub fn unpackPack(odb: *Odb, io: Io, base: []const u8) ErrorNamespace.Error!void {
+    /// and no pack that stays (`Counted.staying`) holds, here or in an alternate,
+    /// written loose -- what `unpack-objects` writes, its object store
+    /// freshening what it has -- then the pack taken away. The pack is held
+    /// by a token throughout, so that nobody counts on it, and of two
+    /// unpacked at once each stores what only they hold. A pack another
+    /// process has taken away holds nothing. A failure part way leaves the
+    /// pack, every object still in it, as another's `.keep` beside it does.
+    pub fn unpackPack(odb: *Odb, io: Io, name: Oid, options: UnpackOptions) ErrorNamespace.Error!void {
         const gpa = odb.backendData().gpa;
-        const p = odb.findPackByName(base) orelse return;
-        var fresh: std.ArrayList(Oid) = .empty;
-        defer fresh.deinit(gpa);
-        var path_buf: [hash.max_hex_len + 2]u8 = undefined;
-        objects: for (0..p.index.count) |i| {
+        const source = odb.writableSource();
+        var base_buf: PackBaseName = undefined;
+        const base = packBaseName(&base_buf, "pack", name);
+        const p = for (source.packs.items) |named| {
+            if (std.mem.eql(u8, named.name, base)) break &named.pack;
+        } else return;
+        const pack_dir = source.packDirectory() orelse return;
+        var own_token: ?retention.Token = if (options.held.len == 0) try retention.Token.open(gpa, io, pack_dir, name) else null;
+        defer if (own_token) |*token| token.deinit(io);
+        for (0..p.index.count) |i| {
             const oid = try p.index.nameAt(@intCast(i));
-            const path = odb.loosePath(oid, &path_buf);
-            for (odb.backendData().sources.items) |source| {
-                if (try opening.exists(io, source.directory(), path)) continue :objects;
-                for (source.packs.items) |named| {
-                    if (&named.pack == p) continue;
-                    if ((try named.pack.index.find(oid)) != null) continue :objects;
-                }
-            }
-            try fresh.append(gpa, oid);
+            if (try odb.freshenIn(io, oid, .staying)) continue;
+            _ = try odb.loosen(io, oid, null);
         }
-        for (fresh.items) |oid| _ = try odb.loosen(io, oid, null);
+        if (own_token) |*token| try token.finish(io, options.warnings);
+        for (options.held) |*token| try token.finish(io, options.warnings);
         _ = try odb.removePacks(io, &.{base});
     }
 
@@ -1802,12 +2149,39 @@ pub const Odb = struct {
 
     /// The commit-graph of this database's objects, when there is one it
     /// can read: one that does not read as a graph is no graph, as git's
-    /// readers take it. The caller deinits it.
+    /// readers take it. The database reads it once and holds it, and reads
+    /// it again when its files are others. The caller deinits what it gets,
+    /// which stays readable until then whatever the database does.
     pub fn commitGraph(db: *Odb, io: Io) (commit_graph_mod.Graph.Error || ErrorNamespace.Error)!?commit_graph_mod.Graph {
         // git's `commit_graph_compatible`: the graph records the parents
         // the commits carry, which replacements may not.
         if (try db.replacing(io)) return null;
-        return commit_graph_mod.Graph.openUsable(db.backendData().gpa, io, db.objectsDirectory(), db.objectFormat());
+        const data = db.backendData();
+        const dir = db.objectsDirectory();
+        // Taken before the read: a graph put in place since is another one
+        // to the next call.
+        const found: [2]?fs.Stat = .{
+            try fs.validityAt(io, dir, "info/commit-graph"),
+            try fs.validityAt(io, dir, "info/commit-graphs/commit-graph-chain"),
+        };
+        if (!std.meta.eql(found, data.commit_graph_stat)) {
+            db.dropCommitGraph();
+            if (try commit_graph_mod.Graph.openUsable(data.gpa, io, dir, data.kind)) |read_now| {
+                var graph = read_now;
+                errdefer graph.deinit();
+                data.commit_graph = try commit_graph_mod.Held.create(data.gpa, graph);
+            }
+            data.commit_graph_stat = found;
+        }
+        return if (data.commit_graph) |*held| commit_graph_mod.Graph.lend(held) else null;
+    }
+
+    /// Let the commit-graph go, which the next `commitGraph` then reads.
+    fn dropCommitGraph(db: *Odb) void {
+        const data = db.backendData();
+        if (data.commit_graph) |*held| held.release();
+        data.commit_graph = null;
+        data.commit_graph_stat = .{ null, null };
     }
 
     /// The writable pack directory, made with the shared mode when it is
@@ -1924,7 +2298,7 @@ pub const Odb = struct {
             }
             const window = try odb.allocator().alloc(u8, 4096);
             errdefer odb.allocator().free(window);
-            var compress = warp.Deflate.init(odb.allocator(), .{ .level = 1 }) catch |err| switch (err) {
+            var compress = warp.Deflate.init(odb.allocator(), .{ .level = odb.backendData().options.packing.loose_compression.level() }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidOptions => aegis.assert.never("the default window and hash bits are valid"),
             };
@@ -1970,13 +2344,14 @@ pub const Odb = struct {
     ///
     /// Loose objects are inflated and named; every pack is checked against
     /// its trailing checksum, every entry against the CRC a version 2 index
-    /// carries, and every object against the name the index gives it.
+    /// carries, and every object against the name the index gives it. With
+    /// `Options.detect_sha1_collisions` an object that carries the signature
+    /// of a collision is `error.CollisionAttack`, loose or packed.
     pub fn verify(odb: *Odb, io: Io) ErrorNamespace.Error!Report {
         var report: Report = .{};
         for (odb.backendData().sources.items) |source| {
             var top = source.directory().iterate();
             while (try top.next(io)) |entry| {
-                if (entry.kind != .directory) continue;
                 if (entry.name.len != 2) continue;
                 if (hexPair(entry.name) == null) continue;
                 var opened_sub = (try opening.openDirectory(io, source.directory(), entry.name)) orelse continue;
@@ -2035,132 +2410,176 @@ pub const Odb = struct {
         return report;
     }
 
+    /// What `verifyPack` holds at once besides one object: half of it the
+    /// entries' stored bytes, half the whole objects they inflate to. Tests
+    /// hold less, so that a small pack takes several batches.
+    const verify_held_bytes: usize = if (builtin.is_test) 1 << 20 else 64 << 20;
+
     /// `pack.Pack.verify`, on tasks of `io`. The pack is read forward a
-    /// batch at a time, one read each, into a buffer this task allocates
-    /// with the batch's whole objects' buffers; the tasks check each entry's
-    /// CRC and the whole objects' names from those bytes, and one of them
-    /// runs the pack's checksum on through the batch meanwhile. The deltas
-    /// are resolved here afterwards, through the delta-base cache, as
-    /// `verify` resolves them. The first failure in file order is the one
+    /// span at a time, one read each, into a buffer this task allocates,
+    /// and a span's entries are checked in batches whose whole objects'
+    /// buffers it allocates too; the tasks check each entry's CRC and the
+    /// whole objects' names from those bytes, and one of them runs the
+    /// pack's checksum on through the span meanwhile. The deltas are
+    /// resolved here afterwards, through the delta-base cache, as `verify`
+    /// resolves them. The first failure of a batch in file order is the one
     /// returned.
     fn verifyPack(odb: *Odb, io: Io, p: *pack.Pack, pack_id: u32) ErrorNamespace.Error!pack.Pack.Report {
         const gpa = odb.backendData().gpa;
         const workers = taskCount(0);
         const big = odb.backendData().options.packing.big_file_bytes;
         const serial: pack.Pack.VerifyOptions = .{ .cache = &odb.backendData().cache, .pack_id = pack_id, .stream_past = big };
-        if (workers == 1 or p.count != p.index.count) return p.verify(io, serial);
+        if (workers == 1 or p.count != p.index.count) return p.verifyNaming(io, serial, odb.hashOptions());
 
-        if (p.size >= 1 << 32) return p.verify(io, serial);
+        if (p.size >= 1 << 32) return p.verifyNaming(io, serial, odb.hashOptions());
         const items = try verifyItems(gpa, p);
         defer gpa.free(items);
         const readers = try gpa.alloc(pack.Pack.EntryReader, workers);
         defer gpa.free(readers);
         for (readers) |*r| r.* = .{};
-        var failures: std.ArrayList(?ErrorNamespace.Error) = .empty;
-        defer failures.deinit(gpa);
 
-        // The pack's own checksum, over the header and then each batch.
-        var checksum: hash.Hasher = .init(p.kind);
+        var check: PackCheck = .{ .odb = odb, .p = p, .pack_id = pack_id, .readers = readers, .checksum = .init(p.kind) };
+        defer check.failures.deinit(gpa);
+        defer check.span.deinit(gpa);
+        // The pack's own checksum, over the header and then each span.
         var head: [12]u8 = undefined;
         try p.readStored(io, 0, &head);
-        checksum.update(&head);
+        check.checksum.update(&head);
 
-        var report: pack.Pack.Report = .{};
-        const budget: usize = 64 << 20;
-        var span: std.ArrayList(u8) = .empty;
-        defer span.deinit(gpa);
         var start: usize = 0;
         while (start < items.len) {
-            // An entry stored past the threshold is checked alone, in
-            // blocks, the pack's checksum running on through it.
-            if (items[start].end - items[start].offset > big) {
-                const item = items[start];
-                var crc: warp.Crc32 = .init;
-                try p.sumStored(io, item.offset, item.end, .{ .crc = &crc, .checksum = &checksum });
-                if (try p.index.crcAt(item.position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
-                const header = try p.entryHeaderAt(io, item.offset);
-                if (header.kind == .object) {
-                    if (!(try p.nameStreamed(io, item.offset)).eql(try p.index.nameAt(item.position))) return error.ObjectNameMismatch;
-                    report.bytes +|= header.size;
-                } else {
-                    const obj = try p.readAt(io, item.offset, .{ .cache = &odb.backendData().cache, .pack_id = pack_id });
-                    defer gpa.free(obj.bytes);
-                    if (!hash.Hasher.object(p.kind, obj.type.name(), obj.bytes).eql(try p.index.nameAt(item.position))) return error.ObjectNameMismatch;
-                    report.bytes +|= obj.bytes.len;
-                }
-                report.objects += 1;
+            if (items[start].storedLen() > big) {
+                try check.checkAlone(io, &items[start]);
                 start += 1;
                 continue;
             }
-            // A batch: entries while their bytes and whole bodies fit the
-            // budget, and always one; the last runs to the trailer.
+            // A span: entries while their stored bytes fit, and always one;
+            // the last runs to the trailer.
             var end = start;
-            var held: usize = 0;
-            while (end < items.len) {
-                const item = &items[end];
-                if (item.end - item.offset > big) break;
-                const stored_len = std.math.cast(usize, item.end - item.offset) orelse return error.StreamTooLong;
-                if (end > start and held +| stored_len > budget) break;
-                held +|= stored_len;
-                end += 1;
+            var held: u64 = 0;
+            while (end < items.len) : (end += 1) {
+                const len = items[end].storedLen();
+                if (len > big or (end > start and held +| len > verify_held_bytes / 2)) break;
+                held +|= len;
             }
-            const batch = items[start..end];
-            const span_at = batch[0].offset;
-            const span_len = std.math.cast(usize, std.math.sub(u64, batch[batch.len - 1].end, span_at) catch return error.TruncatedPack) orelse return error.StreamTooLong;
-            try span.resize(gpa, span_len);
-            try p.readStored(io, span_at, span.items);
+            try check.checkSpan(io, items[start..end]);
+            start = end;
+        }
+        try verifyTrailer(io, p, &check.checksum);
+        return check.report;
+    }
+
+    /// What one `verifyPack` carries from span to span.
+    const PackCheck = struct {
+        odb: *Odb,
+        p: *pack.Pack,
+        pack_id: u32,
+        /// One for each task.
+        readers: []pack.Pack.EntryReader,
+        /// The pack's own checksum, run on as its bytes are read.
+        checksum: hash.Hasher,
+        failures: std.ArrayList(?ErrorNamespace.Error) = .empty,
+        span: std.ArrayList(u8) = .empty,
+        report: pack.Pack.Report = .{},
+
+        /// An entry stored past the threshold is checked alone, in blocks,
+        /// the pack's checksum running on through it.
+        fn checkAlone(c: *PackCheck, io: Io, item: *const VerifyItem) ErrorNamespace.Error!void {
+            var crc: warp.Crc32 = .init;
+            try c.p.sumStored(io, item.offset, item.end, .{ .crc = &crc, .checksum = &c.checksum });
+            if (try c.p.index.crcAt(item.position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
+            const header = try c.p.entryHeaderAt(io, item.offset);
+            if (header.kind == .object) return c.checkStreamed(io, item, header.size);
+            try c.checkDelta(io, item);
+        }
+
+        /// The entries `items`, whose stored bytes are read whole, in
+        /// batches: entries while their whole objects fit, and always one.
+        fn checkSpan(c: *PackCheck, io: Io, items: []VerifyItem) ErrorNamespace.Error!void {
+            const at = items[0].offset;
+            const len = std.math.cast(usize, std.math.sub(u64, items[items.len - 1].end, at) catch return error.TruncatedPack) orelse return error.StreamTooLong;
+            try c.span.resize(c.odb.backendData().gpa, len);
+            try c.p.readStored(io, at, c.span.items);
+            var start: usize = 0;
+            while (start < items.len) {
+                var end = start;
+                var held: usize = 0;
+                while (end < items.len) : (end += 1) {
+                    try c.cutItem(&items[end], at);
+                    if (end > start and held +| items[end].len > verify_held_bytes / 2) break;
+                    held +|= items[end].len;
+                }
+                // The checksum runs through the span once, beside its first
+                // batch.
+                try c.checkBatch(io, items[start..end], if (start == 0) c.span.items else null);
+                start = end;
+            }
+        }
+
+        /// Cut `item` out of the span, which begins at `at`, and read its
+        /// header.
+        fn cutItem(c: *PackCheck, item: *VerifyItem, at: u64) ErrorNamespace.Error!void {
+            item.stored = within(c.span.items, at, item.offset, item.end) orelse return error.TruncatedPack;
+            item.header = (try c.p.parseEntryHeader(item.offset, item.stored)) orelse return error.TruncatedPack;
+            item.data = within(item.stored, item.offset, item.header.data_at, item.end) orelse return error.TruncatedPack;
+            if (item.header.kind != .object) return;
+            // Small stored, large inflated: named as it is read, after.
+            if (item.header.size > c.odb.backendData().options.packing.big_file_bytes) {
+                item.streamed = true;
+                return;
+            }
+            const len = std.math.cast(usize, item.header.size) orelse return error.StreamTooLong;
+            if (len > delta.max_result_bytes) return error.StreamTooLong;
+            item.len = len;
+        }
+
+        /// The entries `batch` on the tasks, with the pack's checksum over
+        /// `summed` as the last item, then the deltas and the streamed ones
+        /// here.
+        fn checkBatch(c: *PackCheck, io: Io, batch: []VerifyItem, summed: ?[]const u8) ErrorNamespace.Error!void {
+            const gpa = c.odb.backendData().gpa;
             defer for (batch) |*item| if (item.body.len != 0) {
                 gpa.free(item.body);
                 item.body = &.{};
             };
             for (batch) |*item| {
-                item.stored = within(span.items, span_at, item.offset, item.end) orelse return error.TruncatedPack;
-                item.header = (try p.parseEntryHeader(item.offset, item.stored)) orelse return error.TruncatedPack;
-                item.data = within(item.stored, item.offset, item.header.data_at, item.end) orelse return error.TruncatedPack;
-                if (item.header.kind != .object) continue;
-                // Small stored, large inflated: named as it is read, after.
-                if (item.header.size > big) {
-                    item.streamed = true;
-                    continue;
-                }
-                const len = std.math.cast(usize, item.header.size) orelse return error.StreamTooLong;
-                if (len > delta.max_result_bytes) return error.StreamTooLong;
-                item.body = try gpa.alloc(u8, len +| pack.Pack.inflate_slack);
-                item.len = len;
+                if (item.header.kind == .object and !item.streamed) item.body = try gpa.alloc(u8, item.len +| pack.Pack.inflate_slack);
             }
-            // The batch's entries, and the checksum as the last item.
-            try failures.resize(gpa, batch.len + 1);
-            try runTasks(VerifyBatch, VerifyBatch.work, io, workers, failures.items, .{
-                .p = p,
+            try c.failures.resize(gpa, batch.len + @intFromBool(summed != null));
+            try runTasks(VerifyBatch, VerifyBatch.work, io, c.readers.len, c.failures.items, .{
+                .p = c.p,
                 .items = batch,
-                .span = span.items,
-                .checksum = &checksum,
-                .readers = readers,
+                .span = summed orelse &.{},
+                .checksum = &c.checksum,
+                .naming = c.odb.hashOptions(),
+                .readers = c.readers,
             });
             for (batch) |*item| {
                 if (item.body.len != 0) {
-                    report.objects += 1;
-                    report.bytes +|= item.header.size;
-                    continue;
-                }
-                if (item.streamed) {
-                    if (!(try p.nameStreamed(io, item.offset)).eql(try p.index.nameAt(item.position))) return error.ObjectNameMismatch;
-                    report.objects += 1;
-                    report.bytes +|= item.header.size;
-                    continue;
-                }
-                const obj = try p.readAt(io, item.offset, .{ .cache = &odb.backendData().cache, .pack_id = pack_id });
-                defer gpa.free(obj.bytes);
-                const name = hash.Hasher.object(p.kind, obj.type.name(), obj.bytes);
-                if (!name.eql(try p.index.nameAt(item.position))) return error.ObjectNameMismatch;
-                report.objects += 1;
-                report.bytes +|= obj.bytes.len;
+                    c.report.objects += 1;
+                    c.report.bytes +|= item.header.size;
+                } else if (item.streamed) {
+                    try c.checkStreamed(io, item, item.header.size);
+                } else try c.checkDelta(io, item);
             }
-            start = end;
         }
-        try verifyTrailer(io, p, &checksum);
-        return report;
-    }
+
+        /// A whole object past the threshold, named as it is read.
+        fn checkStreamed(c: *PackCheck, io: Io, item: *const VerifyItem, size: u64) ErrorNamespace.Error!void {
+            try c.p.checkName(item.position, try c.p.nameStreamedAs(io, item.offset, c.odb.hashOptions()));
+            c.report.objects += 1;
+            c.report.bytes +|= size;
+        }
+
+        /// A delta, resolved through the delta-base cache.
+        fn checkDelta(c: *PackCheck, io: Io, item: *const VerifyItem) ErrorNamespace.Error!void {
+            const obj = try c.p.readAt(io, item.offset, .{ .cache = &c.odb.backendData().cache, .pack_id = c.pack_id });
+            defer c.p.gpa.free(obj.bytes);
+            try c.p.checkName(item.position, hash.Hasher.nameObject(c.p.kind, c.odb.hashOptions(), obj.type.name(), obj.bytes));
+            c.report.objects += 1;
+            c.report.bytes +|= obj.bytes.len;
+        }
+    };
 
     /// The bytes `from..to` of a file, out of `bytes`, which hold the file
     /// from `at`: `null` where they are not all there.
@@ -2190,15 +2609,22 @@ pub const Odb = struct {
         /// Whether the whole object is past the threshold, and so named as
         /// it is read rather than inflated into `body`.
         streamed: bool = false,
+
+        fn storedLen(item: *const VerifyItem) u64 {
+            return item.end -| item.offset;
+        }
     };
 
-    /// The tasks of one `verifyPack` batch: an entry each, and the pack's
-    /// checksum on through the batch as the last.
+    /// The tasks of one `verifyPack` batch: an entry each, and, with a
+    /// span's first batch, the pack's checksum on through the span as the
+    /// last.
     const VerifyBatch = struct {
         p: *pack.Pack,
         items: []VerifyItem,
         span: []const u8,
         checksum: *hash.Hasher,
+        /// How the database takes its objects' names.
+        naming: hash.Hasher.Options,
         readers: []pack.Pack.EntryReader,
 
         fn work(_: Io, c: VerifyBatch, worker: usize, i: usize) ErrorNamespace.Error!void {
@@ -2212,8 +2638,7 @@ pub const Odb = struct {
             const got = c.readers[worker].decoder.inflateReader(&entry_data, item.body, .{}) catch return error.CorruptPackEntry;
             if (got.out_len != item.len) return error.CorruptPackEntry;
             if (item.len > item.body.len) return error.CorruptPackEntry;
-            const name = hash.Hasher.object(c.p.kind, item.header.kind.object.name(), item.body[0..item.len]);
-            if (!name.eql(try c.p.index.nameAt(item.position))) return error.ObjectNameMismatch;
+            try c.p.checkName(item.position, hash.Hasher.nameObject(c.p.kind, c.naming, item.header.kind.object.name(), item.body[0..item.len]));
         }
     };
 
@@ -2268,7 +2693,7 @@ pub const Odb = struct {
         for (odb.backendData().sources.items) |source| {
             var top = source.directory().iterate();
             while (try top.next(io)) |entry| {
-                if (entry.kind != .directory or entry.name.len != 2) continue;
+                if (entry.name.len != 2) continue;
                 if (hexPair(entry.name) == null) continue;
                 var opened_sub = (try opening.openDirectory(io, source.directory(), entry.name)) orelse continue;
                 defer opened_sub.deinit(io);
@@ -2432,21 +2857,34 @@ pub const Odb = struct {
     /// directory that a pack, an alternate's too, also holds goes, and each
     /// fan-out directory left empty; how many went, or with `dry_run` would
     /// have, removing nothing. A file is only removed, the pack already
-    /// holding it.
+    /// holding it: a pack that stays (`Counted.staying`).
     pub fn prunePacked(odb: *Odb, io: Io, dry_run: bool) ErrorNamespace.Error!u32 {
+        try odb.refresh(io);
         var removed: u32 = 0;
         var loose: LooseNames = .{ .odb = odb, .remove_empty = !dry_run };
         defer loose.deinit(io);
         while (try loose.next(io)) |found| {
             const oid = found.oid orelse continue;
-            for (odb.backendData().sources.items) |source| {
-                if ((try source.findPack(oid, &odb.stats)) == null) continue;
-                removed += 1;
-                if (!dry_run) try deleteIfThere(io, found.dir.get(), found.name);
-                break;
-            }
+            if (!try odb.inStayingPack(io, oid)) continue;
+            removed += 1;
+            if (!dry_run) try deleteIfThere(io, found.dir.get(), found.name);
         }
         return removed;
+    }
+
+    /// Whether a pack that stays holds `oid`: what is asked before another
+    /// copy of it is removed.
+    fn inStayingPack(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        for (odb.backendData().sources.items) |source| {
+            const located = (try source.findPack(oid, &odb.stats)) orelse continue;
+            const first = source.packs.items[located.at];
+            if (try odb.counts(io, source, first, .staying)) return true;
+            for (source.packs.items) |named| {
+                if (named == first or (try named.pack.index.find(oid)) == null) continue;
+                if (try odb.counts(io, source, named, .staying)) return true;
+            }
+        }
+        return false;
     }
 
     /// Whether `name`'s time is not after `expire`; a file already gone is
@@ -2533,7 +2971,7 @@ pub const Odb = struct {
                     if (l.remove_empty) _ = try fs.removeIfEmpty(io, l.odb.writableSource().directory(), &l.hex);
                     continue;
                 }
-                if (l.present == null) l.present = try l.listFans(io);
+                if (l.present == null) l.present = try listFans(io, l.odb.writableSource().directory());
                 while (l.fan <= 0xff and !l.present.?.isSet(l.fan)) l.fan += 1;
                 if (l.fan > 0xff) return null;
                 l.hex = std.fmt.hex(@as(u8, @intCast(l.fan)));
@@ -2541,27 +2979,6 @@ pub const Odb = struct {
                 l.dir = (try opening.openDirectory(io, l.odb.writableSource().directory(), &l.hex)) orelse continue;
                 l.it = l.dir.?.borrow().*.iterate();
             }
-        }
-
-        fn listFans(l: *const LooseNames, io: Io) ErrorNamespace.Error!std.bit_set.Static(256) {
-            var present: std.bit_set.Static(256) = .empty;
-            var it = l.odb.writableSource().directory().iterate();
-            while (try it.next(io)) |entry| {
-                if (entry.name.len != 2) continue;
-                // git opens the lowercase spelling alone.
-                const hi = lowerHex(entry.name[0]) orelse continue;
-                const lo = lowerHex(entry.name[1]) orelse continue;
-                present.set(@as(usize, hi) * 16 + lo);
-            }
-            return present;
-        }
-
-        fn lowerHex(c: u8) ?u8 {
-            return switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'f' => c - 'a' + 10,
-                else => null,
-            };
         }
 
         fn parse(l: *const LooseNames, name: []const u8) ?Oid {
@@ -2575,12 +2992,14 @@ pub const Odb = struct {
     };
 
     /// Own and make every object reachable from `roots` durable before the
-    /// caller records an intent using their IDs. Commits include parents and
-    /// tags include targets; gitlinks and LFS payloads are separate stores.
+    /// caller records an intent using their IDs. Commits include parents, but
+    /// those a shallow repository's boundary commit was cut from, and tags
+    /// include targets; gitlinks and LFS payloads are separate stores.
     /// Existing objects are synced too, independent of `Options.sync`.
-    /// This reads the closure and opens/syncs each loose object or used pack
-    /// and index, then their directories. The supplied store directory's own
-    /// parent entry remains the caller's responsibility.
+    /// This reads the closure, a blob's header alone, and opens/syncs each
+    /// loose object or used pack and index, then their directories. The
+    /// supplied store directory's own parent entry remains the caller's
+    /// responsibility.
     pub fn makeDurable(odb: *Odb, io: Io, roots: []const Oid) ErrorNamespace.Error!void {
         // What is copied or kept is the object of its name.
         const followed = odb.pauseReplacements();
@@ -2595,6 +3014,9 @@ pub const Odb = struct {
             const slot = try seen.getOrPut(odb.backendData().gpa, oid);
             if (slot.found_existing) continue;
             try odb.own(io, oid);
+            // A blob names no other object, and may be past what is read
+            // whole.
+            if ((try odb.readHeader(io, oid)).type == .blob) continue;
             const found = try odb.read(io, oid);
             defer odb.backendData().gpa.free(found.bytes);
             switch (found.type) {
@@ -2610,7 +3032,7 @@ pub const Odb = struct {
                     var commit = try object.Commit.parse(odb.backendData().gpa, odb.backendData().kind, found.bytes);
                     defer commit.deinit();
                     try pending.append(odb.backendData().gpa, commit.tree);
-                    try pending.appendSlice(odb.backendData().gpa, commit.parents);
+                    if (!odb.isShallow(oid)) try pending.appendSlice(odb.backendData().gpa, commit.parents);
                 },
                 .tag => {
                     var tag = try object.Tag.parse(odb.backendData().gpa, odb.backendData().kind, found.bytes);
@@ -2619,6 +3041,9 @@ pub const Odb = struct {
                 },
             }
         }
+        // Each is in this directory now, in a pack or loose: the files to
+        // sync are the ones there, not those of a pack that went.
+        try odb.refresh(io);
         const source = odb.writableSource();
         var arena_instance: std.heap.ArenaAllocator = .init(odb.backendData().gpa);
         defer arena_instance.deinit();
@@ -2670,9 +3095,14 @@ pub const Odb = struct {
         var fanouts = data.unsynced_fanouts.iterator(.{});
         while (fanouts.next()) |byte| {
             const name = std.fmt.hex(aegis.int.narrow(u8, byte) orelse aegis.assert.never("the set holds the 256 fan-outs, each named by a byte"));
-            const sub = try source.directory().openDir(io, &name, .{ .iterate = true });
-            defer sub.close(io);
-            try fs.syncDir(io, sub);
+            // One gone took no object with it: git's `prune-packed`, and
+            // this database's, remove a directory once a pack holds all it
+            // had.
+            var sub = try opening.openDirectory(io, source.directory(), &name);
+            if (sub) |*opened| {
+                defer opened.deinit(io);
+                try fs.syncDir(io, opened.borrow().*);
+            }
             data.unsynced_fanouts.unset(byte);
         }
         if (data.unsynced_objects_dir) {
@@ -2682,9 +3112,10 @@ pub const Odb = struct {
     }
 
     /// Note that a loose object was renamed into its fan-out directory, for
-    /// `syncBatch`.
+    /// `syncBatch` and for the names listed.
     fn noteLooseObject(odb: *Odb, oid: Oid, fan_out_made: bool) void {
         const data = odb.backendData();
+        data.loose_list.add(data.gpa, oid);
         switch (odb.looseSync()) {
             .batch, .per_file => {},
             .none, .ordered => return,
@@ -2717,7 +3148,7 @@ pub const Odb = struct {
         entries: []const PackEntry,
         options: PackOptions,
     ) ErrorNamespace.Error!pack.WriteReport {
-        return odb.writePackInto(io, .{ .dir = &pack_dir }, entries, options);
+        return (try odb.writePackInto(io, .{ .dir = .{ .dir = &pack_dir } }, entries, options)) orelse aegis.assert.never("no pack is longer than the greatest length");
     }
 
     /// `writePack` under git's `--max-pack-size`: the entries, in their
@@ -2725,7 +3156,8 @@ pub const Odb = struct {
     /// alone is larger. The cut goes by
     /// what each object takes here -- its entry in the pack that holds it,
     /// else its loose file -- and a pack that still comes out larger is
-    /// taken away and written again as two. Each pack is whole, as git's
+    /// given up before it has a name, and written as two: a pack of that
+    /// name is another's, and stays. Each pack is whole, as git's
     /// are: a delta's base is in the same pack. The reports are the
     /// caller's, in the database's allocator. `PackOptions.keep` is not for
     /// this.
@@ -2745,12 +3177,13 @@ pub const Odb = struct {
         errdefer reports.deinit(gpa);
         const sizes = try odb.storedSizes(io, entries);
         defer gpa.free(sizes);
+        const bounded: Bounded = .{ .pack_dir = .of(pack_dir), .options = options, .reports = &reports };
         var start: usize = 0;
         while (start < entries.len) {
             var end = start;
             var total: u64 = 0;
             while (end < entries.len and (end == start or total + sizes[end] <= options.max_bytes)) : (end += 1) total += sizes[end];
-            try odb.writeBounded(io, pack_dir, entries[start..end], options, &reports);
+            try odb.writeBounded(io, entries[start..end], bounded);
             start = end;
         }
         return reports.toOwnedSlice(gpa);
@@ -2763,19 +3196,21 @@ pub const Odb = struct {
         max_bytes: u64,
     };
 
-    fn writeBounded(odb: *Odb, io: Io, pack_dir: Io.Dir, entries: []const PackEntry, options: SplitOptions, reports: *std.ArrayList(pack.WriteReport)) ErrorNamespace.Error!void {
-        const report = try odb.writePack(io, pack_dir, entries, options.pack);
-        if (report.pack_bytes <= options.max_bytes or entries.len < 2) return reports.append(odb.backendData().gpa, report);
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var name_buf: [hash.max_hex_len + 16]u8 = undefined;
-        // The index first, so no reader finds a pack whose file is gone.
-        for ([_][]const u8{ ".idx", ".mtimes", ".rev", ".pack" }) |extension| {
-            const name = std.mem.print(&name_buf, "pack-{s}{s}", .{ report.name.hex(&hex), extension }) catch aegis.assert.never("a hex name is at most max_hex_len digits, the rest twelve bytes");
-            try deleteIfThere(io, pack_dir, name);
-        }
+    /// What one `writePacks` writes every pack with.
+    const Bounded = struct {
+        pack_dir: aegis.own.Unowned(Io.Dir),
+        options: SplitOptions,
+        reports: *std.ArrayList(pack.WriteReport),
+    };
+
+    fn writeBounded(odb: *Odb, io: Io, entries: []const PackEntry, bounded: Bounded) ErrorNamespace.Error!void {
+        const pack_dir = bounded.pack_dir.get();
+        const limit: u64 = if (entries.len < 2) std.math.maxInt(u64) else bounded.options.max_bytes;
+        if (try odb.writePackInto(io, .{ .dir = .{ .dir = &pack_dir, .max_bytes = limit } }, entries, bounded.options.pack)) |report|
+            return bounded.reports.append(odb.backendData().gpa, report);
         const half = entries.len / 2;
-        try odb.writeBounded(io, pack_dir, entries[0..half], options, reports);
-        try odb.writeBounded(io, pack_dir, entries[half..], options, reports);
+        try odb.writeBounded(io, entries[0..half], bounded);
+        try odb.writeBounded(io, entries[half..], bounded);
     }
 
     /// What each of `entries` takes in this database: its entry in the
@@ -2784,15 +3219,10 @@ pub const Odb = struct {
         const gpa = odb.backendData().gpa;
         const sizes = try gpa.alloc(u64, entries.len);
         errdefer gpa.free(sizes);
-        var orders: std.ArrayList(PackEntryOrder) = .empty;
-        defer {
-            for (orders.items) |*order| order.deinit(gpa);
-            orders.deinit(gpa);
-        }
         for (entries, sizes) |entry, *size| {
             if (try odb.locatePacked(entry.oid)) |at| {
-                const order = try orderOf(gpa, &orders, at.pack);
-                size.* = std.math.sub(u64, order.endOf(at.pack, at.offset), at.offset) catch return error.TruncatedPack;
+                const order = try at.named.entryOrder(gpa);
+                size.* = std.math.sub(u64, order.endOf(at.offset), at.offset) catch return error.TruncatedPack;
                 continue;
             }
             var path_buf: [hash.max_hex_len + 2]u8 = undefined;
@@ -2818,22 +3248,28 @@ pub const Odb = struct {
         entries: []const PackEntry,
         options: PackOptions,
     ) ErrorNamespace.Error!pack.WriteReport {
-        return odb.writePackInto(io, .{ .stream = out }, entries, options);
+        return (try odb.writePackInto(io, .{ .stream = out }, entries, options)) orelse aegis.assert.never("only a pack written to a directory has a greatest length");
     }
 
     const PackTarget = union(enum) {
-        /// The caller's pack directory, borrowed for the write.
-        dir: *const Io.Dir,
+        dir: struct {
+            /// The caller's pack directory, borrowed for the write.
+            dir: *const Io.Dir,
+            /// The longest pack that is given its name there.
+            max_bytes: u64 = std.math.maxInt(u64),
+        },
         stream: *Io.Writer,
     };
 
+    /// Writes `entries` to `target`; `null`, and nothing under any name,
+    /// where the pack comes out longer than the target takes.
     fn writePackInto(
         odb: *Odb,
         io: Io,
         target: PackTarget,
         entries: []const PackEntry,
         options: PackOptions,
-    ) ErrorNamespace.Error!pack.WriteReport {
+    ) ErrorNamespace.Error!?pack.WriteReport {
         // What is copied or kept is the object of its name.
         const followed = odb.pauseReplacements();
         defer odb.resumeReplacements(followed);
@@ -2866,7 +3302,7 @@ pub const Odb = struct {
             .index_version = options.index_version,
         };
         var writer = switch (target) {
-            .dir => |pack_dir| try pack.Writer.open(gpa, io, pack_dir.*, .{ .kind = odb.backendData().kind, .object_count = @intCast(entries.len) }, write_options),
+            .dir => |to| try pack.Writer.open(gpa, io, to.dir.*, .{ .kind = odb.backendData().kind, .object_count = @intCast(entries.len) }, write_options),
             .stream => |out| try pack.Writer.openStream(gpa, out, .{ .kind = odb.backendData().kind, .object_count = @intCast(entries.len) }, write_options),
         };
         defer writer.deinit(io);
@@ -2894,7 +3330,12 @@ pub const Odb = struct {
         } else {
             try build.writeSerially(io);
         }
-        return writer.finish(io);
+        switch (target) {
+            // The bytes written and the trailer to come.
+            .dir => |to| if (writer.offset() + odb.backendData().kind.rawLen() > to.max_bytes) return null,
+            .stream => {},
+        }
+        return try writer.finish(io);
     }
 
     /// `entries` in the order a pack holds them, as git's packer orders
@@ -2928,7 +3369,7 @@ pub const Odb = struct {
             var cached_bytes: usize = 0;
             for (entries, 0..) |entry, i| {
                 if (entry.header) |header| {
-                    // Known already; the body is looked for loose first,
+                    // Known already; the body is read from the loose file
                     // unless the header came from a pack.
                     ordered[i] = .{
                         .oid = entry.oid,
@@ -2994,11 +3435,6 @@ pub const Odb = struct {
             try positions.ensureTotalCapacity(gpa, @intCast(ordered.len));
             for (ordered, 0..) |item, pos| positions.putAssumeCapacity(item.oid, @intCast(pos));
         }
-        var orders: std.ArrayList(PackEntryOrder) = .empty;
-        defer {
-            for (orders.items) |*order| order.deinit(gpa);
-            orders.deinit(gpa);
-        }
 
         var reuse: Reuse = .{};
         errdefer reuse.deinit(gpa);
@@ -3017,15 +3453,15 @@ pub const Odb = struct {
             // written from its object, as git reuses one only once it has
             // inflated it; nothing unchecked is copied.
             const crc = at.crc orelse continue;
-            const entry = try at.pack.entryHeaderAt(io, at.offset);
-            const order = try orderOf(gpa, &orders, at.pack);
-            const end = order.endOf(at.pack, at.offset);
+            const entry = try at.named.pack.entryHeaderAt(io, at.offset);
+            const order = try at.named.entryOrder(gpa);
+            const end = order.endOf(at.offset);
             // An entry that does not end, or whose data does not start,
             // past its own start is no entry to copy: it is written from
             // its object.
             if (end < at.offset or entry.data_at < at.offset) continue;
             const stored: Stored = .{
-                .pack = at.pack,
+                .pack = &at.named.pack,
                 .entry_at = at.offset,
                 .len = std.math.cast(usize, end - at.offset) orelse continue,
                 .data_from = std.math.cast(u8, entry.data_at - at.offset) orelse continue,
@@ -3038,7 +3474,7 @@ pub const Odb = struct {
                     continue;
                 },
                 .ref_delta => |oid| oid,
-                .ofs_delta => |back| (try order.nameAt(at.pack, at.offset -| back)) orelse continue,
+                .ofs_delta => |back| (try at.named.nameAt(gpa, at.offset -| back)) orelse continue,
             };
             // A delta its pack holds is reused whatever the object's size,
             // as git's `check_object` reuses it.
@@ -3074,19 +3510,20 @@ pub const Odb = struct {
     }
 
     /// Where `oid` is in this database's packs, with its CRC.
-    fn locatePacked(odb: *Odb, oid: Oid) ErrorNamespace.Error!?struct { pack: *pack.Pack, offset: u64, crc: ?u32 } {
+    fn locatePacked(odb: *Odb, oid: Oid) ErrorNamespace.Error!?struct { named: *storage.NamedPack, offset: u64, crc: ?u32 } {
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            const p = &source.packs.items[located.at].pack;
-            const found = (try p.index.find(oid)) orelse continue;
-            return .{ .pack = p, .offset = found.offset, .crc = found.crc };
+            const named = source.packs.items[located.at];
+            const found = (try named.pack.index.find(oid)) orelse continue;
+            return .{ .named = named, .offset = found.offset, .crc = found.crc };
         }
         return null;
     }
 
-    /// The headers of `ordered`'s objects, on `workers` tasks: the loose
-    /// ones read concurrently, the rest — packed, or fetched from a
-    /// promisor, which may re-scan the pack directories — on this task once
+    /// The headers of `ordered`'s objects: the packed ones on this task,
+    /// which opens no file for one; the loose ones on `workers` tasks; the
+    /// rest -- in neither when the database last looked, or fetched from a
+    /// promisor, which may re-scan the pack directories -- on this task once
     /// the others are done.
     fn readHeadersConcurrently(odb: *Odb, io: Io, workers: usize, ordered: []Ordered) ErrorNamespace.Error!void {
         const gpa = odb.backendData().gpa;
@@ -3094,18 +3531,24 @@ pub const Odb = struct {
         defer gpa.free(failures);
         const found = try gpa.alloc(bool, ordered.len);
         defer gpa.free(found);
-        @memset(found, false);
+        for (ordered, found) |*item, *known| {
+            known.* = item.known;
+            if (item.known) continue;
+            const header = (try odb.packedHeader(io, item.oid)) orelse continue;
+            item.type = header.type;
+            item.size = header.size;
+            item.loose = false;
+            known.* = true;
+        }
+        if (std.mem.findScalar(bool, found, false) == null) return;
         const Context = struct {
             const Self = @This();
             odb: *const Odb,
             ordered: []Ordered,
             found: []bool,
             fn work(task_io: Io, c: Self, _: usize, i: usize) ErrorNamespace.Error!void {
+                if (c.found[i]) return;
                 const item = &c.ordered[i];
-                if (item.known) {
-                    c.found[i] = true;
-                    return;
-                }
                 const loose = (try c.odb.readLooseFor(task_io, item.oid, .header)) orelse return;
                 item.type = loose.header.type;
                 item.size = loose.header.size;
@@ -3114,8 +3557,8 @@ pub const Odb = struct {
             }
         };
         try runTasks(Context, Context.work, io, readTaskCount(workers), failures, .{ .odb = odb, .ordered = ordered, .found = found });
-        for (ordered, found) |*item, loose| {
-            if (loose) continue;
+        for (ordered, found) |*item, known| {
+            if (known) continue;
             const header = try odb.readHeaderForPack(io, item.oid, 0);
             item.type = header.header.type;
             item.size = header.header.size;
@@ -3142,6 +3585,9 @@ pub const Odb = struct {
         /// incremental: it names the packs it is being added to, and holds
         /// only what they do not.
         exclude_packs: []const []const u8 = &.{},
+        /// Packs, by the same name, that `collectAll` does not go through:
+        /// what one holds is left out only where no other holds it.
+        pass_packs: []const []const u8 = &.{},
         /// How many tasks `collectLoose` and `collectAll` read the objects'
         /// headers and the loose trees with, through the caller's `std.Io`,
         /// as `PackOptions.threads` says. The tasks allocate nothing: the
@@ -3171,6 +3617,13 @@ pub const Odb = struct {
     /// Each object carries the path it was found at, which is the hint the
     /// delta search orders by. A commit or a tag carries none, because
     /// neither has a path.
+    ///
+    /// The result is closed, as git's pack-objects makes a pack: a tip, a
+    /// commit, a tag or a tree that is not here is `error.ObjectNotFound`,
+    /// unless `CollectOptions` leaves it out, and a tree's entry of another
+    /// type `error.UnexpectedObjectType`. The parents a shallow repository's
+    /// boundary commit was cut from are not looked for. A blob is named and
+    /// not read.
     pub fn collectReachable(
         odb: *Odb,
         io: Io,
@@ -3209,19 +3662,19 @@ pub const Odb = struct {
         var at: usize = 0;
         while (at < commits.items.len) : (at += 1) {
             const oid = commits.items[at];
-            if (seen.contains(oid)) continue;
+            if ((try seen.fetchPut(odb.backendData().gpa, oid, {})) != null) continue;
             const found = odb.read(io, oid) catch |err| switch (err) {
-                error.ObjectNotFound => continue,
+                error.ObjectNotFound => if (skip.contains(oid)) continue else return err,
                 else => |e| return e,
             };
             defer odb.backendData().gpa.free(found.bytes);
-            try seen.put(odb.backendData().gpa, oid, {});
             switch (found.type) {
                 .commit => {
                     var commit = try object.Commit.parse(odb.backendData().gpa, odb.backendData().kind, found.bytes);
                     defer commit.deinit();
-                    try trees.append(odb.backendData().gpa, .{ .oid = commit.tree, .path = "" });
-                    for (commit.parents) |parent| try commits.append(odb.backendData().gpa, parent);
+                    if ((try seen.fetchPut(odb.backendData().gpa, commit.tree, {})) == null)
+                        try trees.append(odb.backendData().gpa, .{ .oid = commit.tree, .path = "" });
+                    if (!odb.isShallow(oid)) try commits.appendSlice(odb.backendData().gpa, commit.parents);
                     if (!skip.contains(oid)) try entries.append(odb.backendData().gpa, .{ .oid = oid });
                 },
                 .tag => {
@@ -3235,40 +3688,37 @@ pub const Odb = struct {
             }
         }
 
+        // Each tree is in the list once, `seen` when it was put there.
         var tree_at: usize = 0;
         while (tree_at < trees.items.len) : (tree_at += 1) {
             const node = trees.items[tree_at];
-            if (seen.contains(node.oid)) continue;
             const found = odb.read(io, node.oid) catch |err| switch (err) {
-                error.ObjectNotFound => continue,
+                error.ObjectNotFound => if (skip.contains(node.oid)) continue else return err,
                 else => |e| return e,
             };
             defer odb.backendData().gpa.free(found.bytes);
-            if (found.type != .tree) continue;
-            try seen.put(odb.backendData().gpa, node.oid, {});
+            if (found.type != .tree) return error.UnexpectedObjectType;
             if (!skip.contains(node.oid)) {
                 try entries.append(odb.backendData().gpa, .{ .oid = node.oid, .hint = node.path });
             }
 
             var it = object.Tree.parse(odb.backendData().kind, found.bytes).iterate();
             while (try it.next()) |entry| {
+                // A gitlink names a commit in another repository, which
+                // this one does not hold and must not be asked for.
+                if (entry.mode == .gitlink) continue;
+                // Most of a history's entries were met in an earlier tree:
+                // only a new one is given a path.
+                if ((try seen.fetchPut(odb.backendData().gpa, entry.oid, {})) != null) continue;
+                if (entry.mode != .tree and skip.contains(entry.oid)) continue;
                 const path = if (node.path.len == 0)
                     try arena.dupe(u8, entry.name)
                 else
                     try arena.print("{s}/{s}", .{ node.path, entry.name });
-                switch (entry.mode) {
-                    .tree => try trees.append(odb.backendData().gpa, .{ .oid = entry.oid, .path = path }),
-                    // A gitlink names a commit in another repository, which
-                    // this one does not hold and must not be asked for.
-                    .gitlink => {},
-                    else => {
-                        if (seen.contains(entry.oid)) continue;
-                        try seen.put(odb.backendData().gpa, entry.oid, {});
-                        if (!skip.contains(entry.oid)) {
-                            try entries.append(odb.backendData().gpa, .{ .oid = entry.oid, .hint = path });
-                        }
-                    },
-                }
+                if (entry.mode == .tree)
+                    try trees.append(odb.backendData().gpa, .{ .oid = entry.oid, .path = path })
+                else
+                    try entries.append(odb.backendData().gpa, .{ .oid = entry.oid, .hint = path });
             }
         }
 
@@ -3312,7 +3762,7 @@ pub const Odb = struct {
         const source = odb.writableSource();
         var top = source.directory().iterate();
         while (try top.next(io)) |entry| {
-            if (entry.kind != .directory or entry.name.len != 2) continue;
+            if (entry.name.len != 2) continue;
             if (hexPair(entry.name) == null) continue;
             var opened_sub = (try opening.openDirectory(io, source.directory(), entry.name)) orelse continue;
             defer opened_sub.deinit(io);
@@ -3329,6 +3779,7 @@ pub const Odb = struct {
             defer seen.deinit(odb.backendData().gpa);
             for (entries.items) |e| try seen.put(odb.backendData().gpa, e.oid, {});
             for (source.packs.items) |named| {
+                if (isNamed(options.pass_packs, named.name)) continue;
                 const p = &named.pack;
                 // Every header of the pack at once, read forward through
                 // it, rather than one lookup and chain walk per object.
@@ -3382,10 +3833,6 @@ pub const Odb = struct {
         defer failures.deinit(gpa);
         var start: usize = 0;
         while (start < entries.len) {
-            for (trees.items) |*t| if (t.bytes) |bytes| {
-                gpa.free(bytes);
-                t.bytes = null;
-            };
             trees.clearRetainingCapacity();
             var held: usize = 0;
             var end = start;
@@ -3404,6 +3851,12 @@ pub const Odb = struct {
                 try runTasks(TreeReads, TreeReads.work, io, readTaskCount(workers), failures.items, .{ .odb = odb, .trees = trees.items });
             }
             for (trees.items) |*t| {
+                // Parsed, a tree's bytes are done with: those read here are
+                // held one at a time, whatever the batch has of them.
+                defer if (t.bytes) |bytes| {
+                    gpa.free(bytes);
+                    t.bytes = null;
+                };
                 const tree_bytes = if (t.filled) t.bytes.? else blk: {
                     if (t.bytes) |unused| gpa.free(unused);
                     t.bytes = null;
@@ -3505,6 +3958,10 @@ pub const Odb = struct {
         name: []const u8,
         /// A `.keep` beside it.
         kept: bool,
+        /// That `.keep` a fetch's or a push's under way, which may yet
+        /// unpack the pack and take it away: not to be removed, and not to
+        /// be counted on for what it holds.
+        under_way: bool,
         /// An `.mtimes` beside it: a cruft pack.
         cruft: bool,
         /// A `.promisor` beside it.
@@ -3544,9 +4001,11 @@ pub const Odb = struct {
                     error.FileNotFound => continue,
                     else => |e| return e,
                 };
+                const kept = try hasCompanion(io, pack_dir, named.name, ".keep");
                 try out.append(gpa, .{
                     .name = named.name,
-                    .kept = try hasCompanion(io, pack_dir, named.name, ".keep"),
+                    .kept = kept,
+                    .under_way = kept and try retention.underWay(odb.backendData().gpa, io, pack_dir, named.name),
                     .cruft = try hasCompanion(io, pack_dir, named.name, ".mtimes"),
                     .promisor = try hasCompanion(io, pack_dir, named.name, ".promisor"),
                     .size = stat.size,
@@ -3563,7 +4022,7 @@ pub const Odb = struct {
     }
 
     /// Whether a pack, this database's own or an alternate's, holds `oid`:
-    /// git's `has_object_pack`.
+    /// git's `has_object_pack`. A pack gone at the last scan holds nothing.
     pub fn isPacked(odb: *Odb, oid: Oid) ErrorNamespace.Error!bool {
         for (odb.backendData().sources.items) |source| {
             if ((try source.findPack(oid, &odb.stats)) != null) return true;
@@ -3608,7 +4067,8 @@ pub const Odb = struct {
     /// What a repack did.
     pub const RepackReport = struct {
         /// The pack that was written, or `null` when there was nothing to
-        /// write.
+        /// write. Where `repack` wrote a promisor pack beside it, that one
+        /// is reported only when it is the one pack written.
         written: ?pack.WriteReport = null,
         /// How many loose object files were removed.
         loose_removed: u32 = 0,
@@ -3631,16 +4091,21 @@ pub const Odb = struct {
     pub fn packLoose(odb: *Odb, io: Io, options: RepackOptions) ErrorNamespace.Error!RepackReport {
         var collected = try odb.collectLoose(io, .{ .threads = options.pack.threads });
         defer collected.deinit();
-        return odb.packCollected(io, collected.entries, options, false, &.{});
+        return odb.packCollected(io, collected.entries, options);
     }
 
     /// Put every object the writable directory holds, loose and packed, into
     /// one pack.
     ///
     /// The same order as `packLoose`, and the same rule: nothing is taken
-    /// away until the new pack is written, durable and readable here.
+    /// away until the new pack is written, durable and readable here. With
+    /// `RepackOptions.remove_packs` the packs it replaces are the ones it
+    /// collected from; one that comes while it runs stays.
     pub fn repack(odb: *Odb, io: Io, options: RepackOptions) ErrorNamespace.Error!RepackReport {
         const gpa = odb.backendData().gpa;
+        // The packs in the directory now, not those there when it was last
+        // read: what is collected is all that is replaced.
+        try odb.refresh(io);
         // As git's `repack -a`: a pack with a `.keep` stays as it is and its
         // objects go into no new pack, and the objects of promisor packs go
         // into a promisor pack of their own, so a partial clone still knows
@@ -3649,65 +4114,150 @@ pub const Odb = struct {
         defer freeNames(gpa, &kept);
         var promised: std.ArrayList([]u8) = .empty;
         defer freeNames(gpa, &promised);
+        var plain: std.ArrayList([]u8) = .empty;
+        defer freeNames(gpa, &plain);
+        // One a fetch or a push under way holds stays too, and what else is
+        // to go keeps no object back because of it: it may go itself.
+        var under_way: std.ArrayList([]u8) = .empty;
+        defer freeNames(gpa, &under_way);
         {
-            const source = odb.writableSource();
             var opened_pack_dir = try odb.openPackDirectory(io);
             defer opened_pack_dir.deinit(io);
             const pack_dir = opened_pack_dir.borrow().*;
-            for (source.packs.items) |named| {
-                if (try hasCompanion(io, pack_dir, named.name, ".keep")) {
-                    try kept.ensureUnusedCapacity(gpa, 1);
-                    kept.appendAssumeCapacity(try gpa.dupe(u8, named.name));
-                } else if (try hasCompanion(io, pack_dir, named.name, ".promisor")) {
-                    try promised.ensureUnusedCapacity(gpa, 1);
-                    promised.appendAssumeCapacity(try gpa.dupe(u8, named.name));
-                }
+            for (odb.writableSource().packs.items) |named| {
+                const list = if (try retention.underWay(gpa, io, pack_dir, named.name))
+                    &under_way
+                else if (try hasCompanion(io, pack_dir, named.name, ".keep"))
+                    &kept
+                else if (try hasCompanion(io, pack_dir, named.name, ".promisor"))
+                    &promised
+                else
+                    &plain;
+                try list.ensureUnusedCapacity(gpa, 1);
+                list.appendAssumeCapacity(try gpa.dupe(u8, named.name));
             }
         }
-        const set_aside = try gpa.alloc([]const u8, kept.items.len + promised.items.len);
+        const set_aside = try std.mem.concat(gpa, []u8, &.{ kept.items, promised.items });
         defer gpa.free(set_aside);
-        for (kept.items, 0..) |name, i| set_aside[i] = name;
-        for (promised.items, kept.items.len..) |name, i| set_aside[i] = name;
 
-        var collected = try odb.collectWritable(io, .{ .threads = options.pack.threads, .exclude_packs = set_aside }, true);
+        var collected = try odb.collectWritable(io, .{ .threads = options.pack.threads, .exclude_packs = set_aside, .pass_packs = under_way.items }, true);
         defer collected.deinit();
-        if (promised.items.len == 0) return odb.packCollected(io, collected.entries, options, options.remove_packs, kept.items);
 
         // The promisor pack is written first, so the packs it replaces are
         // gone only once both new packs are in place.
-        var promised_entries: std.ArrayList(PackEntry) = .empty;
-        defer promised_entries.deinit(gpa);
+        const promisor = try odb.packPromised(io, promised.items, kept.items, options.pack);
+        var report = try odb.packCollected(io, collected.entries, options);
+        if (options.remove_packs) {
+            var name_bufs: [2]PackBaseName = undefined;
+            var written: [2][]const u8 = undefined;
+            var count: usize = 0;
+            if (promisor) |made| {
+                written[count] = packBaseName(&name_bufs[count], "pack", made.name);
+                count += 1;
+            }
+            if (report.written) |made| {
+                written[count] = packBaseName(&name_bufs[count], options.pack.prefix, made.name);
+                count += 1;
+            }
+            const replaced = try std.mem.concat(gpa, []u8, &.{ plain.items, promised.items });
+            defer gpa.free(replaced);
+            report.packs_removed = try odb.removeReplaced(io, replaced, written[0..count]);
+        }
+        if (report.written == null) report.written = promisor;
+        return report;
+    }
+
+    /// The objects of the promisor packs `promised` that no pack of `kept`
+    /// holds, in one promisor pack; `null` when there are none.
+    fn packPromised(odb: *Odb, io: Io, promised: []const []u8, kept: []const []u8, options: PackOptions) ErrorNamespace.Error!?pack.WriteReport {
+        const gpa = odb.backendData().gpa;
+        if (promised.len == 0) return null;
+        var entries: std.ArrayList(PackEntry) = .empty;
+        defer entries.deinit(gpa);
         var seen: Oid.Set = .empty;
         defer seen.deinit(gpa);
         // An object a kept pack holds stays there alone.
-        for (kept.items) |base| {
+        for (kept) |base| {
             const p = odb.findPackByName(base) orelse continue;
             var it = p.index.iterate();
             while (try it.next()) |found| try seen.put(gpa, found.oid, {});
         }
-        for (promised.items) |base| {
+        for (promised) |base| {
             const p = odb.findPackByName(base) orelse continue;
             var it = p.index.iterate();
             while (try it.next()) |found| {
                 if ((try seen.fetchPut(gpa, found.oid, {})) != null) continue;
-                try promised_entries.append(gpa, .{ .oid = found.oid, .in_pack = true });
+                try entries.append(gpa, .{ .oid = found.oid, .in_pack = true });
             }
         }
-        var keep_too: std.ArrayList([]const u8) = .empty;
-        defer keep_too.deinit(gpa);
-        for (kept.items) |name| try keep_too.append(gpa, name);
-        var promisor_base_buf: [hash.max_hex_len + 8]u8 = undefined;
-        if (promised_entries.items.len != 0) {
-            var opened_pack_dir = try odb.openPackDirectory(io);
-            defer opened_pack_dir.deinit(io);
-            const pack_dir = opened_pack_dir.borrow().*;
-            const written = try odb.writePack(io, pack_dir, promised_entries.items, options.pack);
-            try odb.writePromisor(io, written.name, "", .replace);
-            try odb.refresh(io);
-            var hex: [hash.max_hex_len]u8 = undefined;
-            try keep_too.append(gpa, std.mem.print(&promisor_base_buf, "pack-{s}", .{written.name.hex(&hex)}) catch aegis.assert.never("a hex name is at most max_hex_len digits, the prefix five bytes"));
+        if (entries.items.len == 0) return null;
+        var opened_pack_dir = try odb.openPackDirectory(io);
+        defer opened_pack_dir.deinit(io);
+        // The prefix `writePromisor` marks a pack under.
+        var named_so = options;
+        named_so.prefix = "pack";
+        const written = try odb.writePack(io, opened_pack_dir.borrow().*, entries.items, named_so);
+        try odb.writePromisor(io, written.name, "", .replace);
+        try odb.refresh(io);
+        return written;
+    }
+
+    /// Remove the packs `replaced` names but those `written` names, as
+    /// `removePacks` does, each only when a pack that stays holds every
+    /// object of it; how many went.
+    fn removeReplaced(odb: *Odb, io: Io, replaced: []const []u8, written: []const []const u8) ErrorNamespace.Error!u32 {
+        const gpa = odb.backendData().gpa;
+        const source = odb.writableSource();
+        var staying: std.ArrayList(*const pack.Pack) = .empty;
+        defer staying.deinit(gpa);
+        // The new packs, opened last, hold nearly every object: they are
+        // asked first.
+        var at = source.packs.items.len;
+        while (at > 0) {
+            at -= 1;
+            const named = source.packs.items[at];
+            if (isNamed(replaced, named.name) and !isNamed(written, named.name)) continue;
+            if (!try odb.counts(io, source, named, .staying)) continue;
+            try staying.append(gpa, &named.pack);
         }
-        return odb.packCollected(io, collected.entries, options, options.remove_packs, keep_too.items);
+        var doomed: std.ArrayList([]const u8) = .empty;
+        defer doomed.deinit(gpa);
+        for (replaced) |base| {
+            // A repack of the same objects with the same settings writes
+            // the same bytes, which gives the same checksum and so the
+            // same name: the new pack *is* the old one, and removing it
+            // would remove the repository.
+            if (isNamed(written, base)) continue;
+            const old = for (source.packs.items) |named| {
+                if (std.mem.eql(u8, named.name, base)) break &named.pack;
+            } else continue;
+            if (try heldByAll(staying.items, old)) try doomed.append(gpa, base);
+        }
+        return odb.removePacks(io, doomed.items);
+    }
+
+    /// Whether every object of `old` is in one of `staying`.
+    fn heldByAll(staying: []const *const pack.Pack, old: *const pack.Pack) ErrorNamespace.Error!bool {
+        var it = old.index.iterate();
+        objects: while (try it.next()) |found| {
+            for (staying) |p| if ((try p.index.find(found.oid)) != null) continue :objects;
+            return false;
+        }
+        return true;
+    }
+
+    fn isNamed(names: []const []const u8, name: []const u8) bool {
+        for (names) |one| if (std.mem.eql(u8, one, name)) return true;
+        return false;
+    }
+
+    /// The longest name `packBaseName` makes.
+    const PackBaseName = [pack.WriteOptions.max_prefix + 1 + hash.max_hex_len]u8;
+
+    /// A written pack's base name, `<prefix>-<name>`, in `buf`.
+    fn packBaseName(buf: *PackBaseName, prefix: []const u8, name: Oid) []const u8 {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        return std.mem.print(buf, "{s}-{s}", .{ prefix, name.hex(&hex) }) catch aegis.assert.never("the writer held the prefix to max_prefix bytes, and a hex name is at most max_hex_len digits");
     }
 
     fn freeNames(gpa: Allocator, names: *std.ArrayList([]u8)) void {
@@ -3717,8 +4267,9 @@ pub const Odb = struct {
 
     /// Whether `<base><extension>` is beside the pack.
     fn hasCompanion(io: Io, pack_dir: Io.Dir, base: []const u8, extension: []const u8) ErrorNamespace.Error!bool {
-        var name_buf: [160]u8 = undefined;
-        const name = std.mem.print(&name_buf, "{s}{s}", .{ base, extension }) catch return error.NameTooLong;
+        // A name past the longest a file can have names none.
+        var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+        const name = companionName(&name_buf, base, extension) orelse return false;
         pack_dir.access(io, name, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => |e| return e,
@@ -3726,19 +4277,10 @@ pub const Odb = struct {
         return true;
     }
 
-    fn packCollected(
-        odb: *Odb,
-        io: Io,
-        entries: []const PackEntry,
-        options: RepackOptions,
-        remove_packs: bool,
-        /// Packs a removal leaves however it was asked: kept packs, and the
-        /// promisor pack just written.
-        leave: []const []const u8,
-    ) ErrorNamespace.Error!RepackReport {
+    /// `entries` in one pack, read here, and then, as `options` says, the
+    /// loose files of those it holds gone.
+    fn packCollected(odb: *Odb, io: Io, entries: []const PackEntry, options: RepackOptions) ErrorNamespace.Error!RepackReport {
         if (entries.len == 0) return .{};
-        const collected: struct { entries: []const PackEntry } = .{ .entries = entries };
-
         const source = odb.writableSource();
         if (source.directory().createDir(io, "pack", .default_dir)) |_| {
             try fs.adjustShared(io, source.directory(), "pack", odb.backendData().options.shared);
@@ -3749,22 +4291,7 @@ pub const Odb = struct {
         var pack_dir = try source.directory().openDir(io, "pack", .{ .iterate = true });
         defer pack_dir.close(io);
 
-        // Which packs were there before, so that the ones this replaces can
-        // be named afterwards.
-        var old_packs: std.ArrayList([]u8) = .empty;
-        defer {
-            for (old_packs.items) |name| odb.backendData().gpa.free(name);
-            old_packs.deinit(odb.backendData().gpa);
-        }
-        if (remove_packs) {
-            for (source.packs.items) |named| {
-                const name = try odb.backendData().gpa.dupe(u8, named.name);
-                errdefer odb.backendData().gpa.free(name);
-                try old_packs.append(odb.backendData().gpa, name);
-            }
-        }
-
-        const written = try odb.writePack(io, pack_dir, collected.entries, options.pack);
+        const written = try odb.writePack(io, pack_dir, entries, options.pack);
 
         // The new pack has to be readable here before anything is taken
         // away, because it is this database that will be asked for those
@@ -3772,15 +4299,13 @@ pub const Odb = struct {
         try odb.refresh(io);
 
         var report: RepackReport = .{ .written = written };
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var base_buf: [hash.max_hex_len + 8]u8 = undefined;
-        const base = std.mem.print(&base_buf, "pack-{s}", .{written.name.hex(&hex)}) catch aegis.assert.never("a hex name is at most max_hex_len digits, the prefix five bytes");
-        const opened = odb.findPackByName(base) orelse return report;
+        var base_buf: PackBaseName = undefined;
+        const opened = odb.findPackByName(packBaseName(&base_buf, options.pack.prefix, written.name)) orelse return report;
 
         if (options.remove_loose) {
             var doomed: std.ArrayList(Oid) = .empty;
             defer doomed.deinit(odb.backendData().gpa);
-            for (collected.entries) |entry| {
+            for (entries) |entry| {
                 // Found only in packs: there is no loose file to remove.
                 if (entry.in_pack) continue;
                 // Never remove a loose object the pack does not hold. The
@@ -3825,41 +4350,14 @@ pub const Odb = struct {
             report.loose_removed = removed.load(.monotonic).raw();
         }
 
-        if (remove_packs and old_packs.items.len != 0) {
-            // The old packs are closed here first, because a file this
-            // process still holds open is one Windows will not let it
-            // remove.
-            try odb.reopenPacks(io, 0);
-            report.packs_removed = try removeOldPacks(io, pack_dir, old_packs.items, base, leave);
-            try odb.reopenPacks(io, 0);
-        }
         return report;
-    }
-
-    /// Remove the packs `old_packs` names but the one just written, those
-    /// `leave` names and kept ones, each with every companion; how many went.
-    fn removeOldPacks(io: Io, pack_dir: Io.Dir, old_packs: []const []u8, base: []const u8, leave: []const []const u8) ErrorNamespace.Error!u32 {
-        var count: u32 = 0;
-        for (old_packs) |old_base| {
-            // A repack of the same objects with the same settings writes
-            // the same bytes, which gives the same checksum and so the
-            // same name: the new pack *is* the old one, and removing it
-            // would remove the repository.
-            if (std.mem.eql(u8, old_base, base)) continue;
-            for (leave) |left| {
-                if (std.mem.eql(u8, old_base, left)) break;
-            } else {
-                if (try removePackFiles(io, pack_dir, old_base)) count += 1;
-            }
-        }
-        return count;
     }
 
     /// git's `unlink_pack_path` without force: `base`'s files gone, in
     /// git's order -- the `.idx` first, so that a reader, which finds packs
     /// by their index, no longer finds it before its `.pack` goes -- unless
     /// a `.keep` is beside it; whether its `.pack` went.
-    fn removePackFiles(io: Io, pack_dir: Io.Dir, base: []const u8) ErrorNamespace.Error!bool {
+    pub fn removePackFiles(io: Io, pack_dir: Io.Dir, base: []const u8) ErrorNamespace.Error!bool {
         if (try hasCompanion(io, pack_dir, base, ".keep")) return false;
         var name_buf: [160]u8 = undefined;
         var removed = false;
@@ -3928,12 +4426,17 @@ pub const Odb = struct {
     /// redundant pack: each one's files in `unlink_pack_path`'s order, a
     /// pack with a `.keep` left; and when the multi-pack index names one of
     /// them, the index with its bitmaps and reverse indexes too, as git's
-    /// `clear_midx_file`. Every pack is closed first, as Windows will not
-    /// remove a file held open, and opened again after. How many went.
+    /// `clear_midx_file`. The loose objects written since the last
+    /// `syncBatch` are made durable before any goes. Every pack is closed
+    /// first, as Windows will not remove a file held open, and opened again
+    /// after. How many went.
     pub fn removePacks(odb: *Odb, io: Io, names: []const []const u8) ErrorNamespace.Error!u32 {
         if (names.len == 0) return 0;
         const source = odb.writableSource();
         const pack_dir = source.packDirectory() orelse return 0;
+        // An object loosened out of one of them has its name in the pack
+        // alone until its fan-out directory is synced.
+        try odb.syncBatch(io);
         var in_midx = false;
         if (source.midx) |*m| for (names) |name| {
             var listed = m.packNames();
@@ -3964,28 +4467,19 @@ pub const Odb = struct {
         return count;
     }
 
-    /// Close and re-open every pack of one source, so that a pack removed
-    /// from the disk is gone from here too.
-    fn reopenPacks(odb: *Odb, io: Io, source_index: usize) ErrorNamespace.Error!void {
-        odb.closePacks(source_index, io);
-        try odb.scanPacks(io, source_index);
-    }
-
     /// Close every pack of one source, and its multi-pack index, until the
     /// next scan.
     fn closePacks(odb: *Odb, source_index: usize, io: Io) void {
         const gpa = odb.backendData().gpa;
         const source = odb.backendData().sources.items[source_index];
-        for (source.packs.items) |named| {
+        for ([_][]const *storage.NamedPack{ source.packs.items, source.retired.items }) |list| for (list) |named| {
             named.deinit(gpa, io);
             gpa.destroy(named);
-        }
+        };
         source.packs.clearRetainingCapacity();
-        if (source.midx) |*m| {
-            m.deinit();
-            source.midx = null;
-        }
-        source.midx_packs.clearRetainingCapacity();
+        source.retired.clearRetainingCapacity();
+        source.packsChanged();
+        source.dropMidx();
         // The delta base cache is keyed on which pack an offset was in, and
         // the packs are about to be renumbered.
         odb.backendData().cache.clear();
@@ -4040,7 +4534,7 @@ pub const Odb = struct {
         const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), t.name(), bytes);
         if (named.collision_attack) return error.CollisionAttack;
         const oid = named.oid;
-        if (filling.writer.holds(oid) or try odb.onDisk(io, oid)) {
+        if (filling.writer.holds(oid) or try odb.freshen(io, oid)) {
             odb.stats.loose_present += 1;
             return oid;
         }
@@ -4065,7 +4559,7 @@ pub const Odb = struct {
             odb.stats.loose_present += 1;
             return added.oid;
         }
-        if (try odb.onDisk(io, added.oid)) {
+        if (try odb.freshen(io, added.oid)) {
             try filling.writer.dropLast(io);
             odb.stats.loose_present += 1;
             return added.oid;
@@ -4147,6 +4641,9 @@ pub const ObjectStream = struct {
     /// The name the object must have, as a download is named before it
     /// comes: another is `ObjectNameMismatch`, and nothing is written.
     expected: ?Oid = null,
+    /// Whether the object is written loose here whatever else holds it, as
+    /// `Odb.own` and `Odb.loosen` copy one out of a pack or an alternate.
+    copy: bool = false,
     finished: bool = false,
     /// Why `writer` last failed: `error.CorruptLooseObject` for more
     /// bytes than the stated size, else the write's own error.
@@ -4192,22 +4689,31 @@ pub const ObjectStream = struct {
         s.compressed_writer.interface.writeAll(bytes) catch return s.file_writer.err orelse error.WriteFailed;
     }
 
-    /// Close the object and put it in the database. Returns its name.
+    /// Close the object and put it in the database, unless a file of the
+    /// database holds it already (`Odb.write`). Returns its name.
     pub fn finish(s: *ObjectStream, io: Io) ErrorNamespace.Error!Oid {
         aegis.assert.invariant(!s.finished, "a stream is finished once, and never after it is aborted");
         if (s.remaining != 0) return error.CorruptLooseObject;
         s.compressed_writer.finish() catch return s.file_writer.err orelse error.WriteFailed;
         s.file_writer.interface.flush() catch return s.file_writer.err orelse error.WriteFailed;
-        try fs.syncFile(io, s.file.?.borrow().*, .{ .policy = s.odb.looseSync() });
-        s.file.?.deinit(io);
-        s.file = null;
 
         const oid = s.hasher.final();
         if (s.hasher.collisionAttack()) return error.CollisionAttack;
         if (s.expected) |want| if (!want.eql(oid)) {
-            fs.removeLeftover(io, s.dir.get(), s.temp[0..s.temp_len]);
+            s.discard(io);
             return error.ObjectNameMismatch;
         };
+        // One the database holds is kept as it is, however it is stored and
+        // compressed, as git's `stream_loose_object` keeps it.
+        if (!s.copy and try s.odb.freshen(io, oid)) {
+            s.discard(io);
+            s.finished = true;
+            s.odb.stats.loose_present += 1;
+            return oid;
+        }
+        try fs.syncFile(io, s.file.?.borrow().*, .{ .policy = s.odb.looseSync() });
+        s.file.?.deinit(io);
+        s.file = null;
         var hex: [hash.max_hex_len]u8 = undefined;
         const text = oid.hex(&hex);
         var fan_out_made = false;
@@ -4240,15 +4746,20 @@ pub const ObjectStream = struct {
     /// Give up, leaving the database as it was.
     pub fn abort(s: *ObjectStream, io: Io) void {
         if (!s.finished) {
-            if (s.file) |*file| file.deinit(io);
-            s.file = null;
-            // Abandoning cannot fail; a temporary object left behind is what `git gc` prunes.
-            fs.removeLeftover(io, s.dir.get(), s.temp[0..s.temp_len]);
+            s.discard(io);
             s.finished = true;
         }
         s.compress.deinit();
         s.odb.backendData().gpa.free(s.window);
         s.odb.backendData().gpa.free(s.out_buffer);
+    }
+
+    /// Close the temporary file and remove it.
+    fn discard(s: *ObjectStream, io: Io) void {
+        if (s.file) |*file| file.deinit(io);
+        s.file = null;
+        // Abandoning cannot fail; a temporary object left behind is what `git gc` prunes.
+        fs.removeLeftover(io, s.dir.get(), s.temp[0..s.temp_len]);
     }
 
     /// Release the stream's buffers after a successful `finish`.
@@ -4639,47 +5150,6 @@ fn groupStarts(gpa: Allocator, ordered: []const Ordered) Allocator.Error![]bool 
     }
     return starts;
 }
-
-/// The database's allocator for tasks that allocate, one call at a time,
-/// so that it need not be thread-safe itself.
-const LockedAllocator = struct {
-    child: aegis.BlockingGuarded(Allocator),
-    io: Io,
-
-    fn allocator(l: *LockedAllocator) Allocator {
-        return .{ .ptr = l, .vtable = &vtable };
-    }
-
-    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const l: *LockedAllocator = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a LockedAllocator
-        var child = l.child.acquireUncancelable(l.io);
-        defer child.deinit(l.io);
-        return child.value().rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const l: *LockedAllocator = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a LockedAllocator
-        var child = l.child.acquireUncancelable(l.io);
-        defer child.deinit(l.io);
-        return child.value().rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const l: *LockedAllocator = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a LockedAllocator
-        var child = l.child.acquireUncancelable(l.io);
-        defer child.deinit(l.io);
-        return child.value().rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const l: *LockedAllocator = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a LockedAllocator
-        var child = l.child.acquireUncancelable(l.io);
-        defer child.deinit(l.io);
-        child.value().rawFree(memory, alignment, ret_addr);
-    }
-};
 
 /// A pack being built: the windows, the delta choice for each object in
 /// pack order, and where each object was written.
@@ -5535,68 +6005,6 @@ const Reuse = struct {
     }
 };
 
-/// A pack's entries in file order: which object an offset is, and where
-/// the entry after it begins.
-const PackEntryOrder = struct {
-    pack: *pack.Pack,
-    offsets: []u64,
-    positions: []u32,
-
-    fn deinit(o: *PackEntryOrder, gpa: Allocator) void {
-        gpa.free(o.offsets);
-        gpa.free(o.positions);
-        o.* = undefined;
-    }
-
-    fn find(o: *const PackEntryOrder, offset: u64) ?usize {
-        const i = std.sort.lowerBound(u64, o.offsets, offset, orderU64);
-        return if (i < o.offsets.len and o.offsets[i] == offset) i else null;
-    }
-
-    fn nameAt(o: *const PackEntryOrder, p: *pack.Pack, offset: u64) pack.IndexError!?Oid {
-        const i = o.find(offset) orelse return null;
-        return try p.index.nameAt(o.positions[i]);
-    }
-
-    /// Where the entry at `offset` ends: the next entry, or the trailer.
-    fn endOf(o: *const PackEntryOrder, p: *pack.Pack, offset: u64) u64 {
-        const i = o.find(offset).?;
-        return if (i + 1 < o.offsets.len) o.offsets[i + 1] else p.bodyEnd();
-    }
-};
-
-fn orderU64(a: u64, b: u64) std.math.Order {
-    return std.math.order(a, b);
-}
-
-/// `p`'s entry order, made the first time it is asked for.
-fn orderOf(gpa: Allocator, orders: *std.ArrayList(PackEntryOrder), p: *pack.Pack) Error!*PackEntryOrder {
-    for (orders.items) |*o| if (o.pack == p) return o;
-    const n = p.index.count;
-    const Pair = struct { offset: u64, position: u32 };
-    const pairs = try gpa.alloc(Pair, n);
-    defer gpa.free(pairs);
-    for (pairs, 0..) |*pair, i| pair.* = .{ .offset = try p.index.offsetAt(@intCast(i)), .position = @intCast(i) };
-    // Ties (a damaged index) broken by position: a total order, so the
-    // unstable sort keeps no choice.
-    std.mem.sortUnstable(Pair, pairs, {}, struct {
-        fn less(_: void, a: Pair, b: Pair) bool {
-            if (a.offset != b.offset) return a.offset < b.offset;
-            return a.position < b.position;
-        }
-    }.less);
-    const offsets = try gpa.alloc(u64, n);
-    errdefer gpa.free(offsets);
-    const positions = try gpa.alloc(u32, n);
-    errdefer gpa.free(positions);
-    for (pairs, offsets, positions) |pair, *o, *q| {
-        o.* = pair.offset;
-        q.* = pair.position;
-    }
-    try orders.append(gpa, .{ .pack = p, .offsets = offsets, .positions = positions });
-    return &orders.items[orders.items.len - 1];
-}
-
 /// A whole object's entry in a pack, which a task may inflate.
 const PackedAt = struct {
     pack: *pack.Pack,
@@ -5824,11 +6232,23 @@ test "alternates API reads a relative chain, preserves comments, and updates ope
     const found = try a.read(io, oid);
     defer a.allocator().free(found.bytes);
     try std.testing.expectEqualStrings("through two alternates\n", found.bytes);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const short = oid.hex(&hex)[0..12];
+    try std.testing.expect((try a.findPrefixOpen(io, short)).eql(oid));
     try a.removeAlternate(io, "../b");
+    try expect.failure(error.ObjectNotFound, a.findPrefixOpen(io, short));
     try std.testing.expect(!try a.exists(io, oid));
     var after = try a.listAlternates(gpa, io);
     defer after.deinit();
     try std.testing.expectEqualStrings("# keep this comment\n", after.text);
+    // The file gone, an object the alternate holds is written here.
+    try a.addAlternate(io, "../b");
+    try std.testing.expect(try a.exists(io, oid));
+    try a.removeAlternates(io);
+    try a.removeAlternates(io);
+    try std.testing.expect(!try a.exists(io, oid));
+    try std.testing.expect(oid.eql(try a.write(io, .blob, "through two alternates\n")));
+    try std.testing.expect(try a.existsOwn(io, oid));
     try expect.failure(error.InvalidAlternatePath, a.addAlternate(io, "bad\x00path"));
 }
 
@@ -6477,6 +6897,30 @@ test "object discovery refuses unreadable loose state instead of partial answers
     try expect.failure(error.Canceled, db.findPrefix(io, oid.hex(&hex)[0..8]));
 }
 
+test "loose objects are listed, packed and verified where the filesystem gives no entry its kind" {
+    const gpa = std.testing.allocator;
+    const base = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var unknown: io_mod.UnknownKinds = .init(base, .{});
+    const io = unknown.io();
+    var db = try Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    defer db.deinit(io);
+    const oid = try db.write(io, .blob, "a");
+    // A file under a fan-out directory's name is none.
+    try tmp.dir.writeFile(base, .{ .sub_path = "00", .data = "" });
+    var listed = try db.listObjects(io);
+    defer listed.deinit(gpa);
+    try expect.equal(@as(usize, 1), listed.count());
+    try std.testing.expect(listed.contains(oid));
+    var collected = try db.collectLoose(io, .{});
+    defer collected.deinit();
+    try expect.equal(@as(usize, 1), collected.entries.len);
+    const report = try db.verify(io);
+    try expect.equal(@as(u32, 1), report.loose);
+    try std.testing.expect(unknown.state.hidden != 0);
+}
+
 test "object source discovery keeps alternate and pack read refusals" {
     const gpa = std.testing.allocator;
     const base = std.testing.io;
@@ -6687,6 +7131,29 @@ fn companionName(buf: *[Io.Dir.max_name_bytes]u8, base: []const u8, extension: [
     return buf[0 .. base.len + extension.len];
 }
 
+/// Which fan-out directories the objects directory `dir` holds, by the byte
+/// that names each.
+fn listFans(io: Io, dir: Io.Dir) Error!database.Fans {
+    var present: database.Fans = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.name.len != 2) continue;
+        // git opens the lowercase spelling alone.
+        const hi = lowerHex(entry.name[0]) orelse continue;
+        const lo = lowerHex(entry.name[1]) orelse continue;
+        present.set(@as(usize, hi) * 16 + lo);
+    }
+    return present;
+}
+
+fn lowerHex(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
+}
+
 /// The object a loose file names, from its fan-out directory's two digits
 /// and its own name; `null` for a file whose name is no object's of `kind`,
 /// which git passes over too.
@@ -6723,8 +7190,9 @@ fn renameUnlessThere(io: Io, dir: Io.Dir, temp: []const u8, final: []const u8) E
     return true;
 }
 
-/// git's `check_collision`: whether two files hold the same bytes, or the
-/// second went while they were read.
+/// git's `check_collision`: whether two loose object files hold the same
+/// object, or the second went while they were read. The same bytes are; so
+/// are two compressions of one object, which a name says nothing about.
 fn sameObjectFile(io: Io, dir: Io.Dir, a: []const u8, b: []const u8) Error!enum { same, differs, vanished } {
     var first = try dir.openFile(io, a, .{});
     defer first.close(io);
@@ -6743,12 +7211,40 @@ fn sameObjectFile(io: Io, dir: Io.Dir, a: []const u8, b: []const u8) Error!enum 
         try io.checkCancel();
         const n_a = reader_a.interface.readSliceShort(&buf_a) catch return reader_a.err orelse error.ReadFailed;
         const n_b = reader_b.interface.readSliceShort(&buf_b) catch return reader_b.err orelse error.ReadFailed;
-        if (n_a != n_b or !std.mem.eql(u8, buf_a[0..n_a], buf_b[0..n_b])) return .differs;
+        if (n_a != n_b or !std.mem.eql(u8, buf_a[0..n_a], buf_b[0..n_b])) break;
         if (n_a < buf_a.len) return .same;
     }
+    const same = sameContent(io, first, second) catch |err| switch (err) {
+        // A file that is no object holds none of any name.
+        error.CorruptLooseObject => false,
+        else => |e| return e,
+    };
+    return if (same) .same else .differs;
 }
 
-/// git's `finalize_object_file`: `temp` given the name `final` as
+/// Whether two loose object files hold one object, read as it inflates.
+fn sameContent(io: Io, a: Io.File, b: Io.File) Error!bool {
+    var inputs: [2][Odb.loose_input_bytes]u8 = undefined;
+    var windows: [2][Odb.inflate_window_bytes]u8 = undefined;
+    var objects: [2]Odb.LooseInflate = undefined;
+    for (&objects, [_]Io.File{ a, b }, &inputs, &windows) |*one, file, *input, *window| try one.start(io, file, input, window);
+    if (objects[0].header.type != objects[1].header.type or objects[0].header.size != objects[1].header.size) return false;
+    var bodies: [2][4096]u8 = undefined;
+    var left = objects[0].header.size;
+    while (left != 0) {
+        try io.checkCancel();
+        const n: usize = @intCast(@min(left, bodies[0].len));
+        for (&objects, &bodies) |*one, *body| one.inflate.interface.readSliceAll(body[0..n]) catch |err| return switch (err) {
+            error.ReadFailed => Odb.looseInflateError(&one.file_reader),
+            error.EndOfStream => error.CorruptLooseObject,
+        };
+        if (!std.mem.eql(u8, bodies[0][0..n], bodies[1][0..n])) return false;
+        left -= n;
+    }
+    for (&objects) |*one| try one.end();
+    return true;
+}
+
 /// Remove `temp` once its object is in place: a failure is git's warning
 /// ("unable to unlink"), the temporary file left for `gc`; a cancel is
 /// returned, the object in place.
@@ -6759,6 +7255,7 @@ fn unlinkPlaced(io: Io, dir: Io.Dir, temp: []const u8) Io.Cancelable!void {
     };
 }
 
+/// git's `finalize_object_file`: `temp` given the name `final` as
 /// `core.createObject` says -- linked, or where no link can be made renamed,
 /// or renamed -- and where an object is there already, kept: the two files
 /// compared, `temp` removed when they are the same and

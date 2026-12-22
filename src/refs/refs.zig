@@ -33,6 +33,7 @@ const object = @import("../object/object.zig");
 const fs = @import("../fs/fs.zig");
 const hooks = @import("../hooks.zig");
 const testgit = @import("../testing/git.zig");
+const testing_io = @import("../testing/io.zig");
 
 const Oid = hash.Oid;
 const Kind = hash.Kind;
@@ -592,12 +593,18 @@ pub const Store = struct {
         skip_per_worktree: bool,
     ) ReadError!void {
         if (!overlaps(folder, prefix)) return;
-        var sub = dir.openDir(io, folder, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return,
-            else => |e| return e,
-        };
-        defer sub.close(io);
-        try store.walkLooseDir(arena, io, sub, folder, out, broken, prefix, skip_per_worktree, 0);
+        // The directories left to read, by their paths under `dir`: a ref is
+        // as deep as its name says.
+        var pending: std.ArrayList([]const u8) = .empty;
+        try pending.append(arena, folder);
+        while (pending.pop()) |path| {
+            var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => |e| return e,
+            };
+            defer sub.close(io);
+            try store.walkLooseDir(arena, io, sub, path, &pending, out, broken, prefix, skip_per_worktree and path.len == folder.len);
+        }
     }
 
     /// Whether the refs under `folder` can begin with `prefix`: one of the
@@ -609,35 +616,33 @@ pub const Store = struct {
         return std.mem.startsWith(u8, folder, prefix);
     }
 
+    /// The refs in `dir`, which is at `path`, and into `pending` the paths of
+    /// the directories in it that `prefix` takes.
     fn walkLooseDir(
         store: *const Store,
         arena: Allocator,
         io: Io,
         dir: Io.Dir,
         path: []const u8,
+        pending: *std.ArrayList([]const u8),
         out: *std.ArrayList(Named),
         broken: *std.ArrayList(Broken),
         prefix: []const u8,
         skip_per_worktree: bool,
-        depth: u8,
     ) ReadError!void {
-        if (depth > 32) return;
         var it: fs.Names = .init(dir, store.precomposeUnicode());
         while (try it.next(io)) |entry| {
             // `<ref>.lock` is a lock file, not a ref. It is skipped rather
             // than read, and a caller that wants to know one is there asks
             // `fs.staleReport`.
             if (std.mem.endsWith(u8, entry.name, ".lock")) continue;
+            // Nor is a name that begins with a dot, a file manager's
+            // `.DS_Store` among them, which git's listing passes over too.
+            if (std.mem.startsWith(u8, entry.name, ".")) continue;
             const child_path = try arena.print("{s}/{s}", .{ path, entry.name });
             if (entry.kind == .directory) {
-                if (skip_per_worktree and depth == 0 and isPerWorktreeFolder(child_path)) continue;
-                if (!overlaps(child_path, prefix)) continue;
-                var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch |err| switch (err) {
-                    error.FileNotFound, error.NotDir => continue,
-                    else => |e| return e,
-                };
-                defer sub.close(io);
-                try store.walkLooseDir(arena, io, sub, child_path, out, broken, prefix, false, depth + 1);
+                if (skip_per_worktree and isPerWorktreeFolder(child_path)) continue;
+                if (overlaps(child_path, prefix)) try pending.append(arena, child_path);
                 continue;
             }
             if (!std.mem.startsWith(u8, child_path, prefix)) continue;
@@ -854,35 +859,57 @@ pub const Store = struct {
     /// directories that leaves empty; the packed entry and the log stay.
     fn pruneLoose(store: *const Store, io: Io, name: []const u8, oid: Oid) TransactionError!void {
         const ref = names.checked(name, .ref) catch return error.InvalidRefName;
-        if (try store.removeLooseHolding(io, ref, oid)) removeEmptyParents(io, store.dirFor(name), ref);
+        try store.removeLooseHolding(io, ref, oid);
+        removeEmptyParents(io, store.dirFor(name), ref);
     }
 
-    /// Remove `name`'s loose file under its lock when it holds `oid`;
-    /// whether it went.
-    fn removeLooseHolding(store: *const Store, io: Io, ref: names.Checked, oid: Oid) TransactionError!bool {
+    /// `<name>.lock`, taken as the configuration says, with the directories
+    /// above it made, and made again when another writer takes them away as
+    /// empty before the lock is in them: git's `raceproof_create_file`. A
+    /// ref that is a symbolic link is itself replaced, not the ref it names.
+    /// `buffer` is the lock's until it is let go.
+    fn lockRef(store: *const Store, gpa: Allocator, io: Io, name: []const u8, buffer: []u8) TransactionError!fs.LockFile {
+        const dir = store.dirFor(name);
+        const now = store.locks();
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            if (std.Io.Dir.path.dirnamePosix(name)) |parent| {
+                fs.makeDirs(io, dir, parent, store.sharedPermissions()) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => |e| return e,
+                };
+            }
+            return fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = buffer }, .{ .shared = store.sharedPermissions(), .sync = store.referenceSync(), .on_contention = now.loose, .write_pid = now.pid_file, .follow_links = false }) catch |err| switch (err) {
+                error.FileNotFound => if (tries == 3) return error.FileNotFound else continue,
+                else => |e| return e,
+            };
+        }
+    }
+
+    /// Remove `name`'s loose file under its lock when it holds `oid`.
+    fn removeLooseHolding(store: *const Store, io: Io, ref: names.Checked, oid: Oid) TransactionError!void {
         const data = store.state;
         const dir = store.dirFor(ref.bytes);
         var buffer: [max_loose_ref]u8 = undefined;
-        var lock = fs.LockFile.open(data.gpa, io, dir, .{ .sub_path = ref.bytes, .buffer = &buffer }, .{ .shared = store.sharedPermissions(), .sync = store.referenceSync(), .on_contention = data.locks.loose, .write_pid = data.locks.pid_file }) catch |err| switch (err) {
+        var lock = store.lockRef(data.gpa, io, ref.bytes, &buffer) catch |err| switch (err) {
             // Another writer has it: the ref is its to change, as git's
             // pruning gives up on it.
-            error.LockHeld => return false,
+            error.LockHeld => return,
             else => |e| return e,
         };
         defer lock.deinit(io);
-        const own = (try store.readLoose(data.gpa, io, ref)) orelse return false;
+        const own = (try store.readLoose(data.gpa, io, ref)) orelse return;
         switch (own) {
             .symbolic => |target| {
                 data.gpa.free(target);
-                return false;
+                return;
             },
-            .direct => |have| if (!have.eql(oid)) return false,
+            .direct => |have| if (!have.eql(oid)) return,
         }
         dir.deleteFile(io, ref.bytes) catch |err| switch (err) {
-            error.FileNotFound => return false,
+            error.FileNotFound => return,
             else => |e| return e,
         };
-        return true;
     }
 
     /// Begin a transaction over this store.
@@ -925,19 +952,28 @@ pub const Store = struct {
     /// Append one entry to a ref's log without moving the ref, where
     /// `log.policy` asks for one: a line of `logs/<ref>`, or in a reftable
     /// repository a table of its own, which is where git would look for
-    /// it. The message is collapsed as a transaction's is.
+    /// it. The message is collapsed as a transaction's is. The line is
+    /// written under the ref's lock, as every line and every rewrite of a
+    /// log is, so another writer's is neither lost nor written over.
     pub fn appendLog(store: *const Store, gpa: Allocator, io: Io, inputs: AppendInputs, log: LogMessage) TransactionError!void {
         const name = inputs.name;
         const old = inputs.old;
         const new = inputs.new;
         if (!isRefName(name)) return error.InvalidRefName;
         try ownWorktree(name);
-        if (!reflog.shouldLog(log.policy, name, try store.logExists(gpa, io, name))) return;
+        if (!(reflog.settled(log.policy, name) orelse try store.logExists(gpa, io, name))) return;
         if (store.refFormat() == .reftable) return stack_engine.appendLog(gpa, io, store, .{ .name = name, .old = old, .new = new }, .{ .who = log.who, .message = log.message });
         // The message a transaction would write: collapsed as git collapses it.
         const text = try reflog.normalizeMessage(gpa, log.message);
         defer gpa.free(text);
-        return reflog.append(gpa, io, store.dirFor(name), .{ .ref = name, .old = old, .new = new, .who = log.who, .message = text, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
+        const dir = store.dirFor(name);
+        const ref = names.checked(name, .ref) catch return error.InvalidRefName;
+        // The directories made for the lock of a packed ref go with it.
+        defer removeEmptyParents(io, dir, ref);
+        var buffer: [max_loose_ref]u8 = undefined;
+        var lock = try store.lockRef(gpa, io, name, &buffer);
+        defer lock.deinit(io);
+        return reflog.append(gpa, io, dir, .{ .ref = name, .old = old, .new = new, .who = log.who, .message = text, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
     }
 
     /// Errors from `readLog`.
@@ -979,10 +1015,10 @@ pub const Store = struct {
         if (store.refFormat() == .reftable) return stack_engine.logNames(gpa, arena, io, store, options.every_worktree);
         var out: std.ArrayList([]const u8) = .empty;
         const linked = store.isLinked();
-        try walkLogs(arena, io, store.commonDir(), &out, if (linked) .shared else null, "");
-        if (linked) try walkLogs(arena, io, store.gitDir(), &out, .current, "");
+        try store.walkLogs(arena, io, store.commonDir(), &out, if (linked) .shared else null, "");
+        if (linked) try store.walkLogs(arena, io, store.gitDir(), &out, .current, "");
         if (options.every_worktree) {
-            if (linked) try walkLogs(arena, io, store.commonDir(), &out, .current, "main-worktree/");
+            if (linked) try store.walkLogs(arena, io, store.commonDir(), &out, .current, "main-worktree/");
             for (try store.otherWorktrees(arena, io)) |id| {
                 const prefix = try arena.print("worktrees/{s}/", .{id});
                 var admin = store.commonDir().openDir(io, prefix[0 .. prefix.len - 1], .{}) catch |err| switch (err) {
@@ -990,7 +1026,7 @@ pub const Store = struct {
                     else => |e| return e,
                 };
                 defer admin.close(io);
-                try walkLogs(arena, io, admin, &out, .current, prefix);
+                try store.walkLogs(arena, io, admin, &out, .current, prefix);
             }
         }
         order.bytes([]const u8, out.items);
@@ -1030,21 +1066,29 @@ pub const Store = struct {
 
     /// Every log file under `dir`'s `logs/` whose name is a ref name and,
     /// with `owner`, one that worktree keeps, each named with `prefix`.
-    fn walkLogs(arena: Allocator, io: Io, dir: Io.Dir, out: *std.ArrayList([]const u8), owner: ?names.WorktreeRef.Owner, prefix: []const u8) ReadLogError!void {
+    fn walkLogs(store: *const Store, arena: Allocator, io: Io, dir: Io.Dir, out: *std.ArrayList([]const u8), owner: ?names.WorktreeRef.Owner, prefix: []const u8) ReadLogError!void {
         var logs = dir.openDir(io, "logs", .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return,
             else => |e| return e,
         };
         defer logs.close(io);
-        var walker = try logs.walk(arena);
-        defer walker.deinit();
-        while (try walker.next(io)) |entry| {
-            if (entry.kind != .file) continue;
-            const name = try arena.dupe(u8, entry.path);
-            if (std.Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, name, std.Io.Dir.path.sep, '/');
-            if (!isRefName(name)) continue;
-            if (owner) |want| if (names.parseWorktreeRef(name).owner != want) continue;
-            try out.append(arena, if (prefix.len == 0) name else try std.mem.concat(arena, u8, &.{ prefix, name }));
+        // The directories left to read, by their paths under `logs`.
+        var pending: std.ArrayList([]const u8) = .empty;
+        try pending.append(arena, "");
+        while (pending.pop()) |folder| {
+            const sub = if (folder.len == 0) logs else logs.openDir(io, folder, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => |e| return e,
+            };
+            defer if (folder.len != 0) sub.close(io);
+            var it: fs.Names = .init(sub, store.precomposeUnicode());
+            while (try it.next(io)) |entry| {
+                const name = if (folder.len == 0) try arena.dupe(u8, entry.name) else try arena.print("{s}/{s}", .{ folder, entry.name });
+                if (entry.kind == .directory) try pending.append(arena, name);
+                if (entry.kind != .file or !isRefName(name)) continue;
+                if (owner) |want| if (names.parseWorktreeRef(name).owner != want) continue;
+                try out.append(arena, if (prefix.len == 0) name else try std.mem.concat(arena, u8, &.{ prefix, name }));
+            }
         }
     }
 
@@ -1089,19 +1133,14 @@ pub const Store = struct {
         try ownWorktree(name);
         if (store.refFormat() == .reftable) return stack_engine.expireLog(gpa, io, store, keeper, options);
         const dir = store.dirFor(name);
-        if (std.Io.Dir.path.dirnamePosix(name)) |parent| {
-            fs.makeDirs(io, dir, parent, store.sharedPermissions()) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => |e| return e,
-            };
-        }
+        // The directories made for the lock of a packed ref go with it.
+        defer removeEmptyParents(io, dir, ref);
         // git's `files_reflog_expire` takes the ref's lock first, which every
         // transaction moving the ref or appending to its log also takes.
         var buffer: [max_loose_ref]u8 = undefined;
-        const locks_now = store.locks();
-        var lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = store.sharedPermissions(), .sync = store.referenceSync(), .on_contention = locks_now.loose, .write_pid = locks_now.pid_file });
+        var lock = try store.lockRef(gpa, io, name, &buffer);
         defer lock.deinit(io);
-        const newest = try reflog.expire(gpa, io, dir, keeper, .{ .ref = name, .kind = store.objectFormat(), .shared = store.sharedPermissions(), .sync = store.referenceSync(), .rewrite = options.rewrite, .pid_file = locks_now.pid_file });
+        const newest = try reflog.expire(gpa, io, dir, keeper, .{ .ref = name, .kind = store.objectFormat(), .shared = store.sharedPermissions(), .sync = store.referenceSync(), .rewrite = options.rewrite, .pid_file = store.locks().pid_file });
         if (!options.update_ref) return;
         const oid = newest orelse return;
         if (try store.readLoose(gpa, io, ref)) |own| switch (own) {
@@ -1113,6 +1152,7 @@ pub const Store = struct {
         };
         var hex: [hash.max_hex_len]u8 = undefined;
         try lock.print("{s}\n", .{oid.hex(&hex)});
+        if (!try fs.removeEmptyTree(io, dir, name)) return error.RefNameConflict;
         try lock.commit(io);
     }
 
@@ -1232,7 +1272,7 @@ pub const Store = struct {
         defer gpa.free(old_log);
         const has_log = if (logs.statFile(io, old_log, .{ .follow_symlinks = false })) |st| has: {
             if (st.kind == .sym_link) return error.LogIsSymlink;
-            break :has true;
+            break :has st.kind == .file;
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             // git's `lstat` failing: no log to move.
@@ -1257,6 +1297,8 @@ pub const Store = struct {
             if (has_log) {
                 const new_log = gpa.print("logs/{s}", .{new}) catch return err;
                 defer gpa.free(new_log);
+                // The directories the old log was in went with it.
+                if (std.Io.Dir.path.dirnamePosix(old_log)) |parent| putBack(io, fs.makeDirs(io, logs, parent, store.sharedPermissions()));
                 putBack(io, fs.rename(io, logs, if (log_placed) new_log else renamed_log, old_log));
             }
             return err;
@@ -1291,6 +1333,7 @@ pub const Store = struct {
                     else => |e| return e,
                 };
             }
+            if (!try fs.removeEmptyTree(io, logs, new_log)) return error.RefNameConflict;
             try fs.rename(io, logs, renamed_log, new_log);
             log_placed.* = true;
         }
@@ -1405,6 +1448,37 @@ pub const Store = struct {
         try store.writePackedLocked(io, &lock, merged);
     }
 
+    /// A ref's whole log, oldest entry first: `Log.entries`, or none for a
+    /// log that is there and empty.
+    pub const InitialLog = struct { name: []const u8, entries: []const reflog.Entry };
+
+    /// Write `logs`, none of which the store has yet, each entry's who,
+    /// when and what as given: the logs of a store made from another's.
+    /// The files format writes and syncs each `logs/<ref>` once, and a
+    /// reftable writes them all as one table, however many entries they
+    /// have. A log that is there already is `PathAlreadyExists`, and a name
+    /// twice `DuplicateEdit`.
+    pub fn writeInitialLogs(store: *Store, gpa: Allocator, io: Io, logs: []const InitialLog) TransactionError!void {
+        for (logs) |log| {
+            if (!isRefName(log.name)) return error.InvalidRefName;
+            try ownWorktree(log.name);
+        }
+        const sorted = try gpa.dupe(InitialLog, logs);
+        defer gpa.free(sorted);
+        try sorting.stable(InitialLog, gpa, sorted, {}, struct {
+            fn less(_: void, a: InitialLog, b: InitialLog) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.less);
+        for (sorted, 0..) |log, i| {
+            if (i != 0 and std.mem.eql(u8, sorted[i - 1].name, log.name)) return error.DuplicateEdit;
+        }
+        if (store.refFormat() == .reftable) return stack_engine.writeInitialLogs(gpa, io, store, sorted);
+        for (sorted) |log| {
+            try reflog.writeWhole(gpa, io, store.dirFor(log.name), .{ .ref = log.name, .entries = log.entries, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
+        }
+    }
+
     fn lessThanInitial(_: void, a: Initial, b: Initial) bool {
         return std.mem.order(u8, a.name, b.name) == .lt;
     }
@@ -1510,9 +1584,11 @@ pub const RootRefs = struct {
         const arena = arena_instance.allocator();
         var entries: std.ArrayList(Named) = .empty;
         var broken: std.ArrayList(Broken) = .empty;
-        var it = store.gitDir().iterate();
+        var it: fs.Names = .init(store.gitDir(), store.precomposeUnicode());
         while (try it.next(io)) |entry| {
-            if (entry.kind != .file) continue;
+            // A link too, as `core.preferSymlinkRefs` writes `HEAD`: read as
+            // any other loose ref, whether or not its branch is born.
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
             const ref = names.rootRef(entry.name) orelse continue;
             const name = try arena.dupe(u8, entry.name);
             const target = (store.readLoose(arena, io, ref) catch |err| switch (err) {
@@ -1788,6 +1864,14 @@ pub const Transaction = struct {
     store: *Store,
     gpa: Allocator,
     edits: std.ArrayList(Edit),
+    /// Each edit's place in `edits`, by its name, which is in one alone.
+    by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    /// The edits' places in the order of their names, once `prepare` has
+    /// them all.
+    sorted: std.ArrayList(usize) = .empty,
+    /// How many edits the checks of their names have looked at, for a test
+    /// that wants to see it grow with the transaction and no faster.
+    compared: usize = 0,
     prepared: bool = false,
     finished: bool = false,
     /// The hooks to run, or `null` to run none.
@@ -1847,6 +1931,8 @@ pub const Transaction = struct {
             };
         }
         tx.edits.deinit(tx.gpa);
+        tx.by_name.deinit(tx.gpa);
+        tx.sorted.deinit(tx.gpa);
         for (tx.rejected.items) |r| tx.gpa.free(r.detail);
         tx.rejected.deinit(tx.gpa);
         tx.* = undefined;
@@ -1893,9 +1979,8 @@ pub const Transaction = struct {
         // took it under the rule its use asks for.
         const use: names.Use = if (new == null) .file else .ref;
         try ownWorktree(name);
-        for (tx.edits.items) |edit| {
-            if (std.mem.eql(u8, edit.name, name)) return error.DuplicateEdit;
-        }
+        tx.compared += 1;
+        if (tx.by_name.contains(name)) return error.DuplicateEdit;
         const owned = try tx.gpa.dupe(u8, name);
         errdefer tx.gpa.free(owned);
         if (new) |value| if (value == .symbolic) {
@@ -1915,7 +2000,24 @@ pub const Transaction = struct {
         }
         errdefer if (stored_new) |value| if (value == .symbolic) tx.gpa.free(value.symbolic);
         const ref = names.checked(owned, use) catch return error.InvalidRefName;
-        try tx.edits.append(tx.gpa, .{ .name = owned, .ref = ref, .new = stored_new, .expected = expected });
+        try tx.reserve(1);
+        tx.place(.{ .name = owned, .ref = ref, .new = stored_new, .expected = expected });
+    }
+
+    /// Room for `count` more edits, so that `place` cannot fail.
+    fn reserve(tx: *Transaction, count: usize) Allocator.Error!void {
+        try tx.edits.ensureUnusedCapacity(tx.gpa, count);
+        try tx.by_name.ensureUnusedCapacity(tx.gpa, std.math.cast(u32, count) orelse return error.OutOfMemory);
+    }
+
+    /// Add `edit`, whose name no edit has, in the room `reserve` made.
+    fn place(tx: *Transaction, edit: Edit) void {
+        tx.by_name.putAssumeCapacityNoClobber(edit.name, tx.edits.items.len);
+        tx.edits.appendAssumeCapacity(edit);
+    }
+
+    fn orderPlaces(edits: []const Edit, a: usize, b: usize) bool {
+        return std.mem.order(u8, edits[a].name, edits[b].name) == .lt;
     }
 
     /// Take every lock and check every expected value.
@@ -1932,6 +2034,9 @@ pub const Transaction = struct {
         }
 
         try tx.splitSymbolic(io);
+        try tx.sorted.ensureTotalCapacity(tx.gpa, tx.edits.items.len);
+        for (0..tx.edits.items.len) |at| tx.sorted.appendAssumeCapacity(at);
+        try sorting.stable(usize, tx.gpa, tx.sorted.items, @as([]const Edit, tx.edits.items), orderPlaces);
         try tx.lockAndCheck(io);
     }
 
@@ -1962,8 +2067,9 @@ pub const Transaction = struct {
                 // A loose ref where a directory of this one would be, or
                 // a directory where this one would be that holds anything:
                 // git's `lock_raw_ref` failing to make the directory, or
-                // finding one in the ref's place.
-                const in_way = try looseParent(io, dir, edit.name) or try hasFileBelow(tx.gpa, io, dir, edit.name);
+                // finding one in the ref's place that is not empty; an
+                // empty one, which refs since gone were in, it removes.
+                const in_way = try looseParent(io, dir, edit.name) or !try fs.removeEmptyTree(io, dir, edit.name);
                 if (in_way) {
                     const detail = try tx.conflict(io, i, .loose_and_packed) orelse return error.RefNameConflict;
                     defer tx.gpa.free(detail);
@@ -1971,18 +2077,8 @@ pub const Transaction = struct {
                     continue;
                 }
             }
-            if (std.Io.Dir.path.dirnamePosix(edit.name)) |parent| {
-                fs.makeDirs(io, dir, parent, tx.store.sharedPermissions()) catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => |e| return e,
-                };
-            }
-            const buffer = try tx.gpa.alloc(u8, 4096);
-            edit.lock_buffer = buffer;
-            edit.lock = fs.LockFile.open(tx.gpa, io, dir, .{ .sub_path = edit.name, .buffer = buffer }, .{ .shared = tx.store.sharedPermissions(), .sync = tx.store.referenceSync(), .on_contention = tx.store.locks().loose, .write_pid = tx.store.locks().pid_file }) catch |err| switch (err) {
-                error.LockHeld => return error.LockHeld,
-                else => |e| return e,
-            };
+            edit.lock_buffer = try tx.gpa.alloc(u8, 4096);
+            edit.lock = try tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer);
             // A ref only logged through is held, not checked.
             if (!own) continue;
 
@@ -2017,6 +2113,7 @@ pub const Transaction = struct {
         }
         try tx.checkSplitUnchanged(io);
         try tx.lockPackedForDeletions(io);
+        try tx.writeValues();
         if (tx.hooks != null) {
             // git's files backend removes deleted refs from `packed-refs` in
             // a transaction of its own, which the hook hears about too: it
@@ -2059,10 +2156,9 @@ pub const Transaction = struct {
                 continue;
             };
             const next = target orelse return error.ExpectedValueMismatch;
-            const in_chain = std.mem.eql(u8, next, tx.edits.items[at].name) or for (tx.edits.items) |other| {
-                if (other.via == at and std.mem.eql(u8, other.name, next)) break true;
-            } else false;
-            if (!in_chain) return error.ExpectedValueMismatch;
+            // The end of the chain, or another ref on the way to it.
+            const met = tx.by_name.get(next) orelse return error.ExpectedValueMismatch;
+            if (met != at and tx.edits.items[met].via != at) return error.ExpectedValueMismatch;
         }
     }
 
@@ -2164,9 +2260,11 @@ pub const Transaction = struct {
             if (!e.deref) continue;
             if (e.new) |n| if (n == .symbolic) continue;
 
+            // The edit's own name, then each target read, which the chain
+            // owns.
             var chain: std.ArrayList([]const u8) = .empty;
             defer {
-                for (chain.items[1..]) |name| tx.gpa.free(name);
+                for (chain.items, 0..) |name, at| if (at != 0) tx.gpa.free(name);
                 chain.deinit(tx.gpa);
             }
             try chain.append(tx.gpa, e.name);
@@ -2191,12 +2289,12 @@ pub const Transaction = struct {
             if (chain.items.len == 1) continue;
 
             const final = chain.items[chain.items.len - 1];
-            for (tx.edits.items) |other| {
-                if (std.mem.eql(u8, other.name, final)) return error.DuplicateEdit;
-            }
+            if (tx.by_name.contains(final)) return error.DuplicateEdit;
+            // Room first: a copied name is the edit's as soon as it is made.
+            try tx.reserve(chain.items.len - 1);
             const target_at = tx.edits.items.len;
             const final_name = try tx.ownName(final);
-            try tx.edits.append(tx.gpa, .{
+            tx.place(.{
                 .name = final_name.name,
                 .ref = final_name.ref,
                 .new = e.new,
@@ -2206,11 +2304,9 @@ pub const Transaction = struct {
             tx.edits.items[i].via = target_at;
             tx.edits.items[i].expected = .any;
             for (chain.items[1 .. chain.items.len - 1]) |middle| {
-                for (tx.edits.items) |other| {
-                    if (std.mem.eql(u8, other.name, middle)) return error.DuplicateEdit;
-                }
+                if (tx.by_name.contains(middle)) return error.DuplicateEdit;
                 const middle_name = try tx.ownName(middle);
-                try tx.edits.append(tx.gpa, .{
+                tx.place(.{
                     .name = middle_name.name,
                     .ref = middle_name.ref,
                     .new = e.new,
@@ -2221,27 +2317,25 @@ pub const Transaction = struct {
         }
 
         // The branch `HEAD` names, moved by its own name.
-        for (tx.edits.items) |e| {
-            if (std.mem.eql(u8, e.name, "HEAD")) return;
-        }
+        if (tx.by_name.contains("HEAD")) return;
         const head = (try tx.store.readOwnValue(tx.gpa, io, names.head)) orelse return;
         const branch = switch (head) {
             .direct => return,
             .symbolic => |target| target,
         };
         defer tx.gpa.free(branch);
-        for (tx.edits.items, 0..) |e, i| {
-            if (e.via != null or !std.mem.eql(u8, e.name, branch)) continue;
-            if (e.new) |n| if (n == .symbolic) return;
-            try tx.edits.append(tx.gpa, .{
-                .name = try tx.gpa.dupe(u8, "HEAD"),
-                .ref = names.head,
-                .new = e.new,
-                .expected = .any,
-                .via = i,
-            });
-            return;
-        }
+        const at = tx.by_name.get(branch) orelse return;
+        const e = tx.edits.items[at];
+        if (e.via != null) return;
+        if (e.new) |n| if (n == .symbolic) return;
+        try tx.reserve(1);
+        tx.place(.{
+            .name = try tx.gpa.dupe(u8, "HEAD"),
+            .ref = names.head,
+            .new = e.new,
+            .expected = .any,
+            .via = at,
+        });
     }
 
     /// Tell `reference-transaction` where the transaction is. The old value
@@ -2317,26 +2411,7 @@ pub const Transaction = struct {
         // reference stays referenced; then each deleted ref's log, then its
         // packed entry, then its loose file, each while its lock is held,
         // so a writer waiting on a lock never has its ref removed after it.
-        var hex: [hash.max_hex_len]u8 = undefined;
-        for (tx.edits.items) |*edit| {
-            // Its lock is given up with the rest, the file as it was.
-            if (edit.via != null or edit.rejected or edit.unchanged) continue;
-            const new = edit.new orelse continue;
-            const lock = &edit.lock.?;
-            switch (new) {
-                .direct => |oid| {
-                    try lock.print("{s}\n", .{oid.hex(&hex)});
-                },
-                .symbolic => |target| {
-                    // git's `create_ref_symlink`: the ref a link to its
-                    // target's name, its lock given up with the rest; where
-                    // no link can be made, the text after all.
-                    if (tx.store.preferSymlinkRefs() and symlinkRef(io, tx.store.dirFor(edit.name), edit.name, target)) continue;
-                    try lock.print("ref: {s}\n", .{target});
-                },
-            }
-            try lock.commit(io);
-        }
+        try tx.install(io, log);
         for (tx.edits.items) |edit| {
             if (edit.via != null or edit.new != null or edit.rejected) continue;
             try reflog.delete(tx.gpa, io, tx.store.dirFor(edit.name), edit.name);
@@ -2349,57 +2424,120 @@ pub const Transaction = struct {
         for (tx.edits.items) |edit| {
             if (edit.via != null or edit.new != null or edit.rejected) continue;
             tx.store.dirFor(edit.name).deleteFile(io, edit.name) catch |err| switch (err) {
-                error.FileNotFound => {},
+                // Packed alone, a directory of other refs, or one they were
+                // in, at its name.
+                error.FileNotFound, error.IsDir => {},
                 else => |e| return e,
             };
         }
 
-        if (log) |message| {
-            const shared = try reflog.normalizeMessage(tx.gpa, message.message);
-            defer tx.gpa.free(shared);
-            for (tx.edits.items) |edit| {
-                if (value_mod.leftOut(tx.edits.items, edit)) continue;
-                if (edit.via == null and edit.unchanged) continue;
-                // A deleted ref's log went with it.
-                if (edit.via == null and edit.new == null) continue;
-                // A ref logged through records what the ref at the end of it
-                // did.
-                const source = if (edit.via) |at| tx.edits.items[at] else edit;
-                const old = source.old orelse Oid.zero(tx.store.objectFormat());
-                const new = switch (source.new orelse Ref{ .direct = Oid.zero(tx.store.objectFormat()) }) {
-                    .direct => |oid| oid,
-                    // A symbolic ref's log records what it now resolves to.
-                    .symbolic => blk: {
-                        const resolved = try tx.store.resolve(tx.gpa, io, source.name);
-                        if (resolved) |r| {
-                            defer tx.gpa.free(r.name);
-                            break :blk r.oid;
-                        }
-                        break :blk Oid.zero(tx.store.objectFormat());
-                    },
-                };
-                const exists = try reflog.exists(tx.gpa, io, tx.store.dirFor(edit.name), edit.name);
-                if (!reflog.shouldLog(message.policy, edit.name, exists)) continue;
-                // An edit's own words, or the transaction's.
-                const own = if (source.message) |m| try reflog.normalizeMessage(tx.gpa, m) else null;
-                defer if (own) |t| tx.gpa.free(t);
-                try reflog.append(tx.gpa, io, tx.store.dirFor(edit.name), .{ .ref = edit.name, .old = old, .new = new, .who = message.who, .message = own orelse shared, .shared = tx.store.sharedPermissions(), .sync = tx.store.referenceSync() });
-            }
-        }
-
         tx.finished = true;
         tx.releaseLocks(io);
-        // With the locks gone, the directories the deletions emptied go,
+        // With the locks gone, the directories the deleted logs were in go,
         // as git's cleanup removes them.
         for (tx.edits.items) |edit| {
             if (edit.via != null or edit.new != null or edit.rejected) continue;
-            const dir = tx.store.dirFor(edit.name);
-            removeEmptyParents(io, dir, edit.ref);
-            removeEmptyLogParents(io, dir, edit.ref);
+            removeEmptyLogParents(io, tx.store.dirFor(edit.name), edit.ref);
         }
         // The refs have moved; a hook failing now changes nothing, and its
         // status is not an error of the transaction's.
         if (tx.announced) tx.announceSettled(io, .committed, false);
+    }
+
+    /// Put each new value into its ref's lock, as git's `prepare` does, so a
+    /// disk with no room for one says so before any ref has moved.
+    fn writeValues(tx: *Transaction) TransactionError!void {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        for (tx.edits.items) |*edit| {
+            // Its lock is given up with the rest, the file as it was.
+            if (edit.via != null or edit.rejected or edit.unchanged) continue;
+            const lock = if (edit.lock) |*held| held else continue;
+            switch (edit.new orelse continue) {
+                .direct => |oid| try lock.print("{s}\n", .{oid.hex(&hex)}),
+                .symbolic => |target| try lock.print("ref: {s}\n", .{target}),
+            }
+            lock.writer().flush() catch |err| return lock.failure(err);
+        }
+    }
+
+    /// Each update in order: its log line, then its value in the ref's
+    /// place, which lets its lock go. git writes a log only under its ref's
+    /// lock, and rewrites one under it too, so no other writer's line comes
+    /// between the two and none is written over; a ref only logged through
+    /// has its lock until the end.
+    fn install(tx: *Transaction, io: Io, log: ?LogMessage) TransactionError!void {
+        const shared = if (log) |message| try reflog.normalizeMessage(tx.gpa, message.message) else null;
+        defer if (shared) |text| tx.gpa.free(text);
+        for (tx.edits.items) |*edit| {
+            if (value_mod.leftOut(tx.edits.items, edit.*)) continue;
+            // A deleted ref's log goes with it, and one that already held
+            // the value gains no line.
+            if (edit.via == null and (edit.new == null or edit.unchanged)) continue;
+            const dir = tx.store.dirFor(edit.name);
+            // A directory another writer's lock made at the ref's name since
+            // `prepare`, as git's `commit_ref` looks again.
+            if (edit.via == null and !try fs.removeEmptyTree(io, dir, edit.name)) return error.RefNameConflict;
+            if (log) |message| try tx.logEdit(io, edit, message, shared.?);
+            if (edit.via != null) continue;
+            // git's `create_ref_symlink`: the ref a link to its target's
+            // name, its lock given up with the rest; where no link can be
+            // made, the text after all.
+            const linked = edit.new.? == .symbolic and tx.store.preferSymlinkRefs() and symlinkRef(io, dir, edit.name, edit.new.?.symbolic);
+            if (!linked) try edit.lock.?.commit(io);
+            edit.installed = true;
+        }
+    }
+
+    /// The line `edit` adds to its ref's log where the policy asks for one,
+    /// `shared` the transaction's own words, collapsed.
+    fn logEdit(tx: *Transaction, io: Io, edit: *const Edit, message: LogMessage, shared: []const u8) TransactionError!void {
+        const dir = tx.store.dirFor(edit.name);
+        if (!reflog.shouldLog(message.policy, edit.name, try reflog.exists(tx.gpa, io, dir, edit.name))) return;
+        const zero = Oid.zero(tx.store.objectFormat());
+        // A ref logged through records what the ref at the end of it did.
+        const source = if (edit.via) |at| &tx.edits.items[at] else edit;
+        const new = switch (source.new orelse Ref{ .direct = zero }) {
+            .direct => |oid| oid,
+            // A symbolic ref's log records what it resolves to, and git
+            // writes no line where that is nothing, an unborn branch.
+            .symbolic => |target| try tx.resolveNew(io, target) orelse return,
+        };
+        // An edit's own words, or the transaction's.
+        const own = if (source.message) |m| try reflog.normalizeMessage(tx.gpa, m) else null;
+        defer if (own) |text| tx.gpa.free(text);
+        try reflog.append(tx.gpa, io, dir, .{ .ref = edit.name, .old = source.old orelse zero, .new = new, .who = message.who, .message = own orelse shared, .shared = tx.store.sharedPermissions(), .sync = tx.store.referenceSync() });
+    }
+
+    /// The object `name` resolves to once the transaction is in place, its
+    /// own new values before what the store holds; `null` where git's
+    /// `refs_resolve_ref_unsafe` finds none, a chain that ends at no ref,
+    /// comes back to itself or meets one that cannot be read.
+    fn resolveNew(tx: *Transaction, io: Io, name: []const u8) TransactionError!?Oid {
+        var owned: ?[]const u8 = null;
+        defer if (owned) |text| tx.gpa.free(text);
+        var current = name;
+        for (0..max_symbolic_depth + 1) |_| {
+            const pending: ?Ref = if (tx.by_name.get(current)) |at| own: {
+                const e = &tx.edits.items[at];
+                if (e.via != null or e.rejected) break :own null;
+                break :own e.new orelse return null;
+            } else null;
+            const found = pending orelse (tx.store.read(tx.gpa, io, current) catch |err| switch (err) {
+                error.InvalidRefName, error.MalformedRef => return null,
+                else => |e| return e,
+            }) orelse return null;
+            switch (found) {
+                .direct => |oid| return oid,
+                .symbolic => |target| {
+                    if (pending == null) {
+                        if (owned) |text| tx.gpa.free(text);
+                        owned = target;
+                    }
+                    current = target;
+                },
+            }
+        }
+        return null;
     }
 
     /// Rewrite `packed-refs` without the deleted refs, from the file as it
@@ -2443,6 +2581,9 @@ pub const Transaction = struct {
         if (tx.announced) tx.announceSettled(io, .aborted, false);
     }
 
+    /// Every lock let go, then the directories they were in where that
+    /// leaves them empty: above a deleted ref, and above one that was
+    /// locked and never written.
     fn releaseLocks(tx: *Transaction, io: Io) void {
         stack_engine.releasePending(io, tx);
         tx.releasePackedLock(io);
@@ -2451,10 +2592,12 @@ pub const Transaction = struct {
                 lock.deinit(io);
                 edit.lock = null;
             }
-            if (edit.lock_buffer.len != 0) {
-                tx.gpa.free(edit.lock_buffer);
-                edit.lock_buffer = &.{};
-            }
+        }
+        for (tx.edits.items) |*edit| {
+            if (edit.lock_buffer.len == 0) continue;
+            tx.gpa.free(edit.lock_buffer);
+            edit.lock_buffer = &.{};
+            if (!edit.installed) removeEmptyParents(io, tx.store.dirFor(edit.name), edit.ref);
         }
     }
 };
@@ -2476,23 +2619,6 @@ fn looseParent(io: Io, dir: Io.Dir, name: []const u8) TransactionError!bool {
     while (parent) |p| : (parent = std.Io.Dir.path.dirnamePosix(p)) {
         if (std.mem.findScalar(u8, p, '/') == null) break;
         if (try isLooseFile(io, dir, p)) return true;
-    }
-    return false;
-}
-
-/// Whether any file, a lock included, is anywhere under the directory
-/// `name` in `dir`: a directory git's `lock_raw_ref` cannot clear away for
-/// the ref.
-fn hasFileBelow(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) TransactionError!bool {
-    var sub = dir.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => |e| return e,
-    };
-    defer sub.close(io);
-    var walker = try sub.walk(gpa);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .directory) return true;
     }
     return false;
 }
@@ -2566,6 +2692,40 @@ test "a loose ref is written, read and resolved" {
     try expect.equal(@as(usize, 1), head_log.entries.len);
 }
 
+test "loose refs, root refs and logs are listed where the filesystem gives no entry its kind" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try create(io, tmp.dir, .files, .{});
+    var held_store = fs.OwnedDir.init(try tmp.dir.openDir(io, ".", .{ .iterate = true }));
+    defer held_store.deinit(io);
+    var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
+    defer store.deinit();
+    const oid = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    var tx = store.begin(gpa);
+    defer tx.deinit(io);
+    try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
+    try tx.create("refs/heads/main", .{ .direct = oid });
+    try tx.create("refs/heads/topic/deep", .{ .direct = oid });
+    try tx.commit(io, .{ .who = .{ .name = "Ada", .email = "a@b", .when_secs = 1, .offset_minutes = 0 }, .message = "first" });
+
+    var unknown: testing_io.UnknownKinds = .init(io, .{});
+    var listing = try store.list(gpa, unknown.io(), "refs/");
+    defer listing.deinit();
+    try expect.equal(@as(usize, 2), listing.entries.len);
+    try std.testing.expectEqualStrings("refs/heads/main", listing.entries[0].name);
+    try std.testing.expectEqualStrings("refs/heads/topic/deep", listing.entries[1].name);
+    var roots = try store.root().list(gpa, unknown.io());
+    defer roots.deinit();
+    try expect.equal(@as(usize, 1), roots.entries.len);
+    try std.testing.expectEqualStrings("HEAD", roots.entries[0].name);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const logged = try store.logNames(gpa, arena_instance.allocator(), unknown.io(), .{});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "HEAD", "refs/heads/main", "refs/heads/topic/deep" }), logged);
+}
+
 test "a log is reached only under a ref's name, never a path out of the ref directories" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2603,6 +2763,34 @@ test "preparing an existing symbolic ref releases every parsed target" {
         try tx.prepare(io);
     }
     try expect.equal(0, safe_allocator.deinit());
+}
+
+test "a transaction short of memory at any allocation fails by name and lets go of everything it took" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    try tmp.dir.createDirPath(io, "refs/heads");
+    try tmp.dir.writeFile(io, .{ .sub_path = "HEAD", .data = "ref: refs/heads/alias\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "refs/heads/alias", .data = "ref: refs/heads/main\n" });
+    // Through one name and through a chain of them, and by the name `HEAD`
+    // is on.
+    for ([_][]const u8{ "refs/heads/other", "HEAD", "refs/heads/alias" }) |name| {
+        try std.testing.checkAllAllocationFailures(gpa, prepareOne, .{ tmp.dir, name, one });
+        try std.testing.expect(!try fs.lockHeld(io, tmp.dir, "HEAD"));
+        try std.testing.expect(!try fs.lockHeld(io, tmp.dir, "refs/heads/main"));
+    }
+}
+
+fn prepareOne(gpa: Allocator, dir: Io.Dir, name: []const u8, oid: Oid) !void {
+    const io = std.testing.io;
+    var store: Store = try .init(gpa, .sha1, dir, dir, .{});
+    defer store.deinit();
+    var tx = store.begin(gpa);
+    defer tx.deinit(io);
+    try tx.update(name, .{ .direct = oid }, .any);
+    try tx.prepare(io);
 }
 
 test "an expected value that does not hold changes nothing" {
@@ -2917,6 +3105,67 @@ test "a name that shares a path with an existing ref is refused, loose or packed
     try tx.commit(io, null);
 }
 
+test "an empty directory at a ref's name is no conflict, and a refused ref leaves none, as git has it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try repo.exec(io, &.{ "branch", "a" });
+    try repo.exec(io, &.{ "pack-refs", "--all" });
+    const head_text = try repo.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head_text);
+    const head = try Oid.parse(.sha1, head_text);
+    const log: LogMessage = .{ .who = .{ .name = "Ada", .email = "a@b", .when_secs = 1, .offset_minutes = 0 }, .message = "made" };
+
+    var git_dir = fs.OwnedDir.init(try repo.gitDir(io));
+    defer git_dir.deinit(io);
+    const dir = git_dir.borrow().*;
+    var store: Store = try .init(gpa, .sha1, dir, dir, .{});
+    defer store.deinit();
+    {
+        var tx = store.begin(gpa);
+        defer tx.deinit(io);
+        try tx.create("refs/heads/a/b/c", .{ .direct = head });
+        try expect.failure(error.RefNameConflict, tx.commit(io, log));
+        try expect.failure(error.FileNotFound, dir.access(io, "refs/heads/a", .{}));
+    }
+    // Directories other refs and their logs were in, at the names of a
+    // packed ref, of one there is none of, and of one made after its lock.
+    for ([_][]const u8{ "refs/heads/a/x/y", "refs/heads/new/x/y", "logs/refs/heads/new/x/y" }) |left| try dir.createDirPath(io, left);
+    try std.testing.expect(!try store.logExists(gpa, io, "refs/heads/new"));
+    var none = try store.readLog(gpa, io, "refs/heads/new");
+    defer none.deinit();
+    try expect.equal(@as(usize, 0), none.entries.len);
+    {
+        var tx = store.begin(gpa);
+        defer tx.deinit(io);
+        try tx.update("refs/heads/a", .{ .symbolic = "refs/heads/main" }, .must_exist);
+        try tx.create("refs/heads/new", .{ .direct = head });
+        try tx.create("refs/heads/late", .{ .direct = head });
+        try tx.prepare(io);
+        try dir.createDirPath(io, "refs/heads/late/x");
+        try tx.commit(io, log);
+    }
+    const logged = try repo.line(io, &.{ "reflog", "show", "--format=%gs", "new" });
+    defer gpa.free(logged);
+    try std.testing.expectEqualStrings("made", logged);
+    const names_now = try repo.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname) %(symref)" });
+    defer gpa.free(names_now);
+    var want_buffer: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.mem.print(&want_buffer, "refs/heads/a {0s} refs/heads/main\nrefs/heads/late {0s} \nrefs/heads/main {0s} \nrefs/heads/new {0s} \n", .{head_text}), names_now);
+    // Packed, and a directory where its loose file and its log would be.
+    try repo.exec(io, &.{ "pack-refs", "--all" });
+    try dir.deleteFile(io, "logs/refs/heads/new");
+    for ([_][]const u8{ "refs/heads/new/x", "logs/refs/heads/new/x" }) |left| try dir.createDirPath(io, left);
+    var tx = store.begin(gpa);
+    defer tx.deinit(io);
+    try tx.delete("refs/heads/new", .must_exist);
+    try tx.commit(io, log);
+    repo.report_failures = false;
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "show-ref", "--verify", "refs/heads/new" }));
+}
+
 test "FETCH_HEAD and a merge's MERGE_HEAD read as their first object name, as git reads them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3007,6 +3256,30 @@ test "a ref name ending in .lock is refused" {
         error.InvalidRefName,
         tx.create("refs/heads/main.lock", .{ .direct = Oid.zero(.sha1) }),
     );
+}
+
+test "checking the names of a transaction grows with it, not with its square" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const oid = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    var compared: [2]usize = undefined;
+    for ([_]usize{ 400, 4000 }, &compared) |count, *out| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        // One table under one lock, so no limit on open files is met.
+        try create(io, tmp.dir, .reftable, .{});
+        var store: Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{ .format = .reftable });
+        defer store.deinit();
+        var tx = store.begin(gpa);
+        defer tx.deinit(io);
+        var name: [32]u8 = undefined;
+        for (0..count) |i| try tx.create(try std.mem.print(&name, "refs/tags/v{d}", .{i}), .{ .direct = oid });
+        try expect.failure(error.DuplicateEdit, tx.create("refs/tags/v0", .{ .direct = oid }));
+        try tx.prepare(io);
+        out.* = tx.compared;
+    }
+    // Ten times the refs, and a bisection's few steps more for each.
+    try std.testing.expect(compared[1] < compared[0] * 20);
 }
 
 test "nesting names in one transaction is refused" {
@@ -3334,6 +3607,72 @@ test "an update goes through HEAD to its branch, and both logs record it, as git
     const listing_b = try listTree(gpa, io, twin.relic.dir);
     defer gpa.free(listing_b);
     try std.testing.expectEqualStrings(listing_a, listing_b);
+}
+
+test "a log line is written while its ref is locked, by a transaction and by itself, so an expiry cannot come between" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var held_store = fs.OwnedDir.init(try tmp.dir.openDir(io, ".", .{ .iterate = true }));
+    defer held_store.deinit(io);
+    var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{ .locks = .{ .loose = .fail } });
+    defer store.deinit();
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    const two = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    const log: LogMessage = .{ .who = .{ .name = "Ada", .email = "a@b", .when_secs = 1, .offset_minutes = 0 }, .message = "moved" };
+
+    var watch: LogWatch = .init(io, .{ .store = &store });
+    const watched = watch.io();
+    {
+        var tx = store.begin(gpa);
+        defer tx.deinit(watched);
+        // `HEAD` first, whose line says what `main` is about to hold.
+        try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
+        try tx.create("refs/heads/main", .{ .direct = one });
+        try tx.commit(watched, log);
+    }
+    try expect.equal(@as(usize, 2), watch.state.refused);
+    {
+        var tx = store.begin(gpa);
+        defer tx.deinit(watched);
+        try tx.update("HEAD", .{ .direct = two }, .{ .matches = one });
+        try tx.commit(watched, log);
+    }
+    try expect.equal(@as(usize, 4), watch.state.refused);
+    try store.appendLog(gpa, watched, .{ .name = "refs/heads/main", .old = two, .new = two }, log);
+    try expect.equal(@as(usize, 5), watch.state.refused);
+    try expect.equal(@as(usize, 0), watch.state.let_in);
+
+    for ([_][]const u8{ "HEAD", "refs/heads/main" }, [_]usize{ 2, 3 }) |name, count| {
+        var read = try store.readLog(gpa, io, name);
+        defer read.deinit();
+        try expect.equal(count, read.entries.len);
+        try std.testing.expect(read.entries[0].old.isZero() and read.entries[0].new.eql(one));
+        try std.testing.expect(read.entries[1].old.eql(one) and read.entries[1].new.eql(two));
+    }
+    try std.testing.expect(!try fs.lockHeld(io, tmp.dir, "refs/heads/main"));
+}
+
+/// Another process's `reflog expire`, tried each time a log is opened to be
+/// written: how often the ref's lock refused it.
+const LogWatch = shakedown.Layer(struct { store: *const Store, refused: usize = 0, let_in: usize = 0 }, .{ .dirOpenFile = expireOnOpen });
+
+fn expireOnOpen(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+    const l = LogWatch.of(userdata);
+    if (options.mode == .read_write) if (std.mem.cutPrefix(u8, path, "logs/")) |name| {
+        var keeper: struct {
+            pub fn keep(_: *@This(), _: LogEntry, _: usize) Io.Cancelable!bool {
+                return true;
+            }
+        } = .{};
+        if (l.state.store.expireLog(std.testing.allocator, l.base, &keeper, .{ .name = name })) |_| {
+            l.state.let_in += 1;
+        } else |err| if (err == error.LockHeld) {
+            l.state.refused += 1;
+        }
+    };
+    return l.base.vtable.dirOpenFile(l.base.userdata, dir, path, options);
 }
 
 test "a log message is collapsed in the transaction as git collapses it" {

@@ -22,6 +22,10 @@ const builtin = @import("builtin");
 const warning = @import("../report.zig").warning;
 const push_mod = @import("../transport/push.zig");
 const testnet = @import("../testing/net.zig");
+const blame = @import("../diff/blame.zig");
+const patch_id = @import("../diff/patch_id.zig");
+const last_modified = @import("../rev_walk/last_modified.zig");
+const listing = @import("../pretty/refs.zig");
 
 const Oid = hash.Oid;
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -468,4 +472,70 @@ fn withoutAgentBytes(gpa: Allocator, bytes: []const u8) ![]u8 {
         } else try out.print(gpa, "{d}:{s}\n", .{ len, payload });
     }
     return out.toOwnedSlice(gpa);
+}
+
+test "blame, patch ids, last-modified and tag --contains end at a shallow clone's boundary, as git's do" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedHistory(gpa, io, root.dir);
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const url = try gpa.print("file://{s}/repo.git", .{root_path});
+    defer gpa.free(url);
+    const made = try git(gpa, io, root.dir, &.{ "clone", "-q", "--depth=2", "--no-single-branch", "--branch=side", url, "clone" });
+    gpa.free(made);
+    var dir = try root.dir.openDir(io, "clone", .{ .iterate = true });
+    defer dir.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    // `side` and the commit it is on, whose own parent is not here.
+    const tip_text = try git(gpa, io, dir, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip_text);
+    const boundary_text = try git(gpa, io, dir, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(boundary_text);
+    const boundary = try Oid.parse(repo.objectFormat(), boundary_text);
+    try testing.expect(db.isShallow(boundary));
+    var hex: [hash.max_hex_len]u8 = undefined;
+
+    const blamed = try git(gpa, io, dir, &.{ "blame", "--porcelain", "HEAD", "--", "file" });
+    defer gpa.free(blamed);
+    var ours = try blame.file(gpa, io, db, .{ .commit = try Oid.parse(repo.objectFormat(), tip_text), .path = "file" }, .{});
+    defer ours.deinit();
+    try expect.equal(@as(usize, 1), ours.hunks.len);
+    try testing.expectEqualStrings(blamed[0..boundary_text.len], ours.hunks[0].commit.hex(&hex));
+
+    const patch = try git(gpa, io, dir, &.{ "show", "--format=commit %H", boundary_text });
+    defer gpa.free(patch);
+    // `git` trims the newline the patch ends in.
+    const whole = try gpa.print("{s}\n", .{patch});
+    defer gpa.free(whole);
+    const id = try testremote.gitInput(gpa, io, dir, &.{ "patch-id", "--stable" }, whole);
+    defer gpa.free(id);
+    try testing.expectEqualStrings(id[0..boundary_text.len], (try patch_id.ofCommit(gpa, io, db, boundary, .{})).?.hex(&hex));
+
+    const modified = try git(gpa, io, dir, &.{"last-modified"});
+    defer gpa.free(modified);
+    var result = try last_modified.lastModified(gpa, io, &repo, .{}, .{});
+    defer result.deinit();
+    var written: std.Io.Writer.Allocating = .init(gpa);
+    defer written.deinit();
+    for (result.entries, 0..) |entry, i| {
+        try written.writer.print("{s}{s}{s}\t{s}", .{ if (i == 0) "" else "\n", if (entry.boundary) "^" else "", entry.commit.hex(&hex), entry.path });
+    }
+    try testing.expectEqualStrings(modified, written.written());
+
+    // No tag's history holds `side`'s tip; `v6`'s holds the commit before
+    // it, where the clone cuts that one.
+    for ([_][]const u8{ "HEAD", "v6~1" }) |rev| {
+        const text = try git(gpa, io, dir, &.{ "rev-parse", rev });
+        defer gpa.free(text);
+        const theirs = try git(gpa, io, dir, &.{ "tag", "--contains", rev });
+        defer gpa.free(theirs);
+        written.clearRetainingCapacity();
+        try listing.listTags(gpa, io, &written.writer, &repo, .{ .contains = &.{try Oid.parse(repo.objectFormat(), text)} });
+        try testing.expectEqualStrings(theirs, std.mem.trimEnd(u8, written.written(), "\n"));
+    }
 }

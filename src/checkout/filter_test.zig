@@ -20,6 +20,8 @@ const filter = @import("filter.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
 
+const Oid = @import("../hash/hash.zig").Oid;
+
 const testing = std.testing;
 
 const ft = @import("../testing/filters.zig");
@@ -503,6 +505,58 @@ test "status compares a filtered file through what it would be stored as" {
     const porcelain = try r.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(porcelain);
     try testing.expectEqualStrings(" M changed.r\n", porcelain);
+}
+
+test "a file only touched does not stop a checkout that changes it: it is compared through its filter, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try environ(gpa);
+    defer env.deinit();
+    const command = try helperCommand(gpa, "");
+    defer gpa.free(command);
+    var twin = try Twin.init(gpa, io, &.{
+        .{ "filter.rot.process", command },
+        .{ "filter.rot.required", "true" },
+    }, &.{
+        .{ ".gitattributes", "*.r filter=rot\n" },
+        .{ "a.r", "Hello\n" },
+    });
+    defer twin.deinit();
+    const long_ago: Io.File.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } };
+    for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| {
+        try r.exec(io, &.{ "add", "-A" });
+        try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+        try r.exec(io, &.{ "branch", "one" });
+        try r.writeFile(io, "a.r", "Other\n");
+        try r.exec(io, &.{ "commit", "-q", "-a", "-m", "two" });
+        try r.exec(io, &.{ "tag", "two" });
+        try r.exec(io, &.{ "checkout", "-q", "one" });
+        try fs.setTimestamps(io, r.dir, "a.r", long_ago);
+    }
+    try twin.theirs.exec(io, &.{ "checkout", "-q", "two" });
+
+    var repo = try repo_mod.Repository.open(gpa, io, twin.ours.dir, .{});
+    defer repo.deinit(io);
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    var drivers = try repo.loadFilters(io, .{});
+    defer drivers.deinit(io);
+    var rules = try repo.worktreeRules();
+    rules.attrs = &attrs;
+    rules.filters = &drivers;
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const tree_text = try twin.ours.line(io, &.{ "rev-parse", "two^{tree}" });
+    defer gpa.free(tree_text);
+    var report: filter.Report = .init(gpa);
+    defer report.deinit();
+    _ = try worktree.checkout(gpa, io, twin.ours.dir, .{
+        .index = &index,
+        .db = repo.objectDatabase(),
+        .tree = try Oid.parse(.sha1, tree_text),
+    }, .{ .rules = rules, .programs = .{ .environ = &env }, .filter_report = &report });
+    try testing.expect(report.failure == null);
+    try expectSameFile(gpa, io, &twin.ours, &twin.theirs, "a.r");
 }
 
 test "a cancel that stops a read or write of a process filter's pipes is Canceled, not the filter gone" {

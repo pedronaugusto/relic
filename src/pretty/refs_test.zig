@@ -14,6 +14,7 @@ const repo_mod = @import("../repo/repo.zig");
 const gitdate = @import("../text.zig").date;
 const testgit = @import("../testing/git.zig");
 const color = @import("../config/color.zig");
+const shakedown = @import("shakedown");
 
 const Repository = repo_mod.Repository;
 const Oid = hash.Oid;
@@ -656,6 +657,214 @@ test "ahead-behind and is-base answer as git's do" {
     try compare(gpa, io, git, .for_each_ref, &.{"--format=%(refname) %(ahead-behind:main) %(ahead-behind:feature) %(ahead-behind:old)"});
     try compare(gpa, io, git, .for_each_ref, &.{ "--sort=-ahead-behind:main", "--format=%(refname) %(ahead-behind:main)" });
     try compare(gpa, io, git, .for_each_ref, &.{ "refs/heads", "--format=%(refname)%(is-base:feature)%(is-base:main) %(is-base:old)" });
+}
+
+test "a listing asks history once for all its refs, and through the commit-graph where there is one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const commits = 120;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    // Every commit in a file of its own, so that reading one opens one.
+    try git.setConfig(io, "fastimport.unpackLimit", "100000");
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (1..commits + 1) |mark| {
+        try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter A <a@b> {d} +0000\ndata 0\n", .{ mark, 1_700_000_000 + mark * 60 });
+        if (mark > 1) try stream.print(gpa, "from :{d}\n", .{mark - 1});
+        try stream.print(gpa, "\nreset refs/heads/b{d}\nfrom :{d}\n\n", .{ mark, mark });
+    }
+    try stream.appendSlice(gpa, "done\n");
+    gpa.free(try git.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try git.exec(io, &.{ "pack-refs", "--all" });
+
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    for ([_]bool{ false, true }) |with_graph| {
+        if (with_graph) try git.exec(io, &.{ "commit-graph", "write", "--reachable" });
+        try compare(gpa, io, &git, .branch, &.{"--merged=b50"});
+        try compare(gpa, io, &git, .branch, &.{"--no-merged=b50"});
+        const main = try oidOf(gpa, io, &git, "main");
+        var repo = try Repository.open(gpa, faults.io(), git.dir, .{});
+        defer repo.deinit(faults.io());
+        faults.reset();
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try filter.listBranches(gpa, faults.io(), &out.writer, &repo, .{ .merged = &.{main} });
+        // A few files for each ref and one walk, where a walk for each ref
+        // opens sixty times as many as there are commits.
+        try std.testing.expect(faults.count(.dirOpenFile) < 20 * commits);
+        if (!with_graph) continue;
+        faults.reset();
+        out.clearRetainingCapacity();
+        try filter.listRefs(gpa, faults.io(), &out.writer, &repo, .{ .format = "%(refname) %(ahead-behind:main)" });
+        try std.testing.expect(faults.count(.dirOpenFile) < 20 * commits);
+        const theirs = try git.run(io, &.{ "for-each-ref", "--format=%(refname) %(ahead-behind:main)" });
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings(theirs, out.written());
+    }
+}
+
+test "a listing that asks what an object is does not read it, and one that does lets go of it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const large = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    const blob = b: {
+        const said = try git.runInput(io, &.{ "hash-object", "-w", "--stdin" }, large);
+        defer gpa.free(said);
+        break :b try gpa.dupe(u8, std.mem.trimEnd(u8, said, "\n"));
+    };
+    defer gpa.free(blob);
+    try git.exec(io, &.{ "tag", "blob", blob });
+    try git.exec(io, &.{ "tag", "-a", "-m", "a blob", "of-blob", blob });
+    try git.exec(io, &.{ "tag", "-a", "-m", "a tag", "of-tag", "of-blob" });
+    {
+        var repo = try Repository.open(gpa, io, git.dir, .{ .odb = .{ .max_object_bytes = .fromRaw(1 << 12) } });
+        defer repo.deinit(io);
+        for ([_][]const u8{
+            "%(objectname) %(objecttype)\t%(refname)",
+            "%(objectsize) %(raw:size) %(subject)",
+            "%(*objectname) %(*objecttype) %(*objectsize) %(*raw:size) %(*subject)",
+        }) |text| {
+            const arg = try gpa.print("--format={s}", .{text});
+            defer gpa.free(arg);
+            const theirs = try git.run(io, &.{ "for-each-ref", "--sort=objectsize", arg });
+            defer gpa.free(theirs);
+            var ours: Io.Writer.Allocating = .init(gpa);
+            defer ours.deinit();
+            try filter.listRefs(gpa, io, &ours.writer, &repo, .{ .sort = &.{ .{ .atom = "refname" }, .{ .atom = "objectsize" } }, .format = text });
+            try std.testing.expectEqualStrings(theirs, ours.written());
+        }
+    }
+
+    // Twenty blobs written whole, and none held once it is.
+    for (0..20) |n| {
+        var name_buf: [32]u8 = undefined;
+        try git.exec(io, &.{ "tag", try std.mem.print(&name_buf, "blob-{d}", .{n}), blob });
+    }
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var l = filter.Listing.init(gpa, io, &repo, .{});
+    defer l.deinit();
+    try l.collect(.{});
+    var ours: Io.Writer.Allocating = .init(gpa);
+    defer ours.deinit();
+    try l.write(&ours.writer, try l.parseFormat("%(refname) %(raw) %(*raw)", .none), .{});
+    try std.testing.expect(ours.written().len > 20 * large.len);
+    try std.testing.expect(l.arena.queryCapacity() < 2 * large.len);
+}
+
+test "what points at an object is asked of the tags alone, as git asks it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const large = try gpa.alloc(u8, 1 << 16);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    const said = try git.runInput(io, &.{ "hash-object", "-w", "--stdin" }, large);
+    defer gpa.free(said);
+    try git.exec(io, &.{ "tag", "blob", std.mem.trimEnd(u8, said, "\n") });
+    try git.exec(io, &.{ "tag", "-a", "-m", "a blob", "of-blob", "blob" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "a tag", "of-tag", "of-blob" });
+    // A tag of a blob that is not here.
+    const written = try git.runInput(io, &.{ "hash-object", "-t", "tag", "-w", "--stdin" },
+        \\object 1234567890123456789012345678901234567890
+        \\type blob
+        \\tag of-absent
+        \\tagger a <a@example.com> 0 +0000
+        \\
+        \\a blob
+        \\
+    );
+    defer gpa.free(written);
+    try git.exec(io, &.{ "update-ref", "refs/tags/of-absent", std.mem.trimEnd(u8, written, "\n") });
+
+    var repo = try Repository.open(gpa, io, git.dir, .{ .odb = .{ .max_object_bytes = .fromRaw(1 << 12) } });
+    defer repo.deinit(io);
+    for ([_][]const u8{ "blob", "of-blob", "of-tag" }) |name| {
+        const arg = try gpa.print("--points-at={s}", .{name});
+        defer gpa.free(arg);
+        const theirs = try git.run(io, &.{ "tag", arg });
+        defer gpa.free(theirs);
+        var ours: Io.Writer.Allocating = .init(gpa);
+        defer ours.deinit();
+        try filter.listTags(gpa, io, &ours.writer, &repo, .{ .points_at = &.{try oidOf(gpa, io, &git, name)} });
+        try std.testing.expectEqualStrings(theirs, ours.written());
+    }
+}
+
+test "a listing sorted by one base and written with formats that name others answers each as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var f = try fixture(gpa, io);
+    defer release(gpa, &f);
+    var repo = try Repository.open(gpa, io, f.git.dir, .{});
+    defer repo.deinit(io);
+    var l = filter.Listing.init(gpa, io, &repo, .{});
+    defer l.deinit();
+    try l.collect(.{});
+    try l.sort(&.{ .{ .atom = "refname" }, .{ .atom = "is-base:main" }, .{ .atom = "ahead-behind:main" } }, .{});
+    for ([_][]const u8{
+        "%(refname) %(ahead-behind:feature)",
+        "%(refname) %(ahead-behind:old) %(ahead-behind:main)",
+        "%(refname) %(is-base:feature)",
+        "%(refname) %(is-base:old)%(is-base:main)",
+    }) |text| {
+        const arg = try gpa.print("--format={s}", .{text});
+        defer gpa.free(arg);
+        const theirs = try f.git.run(io, &.{ "for-each-ref", "--sort=refname", "--sort=is-base:main", "--sort=ahead-behind:main", arg });
+        defer gpa.free(theirs);
+        var ours: Io.Writer.Allocating = .init(gpa);
+        defer ours.deinit();
+        try l.write(&ours.writer, try l.parseFormat(text, .none), .{});
+        try std.testing.expectEqualStrings(theirs, ours.written());
+    }
+}
+
+test "a ref whose object is not here is listed by name, and an atom that reads the object fails as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var f = try fixture(gpa, io);
+    defer release(gpa, &f);
+    const git = &f.git;
+    const absent = "1234567890123456789012345678901234567890\n";
+    try git.writeFile(io, ".git/refs/heads/absent", absent);
+    try git.writeFile(io, ".git/refs/tags/absent", absent);
+    try git.writeFile(io, ".git/refs/heads/to-absent", "ref: refs/heads/absent\n");
+    // Refs that resolve nowhere, which git leaves out.
+    try git.writeFile(io, ".git/refs/heads/dangling", "ref: refs/heads/nowhere\n");
+    try git.writeFile(io, ".git/refs/heads/loop", "ref: refs/heads/loop\n");
+    try git.writeFile(io, ".git/refs/heads/long", "ref: refs/heads/" ++ @as([300]u8, @splat('x')) ++ "\n");
+    try compare(gpa, io, git, .for_each_ref, &.{"--format=%(refname) %(objectname) %(objectname:short) %(symref) %(ahead-behind:main)"});
+    inline for (.{ &.{"--contains=main~2"}, &.{"--no-contains=main~2"}, &.{"--merged=main"}, &.{"--no-merged=main~2"} }) |args| {
+        try compareWith(gpa, io, git, .for_each_ref, args, "--format=%(refname)");
+    }
+    try compare(gpa, io, git, .branch, &.{});
+    // `-v` lists what is a commit
+    try compare(gpa, io, git, .branch, &.{"-v"});
+    try compare(gpa, io, git, .tag, &.{});
+
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try expect.failure(error.MissingObject, filter.listRefs(gpa, io, &out.writer, &repo, .{}));
+    try expect.failure(error.MissingObject, filter.listRefs(gpa, io, &out.writer, &repo, .{ .sort = &.{.{ .atom = "objectsize" }}, .format = "%(refname)" }));
+    try expect.failure(error.MissingObject, filter.listRefs(gpa, io, &out.writer, &repo, .{ .format = "%(objectsize:disk)" }));
+    try expect.failure(error.MissingObject, filter.listTags(gpa, io, &out.writer, &repo, .{ .points_at = &.{try oidOf(gpa, io, git, "main")} }));
+    git.report_failures = false;
+    defer git.report_failures = true;
+    inline for (.{
+        &.{"for-each-ref"},
+        &.{ "for-each-ref", "--sort=objectsize", "--format=%(refname)" },
+        &.{ "for-each-ref", "--format=%(objectsize:disk)" },
+        &.{ "tag", "--points-at=main" },
+    }) |args| try expect.failure(error.GitFailed, git.run(io, args));
 }
 
 test "a format git refuses is refused by name" {

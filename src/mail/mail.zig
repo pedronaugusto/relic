@@ -776,7 +776,10 @@ fn handleBoundary(s: *State, line_in: []const u8) Error!?[]const u8 {
 }
 
 fn handleBody(s: *State, first_line: []const u8) Error!void {
+    // `prev` is a line's start, its newline still to come; `joined` one with
+    // the bytes that end it.
     var prev: std.ArrayList(u8) = .empty;
+    var joined: std.ArrayList(u8) = .empty;
     var line = first_line;
     if (s.top() != null) {
         line = findBoundary(s) orelse return;
@@ -792,10 +795,14 @@ fn handleBody(s: *State, first_line: []const u8) Error!void {
         }
         const decoded = try decodeTransferEncoding(s, line);
         switch (s.transfer_encoding) {
-            .base64, .qp => {
-                const joined = try std.mem.concat(s.a, u8, &.{ prev.items, decoded });
+            .base64, .qp => if (std.mem.findScalar(u8, decoded, '\n') == null) {
+                try prev.appendSlice(s.a, decoded);
+            } else {
+                joined.clearRetainingCapacity();
+                try joined.appendSlice(s.a, prev.items);
+                try joined.appendSlice(s.a, decoded);
                 prev.clearRetainingCapacity();
-                var rest = joined;
+                var rest: []const u8 = joined.items;
                 while (rest.len > 0) {
                     const nl = std.mem.findScalar(u8, rest, '\n');
                     if (nl == null) {
@@ -1044,6 +1051,34 @@ test "a message ending in a bare --- breaks to the patch there, as git's mailinf
         defer got.deinit();
         try std.testing.expectEqualStrings(message, got.message);
         try std.testing.expectEqualStrings("--- ", got.patch);
+    }
+}
+
+test "a long line in base64 or quoted-printable takes memory in step with its length" {
+    const gpa = std.testing.allocator;
+    const length = 64 * 1024;
+    const text: [48]u8 = @splat('x');
+    inline for (.{ "base64", "quoted-printable" }) |name| {
+        var mail: std.ArrayList(u8) = .empty;
+        defer mail.deinit(gpa);
+        try mail.appendSlice(gpa, "From: A <a@b.c>\nSubject: long\nContent-Transfer-Encoding: " ++ name ++ "\n\n");
+        var at: usize = 0;
+        while (at < length) : (at += text.len) {
+            if (comptime std.mem.eql(u8, name, "base64")) {
+                var encoded: [64]u8 = undefined;
+                try mail.appendSlice(gpa, std.base64.standard.Encoder.encode(&encoded, &text));
+                try mail.append(gpa, '\n');
+            } else {
+                try mail.appendSlice(gpa, &text);
+                try mail.appendSlice(gpa, "=\n");
+            }
+        }
+        var counted: std.testing.FailingAllocator = .init(gpa, .{});
+        var parsed = try info(counted.allocator(), mail.items, .{});
+        defer parsed.deinit();
+        try expect.equal(at, parsed.message.len);
+        try std.testing.expect(std.mem.allEqual(u8, parsed.message, 'x'));
+        try std.testing.expect(counted.allocated_bytes < 32 * length);
     }
 }
 

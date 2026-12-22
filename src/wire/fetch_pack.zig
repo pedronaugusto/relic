@@ -25,6 +25,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const expect = @import("../testing/expect.zig");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
@@ -602,6 +603,10 @@ fn receivePackfileV2(
                 .data => |raw| std.mem.trimEnd(u8, raw.readForParse(), "\n"),
                 else => return error.ProtocolError,
             };
+            if (std.mem.startsWith(u8, line, "ERR ")) {
+                response.conn.setMessage(line[4..]);
+                return error.RemoteError;
+            }
             switch (section) {
                 .shallow => {
                     const info = shallow_info orelse return error.ProtocolError;
@@ -696,6 +701,10 @@ fn readShallowList(conn: *Connection, in: *Io.Reader, kind: hash.Kind, shallow_i
             .data => |unparsed| {
                 const raw = unparsed.readForParse();
                 const line = std.mem.trimEnd(u8, raw, "\n");
+                if (std.mem.startsWith(u8, line, "ERR ")) {
+                    conn.setMessage(line[4..]);
+                    return error.RemoteError;
+                }
                 if (!keep) continue;
                 const info = shallow_info orelse return error.ProtocolError;
                 if (!try info.take(kind, line)) return error.ProtocolError;
@@ -1218,7 +1227,9 @@ const Negotiator = struct {
             try n.markCommonSkipping(oid);
             return true;
         }
-        const original: u16 = if (entry.ttl != 0) entry.original_ttl else entry.original_ttl * 3 / 2 + 1;
+        // The next leap is computed wider and kept in sixteen bits, as git
+        // keeps it: past 65535 a long history's leaps begin again shorter.
+        const original: u16 = if (entry.ttl != 0) entry.original_ttl else @truncate(@as(u32, entry.original_ttl) * 3 / 2 + 1);
         const ttl: u16 = if (entry.ttl != 0) entry.ttl - 1 else original;
         // `enqueue` and `markCommonSkipping` may have moved the node.
         const now = n.nodes.getPtr(oid).?;
@@ -1302,6 +1313,34 @@ const Negotiator = struct {
 };
 
 const testing = std.testing;
+
+test "the skipping negotiator's leaps grow by half, in sixteen bits, as git's do" {
+    var oid: Oid = .zero(.sha1);
+    const Leap = struct { ended: u16, next: u16 };
+    for ([_]Leap{
+        .{ .ended = 0, .next = 1 },
+        .{ .ended = 7, .next = 11 },
+        .{ .ended = 21845, .next = 32768 },
+        .{ .ended = 27308, .next = 40963 },
+        .{ .ended = 40963, .next = 61445 },
+        .{ .ended = 61445, .next = 26632 },
+    }) |leap| {
+        // No commit is read: nothing here asks the database.
+        var n: Negotiator = .{ .gpa = testing.allocator, .io = testing.io, .db = undefined, .arena = .init(testing.allocator), .algorithm = .skipping };
+        defer n.deinit();
+        try testing.expect(try n.pushParent(.{ .seen = true, .popped = true, .original_ttl = leap.ended }, oid, try n.nodeFor(oid)));
+        const parent = n.nodes.getPtr(oid).?.*;
+        try expect.equal(leap.next, parent.original_ttl);
+        try expect.equal(leap.next, parent.ttl);
+        // Within a leap it only counts down.
+        oid.bytes[0] += 1;
+        const below = oid;
+        try testing.expect(try n.pushParent(parent, below, try n.nodeFor(below)));
+        try expect.equal(leap.next, n.nodes.getPtr(below).?.original_ttl);
+        try expect.equal(leap.next - 1, n.nodes.getPtr(below).?.ttl);
+    }
+}
+
 test "fuzz: a shallow-info line is a boundary commit or a named failure" {
     try shakedown.check(testing.allocator, {}, fuzzShallowInfo, .{});
 }

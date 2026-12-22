@@ -9,6 +9,7 @@ const Kind = hash.Kind;
 const Oid = hash.Oid;
 const pack = @import("pack.zig");
 const midx = @import("midx.zig");
+const commit_graph = @import("commit_graph.zig");
 const warp = @import("warp");
 const odb = @import("policy.zig");
 const reachability = @import("bitmap/reachability.zig");
@@ -31,12 +32,53 @@ pub const Data = struct {
     generation: u32 = 0,
     bitmap_checked: bool = false,
     bitmap: ?reachability.Store = null,
+    /// `Source.changes` of the writable source when `bitmap` was read.
+    bitmap_at: u32 = 0,
     deflate_state: ?DeflateState = null,
     /// Under `core.fsyncMethod = batch`, the fan-out directories that received
     /// a loose object since the last `syncBatch`, and whether `objects`
     /// itself received one of those directories.
     unsynced_fanouts: std.bit_set.Static(256) = .empty,
     unsynced_objects_dir: bool = false,
+    loose_list: LooseList = .{},
+    /// The commit-graph read last, held until its files are others.
+    commit_graph: ?commit_graph.Held = null,
+    /// `info/commit-graph` and the chain's list when they were read, one
+    /// that did not read as a graph too; `null` for each that was not there.
+    commit_graph_stat: [2]?fs.Stat = .{ null, null },
+};
+
+/// The loose objects in each fan-out directory that was listed, in every
+/// source, as git keeps them to shorten names: until the packs are scanned
+/// again, with those this database writes added.
+pub const LooseList = struct {
+    listed: std.bit_set.Static(256) = .empty,
+    names: [256]std.ArrayList(Oid) = @splat(.empty),
+
+    pub fn deinit(list: *LooseList, gpa: Allocator) void {
+        for (&list.names) |*names| names.deinit(gpa);
+        list.* = undefined;
+    }
+
+    /// The next look at the directory `fan` lists it.
+    pub fn forget(list: *LooseList, fan: u8) void {
+        list.listed.unset(fan);
+        list.names[fan].clearRetainingCapacity();
+    }
+
+    pub fn forgetAll(list: *LooseList) void {
+        var fans = list.listed.iterator(.{});
+        while (fans.next()) |fan| list.names[fan].clearRetainingCapacity();
+        list.listed = .empty;
+    }
+
+    /// `oid` was written: a directory already listed holds it too.
+    pub fn add(list: *LooseList, gpa: Allocator, oid: Oid) void {
+        const fan = oid.raw()[0];
+        if (!list.listed.isSet(fan)) return;
+        // With no memory to add it, the directory is listed again.
+        list.names[fan].append(gpa, oid) catch list.forget(fan);
+    }
 };
 
 pub fn create(gpa: Allocator, kind: Kind, options: odb.Options) Allocator.Error!*Data {
@@ -58,11 +100,91 @@ pub const NamedPack = struct {
     /// This pack's key in the delta-base cache, given when it was opened:
     /// a position among the packs moves when a re-scan adds one before it.
     id: u32,
+    /// Whether an `.mtimes` is beside it: a cruft pack, which gives each of
+    /// its objects a time of its own.
+    cruft: bool = false,
+    /// Which of its files the last listing of its directory held.
+    listed: struct { idx: bool = false, pack: bool = false, mtimes: bool = false } = .{},
+    /// The pack's entries in file order, once `entryOrder` was asked.
+    order: ?EntryOrder = null,
+
+    /// The pack's entries in file order, made the first time and kept with
+    /// the pack, as git keeps a pack's reverse index. For the task that
+    /// owns the database.
+    pub fn entryOrder(named: *NamedPack, gpa: Allocator) ErrorNamespace.Error!*const EntryOrder {
+        if (named.order == null) named.order = try EntryOrder.init(gpa, &named.pack);
+        return &named.order.?;
+    }
+
+    /// The object whose entry is at `offset`, or `null` when none is.
+    pub fn nameAt(named: *NamedPack, gpa: Allocator, offset: u64) ErrorNamespace.Error!?Oid {
+        const position = (try named.entryOrder(gpa)).positionAt(offset) orelse return null;
+        return try named.pack.index.nameAt(position);
+    }
 
     pub fn deinit(named: *NamedPack, gpa: Allocator, io: Io) void {
+        if (named.order) |*order| order.deinit(gpa);
         named.pack.deinit(io);
         gpa.free(named.name);
         named.* = undefined;
+    }
+};
+
+/// A pack's entries in file order: which object is at an offset, and where
+/// the entry after it begins.
+pub const EntryOrder = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    /// Ascending.
+    offsets: []u64,
+    /// The place in the index of the object at each of `offsets`.
+    positions: []u32,
+    /// Where the entries end and the trailing checksum begins.
+    body_end: u64,
+
+    pub fn init(gpa: Allocator, p: *const pack.Pack) ErrorNamespace.Error!EntryOrder {
+        const n = p.index.count;
+        const Pair = struct { offset: u64, position: u32 };
+        const pairs = try gpa.alloc(Pair, n);
+        defer gpa.free(pairs);
+        for (pairs, 0..) |*pair, i| pair.* = .{ .offset = try p.index.offsetAt(@intCast(i)), .position = @intCast(i) };
+        // Ties (a damaged index) broken by position: a total order, so the
+        // unstable sort keeps no choice.
+        std.mem.sortUnstable(Pair, pairs, {}, struct {
+            fn less(_: void, a: Pair, b: Pair) bool {
+                if (a.offset != b.offset) return a.offset < b.offset;
+                return a.position < b.position;
+            }
+        }.less);
+        const offsets = try gpa.alloc(u64, n);
+        errdefer gpa.free(offsets);
+        const positions = try gpa.alloc(u32, n);
+        for (pairs, offsets, positions) |pair, *offset, *position| {
+            offset.* = pair.offset;
+            position.* = pair.position;
+        }
+        return .{ .offsets = offsets, .positions = positions, .body_end = p.bodyEnd() };
+    }
+
+    pub fn deinit(order: *EntryOrder, gpa: Allocator) void {
+        gpa.free(order.offsets);
+        gpa.free(order.positions);
+        order.* = undefined;
+    }
+
+    fn positionAt(order: *const EntryOrder, offset: u64) ?u32 {
+        const i = std.sort.lowerBound(u64, order.offsets, offset, orderOffsets);
+        return if (i < order.offsets.len and order.offsets[i] == offset) order.positions[i] else null;
+    }
+
+    /// Where the entry at `offset` ends: the next entry, or the trailer.
+    pub fn endOf(order: *const EntryOrder, offset: u64) u64 {
+        const next = std.sort.upperBound(u64, order.offsets, offset, orderOffsets);
+        return if (next < order.offsets.len) @min(order.offsets[next], order.body_end) else order.body_end;
+    }
+
+    fn orderOffsets(a: u64, b: u64) std.math.Order {
+        return std.math.order(a, b);
     }
 };
 
@@ -76,6 +198,10 @@ pub const Source = struct {
     /// Each allocated on its own, as the sources are: a pack keeps its
     /// place, and its file its owner, while a scan adds others.
     packs: std.ArrayList(*NamedPack),
+    /// The packs a scan found gone from the directory: in no lookup, and
+    /// open until the source's packs are closed, since a stream or a pack
+    /// being written may be reading one.
+    retired: std.ArrayList(*NamedPack) = .empty,
     /// Whether objects may be written here. Only the first source is.
     writable: bool,
     /// `pack/multi-pack-index`, when there is one.
@@ -85,6 +211,29 @@ pub const Source = struct {
     /// name and this database holds them in directory order, so the two have
     /// to be matched up once rather than on every lookup.
     midx_packs: std.ArrayList(?u32),
+    /// Whether `midx_packs` holds the positions the packs have now.
+    midx_matched: bool = false,
+    /// The multi-pack index's file when it was last read, one that did not
+    /// parse too; `null` when there was none.
+    midx_stat: ?fs.Stat = null,
+    /// Counts each time `packs` or `midx` became others.
+    changes: u32 = 0,
+
+    /// A pack came or went: the positions the multi-pack index is matched
+    /// to are others.
+    pub fn packsChanged(source: *Source) void {
+        source.midx_packs.clearRetainingCapacity();
+        source.midx_matched = false;
+        source.changes +%= 1;
+    }
+
+    /// Forget the multi-pack index, which the next scan then reads.
+    pub fn dropMidx(source: *Source) void {
+        if (source.midx) |*index| index.deinit();
+        source.midx = null;
+        source.midx_stat = null;
+        source.packsChanged();
+    }
 
     /// The `objects` directory, lent until the source is closed.
     pub fn directory(source: *Source) Io.Dir {

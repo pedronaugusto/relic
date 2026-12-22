@@ -7,10 +7,10 @@
 //! `config.Config` and nothing is written: a person's remotes are theirs.
 //!
 //! The rewriting order is git's `alias_all_urls`: every `pushurl` is
-//! rewritten with `insteadOf`; a remote with no `pushurl` pushes to each
-//! `url` rewritten with `pushInsteadOf` where one matches; and only then is
-//! each `url` rewritten with `insteadOf`. Of several bases that match, the
-//! one with the longest match wins.
+//! rewritten with `insteadOf`; a remote with no `pushurl` pushes to the
+//! `url`s `pushInsteadOf` matches, rewritten, and to every `url` only where
+//! it matches none; and only then is each `url` rewritten with `insteadOf`.
+//! Of several bases that match, the one with the longest match wins.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -56,6 +56,9 @@ pub const Remote = struct {
     arena: std.heap.ArenaAllocator,
     /// The configured name, or `null` for a remote named by its URL alone.
     name: ?[]const u8,
+    /// Whether the configuration says anything of a remote by the name
+    /// asked for, a URL's included: `isConfigured`.
+    configured: bool = false,
     /// Where it is fetched from, each rewritten by `insteadOf`.
     urls: []const []const u8,
     /// Where it is pushed to: `pushurl` if any, else `url` through
@@ -79,9 +82,9 @@ pub const Remote = struct {
     /// offers as haves whatever its negotiator chooses.
     negotiation_include: []const []const u8 = &.{},
     /// `remote.<name>.uploadpack`, the program a fetch asks the other side
-    /// to run.
+    /// to run: the first given, as git takes it.
     upload_pack: ?[]const u8 = null,
-    /// `remote.<name>.receivepack`, the program a push asks for.
+    /// `remote.<name>.receivepack`, the program a push asks for: the first.
     receive_pack: ?[]const u8 = null,
     /// `remote.<name>.mirror`.
     mirror: bool = false,
@@ -98,6 +101,8 @@ pub const Remote = struct {
     /// The remote configured as `name`, or — when there is no `remote.<name>`
     /// with a URL — a remote whose URL is `name` itself, which is how git
     /// reads `git fetch https://example.com/repo.git`.
+    /// Either way every setting holds: `fetch.prune`, and what
+    /// `remote.<name>.*` says of a remote by that name.
     /// Its refspecs are read for `object_format`'s names, the repository's.
     pub fn get(gpa: Allocator, config: *const Config, object_format: hash.Kind, name: []const u8) Self.Error!Remote {
         var remote: Remote = .{
@@ -111,56 +116,58 @@ pub const Remote = struct {
         errdefer remote.arena.deinit();
         const arena = remote.arena.allocator();
 
-        const url_key = try arena.print("remote.{s}.url", .{name});
-        const configured = try resetList(arena, config, url_key);
-        if (configured.len == 0) {
-            remote.urls = try arena.dupe([]const u8, &.{try rewrite(arena, config, name, .fetch) orelse try arena.dupe(u8, name)});
-            remote.push_urls = try pushUrlsFor(arena, config, &.{name});
-            // git's `add_url_alias`: the name is the URL, and what the
-            // configuration says of a remote by that name still holds.
-            remote.fetch = try refspecsOf(arena, config, try arena.print("remote.{s}.fetch", .{name}), .fetch, object_format, &remote.invalid);
-            remote.push = try refspecsOf(arena, config, try arena.print("remote.{s}.push", .{name}), .push, object_format, &remote.invalid);
-            return remote;
-        }
-
-        remote.name = try arena.dupe(u8, name);
         const key = struct {
             fn of(comptime field: []const u8, a: Allocator, remote_name: []const u8) Allocator.Error![]u8 {
                 return a.print("remote.{s}." ++ field, .{remote_name});
             }
         }.of;
 
+        // git passes over what is set for a name that begins with `/`, a
+        // path's: such a remote is its URL alone.
+        const none: Config = .initEmpty(arena);
+        const own = if (canName(name)) config else &none;
+        remote.configured = isConfigured(config, name);
+
+        var given = try resetList(arena, own, try key("url", arena, name));
+        if (given.len != 0) {
+            remote.name = try arena.dupe(u8, name);
+        } else {
+            // git's `add_url_alias`: the name is the URL, and what the
+            // configuration says of a remote by that name still holds.
+            given = try arena.dupe([]const u8, &.{try arena.dupe(u8, name)});
+        }
+
         var urls: std.ArrayList([]const u8) = .empty;
-        for (configured) |raw| try urls.append(arena, try rewrite(arena, config, raw, .fetch) orelse raw);
+        for (given) |raw| try urls.append(arena, try rewrite(arena, config, raw, .fetch) orelse raw);
         remote.urls = try urls.toOwnedSlice(arena);
 
-        const pushurls = try resetList(arena, config, try key("pushurl", arena, name));
+        const pushurls = try resetList(arena, own, try key("pushurl", arena, name));
         if (pushurls.len != 0) {
             var rewritten: std.ArrayList([]const u8) = .empty;
             for (pushurls) |raw| try rewritten.append(arena, try rewrite(arena, config, raw, .fetch) orelse raw);
             remote.push_urls = try rewritten.toOwnedSlice(arena);
         } else {
-            remote.push_urls = try pushUrlsFor(arena, config, configured);
+            remote.push_urls = try pushUrlsFor(arena, config, given);
         }
 
-        remote.fetch = try refspecsOf(arena, config, try key("fetch", arena, name), .fetch, object_format, &remote.invalid);
-        remote.push = try refspecsOf(arena, config, try key("push", arena, name), .push, object_format, &remote.invalid);
+        remote.fetch = try refspecsOf(arena, own, try key("fetch", arena, name), .fetch, object_format, &remote.invalid);
+        remote.push = try refspecsOf(arena, own, try key("push", arena, name), .push, object_format, &remote.invalid);
 
-        if (try valueOf(arena, config, try key("tagopt", arena, name))) |text| {
+        if (try valueOf(arena, own, try key("tagopt", arena, name))) |text| {
             if (std.mem.eql(u8, text, "--tags")) remote.tags = .all;
             if (std.mem.eql(u8, text, "--no-tags")) remote.tags = .none;
         }
-        remote.prune = (try boolOf(config, try key("prune", arena, name))) orelse (try boolOf(config, "fetch.prune"));
-        remote.prune_tags = (try boolOf(config, try key("prunetags", arena, name))) orelse (try boolOf(config, "fetch.prunetags"));
+        remote.prune = (try boolOf(own, try key("prune", arena, name))) orelse (try boolOf(config, "fetch.prune"));
+        remote.prune_tags = (try boolOf(own, try key("prunetags", arena, name))) orelse (try boolOf(config, "fetch.prunetags"));
         {
-            var it = config.iterate(&.{ try key("skipfetchall", arena, name), try key("skipdefaultupdate", arena, name) });
+            var it = own.iterate(&.{ try key("skipfetchall", arena, name), try key("skipdefaultupdate", arena, name) });
             while (it.next()) |entry| remote.skip_default_update = config_mod.parseBool(entry.value orelse "true") catch remote.skip_default_update;
         }
-        remote.upload_pack = try valueOf(arena, config, try key("uploadpack", arena, name));
-        remote.receive_pack = try valueOf(arena, config, try key("receivepack", arena, name));
-        remote.mirror = (try boolOf(config, try key("mirror", arena, name))) orelse false;
-        remote.negotiation_restrict = try resetList(arena, config, try key("negotiationrestrict", arena, name));
-        remote.negotiation_include = try resetList(arena, config, try key("negotiationinclude", arena, name));
+        remote.upload_pack = try firstOf(arena, own, try key("uploadpack", arena, name));
+        remote.receive_pack = try firstOf(arena, own, try key("receivepack", arena, name));
+        remote.mirror = (try boolOf(own, try key("mirror", arena, name))) orelse false;
+        remote.negotiation_restrict = try resetList(arena, own, try key("negotiationrestrict", arena, name));
+        remote.negotiation_include = try resetList(arena, own, try key("negotiationinclude", arena, name));
         return remote;
     }
 
@@ -234,6 +241,7 @@ pub const Remote = struct {
 
     /// Whether `name` is a remote with a URL in `config`.
     pub fn exists(config: *const Config, name: []const u8) bool {
+        if (!canName(name)) return false;
         for (config.entries.items) |entry| {
             if (entry.matches("remote", name, "url")) return true;
         }
@@ -250,19 +258,32 @@ pub fn validName(name: []const u8) bool {
     return ref_names.checkFormat(probe, .{});
 }
 
+/// Whether git reads a `[remote "<name>"]` section: its `handle_config`
+/// passes over a name that begins with `/`.
+fn canName(name: []const u8) bool {
+    return !std.mem.startsWith(u8, name, "/");
+}
+
 /// Every configured remote's name, in the order the configuration first
 /// mentions each. The result is the caller's; the names borrow `config`.
 pub fn names(gpa: Allocator, config: *const Config) Allocator.Error![][]const u8 {
-    return config.subsections(gpa, "remote");
+    var out: std.ArrayList([]const u8) = .fromOwnedSlice(try config.subsections(gpa, "remote"));
+    errdefer out.deinit(gpa);
+    var kept: usize = 0;
+    for (out.items) |name| if (canName(name)) {
+        out.items[kept] = name;
+        kept += 1;
+    };
+    out.shrinkRetainingCapacity(kept);
+    return out.toOwnedSlice(gpa);
 }
 
 fn pushUrlsFor(arena: Allocator, config: *const Config, urls: []const []const u8) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (urls) |raw| {
-        const rewritten = (try rewrite(arena, config, raw, .push)) orelse
-            (try rewrite(arena, config, raw, .fetch)) orelse raw;
-        try out.append(arena, rewritten);
-    }
+    for (urls) |raw| if (try rewrite(arena, config, raw, .push)) |rewritten| try out.append(arena, rewritten);
+    // git's `push_url_of_remote`: the URLs `pushInsteadOf` gave are the
+    // push URLs, as `pushurl`s are, and the others only fetched from.
+    if (out.items.len == 0) for (urls) |raw| try out.append(arena, try rewrite(arena, config, raw, .fetch) orelse raw);
     return out.items;
 }
 
@@ -364,7 +385,7 @@ pub const Branch = struct {
 pub fn fallback(config: *const Config) []const u8 {
     var only: ?[]const u8 = null;
     for (config.entries.items) |entry| {
-        if (!std.ascii.eqlIgnoreCase(entry.section, "remote") or entry.subsection.len == 0) continue;
+        if (!std.ascii.eqlIgnoreCase(entry.section, "remote") or entry.subsection.len == 0 or !canName(entry.subsection)) continue;
         if (only) |name| {
             if (!std.mem.eql(u8, name, entry.subsection)) return "origin";
         } else only = entry.subsection;
@@ -376,6 +397,13 @@ fn valueOf(arena: Allocator, config: *const Config, key: []const u8) Error!?[]co
     const value = config.get(key) orelse return null;
     const copy = try arena.dupe(u8, value);
     return copy;
+}
+
+/// A key's first value, which git keeps of a remote's `uploadpack` and
+/// `receivepack` ("more than one uploadpack given, using the first").
+fn firstOf(arena: Allocator, config: *const Config, key: []const u8) Error!?[]const u8 {
+    const values = try valuesOf(arena, config, key);
+    return if (values.len == 0) null else values[0];
 }
 
 /// Every value of a multi-valued key.
@@ -390,6 +418,7 @@ fn valuesOf(arena: Allocator, config: *const Config, key: []const u8) Error![]co
 /// Whether the configuration says anything of a remote `name`: git's
 /// `remote_is_configured`, a `remote.<name>.*` setting of any kind.
 pub fn isConfigured(config: *const Config, name: []const u8) bool {
+    if (!canName(name)) return false;
     for (config.entries.items) |entry| {
         if (entry.has_subsection and std.ascii.eqlIgnoreCase(entry.section, "remote") and std.mem.eql(u8, entry.subsection, name)) return true;
     }
@@ -501,6 +530,25 @@ test "a configured remote carries its URLs, refspecs and tag rule" {
     try expect.equal(@as(?bool, true), remote.prune_tags);
 }
 
+test "the first uploadpack and receivepack given are the remote's, as git's handle_config keeps them" {
+    const gpa = testing.allocator;
+    var config = try Config.parseText(gpa,
+        \\[remote "origin"]
+        \\    url = https://example.com/repo.git
+        \\    uploadpack = /opt/first/git-upload-pack
+        \\    receivepack = /opt/first/git-receive-pack
+        \\[remote "origin"]
+        \\    uploadpack = /opt/second/git-upload-pack
+        \\    receivepack = /opt/second/git-receive-pack
+        \\
+    , .local);
+    defer config.deinit();
+    var remote = try Remote.get(gpa, &config, .sha1, "origin");
+    defer remote.deinit();
+    try testing.expectEqualStrings("/opt/first/git-upload-pack", remote.upload_pack.?);
+    try testing.expectEqualStrings("/opt/first/git-receive-pack", remote.receive_pack.?);
+}
+
 test "a malformed prune, pruneTags or mirror is refused, as git dies on it, where it was taken as unset" {
     const gpa = testing.allocator;
     for ([_][]const u8{
@@ -605,6 +653,47 @@ test "a name with no remote behind it is a URL" {
     try expect.equal(@as(usize, 0), remote.fetch.len);
 }
 
+test "a remote given as a URL is held to fetch.prune and to what is set for a remote by that name, as git's is" {
+    const gpa = testing.allocator;
+    var config = try Config.parseText(gpa,
+        \\[fetch]
+        \\    prune = true
+        \\    pruneTags = true
+        \\[remote "/srv/repo.git"]
+        \\    prune = false
+        \\    pushurl = /srv/other.git
+        \\[remote "file:///srv/kept.git"]
+        \\    prune = false
+        \\    tagOpt = --tags
+        \\    uploadpack = /opt/git-upload-pack
+        \\    pushurl = /srv/pushed.git
+        \\
+    , .local);
+    defer config.deinit();
+    var remote = try Remote.get(gpa, &config, .sha1, "/srv/repo.git");
+    defer remote.deinit();
+    // git reads no settings for a name that begins with a slash.
+    try testing.expect(remote.name == null);
+    try testing.expect(!remote.configured);
+    try expect.equal(@as(?bool, true), remote.prune);
+    try expect.equal(@as(?bool, true), remote.prune_tags);
+    try testing.expectEqualStrings("/srv/repo.git", remote.push_urls[0]);
+    const listed = try names(gpa, &config);
+    defer gpa.free(listed);
+    try expect.equal(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("file:///srv/kept.git", listed[0]);
+    var kept = try Remote.get(gpa, &config, .sha1, "file:///srv/kept.git");
+    defer kept.deinit();
+    try testing.expect(kept.name == null);
+    try testing.expect(kept.configured);
+    try testing.expectEqualStrings("file:///srv/kept.git", kept.urls[0]);
+    try expect.equal(@as(usize, 1), kept.push_urls.len);
+    try testing.expectEqualStrings("/srv/pushed.git", kept.push_urls[0]);
+    try expect.equal(@as(?bool, false), kept.prune);
+    try expect.equal(TagMode.all, kept.tags);
+    try testing.expectEqualStrings("/opt/git-upload-pack", kept.upload_pack.?);
+}
+
 test "a remote with a refspec git refuses is refused by name, with the value" {
     const gpa = testing.allocator;
     var config = try Config.parseText(gpa,
@@ -658,6 +747,11 @@ test "URL rewriting agrees with git ls-remote --get-url, for fetch and for push"
         .{ "remote.c.url", "https://long.example.com/x" },
         .{ "remote.d.url", "https://long.example.com/y" },
         .{ "remote.d.pushurl", "ex:org/pushed" },
+        // One of two that pushInsteadOf matches, and neither.
+        .{ "remote.e.url", "ex:other/repo" },
+        .{ "remote.e.url", "https://long.example.com/z" },
+        .{ "remote.f.url", "ex:other/repo" },
+        .{ "remote.f.url", "ex:org/repo" },
     };
     for (settings) |kv| try repo.exec(io, &.{ "config", "--add", kv[0], kv[1] });
 
@@ -666,14 +760,16 @@ test "URL rewriting agrees with git ls-remote --get-url, for fetch and for push"
     var config = try Config.openFile(gpa, io, .{ .dir = .of(git_dir), .sub_path = "config" }, .local, .{});
     defer config.deinit();
 
-    for ([_][]const u8{ "a", "b", "c", "d" }) |name| {
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |name| {
         var remote = try Remote.get(gpa, &config, .sha1, name);
         defer remote.deinit();
         const fetch_url = try repo.line(io, &.{ "ls-remote", "--get-url", name });
         defer gpa.free(fetch_url);
         try testing.expectEqualStrings(fetch_url, remote.urls[0]);
-        const push_url = try repo.line(io, &.{ "remote", "get-url", "--push", name });
-        defer gpa.free(push_url);
-        try testing.expectEqualStrings(push_url, remote.push_urls[0]);
+        const push_urls = try repo.line(io, &.{ "remote", "get-url", "--push", "--all", name });
+        defer gpa.free(push_urls);
+        const ours = try std.mem.join(gpa, "\n", remote.push_urls);
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(push_urls, ours);
     }
 }

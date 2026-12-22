@@ -59,6 +59,8 @@ pub const Pending = struct {
     /// The file's directory, lent by `prepare`'s caller, who keeps and
     /// closes it.
     dir: aegis.own.Unowned(Io.Dir),
+    /// The name `prepare` was given, which may be a link to the file written.
+    /// The caller's.
     sub_path: []const u8,
     lock: fs.LockFile,
     /// The lock's write buffer, which must not move while the lock lives.
@@ -107,7 +109,9 @@ pub const Pending = struct {
 /// Steps one to four of a write: check every key, take `<sub_path>.lock`
 /// in `dir` (made with the permissions `shared` asks for), read the file
 /// again under it -- a file that is not there is an empty one -- and apply
-/// `edits` to it. Nothing is written until `Pending.commit`.
+/// `edits` to it. Where `sub_path` is a symbolic link, the file it leads to
+/// is the one locked and replaced, and the link stays (`fs.LockFile`).
+/// Nothing is written until `Pending.commit`.
 pub fn prepare(
     gpa: Allocator,
     io: Io,
@@ -204,4 +208,46 @@ test "an edit lands in the file as it is under the lock, every other line kept" 
     // A key git refuses is refused before the lock is taken.
     try expect.failure(error.InvalidKey, editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{.{ .set = .{ .name = "nodot", .value = "x" } }}));
     try expect.failure(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
+}
+
+test "a configuration file that is a symbolic link stays one, and the file it names takes the edit, as with git config" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const text = try git.readFile(io, ".git/config");
+    defer gpa.free(text);
+    try git.writeFile(io, "shared/config", text);
+    try git.dir.deleteFile(io, ".git/config");
+    // Two links, each relative to where it stands.
+    git.dir.symLink(io, "shared/config", "through", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    try git.dir.symLink(io, "../through", ".git/config", .{});
+    try git.exec(io, &.{ "config", "probe.theirs", "git" });
+
+    var git_dir = try git.gitDir(io);
+    defer git_dir.close(io);
+    _ = try editFile(gpa, io, git_dir, "config", .local, .{}, &.{.{ .set = .{ .name = "probe.ours", .value = "relic" } }});
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("../through", buffer[0..try git_dir.readLink(io, "config", &buffer)]);
+    try std.testing.expectEqualStrings("shared/config", buffer[0..try git.dir.readLink(io, "through", &buffer)]);
+    const written = try git.readFile(io, "shared/config");
+    defer gpa.free(written);
+    const expected = try gpa.print("{s}[probe]\n\ttheirs = git\n\tours = relic\n", .{text});
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, written);
+    const read = try git.line(io, &.{ "config", "probe.ours" });
+    defer gpa.free(read);
+    try std.testing.expectEqualStrings("relic", read);
+    try expect.failure(error.FileNotFound, git.dir.access(io, "shared/config.lock", .{}));
+
+    // A link to a file that is not there yet makes the file.
+    try git.dir.symLink(io, "../shared/worktree", ".git/config.worktree", .{});
+    _ = try editFile(gpa, io, git_dir, "config.worktree", .worktree, .{}, &.{.{ .set = .{ .name = "probe.made", .value = "yes" } }});
+    const made = try git.readFile(io, "shared/worktree");
+    defer gpa.free(made);
+    try std.testing.expectEqualStrings("[probe]\n\tmade = yes\n", made);
 }

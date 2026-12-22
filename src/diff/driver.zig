@@ -108,6 +108,16 @@ pub const Driver = union(enum) {
         return .{ .command = program, .trust_exit_code = trust };
     }
 
+    /// The driver's `diff.<name>.algorithm` as it is written, the last set
+    /// deciding; `null` for none.
+    pub fn algorithm(d: Driver, config: ?*const config_mod.Config) ?[]const u8 {
+        const driver = d.name() orelse return null;
+        const c = config orelse return null;
+        var key_buf: [512]u8 = undefined;
+        // A name past the buffer is no driver a key could name.
+        return c.get(std.mem.print(&key_buf, "diff.{s}.algorithm", .{driver}) catch return null);
+    }
+
     /// The driver's word regex for a word diff: `diff.<name>.wordRegex`,
     /// the last set deciding, else the built-in driver's with git's
     /// `|[^[:space:]]|[\xc0-\xff][\x80-\xbf]+` after it (userdiff's
@@ -223,6 +233,19 @@ pub const Drivers = struct {
         };
     }
 
+    /// The `diff.<driver>.algorithm` of the driver `path` names by its
+    /// attribute (`ofPath`), `null` for none. `a` holds the lookup, which is
+    /// made only where the configuration sets one for some driver.
+    pub fn algorithm(d: Drivers, a: Allocator, io: Io, path: []const u8) attributes.Error!?[]const u8 {
+        const c = d.config orelse return null;
+        const any = for (c.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.section, "diff") and entry.has_subsection and std.mem.eql(u8, entry.name, "algorithm")) break true;
+        } else false;
+        if (!any) return null;
+        const driver = try d.ofPath(a, io, path) orelse return null;
+        return driver.algorithm(c);
+    }
+
     /// Errors from deciding whether a side is binary.
     pub const BinaryError = error{ InvalidDriverBinary, InvalidBigFileThreshold };
 
@@ -239,8 +262,20 @@ pub const Drivers = struct {
     /// archive ask the driver alone (`Driver.isBinary`).
     pub fn binary(d: Drivers, driver: Driver, bytes: []const u8) BinaryError!bool {
         if (try driver.says(d.config)) |says| return says;
-        const threshold = if (d.config) |c| odb_policy.bigFileThreshold(c) catch return error.InvalidBigFileThreshold else odb_policy.default_big_file_bytes;
-        return bytes.len > threshold or attributes.isBinaryForDiff(bytes);
+        return bytes.len > try d.bigFileBytes() or attributes.isBinaryForDiff(bytes);
+    }
+
+    /// The length past which a side `driver` takes is binary whatever it
+    /// holds, so need not be read to be told: `core.bigFileThreshold`, and
+    /// no length where the driver says text.
+    pub fn binaryPast(d: Drivers, driver: Driver) BinaryError!u64 {
+        if (try driver.says(d.config)) |says| if (!says) return std.math.maxInt(u64);
+        return d.bigFileBytes();
+    }
+
+    fn bigFileBytes(d: Drivers) error{InvalidBigFileThreshold}!u64 {
+        const c = d.config orelse return odb_policy.default_big_file_bytes;
+        return odb_policy.bigFileThreshold(c) catch return error.InvalidBigFileThreshold;
     }
 };
 
@@ -381,10 +416,10 @@ pub const Rule = struct {
     /// refuses it or none matches. The caller cuts it and drops its
     /// trailing whitespace. A rule with no pattern finds nothing: git's
     /// default is the caller's.
-    pub fn heading(rule: *const Rule, line: []const u8) ere.Regex.FindWithError!?[]const u8 {
+    pub fn heading(rule: *const Rule, line: []const u8) ere.Regex.FindError!?[]const u8 {
         for (rule.regs) |r| {
             var groups: [ere.Regex.max_groups]?ere.Match = undefined;
-            const whole = (try r.re.findGroups(line, &groups)) orelse continue;
+            const whole = (try r.re.findGroups(rule.arena.child_allocator, line, &groups)) orelse continue;
             if (r.negate) return null;
             const taken = groups[1] orelse whole;
             return line[taken.start..taken.end];
@@ -394,7 +429,7 @@ pub const Rule = struct {
 
     /// Whether `line`, without its newline, starts a function. `vm` is at
     /// least `programLen` long.
-    pub fn matches(rule: *const Rule, vm: *ere.Vm, line: []const u8) ere.Regex.FindWithError!bool {
+    pub fn matches(rule: *const Rule, vm: *ere.Vm, line: []const u8) ere.Regex.FindError!bool {
         if (rule.regs.len == 0) {
             if (line.len == 0) return false;
             return std.ascii.isAlphabetic(line[0]) or line[0] == '_' or line[0] == '$';

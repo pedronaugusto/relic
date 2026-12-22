@@ -11,11 +11,13 @@ const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testing = std.testing;
+const shakedown = @import("shakedown");
 
 const core = @import("relic_core");
 const repo_mod = core.repo;
 const push_mod = core.transport.push;
 const lfspush = @import("push.zig");
+const lfstransfer = @import("transfer.zig");
 const testlfs = @import("../testing/lfs.zig");
 const lt = @import("transfer_test.zig");
 const object = core.object;
@@ -209,4 +211,149 @@ test "a server without a locking API is remembered under git-lfs's key, as git-l
     const theirs = try fx.gitOut(dirs[1], &.{ "config", "--get-regexp", "locksverify" });
     defer gpa.free(theirs);
     try testing.expectEqualStrings(theirs, ours);
+}
+
+test "a pointer that names an LFS extension has its object pushed and fetched, as git-lfs moves it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try fx.workRepo("ours", nobody);
+    defer ours.close(io);
+    // What the extension made of the content is what the store holds, under
+    // its own name; the content's is on the extension's line.
+    const stored = "what the extension made\n";
+    const oid = testlfs.sha256Hex(stored);
+    const content_oid = testlfs.sha256Hex("the content\n");
+    const pointer = try gpa.print("version https://git-lfs.github.com/spec/v1\next-0-upper sha256:{s}\noid sha256:{s}\nsize {d}\n", .{ &content_oid, &oid, stored.len });
+    defer gpa.free(pointer);
+    const dir = try gpa.print(".git/lfs/objects/{s}/{s}", .{ oid[0..2], oid[2..4] });
+    defer gpa.free(dir);
+    const object_path = try gpa.print("{s}/{s}", .{ dir, &oid });
+    defer gpa.free(object_path);
+    try ours.createDirPath(io, dir);
+    try ours.writeFile(io, .{ .sub_path = object_path, .data = stored });
+    try ours.writeFile(io, .{ .sub_path = "art.psd", .data = pointer });
+    try fx.gitIn(ours, &.{ "add", "-A" });
+    try fx.gitIn(ours, &.{ "commit", "-q", "-m", "one" });
+    {
+        var report: lfspush.Report = .init(gpa);
+        defer report.deinit();
+        var outcome = try relicPush(fx, ours, &report);
+        defer outcome.deinit();
+        try testing.expect(!outcome.anyRejected());
+        try expect.equal(@as(usize, 1), report.uploads.len);
+    }
+    {
+        const held = (try fx.server.object(gpa, &oid)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(held);
+        try testing.expectEqualStrings(stored, held);
+    }
+
+    // The upload `git lfs push` makes finds it among what is pushed too.
+    {
+        var outcome = try lt.relicUploadHead(fx, ours, .{});
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 1), outcome.results.len);
+        try lt.expectNoFailures(&outcome);
+    }
+
+    // A store without it gets it back.
+    try lt.emptyStore(fx, ours);
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try lt.openServer(fx, &repo);
+    defer server.deinit(io);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+    defer fetched.deinit();
+    try lt.expectNoFailures(&fetched);
+    try expect.equal(@as(usize, 1), fetched.results.len);
+    try lt.expectFile(fx, ours, object_path, stored);
+
+    // Its content is the extension's to make: the file is left, and counted.
+    const counts = try lfstransfer.checkoutPointers(gpa, io, &repo, server.store());
+    try expect.equal(@as(u32, 0), counts.replaced);
+    try expect.equal(@as(u32, 1), counts.left);
+    try lt.expectFile(fx, ours, "art.psd", pointer);
+}
+
+/// Someone saving `art.psd` while the content that is to replace it is
+/// copied beside it.
+const Saving = shakedown.Layer(struct { failure: ?anyerror = null }, .{ .dirCreateFile = saveOnCreate });
+
+fn saveOnCreate(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    const l = Saving.of(userdata);
+    if (std.mem.startsWith(u8, path, ".relic-lfs-")) dir.writeFile(l.base, .{ .sub_path = "art.psd", .data = "saved meanwhile\n" }) catch |err| {
+        l.state.failure = err;
+    };
+    return l.base.vtable.dirCreateFile(l.base.userdata, dir, path, options);
+}
+
+test "a pointer file someone saves over while its content is made ready keeps what they saved" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try fx.workRepo("ours", nobody);
+    defer ours.close(io);
+    const content = "the content\n";
+    const oid = testlfs.sha256Hex(content);
+    const pointer = try gpa.print("version https://git-lfs.github.com/spec/v1\noid sha256:{s}\nsize {d}\n", .{ &oid, content.len });
+    defer gpa.free(pointer);
+    const dir = try gpa.print(".git/lfs/objects/{s}/{s}", .{ oid[0..2], oid[2..4] });
+    defer gpa.free(dir);
+    const object_path = try gpa.print("{s}/{s}", .{ dir, &oid });
+    defer gpa.free(object_path);
+    try ours.createDirPath(io, dir);
+    try ours.writeFile(io, .{ .sub_path = object_path, .data = content });
+    try ours.writeFile(io, .{ .sub_path = "art.psd", .data = pointer });
+    try fx.gitIn(ours, &.{ "add", "-A" });
+    try fx.gitIn(ours, &.{ "commit", "-q", "-m", "one" });
+
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try lt.openServer(fx, &repo);
+    defer server.deinit(io);
+    {
+        var saving: Saving = .init(io, .{});
+        const counts = try lfstransfer.checkoutPointers(gpa, saving.io(), &repo, server.store());
+        if (saving.state.failure) |err| return err;
+        try expect.equal(@as(u32, 0), counts.replaced);
+        try expect.equal(@as(u32, 0), counts.left);
+        try lt.expectFile(fx, ours, "art.psd", "saved meanwhile\n");
+    }
+    const status = try fx.gitOut(ours, &.{ "status", "--porcelain" });
+    defer gpa.free(status);
+    try testing.expectEqualStrings("M art.psd", std.mem.trim(u8, status, " \n"));
+
+    try ours.writeFile(io, .{ .sub_path = "art.psd", .data = pointer });
+    const counts = try lfstransfer.checkoutPointers(gpa, io, &repo, server.store());
+    try expect.equal(@as(u32, 1), counts.replaced);
+    try lt.expectFile(fx, ours, "art.psd", content);
+}
+
+test "a push from a repository whose pack has a bitmap uploads its LFS objects, and sees who holds them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{ .users = &.{.{ .name = "ada", .password = "secret" }} });
+    defer fx.deinit();
+    const ada = try testlfs.credentialHelper(gpa, io, fx.tools, "ada-helper", "ada", "secret");
+    defer gpa.free(ada);
+    var ours = try lt.committed(fx, "ours", ada, &.{ .{ "a.bin", "one\n" }, .{ "art/b.bin", "two\n" } });
+    defer ours.close(io);
+    try fx.gitIn(ours, &.{ "repack", "-q", "-a", "-d", "-b" });
+    try fx.server.addLock("art/b.bin", "bob");
+    var report: lfspush.Report = .init(gpa);
+    defer report.deinit();
+    var outcome = try relicPush(fx, ours, &report);
+    defer outcome.deinit();
+    try testing.expect(!outcome.anyRejected());
+    try expect.equal(@as(usize, 2), report.uploads.len);
+    try expect.equal(@as(usize, 2), fx.server.objectCount());
+    try expect.equal(@as(usize, 1), report.locked_by_others.len);
+    try testing.expectEqualStrings("art/b.bin", report.locked_by_others[0].path);
 }

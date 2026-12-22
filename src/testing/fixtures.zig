@@ -458,7 +458,7 @@ test "a split index is read whole and loses no entry" {
     try expect.equal(seen, index.entries.items.len);
     try expect.equal(@as(usize, 2), seen);
 
-    // Written back as one complete index, which git reads as the same set.
+    // Written back split, as it was, which git reads as the same set.
     var write_dir = try repo.gitDir(io);
     defer write_dir.close(io);
     try index.write(io, write_dir, "index", .{});

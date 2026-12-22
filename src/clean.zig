@@ -34,6 +34,8 @@ const repo_mod = @import("repo/repo.zig");
 const index_mod = @import("index/index.zig");
 const ignore = @import("patterns.zig").ignore;
 const pathspec_mod = @import("patterns.zig").pathspec;
+const sparse = @import("patterns.zig").sparse;
+const sparse_index = @import("index/sparse_index.zig");
 const gitlink = @import("discover.zig").gitlink;
 const dir_scan = @import("checkout/dir_scan.zig");
 const c_quote = @import("text.zig").c_quote;
@@ -55,7 +57,7 @@ pub const Error = error{
     /// A directory nested deeper than a walk goes.
     TreeTooDeep,
 } || pathspec_mod.Error || index_mod.ReadError || repo_mod.Error || ignore.FileError || dir_scan.Error ||
-    gitlink.Error || Io.Writer.Error || config_core.ValueError;
+    gitlink.Error || Io.Writer.Error || config_core.ValueError || sparse_index.ExpandPresentError;
 
 /// What happens to ignored paths: kept (the default), removed with the
 /// untracked ones (`-x`), or the only ones removed (`-X`).
@@ -147,6 +149,9 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
 
     var index = try repo.openIndex(io);
     defer index.deinit();
+    // What stands under a sparse directory on the disk is told from an
+    // untracked file by the entries the directory stands for.
+    try sparse_index.expandPresent(gpa, io, wt, &index, repo.objectDatabase());
 
     const case_fold = try config.getBool("core.ignorecase", false);
     const precompose = repo.settings().precompose_unicode;
@@ -159,6 +164,9 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     var spec = try pathspec_mod.parse(gpa, options.pathspecs);
     defer spec.deinit();
 
+    var folded: ?FoldedNames = if (case_fold) try FoldedNames.of(gpa, &index) else null;
+    defer if (folded) |*names| names.deinit(gpa);
+
     const directories = options.directories or options.pathspecs.len > 0;
     const show_ignored = options.ignored == .only;
     const show_ignored_too = directories and !show_ignored;
@@ -168,6 +176,7 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         .io = io,
         .wt = .of(wt),
         .index = &index,
+        .folded = if (folded) |*names| names else null,
         .rules = &rules,
         .standard = standard,
         .spec = if (options.pathspecs.len > 0) &spec else null,
@@ -235,6 +244,55 @@ fn max(x: State, y: State) State {
 
 const Treated = struct { state: State, excluded: bool };
 
+/// The index's names as `core.ignoreCase` compares them, ASCII letters
+/// folded: git's name hash, which holds each entry's path at any stage and
+/// each directory above one. The names are the index's own, which stays as
+/// it is while they are asked for.
+const FoldedNames = struct {
+    map: std.HashMapUnmanaged([]const u8, Name, sparse.Cone.DirContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Name = struct { entry: bool = false, gitlink: bool = false, directory: bool = false };
+
+    const context: sparse.Cone.DirContext = .{ .fold = true };
+
+    fn of(gpa: Allocator, index: *const Index) Allocator.Error!FoldedNames {
+        var names: FoldedNames = .{};
+        errdefer names.deinit(gpa);
+        for (index.items()) |entry| {
+            if (!entry.isSparseDirectory()) {
+                const name = try names.at(gpa, entry.path);
+                name.entry = true;
+                if (entry.mode == .gitlink) name.gitlink = true;
+            }
+            var end = entry.path.len;
+            while (std.mem.findScalarLast(u8, entry.path[0..end], '/')) |slash| {
+                end = slash;
+                const above = try names.at(gpa, entry.path[0..end]);
+                // Those above it are there since it is.
+                if (above.directory) break;
+                above.directory = true;
+            }
+        }
+        return names;
+    }
+
+    fn deinit(names: *FoldedNames, gpa: Allocator) void {
+        names.map.deinit(gpa);
+        names.* = undefined;
+    }
+
+    fn at(names: *FoldedNames, gpa: Allocator, path: []const u8) Allocator.Error!*Name {
+        const slot = try names.map.getOrPutContext(gpa, path, context);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        return slot.value_ptr;
+    }
+
+    /// What the index has at `path`, whatever its case there.
+    fn find(names: *const FoldedNames, path: []const u8) Name {
+        return names.map.getContext(path, context) orelse .{};
+    }
+};
+
 /// git's `read_directory` with the flags `git clean` sets: always
 /// `DIR_SHOW_OTHER_DIRECTORIES`, never `DIR_HIDE_EMPTY_DIRECTORIES`.
 const Walk = struct {
@@ -244,6 +302,8 @@ const Walk = struct {
     /// The working tree, the caller's.
     wt: aegis.own.Unowned(Io.Dir),
     index: *Index,
+    /// The index's names under `core.ignoreCase`; `null` without it.
+    folded: ?*const FoldedNames,
     /// The ignore files and `-e`'s patterns, ranked as git ranks them.
     rules: *ignore.Stack,
     /// Whether each directory's `.gitignore` is read: not under `-x`.
@@ -403,8 +463,14 @@ const Walk = struct {
         return w.rules.match(path, if (is_dir) .dir else .file).excluded;
     }
 
-    /// git's `index_file_exists`: an entry at any stage is `path` itself.
+    /// git's `index_file_exists`: an entry at any stage is `path` itself,
+    /// in any case under `core.ignoreCase`.
     fn inIndex(w: *const Walk, path: []const u8) bool {
+        if (w.folded) |names| return names.find(path).entry;
+        return w.hasEntry(path);
+    }
+
+    fn hasEntry(w: *const Walk, path: []const u8) bool {
         for (0..4) |stage| {
             if (w.index.findStage(path, @intCast(stage)) != null) return true;
         }
@@ -412,15 +478,19 @@ const Walk = struct {
     }
 
     /// git's `index_name_is_other`: neither in the index nor unmerged
-    /// there, a trailing slash aside.
+    /// there, a trailing slash aside. It is asked by the exact name.
     fn isOther(w: *const Walk, path: []const u8) bool {
-        return !w.inIndex(std.mem.trimEnd(u8, path, "/"));
+        return !w.hasEntry(std.mem.trimEnd(u8, path, "/"));
     }
 
     const InIndex = enum { absent, directory, gitlink };
 
-    /// git's `directory_exists_in_index`.
+    /// git's `directory_exists_in_index`, and its `_icase` form.
     fn inIndexAsDirectory(w: *const Walk, path: []const u8) InIndex {
+        if (w.folded) |names| {
+            const found = names.find(path);
+            return if (found.directory) .directory else if (found.gitlink) .gitlink else .absent;
+        }
         const entries = w.index.items();
         var lo: usize = 0;
         var hi: usize = entries.len;

@@ -6,10 +6,14 @@
 //! already has: `git rev-list --objects <want> --not <have>`. The commits
 //! are walked newest first from both sets at once, each side's flag carried
 //! down to the parents, and the walk stops once nothing left to walk can
-//! still be wanted; the trees of the commits it stopped at are marked had,
-//! so a file that did not change is not sent again. It is git's own
-//! approximation and it has git's cost, which is the commits and trees
-//! between the two sides and not the whole history.
+//! still be wanted. The trees of the had commits right below the wanted ones
+//! are then marked had along the paths where a wanted commit differs, so a
+//! file that did not change is not sent again. It is git's own
+//! approximation, `pack-objects --sparse`'s, which `pack.useSparse` has on
+//! by default, and it has git's cost, which is the commits and trees between
+//! the two sides and not the whole history, nor the whole of a tree: what
+//! the other side holds elsewhere, a file moved or taken from another
+//! branch, is sent again.
 //!
 //! After a pack arrives, the tips it was fetched for are checked to be
 //! whole: every object below them read, as far as the new pack reaches,
@@ -61,8 +65,8 @@ const Queued = struct {
 
 /// Every object reachable from `include` and not from `exclude`, in `db`,
 /// each with the path it was found at as its delta hint. A name in
-/// `exclude` that `db` does not hold is passed over: it is the other
-/// side's, and says nothing about this one.
+/// `exclude` that `db` does not hold is passed over, and so is one below
+/// it: it is the other side's, and says nothing about this one.
 /// What a server's pack leaves out: git's `--filter` specs.
 pub const Filter = @import("walk/filter.zig").Filter;
 
@@ -81,6 +85,17 @@ pub const MissingOptions = struct {
     /// there, named or reached, is passed over rather than an error. What
     /// `prune` walks from its recent objects.
     ignore_missing_links: bool = false,
+    /// What a partial clone's promisor remotes can send again: git's
+    /// `--exclude-promisor-objects`, as far as it goes for what is not
+    /// here. An object of these that `db` lacks is passed over, and
+    /// neither listed nor fetched.
+    promised: ?*const Oid.Set = null,
+    /// Whether the trees of the had commits right below the wanted ones are
+    /// read whole, so that nothing they hold is listed at another path
+    /// either: git's plain `rev-list --objects`. Without it they are read
+    /// where a wanted tree differs, as `pack-objects --sparse` reads them,
+    /// and a file copied out of a directory that did not change is listed.
+    whole_edges: bool = false,
 };
 
 /// `missing`, walked with `options`.
@@ -114,12 +129,18 @@ pub fn missing(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, options: 
         .arena = .init(gpa),
         .boundary = options.boundary,
         .ignore_missing = options.ignore_missing_links,
+        .promised = options.promised,
     };
     defer walk.deinit();
     var collected: Odb.Collected = .{ .arena = .init(gpa), .entries = &.{} };
     errdefer collected.arena.deinit();
     const out_arena = collected.arena.allocator();
 
+    // git's `is_repository_shallow`: the walk may end above what is had.
+    const shallow = db.shallow.count() != 0 or if (options.boundary) |b| b.count() != 0 else false;
+    // The had commits named, where they are the edge.
+    var edges: std.ArrayList(Oid) = .empty;
+    defer edges.deinit(gpa);
     var entries: std.ArrayList(odb_mod.PackEntry) = .empty;
     defer entries.deinit(gpa);
     // Trees and blobs asked for by name, in the order asked.
@@ -128,9 +149,17 @@ pub fn missing(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, options: 
 
     for (exclude) |tip| {
         if (!try db.exists(io, tip)) continue;
-        const peeled = try walk.peel(tip, null);
+        const reached = walk.peel(tip, null) catch |err| switch (err) {
+            // git passes over a tag that is had and whose target is not here.
+            error.ObjectNotFound => continue,
+            else => |e| return e,
+        };
+        const peeled = reached orelse continue;
         switch (peeled.type) {
-            .commit => try walk.enqueue(peeled.oid, flag_uninteresting),
+            .commit => {
+                try walk.enqueue(peeled.oid, flag_uninteresting);
+                if (shallow) try edges.append(gpa, peeled.oid);
+            },
             .tree => try walk.markTreeHad(peeled.oid),
             .blob => try walk.had.put(gpa, peeled.oid, {}),
             .tag => unreachable,
@@ -141,13 +170,11 @@ pub fn missing(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, options: 
     const commits = try walk.walkCommits();
     defer gpa.free(commits);
 
-    // The trees of the commits the walk stopped at are what the other side
-    // is known to have.
-    var it = walk.nodes.iterator();
-    while (it.next()) |kv| {
-        const node = kv.value_ptr;
-        if (node.flags & flag_uninteresting == 0 or !node.loaded) continue;
-        try walk.markTreeHad(node.tree);
+    // What the other side has matters only beside something wanted.
+    if (commits.len != 0 or pending.items.len != 0) {
+        // git's `edge_hint_aggressive`: the edge is what is named.
+        for (edges.items) |oid| try walk.markTreeHad(walk.nodes.getPtr(oid).?.tree);
+        try walk.markEdges(commits, options.whole_edges);
     }
 
     if (options.filter != .none) {
@@ -159,7 +186,7 @@ pub fn missing(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, options: 
             if (node.flags & flag_uninteresting != 0) continue;
             try pairs.append(gpa, .{ .oid = oid, .tree = node.tree });
         }
-        try object_filter.collect(gpa, io, db, &entries, .{ .arena = out_arena, .filter = options.filter, .commits = pairs.items, .pending = pending.items, .named = &walk.named, .had = &walk.had });
+        try object_filter.collect(gpa, io, db, &entries, .{ .arena = out_arena, .filter = options.filter, .commits = pairs.items, .pending = pending.items, .named = &walk.named, .had = &walk.had, .promised = options.promised });
         collected.entries = try out_arena.dupe(odb_mod.PackEntry, entries.items);
         return collected;
     }
@@ -194,13 +221,15 @@ const Walk = struct {
     wanted_queued: usize = 0,
     /// Trees and blobs the other side is known to have.
     had: Oid.Set = .empty,
-    /// Objects already listed.
+    /// Objects already listed, and those passed over as `absent`.
     added: Oid.Set = .empty,
     /// Objects named in `include`, which no filter leaves out.
     named: Oid.Set = .empty,
     boundary: ?*const Oid.Set = null,
     /// `MissingOptions.ignore_missing_links`.
     ignore_missing: bool = false,
+    /// `MissingOptions.promised`.
+    promised: ?*const Oid.Set = null,
 
     fn deinit(w: *Walk) void {
         w.nodes.deinit(w.gpa);
@@ -214,11 +243,18 @@ const Walk = struct {
 
     const Peeled = struct { oid: Oid, type: object.Type };
 
-    /// Follow tags to what they name, noting each tag on the way.
-    fn peel(w: *Walk, start: Oid, tags: ?*std.ArrayList(Oid)) Error!Peeled {
+    /// Whether `oid` is what a promisor remote keeps, and not here.
+    fn absent(w: *Walk, oid: Oid) Error!bool {
+        return object_filter.keptElsewhere(w.io, w.db, w.promised, oid);
+    }
+
+    /// Follow tags to what they name, noting each tag on the way; `null`
+    /// where that is `absent`.
+    fn peel(w: *Walk, start: Oid, tags: ?*std.ArrayList(Oid)) Error!?Peeled {
         var current = start;
         var depth: u8 = 0;
         while (depth < 16) : (depth += 1) {
+            if (try w.absent(current)) return null;
             const header = try w.db.readHeader(w.io, current);
             if (header.type != .tag) return .{ .oid = current, .type = header.type };
             if (tags) |list| try list.append(w.gpa, current);
@@ -338,8 +374,11 @@ const Walk = struct {
             const time = node.time;
             const parents = node.parents;
             for (parents) |parent| {
+                if (try w.absent(parent)) continue;
                 w.enqueue(parent, if (uninteresting) flag_uninteresting else 0) catch |err| switch (err) {
-                    error.ObjectNotFound => if (!w.ignore_missing) return err,
+                    // git's `process_parents` passes over a parent missing
+                    // below what is had: nothing there is wanted.
+                    error.ObjectNotFound => if (!uninteresting and !w.ignore_missing) return err,
                     else => |e| return e,
                 };
             }
@@ -368,6 +407,7 @@ const Walk = struct {
             try w.io.checkCancel();
             if (w.had.contains(oid)) continue;
             try w.had.put(w.gpa, oid, {});
+            if (try w.absent(oid)) continue;
             const found = w.db.read(w.io, oid) catch |err| switch (err) {
                 error.ObjectNotFound => continue,
                 else => |e| return e,
@@ -385,7 +425,83 @@ const Walk = struct {
         }
     }
 
-    /// List a tree and what is below it, less what is had or listed.
+    /// git's `mark_edges_uninteresting`: of what the walk took, `commits`,
+    /// and the had commits right below them, mark had what the had trees
+    /// hold, all of it when `whole`, and otherwise, as git does when
+    /// `sparse`, at the paths where a wanted tree is another: a had tree no
+    /// path leads to is not read. It comes after every other `markTreeHad`,
+    /// which takes a tree marked had for one marked whole.
+    fn markEdges(w: *Walk, commits: []const Oid, whole: bool) Error!void {
+        var arena: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var roots: Oid.Set = .empty;
+        for (commits) |oid| {
+            try w.io.checkCancel();
+            const node = w.nodes.getPtr(oid).?;
+            if (node.flags & flag_uninteresting != 0) try w.markEdge(node.tree, whole);
+            try roots.put(a, node.tree, {});
+            for (node.parents) |parent| {
+                const below = w.nodes.getPtr(parent) orelse continue;
+                if (!below.loaded or below.flags & flag_uninteresting == 0) continue;
+                try w.markEdge(below.tree, whole);
+                try roots.put(a, below.tree, {});
+            }
+        }
+        if (whole) return;
+        var paths: std.ArrayList(Oid.Set) = .empty;
+        try paths.append(a, roots);
+        while (paths.pop()) |trees| try w.markPath(a, trees, &paths);
+    }
+
+    /// Mark the root tree of a had commit, and with `whole` what is below it.
+    fn markEdge(w: *Walk, tree: Oid, whole: bool) Error!void {
+        if (whole) try w.markTreeHad(tree) else try w.had.put(w.gpa, tree, {});
+    }
+
+    /// Mark what the had ones of `trees`, the trees found at one path, hold,
+    /// and add the trees at each path below to `paths`. Trees that are all
+    /// had, or none of them, have nothing to tell apart.
+    fn markPath(w: *Walk, a: Allocator, trees: Oid.Set, paths: *std.ArrayList(Oid.Set)) Error!void {
+        var had: usize = 0;
+        var counted = trees.keyIterator();
+        while (counted.next()) |oid| {
+            if (w.had.contains(oid.*)) had += 1;
+        }
+        if (had == 0 or had == trees.count()) return;
+        var children: std.array_hash_map.String(Oid.Set) = .empty;
+        var it = trees.keyIterator();
+        while (it.next()) |oid| {
+            try w.io.checkCancel();
+            if (try w.absent(oid.*)) continue;
+            const found = w.db.read(w.io, oid.*) catch |err| switch (err) {
+                // A wanted one is missed when it is listed.
+                error.ObjectNotFound => continue,
+                else => |e| return e,
+            };
+            defer w.db.allocator().free(found.bytes);
+            if (found.type != .tree) continue;
+            const is_had = w.had.contains(oid.*);
+            var entries = object.Tree.parse(w.db.objectFormat(), found.bytes).iterate();
+            while (try entries.next()) |entry| {
+                if (entry.mode == .gitlink) continue;
+                if (is_had) try w.had.put(w.gpa, entry.oid, {});
+                if (entry.mode != .tree) continue;
+                const child = try children.getOrPut(a, entry.name);
+                if (!child.found_existing) {
+                    child.key_ptr.* = try a.dupe(u8, entry.name);
+                    child.value_ptr.* = .empty;
+                }
+                try child.value_ptr.put(a, entry.oid, {});
+            }
+        }
+        for (children.values()) |set| {
+            if (set.count() > 1) try paths.append(a, set);
+        }
+    }
+
+    /// List a tree and what is below it, less what is had or listed; only
+    /// what is to be listed gets its path in `arena`.
     fn addTree(
         w: *Walk,
         arena: Allocator,
@@ -401,6 +517,7 @@ const Walk = struct {
             try w.io.checkCancel();
             if (w.had.contains(item.oid) or w.added.contains(item.oid)) continue;
             try w.added.put(w.gpa, item.oid, {});
+            if (try w.absent(item.oid)) continue;
             try out.append(w.gpa, .{ .oid = item.oid, .hint = item.path });
             const found = w.db.read(w.io, item.oid) catch |err| switch (err) {
                 error.ObjectNotFound => if (w.ignore_missing) continue else return err,
@@ -410,17 +527,18 @@ const Walk = struct {
             if (found.type != .tree) return error.UnexpectedObjectType;
             var entries = object.Tree.parse(w.db.objectFormat(), found.bytes).iterate();
             while (try entries.next()) |entry| {
+                // A gitlink names a commit in another repository.
+                if (entry.mode == .gitlink) continue;
+                if (w.had.contains(entry.oid) or w.added.contains(entry.oid)) continue;
                 const path = if (item.path.len == 0)
                     try arena.dupe(u8, entry.name)
                 else
                     try arena.print("{s}/{s}", .{ item.path, entry.name });
                 switch (entry.mode) {
                     .tree => try stack.append(w.gpa, .{ .oid = entry.oid, .path = path }),
-                    // A gitlink names a commit in another repository.
-                    .gitlink => {},
                     else => {
-                        if (w.had.contains(entry.oid) or w.added.contains(entry.oid)) continue;
                         try w.added.put(w.gpa, entry.oid, {});
+                        if (try w.absent(entry.oid)) continue;
                         try out.append(w.gpa, .{ .oid = entry.oid, .hint = path });
                     },
                 }
@@ -488,6 +606,14 @@ pub fn checkConnected(gpa: Allocator, io: Io, db: *Odb, tips: []const Oid, optio
     var stack: std.ArrayList(Item) = .empty;
     defer stack.deinit(gpa);
     for (tips) |tip| try stack.append(gpa, .{ .oid = tip });
+    // A tip is never promised; what the pack's objects name is. With the
+    // tips here, whatever else is not is the remote's to send.
+    if (options.promisor) for (tips) |tip| {
+        if (fresh) |index| if ((try index.find(tip)) != null) continue;
+        if (try db.exists(io, tip)) continue;
+        if (missing_out) |out| out.* = tip;
+        return error.MissingObject;
+    };
     while (stack.pop()) |item| {
         try io.checkCancel();
         const oid = item.oid;
@@ -498,11 +624,7 @@ pub fn checkConnected(gpa: Allocator, io: Io, db: *Odb, tips: []const Oid, optio
         const walk_into = if (fresh == null) !item.blob else in_fresh;
         if (!walk_into) {
             if (!try db.exists(io, oid)) {
-                // A tip is never promised; what the pack's objects name is.
-                const is_tip = for (tips) |tip| {
-                    if (tip.eql(oid)) break true;
-                } else false;
-                if (options.promisor and !is_tip) continue;
+                if (options.promisor) continue;
                 if (missing_out) |out| out.* = oid;
                 return error.MissingObject;
             }

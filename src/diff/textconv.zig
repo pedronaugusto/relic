@@ -82,8 +82,7 @@ pub const Textconv = struct {
     /// git's `run_textconv`: the command through the shell with the
     /// temporary file's path after it.
     fn run(t: *const Textconv, a: Allocator, io: Io, command: []const u8, file: File) Self.Error![]const u8 {
-        const base = std.Io.Dir.path.basenamePosix(file.path);
-        var temp = try fs.TempFile.create(a, io, t.programs.environ, .{ .suffix = try a.print("_{s}", .{base}) }, file.bytes);
+        var temp = try fs.TempFile.create(a, io, t.programs.environ, .{ .suffix = try a.print("_{s}", .{fs.TempFile.nameOf(file.path)}) }, file.bytes);
         defer temp.remove(io);
         var outcome = try program.run(a, io, t.programs, .{ .argv = &.{ command, temp.path }, .shell = true }, .{});
         if (!outcome.succeeded()) return error.TextconvFailed;

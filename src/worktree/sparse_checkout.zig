@@ -32,6 +32,8 @@ const repo_mod = @import("../repo/repo.zig");
 const sparse = @import("../patterns.zig").sparse;
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const order = @import("../text.zig").order;
 
 const Config = config_mod.Config;
@@ -71,6 +73,28 @@ pub const Options = struct {
     /// `--skip-checks`: take cone-mode paths as they are given, even ones
     /// that look like patterns or name a file.
     skip_checks: bool = false,
+    /// The filter drivers and relic's own LFS a file that comes back is
+    /// written through, and one that leaves is compared through, as
+    /// `Repository.loadFilters` gives them. `null` passes every driver over
+    /// and refuses a required one before any file is touched, with
+    /// `error.UnsupportedAttribute`.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs = null,
+    /// Where filters passed over or refused, and LFS files left as pointers,
+    /// are reported.
+    filter_report: ?*filter.Report = null,
+};
+
+/// What `disable` brings the files back with. The other options of the
+/// command are not its.
+pub const DisableOptions = struct {
+    /// `Options.filters`, said and never left out: every file comes back.
+    filters: ?*const filter.Drivers,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs,
+    /// `Options.filter_report`.
+    filter_report: ?*filter.Report = null,
 };
 
 /// The three settings, as they apply to this worktree.
@@ -120,8 +144,12 @@ fn settingsOf(config: *const Config) Error!Settings {
 /// under it; with none, only the files at the root are included. Otherwise
 /// each is a line of the pattern file, and with none the file is `/*` and
 /// `!/*/`, which is the same root-only checkout.
+///
+/// The settings are recorded first, as git records them; an error after that
+/// leaves the pattern file and the index as they were, and of the files, what
+/// `worktree.applySparse` says.
 pub fn set(io: Io, repo: *Repository, patterns: []const []const u8, options: Options) Self.Error!Outcome {
-    var op = try Op.init(io, repo);
+    var op = try Op.init(io, repo, options);
     defer op.deinit();
     try op.updateModes(options);
     try op.sanitize(patterns, options);
@@ -151,7 +179,7 @@ pub fn set(io: Io, repo: *Repository, patterns: []const []const u8, options: Opt
 /// pattern file without the cone's shape is `error.NotACone`. Otherwise the
 /// lines are appended to the file's own.
 pub fn add(io: Io, repo: *Repository, patterns: []const []const u8, options: Options) Self.Error!Outcome {
-    var op = try Op.init(io, repo);
+    var op = try Op.init(io, repo, options);
     defer op.deinit();
     if (!op.state.enabled) return error.NotSparse;
     try op.sanitize(patterns, options);
@@ -194,7 +222,7 @@ pub fn add(io: Io, repo: *Repository, patterns: []const []const u8, options: Opt
 /// patterns already there, after a merge or a checkout brought back files
 /// they leave out.
 pub fn reapply(io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    var op = try Op.init(io, repo);
+    var op = try Op.init(io, repo, options);
     defer op.deinit();
     if (!op.state.enabled) return error.NotSparse;
     try op.updateModes(options);
@@ -206,7 +234,7 @@ pub fn reapply(io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
 /// A pattern file already there is kept and applied. Without one the file
 /// becomes `/*` and `!/*/` -- only the files at the root.
 pub fn init(io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    var op = try Op.init(io, repo);
+    var op = try Op.init(io, repo, options);
     defer op.deinit();
     try op.updateModes(options);
     if (try fs.statAt(io, repo.gitDirectory(), pattern_file)) |_| return op.updateWorkingTree(null);
@@ -215,8 +243,13 @@ pub fn init(io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
 
 /// `git sparse-checkout disable`: put every file back and turn sparse
 /// checkout off. The pattern file is left where it is, as git leaves it.
-pub fn disable(io: Io, repo: *Repository) Self.Error!Outcome {
-    var op = try Op.init(io, repo);
+/// Where a file's required filter cannot run, the worktree stays sparse.
+pub fn disable(io: Io, repo: *Repository, options: DisableOptions) Self.Error!Outcome {
+    var op = try Op.init(io, repo, .{
+        .filters = options.filters,
+        .programs = options.programs,
+        .filter_report = options.filter_report,
+    });
     defer op.deinit();
 
     var everything = try sparse.Patterns.fromText(repo.allocator(), "/*\n", .{ .case_fold = op.fold });
@@ -251,7 +284,7 @@ pub const Listing = struct {
 /// `git sparse-checkout list`. A worktree whose pattern file is missing
 /// lists nothing, which git reports with a warning rather than an error.
 pub fn list(io: Io, repo: *Repository) Self.Error!Listing {
-    var op = try Op.init(io, repo);
+    var op = try Op.init(io, repo, .{});
     defer op.deinit();
     if (!op.state.enabled) return error.NotSparse;
 
@@ -302,15 +335,17 @@ fn sharedValue(config: *const Config, name: []const u8) ?[]const u8 {
 const Op = struct {
     repo: *Repository,
     io: Io,
+    options: Options,
     state: Settings,
     fold: bool,
 
-    fn init(io: Io, repo: *Repository) Error!Op {
+    fn init(io: Io, repo: *Repository, options: Options) Error!Op {
         if (repo.workDirectory() == null) return error.NoWorkingTree;
         _ = try repo.refreshConfig(io, .{});
         return .{
             .repo = repo,
             .io = io,
+            .options = options,
             .state = try settingsOf(repo.configuration()),
             .fold = try repo.configuration().getBool("core.ignorecase", false),
         };
@@ -434,13 +469,17 @@ const Op = struct {
     }
 
     /// Apply the patterns in the pattern file, or `null` for them: git's
-    /// `update_working_directory(NULL)`.
+    /// `update_working_directory(NULL)`. A missing file is read as an empty
+    /// one, which in cone mode is the cone of the files at the root, and the
+    /// index is then written full, as git writes it.
     fn updateWorkingTree(op: *Op, patterns: ?*const sparse.Patterns) Error!Outcome {
         if (patterns) |p| return op.updateWorkingTreeWith(p);
-        var loaded = (try sparse.Patterns.load(op.repo.allocator(), op.io, op.repo.gitDirectory(), .{
-            .case_fold = op.fold,
-            .cone = op.state.cone,
-        })) orelse try sparse.Patterns.init(op.repo.allocator(), .{ .case_fold = op.fold });
+        const gpa = op.repo.allocator();
+        const reading: sparse.Patterns.LoadOptions = .{ .case_fold = op.fold, .cone = op.state.cone };
+        var loaded = (try sparse.Patterns.load(gpa, op.io, op.repo.gitDirectory(), reading)) orelse empty: {
+            op.state.sparse_index = false;
+            break :empty try sparse.Patterns.fromText(gpa, "", reading);
+        };
         defer loaded.deinit();
         return op.updateWorkingTreeWith(&loaded);
     }
@@ -465,8 +504,16 @@ const Op = struct {
         var attrs = try repo.loadAttrs(io);
         defer attrs.deinit();
         rules.attrs = &attrs;
+        const required = try repo.requiredFilters(repo.allocator());
+        defer repo.allocator().free(required);
+        rules.required_filters = required;
+        rules.filters = op.options.filters;
 
-        const update = try worktree.applySparse(repo.allocator(), io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .patterns = patterns }, .{ .rules = rules });
+        const update = try worktree.applySparse(repo.allocator(), io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .patterns = patterns }, .{
+            .rules = rules,
+            .programs = op.options.programs,
+            .filter_report = op.options.filter_report,
+        });
 
         // git decides at every write whether the index may be sparse: sparse
         // checkout on, in cone mode, with `index.sparse`, and patterns that
@@ -602,7 +649,7 @@ fn renderLines(arena: Allocator, lines: []const []const u8) Allocator.Error![]co
 /// The pattern lines of a file as git keeps them when it reads one:
 /// comments and blank lines gone, trailing spaces trimmed.
 fn existingLines(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitScalar(u8, sparse.afterByteOrderMark(text), '\n');
     while (lines.next()) |raw| {
         if (lines.peek() == null and raw.len == 0) break;
         const line = sparse.trimPattern(raw);
@@ -811,7 +858,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try disable(io, &repo);
+        const out = try disable(io, &repo, .{ .filters = null, .programs = null });
         try std.testing.expect(out.update.restored > 0);
     }
     try twin.expectSame(io);
@@ -865,12 +912,44 @@ test "reapply takes out an excluded file a checkout brought back, as git does" {
     }
 }
 
-test "a pattern file with CRLF lines is read as git reads it, a cone still a cone" {
+test "reapply without a pattern file keeps what git keeps: the root's files in cone mode, nothing otherwise" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "--cone", "--no-sparse-index", "A" },
+        &.{ "--cone", "--sparse-index", "A" },
+        &.{ "--no-cone", "--no-sparse-index", "/A/" },
+    }) |mode| {
+        var twin = try Twin.init(setupTree, gpa, io, &.{});
+        defer twin.deinit();
+        for ([_]*testgit.Repo{ &twin.theirs, &twin.ours }) |side| {
+            try side.exec(io, &.{ "sparse-checkout", "set", mode[0], mode[1], mode[2] });
+            try side.dir.deleteFile(io, ".git/info/sparse-checkout");
+        }
+        try twin.git(io, &.{"reapply"});
+        {
+            var repo = try twin.open(io);
+            defer repo.deinit(io);
+            _ = try reapply(io, &repo, .{});
+        }
+        try twin.expectSame(io);
+        const entries: []const []const u8 = &.{ "ls-files", "--sparse", "-t" };
+        const theirs = try twin.theirs.run(io, entries);
+        defer gpa.free(theirs);
+        const ours = try twin.ours.run(io, entries);
+        defer gpa.free(ours);
+        try std.testing.expectEqualStrings(theirs, ours);
+    }
+}
+
+test "a pattern file with CRLF lines or a byte order mark is read as git reads it, a cone still a cone" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     for ([_]struct { mode: []const u8, text: []const u8 }{
         .{ .mode = "--cone", .text = "/*\r\n!/*/\r\n/E/\r\n!/E/*/\r\n/E/F/\r\n" },
         .{ .mode = "--no-cone", .text = "/A/\r\n!/A/B/\r\n/top.txt\r\n" },
+        .{ .mode = "--cone", .text = "\xef\xbb\xbf/*\n!/*/\n/E/\n" },
+        .{ .mode = "--no-cone", .text = "\xef\xbb\xbf/A/\n!/A/B/\n" },
     }) |case| {
         var twin = try Twin.init(setupTree, gpa, io, &.{});
         defer twin.deinit();
@@ -1164,7 +1243,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try disable(io, &repo);
+        _ = try disable(io, &repo, .{ .filters = null, .programs = null });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);

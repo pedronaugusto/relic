@@ -81,7 +81,17 @@ pub const Error = airlock.StatError;
 
 /// One stat of `sub_path` relative to `dir`, without following a symlink.
 pub fn full(io: Io, dir: Io.Dir, sub_path: []const u8) FullResult {
-    const s = airlock.stat(io, dir, sub_path, .{}) catch |err| switch (err) {
+    return taken(io, dir, sub_path, false);
+}
+
+/// One stat of the file `sub_path` relative to `dir` leads to, a symlink
+/// followed: git's `stat`, where `full` is its `lstat`.
+pub fn followed(io: Io, dir: Io.Dir, sub_path: []const u8) FullResult {
+    return taken(io, dir, sub_path, true);
+}
+
+fn taken(io: Io, dir: Io.Dir, sub_path: []const u8, follow: bool) FullResult {
+    const s = airlock.stat(io, dir, sub_path, .{ .follow_symlinks = follow }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .absent,
         // git's `mingw_lstat` names a file in use, or being deleted, EACCES
         error.FileBusy => return .{ .failed = error.AccessDenied },

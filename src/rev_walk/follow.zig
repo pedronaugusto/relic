@@ -26,6 +26,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const diff = @import("../diff/diff.zig");
+const driver = @import("../diff/driver.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const walk_mod = @import("../walk/walk.zig");
 const config_mod = @import("../config/config.zig");
@@ -95,6 +96,12 @@ pub fn follow(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
     defer w.deinit();
     for (inputs.include) |oid| try w.push(oid);
     for (inputs.exclude) |oid| try w.hide(oid);
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    const search: Search = .{
+        .renames = options.renames,
+        .drivers = .{ .attrs = &attrs, .work_dir = if (repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = repo.configuration() },
+    };
 
     var current: []const u8 = try a.dupe(u8, inputs.path);
     // git's `follow_pathspec_slab`: the path a child handed each commit.
@@ -106,19 +113,23 @@ pub fn follow(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
         if (c.parents.len > 1) {
             for (c.parents) |parent| {
                 const old = try repo.commitTree(io, parent);
-                const step = try followStep(gpa, a, io, repo, .{ .old = old, .new = c.tree, .path = current, .show = false }, options);
+                const step = try followStep(gpa, a, io, repo, .{ .old = old, .new = c.tree, .path = current, .show = false }, search);
                 try handed.put(gpa, parent, step.path);
             }
             continue;
         }
         const old: ?Oid = if (c.parents.len == 0) null else try repo.commitTree(io, c.parents[0]);
-        const step = try followStep(gpa, a, io, repo, .{ .old = old, .new = c.tree, .path = current }, options);
+        const step = try followStep(gpa, a, io, repo, .{ .old = old, .new = c.tree, .path = current }, search);
         if (step.shown) |shown| try entries.append(a, .{ .commit = c.oid, .path = current, .changes = shown });
         current = step.path;
         if (c.parents.len == 1) try handed.put(gpa, c.parents[0], current);
     }
     return .{ .arena = arena_state.state, .gpa = gpa, .entries = entries.items };
 }
+
+/// How `followStep` finds renames: what the settings say, and the diff
+/// drivers the files take.
+const Search = struct { renames: diff.RenameSettings, drivers: driver.Drivers };
 
 /// A commit's diff from one parent, as `followStep` takes it.
 const Step = struct {
@@ -141,7 +152,7 @@ const Followed = struct {
 /// `step`'s diff limited to its path, under git's `follow_renames`: where
 /// the path is created, its source found from the whole diff. What it
 /// returns is in `a`.
-fn followStep(gpa: Allocator, a: Allocator, io: Io, repo: *Repository, step: Step, options: Options) Self.Error!Followed {
+fn followStep(gpa: Allocator, a: Allocator, io: Io, repo: *Repository, step: Step, search: Search) Self.Error!Followed {
     const db = repo.objectDatabase();
     const literal = try a.print(":(literal){s}", .{step.path});
     var paths = try pathspec.parse(gpa, &.{literal});
@@ -154,12 +165,13 @@ fn followStep(gpa: Allocator, a: Allocator, io: Io, repo: *Repository, step: Ste
     } else false;
     if (created) {
         // `try_to_follow_renames`.
-        const limit = options.renames.limit orelse 1000;
+        const limit = search.renames.limit orelse 1000;
         var full = try diff.tree(gpa, io, db, .{ .old = step.old, .new = step.new }, .{ .renames = .{
             .detect_copies = true,
             .find_copies_harder = true,
             .single_follow = step.path,
             .limit = @intCast(@max(0, limit)),
+            .drivers = search.drivers,
         } });
         defer full.deinit();
         for (full.items) |ch| {
@@ -170,7 +182,9 @@ fn followStep(gpa: Allocator, a: Allocator, io: Io, repo: *Repository, step: Ste
         return .{ .shown = try own(a, limited.items[0..1]), .path = step.path };
     }
     if (!step.show) return .{ .shown = null, .path = step.path };
-    var renamed = try diff.tree(gpa, io, db, .{ .old = step.old, .new = step.new }, .{ .paths = &paths, .renames = options.renames.options() });
+    var renames = search.renames.options();
+    if (renames) |*r| r.drivers = search.drivers;
+    var renamed = try diff.tree(gpa, io, db, .{ .old = step.old, .new = step.new }, .{ .paths = &paths, .renames = renames });
     defer renamed.deinit();
     return .{ .shown = try own(a, renamed.items), .path = step.path };
 }

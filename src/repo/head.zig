@@ -117,18 +117,17 @@ pub fn detach(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Err
 }
 
 /// Make `HEAD` name `branch` again, with a line in its log from `old` to
-/// whatever the branch holds.
+/// what the branch holds; none for a branch not born yet, as git's
+/// `symbolic-ref` writes none.
 pub fn attach(io: Io, repo: *Repository, branch: []const u8, old: ?Oid, log: Log) Self.Error!void {
     var tx = repo.beginRefs();
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .symbolic = branch }, .any);
     try tx.commit(io, null);
     const resolved = try repo.refStore().resolve(repo.allocator(), io, branch);
-    const new = if (resolved) |r| blk: {
-        repo.allocator().free(r.name);
-        break :blk r.oid;
-    } else Oid.zero(repo.objectFormat());
-    try appendHeadLog(io, repo, old, new, log);
+    const target = resolved orelse return;
+    repo.allocator().free(target.name);
+    try appendHeadLog(io, repo, old, target.oid, log);
 }
 
 /// The expected current value and replacement object.

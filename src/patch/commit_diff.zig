@@ -32,6 +32,7 @@ const three_way = @import("../merge/three_way.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const ort = @import("../merge/ort.zig");
 const pretty = @import("../pretty/pretty.zig");
+const rev_walk = @import("../walk/walk.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -163,7 +164,7 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: Opt
     switch (inputs.part) {
         .parent => |parent| {
             const old: ?Oid = if (parent) |p| try repo.commitTree(io, p) else null;
-            var changes = try diff.tree(gpa, io, db, .{ .old = old, .new = tree }, options.tree);
+            var changes = try diff.tree(gpa, io, db, .{ .old = old, .new = tree }, treeOptions(inputs, options));
             defer changes.deinit();
             try diff.unified(gpa, io, w, .{ .db = db, .changes = changes.items, .drivers = inputs.drivers, .textconv = inputs.textconv }, options.diff);
         },
@@ -173,7 +174,7 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: Opt
             const parents = try parentsOf(arena.allocator(), io, repo, inputs.commit);
             const trees = try arena.allocator().alloc(Oid, parents.len);
             for (parents, trees) |p, *t| t.* = try repo.commitTree(io, p);
-            var found = try combined.paths(gpa, io, db, .{ .result = tree, .parents = trees }, options.tree);
+            var found = try combined.paths(gpa, io, db, .{ .result = tree, .parents = trees }, treeOptions(inputs, options));
             defer found.deinit();
             try combined.write(gpa, io, w, .{ .db = db, .paths = found.items, .drivers = inputs.drivers, .textconv = inputs.textconv }, .{
                 .diff = options.diff,
@@ -186,14 +187,21 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: Opt
     }
 }
 
-/// The commit's parents, `a`'s.
+/// `options.tree`, its renames scored by the drivers the files take.
+fn treeOptions(inputs: Inputs, options: Options) diff.TreeOptions {
+    var out = options.tree;
+    if (out.renames) |*renames| renames.drivers = inputs.drivers;
+    return out;
+}
+
+/// The parents the commit has here, `a`'s.
 fn parentsOf(a: Allocator, io: Io, repo: *Repository, oid: Oid) Self.Error![]const Oid {
     const db = repo.objectDatabase();
     const found = try db.read(io, oid);
     defer db.allocator().free(found.bytes);
     if (found.type != .commit) return error.NotACommit;
     const commit = try object.Commit.parse(a, db.objectFormat(), try a.dupe(u8, found.bytes));
-    return commit.parents;
+    return rev_walk.parentsOf(db, oid, commit.parents);
 }
 
 /// git's `do_remerge_diff`: the two parents merged again in memory, as
@@ -228,7 +236,7 @@ fn writeRemerge(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: 
 
     const headers = try conflictHeaders(arena, merged.messages, options.tree);
     const tree = try repo.commitTree(io, inputs.commit);
-    var changes = try diff.tree(gpa, io, &held.db, .{ .old = merged.tree, .new = tree }, options.tree);
+    var changes = try diff.tree(gpa, io, &held.db, .{ .old = merged.tree, .new = tree }, treeOptions(inputs, options));
     defer changes.deinit();
     try diff.unified(gpa, io, w, .{
         .db = &held.db,

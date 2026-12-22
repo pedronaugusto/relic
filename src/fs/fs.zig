@@ -402,9 +402,9 @@ pub const Stat = struct {
     ino: u32 = 0,
     uid: u32 = 0,
     gid: u32 = 0,
-    /// Truncated to 32 bits, which is the width the index has. A file larger
-    /// than four gigabytes therefore records a truncated size, exactly as
-    /// git's own index does.
+    /// The length modulo 2^32, which is the width the index has, but 2^31
+    /// for a file of a whole number of 4 GiB: git's `munge_st_size`. Zero is
+    /// an empty file's, or an entry's whose content has to be read.
     size: u32 = 0,
 
     /// All zeros — the stat of an entry whose file has not been looked at,
@@ -448,8 +448,14 @@ pub const Stat = struct {
             .ino = @truncate(inode),
             .uid = extra.uid,
             .gid = extra.gid,
-            .size = @truncate(size),
+            .size = indexSize(size),
         };
+    }
+
+    /// A length as the index keeps it: git's `munge_st_size`.
+    fn indexSize(length: u64) u32 {
+        const low: u32 = @truncate(length);
+        return if (low == 0 and length != 0) 1 << 31 else low;
     }
 
     /// How much of a stat to believe.
@@ -615,10 +621,22 @@ pub const Names = struct {
     }
 
     /// The next entry, its name valid until the next call; `.` and `..`
-    /// are never given.
-    pub fn next(names: *Names, io: Io) Io.Dir.Iterator.Error!?Io.Dir.Entry {
-        const entry = (try names.iterator.next(io)) orelse return null;
-        return .{ .name = readName(entry.name, names.precompose, &names.buffer), .kind = entry.kind, .inode = entry.inode };
+    /// are never given. Its kind is the entry's own, a link a link: where
+    /// the filesystem lists names without their kinds (an NFS or FUSE
+    /// mount, XFS made without `ftype`) the entry is asked for it, as git's
+    /// `get_dtype` asks, and one gone since is passed over.
+    pub fn next(names: *Names, io: Io) (Io.Dir.Iterator.Error || Io.Dir.StatFileError)!?Io.Dir.Entry {
+        while (try names.iterator.next(io)) |entry| {
+            const kind = if (entry.kind != .unknown) entry.kind else blk: {
+                const stat = names.iterator.reader.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => |e| return e,
+                };
+                break :blk stat.kind;
+            };
+            return .{ .name = readName(entry.name, names.precompose, &names.buffer), .kind = kind, .inode = entry.inode };
+        }
+        return null;
     }
 };
 
@@ -636,12 +654,13 @@ pub fn existsFollowing(io: Io, dir: Io.Dir, sub_path: []const u8) Self.StatError
 }
 
 /// What `sub_path` is now, for telling whether it changed since it was last
-/// looked at, as git's `stat_validity` does: the index's stat, with the
+/// looked at, as git's `stat_validity` does, a symbolic link followed to the
+/// file a lock on it replaces: the index's stat, with the
 /// platform's own file id as its inode where the index keeps none
 /// (Windows), so a file replaced by a rename reads as changed even where
 /// Windows carries the old creation time over to the new file.
 pub fn validityAt(io: Io, dir: Io.Dir, sub_path: []const u8) Self.StatError!?Stat {
-    switch (platstat.full(io, dir, sub_path)) {
+    switch (platstat.followed(io, dir, sub_path)) {
         .absent => return null,
         .found => |f| {
             var stat: Stat = .fromFull(f);
@@ -706,8 +725,9 @@ pub fn isExecutable(p: Io.File.Permissions) bool {
 
 /// The process's umask, as git reads it for `tar.umask=user`: set to zero
 /// and put back at once, the only way POSIX gives to read it, so a file
-/// another thread creates in that moment is made without it. Windows has
-/// no umask, and git there reads zero.
+/// another thread creates in that moment is made without it. Reads take
+/// turns, so the umask put back is the process's. Windows has no umask, and
+/// git there reads zero.
 pub fn processUmask() u32 {
     return platform.processUmask();
 }
@@ -771,8 +791,8 @@ pub const LockFile = struct {
     lock: airlock.Lock,
     /// The directory the lock is in, which the caller keeps open.
     dir: aegis.own.Unowned(Io.Dir),
-    /// The name being replaced, relative to `dir`. Borrowed from the caller
-    /// for the lifetime of the lock.
+    /// The name being replaced, relative to `dir` or absolute: the one asked
+    /// for, or the file its links end at. A slice of `lock_name`.
     target: []const u8,
     /// `<target>.lock`, owned by this lock.
     lock_name: []u8,
@@ -780,6 +800,9 @@ pub const LockFile = struct {
     file_writer: Io.File.Writer,
     sync: Sync,
     sync_directory: bool,
+    /// Whether the new bytes are the file. A `commit` that then fails to
+    /// sync the directory fails with this set: the rename stands, and only
+    /// its surviving a power cut is not known.
     finished: bool = false,
 
     /// How a lock is taken.
@@ -803,15 +826,27 @@ pub const LockFile = struct {
         /// The permissions `core.sharedRepository` asks for, given to the
         /// lock, and so to the file it becomes, as git's tempfiles get them.
         shared: Shared = .umask,
+        /// Where the name is a symbolic link, lock and replace the file it
+        /// leads to and keep the link, as git's `lock_file` does: a linked
+        /// `config`, `packed-refs` or index is written where it lives, under
+        /// the lock every other writer of it takes. False is git's
+        /// `LOCK_NO_DEREF`, for a ref: the link itself is replaced.
+        follow_links: bool = true,
+        /// The lock, and so the file it becomes, its owner's alone from the
+        /// moment it is made, as git makes a file under `umask(077)`; where
+        /// the file system will not have it so, the lock is not taken.
+        /// Nothing where the platform has no permission bits.
+        private: bool = false,
     };
 
-    /// The target name and the caller-owned buffer, both borrowed until deinit.
+    /// The target name, and the caller-owned buffer, borrowed until deinit.
     pub const Inputs = struct { sub_path: []const u8, buffer: []u8 };
 
     /// Errors from `open`.
     pub const OpenError = LockError || Allocator.Error;
 
-    /// Take `<sub_path>.lock` in `dir`.
+    /// Take `<sub_path>.lock` in `dir`, or the lock of the file `sub_path`
+    /// links to (`Options.follow_links`).
     ///
     /// `buffer` is this lock's write buffer and must outlive it.
     pub fn open(
@@ -821,9 +856,11 @@ pub const LockFile = struct {
         inputs: Inputs,
         options: Options,
     ) OpenError!LockFile {
-        const sub_path = inputs.sub_path;
-        const lock_name = try gpa.print("{s}.lock", .{sub_path});
+        var end_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const end = if (options.follow_links) try linkEnd(io, dir, inputs.sub_path, &end_buffer) else inputs.sub_path;
+        const lock_name = try gpa.print("{s}.lock", .{end});
         errdefer gpa.free(lock_name);
+        const sub_path = lock_name[0..end.len];
 
         var lock = try airlock.lock(io, dir, sub_path, .{
             .contention = switch (options.on_contention) {
@@ -831,6 +868,7 @@ pub const LockFile = struct {
                 .wait => |d| .{ .wait = d },
             },
             .holder = if (options.write_pid) .pid_file else .none,
+            .mode = if (Io.File.Permissions.has_executable_bit and options.private) .{ .exact = .fromMode(0o600) } else .default,
             .read = true,
         });
         errdefer lock.release(io);
@@ -841,8 +879,9 @@ pub const LockFile = struct {
         // ones the umask left (`adjust_shared_perm`).
         try adjustShared(io, dir, lock_name, options.shared);
         if (lock.holder == .recorded) {
-            var pid_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-            // airlock wrote the holder file, so its name fit.
+            // airlock wrote the holder file, so its directory's path fit one
+            // and its name the other; a link may lead to a path as long as both.
+            var pid_buffer: [Io.Dir.max_path_bytes + Io.Dir.max_name_bytes]u8 = undefined;
             const pid_name = std.mem.print(&pid_buffer, "{s}~pid.lock", .{sub_path}) catch
                 aegis.assert.never("a held lock's holder file name fits a path");
             try adjustShared(io, dir, pid_name, options.shared);
@@ -891,7 +930,8 @@ pub const LockFile = struct {
     }
 
     /// Flush, make durable, close and rename over the target. After this the
-    /// lock is gone and the new bytes are the file.
+    /// lock is gone and the new bytes are the file. After a failure
+    /// `finished` says whether they are.
     pub fn commit(lock: *LockFile, io: Io) Self.CommitError!void {
         aegis.assert.invariant(!lock.finished, "a lock is committed once");
         lock.file_writer.interface.flush() catch |err| return lock.failure(err);
@@ -924,6 +964,31 @@ pub const LockFile = struct {
         lock.* = undefined;
     }
 };
+
+/// How many links in a row a lock follows: git's `MAXDEPTH`.
+const max_link_depth = 5;
+
+/// The file `sub_path` leads to, as git's `resolve_symlink` finds the name to
+/// lock: `sub_path` itself where it is no link or nothing, else the end of
+/// its links, there or not, in `buffer`; a relative target is taken from the
+/// link's directory.
+fn linkEnd(io: Io, dir: Io.Dir, sub_path: []const u8, buffer: *[Io.Dir.max_path_bytes]u8) (Io.Cancelable || error{NameTooLong})![]const u8 {
+    var path = sub_path;
+    var target_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    for (0..max_link_depth) |_| {
+        const target = input.linkTarget(io, dir, path, &target_buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // No link: what taking the lock then meets is its error.
+            else => return path,
+        };
+        const above = if (Io.Dir.path.isAbsolute(target)) 0 else baseStart(path);
+        if (above + target.len > buffer.len) return error.NameTooLong;
+        @memmove(buffer[0..above], path[0..above]);
+        @memcpy(buffer[above..][0..target.len], target);
+        path = buffer[0 .. above + target.len];
+    }
+    return path;
+}
 
 /// git for Windows' `core.hideDotFiles`: which of what git makes is given
 /// the hidden attribute. Nothing outside Windows.
@@ -1012,6 +1077,15 @@ pub fn removeLeftover(io: Io, dir: Io.Dir, name: []const u8) void {
     };
 }
 
+/// `removeLeftover` for what an operation that is ending without it made at
+/// `name`, a file or a directory and all that is in it: a cancel does not
+/// cut it short.
+pub fn removeLeftoverTree(io: Io, dir: Io.Dir, name: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    dir.deleteTree(io, name) catch return;
+}
+
 /// Removes the directory `sub_path` when it is empty, as git's rmdir whose
 /// failure is the answer: one still holding something, one gone, or one the
 /// system refuses stays. Returns whether it went; a cancel is the caller's.
@@ -1021,6 +1095,64 @@ pub fn removeIfEmpty(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!bo
         else => return false,
     };
     return true;
+}
+
+/// Errors from `removeEmptyTree`.
+pub const RemoveEmptyTreeError = Io.Dir.OpenError || Io.Dir.DeleteFileError || Io.Dir.Iterator.Error || Io.Dir.StatFileError;
+
+/// Remove the directory `sub_path` and every directory below it, when there
+/// is nothing else there: git's `remove_dir_recursively` with
+/// `REMOVE_DIR_EMPTY_ONLY`. Returns whether no directory stands at
+/// `sub_path` now, one that was never there and a file included. Anything
+/// below that is not a directory, a lock or a link too, stays, and so do the
+/// directories above it.
+pub fn removeEmptyTree(io: Io, dir: Io.Dir, sub_path: []const u8) RemoveEmptyTreeError!bool {
+    // Again when another process puts a directory back meanwhile; one that
+    // keeps doing so, or a directory that is empty and will not go, is in
+    // the way.
+    for (0..3) |_| {
+        dir.deleteDir(io, sub_path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return true,
+            error.DirNotEmpty => {
+                if (!try removeEmptyBelow(io, dir, sub_path)) return false;
+                continue;
+            },
+            else => |e| return e,
+        };
+        return true;
+    }
+    return false;
+}
+
+/// Remove every directory in `sub_path` that holds only directories;
+/// whether nothing is left in it.
+fn removeEmptyBelow(io: Io, dir: Io.Dir, sub_path: []const u8) RemoveEmptyTreeError!bool {
+    var sub = dir.openDir(io, sub_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return true,
+        else => |e| return e,
+    };
+    defer sub.close(io);
+    // Read again after a removal, which may move what the listing has not
+    // given yet. The directory that led one listing and leads the next was
+    // put back, or is gone and listed still, as Windows lists one that is
+    // open: after the third time it is in the way.
+    var led: ?u64 = null;
+    var again: u8 = 0;
+    while (true) {
+        var leads: ?u64 = null;
+        var entries: Names = .init(sub, false);
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory) return false;
+            if (leads == null) leads = std.hash.Wyhash.hash(0, entry.name);
+            if (!try removeEmptyTree(io, sub, entry.name)) return false;
+        }
+        if (leads == null) return true;
+        if (leads == led) {
+            again += 1;
+            if (again == 3) return false;
+        }
+        led = leads;
+    }
 }
 
 /// How long a rename is retried for while a scanner or an indexer holds a
@@ -1212,27 +1344,39 @@ pub fn adjustShared(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared) I
 
 /// A file git writes read-only into `objects` — a loose object, a pack and
 /// its index and reverse index, a commit-graph — given git's mode for it:
-/// 0444 less the umask, then as `shared` asks. Nothing where the platform
-/// has no permission bits. As `adjustShared`, a failure leaves the file as
-/// it was, and a cancel is returned.
+/// the read bits it was made with, which are 0444 less the umask for a file
+/// made with the default permissions, then as `shared` asks. The umask
+/// itself is not asked for: reading it sets it for every thread. Nothing
+/// where the platform has no permission bits. As `adjustShared`, a failure
+/// leaves the file as it was, and a cancel is returned.
 pub fn readOnlyObject(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared) Io.Cancelable!void {
     if (!Io.File.Permissions.has_executable_bit) return;
-    const mode: u32 = 0o444 & ~processUmask();
-    dir.setFilePermissions(io, sub_path, @fromBackingInt(@intCast(@as(std.posix.mode_t, @intCast(mode)))), .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return,
+    // The file a symbolic link leads to, whose permissions are the ones set.
+    const found = switch (platstat.followed(io, dir, sub_path)) {
+        .found => |f| f,
+        .absent => return,
+        .failed => |err| {
+            if (err == error.Canceled) return error.Canceled;
+            return;
+        },
     };
-    try adjustShared(io, dir, sub_path, shared);
+    dir.setFilePermissions(io, sub_path, platstat.modePermissions(shared.calc(found.mode & 0o444)), .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {},
+    };
 }
 
 /// Make `sub_path` and the directories above it in `dir`, each one this
 /// makes given `shared`'s permissions: git's
-/// `safe_create_leading_directories` for a path in a repository.
+/// `safe_create_leading_directories` for a path in a repository. A `\` parts
+/// names on Windows alone; elsewhere it is a character of one.
 pub fn makeDirs(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared) Io.Dir.CreateDirPathError!void {
-    if (shared == .umask) return dir.createDirPath(io, sub_path);
+    // Without permission bits there is nothing to give, and the standard
+    // library knows which part of an absolute path is no directory to make.
+    if (shared == .umask or !Io.File.Permissions.has_executable_bit) return dir.createDirPath(io, sub_path);
     var end: usize = 0;
     while (end < sub_path.len) {
-        end = std.mem.findAnyPos(u8, sub_path, end + 1, "/\\") orelse sub_path.len;
+        end = std.mem.findScalarPos(u8, sub_path, end + 1, '/') orelse sub_path.len;
         const part = sub_path[0..end];
         if (dir.createDir(io, part, .default_dir)) |_| {
             try adjustShared(io, dir, part, shared);
@@ -1381,20 +1525,34 @@ pub const StaleReport = struct {
     holder_alive: ?bool,
 };
 
-/// What is known about the lock on `sub_path`.
+/// What is known about the lock on `sub_path`, or on the file it links to.
 ///
 /// A caller shows this to a person. Nothing in this package ever removes a
 /// lock it did not take, whatever the report says. A cancel is returned,
 /// never taken for a lock that is not there.
 pub fn staleReport(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!StaleReport {
     const none: StaleReport = .{ .held = false, .pid = null, .holder_alive = null };
-    // airlock reads the holder file as git's `read_lock_pid` does.
-    const held = (airlock.lockHolder(io, dir, sub_path) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return none,
-    }) orelse return none;
+    const held = try heldAt(io, dir, sub_path) orelse linked: {
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const end = linkEnd(io, dir, sub_path, &buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.NameTooLong => return none,
+        };
+        if (end.ptr == sub_path.ptr) return none;
+        break :linked try heldAt(io, dir, end) orelse return none;
+    };
     const pid = held.pid orelse return .{ .held = true, .pid = null, .holder_alive = null };
     return .{ .held = true, .pid = pid, .holder_alive = processAlive(io, pid) };
+}
+
+/// The holder of `<sub_path>.lock`, `null` where there is no such lock or it
+/// cannot be asked about; airlock reads the holder file as git's
+/// `read_lock_pid` does.
+fn heldAt(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!?airlock.Lock.Held {
+    return airlock.lockHolder(io, dir, sub_path) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
 }
 
 /// This process's id.
@@ -1499,6 +1657,10 @@ fn randomLetters(io: Io, out: *[6]u8) void {
 /// name: `TMPDIR`, `TEMP` or `TMP` from the environment the program runs
 /// in, else `/tmp`, as git's `mks_tempfile_ts` finds it. Its name is
 /// `prefix`, six random letters or digits and `suffix`.
+///
+/// The temporary directory is everyone's, and the file holds a blob, a key
+/// or a signature: both are made for their owner alone, as git's
+/// `mks_tempfile_ts` and `mkdtemp` make them.
 pub const TempFile = struct {
     path: []const u8,
     /// The directory made to hold it, for `Name.directory`.
@@ -1514,7 +1676,35 @@ pub const TempFile = struct {
     /// `mks_tempfile_ts`), or with `directory` a directory
     /// `<prefix><random>` made to hold a file named `suffix` (git's
     /// `mks_tempfile_dt`).
+    /// `suffix` is part of one name, never a path: `nameOf` gives a
+    /// repository path's.
     pub const Name = struct { prefix: []const u8 = "", suffix: []const u8 = "", directory: bool = false };
+
+    /// Windows' temporary directory is the user's own, and its files have
+    /// no such bits.
+    const owner_only = Io.File.Permissions.has_executable_bit;
+    const file_permissions: Io.File.Permissions = if (owner_only) .fromMode(0o600) else .default_file;
+    const dir_permissions: Io.File.Permissions = if (owner_only) .fromMode(0o700) else .default_dir;
+
+    /// The name a file standing for the repository's `path` is given: the
+    /// path's last component by what this system takes for a separator, as
+    /// git's `basename` cuts it, so that a program sees its extension.
+    pub fn nameOf(path: []const u8) []const u8 {
+        return lastName(path, builtin.target.os.tag == .windows);
+    }
+
+    /// `nameOf`, `windows` cutting at `\` too and before a `:`, after which
+    /// a name is a stream's there. A component that names no file, `..`
+    /// among them, is `blob`.
+    fn lastName(path: []const u8, windows: bool) []const u8 {
+        const separators: []const u8 = if (windows) "/\\" else "/";
+        var name = if (std.mem.findLastAny(u8, path, separators)) |at| path[at + 1 ..] else path;
+        if (windows) name = name[0 .. std.mem.findScalar(u8, name, ':') orelse name.len];
+        // Dots and spaces at a name's end are no part of it on Windows.
+        const kept = if (windows) std.mem.trimEnd(u8, name, ". ") else name;
+        const names_none = kept.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+        return if (names_none) "blob" else name;
+    }
 
     pub fn create(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, name: Name, bytes: []const u8) TempFile.Error!TempFile {
         const dir_path = environ.get("TMPDIR") orelse
@@ -1543,7 +1733,7 @@ pub const TempFile = struct {
         var holder: ?[]const u8 = null;
         if (name.directory) {
             holder = try std.Io.Dir.path.join(arena, &.{ dir_abs, random });
-            try Io.Dir.createDirAbsolute(io, holder.?, .default_dir);
+            try Io.Dir.createDirAbsolute(io, holder.?, dir_permissions);
         }
         // The write's error is the one to report; a scratch directory left
         // behind is in the temporary directory. A cancel is put back.
@@ -1552,7 +1742,7 @@ pub const TempFile = struct {
             try std.Io.Dir.path.join(arena, &.{ h, name.suffix })
         else
             try std.Io.Dir.path.join(arena, &.{ dir_abs, try std.mem.concat(arena, u8, &.{ random, name.suffix }) });
-        const file = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+        const file = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = file_permissions });
         defer file.close(io);
         // The write's error is the one to report; a scratch file left behind
         // is in the temporary directory. A cancel is put back.
@@ -1570,6 +1760,27 @@ pub const TempFile = struct {
     }
 };
 
+test "a temporary file's name is one component of the path it stands for" {
+    const Case = struct { path: []const u8, posix: []const u8, windows: []const u8 };
+    for ([_]Case{
+        .{ .path = "a.c", .posix = "a.c", .windows = "a.c" },
+        .{ .path = "dir/sub/a.c", .posix = "a.c", .windows = "a.c" },
+        .{ .path = "dir\\sub\\a.c", .posix = "dir\\sub\\a.c", .windows = "a.c" },
+        .{ .path = "dir/..\\a.c", .posix = "..\\a.c", .windows = "a.c" },
+        .{ .path = "dir/a.c:b", .posix = "a.c:b", .windows = "a.c" },
+        .{ .path = "dir/c:", .posix = "c:", .windows = "c" },
+        .{ .path = "dir/:b", .posix = ":b", .windows = "blob" },
+        .{ .path = "dir/a\\", .posix = "a\\", .windows = "blob" },
+        .{ .path = "dir/..", .posix = "blob", .windows = "blob" },
+        .{ .path = "dir/a\\.. ", .posix = "a\\.. ", .windows = "blob" },
+        .{ .path = "dir/...", .posix = "...", .windows = "blob" },
+        .{ .path = "dir/.a", .posix = ".a", .windows = ".a" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case.posix, TempFile.lastName(case.path, false));
+        try std.testing.expectEqualStrings(case.windows, TempFile.lastName(case.path, true));
+    }
+}
+
 /// Errors from reading a file whose length is already known.
 pub const ReadSizedError = input.ReadSizedError;
 /// How long a stat said the file is, and the most bytes the read takes.
@@ -1586,6 +1797,11 @@ pub fn readFileSized(
 }
 /// Read a whole file, or `null` if it is not there (`input.readFileAlloc`).
 pub const readFileAlloc = input.readFileAlloc;
+/// A whole file and its stat (`input.Stated`).
+pub const Stated = input.Stated;
+/// Read a whole file and stat the same one, or `null` if it is not there
+/// (`input.readFileStated`).
+pub const readFileStated = input.readFileStated;
 /// Read a whole file holding a secret into an owner that wipes it, or
 /// `null` if it is not there (`input.readSecretFile`).
 pub const readSecretFile = input.readSecretFile;
@@ -1803,6 +2019,43 @@ test "a lock is refused, not broken, and says who holds it" {
     try std.testing.expect(!try lockHeld(io, dir, "thing"));
 }
 
+test "a directory listed without the kinds of its entries is read with them" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "directory", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const linked = if (tmp.dir.symLink(io, "directory", "link", .{ .is_directory = true })) |_| true else |_| false;
+    var unknown: testing_io.UnknownKinds = .init(io, .{});
+    var names: Names = .init(tmp.dir, false);
+    var seen: usize = 0;
+    while (try names.next(unknown.io())) |entry| : (seen += 1) {
+        const want: Io.File.Kind = if (std.mem.eql(u8, entry.name, "directory")) .directory else if (std.mem.eql(u8, entry.name, "file")) .file else .sym_link;
+        try expect.equal(want, entry.kind);
+    }
+    try expect.equal(@as(usize, if (linked) 3 else 2), seen);
+    try expect.equal(seen, unknown.state.hidden);
+}
+
+test "a tree of empty directories goes whole, and one that holds anything keeps it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try std.testing.expect(try removeEmptyTree(io, tmp.dir, "absent"));
+    var name: [32]u8 = undefined;
+    for (0..40) |i| try tmp.dir.createDirPath(io, try std.mem.print(&name, "empty/{d}/below", .{i}));
+    try std.testing.expect(try removeEmptyTree(io, tmp.dir, "empty"));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "empty", .{}));
+
+    try tmp.dir.createDirPath(io, "held/a/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "held/a/b/ref.lock", .data = "" });
+    try std.testing.expect(!try removeEmptyTree(io, tmp.dir, "held"));
+    try tmp.dir.access(io, "held/a/b/ref.lock", .{});
+    // A file is no directory in the way, and stays.
+    try std.testing.expect(try removeEmptyTree(io, tmp.dir, "held/a/b/ref.lock"));
+    try tmp.dir.access(io, "held/a/b/ref.lock", .{});
+}
+
 test "a lock names its holder in ~pid.lock beside it only when asked, as git's core.lockfilePid, and the name goes with it" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1935,6 +2188,83 @@ test "a rolled-back lock changes nothing" {
     try std.testing.expect(!try lockHeld(io, dir, "thing"));
 }
 
+test "a lock on a symbolic link is the lock of the file it leads to, and the link stays" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "at/below");
+    dir.symLink(io, "below/file", "at/link", .{}) catch |err| switch (err) {
+        // A link needs a privilege Windows may not grant.
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    try dir.symLink(io, "at/link", "chain", .{});
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try dir.realPath(io, &path_buf)];
+    const absolute = try Io.Dir.path.join(gpa, &.{ base, "at", "link" });
+    defer gpa.free(absolute);
+    try dir.symLink(io, absolute, "absolute", .{});
+    // `at/below/file` is not there for the first: a link to nothing yet is
+    // where the file is made, as git makes it.
+    for ([_][]const u8{ "at/link", "chain", "absolute" }) |name| {
+        var buf: [64]u8 = undefined;
+        var lock = try LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buf }, .{ .sync = .per_file, .sync_directory = true, .write_pid = true });
+        defer lock.deinit(io);
+        try dir.access(io, "at/below/file.lock", .{});
+        try dir.access(io, "at/below/file~pid.lock", .{});
+        const beside = try gpa.print("{s}.lock", .{name});
+        defer gpa.free(beside);
+        try expect.failure(error.FileNotFound, dir.access(io, beside, .{}));
+        // Whoever comes by another name meets the same lock.
+        var buf2: [64]u8 = undefined;
+        try expect.failure(error.LockHeld, LockFile.open(gpa, io, dir, .{ .sub_path = "at/below/file", .buffer = &buf2 }, .{ .sync = .none }));
+        const report = try staleReport(io, dir, name);
+        try std.testing.expect(report.held);
+        try expect.equal(@as(?u32, currentPid()), report.pid);
+
+        try lock.writeAll(name);
+        try lock.commit(io);
+        try expect.equal(Io.File.Kind.sym_link, (try statAt(io, dir, name)).?.kind);
+        var read_buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(name, try dir.readFile(io, "at/below/file", &read_buf));
+        try std.testing.expect(!try lockHeld(io, dir, name));
+    }
+    // Asked not to follow, as for a ref, the link is what is replaced.
+    var buf: [64]u8 = undefined;
+    var lock = try LockFile.open(gpa, io, dir, .{ .sub_path = "chain", .buffer = &buf }, .{ .sync = .none, .follow_links = false });
+    defer lock.deinit(io);
+    try dir.access(io, "chain.lock", .{});
+    try lock.writeAll("own");
+    try lock.commit(io);
+    try expect.equal(Io.File.Kind.file, (try statAt(io, dir, "chain")).?.kind);
+    var read_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("absolute", try dir.readFile(io, "at/below/file", &read_buf));
+}
+
+test "links that lead round to themselves are followed five deep, as git follows them" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    tmp.dir.symLink(io, "b", "a", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    try tmp.dir.symLink(io, "a", "b", .{});
+    // git follows five links and locks the name it is at then.
+    var buf: [64]u8 = undefined;
+    {
+        var lock = try LockFile.open(std.testing.allocator, io, tmp.dir, .{ .sub_path = "a", .buffer = &buf }, .{ .sync = .none });
+        defer lock.deinit(io);
+        try tmp.dir.access(io, "b.lock", .{});
+    }
+    var it = tmp.dir.iterate();
+    var left: usize = 0;
+    while (try it.next(io)) |entry| : (left += 1) try expect.equal(Io.File.Kind.sym_link, entry.kind);
+    try expect.equal(@as(usize, 2), left);
+}
+
 test "a failed lock rename removes the closed lock file" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2016,6 +2346,79 @@ test "a lock's holder file is given core.sharedRepository's permissions, as the 
     for ([_][]const u8{ "thing.lock", "thing~pid.lock" }) |name| {
         const stat = try tmp.dir.statFile(io, name, .{});
         try expect.equal(@as(u32, 0o640), stat.permissions.toMode() & 0o777);
+    }
+}
+
+test "a read-only object keeps the read bits its file was made with, and core.sharedRepository adds to them" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { made: std.posix.mode_t, shared: Shared, want: u32 }{
+        .{ .made = 0o644, .shared = .umask, .want = 0o444 },
+        // Two umasks at once: neither file takes the process's.
+        .{ .made = 0o640, .shared = .umask, .want = 0o440 },
+        .{ .made = 0o600, .shared = .umask, .want = 0o400 },
+        .{ .made = 0o600, .shared = .group, .want = 0o440 },
+        .{ .made = 0o600, .shared = .everybody, .want = 0o444 },
+        .{ .made = 0o644, .shared = .{ .mode = 0o640 }, .want = 0o440 },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "object", .data = "x" });
+        defer tmp.dir.deleteFile(io, "object") catch {};
+        try tmp.dir.setFilePermissions(io, "object", .fromMode(case.made), .{});
+        try readOnlyObject(io, tmp.dir, "object", case.shared);
+        try expect.equal(case.want, (try tmp.dir.statFile(io, "object", .{})).permissions.toMode() & 0o7777);
+    }
+    // By a symbolic link, the bits are those of the file it leads to.
+    try tmp.dir.writeFile(io, .{ .sub_path = "object", .data = "x" });
+    try tmp.dir.setFilePermissions(io, "object", .fromMode(0o600), .{});
+    try tmp.dir.symLink(io, "object", "link", .{});
+    try readOnlyObject(io, tmp.dir, "link", .umask);
+    try expect.equal(@as(u32, 0o400), (try tmp.dir.statFile(io, "object", .{})).permissions.toMode() & 0o7777);
+}
+
+test "the umask read by several tasks at once is the process's own, and stays it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Reader = struct {
+        fn run(want: u32) bool {
+            for (0..20_000) |_| if (processUmask() != want) return false;
+            return true;
+        }
+    };
+    // Whatever a reader leaves behind, the next test has the umask it had.
+    const before = processUmask();
+    if (before == 0) return error.SkipZigTest;
+    defer _ = std.c.umask(@intCast(before));
+    var futures: [4]Io.Future(bool) = undefined;
+    var started: usize = 0;
+    defer for (futures[0..started]) |*future| {
+        _ = future.await(io);
+    };
+    for (&futures) |*future| {
+        future.* = io.concurrent(Reader.run, .{before}) catch return error.SkipZigTest;
+        started += 1;
+    }
+    var same = true;
+    for (&futures) |*future| same = future.await(io) and same;
+    try std.testing.expect(same);
+    try expect.equal(before, processUmask());
+}
+
+test "directories made with core.sharedRepository are the ones made without it, a backslash in a name kept" {
+    // There a backslash parts two names.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_]Shared{ .umask, .group }) |shared| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeDirs(io, tmp.dir, "a\\b/c", shared);
+        var it = tmp.dir.iterate();
+        const only = (try it.next(io)).?;
+        try std.testing.expectEqualStrings("a\\b", only.name);
+        try std.testing.expect(try it.next(io) == null);
+        try expect.equal(Io.File.Kind.directory, (try statAt(io, tmp.dir, "a\\b/c")).?.kind);
     }
 }
 
@@ -2121,18 +2524,33 @@ test "a changed status-change time says a file may have changed under core.trust
     try std.testing.expect(a.matches(b, .{ .check = .minimal, .resolution = .nanosecond }));
 }
 
-test "an entry past 4 GiB gives its length in full, the index's stat modulo 2^32" {
+test "a length is kept as git's index keeps it: modulo 2^32, and 2^31 where that is zero and the file is not empty" {
+    try expect.equal(@as(u32, 0), Stat.indexSize(0));
+    try expect.equal(@as(u32, 21), Stat.indexSize(21));
+    try expect.equal(@as(u32, 21), Stat.indexSize((4 << 30) + 21));
+    try expect.equal(@as(u32, 1 << 31), Stat.indexSize(4 << 30));
+    try expect.equal(@as(u32, 1 << 31), Stat.indexSize(12 << 30));
+}
+
+test "an entry past 4 GiB gives its length in full, the index's stat modulo 2^32 and never an empty file's zero" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Sparse: set long, never written.
-    const length: u64 = (4 << 30) + 21;
     const file = try tmp.dir.createFile(io, "big", .{});
     defer file.close(io);
-    try file.setLength(io, length);
-    const found = (try statAt(io, tmp.dir, "big")).?;
-    try expect.equal(length, found.size);
-    try expect.equal(@as(u32, 21), found.stat.size);
+    const cases = [_]struct { length: u64, in_index: u32 }{
+        .{ .length = 0, .in_index = 0 },
+        .{ .length = (4 << 30) + 21, .in_index = 21 },
+        .{ .length = 4 << 30, .in_index = 1 << 31 },
+        .{ .length = 8 << 30, .in_index = 1 << 31 },
+    };
+    for (cases) |case| {
+        // Sparse: set long, never written.
+        try file.setLength(io, case.length);
+        const found = (try statAt(io, tmp.dir, "big")).?;
+        try expect.equal(case.length, found.size);
+        try expect.equal(case.in_index, found.stat.size);
+    }
 }
 
 test "a cancel that lands in removing a leftover is put back for the task, not lost" {
@@ -2164,6 +2582,29 @@ test "a cancel that lands in removing a leftover is put back for the task, not l
     try expect.failure(error.Canceled, outcome);
     // The cancel landed at the removal, which left the file.
     try tmp.dir.access(io, "left.lock", .{});
+}
+
+test "a temporary file and the directory made for one are their owner's alone, as git's are" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("TMPDIR", base);
+    for ([_]bool{ false, true }) |directory| {
+        var temp = try TempFile.create(arena.allocator(), io, &environ, .{ .prefix = "t-", .suffix = "f", .directory = directory }, "secret");
+        defer temp.remove(io);
+        // The umask may take more away, never give.
+        try expect.equal(@as(u32, 0), (try Io.Dir.cwd().statFile(io, temp.path, .{})).permissions.toMode() & 0o077);
+        if (temp.dir) |made| try expect.equal(@as(u32, 0), (try Io.Dir.cwd().statFile(io, made, .{})).permissions.toMode() & 0o077);
+        try expect.equal(directory, temp.dir != null);
+        try std.testing.expectEqualStrings("secret", try Io.Dir.cwd().readFileAlloc(io, temp.path, arena.allocator(), .limited(16)));
+    }
 }
 
 test "a cancel that lands in removing a temporary file is put back, not dropped" {

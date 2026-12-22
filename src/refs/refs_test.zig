@@ -12,6 +12,7 @@ const names = @import("../names.zig").ref;
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
+const head_mod = @import("../repo/head.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const commit_mod = @import("../commit/commit.zig");
 const testgit = @import("../testing/git.zig");
@@ -332,6 +333,39 @@ test "a symbolic ref that comes back to itself is refused, in either ref format"
     }.inFormat);
 }
 
+test "naming an unborn branch adds no line to HEAD's log, as git's symbolic-ref adds none" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var r = try twoCommits(gpa, io, format);
+            defer r.deinit();
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            var before = try repo.refStore().readLog(gpa, io, "HEAD");
+            defer before.deinit();
+            try r.exec(io, &.{ "symbolic-ref", "-m", "git's", "HEAD", "refs/heads/unborn" });
+            {
+                var tx = repo.beginRefs();
+                defer tx.deinit(io);
+                try tx.update("HEAD", .{ .symbolic = "refs/heads/elsewhere" }, .any);
+                try tx.commit(io, .{ .who = who, .message = "the transaction's" });
+            }
+            try head_mod.attach(io, &repo, "refs/heads/unborn", null, .{ .who = who, .message = "the attach's" });
+            var after = try repo.refStore().readLog(gpa, io, "HEAD");
+            defer after.deinit();
+            try expect.equal(before.entries.len, after.entries.len);
+            // A branch that is there gets its line from each.
+            const side = try oidOf(gpa, io, &r, "side");
+            try head_mod.attach(io, &repo, "refs/heads/side", null, .{ .who = who, .message = "to side" });
+            var moved = try repo.refStore().readLog(gpa, io, "HEAD");
+            defer moved.deinit();
+            try expect.equal(before.entries.len + 1, moved.entries.len);
+            try std.testing.expect(moved.entries[moved.entries.len - 1].new.eql(side));
+        }
+    }.inFormat);
+}
+
 test "a commit is refused while a pick is stopped, in either ref format" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
@@ -382,6 +416,9 @@ test "a listing keeps what is no ref apart, as git's marks it broken, and shadow
     try r.writeFile(io, ".git/refs/heads/a..b", line);
     try r.writeFile(io, ".git/refs/heads/garbage", "not a ref\n");
     try r.writeFile(io, ".git/refs/heads/zero", "0000000000000000000000000000000000000000\n");
+    // Passed over without a word, as a lock is.
+    try r.writeFile(io, ".git/refs/heads/.DS_Store", "not a ref\n");
+    try r.writeFile(io, ".git/refs/.kept/below", "not a ref\n");
 
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);

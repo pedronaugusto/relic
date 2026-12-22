@@ -69,11 +69,13 @@ const server_info = @import("../maintenance/server_info.zig");
 const maintenance = @import("../maintenance/run.zig");
 const checkout = @import("../checkout/checkout.zig");
 const three_way = @import("../merge/three_way.zig");
+const submodule = @import("../submodule/submodule.zig");
 const signing = @import("../object/signing.zig");
 const local = @import("local.zig");
 const input = @import("input.zig");
 const in_process = @import("in_process.zig");
 const alternate_refs = @import("alternate_refs.zig");
+const connected = @import("connected.zig");
 
 const Oid = hash.Oid;
 const Connection = connection.Connection;
@@ -96,10 +98,17 @@ pub const Options = struct {
     stateless: bool = false,
     /// Who the ref updates are logged as, and when.
     who: object.Signature,
-    /// Permission to run the repository's hooks. Without it a repository
-    /// that has a hook a push runs refuses the push (`checkHooks`), as
-    /// applying it without them would skip whatever they check.
+    /// Permission to run the repository's hooks, and the filters of a
+    /// checked-out branch a push moves. Without it a repository that has a
+    /// hook a push runs refuses the push (`checkHooks`), as applying it
+    /// without them would skip whatever they check, and a file with a
+    /// required filter refuses the update.
     programs: ?program.Programs = null,
+    /// What loads the filters the files of a checked-out branch are
+    /// compared and written through when a push moves it
+    /// (`receive.denyCurrentBranch=updateInstead`). `null` takes the
+    /// drivers the repository's configuration names, as git does.
+    filters: ?*const submodule.FilterLoader = null,
     /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` as the server was started with
     /// it, which a hook reading the quarantine is handed after the
     /// repository's own.
@@ -198,6 +207,9 @@ const Command = struct {
     error_string: ?[]const u8 = null,
     /// A deletion of a ref that was not there.
     did_not_exist: bool = false,
+    /// The boundary commits its history ends at, taken into this
+    /// repository's boundary before its ref is.
+    roots: []const Oid = &.{},
     /// Under a `receive.procReceiveRefs` prefix: the `proc-receive` hook's
     /// to update, not the ref transaction's. A hook's `fall-through` hands
     /// it back.
@@ -287,8 +299,8 @@ pub const Server = struct {
     /// Where the report and the messages go, written by the push and by
     /// the tasks beside it one at a time.
     channel: aegis.BlockingGuarded(Channel) = .init(.{}),
-    /// The boundary commits a shallow push brings, written once its refs
-    /// are.
+    /// The boundary commits a shallow push's commands end at, each written
+    /// before the ref that needs it.
     new_shallow: Oid.Set = .empty,
     /// The nonce this server asks a push certificate to carry, made when it
     /// starts, as git's is.
@@ -436,6 +448,7 @@ pub const Server = struct {
         s.asked = .{};
         s.setChannel(.{ .out = out, .last = Io.Clock.awake.now(s.io) });
         defer s.setChannel(.{});
+        s.new_shallow.clearRetainingCapacity();
         s.certificate = null;
         s.certificate_vars = null;
         defer {
@@ -506,13 +519,12 @@ pub const Server = struct {
                 },
             };
             if (received) |*r| r.loose = loose;
-            if (received != null) try s.checkShallow(arena, commands, shallow.items, &received.?);
+            if (received != null) try s.checkShallow(arena, commands, shallow.items, &q.?, &received.?);
         }
         // Whatever came of the pack, the rest of the push is kept alive.
         s.startKeepalive();
 
         try s.execute(arena, commands, unpack_status, &q, &received, &keeps, push_options.items);
-        if (received) |*r| try s.settleLoose(r, &keeps);
         // The pack's `.keep` goes once the refs hold its objects, as git's
         // `delete_tempfile(&pack_lockfile)` removes it: before the hooks
         // and the maintenance after them, which would leave it alone. One
@@ -520,6 +532,7 @@ pub const Server = struct {
         // the pusher, the push done.
         var left: warning.Warnings = .init(s.gpa);
         defer left.deinit();
+        if (received) |*r| try s.settleLoose(r, keeps.items, &left);
         for (keeps.items) |*token| try token.finish(s.io, &left);
         for (keeps.items) |*token| token.deinit(s.io);
         keeps.clearRetainingCapacity();
@@ -659,14 +672,17 @@ pub const Server = struct {
     }
 
     /// git's `read_head_info`: shallow lines and commands to a flush, the
-    /// capabilities after a NUL.
+    /// capabilities after a NUL. A client that pushes nothing hangs up
+    /// after the advertisement, or sends a flush; an end anywhere before
+    /// the flush is a request cut short, and none of it is carried out.
     fn readCommands(s: *Server, arena: Allocator, in: *Io.Reader, shallow: *std.ArrayList(Oid)) Self.Error![]Command {
         var commands: std.ArrayList(Command) = .empty;
+        _ = in.peekByte() catch |err| switch (err) {
+            error.EndOfStream => return commands.items,
+            error.ReadFailed => return error.ReadFailed,
+        };
         while (true) {
             const packet = pkt_line.read(in) catch |err| switch (err) {
-                // A client that pushes nothing hangs up after the
-                // advertisement, or sends a flush.
-                error.EndOfStream => break,
                 error.ReadFailed => return error.ReadFailed,
                 else => return error.ProtocolError,
             };
@@ -784,6 +800,8 @@ pub const Server = struct {
         var pack_dir = try q.db.objectsDirectory().openDir(s.io, "pack", .{ .iterate = true });
         defer pack_dir.close(s.io);
         received.result = try index_pack.receive(s.gpa, s.io, &q.db, .{ .pack_dir = .of(pack_dir), .in = in }, .{
+            // Over a pipe the client may hold its end open for the report.
+            .stream = if (s.options.stateless) .whole else .leading,
             .fsck = if (rules) |*r| r else null,
             .max_pack_bytes = s.settings.max_input_size,
             .reverse_index = try rev_index.wanted(config),
@@ -797,7 +815,7 @@ pub const Server = struct {
             var hex: [hash.max_hex_len]u8 = undefined;
             var idx_buf: [96]u8 = undefined;
             const idx_name = std.mem.print(&idx_buf, "pack-{s}.idx", .{name.hex(&hex)}) catch aegis.assert.never("the longest hex name is 64 digits, 73 bytes with the words around it");
-            received.index = try pack.Index.open(s.gpa, s.io, pack_dir, idx_name, .{ .kind = s.kind(), .max_bytes = 1 << 30 });
+            received.index = try pack.Index.open(s.gpa, s.io, pack_dir, idx_name, .{ .kind = s.kind() });
         }
         return received;
     }
@@ -814,18 +832,13 @@ pub const Server = struct {
     /// `unpack-objects` stores it (`Odb.unpackPack`): its new objects
     /// loose, the pack gone. Done once the refs are written, so that until
     /// then the pack and its `.keep` hold the objects against a collection
-    /// running beside the push, as for any pack received. A failure here
-    /// leaves the pack as it is, every object still in it.
-    fn settleLoose(s: *Server, r: *Received, keeps: *std.ArrayList(keep.Token)) Self.Error!void {
+    /// running beside the push, as for any pack received. `keeps` stand
+    /// until its objects are stored, so nobody counts on a pack about to go.
+    /// A failure here leaves the pack as it is, every object still in it.
+    fn settleLoose(s: *Server, r: *Received, keeps: []keep.Token, warnings: *warning.Warnings) Self.Error!void {
         if (!r.loose or !r.migrated) return;
         const name = r.result.name orelse return;
-        // Its `.keep` first, which would hold it.
-        for (keeps.items) |*token| token.deinit(s.io);
-        keeps.clearRetainingCapacity();
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var name_buf: [96]u8 = undefined;
-        const base = std.mem.print(&name_buf, "pack-{s}", .{name.hex(&hex)}) catch aegis.assert.never("the longest hex name is 64 digits, 69 bytes with pack-");
-        s.db().unpackPack(s.io, base) catch |err| switch (err) {
+        s.db().unpackPack(s.io, name, .{ .held = keeps, .warnings = warnings }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             // the pack still holds every object
@@ -833,26 +846,125 @@ pub const Server = struct {
         };
     }
 
-    /// A shallow client's boundary: a command whose new history reaches a
-    /// commit the client has no parents of, where this repository has
-    /// them, moves this repository's boundary, which only
-    /// `receive.shallowUpdate` allows.
-    fn checkShallow(s: *Server, arena: Allocator, commands: []Command, theirs: []const Oid, received: *Received) Self.Error!void {
+    /// A shallow client's boundary, as git's `update_shallow_info` takes it:
+    /// where a command's new history ends at one of its commits here too,
+    /// taking the command moves this repository's boundary, which only
+    /// `receive.shallowUpdate` allows. A commit this repository's refs reach
+    /// already ends nothing: the history below it is here.
+    fn checkShallow(s: *Server, arena: Allocator, commands: []Command, theirs: []const Oid, q: *Quarantine, received: *const Received) Self.Error!void {
         if (theirs.len == 0) return;
-        var client: Oid.Set = .empty;
-        for (theirs) |oid| if (!s.db().shallow.contains(oid)) try client.put(arena, oid, {});
-        if (client.count() == 0) return;
-        const index = if (received.index) |*i| i else return;
+        // A commit packed since the repository was opened is here all the
+        // same: `exists` does not look again by itself.
+        try s.db().refresh(s.io);
+        var ends: Oid.Set = .empty;
+        // Those that were here before the push, which a ref may reach.
+        var held: std.ArrayList(Oid) = .empty;
+        for (theirs) |oid| {
+            if (s.db().isShallow(oid) or !try q.db.exists(s.io, oid)) continue;
+            if ((try q.db.readHeader(s.io, oid)).type != .commit) continue;
+            if (try s.db().exists(s.io, oid)) try held.append(arena, oid) else try ends.put(arena, oid, {});
+        }
+        var into_held = false;
+        if (held.items.len != 0) {
+            for (held.items, try s.reachedByRefs(arena, held.items)) |oid, is_reached| {
+                if (is_reached) continue;
+                into_held = true;
+                try ends.put(arena, oid, {});
+            }
+        }
+        if (ends.count() == 0) return;
+        const fresh: ?*const pack.Index = if (received.index) |*index| index else null;
         for (commands) |*cmd| {
             if (!cmd.standing() or cmd.new.isZero()) continue;
-            const roots = try shallowRoots(arena, s.io, index, &s.remote.repo, cmd.new, &client);
+            const roots = try shallowRoots(arena, s.io, &q.db, cmd.new, &ends, .{ .fresh = fresh, .into_held = into_held });
             if (roots.len == 0) continue;
             if (!s.settings.shallow_update) {
                 cmd.error_string = "shallow update not allowed";
                 continue;
             }
+            cmd.roots = roots;
             for (roots) |root| try s.new_shallow.put(s.gpa, root, {});
         }
+    }
+
+    /// git's `update_shallow_ref`: `roots` taken into this repository's
+    /// boundary, before the ref whose history ends at them is written, so
+    /// that no reader follows it past what is here. A root the refs reach
+    /// by now, through a push beside this one or a hook, is no end: its
+    /// history is here, and a boundary there would hide it. Whether the
+    /// others could be written; the boundary is as it was when not.
+    fn takeRoots(s: *Server, arena: Allocator, roots: []const Oid) Self.Error!bool {
+        const repo = &s.remote.repo;
+        const boundary = &s.db().shallow;
+        var asked: std.ArrayList(Oid) = .empty;
+        for (roots) |root| if (!boundary.contains(root)) try asked.append(arena, root);
+        if (asked.items.len == 0) return true;
+        var added: std.ArrayList(Oid) = .empty;
+        for (asked.items, try s.reachedByRefs(arena, asked.items)) |root, is_reached| {
+            if (!is_reached) try added.append(arena, root);
+        }
+        if (added.items.len == 0) return true;
+        errdefer for (added.items) |root| {
+            _ = boundary.remove(root);
+        };
+        for (added.items) |root| try boundary.put(repo.allocator(), root, {});
+        repo.writeShallow(s.io) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {
+                for (added.items) |root| _ = boundary.remove(root);
+                return false;
+            },
+        };
+        return true;
+    }
+
+    /// For each of `commits`, by position, whether this repository's `HEAD`
+    /// or refs, as they are now, reach it. In `arena`.
+    fn reachedByRefs(s: *Server, arena: Allocator, commits: []const Oid) Self.Error![]const bool {
+        const reached = rev_walk.reachableSubset(s.gpa, s.io, s.db(), .{ .from = try s.ownTips(arena), .to = commits }, .{}) catch |err| switch (err) {
+            // A commit here names a parent that is none.
+            error.NotACommit, error.WalkTooLong => return error.UnexpectedObjectType,
+            else => |e| return e,
+        };
+        defer s.gpa.free(reached);
+        return arena.dupe(bool, reached);
+    }
+
+    /// What this repository's `HEAD` and refs name, hidden ones too, each
+    /// tag beside what it peels to, in `arena`: git's `--all`. One that
+    /// leads to nothing here is left out, as is a `HEAD` that cannot be
+    /// resolved.
+    fn ownTips(s: *Server, arena: Allocator) Self.Error![]const Oid {
+        const repo = &s.remote.repo;
+        var named: std.ArrayList(Oid) = .empty;
+        if (repo.refStore().head(s.gpa, s.io)) |found| {
+            if (found) |head| {
+                defer s.gpa.free(head.name);
+                try named.append(arena, head.oid);
+            }
+        } else |err| switch (err) {
+            error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName => {},
+            else => |e| return e,
+        }
+        var listing = try repo.refStore().list(s.gpa, s.io, "refs/");
+        defer listing.deinit();
+        for (listing.entries) |entry| switch (entry.target) {
+            .direct => |oid| try named.append(arena, oid),
+            // What it names is listed itself.
+            .symbolic => {},
+        };
+        var tips: std.ArrayList(Oid) = .empty;
+        for (named.items) |oid| {
+            const peeled = repo.peel(s.io, oid) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            try tips.append(arena, oid);
+            if (!peeled.eql(oid)) try tips.append(arena, peeled);
+        }
+        return tips.items;
     }
 
     // ------------------------------------------------------------------
@@ -935,21 +1047,12 @@ pub const Server = struct {
             }
         }
         if (s.asked.atomic) try s.executeAtomic(arena, commands, head_ref) else try s.executeEach(arena, commands, head_ref);
-
-        if (s.new_shallow.count() != 0) {
-            var it = s.new_shallow.keyIterator();
-            while (it.next()) |root| try s.db().shallow.put(s.remote.repo.allocator(), root.*, {});
-            s.remote.repo.writeShallow(s.io) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                else => {},
-            };
-            s.new_shallow.clearRetainingCapacity();
-        }
     }
 
     /// Every new tip connected, as git's `check_connected` checks the
-    /// whole push and, when that fails, each command alone.
+    /// whole push and, when that fails, each command alone. The history of
+    /// each ends at this repository's boundary and at the commits the push
+    /// adds to it.
     fn checkConnected(s: *Server, commands: []Command, q: *Quarantine, received: *Received) Self.Error!void {
         var tips: std.ArrayList(Oid) = .empty;
         defer tips.deinit(s.gpa);
@@ -957,23 +1060,57 @@ pub const Server = struct {
             if (cmd.standing() and !cmd.new.isZero()) try tips.append(s.gpa, cmd.new);
         }
         if (tips.items.len == 0) return;
-        const whole = if (received.index) |*index|
-            object_walk.checkReceived(s.gpa, s.io, &q.db, tips.items, .{ .fresh = index, .links = &received.links })
-        else
-            object_walk.checkConnected(s.gpa, s.io, &q.db, tips.items, .{});
-        whole catch |err| switch (err) {
+        var roots = s.new_shallow.keyIterator();
+        while (roots.next()) |root| try q.db.shallow.put(q.gpa, root.*, {});
+        const index = if (received.index) |*came| came else return s.checkHeld(commands, &q.db, tips.items);
+        object_walk.checkReceived(s.gpa, s.io, &q.db, tips.items, .{ .fresh = index, .links = &received.links }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => for (commands) |*cmd| {
                 if (!cmd.standing() or cmd.new.isZero()) continue;
-                const fresh: ?*const pack.Index = if (received.index) |*index| index else null;
-                object_walk.checkConnected(s.gpa, s.io, &q.db, &.{cmd.new}, .{ .fresh = fresh }) catch |e| switch (e) {
+                object_walk.checkConnected(s.gpa, s.io, &q.db, &.{cmd.new}, .{ .fresh = index }) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Canceled => return error.Canceled,
                     else => cmd.error_string = "missing necessary objects",
                 };
             },
         };
+    }
+
+    /// `checkConnected` for a push whose pack brought nothing, as git's
+    /// `rev-list --objects --not --all` checks one: what this repository's
+    /// refs reach, and those of the repositories it borrows from, is whole,
+    /// and only what `tips` reach past it is walked.
+    fn checkHeld(s: *Server, commands: []Command, held: *odb_mod.Odb, tips: []const Oid) Self.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const own = try s.ownTips(arena);
+        var named: Oid.Set = .empty;
+        for (own) |oid| try named.put(arena, oid, {});
+        var beyond: std.ArrayList(Oid) = .empty;
+        for (tips) |tip| if (!named.contains(tip)) try beyond.append(arena, tip);
+        if (beyond.items.len == 0) return;
+        var lent = try s.alternateTips();
+        defer lent.deinit(s.gpa);
+        const known = try std.mem.concat(arena, Oid, &.{ own, lent.items });
+        s.checkBeyond(held, beyond.items, known) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => for (commands) |*cmd| {
+                if (!cmd.standing() or cmd.new.isZero() or named.contains(cmd.new)) continue;
+                s.checkBeyond(held, &.{cmd.new}, known) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Canceled => return error.Canceled,
+                    else => cmd.error_string = "missing necessary objects",
+                };
+            },
+        };
+    }
+
+    /// Everything `tips` reach and `known` do not is in `held`.
+    fn checkBeyond(s: *Server, held: *odb_mod.Odb, tips: []const Oid, known: []const Oid) Self.Error!void {
+        if (!try connected.whole(s.gpa, s.io, held, tips, known)) return error.MissingObject;
     }
 
     /// git's `execute_commands_non_atomic`: the deletions in one
@@ -1126,6 +1263,7 @@ pub const Server = struct {
             }
             tx.delete(name, expected) catch |err| return stageError(err);
         } else {
+            if (!try s.takeRoots(arena, cmd.roots)) return "shallow error";
             const expected: refs_mod.Expected = if (cmd.old.isZero()) .must_not_exist else .{ .matches = cmd.old };
             tx.update(name, .{ .direct = cmd.new }, expected) catch |err| return stageError(err);
         }
@@ -1583,6 +1721,18 @@ pub const Server = struct {
             break :blk &opened.?;
         } else &s.remote.repo;
 
+        // What is there is compared and what comes is written through the
+        // filters of the repository checked out here.
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var filters = submodule.loadFilters(arena, s.gpa, s.io, repo, s.options.filters) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => return "Up-to-date check failed",
+        };
+        defer filters.deinit(s.io);
+
         // `update-index -q --refresh`: the index's lock, and no conflict.
         var locked = repo.lockIndex(s.io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1608,10 +1758,13 @@ pub const Server = struct {
             var attrs = try repo.loadAttrs(s.io);
             defer attrs.deinit();
             rules.attrs = &attrs;
+            rules.filters = &filters.drivers;
+            rules.required_filters = try repo.requiredFilters(arena);
             break :deploy checkout.status(s.gpa, s.io, wt_dir, .{ .index = index, .db = repo.objectDatabase() }, .{
                 .rules = rules,
                 .head_tree = head_tree,
                 .untracked = .no,
+                .programs = s.options.programs,
             });
         };
         var status = changes catch |err| switch (err) {
@@ -1635,7 +1788,10 @@ pub const Server = struct {
         // untracked file in its way refusing it.
         const moved = move: {
             const new_tree = repo.commitTree(s.io, new) catch |err| break :move err;
-            var outcome = three_way.fastForward(s.gpa, s.io, repo, .{ .index = index, .old = head_tree, .new = new_tree }, .{}) catch |err| break :move err;
+            var outcome = three_way.fastForward(s.gpa, s.io, repo, .{ .index = index, .old = head_tree, .new = new_tree }, .{
+                .filters = &filters.drivers,
+                .programs = s.options.programs,
+            }) catch |err| break :move err;
             outcome.deinit();
             locked.commit(s.io) catch |err| break :move err;
         };
@@ -1910,33 +2066,57 @@ pub const Server = struct {
     }
 };
 
-/// The boundary commits `tip`'s history reaches among `client`, walking
-/// only the commits the pushed pack holds.
-fn shallowRoots(arena: Allocator, io: Io, index: *const pack.Index, repo: *repo_mod.Repository, tip: Oid, client: *const Oid.Set) Self.Error![]const Oid {
+/// Which commits `shallowRoots` walks through.
+const RootWalk = struct {
+    /// The pushed pack's index: the commits that came.
+    fresh: ?*const pack.Index,
+    /// The commits that were here before too, for an end among them.
+    into_held: bool,
+};
+
+/// The commits of `ends` that the history of `tip` comes to, read from `db`
+/// and in `arena`.
+fn shallowRoots(arena: Allocator, io: Io, db: *odb_mod.Odb, tip: Oid, ends: *const Oid.Set, through: RootWalk) Self.Error![]const Oid {
     var out: std.ArrayList(Oid) = .empty;
     var seen: Oid.Set = .empty;
     var stack: std.ArrayList(Oid) = .empty;
     try stack.append(arena, tip);
     while (stack.pop()) |oid| {
+        try io.checkCancel();
         if ((try seen.getOrPut(arena, oid)).found_existing) continue;
-        if (client.contains(oid)) {
+        if (ends.contains(oid)) {
             try out.append(arena, oid);
             continue;
         }
-        if ((index.find(oid) catch null) == null) continue;
-        const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
+        const came = if (through.fresh) |index| (index.find(oid) catch null) != null else false;
+        if (!came and !through.into_held) continue;
+        const found = db.read(io, oid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => continue,
         };
-        defer repo.objectDatabase().allocator().free(found.bytes);
-        if (found.type != .commit) continue;
-        var commit = object.Commit.parse(arena, repo.objectFormat(), found.bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // A commit that does not parse names no parents to walk to.
-            else => continue,
-        };
-        defer commit.deinit();
-        for (commit.parents) |p| try stack.append(arena, p);
+        defer db.allocator().free(found.bytes);
+        switch (found.type) {
+            .commit => {
+                var commit = object.Commit.parse(arena, db.objectFormat(), found.bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // A commit that does not parse names no parents to walk to.
+                    else => continue,
+                };
+                defer commit.deinit();
+                try stack.appendSlice(arena, rev_walk.parentsOf(db, oid, commit.parents));
+            },
+            .tag => {
+                var tag = object.Tag.parse(arena, db.objectFormat(), found.bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Nor does a tag that does not parse name its target.
+                    else => continue,
+                };
+                defer tag.deinit();
+                try stack.append(arena, tag.target);
+            },
+            .tree, .blob => {},
+        }
     }
     return out.items;
 }
@@ -2335,6 +2515,61 @@ test "a cancel that lands in looking for a remote's hooks is returned, not taken
     };
     var look: Look = .{ .git = &git };
     try testing_io.everyCancel(gpa, io, &look);
+}
+
+test "a push over a pipe is answered once its pack is in, the client's end still open" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const sent = try testremote.gitInput(gpa, io, git.dir, &.{ "pack-objects", "--revs", "--stdout", "-q" }, "HEAD\n");
+    defer gpa.free(sent);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var created = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = true });
+    created.deinit(io);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    {
+        var remote = try local.Remote.open(gpa, io, path, .{});
+        defer remote.deinit(io);
+        var server: Server = try .init(gpa, io, &remote, .v0, .{ .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 } });
+        defer server.deinit();
+        // What the client sent, and then nothing: a read of more would wait
+        // for a client that waits for the report, and here it fails.
+        const Then = struct {
+            rest: []const u8,
+            interface: Io.Reader,
+            fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+                const t: *@This() = @alignCast(@fieldParentPtr("interface", r)); // installed only on this reader
+                if (t.rest.len == 0) return error.ReadFailed;
+                const n = try w.write(t.rest[0..limit.minInt(t.rest.len)]);
+                t.rest = t.rest[n..];
+                return n;
+            }
+        };
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{f} {s} refs/heads/main\x00report-status\n", .{ Oid.zero(.sha1), head });
+        try pkt_line.flush(&request.writer);
+        try request.writer.writeAll(sent);
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var in: Then = .{ .rest = request.written(), .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try server.serve(&out.writer, &in.interface);
+        try std.testing.expect(std.mem.find(u8, out.written(), "unpack ok\n") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "ok refs/heads/main\n") != null);
+    }
+    var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
+    defer repo.deinit(io);
+    try std.testing.expect(try repo.objectDatabase().exists(io, try Oid.parse(.sha1, head)));
 }
 
 test "a read that fails where the pack's header is is returned for its reader's owner, not refused as a short pack" {

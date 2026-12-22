@@ -357,3 +357,39 @@ test "cached custom adapter refuses pipe failure and cancellation through the tr
         try testing.expect(faults.count(case.call) > 0);
     }
 }
+
+test "an agent's memory does not grow with the progress lines it is sent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+    const content = "moved a byte at a time\n";
+    const oid = testlfs.sha256Hex(content);
+    var name_buf: [96]u8 = undefined;
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buf, "objects with space/{s}", .{&oid}), .data = content });
+    try fx.tmp.dir.createDirPath(io, "logs");
+    const objects = try fx.path("objects with space");
+    defer gpa.free(objects);
+    const logs = try fx.path("logs");
+    defer gpa.free(logs);
+    const Heard = struct {
+        total: *u64,
+        pub fn bytes(h: @This(), n: u64) void {
+            h.total.* += n;
+        }
+    };
+    const pieces = 20_000;
+    const args = try gpa.print("'{s}' '{s}' --pieces={d}", .{ objects, logs, pieces });
+    defer gpa.free(args);
+    const agent = try custom_mod.Agent.open(gpa, io, .{ .environ = &fx.env }, .{
+        .adapter = .{ .name = "agent", .path = suite.path(.lfs_agent), .args = args },
+        .init = .{ .operation = .download, .remote = "origin", .concurrent = false, .concurrent_transfers = 1 },
+    });
+    defer agent.deinit(io);
+    var total: u64 = 0;
+    const ended = try agent.transfer(io, .{ .operation = .download, .oid = &oid, .size = content.len }, Heard{ .total = &total });
+    try expect.equal(@as(u64, pieces), total);
+    try testing.expect(ended.done != null);
+    // The lines came to more than 2 MiB.
+    try testing.expect(agent.answer.queryCapacity() + agent.arena_state.queryCapacity() < 64 * 1024);
+}

@@ -7,6 +7,8 @@ const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const remove_mod = @import("remove.zig");
+const fs = @import("../fs/fs.zig");
+const builtin = @import("builtin");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
@@ -101,7 +103,7 @@ fn compare(theirs: *testgit.Repo, ours: *testgit.Repo, n: usize, case: Case) !vo
     defer native.deinit(io);
     const refused = blk: {
         var outcome = remove_mod.remove(gpa, io, &native, case.options) catch |err| switch (err) {
-            error.PathspecUnmatched, error.NotRecursive, error.GitmodulesNotStaged => break :blk true,
+            error.PathspecUnmatched, error.NotRecursive, error.GitmodulesNotStaged, error.SymlinkInPath => break :blk true,
             else => |e| return e,
         };
         defer outcome.deinit();
@@ -153,9 +155,93 @@ test "rm removes, keeps and refuses what git's does" {
     }
 }
 
+/// `fixture`, with `dir` moved to `elsewhere` and a symbolic link to it in
+/// its place, and `dir/a.txt` holding `text` behind the link.
+fn behindLink(text: []const u8) !testgit.Repo {
+    var repo = try fixture();
+    errdefer repo.deinit();
+    try repo.dir.rename("dir", repo.dir, "elsewhere", io);
+    try repo.dir.symLink(io, "elsewhere", "dir", .{ .is_directory = true });
+    try repo.writeFile(io, "elsewhere/a.txt", text);
+    return repo;
+}
+
+test "rm refuses a changed file behind a symbolic link as git's does, and leaves what is behind one where it is" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const cases = [_]Case{
+        .{ .args = &.{"dir/a.txt"}, .options = .{ .pathspecs = &.{"dir/a.txt"} } },
+        .{ .args = &.{ "-r", "dir" }, .options = .{ .pathspecs = &.{"dir"}, .recursive = true } },
+        .{ .args = &.{ "clean.txt", "dir/a.txt" }, .options = .{ .pathspecs = &.{ "clean.txt", "dir/a.txt" } } },
+        .{ .args = &.{ "--cached", "dir/a.txt" }, .options = .{ .pathspecs = &.{"dir/a.txt"}, .cached = true } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try behindLink("changed\n");
+        defer theirs.deinit();
+        var ours = try behindLink("changed\n");
+        defer ours.deinit();
+        try compare(&theirs, &ours, n, case);
+    }
+
+    // What goes without a refusal goes from the index alone.
+    for ([_]struct { text: []const u8, force: bool }{ .{ .text = "first\n", .force = false }, .{ .text = "changed\n", .force = true } }) |c| {
+        var ours = try behindLink(c.text);
+        defer ours.deinit();
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"dir"}, .recursive = true, .force = c.force });
+        defer outcome.deinit();
+        try std.testing.expect(!outcome.refused());
+        try expect.equal(@as(usize, 2), outcome.removed.len);
+        const left = try ours.dir.readFileAlloc(io, "elsewhere/a.txt", gpa, .unlimited);
+        defer gpa.free(left);
+        try std.testing.expectEqualStrings(c.text, left);
+        try ours.dir.access(io, "elsewhere/sub/b.txt", .{});
+        const listed = try ours.run(io, &.{ "ls-files", "dir" });
+        defer gpa.free(listed);
+        try std.testing.expectEqualStrings("", listed);
+    }
+}
+
+test "rm asks the file the disk gives for a path, whatever its case there, as git's does" {
+    for ([_]Case{
+        .{ .args = &.{"local.txt"}, .options = .{ .pathspecs = &.{"local.txt"} } },
+        .{ .args = &.{"clean.txt"}, .options = .{ .pathspecs = &.{"clean.txt"} } },
+    }, 0..) |case, n| {
+        var theirs = try fixture();
+        defer theirs.deinit();
+        var ours = try fixture();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try repo.dir.rename("local.txt", repo.dir, "LOCAL.txt", io);
+            try repo.dir.rename("clean.txt", repo.dir, "CLEAN.txt", io);
+        }
+        try compare(&theirs, &ours, n, case);
+    }
+}
+
+/// A file with CRLF endings under `eol=crlf`, clean but for its time.
+fn touchedCrlf() !testgit.Repo {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    errdefer repo.deinit();
+    try repo.writeFile(io, ".gitattributes", "*.txt text eol=crlf\n");
+    try repo.writeFile(io, "a.txt", "one\r\ntwo\r\n");
+    try repo.exec(io, &.{ "add", "." });
+    try repo.exec(io, &.{ "commit", "-qm", "one" });
+    try fs.setTimestamps(io, repo.dir, "a.txt", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+    return repo;
+}
+
+test "rm compares a file through the attributes its path has, as git's does" {
+    var theirs = try touchedCrlf();
+    defer theirs.deinit();
+    var ours = try touchedCrlf();
+    defer ours.deinit();
+    try compare(&theirs, &ours, 0, .{ .args = &.{"a.txt"}, .options = .{ .pathspecs = &.{"a.txt"} } });
+}
+
 /// Two submodules checked out in place, their `.git` still directories,
 /// and one file in the superproject.
-pub const Change = enum { none, untracked, modified, gitmodules };
+pub const Change = enum { none, untracked, modified, gitmodules, ignored_untracked, unpopulated, unpopulated_file };
 
 pub fn submodules(change: Change) !testgit.Repo {
     var repo = try testgit.Repo.init(gpa, io, &.{});
@@ -179,6 +265,16 @@ pub fn submodules(change: Change) !testgit.Repo {
         .none => {},
         .untracked => try repo.writeFile(io, "sub/new", "untracked\n"),
         .modified => try repo.writeFile(io, "sub/s", "changed\n"),
+        // Left out of a status by the setting, not of what `rm` asks.
+        .ignored_untracked => {
+            try repo.setConfig(io, "submodule.sub.ignore", "all");
+            try repo.writeFile(io, "sub/new", "untracked\n");
+        },
+        // An empty directory with no repository, and one with a file in it.
+        .unpopulated, .unpopulated_file => {
+            try repo.exec(io, &.{ "submodule", "deinit", "-q", "-f", "sub" });
+            if (change == .unpopulated_file) try repo.writeFile(io, "sub/notes", "mine\n");
+        },
         .gitmodules => try repo.writeFile(io, ".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n"),
     }
     return repo;
@@ -193,6 +289,10 @@ test "rm takes a submodule's working tree and .gitmodules section as git's does"
         .{ .change = .untracked, .case = .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true } } },
         .{ .change = .modified, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
         .{ .change = .modified, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true } } },
+        .{ .change = .ignored_untracked, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
+        .{ .change = .unpopulated, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
+        .{ .change = .unpopulated_file, .case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } } },
+        .{ .change = .unpopulated_file, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true } } },
         .{ .change = .gitmodules, .case = .{ .args = &.{"other"}, .options = .{ .pathspecs = &.{"other"} } } },
     };
     for (cases, 0..) |c, n| {
@@ -202,6 +302,156 @@ test "rm takes a submodule's working tree and .gitmodules section as git's does"
         defer ours.deinit();
         try compare(&theirs, &ours, n, c.case);
     }
+}
+
+/// Where a setting that leaves a submodule's changes out of a status is.
+const IgnoredBy = enum { modules, config, diff };
+
+test "rm looks for a submodule's changes whatever an ignore setting says, as git's does" {
+    for ([_][]const u8{ "all", "dirty", "untracked" }) |ignore| for ([_]Change{ .untracked, .modified }) |change| for ([_]IgnoredBy{ .modules, .config, .diff }, 0..) |where, n| {
+        var theirs = try submodules(.none);
+        defer theirs.deinit();
+        var ours = try submodules(.none);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            switch (where) {
+                .modules => {
+                    try repo.exec(io, &.{ "config", "-f", ".gitmodules", "submodule.sub.ignore", ignore });
+                    try repo.exec(io, &.{ "commit", "-qm", "ignore", ".gitmodules" });
+                },
+                .config => try repo.setConfig(io, "submodule.sub.ignore", ignore),
+                .diff => try repo.setConfig(io, "diff.ignoreSubmodules", ignore),
+            }
+            try repo.writeFile(io, if (change == .untracked) "sub/new" else "sub/s", "mine\n");
+        }
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+        try ours.dir.access(io, if (change == .untracked) "sub/new" else "sub/s", .{});
+    };
+}
+
+/// `submodules(.none)` with a submodule `deep` in `sub`, which `sub`'s
+/// `.gitmodules` says to ignore, both `.git` directories in place.
+fn nestedSubmodule() !testgit.Repo {
+    var repo = try submodules(.none);
+    errdefer repo.deinit();
+    try repo.exec(io, &.{ "init", "-q", "-b", "main", "sub/deep" });
+    try repo.writeFile(io, "sub/deep/d", "d\n");
+    try repo.exec(io, &.{ "-C", "sub/deep", "add", "-A" });
+    try repo.exec(io, &.{ "-C", "sub/deep", "commit", "-q", "-m", "d" });
+    try repo.exec(io, &.{ "-C", "sub", "submodule", "add", "-q", "./deep", "deep" });
+    try repo.exec(io, &.{ "-C", "sub", "config", "-f", ".gitmodules", "submodule.deep.ignore", "all" });
+    try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "-a", "-m", "deep" });
+    try repo.exec(io, &.{ "commit", "-q", "-a", "-m", "deep" });
+    return repo;
+}
+
+test "rm refuses a change in a submodule's own submodule, and keeps that one's repository, as git's does" {
+    const case: Case = .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } };
+    for ([_]bool{ true, false }, 0..) |changed, n| {
+        var theirs = try nestedSubmodule();
+        defer theirs.deinit();
+        var ours = try nestedSubmodule();
+        defer ours.deinit();
+        if (changed) for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.writeFile(io, "sub/deep/d", "mine\n");
+        try compare(&theirs, &ours, n, case);
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.dir.access(io, ".git/modules/sub/modules/deep/HEAD", .{});
+    }
+}
+
+test "rm leaves a submodule's directory that holds files and no repository, as git's does" {
+    for ([_]?[]const u8{ "sub/mine", "sub/dir/mine", null }, 0..) |mine, n| {
+        var theirs = try submodules(.none);
+        defer theirs.deinit();
+        var ours = try submodules(.none);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try repo.exec(io, &.{ "submodule", "--quiet", "deinit", "-f", "sub" });
+            if (mine) |path| try repo.writeFile(io, path, "mine\n");
+        }
+        try compare(&theirs, &ours, n, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
+    }
+}
+
+/// `submodules(.none)` stopped in a merge that conflicts on `sub`.
+fn conflictedSubmodule() !testgit.Repo {
+    var repo = try submodules(.none);
+    errdefer repo.deinit();
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "other-side" });
+    try repo.writeFile(io, "sub/theirs", "theirs\n");
+    try repo.exec(io, &.{ "-C", "sub", "checkout", "-q", "-b", "theirs" });
+    try repo.exec(io, &.{ "-C", "sub", "add", "-A" });
+    try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "-m", "theirs" });
+    try repo.exec(io, &.{ "commit", "-q", "-a", "-m", "theirs" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.exec(io, &.{ "-C", "sub", "checkout", "-q", "main" });
+    try repo.writeFile(io, "sub/ours", "ours\n");
+    try repo.exec(io, &.{ "-C", "sub", "add", "-A" });
+    try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "-m", "ours" });
+    try repo.exec(io, &.{ "commit", "-q", "-a", "-m", "ours" });
+    var merged = try repo.capture(io, &.{ "merge", "-q", "other-side" });
+    defer merged.deinit(gpa);
+    try std.testing.expect(merged.code != 0);
+    return repo;
+}
+
+test "rm refuses a conflicted submodule with changes, and takes one without, as git's does" {
+    for ([_]bool{ true, false }) |changed| {
+        var theirs = try conflictedSubmodule();
+        defer theirs.deinit();
+        var ours = try conflictedSubmodule();
+        defer ours.deinit();
+        if (changed) for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.writeFile(io, "sub/s", "mine\n");
+        theirs.report_failures = false;
+        var ran = try theirs.capture(io, &.{ "rm", "-q", "sub" });
+        defer ran.deinit(gpa);
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var outcome = try remove_mod.remove(gpa, io, &native, .{ .pathspecs = &.{"sub"} });
+        defer outcome.deinit();
+        try expect.equal(changed, ran.code != 0);
+        try expect.equal(changed, outcome.refused());
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            const there = if (repo.dir.access(io, "sub/s", .{})) |_| true else |_| false;
+            try expect.equal(changed, there);
+        }
+        const expected = try theirs.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(expected);
+        const actual = try ours.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "rm refuses a submodule behind a symbolic link, as git's does" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var theirs = try submodules(.none);
+    defer theirs.deinit();
+    var ours = try submodules(.none);
+    defer ours.deinit();
+    for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+        try repo.dir.rename("sub", repo.dir, "elsewhere", io);
+        try repo.dir.symLink(io, "elsewhere", "sub", .{ .is_directory = true });
+    }
+    try compare(&theirs, &ours, 0, .{ .args = &.{ "-f", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .force = true } });
+    try ours.dir.access(io, "elsewhere/s", .{});
+}
+
+test "rm stages .gitmodules under the attributes it has, as git's does" {
+    var theirs = try submodules(.none);
+    defer theirs.deinit();
+    var ours = try submodules(.none);
+    defer ours.deinit();
+    for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+        try repo.writeFile(io, ".gitattributes", ".gitmodules text eol=crlf\n");
+        try repo.exec(io, &.{ "add", ".gitattributes" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", "attributes" });
+        const text = try repo.dir.readFileAlloc(io, ".gitmodules", gpa, .unlimited);
+        defer gpa.free(text);
+        const crlf = try std.mem.replaceOwned(u8, gpa, text, "\n", "\r\n");
+        defer gpa.free(crlf);
+        try repo.writeFile(io, ".gitmodules", crlf);
+    }
+    try compare(&theirs, &ours, 0, .{ .args = &.{"sub"}, .options = .{ .pathspecs = &.{"sub"} } });
 }
 
 /// A cone-mode sparse checkout of `keep`: `out` is outside it.

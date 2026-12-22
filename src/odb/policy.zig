@@ -75,7 +75,7 @@ pub const Options = struct {
     /// written: the objects, the packs and their directories.
     shared: fs.Shared = .umask,
     /// `core.lockfilePid`: each lock this database takes -- its
-    /// multi-pack index, its commit graph -- names its holder in a
+    /// multi-pack index, its commit graph, its alternates -- names its holder in a
     /// `~pid.lock` beside it.
     pid_file: bool = false,
     /// `core.createObject`: how a new loose object takes its name -- a

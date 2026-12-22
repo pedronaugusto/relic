@@ -54,6 +54,7 @@ const lfs = @import("lfs.zig");
 const lfsapi = @import("api.zig");
 const transfer = @import("transfer.zig");
 const locks = @import("locks.zig");
+const go_text = @import("go_text.zig");
 const lock_store = @import("server/lock_store.zig");
 const server_store = @import("server/store.zig");
 const strand = @import("strand");
@@ -239,6 +240,74 @@ fn lfsPath(path: []const u8) ?usize {
     return null;
 }
 
+/// The object a batch request names, or `null` when it names none.
+fn pointerOf(o: transfer.RequestObject) ?lfs.Pointer {
+    if (!isOid(o.oid) or o.size < 0) return null;
+    return .{ .oid = o.oid[0..64].*, .size = @intCast(o.size) }; // not negative, checked just above
+}
+
+/// Which of a batch's objects the store holds. Each is a question to the
+/// store, which may be a round trip away, so a few are asked at a time: the
+/// store is asked from several tasks, as it is by requests answered at once.
+const Holdings = struct {
+    /// The most questions out at a time, for one request.
+    const at_once = 8;
+    const Asked = aegis.units.Count(enum { object }, usize);
+
+    call: *const Call,
+    objects: []const transfer.RequestObject,
+    /// Whether the store holds each, at its size.
+    held: []bool,
+    /// How many of `objects` the tasks have claimed: each takes the next.
+    next: aegis.Atomic(Asked) = .init(.fromRaw(0)),
+    /// The first error, after which nothing more is asked.
+    failed: aegis.BlockingGuarded(?Store.Error) = .init(null),
+
+    /// Fill `held`, on the request's task and those there is room for.
+    fn ask(h: *Holdings) ErrorNamespace.Error!void {
+        const io = h.call.io;
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (1..@max(1, @min(at_once, h.objects.len))) |_| {
+            group.concurrent(io, work, .{h}) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => break,
+            };
+        }
+        try h.work();
+        try group.await(io);
+        if (h.failure()) |err| return err;
+    }
+
+    fn work(h: *Holdings) Io.Cancelable!void {
+        const c = h.call;
+        while (h.failure() == null) {
+            const i = h.next.fetchAddWrapping(.fromRaw(1), .monotonic).raw();
+            if (i >= h.objects.len) return;
+            const pointer = pointerOf(h.objects[i]) orelse {
+                h.held[i] = false;
+                continue;
+            };
+            const size = c.store().size(c.io, c.repository, &pointer.oid) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                return h.fail(err);
+            };
+            h.held[i] = size == pointer.size;
+        }
+    }
+
+    fn fail(h: *Holdings, err: Store.Error) void {
+        var guard = h.failed.acquireUncancelable(h.call.io);
+        defer guard.deinit(h.call.io);
+        if (guard.value().* == null) guard.value().* = err;
+    }
+
+    fn failure(h: *Holdings) ?Store.Error {
+        var guard = h.failed.acquireUncancelable(h.call.io);
+        defer guard.deinit(h.call.io);
+        return guard.value().*;
+    }
+};
+
 /// One request, being answered.
 const Call = struct {
     b: *Backend,
@@ -306,14 +375,15 @@ const Call = struct {
 
         const authorization = c.request.headers.get("authorization");
         const objects = try c.arena.alloc(transfer.BatchObject, asked.objects.len);
-        for (asked.objects, objects) |o, *answer| {
+        const in_store = try c.arena.alloc(bool, asked.objects.len);
+        var holdings: Holdings = .{ .call = c, .objects = asked.objects, .held = in_store };
+        try holdings.ask();
+        for (asked.objects, in_store, objects) |o, held, *answer| {
             answer.* = .{ .oid = o.oid, .size = o.size };
-            if (!isOid(o.oid) or o.size < 0) {
+            const pointer = pointerOf(o) orelse {
                 answer.@"error" = .{ .code = 422, .message = "Invalid object" };
                 continue;
-            }
-            const pointer: lfs.Pointer = .{ .oid = o.oid[0..64].*, .size = @intCast(o.size) };
-            const held = (try c.store().size(c.io, c.repository, &pointer.oid)) == pointer.size;
+            };
             switch (operation) {
                 .download => {
                     if (!held) {
@@ -457,12 +527,12 @@ const Call = struct {
         const all = try lock_store.read(c.arena, c.io, c.remote.repo.gitDirectory());
         var matching: std.ArrayList(locks.Lock) = .empty;
         for (all) |l| {
-            if (path) |p| if (!std.mem.eql(u8, l.path, p)) continue;
+            if (path) |p| if (!go_text.same(l.path, p)) continue;
             if (id) |i| if (!std.mem.eql(u8, l.id, i)) continue;
             try matching.append(c.arena, l);
         }
         const limit = try c.pageLimit(try queryValue(c.arena, query, "limit"));
-        const page = lock_store.paged(matching.items, try queryValue(c.arena, query, "cursor"), limit);
+        const page = try lock_store.paged(c.arena, matching.items, try queryValue(c.arena, query, "cursor"), limit);
         var out: Io.Writer.Allocating = .init(c.arena);
         try c.written(locks.writeListPage(&out.writer, page.locks, page.next));
         return json(c.io, c.response, .ok, out.written());
@@ -476,11 +546,11 @@ const Call = struct {
         };
         const all = try lock_store.read(c.arena, c.io, c.remote.repo.gitDirectory());
         const limit: usize = if (asked.limit > 0) @intCast(asked.limit) else c.b.options.lock_page;
-        const page = lock_store.paged(all, if (asked.cursor.len != 0) asked.cursor else null, limit);
+        const page = try lock_store.paged(c.arena, all, if (asked.cursor.len != 0) asked.cursor else null, limit);
         var ours: std.ArrayList(locks.Lock) = .empty;
         var theirs: std.ArrayList(locks.Lock) = .empty;
         for (page.locks) |l| {
-            const mine = if (c.user) |me| if (l.owner) |o| std.mem.eql(u8, o, me) else false else false;
+            const mine = if (c.user) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
             try (if (mine) &ours else &theirs).append(c.arena, l);
         }
         var out: Io.Writer.Allocating = .init(c.arena);
@@ -500,7 +570,7 @@ const Call = struct {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return message(c.io, c.response, .not_found, "Lock not found");
         const held = table.list[at];
-        const mine = if (c.user) |me| if (held.owner) |o| std.mem.eql(u8, o, me) else false else false;
+        const mine = if (c.user) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
         if (!mine) {
             if (!asked.force) return c.lockAnswer(.forbidden, held, "lock is owned by someone else");
             if (!try c.allowed(.force_unlock)) return;
@@ -602,11 +672,33 @@ test "the API is found under a repository's info/lfs" {
 }
 
 test "a page starts at its cursor and names the next" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const list = [_]locks.Lock{ .{ .id = "a", .path = "1" }, .{ .id = "b", .path = "2" }, .{ .id = "c", .path = "3" } };
-    const first = lock_store.paged(&list, null, 2);
+    const first = try lock_store.paged(arena, &list, null, 2);
     try std.testing.expectEqual(@as(usize, 2), first.locks.len);
     try std.testing.expectEqualStrings("c", first.next.?);
-    const second = lock_store.paged(&list, first.next, 2);
+    const second = try lock_store.paged(arena, &list, first.next, 2);
     try std.testing.expectEqualStrings("c", second.locks[0].id);
     try std.testing.expectEqual(@as(?[]const u8, null), second.next);
+}
+
+test "a listing goes on past locks given back between its pages, and taken ones do not end it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // In the order they were taken, which is not their ids'.
+    const taken = [_]locks.Lock{ .{ .id = "c", .path = "1" }, .{ .id = "a", .path = "2" }, .{ .id = "d", .path = "3" }, .{ .id = "b", .path = "4" } };
+    const first = try lock_store.paged(arena, &taken, null, 1);
+    try std.testing.expectEqualStrings("a", first.locks[0].id);
+    try std.testing.expectEqualStrings("b", first.next.?);
+    // The lock the cursor names and the one given already are gone, and
+    // another was taken.
+    const now = [_]locks.Lock{ taken[0], taken[2], .{ .id = "aa", .path = "5" } };
+    const second = try lock_store.paged(arena, &now, first.next, 1);
+    try std.testing.expectEqualStrings("c", second.locks[0].id);
+    const third = try lock_store.paged(arena, &now, second.next, 1);
+    try std.testing.expectEqualStrings("d", third.locks[0].id);
+    try std.testing.expectEqual(@as(?[]const u8, null), third.next);
 }

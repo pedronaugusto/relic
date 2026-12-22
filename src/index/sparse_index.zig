@@ -142,7 +142,7 @@ fn clearSkipPass(io: Io, wt: Io.Dir, index: *Index, cleared: *u32) fs.StatError!
             entry.path.len > missing.len and entry.path[missing.len] == '/') continue;
         const sparse_dir = entry.isSparseDirectory();
         const path = if (sparse_dir) entry.path[0 .. entry.path.len - 1] else entry.path;
-        if (try fs.statAt(io, wt, path)) |_| {
+        if (try onDisk(io, wt, path)) {
             if (sparse_dir) return true;
             entry.skip_worktree = false;
             cleared.* += 1;
@@ -151,13 +151,23 @@ fn clearSkipPass(io: Io, wt: Io.Dir, index: *Index, cleared: *u32) fs.StatError!
         missing = path;
         var end: usize = 0;
         while (std.mem.findScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
-            if (try fs.statAt(io, wt, path[0..slash]) == null) {
+            if (!try onDisk(io, wt, path[0..slash])) {
                 missing = path[0..slash];
                 break;
             }
         }
     }
     return false;
+}
+
+/// Whether `path` is in the working tree. One that cannot be looked at, in a
+/// directory that lets nobody in, is not, as git's `path_found` has it.
+fn onDisk(io: Io, wt: Io.Dir, path: []const u8) Io.Cancelable!bool {
+    const found = fs.statAt(io, wt, path) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    };
+    return found != null;
 }
 
 /// Expand the sparse directories named in `only`, or every one the cone
@@ -343,8 +353,11 @@ fn collapseNode(
         // A file of this directory. A sparse directory below it has a
         // slash and is taken with the node it names; one that is this
         // directory itself, which only a cone that has since widened can
-        // leave, has none and is kept as it is.
-        if (slash == rest.len) {
+        // leave, has none and is kept as it is. So is everything under a
+        // directory whose tree does not describe it, one with an intent to
+        // add below it, as git's `convert_to_sparse_rec` keeps it.
+        const child = if (slash == rest.len) null else node.child(rest[0..slash]);
+        if (child == null or !child.?.isValid()) {
             var copy = entry;
             copy.path = try gpa.dupe(u8, entry.path);
             out.append(gpa, copy) catch |err| {
@@ -354,25 +367,16 @@ fn collapseNode(
             left = left[1..];
             continue;
         }
-        const name = rest[0..slash];
-        const child = findChild(node, name) orelse return false;
-        const span = std.math.cast(usize, child.entry_count) orelse return false;
+        const span = std.math.cast(usize, child.?.entry_count) orelse return false;
         if (span == 0 or span > left.len) return false;
-        try prefix.appendSlice(gpa, name);
+        try prefix.appendSlice(gpa, rest[0..slash]);
         try prefix.append(gpa, '/');
-        const ok = try collapseNode(gpa, cone, child, left[0..span], prefix, out);
+        const ok = try collapseNode(gpa, cone, child.?, left[0..span], prefix, out);
         prefix.shrinkRetainingCapacity(base_len);
         if (!ok) return false;
         left = left[span..];
     }
     return true;
-}
-
-fn findChild(node: *const index_mod.CacheTreeNode, name: []const u8) ?*const index_mod.CacheTreeNode {
-    for (node.children.items) |*c| {
-        if (std.mem.eql(u8, c.name, name)) return c;
-    }
-    return null;
 }
 
 /// Throw the cache tree away and compute it again over the entries, which

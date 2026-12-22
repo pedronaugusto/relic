@@ -1,8 +1,14 @@
-//! checkout/worktrees.zig under faults: a cancel while prune judges a worktree.
+//! checkout/worktrees.zig under faults, a cancel while `prune` judges a
+//! worktree or `add` makes one, and beside git: what a submodule or an
+//! unreachable worktree stops.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const shakedown = @import("shakedown");
+const expect = @import("../testing/expect.zig");
+const testgit = @import("../testing/git.zig");
 const testing_io = @import("../testing/io.zig");
+const remove_test = @import("../stage/remove_test.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktrees = @import("worktrees.zig");
 const prune = worktrees.prune;
@@ -42,4 +48,165 @@ test "a cancel that lands in judging a worktree to prune is returned, not taken 
     };
     var p: Prune = .{ .repo = &repo, .gitdir_text = gitdir_text };
     try testing_io.everyCancel(gpa, io, &p);
+}
+
+/// `remove_test`'s repository of two submodules, and `linked`, a worktree of
+/// it that git added.
+fn withLinked() !testgit.Repo {
+    var git = try remove_test.submodules(.none);
+    errdefer git.deinit();
+    try git.exec(std.testing.io, &.{ "worktree", "add", "-q", "--detach", "linked" });
+    return git;
+}
+
+test "a worktree with submodules is moved never and removed only by force, as git's is" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = enum { not_cloned, cloned, emptied, by_hand };
+    for ([_]Case{ .not_cloned, .cloned, .emptied, .by_hand }) |case| {
+        var git = try withLinked();
+        defer git.deinit();
+        const refused = case != .not_cloned;
+        switch (case) {
+            .not_cloned => {},
+            .cloned => try git.exec(io, &.{ "-C", "linked", "submodule", "--quiet", "update", "--init", "sub" }),
+            .emptied => {
+                try git.exec(io, &.{ "-C", "linked", "submodule", "--quiet", "update", "--init", "sub" });
+                try git.exec(io, &.{ "-C", "linked", "submodule", "--quiet", "deinit", "-f", "sub" });
+            },
+            .by_hand => {
+                try git.dir.deleteDir(io, "linked/sub");
+                try git.exec(io, &.{ "clone", "-q", "sub", "linked/sub" });
+            },
+        }
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const inputs: worktrees.MoveInputs = .{ .name = "linked", .new_parent = .of(git.dir), .new_name = "moved" };
+        if (refused) {
+            git.report_failures = false;
+            for ([_][]const []const u8{ &.{ "worktree", "move", "linked", "moved" }, &.{ "worktree", "remove", "linked" } }) |args| {
+                var ran = try git.capture(io, args);
+                defer ran.deinit(gpa);
+                try std.testing.expect(ran.code != 0);
+            }
+            try expect.failure(error.WorktreeHasSubmodules, worktrees.move(gpa, io, repo.commonDirectory(), inputs));
+            for ([_]bool{ true, false }) |delete_files|
+                try expect.failure(error.WorktreeHasSubmodules, worktrees.remove(gpa, io, repo.commonDirectory(), "linked", .{ .delete_files = delete_files }));
+            // Every repository is as it was.
+            try git.dir.access(io, if (case == .by_hand) "linked/sub/.git/HEAD" else ".git/worktrees/linked/modules/sub/HEAD", .{});
+            try worktrees.remove(gpa, io, repo.commonDirectory(), "linked", .{ .force = true });
+        } else {
+            try worktrees.move(gpa, io, repo.commonDirectory(), inputs);
+            try git.dir.access(io, "moved/.git", .{});
+            try worktrees.remove(gpa, io, repo.commonDirectory(), "linked", .{});
+        }
+        try expect.failure(error.FileNotFound, git.dir.access(io, ".git/worktrees/linked", .{}));
+    }
+}
+
+test "a worktree that cannot be reached and a long lock reason leave the listing whole, as git's does" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a", "a\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][]const u8{ "far", "long", "near" }) |name| try git.exec(io, &.{ "worktree", "add", "-q", "-b", name, name });
+    try git.exec(io, &.{ "branch", "unrelated" });
+    // Asking for what is under a link to itself is an error of its own, not
+    // that nothing is there.
+    try git.dir.symLink(io, "loop", "loop", .{});
+    const base = try git.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const beyond = try std.mem.concat(gpa, u8, &.{ base, "/loop/far/.git\n" });
+    defer gpa.free(beyond);
+    try git.dir.writeFile(io, .{ .sub_path = ".git/worktrees/far/gitdir", .data = beyond });
+    const reason: [6000]u8 = @splat('x');
+    try git.dir.writeFile(io, .{ .sub_path = ".git/worktrees/long/locked", .data = &reason });
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var listing = try repo.listWorktrees(io);
+    defer listing.deinit();
+    try expect.equal(@as(usize, 3), listing.entries.len);
+    try std.testing.expect(listing.find("far").?.prunable);
+    try std.testing.expectEqualStrings("far", listing.find("far").?.branch.?);
+    try std.testing.expect(!listing.find("near").?.prunable);
+    try std.testing.expectEqualStrings(&reason, listing.find("long").?.lock_reason.?);
+}
+
+test "an add that is refused or canceled leaves nothing, and a second one succeeds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main");
+    var main_dir = try tmp.dir.openDir(io, "main", .{ .iterate = true });
+    defer main_dir.close(io);
+    var repo = try repo_mod.Repository.create(gpa, io, main_dir, .{ .default_branch = "main" });
+    defer repo.deinit(io);
+    const Add = struct {
+        repo: *repo_mod.Repository,
+        parent: Io.Dir,
+        dest: ?Io.Dir = null,
+
+        pub fn setUp(a: *@This(), _: *shakedown.FaultIo) !void {
+            try a.makeDest();
+        }
+        fn makeDest(a: *@This()) !void {
+            const real = std.testing.io;
+            try a.parent.createDirPath(real, "linked");
+            a.dest = try a.parent.openDir(real, "linked", .{ .iterate = true });
+        }
+        pub fn run(a: *@This(), run_io: Io) !void {
+            try a.add(run_io, .{ .branch = "side" });
+        }
+        fn add(a: *@This(), add_io: Io, options: worktrees.AddOptions) !void {
+            var added = try worktrees.add(std.testing.allocator, add_io, a.repo.refStore(), .{ .name = "x", .dest_dir = .of(a.dest.?) }, options);
+            added.admin_dir.deinit(add_io);
+            added.work_dir.deinit(add_io);
+            std.testing.allocator.free(added.name);
+        }
+        /// Whether the worktree is all there, unlocked, or not at all.
+        fn expectThere(a: *@This(), there: bool) !void {
+            const real = std.testing.io;
+            const common = a.repo.commonDirectory();
+            if (there) {
+                try a.dest.?.access(real, ".git", .{});
+                try common.access(real, "worktrees/x/HEAD", .{});
+                try expect.failure(error.FileNotFound, common.access(real, "worktrees/x/locked", .{}));
+                return;
+            }
+            try expect.failure(error.FileNotFound, a.dest.?.access(real, ".git", .{}));
+            try expect.failure(error.FileNotFound, common.access(real, "worktrees/x", .{}));
+        }
+        pub fn check(a: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const made = if (result) |_| true else |_| false;
+            try a.expectThere(made);
+            if (!made) {
+                try a.add(std.testing.io, .{ .branch = "side" });
+                try a.expectThere(true);
+            }
+            try testing_io.cancelKept(check_io, result, injected);
+        }
+        pub fn tearDown(a: *@This()) void {
+            const real = std.testing.io;
+            if (a.dest) |dest| dest.close(real);
+            a.dest = null;
+            a.parent.deleteTree(real, "linked") catch {};
+            a.repo.commonDirectory().deleteTree(real, "worktrees") catch {};
+        }
+    };
+    var a: Add = .{ .repo = &repo, .parent = tmp.dir };
+    try testing_io.everyCancel(gpa, io, &a);
+
+    // Neither a branch nor an object to detach at.
+    try a.makeDest();
+    defer a.tearDown();
+    try expect.failure(error.CorruptWorktree, a.add(io, .{}));
+    try a.expectThere(false);
+    try a.add(io, .{ .branch = "side" });
+    try a.expectThere(true);
 }

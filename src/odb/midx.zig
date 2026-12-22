@@ -124,7 +124,7 @@ pub const Index = struct {
 
     /// Read `pack/multi-pack-index`, or `null` when there is none.
     pub fn open(gpa: Allocator, io: Io, pack_dir: Io.Dir, kind: hash.Kind) Self.Error!?Index {
-        const bytes = (try fs.readFileAlloc(gpa, io, pack_dir, "multi-pack-index", 1 << 30)) orelse
+        const bytes = (try fs.readFileAlloc(gpa, io, pack_dir, "multi-pack-index", std.math.maxInt(usize))) orelse
             return null;
         // parse takes ownership on success and failure.
         const value = try parse(gpa, kind, bytes);
@@ -210,10 +210,13 @@ pub const Index = struct {
         var names = index.packNames();
         while (names.next()) |_| {}
         if (names.taken != index.pack_count) return error.CorruptMultiPackIndex;
-        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        if (index.reverse == null) return;
+        // `reverseAt` holds each position under `count`.
+        var seen: std.bit_set.Dynamic = try .initEmpty(index.gpa, index.count);
         defer seen.deinit(index.gpa);
         for (0..index.count) |i| if (try index.reverseAt(@intCast(i))) |pos| {
-            if ((try seen.getOrPut(index.gpa, pos)).found_existing) return error.CorruptMultiPackIndex;
+            if (seen.isSet(pos)) return error.CorruptMultiPackIndex;
+            seen.set(pos);
         };
     }
 
@@ -345,6 +348,37 @@ test "a position past a multi-pack index's tables is refused, not read past" {
     try expect.failure(error.CorruptMultiPackIndex, index.reverseAt(2));
 }
 
+test "an index's reverse order is checked with a bit for each object, and one that names an object twice is refused" {
+    const gpa = std.testing.allocator;
+    const count = 4096;
+    const entries = try gpa.alloc(WriteEntry, count);
+    defer gpa.free(entries);
+    for (entries, 0..) |*entry, i| {
+        var raw: [20]u8 = @splat(0);
+        std.mem.writeInt(u32, raw[0..4], @intCast(i << 16), .big);
+        entry.* = .{ .oid = try Oid.fromRaw(.sha1, &raw), .offset = 12 + i };
+    }
+    const packs = [_]WritePack{.{ .name = "pack-a.idx", .mtime = 0, .entries = entries }};
+    const bytes = try encode(gpa, .sha1, &packs, .{ .reverse_index = true });
+    defer gpa.free(bytes);
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = counting.allocator();
+    {
+        var index = try Index.parse(counted, .sha1, try counted.dupe(u8, bytes));
+        defer index.deinit();
+        try expect.equal(@as(?u32, count - 1), try index.reverseAt(count - 1));
+    }
+    try std.testing.expect(counting.allocated_bytes - bytes.len <= count / 8 + 64);
+
+    // The last row the first's again, under a checksum taken again.
+    const row = std.mem.findLast(u8, bytes, &.{ 0, 0, 0x0f, 0xfe, 0, 0, 0x0f, 0xff }).? + 4;
+    @memset(bytes[row..][0..4], 0);
+    var hasher: hash.Hasher = .init(.sha1);
+    hasher.update(bytes[0 .. bytes.len - 20]);
+    @memcpy(bytes[bytes.len - 20 ..], hasher.final().raw());
+    try expect.failure(error.CorruptMultiPackIndex, Index.parse(gpa, .sha1, try gpa.dupe(u8, bytes)));
+}
+
 test "a refused on-disk multi-pack index releases its bytes once" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -378,7 +412,8 @@ const Selected = struct {
         if (order != .eq) return order == .lt;
         if (a.preferred != b.preferred) return a.preferred;
         if (a.mtime != b.mtime) return a.mtime > b.mtime;
-        return a.original < b.original;
+        if (a.original != b.original) return a.original < b.original;
+        return a.offset < b.offset;
     }
 };
 
@@ -427,7 +462,8 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, packs: []const WritePack, options
         if (entry.oid.kind != kind or entry.offset < 12) return error.InvalidMidxInput;
         try all.append(arena, .{ .oid = entry.oid, .offset = entry.offset, .pack = permutation[i], .original = @intCast(i), .mtime = if (p.previously_indexed) 0 else p.mtime, .preferred = if (preferred) |preferred_index| preferred_index == i else false });
     };
-    // Total: the original index ends every tie.
+    // Total: the original index ends a tie between packs, and the offset one
+    // between the two entries of an object its pack holds twice.
     std.mem.sortUnstable(Selected, all.items, {}, Selected.byName);
     var entries: std.ArrayList(Selected) = .empty;
     for (all.items) |entry| {

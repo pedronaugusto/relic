@@ -71,7 +71,8 @@ pub const LineDiff = struct {
     }
 };
 
-/// Git's `MAX_XDIFF_SIZE`, checked before content scanning or line indexing.
+/// Git's `MAX_XDIFF_SIZE`: the most of a side its lines are looked for in.
+/// A binary side is not held to it.
 pub const max_text_bytes: usize = 1023 * 1024 * 1024;
 
 fn checkTextSize(old: []const u8, new: []const u8) TextError!void {
@@ -196,6 +197,11 @@ pub const RenameOptions = struct {
     /// git's `single_follow`: only this path may be the destination of a
     /// rename or a copy, as `git log --follow` asks.
     single_follow: ?[]const u8 = null,
+    /// The diff drivers the files take, as git's attributes and
+    /// configuration give them: a file one says is binary is scored with
+    /// the carriage returns of its line ends, and one it says is text
+    /// without. The zero value goes by the bytes.
+    drivers: driver_mod.Drivers = .{},
 };
 
 /// How a tree comparison behaves.
@@ -308,18 +314,20 @@ pub fn tree(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: TreeInputs, option
     // git's `diff_setup_done` refuses the two together; its walk asserts it.
     if (options.max_depth != null) if (options.paths) |paths| aegis.assert.invariant(!paths.hasWildcard(), "a depth limit is never given with wildcard paths: git's diff_setup_done refuses the two together");
     var changes: std.ArrayList(Change) = .empty;
-    var walk: Walk = .{ .arena = arena, .io = io, .db = db, .prefix = options.prefix, .out = &changes, .paths = options.paths, .max_depth = options.max_depth, .list_trees = options.trees };
+    const scope: Scope = .{ .prefix = options.prefix, .paths = options.paths };
+    var walk: Walk = .{ .arena = arena, .io = io, .db = db, .scope = scope, .out = &changes, .max_depth = options.max_depth, .list_trees = options.trees };
     try walk.trees(old, new, "", 0);
 
-    // `--find-copies-harder` offers every file of the old tree as a source.
-    var old_entries: Flat = .empty;
+    // `--find-copies-harder` offers every file of the old tree the diff is
+    // over as a source.
+    var old_files: TreeFiles = .{ .arena = arena, .io = io, .db = db, .scope = scope };
     const harder = if (options.renames) |r| r.detect_copies and r.find_copies_harder else false;
-    if (harder) if (old) |oid| try flatten(arena, io, db, oid, "", &old_entries, 0);
+    if (harder) if (old) |oid| try old_files.add(oid, "", null, 0);
 
     try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
 
     if (options.renames) |rename_options| {
-        try detectRenames(arena, io, db, &changes, &old_entries, rename_options, null);
+        try detectRenames(arena, io, db, &changes, &old_files.files, rename_options, null);
         try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     }
     try options.order.apply(arena, changes.items);
@@ -355,17 +363,30 @@ pub const IndexOptions = struct {
 /// files of its tree, and a path with conflict stages one `unmerged`
 /// change, with the tree's side where it has one. Renames, the prefix,
 /// the pathspec and the order as `tree` has them.
+///
+/// A directory the index's cache tree names by the tree's own object is
+/// taken as unchanged and not read, as git takes it, so the cost follows
+/// what is staged. The index's own methods tell its cache tree of what they
+/// change; an entry changed in place is told to it by whoever changed it
+/// (`CacheTree.invalidate`), as writing the index asks too.
 pub fn index(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: IndexInputs, options: IndexOptions) Self.Error!Changes {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
     const arena = arena_instance.allocator();
 
-    var old_entries: Flat = .empty;
-    if (inputs.tree) |oid| try flatten(arena, io, db, oid, "", &old_entries, 0);
-    const staged = try stagedSide(arena, io, db, inputs.index, options.hide_intent_to_add);
+    const scope: Scope = .{ .prefix = options.prefix, .paths = options.paths };
+    // Every unchanged file is a copy's source under `--find-copies-harder`,
+    // for which git reads the whole tree too.
+    const harder = if (options.renames) |r| r.detect_copies and r.find_copies_harder else false;
+    var old_files: TreeFiles = .{ .arena = arena, .io = io, .db = db, .scope = scope, .beside = if (harder) null else inputs.index };
+    if (inputs.tree) |oid| {
+        const root = if (inputs.index.cache_tree) |*t| &t.root else null;
+        if (!try old_files.unchanged(oid, "", root)) try old_files.add(oid, "", root, 0);
+    }
+    const staged = try stagedSide(&old_files, inputs.index, options.hide_intent_to_add);
 
     var changes: std.ArrayList(Change) = .empty;
-    const old = old_entries.values();
+    const old = old_files.files.values();
     var i: usize = 0;
     var j: usize = 0;
     while (i < old.len or j < staged.len) {
@@ -375,19 +396,19 @@ pub fn index(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: IndexInputs, opti
         if (order != .gt) i += 1;
         if (order != .lt) j += 1;
         const path = if (tree_side) |e| e.path else index_side.?.path();
-        if (!underPrefix(path, options.prefix)) continue;
-        if (options.paths) |paths| {
-            const mode = if (index_side) |s| s.mode() else tree_side.?.mode;
-            if (!(if (mode == .gitlink) paths.matchesDir(path) else paths.matches(path))) continue;
+        if (!scope.wants(path, if (index_side) |s| s.mode() else tree_side.?.mode)) continue;
+        var change = oneWay(tree_side, index_side) orelse continue;
+        // The index's own path is borrowed from it, which may go first.
+        if (index_side != null) {
+            const kept = if (tree_side) |e| e.path else try arena.dupe(u8, path);
+            if (change.new) |*e| e.path = kept else change.unmerged_path = kept;
         }
-        const change = oneWay(tree_side, index_side) orelse continue;
         try changes.append(arena, change);
     }
 
     try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     if (options.renames) |rename_options| {
-        const harder = rename_options.detect_copies and rename_options.find_copies_harder;
-        try detectRenames(arena, io, db, &changes, if (harder) &old_entries else &Flat.empty, rename_options, null);
+        try detectRenames(arena, io, db, &changes, if (harder) &old_files.files else &Flat.empty, rename_options, null);
         try sorting.stable(Change, gpa, changes.items, {}, lessThanChange);
     }
     try options.order.apply(arena, changes.items);
@@ -395,7 +416,8 @@ pub fn index(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: IndexInputs, opti
     return .{ .gpa = gpa, .arena = arena_instance.state, .items = changes.items };
 }
 
-/// One path of the index as a comparison with a tree takes it.
+/// One path of the index as a comparison with a tree takes it, the path
+/// the index's own.
 const Staged = union(enum) {
     entry: Entry,
     /// The path holds conflict stages.
@@ -417,14 +439,22 @@ const Staged = union(enum) {
 };
 
 /// The index's paths in its order, which is the order of a flattened
-/// tree's: an entry each, the files of a sparse directory's tree in its
-/// place, one item for a path's conflict stages, and an intent to add left
-/// out when `hide_intent_to_add` asks.
-fn stagedSide(arena: Allocator, io: Io, db: *odb_mod.Odb, ix: *const index_mod.Index, hide_intent_to_add: bool) Error![]Staged {
+/// tree's: an entry each, the files of a sparse directory's tree that
+/// the comparison is over in its place, one item for a path's conflict
+/// stages, and an intent to add left out when `hide_intent_to_add` asks.
+/// The directories `old` passed over as unchanged are passed over here.
+fn stagedSide(old: *const TreeFiles, ix: *const index_mod.Index, hide_intent_to_add: bool) Error![]Staged {
+    const arena = old.arena;
     var out: std.ArrayList(Staged) = .empty;
     const entries = ix.entries.items;
+    var same = old.same.items;
     var k: usize = 0;
     while (k < entries.len) : (k += 1) {
+        if (same.len != 0 and same[0].start == k) {
+            k = same[0].end - 1;
+            same = same[1..];
+            continue;
+        }
         const e = entries[k];
         if (e.stage != 0) {
             try out.append(arena, .{ .unmerged = .{ .path = e.path, .mode = e.mode } });
@@ -433,9 +463,11 @@ fn stagedSide(arena: Allocator, io: Io, db: *odb_mod.Odb, ix: *const index_mod.I
         }
         if (e.intent_to_add and hide_intent_to_add) continue;
         if (e.isSparseDirectory()) {
-            var files: Flat = .empty;
-            try flatten(arena, io, db, e.oid, e.path[0 .. e.path.len - 1], &files, 0);
-            for (files.values()) |f| try out.append(arena, .{ .entry = f });
+            const dir = e.path[0 .. e.path.len - 1];
+            if (!old.scope.wants(dir, .tree)) continue;
+            var sparse: TreeFiles = .{ .arena = arena, .io = old.io, .db = old.db, .scope = old.scope };
+            try sparse.add(e.oid, dir, null, 0);
+            for (sparse.files.values()) |f| try out.append(arena, .{ .entry = f });
             continue;
         }
         try out.append(arena, .{ .entry = .{ .path = e.path, .mode = e.mode, .oid = e.oid } });
@@ -456,6 +488,24 @@ fn oneWay(tree_side: ?Entry, index_side: ?Staged) ?Change {
     return .{ .status = if (typeChanged(old.mode, new.mode)) .type_changed else .modified, .old = old, .new = new };
 }
 
+/// The paths a comparison is over.
+const Scope = struct {
+    prefix: []const u8 = "",
+    paths: ?*const pathspec.Pathspec = null,
+
+    /// Whether the prefix and the pathspec keep the entry at `path`: a file
+    /// they name, or a subtree that lies inside them or holds what they
+    /// name. A gitlink is named as a directory is, by `dir/` too.
+    fn wants(s: Scope, path: []const u8, mode: object.Mode) bool {
+        const in_prefix = underPrefix(path, s.prefix) or
+            (mode.isTree() and std.mem.startsWith(u8, s.prefix, path) and s.prefix[path.len] == '/');
+        if (!in_prefix) return false;
+        const paths = s.paths orelse return true;
+        if (mode.isTree()) return paths.matchesDir(path) or paths.couldMatchUnder(path);
+        return paths.matchesEntry(path, mode == .gitlink);
+    }
+};
+
 /// Two trees walked side by side, as git's tree diff walks them: a subtree
 /// both sides hold under the same name is passed over without being read,
 /// so the cost is the part of the trees that differs and not their size.
@@ -463,9 +513,8 @@ const Walk = struct {
     arena: Allocator,
     io: Io,
     db: *odb_mod.Odb,
-    prefix: []const u8,
+    scope: Scope,
     out: *std.ArrayList(Change),
-    paths: ?*const pathspec.Pathspec = null,
     max_depth: ?u32 = null,
     list_trees: bool = false,
 
@@ -513,7 +562,8 @@ const Walk = struct {
     /// An entry on one side only: a file added or deleted, or every file
     /// of a subtree.
     fn oneSide(w: *Walk, e: object.Tree.Entry, base: []const u8, status: Status, depth: u32) Error!void {
-        const path = (try w.pathIfWanted(e, base)) orelse return;
+        const path = try w.pathOf(e, base);
+        if (!w.scope.wants(path, e.mode)) return;
         const entry: Entry = .{ .path = path, .mode = e.mode, .oid = e.oid };
         if (e.mode.isTree() and w.enters(path)) {
             if (w.list_trees) try w.out.append(w.arena, if (status == .deleted)
@@ -531,7 +581,14 @@ const Walk = struct {
     /// One name on both sides, both subtrees or neither.
     fn bothSides(w: *Walk, a: object.Tree.Entry, b: object.Tree.Entry, base: []const u8, depth: u32) Error!void {
         if (a.oid.eql(b.oid) and a.mode == b.mode) return;
-        const path = (try w.pathIfWanted(a, base)) orelse return;
+        const path = try w.pathOf(a, base);
+        const old_wanted = w.scope.wants(path, a.mode);
+        const new_wanted = if (b.mode == a.mode) old_wanted else w.scope.wants(path, b.mode);
+        if (!old_wanted and !new_wanted) return;
+        // `dir/` names a gitlink `dir` and no file of that name, so where
+        // one became the other a side is there and the other is not.
+        if (!new_wanted) return w.oneSide(a, base, .deleted, depth);
+        if (!old_wanted) return w.oneSide(b, base, .added, depth);
         const entered = a.mode.isTree() and w.enters(path);
         if (entered and !w.list_trees) return w.trees(a.oid, b.oid, path, depth + 1);
         const status: Status = if (a.mode.isBlob() != b.mode.isBlob() or
@@ -552,21 +609,12 @@ const Walk = struct {
     /// or listed as one change.
     fn enters(w: *const Walk, path: []const u8) bool {
         const max = w.max_depth orelse return true;
-        if (w.paths) |paths| return paths.entersAt(path, max);
+        if (w.scope.paths) |paths| return paths.entersAt(path, max);
         return pathspec.entersTop(path, max);
     }
 
-    /// The entry's path, or `null` when the prefix or the pathspec leaves
-    /// it out: a file outside them, or a subtree that neither lies inside
-    /// them nor holds what they name.
-    fn pathIfWanted(w: *Walk, e: object.Tree.Entry, base: []const u8) Allocator.Error!?[]const u8 {
-        const path = if (base.len == 0) try w.arena.dupe(u8, e.name) else try w.arena.print("{s}/{s}", .{ base, e.name });
-        const in_prefix = underPrefix(path, w.prefix) or
-            (e.mode.isTree() and std.mem.startsWith(u8, w.prefix, path) and w.prefix[path.len] == '/');
-        if (!in_prefix) return null;
-        const paths = w.paths orelse return path;
-        if (e.mode.isTree()) return if (paths.matchesDir(path) or paths.couldMatchUnder(path)) path else null;
-        return if (paths.matches(path)) path else null;
+    fn pathOf(w: *Walk, e: object.Tree.Entry, base: []const u8) Allocator.Error![]const u8 {
+        return if (base.len == 0) w.arena.dupe(u8, e.name) else w.arena.print("{s}/{s}", .{ base, e.name });
     }
 };
 
@@ -609,33 +657,87 @@ fn isTreeChange(c: Change) bool {
     return e.mode.isTree();
 }
 
-fn flatten(
+/// The files of a tree that `scope` keeps, in the tree's order; a subtree
+/// that holds none, or that the index `beside` holds unchanged, is not
+/// read.
+const TreeFiles = struct {
     arena: Allocator,
     io: Io,
     db: *odb_mod.Odb,
-    tree_oid: Oid,
-    prefix: []const u8,
-    out: *Flat,
-    depth: u32,
-) Error!void {
-    if (depth > object.max_tree_depth) return error.TreeTooDeep;
-    const found = try db.read(io, tree_oid);
-    defer db.allocator().free(found.bytes);
-    if (found.type != .tree) return error.NotATree;
-    const parsed: object.Tree = .parse(db.objectFormat(), found.bytes);
-    var it = parsed.iterate();
-    while (try it.next()) |entry| {
-        const path = if (prefix.len == 0)
-            try arena.dupe(u8, entry.name)
-        else
-            try arena.print("{s}/{s}", .{ prefix, entry.name });
-        if (entry.mode == .tree) {
-            try flatten(arena, io, db, entry.oid, path, out, depth + 1);
-            continue;
+    scope: Scope,
+    beside: ?*const index_mod.Index = null,
+    files: Flat = .empty,
+    /// The entries of `beside` under the directories passed over as
+    /// unchanged, in its order.
+    same: std.ArrayList(Span) = .empty,
+
+    const Span = struct { start: usize, end: usize };
+
+    /// Add the files of `tree_oid`, which stands at `base` and which `node`
+    /// of the cache tree stands for.
+    fn add(t: *TreeFiles, tree_oid: Oid, base: []const u8, node: ?*const index_mod.CacheTreeNode, depth: u32) Error!void {
+        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        const found = try t.db.read(t.io, tree_oid);
+        defer t.db.allocator().free(found.bytes);
+        if (found.type != .tree) return error.NotATree;
+        const parsed: object.Tree = .parse(t.db.objectFormat(), found.bytes);
+        var it = parsed.iterate();
+        while (try it.next()) |entry| {
+            const path = if (base.len == 0)
+                try t.arena.dupe(u8, entry.name)
+            else
+                try t.arena.print("{s}/{s}", .{ base, entry.name });
+            if (!t.scope.wants(path, entry.mode)) continue;
+            if (entry.mode == .tree) {
+                const sub = if (node) |n| n.child(entry.name) else null;
+                if (!try t.unchanged(entry.oid, path, sub)) try t.add(entry.oid, path, sub, depth + 1);
+                continue;
+            }
+            try t.files.put(t.arena, path, .{ .path = path, .mode = entry.mode, .oid = entry.oid });
         }
-        try out.put(arena, path, .{ .path = path, .mode = entry.mode, .oid = entry.oid });
     }
-}
+
+    /// Whether `beside` holds the directory `dir` as the tree `oid` itself,
+    /// by its cache tree's `node` or as a sparse directory; its entries
+    /// there are then noted in `same`. A node that does not cover just the
+    /// merged entries under `dir` is not believed.
+    fn unchanged(t: *TreeFiles, oid: Oid, dir: []const u8, node: ?*const index_mod.CacheTreeNode) Allocator.Error!bool {
+        const ix = t.beside orelse return false;
+        const entries = ix.entries.items;
+        const named = if (node) |n| n.isValid() and n.oid.?.eql(oid) else false;
+        if (!named and !ix.sparse) return false;
+        const start = if (dir.len == 0) 0 else std.sort.lowerBound(index_mod.Entry, entries, dir, beforeEntry);
+        if (start == entries.len) return false;
+        const first = entries[start];
+        const count: usize = if (named)
+            std.math.cast(usize, node.?.entry_count) orelse return false
+        else if (first.isSparseDirectory() and first.path.len == dir.len + 1 and isUnder(first.path, dir) and first.oid.eql(oid))
+            1
+        else
+            return false;
+        if (count == 0 or count > entries.len - start) return false;
+        const end = start + count;
+        for (entries[start..end]) |e| if (!isUnder(e.path, dir) or e.stage != 0 or e.intent_to_add) return false;
+        if (end < entries.len and isUnder(entries[end].path, dir)) return false;
+        try t.same.append(t.arena, .{ .start = start, .end = end });
+        return true;
+    }
+
+    /// Where `dir/` stands to an entry's path in the index's order.
+    fn beforeEntry(dir: []const u8, e: index_mod.Entry) std.math.Order {
+        const shared = @min(dir.len, e.path.len);
+        const order = std.mem.order(u8, dir[0..shared], e.path[0..shared]);
+        if (order != .eq) return order;
+        if (e.path.len == shared) return .gt;
+        const next = std.math.order('/', e.path[shared]);
+        return if (next == .eq and e.path.len > shared + 1) .lt else next;
+    }
+
+    /// Whether `path` is under the directory `dir`, the top for `""`.
+    fn isUnder(path: []const u8, dir: []const u8) bool {
+        return dir.len == 0 or (path.len > dir.len and path[dir.len] == '/' and std.mem.startsWith(u8, path, dir));
+    }
+};
 
 /// Pair the deletions and additions among `changes` as `tree` pairs them,
 /// git's `diffcore_rename`, writing the list back as git writes its queue:
@@ -690,9 +792,10 @@ fn detectRenames(
         .copies = options.detect_copies,
         .single_follow = options.single_follow,
         .minimum_score = if (minimum == 0) 1 else minimum,
-        .rename_limit = @intCast(options.limit),
+        .rename_limit = std.math.cast(i64, options.limit) orelse std.math.maxInt(i64),
         .rename_empty = true,
         .contents = contents,
+        .drivers = options.drivers,
     });
 
     // `diff_resolve_rename_copy`: of the destinations sharing a source, all
@@ -763,6 +866,12 @@ pub const Options = struct {
     /// Whether to spend the time proving the script is minimal. git does
     /// not by default, and its output is what a fixture holds.
     minimal: bool = false,
+    /// Whether a file whose driver has a `diff.<driver>.algorithm` is
+    /// diffed with that in place of `algorithm` and `minimal`: git's way
+    /// until its command names an algorithm, so a caller whose user named
+    /// one sets this `false`. A driver's algorithm is its own files' alone,
+    /// where git goes on with it for the files after them.
+    driver_algorithm: bool = true,
     ignore_all_whitespace: bool = false,
     ignore_whitespace_change: bool = false,
     ignore_trailing_whitespace: bool = false,
@@ -855,6 +964,21 @@ pub const Options = struct {
             .anchors = options.anchors,
             .io = io,
         };
+    }
+
+    /// The options `change`'s lines are compared with: with the algorithm
+    /// of the driver its old path names, as git's `run_diff_cmd` and
+    /// `run_diffstat` set it, a name git does not know changing nothing.
+    /// `a` holds the lookup.
+    fn ofDriver(options: Options, a: Allocator, io: Io, drivers: driver_mod.Drivers, change: Change) attributes.Error!Options {
+        if (!options.driver_algorithm) return options;
+        const path = if (change.old) |old| old.path else change.path();
+        const named = try drivers.algorithm(a, io, path) orelse return options;
+        const parsed = LineDiff.parse(named) orelse return options;
+        var out = options;
+        out.algorithm = parsed.algorithm;
+        out.minimal = parsed.minimal;
+        return out;
     }
 };
 
@@ -1192,8 +1316,8 @@ pub fn blobNumStat(gpa: Allocator, io: Io, old: []const u8, new: []const u8, opt
 /// `blobNumStat` in a workspace a caller keeps for many blobs, `binary`
 /// already decided.
 fn countLines(differ: *parallax.Differ, io: Io, old: []const u8, new: []const u8, binary: bool, options: Options) Self.TextError!NumStat {
-    try checkTextSize(old, new);
     if (binary) return .{ .plus = 0, .minus = 0, .binary = true };
+    try checkTextSize(old, new);
     const counts = (try differ.lines(old, new, options.lines(io))).stat();
     return .{ .plus = counts.added, .minus = counts.removed, .binary = false };
 }
@@ -1243,20 +1367,38 @@ pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) 
         var bytes: [2][]const u8 = .{ "", "" };
         var binary = false;
         for ([_]?Entry{ change.old, change.new }, 0..) |side, s| {
+            const file: ?driver_mod.Drivers.File = if (side) |e| .{ .path = e.path, .mode = e.mode } else null;
+            const driver = try inputs.drivers.of(lookup.allocator(), io, file);
             if (side) |entry| {
                 if (entry.mode == .gitlink) {
                     bytes[s] = labels.gitlinkText(&gitlinks[s], entry.oid);
                 } else {
-                    read[s] = (try db.read(io, entry.oid)).bytes;
+                    read[s] = try readUpTo(io, db, entry.oid, try inputs.drivers.binaryPast(driver)) orelse {
+                        binary = true;
+                        continue;
+                    };
                     bytes[s] = read[s].?;
                 }
             }
-            const file: ?driver_mod.Drivers.File = if (side) |e| .{ .path = e.path, .mode = e.mode } else null;
-            if (try inputs.drivers.isBinary(lookup.allocator(), io, file, bytes[s])) binary = true;
+            if (try inputs.drivers.binary(driver, bytes[s])) binary = true;
         }
-        out[i] = try countLines(&differ, io, bytes[0], bytes[1], binary, options);
+        const chosen = try options.ofDriver(lookup.allocator(), io, inputs.drivers, change);
+        out[i] = try countLines(&differ, io, bytes[0], bytes[1], binary, chosen);
     }
     return out;
+}
+
+/// The object's bytes, the database allocator's, or `null` where it is
+/// longer than `limit` and was not read. A delta is read whatever its
+/// length, as making it whole is how its length is used.
+fn readUpTo(io: Io, db: *odb_mod.Odb, oid: Oid, limit: u64) odb_mod.Error!?[]u8 {
+    switch (try db.readOrStream(io, oid, limit)) {
+        .whole => |found| return found.bytes,
+        .stream => |stream| {
+            stream.close(io);
+            return null;
+        },
+    }
 }
 
 /// Errors from `unified`.
@@ -1606,9 +1748,11 @@ pub const FilePair = struct {
     converted: [2]bool = .{ false, false },
     binary: bool = false,
     rule: ?driver_mod.Rule = null,
-    /// A function pattern's search that went past the matcher's budget,
-    /// which `finish` reports.
-    failed: bool = false,
+    /// Why a function pattern's search did not end, which `finish` reports.
+    failed: ?SearchError = null,
+
+    /// How a function pattern's search fails.
+    pub const SearchError = error{PatternTooComplex} || Allocator.Error;
 
     /// Where a pair's sides are read and how they are converted.
     pub const Sources = struct {
@@ -1620,6 +1764,10 @@ pub const FilePair = struct {
         /// side; `false` decides by the bytes, as git does once it has
         /// read both sides for a binary patch's `index` line.
         by_size: bool = true,
+        /// Whether the bytes of a side that is binary for its size are
+        /// wanted, as a binary patch wants them; `false` leaves them unread
+        /// and `FilePair.bytes` empty.
+        read_binary: bool = true,
     };
 
     /// Old and new, either absent for a creation or a deletion.
@@ -1630,26 +1778,26 @@ pub const FilePair = struct {
         errdefer pair.deinit();
         const a = pair.arena.allocator();
         for ([_]?Entry{ sides.old, sides.new }, 0..) |entry, i| {
-            if (entry) |e| {
-                pair.modes[i] = e.mode;
-                if (e.mode == .gitlink) {
-                    var buf: [labels.gitlink_text_max]u8 = undefined;
-                    pair.bytes[i] = try a.dupe(u8, labels.gitlinkText(&buf, e.oid));
-                } else {
-                    pair.read[i] = (try sources.db.read(io, e.oid)).bytes;
-                    pair.bytes[i] = pair.read[i].?;
-                }
-            }
-        }
-        try checkTextSize(pair.bytes[0], pair.bytes[1]);
-        for ([_]?Entry{ sides.old, sides.new }, 0..) |entry, i| {
             const file: ?driver_mod.Drivers.File = if (entry) |e| .{ .path = e.path, .mode = e.mode } else null;
             pair.drivers[i] = try sources.drivers.of(a, io, file);
-            pair.texts[i] = pair.bytes[i];
-            const tc = sources.textconv orelse continue;
             const e = entry orelse continue;
-            const conversion = (try pair.drivers[i].conversion(pair.config)) orelse continue;
-            pair.texts[i] = try tc.convert(a, io, .{ .conversion = conversion, .path = e.path, .blob = e.oid, .bytes = pair.bytes[i] });
+            pair.modes[i] = e.mode;
+            const conversion = if (sources.textconv != null) try pair.drivers[i].conversion(pair.config) else null;
+            if (e.mode == .gitlink) {
+                var buf: [labels.gitlink_text_max]u8 = undefined;
+                pair.bytes[i] = try a.dupe(u8, labels.gitlinkText(&buf, e.oid));
+            } else {
+                const whole = conversion != null or !sources.by_size or sources.read_binary;
+                const limit = if (whole) std.math.maxInt(u64) else try sources.drivers.binaryPast(pair.drivers[i]);
+                pair.read[i] = try readUpTo(io, sources.db, e.oid, limit) orelse {
+                    pair.binary = true;
+                    continue;
+                };
+                pair.bytes[i] = pair.read[i].?;
+            }
+            pair.texts[i] = pair.bytes[i];
+            const c = conversion orelse continue;
+            pair.texts[i] = try sources.textconv.?.convert(a, io, .{ .conversion = c, .path = e.path, .blob = e.oid, .bytes = pair.bytes[i] });
             pair.converted[i] = true;
         }
         for (0..2) |i| {
@@ -1657,6 +1805,7 @@ pub const FilePair = struct {
             const binary = if (sources.by_size) try sources.drivers.binary(pair.drivers[i], pair.bytes[i]) else try pair.drivers[i].isBinary(pair.config, pair.bytes[i]);
             if (binary) pair.binary = true;
         }
+        if (!pair.binary) try checkTextSize(pair.texts[0], pair.texts[1]);
     }
 
     pub fn deinit(pair: *FilePair) void {
@@ -1703,17 +1852,17 @@ pub const FilePair = struct {
     }
 
     /// Whether every function line was looked for: a search past the
-    /// matcher's budget is `error.PatternTooComplex`, after the body that
-    /// went on without it.
-    pub fn finish(pair: *const FilePair) error{PatternTooComplex}!void {
-        if (pair.failed) return error.PatternTooComplex;
+    /// matcher's budget is `error.PatternTooComplex`, and one there was no
+    /// memory for `error.OutOfMemory`, after the body that went on without
+    /// it.
+    pub fn finish(pair: *const FilePair) SearchError!void {
+        if (pair.failed) |err| return err;
     }
 
-    /// A match past the matcher's budget shows no text, and `finish`
-    /// reports it.
+    /// A search that fails shows no text, and `finish` reports it.
     fn findFunction(pair: *FilePair, line: []const u8) ?[]const u8 {
-        return pair.rule.?.heading(line) catch {
-            pair.failed = true;
+        return pair.rule.?.heading(line) catch |err| {
+            pair.failed = err;
             return null;
         };
     }
@@ -1741,16 +1890,23 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     }
 
     var pair: FilePair = undefined;
-    try pair.init(gpa, io, .{ .db = db, .drivers = inputs.drivers, .textconv = inputs.textconv, .by_size = bySize(options) }, .{ .old = old, .new = new });
+    try pair.init(gpa, io, .{ .db = db, .drivers = inputs.drivers, .textconv = inputs.textconv, .by_size = bySize(options), .read_binary = options.binary_patches }, .{ .old = old, .new = new });
     defer pair.deinit();
-    if (pair.silent(change.status) and !hasHeaders(inputs.headers, change)) return;
+    const binary = pair.binary;
+    const texts: Texts = .{ .old = pair.texts[0], .new = pair.texts[1] };
+    var differ: parallax.Differ = .init(gpa);
+    defer differ.deinit();
+    const chosen = try options.ofDriver(pair.arena.allocator(), io, inputs.drivers, change);
+    const lines: ?parallax.Diff = if (binary) null else try differ.lines(texts.old, texts.new, chosen.lines(io));
+    // Sides that convert to one text, or differ in whitespace not looked
+    // at, have no hunk.
+    if (lines) |found| if (found.changes.len == 0 and !mustShowHeader(header)) return;
     try writeHeader(gpa, w, colors, header);
 
     // The mode is on the index line only when it did not change and the
     // file was neither created nor removed; otherwise it is on its own line
     // above. A binary patch names its objects in full, which `git apply`
     // checks.
-    const binary = pair.binary;
     const full = options.full_index or (options.binary_patches and binary);
     var new_mode_buf: [6]u8 = undefined;
     var old_hex: [hash.max_hex_len]u8 = undefined;
@@ -1779,7 +1935,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     };
     if (options.function_line == null and options.function_context_names) body_options.function_line = try pair.functionLine();
     const word_regex = if (options.word_diff == .none) null else options.word_regex orelse pair.wordRegex() orelse options.configured_word_regex;
-    try writeBody(true, gpa, io, w, .{ .old = pair.texts[0], .new = pair.texts[1] }, body_options, .{ .files = .{ .old = old_label, .new = new_label }, .recorder = inputs.recorder, .word_regex = word_regex });
+    try writeBody(true, gpa, io, w, .{ .texts = texts, .diff = lines.? }, body_options, .{ .files = .{ .old = old_label, .new = new_label }, .recorder = inputs.recorder, .word_regex = word_regex });
     try pair.finish();
 }
 
@@ -1831,6 +1987,16 @@ fn writeHeader(gpa: Allocator, w: *Io.Writer, colors: ?*const Colors, h: Header)
         }
     }
     try writePathHeaders(w, colors, h.headers, (change.old orelse change.new.?).path);
+}
+
+/// git's `must_show_header`: whether the file is written though none of
+/// its lines is, as one made, removed, renamed, copied or changed in mode
+/// is.
+fn mustShowHeader(h: Header) bool {
+    const old = h.old orelse return true;
+    const new = h.new orelse return true;
+    if (old.mode != new.mode or h.change.status == .renamed or h.change.status == .copied) return true;
+    return hasHeaders(h.headers, h.change);
 }
 
 /// Whether `headers` has any for `change`'s path, which git then always
@@ -1907,7 +2073,11 @@ pub fn unifiedBody(
     var recorder: ?paint.Recorder = if (movedWanted(options)) .init(gpa, options.color_moved, options.color_moved_ws) else null;
     defer if (recorder) |*r| r.deinit();
     const r: ?*paint.Recorder = if (recorder) |*r| r else null;
-    writeBody(false, gpa, io, if (r) |rec| &rec.painted.writer else w, texts, options, .{ .recorder = r }) catch |err| return recorded(r, err);
+    var differ: parallax.Differ = .init(gpa);
+    defer differ.deinit();
+    try checkTextSize(texts.old, texts.new);
+    const body: Body = .{ .texts = texts, .diff = try differ.lines(texts.old, texts.new, options.lines(io)) };
+    writeBody(false, gpa, io, if (r) |rec| &rec.painted.writer else w, body, options, .{ .recorder = r }) catch |err| return recorded(r, err);
     if (r) |rec| try rec.finish(w);
 }
 
@@ -1920,17 +2090,18 @@ const BodyExtras = struct {
     word_regex: ?[]const u8 = null,
 };
 
+/// Two texts and the diff of their lines.
+const Body = struct { texts: Texts, diff: parallax.Diff };
+
 /// The hunks, under `---` and `+++` lines naming `files` where there are
 /// any, painted where `options` has colours, or with `words` as a word
 /// diff where `options` asks; the removed and added lines recorded in
 /// `recorder` where there is one.
-fn writeBody(comptime words_allowed: bool, gpa: Allocator, io: Io, w: *Io.Writer, texts: Texts, options: Options, extras: BodyExtras) (if (words_allowed) WordDiffError else UnifiedBodyError)!void {
+fn writeBody(comptime words_allowed: bool, gpa: Allocator, io: Io, w: *Io.Writer, body: Body, options: Options, extras: BodyExtras) (if (words_allowed) WordDiffError else UnifiedBodyError)!void {
     const files = extras.files;
     const recorder = extras.recorder;
-    var differ: parallax.Differ = .init(gpa);
-    defer differ.deinit();
-    try checkTextSize(texts.old, texts.new);
-    const diff = try differ.lines(texts.old, texts.new, options.lines(io));
+    const texts = body.texts;
+    const diff = body.diff;
     const word_diff = words_allowed and options.word_diff != .none;
     var own_painter: ?paint.Painter = if (options.colors != null or options.diff_of_patches != null or word_diff)
         .init(options.colors, options.whitespace_rule, options.ws_error_highlight, options.diff_of_patches, texts.old, texts.new)
@@ -2091,12 +2262,19 @@ test "the binary rule is the diff one" {
     try std.testing.expect(!isBinary("a\rb"));
 }
 
-test "diff refuses over Git's byte limit before binary scanning" {
-    // A NUL makes the pre-fix binary scanner return without reading past
-    // this buffer. The input limit is a length contract, before content access.
-    const prefix: [8000]u8 = @splat(0);
-    const pointer: [*]const u8 = &prefix;
-    const too_large = pointer[0 .. 1023 * 1024 * 1024 + 1];
-    try expect.failure(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, too_large, "", .{}));
-    try expect.failure(error.InputTooLarge, blobNumStat(std.testing.allocator, std.testing.io, "", too_large, .{}));
+test "a text over Git's byte limit is refused, and a binary file of any length is binary" {
+    // The binary rule looks at the bytes that are here and no further, and
+    // the limit is a length, asked before the text is read.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const text: [attributes.first_few_bytes]u8 = @splat('a');
+    const nuls: [attributes.first_few_bytes]u8 = @splat(0);
+    const text_start: [*]const u8 = &text;
+    const nuls_start: [*]const u8 = &nuls;
+    const long_text = text_start[0 .. max_text_bytes + 1];
+    const long_binary = nuls_start[0 .. max_text_bytes + 1];
+    try expect.failure(error.InputTooLarge, blobNumStat(gpa, io, long_text, "", .{}));
+    try expect.failure(error.InputTooLarge, blobNumStat(gpa, io, "", long_text, .{}));
+    try std.testing.expect((try blobNumStat(gpa, io, long_binary, "", .{})).binary);
+    try std.testing.expect((try blobNumStat(gpa, io, long_text, long_binary, .{})).binary);
 }

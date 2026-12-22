@@ -1,9 +1,12 @@
 //! The index: `DIRC`, versions 2, 3 and 4.
 //!
-//! An extension whose signature begins with an upper-case letter is optional
-//! and is kept byte for byte and written back; a lower-case one is mandatory
-//! and is either understood or a named refusal, because quietly dissolving one
-//! is data loss. `TREE`, `REUC`, `link` and `sdir` are understood.
+//! An extension whose signature begins with an upper-case letter is optional:
+//! one not understood here is kept in `Index.unknown` and not written back, as
+//! git writes back none it does not know. A lower-case one is mandatory and is
+//! either understood or a named refusal, because quietly dissolving one is
+//! data loss. `TREE`, `REUC`, `UNTR`, `FSMN`, `link` and `sdir` are
+//! understood, and `EOIE` and `IEOT` are written anew. A split index is
+//! written back split, over its `sharedindex` file.
 //!
 //! `sdir` marks a sparse index: a directory the sparse cone leaves out may
 //! stand as one entry, its path ending in `/`, its mode `040000`, its name
@@ -159,6 +162,17 @@ pub const Entry = struct {
         return if (modeOf(raw) == e.mode) raw else e.mode.raw();
     }
 
+    /// Whether the file `current` describes is still the one this entry was
+    /// taken from, as far as a stat can say: git's `ce_match_stat_basic`. A
+    /// recorded length of zero beside any object but the empty blob is what
+    /// a write leaves of a racy entry whose file changed; it matches no
+    /// file, an empty one among them.
+    pub fn matchesStat(e: Entry, current: fs.Stat, compare: fs.Stat.Compare) bool {
+        if (!e.stat.matches(current, compare)) return false;
+        if (e.stat.size != 0 or e.mode == .gitlink) return true;
+        return e.oid.eql(hash.Hasher.object(e.oid.kind, "blob", ""));
+    }
+
     /// Whether the entry needs the version 3 extended flag word.
     pub fn needsExtendedFlags(e: Entry) bool {
         return e.skip_worktree or e.intent_to_add;
@@ -200,8 +214,12 @@ pub const CacheTreeNode = struct {
     entry_count: i64,
     /// The tree object, when the node is valid.
     oid: ?Oid,
-    /// Sorted by name, which is the order the extension stores them in.
+    /// In git's order, `lessThan`'s, which is the order the extension
+    /// stores them in and the one `child` bisects; no name is there twice.
     children: std.ArrayList(CacheTreeNode),
+    /// Whether the rebuild under way has met an entry in this directory:
+    /// git's `used`. It means nothing outside one.
+    used: bool = false,
 
     /// Whether this node's tree object may be used as it is.
     pub fn isValid(n: *const CacheTreeNode) bool {
@@ -222,12 +240,26 @@ pub const CacheTreeNode = struct {
         return std.mem.order(u8, a.name, b.name) == .lt;
     }
 
-    fn child(n: *CacheTreeNode, name: []const u8) ?*CacheTreeNode {
-        for (n.children.items) |*c| {
-            if (std.mem.eql(u8, c.name, name)) return c;
-        }
-        return null;
+    /// The directory `name` right under this one, or `null`.
+    pub fn child(n: *const CacheTreeNode, name: []const u8) ?*CacheTreeNode {
+        return childIn(n.children.items, Name{ .bytes = name });
     }
+
+    /// The one of `children`, in git's order, that `key` names.
+    fn childIn(children: []CacheTreeNode, key: anytype) ?*CacheTreeNode {
+        const at = std.sort.binarySearch(CacheTreeNode, children, key, @TypeOf(key).order) orelse return null;
+        return &children[at];
+    }
+
+    /// A name to find among children, placed as `lessThan` places them.
+    const Name = struct {
+        bytes: []const u8,
+
+        fn order(key: Name, node: CacheTreeNode) std.math.Order {
+            if (key.bytes.len != node.name.len) return std.math.order(key.bytes.len, node.name.len);
+            return std.mem.order(u8, key.bytes, node.name);
+        }
+    };
 };
 
 /// The `TREE` extension: a tree object name per directory, so `write-tree`
@@ -306,8 +338,11 @@ pub const CacheTree = struct {
 
     /// Mark the path's directory and every directory above it invalid.
     ///
-    /// Called for every file an `addAll` touches; without it `write-tree`
-    /// hands back a tree that describes what used to be there.
+    /// `Index.add`, `remove` and the rest call it for every path they
+    /// change. A caller that changes the object, the mode or the intent to
+    /// add of an entry in place, one `Index.find` gave it, calls it itself:
+    /// without it `write-tree` hands back a tree that describes what used
+    /// to be there.
     pub fn invalidate(t: *CacheTree, path: []const u8) void {
         t.root.entry_count = -1;
         t.root.oid = null;
@@ -368,6 +403,7 @@ pub const CacheTree = struct {
                 };
                 continue;
             }
+            if (!inOrder(top.node.children.items)) return error.CorruptCacheTree;
             const done = stack.pop().?;
             if (stack.items.len == 0) return .{ .gpa = gpa, .root = done.node };
             const parent = &stack.items[stack.items.len - 1].node;
@@ -377,6 +413,18 @@ pub const CacheTree = struct {
                 return err;
             };
         }
+    }
+
+    /// Put the children of a node just read in git's order, as its
+    /// `cache_tree_sub` does whatever order they came in. False when a name
+    /// is there twice, which no directory has and git refuses.
+    fn inOrder(children: []CacheTreeNode) bool {
+        if (children.len < 2) return true;
+        std.mem.sortUnstable(CacheTreeNode, children, {}, CacheTreeNode.lessThan);
+        for (children[0 .. children.len - 1], children[1..]) |a, b| {
+            if (std.mem.eql(u8, a.name, b.name)) return false;
+        }
+        return true;
     }
 
     /// One node's own fields, and how many subtrees follow it. The list of
@@ -445,6 +493,11 @@ pub const CacheTree = struct {
     ///
     /// A valid node is used as it stands, which is the difference between a
     /// warm `write-tree` and a cold one.
+    ///
+    /// An entry that is only an intent to add is in no tree, as git's
+    /// `write-tree` has it: the directories above it are built without it
+    /// and stay invalid, since none of their trees describes the index, and
+    /// one that holds nothing else is left out of its parent's.
     pub fn rebuild(
         t: *CacheTree,
         io: Io,
@@ -459,6 +512,11 @@ pub const CacheTree = struct {
 
     /// `rebuild`, writing the tree objects into a pack the database is
     /// filling, when one is given, rather than as loose objects.
+    ///
+    /// A rebuild into a pack that fails leaves no directory valid: the trees
+    /// it wrote are only in the pack, which the caller gives up. A caller
+    /// that gives the pack up after a rebuild that did not fail calls
+    /// `invalidateAll` itself.
     pub fn rebuildInto(
         t: *CacheTree,
         io: Io,
@@ -466,6 +524,7 @@ pub const CacheTree = struct {
         db: *odb_mod.Odb,
         filling: ?odb_mod.Odb.OpenPack,
     ) RebuildIntoError!Oid {
+        errdefer if (filling != null) t.invalidateAll();
         var consumed: usize = 0;
         const oid = try rebuildNode(t, io, &t.root, "", entries, &consumed, db, filling);
         if (consumed != entries.len) return error.CorruptCacheTree;
@@ -518,14 +577,19 @@ pub const CacheTree = struct {
         var builder: object.Tree.Builder = .init(t.gpa, db.objectFormat());
         defer builder.deinit();
         const start = consumed.*;
+        // Whether the tree built here holds every entry it covers.
+        var whole = true;
 
-        // Children that are still in the index keep their nodes; ones that
-        // are not are dropped as the walk goes past them.
-        var kept: std.ArrayList(CacheTreeNode) = .empty;
-        errdefer {
-            for (kept.items) |*n| n.deinit(t.gpa);
-            kept.deinit(t.gpa);
-        }
+        // A directory still in the index keeps its node, one new to it gets
+        // one, and the rest go once every entry is taken. The nodes stay the
+        // tree's throughout, so a walk that fails leaves this one invalid
+        // over whole nodes. git keeps them shortest name first, and by bytes
+        // among names of one length (a tree's, so unique).
+        for (node.children.items) |*child| child.used = false;
+        // The ones to look among: each directory comes once, all its entries
+        // together, so one added on the way is never looked for.
+        const known = node.children.items.len;
+        defer std.mem.sortUnstable(CacheTreeNode, node.children.items, {}, CacheTreeNode.lessThan);
 
         while (consumed.* < entries.len) {
             const entry = entries[consumed.*];
@@ -539,57 +603,41 @@ pub const CacheTree = struct {
             }
             if (std.mem.findScalar(u8, rest, '/')) |slash| {
                 const dir_name = rest[0..slash];
-                var child_node: CacheTreeNode = if (node.child(dir_name)) |existing| taken: {
-                    const copy = existing.*;
-                    existing.* = .{ .name = try t.gpa.dupe(u8, ""), .entry_count = -1, .oid = null, .children = .empty };
-                    break :taken copy;
-                } else .{
-                    .name = try t.gpa.dupe(u8, dir_name),
-                    .entry_count = -1,
-                    .oid = null,
-                    .children = .empty,
+                const child = CacheTreeNode.childIn(node.children.items[0..known], CacheTreeNode.Name{ .bytes = dir_name }) orelse added: {
+                    const name = try t.gpa.dupe(u8, dir_name);
+                    errdefer t.gpa.free(name);
+                    const slot = try node.children.addOne(t.gpa);
+                    slot.* = .{ .name = name, .entry_count = -1, .oid = null, .children = .empty };
+                    break :added slot;
                 };
-                // taken out of the tree, the node is this walk's until it
-                // is kept or dropped, and an error on the way frees it
-                var held = true;
-                errdefer if (held) child_node.deinit(t.gpa);
+                child.used = true;
                 const child_prefix = entry.path[0 .. prefix.len + slash + 1];
-                const child_start = consumed.*;
-                const child_oid = try t.rebuildNode(io, &child_node, child_prefix, entries, consumed, db, filling);
-                child_node.entry_count = @intCast(consumed.* - child_start);
-                child_node.oid = child_oid;
-                // An empty directory produces no tree entry and no node.
-                if (child_node.entry_count == 0) {
-                    held = false;
-                    child_node.deinit(t.gpa);
-                } else {
-                    try builder.add(.tree, dir_name, child_oid);
-                    try kept.append(t.gpa, child_node);
-                    held = false;
-                }
+                const child_oid = try t.rebuildNode(io, child, child_prefix, entries, consumed, db, filling);
+                if (!child.isValid()) whole = false;
+                // The empty tree under a node left invalid is a directory
+                // of nothing but intents to add.
+                if (child.isValid() or !child_oid.eql(db.objectFormat().emptyTree())) try builder.add(.tree, dir_name, child_oid);
             } else {
                 // A staged conflict has no single tree to write.
                 if (entry.stage != 0) return error.CorruptCacheTree;
-                try builder.add(entry.mode, rest, entry.oid);
+                if (entry.intent_to_add) whole = false else try builder.add(entry.mode, rest, entry.oid);
                 consumed.* += 1;
             }
         }
 
-        for (node.children.items) |*child| child.deinit(t.gpa);
-        node.children.deinit(t.gpa);
-        // git keeps a node's children shortest name first, and by bytes
-        // among names of one length (a tree's, so unique), in that order.
-        std.mem.sortUnstable(CacheTreeNode, kept.items, {}, CacheTreeNode.lessThan);
-        node.children = kept;
-        // The node holds them now: a failure writing its tree below frees
-        // them once, with the node, and not here as well.
-        kept = .empty;
-
         const bytes = try builder.build();
         defer t.gpa.free(bytes);
         const oid = if (filling) |open| try db.writeInto(io, open, .tree, bytes) else try db.write(io, .tree, bytes);
-        node.entry_count = @intCast(consumed.* - start);
-        node.oid = oid;
+        var kept: usize = 0;
+        for (node.children.items) |*child| {
+            if (child.used) {
+                node.children.items[kept] = child.*;
+                kept += 1;
+            } else child.deinit(t.gpa);
+        }
+        node.children.shrinkRetainingCapacity(kept);
+        node.entry_count = if (whole) @intCast(consumed.* - start) else -1;
+        node.oid = if (whole) oid else null;
         return oid;
     }
 };
@@ -748,6 +796,11 @@ pub const Index = struct {
     version: u32 = 0,
     /// Sorted by path and then by stage.
     entries: std.ArrayList(Entry) = .empty,
+    /// How many entries adding and removing has moved within `entries`, the
+    /// copies of a merge among them: what a change of many paths costs
+    /// beyond the paths themselves. Nothing depends on it; it is how a
+    /// caller, or a test, sees that a batch of changes stayed one pass.
+    entries_moved: u64 = 0,
     cache_tree: ?CacheTree = null,
     resolve_undo: ?ResolveUndo = null,
     /// `UNTR`, the untracked cache, kept true as entries come and go.
@@ -850,22 +903,20 @@ pub const Index = struct {
         const git_dir = if (options.git_dir) |kept| kept.get() else dir;
         const kind = options.kind;
         const timestamp_resolution = options.timestamp_resolution;
-        const bytes = (try fs.readFileAlloc(gpa, io, dir, sub_path, 1 << 31)) orelse {
+        const file = (try fs.readFileStated(gpa, io, dir, sub_path, 1 << 31)) orelse {
             var empty = initEmpty(gpa, kind);
             empty.protect = options.protect;
             return empty;
         };
-        defer gpa.free(bytes);
+        defer gpa.free(file.bytes);
 
-        var index = try parse(gpa, kind, bytes);
+        var index = try parse(gpa, kind, file.bytes);
         errdefer index.deinit();
         index.protect = options.protect;
 
-        if (dir.statFile(io, sub_path, .{})) |stat| {
-            const s = fs.Stat.fromIo(stat, .{});
-            index.racy_cutoff_sec = s.mtime_sec;
-            index.racy_cutoff_nsec = s.mtime_nsec;
-        } else |err| if (err == error.Canceled) return error.Canceled;
+        // The time of the file these entries came from, whatever a writer
+        // has put at its name since.
+        index.datedBy(file.stat);
         // How much of that cutoff's nanoseconds means anything is a property
         // of the filesystem, and it is measured rather than assumed. It is
         // measured here because this is where the cutoff is taken and
@@ -1069,13 +1120,13 @@ pub const Index = struct {
         index.was_split = true;
         if (index.split) |*old| old.deinit(gpa);
         index.split = .{ .base = if (base.isZero()) null else base };
+        if (index.split_delete) |*old| old.deinit();
+        index.split_delete = null;
+        if (index.split_replace) |*old| old.deinit();
+        index.split_replace = null;
 
         var rest = data[raw_len..];
-        if (rest.len == 0) {
-            index.split_delete = null;
-            index.split_replace = null;
-            return;
-        }
+        if (rest.len == 0) return;
         var deletes = try ewah.read(gpa, rest);
         errdefer deletes.bits.deinit();
         rest = rest[deletes.len..];
@@ -1343,13 +1394,16 @@ pub const Index = struct {
         _ = names_path.checked(path, .{ .use = .worktree, .protect = index.protect, .symlink = entry.mode == .symlink }) catch return error.UnsafePath;
     }
 
-    /// Add or replace an entry. `entry.path` is copied.
+    /// Add or replace an entry. `entry.path` is copied. The cache tree
+    /// forgets the directories above it, unless the entry replaces one that
+    /// says the same but for its stat and its flags.
     pub fn add(index: *Index, entry: Entry) AddError!void {
         try index.verifyPath(entry);
         const at = index.position(entry.path, entry.stage);
         if (at < index.entries.items.len) {
             const existing = &index.entries.items[at];
             if (Entry.order(existing.*, entry) == .eq) {
+                if (!sameInTree(existing.*, entry)) index.treeChanged(entry.path);
                 var replacement = entry;
                 replacement.path = existing.path;
                 existing.* = replacement;
@@ -1360,15 +1414,30 @@ pub const Index = struct {
         copy.path = try index.gpa.dupe(u8, entry.path);
         errdefer index.gpa.free(copy.path);
         try index.entries.insert(index.gpa, at, copy);
-        index.untrackedJoined(entry.path);
+        index.entries_moved += index.entries.items.len - at - 1;
+        index.joinedOrLeft(entry.path);
     }
 
     /// A path that joined or left the index: the untracked cache's
     /// directories for it are out of date, as git's
     /// `untracked_cache_add_to_index` and `untracked_cache_remove_from_index`
-    /// say.
-    fn untrackedJoined(index: *Index, path: []const u8) void {
+    /// say, and so are the cache tree's.
+    fn joinedOrLeft(index: *Index, path: []const u8) void {
         if (index.untracked) |*cache| cache.invalidatePath(path);
+        index.treeChanged(path);
+    }
+
+    /// What the index holds at `path` is not what its cache tree was built
+    /// from.
+    fn treeChanged(index: *Index, path: []const u8) void {
+        if (index.cache_tree) |*tree| tree.invalidate(path);
+    }
+
+    /// Whether two entries at one path and stage are the same in the tree
+    /// written from them, so that one may replace the other and leave the
+    /// cache tree as it is: a stat brought up to date is no change to it.
+    fn sameInTree(a: Entry, b: Entry) bool {
+        return a.oid.eql(b.oid) and a.mode == b.mode and a.intent_to_add == b.intent_to_add;
     }
 
     /// Add many entries at once: sorted among themselves and merged in.
@@ -1423,10 +1492,11 @@ pub const Index = struct {
                 },
                 .gt => {
                     merged.appendAssumeCapacity(fresh[j]);
-                    index.untrackedJoined(fresh[j].path);
+                    index.joinedOrLeft(fresh[j].path);
                     j += 1;
                 },
                 .eq => {
+                    if (!sameInTree(old[i], fresh[j])) index.treeChanged(fresh[j].path);
                     gpa.free(old[i].path);
                     merged.appendAssumeCapacity(fresh[j]);
                     i += 1;
@@ -1434,6 +1504,7 @@ pub const Index = struct {
                 },
             }
         }
+        index.entries_moved += old.len;
         index.entries.deinit(gpa);
         index.entries = merged;
     }
@@ -1451,10 +1522,13 @@ pub const Index = struct {
         var write_at: usize = 0;
         for (list, 0..) |entry, read_at| {
             if (std.sort.binarySearch([]const u8, paths, entry.path, orderPath) != null) {
-                index.untrackedJoined(entry.path);
+                index.joinedOrLeft(entry.path);
                 continue;
             }
-            std.mem.swap(Entry, &list[write_at], &list[read_at]);
+            if (write_at != read_at) {
+                std.mem.swap(Entry, &list[write_at], &list[read_at]);
+                index.entries_moved += 1;
+            }
             write_at += 1;
         }
         for (list[write_at..]) |entry| index.gpa.free(entry.path);
@@ -1468,10 +1542,17 @@ pub const Index = struct {
         var end = at;
         while (end < index.entries.items.len and std.mem.eql(u8, index.entries.items[end].path, path)) end += 1;
         if (end == at) return 0;
-        index.untrackedJoined(path);
+        index.joinedOrLeft(path);
         for (index.entries.items[at..end]) |e| index.gpa.free(e.path);
-        index.entries.replaceRangeAssumeCapacity(at, end - at, &.{});
+        index.dropRange(at, end);
         return end - at;
+    }
+
+    /// Take the entries from `at` up to `end`, their paths already freed,
+    /// out of the list.
+    fn dropRange(index: *Index, at: usize, end: usize) void {
+        index.entries_moved += index.entries.items.len - end;
+        index.entries.replaceRangeAssumeCapacity(at, end - at, &.{});
     }
 
     /// Move the stage-0 entry at `from` to `to`, whole, as git's
@@ -1486,10 +1567,6 @@ pub const Index = struct {
         // Refused before anything moves, so a refusal leaves the index whole.
         try index.verifyPath(moved);
         moved.shared_at = 0;
-        if (index.cache_tree) |*tree| {
-            tree.invalidate(from);
-            tree.invalidate(to);
-        }
         _ = index.remove(from);
         _ = index.remove(to);
         _ = try index.removeDirectory(to);
@@ -1506,15 +1583,14 @@ pub const Index = struct {
     pub fn removeDirectory(index: *Index, dir: []const u8) Allocator.Error!usize {
         const prefix = try index.gpa.print("{s}/", .{dir});
         defer index.gpa.free(prefix);
-        var removed: usize = 0;
         const at = index.position(prefix, 0);
-        while (at < index.entries.items.len and std.mem.startsWith(u8, index.entries.items[at].path, prefix)) {
-            index.untrackedJoined(index.entries.items[at].path);
-            index.gpa.free(index.entries.items[at].path);
-            _ = index.entries.orderedRemove(at);
-            removed += 1;
+        var end = at;
+        while (end < index.entries.items.len and std.mem.startsWith(u8, index.entries.items[end].path, prefix)) : (end += 1) {
+            index.joinedOrLeft(index.entries.items[end].path);
+            index.gpa.free(index.entries.items[end].path);
         }
-        return removed;
+        if (end != at) index.dropRange(at, end);
+        return end - at;
     }
 
     /// Remember a conflict stage that is leaving the index, as git's
@@ -1543,22 +1619,18 @@ pub const Index = struct {
 
     /// Remove `path`'s conflict stages, remembering each with
     /// `recordResolveUndo`, as git does when a stage-0 entry replaces them.
-    /// Returns how many went.
+    /// Returns how many went. `path` may be an entry's own: it is read
+    /// before any is freed.
     pub fn resolveStages(index: *Index, path: []const u8) Allocator.Error!usize {
-        var removed: usize = 0;
-        var at = index.position(path, 1);
-        while (at < index.entries.items.len and std.mem.eql(u8, index.entries.items[at].path, path)) {
-            const entry = index.entries.items[at];
-            if (entry.stage == 0) {
-                at += 1;
-                continue;
-            }
-            try index.recordResolveUndo(entry);
-            index.gpa.free(entry.path);
-            _ = index.entries.orderedRemove(at);
-            removed += 1;
-        }
-        return removed;
+        const at = index.position(path, 1);
+        var end = at;
+        while (end < index.entries.items.len and std.mem.eql(u8, index.entries.items[end].path, path)) end += 1;
+        if (end == at) return 0;
+        for (index.entries.items[at..end]) |entry| try index.recordResolveUndo(entry);
+        index.treeChanged(path);
+        for (index.entries.items[at..end]) |entry| index.gpa.free(entry.path);
+        index.dropRange(at, end);
+        return end - at;
     }
 
     /// Forget what resolutions replaced, as git's `unpack_trees` does when
@@ -1569,9 +1641,23 @@ pub const Index = struct {
         index.resolve_undo = null;
     }
 
-    /// Drop every entry, leaving the extensions alone.
+    /// The entries are now exactly those of `tree`, one for each of its
+    /// paths, as a checkout, a reset or a merge leaves them: the cache tree
+    /// is told so rather than rebuilt, and no resolution is remembered, as
+    /// git's `unpack_trees` leaves an index. The directories in the cache
+    /// tree stay what the changes that led here left them.
+    pub fn recordTree(index: *Index, tree: Oid) Allocator.Error!void {
+        const cache = try index.cacheTree();
+        cache.root.entry_count = @intCast(index.entries.items.len);
+        cache.root.oid = tree;
+        index.dropResolveUndo();
+    }
+
+    /// Drop every entry. The cache tree and the untracked cache forget
+    /// what they held of them; the other extensions are left alone.
     pub fn clear(index: *Index) void {
         if (index.untracked) |*cache| cache.invalidateAll();
+        if (index.cache_tree) |*tree| tree.invalidateAll();
         for (index.entries.items) |e| index.gpa.free(e.path);
         index.entries.clearRetainingCapacity();
     }
@@ -1654,6 +1740,7 @@ pub const Index = struct {
     /// from.
     pub fn writeShared(index: *Index, io: Io, git_dir: Io.Dir, options: WriteOptions) Self.WriteError!Io.Timestamp {
         if (index.sparse) return error.SparseSplitIndex;
+        try index.smudgeRacy(options);
         var bytes: Io.Writer.Allocating = .init(index.gpa);
         defer bytes.deinit();
         index.writeBody(&bytes.writer, options, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
@@ -1807,16 +1894,25 @@ pub const Index = struct {
     /// the index was read, as git's `repo_hold_locked_index` takes it.
     pub fn commitTo(index: *Index, io: Io, lock: *fs.LockFile, options: WriteOptions) Self.WriteError!void {
         index.writeTo(lock.writer(), options) catch |err| return lock.failure(err);
+        // `writeTo` flushed, so the lock's file has the time it keeps. It is
+        // taken before the rename, as git's `do_write_index` takes it: after
+        // it the name may be another writer's file.
+        const written: ?Io.File.Stat = lock.lock.file().stat(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => null,
+        };
         try lock.commit(io);
-        // The file just written is the racy cutoff from now on, as git's
-        // `do_write_index` takes it: an entry written in its second is
-        // racy for a caller that keeps this index and does not read it
-        // again.
-        if (lock.dir.get().statFile(io, lock.target, .{})) |stat| {
-            const s = fs.Stat.fromIo(stat, .{});
-            index.racy_cutoff_sec = s.mtime_sec;
-            index.racy_cutoff_nsec = s.mtime_nsec;
-        } else |err| if (err == error.Canceled) return error.Canceled;
+        // The file just written is the racy cutoff from now on: an entry
+        // written in its second is racy for a caller that keeps this index
+        // and does not read it again.
+        if (written) |stat| index.datedBy(stat);
+    }
+
+    /// Take `stat`, the index file's own, as the racy cutoff.
+    fn datedBy(index: *Index, stat: Io.File.Stat) void {
+        const s = fs.Stat.fromIo(stat, .{});
+        index.racy_cutoff_sec = s.mtime_sec;
+        index.racy_cutoff_nsec = s.mtime_nsec;
     }
 
     /// Errors from `writeTo`.
@@ -1827,8 +1923,23 @@ pub const Index = struct {
     /// Used by `write`, and by a caller that wants the bytes without a file —
     /// a test comparing them against git's, for instance.
     pub fn writeTo(index: *Index, w: *Io.Writer, options: WriteOptions) WriteToError!void {
+        try index.smudgeRacy(options);
         if (index.split) |*split| if (split.base) |base| return index.writeSplitTo(w, options, split, base);
         return index.writeBody(w, options, .{ .entries = index.entries.items });
+    }
+
+    /// git's `ce_smudge_racily_clean_entry`, over every entry: a racily
+    /// clean one's recorded size becomes zero, so that a later stat
+    /// comparison cannot decide the file is unchanged on the strength of a
+    /// size that was never checked. It is the entry that changes and not
+    /// only the file written, since the write moves the racy cutoff past an
+    /// entry the caller may keep.
+    fn smudgeRacy(index: *Index, options: WriteOptions) Io.Cancelable!void {
+        for (index.entries.items) |*entry| {
+            if (!index.isRacy(entry.*)) continue;
+            const changed = if (options.racy) |r| try r.changed(r, index, entry.*) else true;
+            if (changed) entry.stat.size = 0;
+        }
     }
 
     /// What `writeBody` lays down.
@@ -1910,7 +2021,7 @@ pub const Index = struct {
                 block_count = 0;
                 starts_block = true;
             }
-            try index.writeEntry(out, entry, name, version, previous_path, starts_block, options);
+            try index.writeEntry(out, entry, name, version, previous_path, starts_block);
             previous_path = name;
             block_count += 1;
         }
@@ -1941,21 +2052,13 @@ pub const Index = struct {
     /// then the path, prefix-compressed against `previous` from version 4
     /// on unless the entry starts an `IEOT` block, and NUL-padded to eight
     /// bytes before it.
-    fn writeEntry(index: *const Index, out: *Io.Writer, entry: Entry, name: []const u8, version: u32, previous: []const u8, starts_block: bool, options: WriteOptions) (Io.Writer.Error || Io.Cancelable)!void {
+    fn writeEntry(index: *const Index, out: *Io.Writer, entry: Entry, name: []const u8, version: u32, previous: []const u8, starts_block: bool) Io.Writer.Error!void {
         aegis.assert.invariant(name.len <= std.math.maxInt(u16), "writeTo refuses a path past 65535 bytes before it writes an entry");
         aegis.assert.invariant(version >= 3 or !entry.needsExtendedFlags(), "version >= 3 or !entry.needsExtendedFlags()");
         const raw_len = index.kind.rawLen();
         var fixed: [40 + hash.max_raw_len + 4]u8 = @splat(0);
 
-        // git truncates a racily-clean entry's recorded size to zero, so
-        // that a later stat comparison cannot decide the file is
-        // unchanged on the strength of a size that was never checked.
-        var stat = entry.stat;
-        if (index.isRacy(entry)) {
-            const changed = if (options.racy) |r| try r.changed(r, index, entry) else true;
-            if (changed) stat.size = 0;
-        }
-
+        const stat = entry.stat;
         std.mem.writeInt(u32, fixed[0..4], stat.ctime_sec, .big);
         std.mem.writeInt(u32, fixed[4..8], stat.ctime_nsec, .big);
         std.mem.writeInt(u32, fixed[8..12], stat.mtime_sec, .big);
@@ -2236,7 +2339,7 @@ test "a valid cache-tree root must cover every index entry" {
     );
 }
 
-test "a rebuild that meets a conflict frees the directory it took out of the tree" {
+test "a rebuild that meets a conflict leaves the directory above it invalid and every node whole" {
     const gpa = std.testing.allocator;
     var tree = try CacheTree.empty(gpa);
     defer tree.deinit();
@@ -2255,6 +2358,44 @@ test "a rebuild that meets a conflict frees the directory it took out of the tre
     var db = try odb_mod.Odb.openAt(gpa, std.testing.io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
     defer db.deinit(std.testing.io);
     try expect.failure(error.CorruptCacheTree, tree.rebuild(std.testing.io, &entries, &db));
+    try std.testing.expect(!tree.root.isValid());
+    try expect.equal(@as(usize, 1), tree.root.children.items.len);
+    const left = tree.get("dir").?;
+    try std.testing.expect(!left.isValid());
+    try std.testing.expect(tree.get("dir/sub").?.isValid());
+}
+
+test "a rebuild into a pack that meets a conflict leaves no directory naming a tree of that pack" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try odb_mod.Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    defer db.deinit(io);
+    var tree = try CacheTree.empty(gpa);
+    defer tree.deinit();
+
+    // the first directory's tree is written before the second one's
+    // conflict is met
+    const blob = try db.write(io, .blob, "a file\n");
+    var entries = [_]Entry{
+        .{ .path = "one/a.txt", .oid = blob, .mode = .file },
+        .{ .path = "two/a.txt", .oid = blob, .mode = .file, .stage = 2 },
+    };
+    {
+        const open = try db.beginPack(io, .{});
+        defer db.abortPack(io, open);
+        try expect.failure(error.CorruptCacheTree, tree.rebuildInto(io, &entries, &db, open));
+    }
+    try std.testing.expect(!tree.root.isValid());
+    try std.testing.expect(tree.get("one") == null);
+
+    // the conflict settled, every tree the next rebuild names is there
+    entries[1].stage = 0;
+    const root = try tree.rebuild(io, &entries, &db);
+    try std.testing.expect(try db.exists(io, root));
+    try std.testing.expect(try db.exists(io, tree.get("one").?.oid.?));
+    try std.testing.expect(try db.exists(io, tree.get("two").?.oid.?));
 }
 
 test "a cache tree cut short after a directory's name frees it once" {
@@ -2263,6 +2404,50 @@ test "a cache tree cut short after a directory's name frees it once" {
     try expect.failure(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\n"));
     // the subtree is read whole but names a child of its own that is missing
     try expect.failure(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 1\ndir\x00-1 1\n"));
+}
+
+test "a cache tree's directories are held in git's order whatever order they come in, and a name given twice drops it" {
+    const gpa = std.testing.allocator;
+    var tree = try CacheTree.parse(gpa, .sha1, "\x00-1 4\nbb\x00-1 0\nc\x00-1 0\na\x00-1 0\nab\x00-1 0\n");
+    defer tree.deinit();
+    for ([_][]const u8{ "a", "c", "ab", "bb" }, tree.root.children.items) |name, node| {
+        try std.testing.expectEqualStrings(name, node.name);
+        try std.testing.expect(tree.get(name) != null);
+    }
+    try std.testing.expect(tree.get("b") == null and tree.get("abc") == null);
+    try expect.failure(error.CorruptCacheTree, CacheTree.parse(gpa, .sha1, "\x00-1 3\na\x00-1 0\nb\x00-1 0\na\x00-1 0\n"));
+}
+
+test "a directory is found among its siblings in as many comparisons as halving them takes" {
+    const gpa = std.testing.allocator;
+    const Counted = struct {
+        name: CacheTreeNode.Name,
+        compared: *usize,
+
+        fn order(key: @This(), node: CacheTreeNode) std.math.Order {
+            key.compared.* += 1;
+            return key.name.order(node);
+        }
+    };
+    for ([_]usize{ 128, 256 }) |count| {
+        var root: CacheTreeNode = .{ .name = try gpa.dupe(u8, ""), .entry_count = -1, .oid = null, .children = .empty };
+        defer root.deinit(gpa);
+        for (0..count) |i| {
+            const name = try gpa.print("d{d}", .{i});
+            root.children.append(gpa, .{ .name = name, .entry_count = -1, .oid = null, .children = .empty }) catch |err| {
+                gpa.free(name);
+                return err;
+            };
+        }
+        std.mem.sortUnstable(CacheTreeNode, root.children.items, {}, CacheTreeNode.lessThan);
+        for (root.children.items) |*node| {
+            var compared: usize = 0;
+            const key: Counted = .{ .name = .{ .bytes = node.name }, .compared = &compared };
+            try std.testing.expect(CacheTreeNode.childIn(root.children.items, key) == node);
+            try std.testing.expect(root.child(node.name) == node);
+            try std.testing.expect(compared <= std.math.log2_int(usize, count) + 1);
+        }
+    }
 }
 
 test "an index that gives its cache tree twice keeps the later one and leaks neither" {
@@ -2283,6 +2468,49 @@ test "an index that gives its cache tree twice keeps the later one and leaks nei
     var back = try Index.parse(gpa, .sha1, twice);
     defer back.deinit();
     try std.testing.expect(back.cache_tree != null);
+}
+
+test "an index that gives its link twice keeps the later one and leaks neither" {
+    const gpa = std.testing.allocator;
+    var index: Index = .initEmpty(gpa, .sha1);
+    defer index.deinit();
+    try index.add(.{ .path = "a.txt", .oid = Oid.zero(.sha1), .mode = .file });
+    const plain = try index.toBytes(.{ .skip_hash = true });
+    defer gpa.free(plain);
+    const trailer = plain.len - Kind.sha1.rawLen();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try bytes.appendSlice(gpa, plain[0..trailer]);
+    // Each deletes one shared entry and replaces another; the last names
+    // its shared index and no more.
+    const base = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    for ([_]?u32{ 3, 7, null }, 1..) |deleted, given| {
+        var link: std.ArrayList(u8) = .empty;
+        defer link.deinit(gpa);
+        try link.appendSlice(gpa, base.raw());
+        if (deleted) |at| for ([_]u32{ at, at + 1 }) |position| {
+            const bitmap = try ewah.writePositions(gpa, &.{position});
+            defer gpa.free(bitmap);
+            try link.appendSlice(gpa, bitmap);
+        };
+        try bytes.appendSlice(gpa, "link");
+        var size: [4]u8 = undefined;
+        std.mem.writeInt(u32, &size, @intCast(link.items.len), .big);
+        try bytes.appendSlice(gpa, &size);
+        try bytes.appendSlice(gpa, link.items);
+
+        const whole = try std.mem.concat(gpa, u8, &.{ bytes.items, plain[trailer..] });
+        defer gpa.free(whole);
+        var back = try Index.parse(gpa, .sha1, whole);
+        defer back.deinit();
+        errdefer std.debug.print("link given {d} times\n", .{given});
+        const at = deleted orelse {
+            try std.testing.expect(back.split_delete == null and back.split_replace == null);
+            continue;
+        };
+        try expect.equalSlices(u32, &.{at}, back.split_delete.?.positions);
+        try expect.equalSlices(u32, &.{at + 1}, back.split_replace.?.positions);
+    }
 }
 
 test "the trailer index.skipHash asks for is zeros, and reads back as skipped" {
@@ -2586,6 +2814,44 @@ test "an index read from a disk measures the filesystem it was read from" {
     try std.testing.expect(index.timestamp_resolution.measured);
     try std.testing.expect(index.timestamp_resolution.ns >= 1);
     try std.testing.expect(index.timestamp_resolution.ns <= std.time.ns_per_s);
+}
+
+/// An Io that puts "index.new" in the place of "index" as the first file
+/// is closed: another writer's rename between a read of the file and
+/// whatever looks at its name next.
+const Replacing = shakedown.Layer(struct { dir: Io.Dir, done: bool = false }, .{ .fileClose = replacingClose });
+
+fn replacingClose(userdata: ?*anyopaque, files: []const Io.File) void {
+    const l = Replacing.of(userdata);
+    l.base.vtable.fileClose(l.base.userdata, files);
+    if (l.state.done) return;
+    l.state.done = true;
+    l.state.dir.rename("index.new", l.state.dir, "index", l.base) catch |err| std.debug.panic("rename: {t}", .{err});
+}
+
+test "an index's racy cutoff is the time of the file its entries were read from, whatever is at the name by then" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "index", "index.new" }, [_]i96{ 1000, 2000 }) |name, seconds| {
+        var written: Index = .initEmpty(gpa, .sha1);
+        defer written.deinit();
+        try written.add(.{ .path = name, .oid = Oid.zero(.sha1), .mode = .file });
+        try written.write(io, tmp.dir, name, .{});
+        try fs.setTimestamps(io, tmp.dir, name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
+    }
+    var replacing: Replacing = .init(io, .{ .dir = tmp.dir });
+    var index = try Index.read(gpa, replacing.io(), tmp.dir, "index", .{ .kind = .sha1, .timestamp_resolution = .nanosecond });
+    defer index.deinit();
+    try std.testing.expect(replacing.state.done);
+    try std.testing.expect(index.find("index") != null);
+    try expect.equal(@as(u32, 1000), index.racy_cutoff_sec);
+    // Read again, the other file with its own time.
+    var again = try Index.read(gpa, io, tmp.dir, "index", .{ .kind = .sha1, .timestamp_resolution = .nanosecond });
+    defer again.deinit();
+    try std.testing.expect(again.find("index.new") != null);
+    try expect.equal(@as(u32, 2000), again.racy_cutoff_sec);
 }
 
 test "index read options preserve a measured resolution for both object formats" {
@@ -2958,7 +3224,8 @@ test "a conflict's stages leave with their resolution remembered, in path order"
         try index.add(.{ .path = p, .oid = two, .mode = .exec, .stage = 3 });
     }
     try expect.equal(@as(usize, 2), try index.resolveStages("z"));
-    try expect.equal(@as(usize, 2), try index.resolveStages("m"));
+    // Named by the path of one of the entries that go.
+    try expect.equal(@as(usize, 2), try index.resolveStages(index.entries.items[0].path));
     try expect.equal(@as(usize, 0), index.entries.items.len);
     const undo = index.resolve_undo.?;
     try expect.equal(@as(usize, 2), undo.entries.items.len);
@@ -2994,6 +3261,26 @@ test "an entry added many at once replaces the one already there, whatever the c
     try index.addMany(&batch);
     try expect.equal(@as(usize, 300), index.entries.items.len);
     for (index.entries.items) |entry| try std.testing.expect(entry.oid.eql(new));
+}
+
+test "a directory removed moves what follows it once, however many entries it holds" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 50, 100 }) |count| {
+        var index: Index = .initEmpty(gpa, .sha1);
+        defer index.deinit();
+        var names: [100][8]u8 = undefined;
+        var batch: [100]Entry = undefined;
+        for (batch[0..count], names[0..count], 0..) |*entry, *name, i| {
+            entry.* = .{ .path = try std.mem.print(name, "d/f{d:0>4}", .{i}), .oid = Oid.zero(.sha1), .mode = .file };
+        }
+        try index.addMany(batch[0..count]);
+        try index.addMany(&.{ .{ .path = "a", .oid = Oid.zero(.sha1), .mode = .file }, .{ .path = "y", .oid = Oid.zero(.sha1), .mode = .file }, .{ .path = "z", .oid = Oid.zero(.sha1), .mode = .file } });
+        const before = index.entries_moved;
+        try expect.equal(count, try index.removeDirectory("d"));
+        try expect.equal(@as(u64, 2), index.entries_moved - before);
+        try expect.equal(@as(usize, 3), index.entries.items.len);
+        for ([_][]const u8{ "a", "y", "z" }, index.entries.items) |path, entry| try std.testing.expectEqualStrings(path, entry.path);
+    }
 }
 
 /// All errors reported by this namespace.

@@ -17,6 +17,7 @@ const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 
 const object = @import("object.zig");
+const crud = @import("crud.zig");
 const trailer = @import("trailer.zig");
 const config_mod = @import("../config/config.zig");
 
@@ -338,11 +339,19 @@ pub fn appendCherryPicked(gpa: Allocator, msg: *std.ArrayList(u8), hex: []const 
     try msg.appendSlice(gpa, ")\n");
 }
 
+/// The line `appendSignoff` puts in, `who` written as a commit's ident is.
+/// The caller frees it with `gpa`.
+pub fn signoffLine(gpa: Allocator, who: object.Signature) Allocator.Error![]u8 {
+    const person = try crud.person(gpa, who.name, who.email);
+    defer gpa.free(person);
+    return gpa.print("Signed-off-by: {s}\n", .{person});
+}
+
 /// `--signoff`: `Signed-off-by: Name <email>`, after a blank line unless the
 /// message already ends in trailers, and not again when it is already the
 /// last one.
 pub fn appendSignoff(gpa: Allocator, msg: *std.ArrayList(u8), who: object.Signature, settings: trailer.Settings) Allocator.Error!void {
-    const line = try gpa.print("Signed-off-by: {s} <{s}>\n", .{ who.name, who.email });
+    const line = try signoffLine(gpa, who);
     defer gpa.free(line);
     try completeLine(gpa, msg);
     const footer: Footer = if (std.mem.eql(u8, msg.items, line))
@@ -476,6 +485,23 @@ test "a sign-off goes after a blank line, joins a trailer block, and is not repe
         try appendSignoff(gpa, &msg, who, .{});
         try std.testing.expectEqualStrings(case.out, msg.items);
     }
+}
+
+test "a sign-off names the person the commit's ident does" {
+    const gpa = std.testing.allocator;
+    const who: object.Signature = .{ .name = "Ada\n <Lovelace>,", .email = " a@b ", .when_secs = 0, .offset_minutes = 0 };
+    var ident: std.Io.Writer.Allocating = .init(gpa);
+    defer ident.deinit();
+    try who.write(&ident.writer, .strict);
+    try std.testing.expectEqualStrings("Ada Lovelace <a@b> 0 +0000", ident.written());
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(gpa);
+    try msg.appendSlice(gpa, "subject\n");
+    try appendSignoff(gpa, &msg, who, .{});
+    try std.testing.expectEqualStrings("subject\n\nSigned-off-by: Ada Lovelace <a@b>\n", msg.items);
+    // The same person again adds nothing.
+    try appendSignoff(gpa, &msg, .{ .name = "Ada Lovelace", .email = "a@b", .when_secs = 0, .offset_minutes = 0 }, .{});
+    try std.testing.expectEqualStrings("subject\n\nSigned-off-by: Ada Lovelace <a@b>\n", msg.items);
 }
 
 test "fuzz: trailer detection and cleanup take any bytes" {

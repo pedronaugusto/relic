@@ -12,6 +12,7 @@ const collect_test = @import("collect_test.zig");
 const run_mod = @import("run.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fs = @import("../fs/fs.zig");
+const hash = @import("../hash/hash.zig");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
 const gpa = std.testing.allocator;
@@ -526,6 +527,33 @@ test "the commit-graph task writes the changed-path filters git's does: changedP
             std.debug.print("commit-graph case {d}\n", .{n});
             return err;
         };
+    }
+}
+
+test "the commit-graph task's condition counts down to a shallow repository's boundary, as git's does" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |message, i| try shared.commitAt(&repo, testgit.fixture_date + @as(i64, @intCast(i)) * 60, message);
+    // Two commits, and nothing below them, as a clone of that depth leaves.
+    const boundary = try repo.line(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(boundary);
+    const below = try repo.line(io, &.{ "rev-parse", "HEAD~2" });
+    defer gpa.free(below);
+    const text = try gpa.print("{s}\n", .{boundary});
+    defer gpa.free(text);
+    try repo.writeFile(io, ".git/shallow", text);
+    try repo.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+    try repo.exec(io, &.{ "prune", "--expire=now" });
+    try repo.exec(io, &.{ "maintenance", "run", "--quiet", "--auto", "--task=commit-graph" });
+    for ([_][]const u8{ "100", "3", "2" }, [_]bool{ false, false, true }) |limit, needed| {
+        try repo.setConfig(io, "maintenance.commit-graph.auto", limit);
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        try std.testing.expect(!try native.objectDatabase().exists(io, try hash.Oid.parse(.sha1, below)));
+        const options: run_mod.RunOptions = .{ .clock = .{ .now = Io.Clock.real.now(io) }, .auto = true, .tasks = &.{.commit_graph} };
+        try expect.equal(needed, try run_mod.isNeeded(gpa, io, &native, options));
+        const report = try run_mod.run(gpa, io, &native, options);
+        try std.testing.expect(report.succeeded());
     }
 }
 

@@ -38,6 +38,64 @@ pub fn configuredStyle(config: *const config_mod.Config) error{InvalidConflictSt
     return style;
 }
 
+/// What `ll_merge` merges a path's contents with.
+pub const Driver = struct {
+    kind: Kind = .text,
+    /// How many characters each marker is.
+    marker_size: u32 = 7,
+
+    /// `text` the line merge, `binary` our side whole with a conflict,
+    /// `union_` the line merge keeping both sides.
+    pub const Kind = enum { text, binary, union_ };
+};
+
+/// What a merge driver is chosen from beside a path's attributes.
+pub const Drivers = struct {
+    /// The names `merge.<name>.driver` configures: programs, refused.
+    configured: []const []const u8 = &.{},
+    /// `merge.default`, the driver of a path whose `merge` attribute says
+    /// nothing. Text when `null`.
+    default: ?[]const u8 = null,
+
+    /// What `config` says of them, the list `arena`'s.
+    pub fn read(arena: Allocator, config: *const config_mod.Config) Allocator.Error!Drivers {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try config.subsections(arena, "merge")) |name| {
+            const key = try arena.print("merge.{s}.driver", .{name});
+            if (config.get(key) != null) try out.append(arena, name);
+        }
+        return .{ .configured = out.items, .default = config.get("merge.default") };
+    }
+
+    /// git's `find_ll_merge_driver`, and the `conflict-marker-size` beside
+    /// it: a set `merge` is text, an unset one binary, a name the driver of
+    /// that name, and nothing said the default. `null` is a path with no
+    /// attributes to read.
+    pub fn of(d: Drivers, applied: ?attributes.Attributes) error{UnsupportedMergeDriver}!Driver {
+        const said = applied orelse return .{ .kind = try d.named(d.default) };
+        var driver: Driver = .{ .marker_size = said.conflictMarkerSize() };
+        driver.kind = if (said.get("merge")) |state| switch (state) {
+            .unset => .binary,
+            .set => .text,
+            .unspecified => try d.named(d.default),
+            .value => |name| try d.named(name),
+        } else try d.named(d.default);
+        return driver;
+    }
+
+    /// The driver `name` names: a configured one is a program, refused; a
+    /// built-in one is itself; anything else, or none, is text.
+    fn named(d: Drivers, asked: ?[]const u8) error{UnsupportedMergeDriver}!Driver.Kind {
+        const name = asked orelse return .text;
+        for (d.configured) |configured| {
+            if (std.mem.eql(u8, configured, name)) return error.UnsupportedMergeDriver;
+        }
+        if (std.mem.eql(u8, name, "binary")) return .binary;
+        if (std.mem.eql(u8, name, "union")) return .union_;
+        return .text;
+    }
+};
+
 /// What a conflict becomes: markers, or a side without them, as `-X ours`
 /// and `-X theirs` ask, or both sides, as `merge=union` does.
 pub const Resolve = parallax.merge.Resolve;

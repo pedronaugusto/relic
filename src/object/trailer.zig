@@ -473,18 +473,20 @@ pub fn block(arena: Allocator, settings: Settings, msg_in: []const u8, options: 
     const end = endOfLogMessage(msg, options.no_divider, settings.comment);
     const start = blockStart(settings, msg, end);
     var lines: std.ArrayList([]const u8) = .empty;
-    var last: ?usize = null;
+    // where the trailer the next line may continue starts: it is the last
+    // of `lines`, so the two are one stretch of `msg`
+    var open: ?usize = null;
     var at = start;
     while (at < end) {
         const next = @min(nextLine(msg, at), end);
         const piece = msg[at..next];
-        at = next;
-        if (last != null and ctype.isSpace(piece[0])) {
-            lines.items[last.?] = try std.mem.concat(arena, u8, &.{ lines.items[last.?], piece });
+        defer at = next;
+        if (open) |from| if (ctype.isSpace(piece[0])) {
+            lines.items[lines.items.len - 1] = msg[from..next];
             continue;
-        }
+        };
         try lines.append(arena, piece);
-        last = if (findSeparator(piece, settings.separators)) |sep| (if (sep >= 1) lines.items.len - 1 else null) else null;
+        open = if (findSeparator(piece, settings.separators)) |sep| (if (sep >= 1) at else null) else null;
     }
     const ll = lastLine(msg, start);
     return .{
@@ -875,11 +877,10 @@ pub fn processFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file_o
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
-    const slash = std.mem.findLastAny(u8, path, "/\\");
-    var parent = if (slash) |at| try dir.openDir(io, path[0..at], .{}) else dir;
-    defer if (slash != null) parent.close(io);
-    const base = if (slash) |at| path[at + 1 ..] else path;
-    try fs.atomicWrite(io, parent, base, result.written(), .{ .prefix = "git-interpret-trailers-", .permissions = .destination });
+    const parent_path = std.fs.path.dirname(path);
+    var parent = if (parent_path) |p| try dir.openDir(io, p, .{}) else dir;
+    defer if (parent_path != null) parent.close(io);
+    try fs.atomicWrite(io, parent, std.fs.path.basename(path), result.written(), .{ .prefix = "git-interpret-trailers-", .permissions = .destination });
 }
 
 /// git's `strbuf_complete_line`.

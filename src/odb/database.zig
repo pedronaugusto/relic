@@ -21,7 +21,50 @@ pub const Source = struct {
         exists: *const fn (source: *Source, io: Io, oid: hash.Oid) policy.Error!bool,
         /// See `Database.same`.
         same: *const fn (source: *Source, io: Io, oid: hash.Oid, ours: *Io.Reader, size: u64) policy.Error!bool,
+        /// Whether the object is there without a loose file: in a pack, or
+        /// the empty tree, which every database has.
+        in_pack: *const fn (source: *Source, oid: hash.Oid) policy.Error!bool,
+        /// Which fan-out directories the object directories hold, by the
+        /// byte that names each.
+        loose_fans: *const fn (source: *Source, io: Io) policy.Error!Fans,
+        /// Put in `names`, which allocates with `gpa`, the loose objects
+        /// whose names begin with `fan`.
+        loose_names: *const fn (source: *Source, io: Io, gpa: Allocator, fan: u8, names: *hash.Oid.Set) policy.Error!void,
     };
+};
+
+/// Fan-out directories, by the byte that names each.
+pub const Fans = std.bit_set.Static(256);
+
+/// Which names the database holds, asked of every object of a pack: as
+/// git's index-pack asks (`OBJECT_INFO_QUICK`), the packs first, then a
+/// listing of the loose objects, each fan-out directory listed once, when a
+/// name beginning with it is asked for. An object written loose since its
+/// directory was listed is not held.
+pub const Held = struct {
+    names: hash.Oid.Set = .empty,
+    /// The directories there are and not yet in `names`; `null` before the
+    /// first name no pack holds.
+    unlisted: ?Fans = null,
+
+    pub fn deinit(h: *Held, gpa: Allocator) void {
+        h.names.deinit(gpa);
+        h.* = undefined;
+    }
+
+    /// Whether `db` holds `oid`; `gpa` is the same at every call and at
+    /// `deinit`.
+    pub fn holds(h: *Held, db: Database, io: Io, gpa: Allocator, oid: hash.Oid) policy.Error!bool {
+        const vtable = db.source.vtable;
+        if (try vtable.in_pack(db.source, oid)) return true;
+        if (h.unlisted == null) h.unlisted = try vtable.loose_fans(db.source, io);
+        const fan = oid.raw()[0];
+        if (h.unlisted.?.isSet(fan)) {
+            try vtable.loose_names(db.source, io, gpa, fan, &h.names);
+            h.unlisted.?.unset(fan);
+        }
+        return h.names.contains(oid);
+    }
 };
 
 pub const Database = struct {

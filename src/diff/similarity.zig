@@ -8,8 +8,8 @@
 //! of 107927 buckets with git's own rolling hash -- so two different spans
 //! that land in one bucket count as the same, as they do in git -- and the
 //! score is the material the two share over the larger size, out of 60000.
-//! A carriage return before a newline is left out of a text blob's spans,
-//! and a pair whose sizes differ too much for the minimum is scored zero
+//! A carriage return before a newline is left out of a text blob's spans --
+//! text as a diff has it, where the path's driver may say -- and a pair whose sizes differ too much for the minimum is scored zero
 //! without being read. Only regular files are scored; git pairs anything
 //! else only when it is identical.
 
@@ -30,7 +30,7 @@ const hash_base: u32 = 107927;
 
 /// The score of `dst` as made from `src`, from 0 to `max_score`, as git's
 /// `estimate_similarity` gives it. A pair whose sizes alone rule out
-/// `minimum` scores 0.
+/// `minimum` scores 0. Each blob is text or not by its bytes.
 pub fn score(gpa: Allocator, src: []const u8, dst: []const u8, minimum: u32) Allocator.Error!u32 {
     if (sizesRuleOut(src.len, dst.len, minimum)) return 0;
     var src_spans = try spans(gpa, src);
@@ -42,11 +42,12 @@ pub fn score(gpa: Allocator, src: []const u8, dst: []const u8, minimum: u32) All
 
 /// Whether blobs of these sizes cannot reach `minimum`, or the destination
 /// is empty: the pair scores 0 without either being read.
-pub fn sizesRuleOut(src_len: usize, dst_len: usize, minimum: u32) bool {
+pub fn sizesRuleOut(src_len: u64, dst_len: u64, minimum: u32) bool {
     const max_size: u64 = @max(src_len, dst_len);
     const base_size: u64 = @min(src_len, dst_len);
     const delta_size = max_size - base_size;
-    if (max_size * (max_score - minimum) < delta_size * max_score) return true;
+    // A size is what an object's header says, which may be any number.
+    if (@as(u128, max_size) * (max_score - minimum) < @as(u128, delta_size) * max_score) return true;
     return dst_len == 0;
 }
 
@@ -97,11 +98,15 @@ pub fn scoreSpans(src: *const Spans, dst: *const Spans, minimum: u32) u32 {
 }
 
 /// git's `hash_chars`: cut `bytes` into spans and count each span's length
-/// against its bucket. The result is the caller's.
+/// against its bucket, text or not by the bytes. The result is the caller's.
 pub fn spans(gpa: Allocator, bytes: []const u8) Allocator.Error!Spans {
+    return spansAs(gpa, bytes, attributes.isBinaryForDiff(bytes));
+}
+
+/// `spans` of a blob that is binary or text as its path's diff driver says.
+pub fn spansAs(gpa: Allocator, bytes: []const u8, binary: bool) Allocator.Error!Spans {
     var list: std.ArrayList(Span) = .empty;
     defer list.deinit(gpa);
-    const is_text = !attributes.isBinaryForDiff(bytes);
     var n: u64 = 0;
     var accum1: u32 = 0;
     var accum2: u32 = 0;
@@ -110,7 +115,7 @@ pub fn spans(gpa: Allocator, bytes: []const u8) Allocator.Error!Spans {
         const c: u32 = bytes[i];
         const old_1 = accum1;
         // A carriage return before a newline is not counted in text.
-        if (is_text and c == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') continue;
+        if (!binary and c == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') continue;
         accum1 = (accum1 << 7) ^ (accum2 >> 25);
         accum2 = (accum2 << 7) ^ (old_1 >> 25);
         accum1 +%= c;
@@ -224,6 +229,11 @@ test "sizes too far apart score zero unread, and an empty destination scores zer
     try expect.equal(@as(u32, 0), try score(gpa, "a\n", "a\nb\nc\nd\n", default_minimum));
     try expect.equal(@as(u32, 0), try score(gpa, "", "", default_minimum));
     try expect.equal(max_score, try score(gpa, "same\n", "same\n", default_minimum));
+    // Sizes come from headers, and are weighed whatever they say.
+    const longest = std.math.maxInt(u64);
+    try std.testing.expect(sizesRuleOut(longest, 1, default_minimum));
+    try std.testing.expect(sizesRuleOut(longest, 0, 0));
+    try std.testing.expect(!sizesRuleOut(longest, longest, default_minimum));
     // A carriage return before a newline is not material in text.
     try std.testing.expect(try score(gpa, "one\r\ntwo\r\n", "one\ntwo\n", 0) > default_minimum);
 }

@@ -6,8 +6,10 @@ const expect = @import("../testing/expect.zig");
 const date = @import("../text.zig").date;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
+const testing_io = @import("../testing/io.zig");
 const fs = @import("../fs/fs.zig");
 const prune_mod = @import("prune.zig");
+const repack_mod = @import("repack.zig");
 const repo_mod = @import("../repo/repo.zig");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
@@ -412,4 +414,98 @@ test "an .mtimes that is not git's stops prune, as git dies on it" {
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
     try expect.failure(error.InvalidMtimes, prune_mod.prune(gpa, io, &native, .{}));
+}
+
+test "prune keeps what a loose branch and a reflog hold where the filesystem gives no entry its kind" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitAt(&repo, testgit.fixture_date, "one");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic/deep" });
+    try commitAt(&repo, testgit.fixture_date + 1, "left behind");
+    try commitAt(&repo, testgit.fixture_date + 2, "two");
+    const tip = try repo.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    try repo.exec(io, &.{ "reset", "-q", "--soft", "HEAD~1" });
+    try commitAt(&repo, testgit.fixture_date + 3, "three");
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    // Only the branch's own reflog names the commit reset away.
+    try repo.dir.deleteFile(io, ".git/logs/HEAD");
+    var unknown: testing_io.UnknownKinds = .init(io, .{});
+    var native = try repo_mod.Repository.open(gpa, unknown.io(), repo.dir, .{});
+    defer native.deinit(unknown.io());
+    const report = try prune_mod.prune(gpa, unknown.io(), &native, .{});
+    try expect.equal(@as(u32, 0), report.objects.pruned);
+    try std.testing.expect(unknown.state.hidden != 0);
+    try repo.exec(io, &.{ "rev-list", "--objects", "topic/deep" });
+    try repo.exec(io, &.{ "rev-list", "--objects", tip });
+}
+
+test "prune and repack stop at a ref that does not read, as git's do, and keep every object" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitAt(&repo, testgit.fixture_date, "one");
+    const tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree);
+    const tagged = try dangling(&repo, tree, null, "only the tag reaches this");
+    defer gpa.free(tagged);
+    try repo.exec(io, &.{ "tag", "v1", tagged });
+    try repo.exec(io, &.{ "pack-refs", "--all" });
+    const named = try gpa.print("{s}\n", .{tagged});
+    defer gpa.free(named);
+    const zeros = "0000000000000000000000000000000000000000\n";
+    // Over the packed tag, a file with nothing in it, one that is no ref and
+    // one of zeros; and a name no ref may have.
+    const cases = [_]struct { path: []const u8, data: []const u8, err: anyerror }{
+        .{ .path = ".git/refs/tags/v1", .data = "", .err = error.MalformedRef },
+        .{ .path = ".git/refs/tags/v1", .data = "not a ref\n", .err = error.MalformedRef },
+        .{ .path = ".git/refs/tags/v1", .data = zeros, .err = error.MalformedRef },
+        .{ .path = ".git/refs/tags/a..b", .data = named, .err = error.InvalidRefName },
+    };
+    repo.report_failures = false;
+    for (cases) |case| {
+        try repo.writeFile(io, case.path, case.data);
+        const before = try state(&repo);
+        defer gpa.free(before);
+        try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
+        try expect.failure(error.GitFailed, repo.exec(io, &.{ "repack", "-q", "-a", "-d" }));
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        try expect.failure(case.err, prune_mod.prune(gpa, io, &native, .{}));
+        try expect.failure(case.err, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+        const after = try state(&repo);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+        try repo.dir.deleteFile(io, case.path);
+    }
+    try repo.exec(io, &.{ "rev-list", "--objects", "v1" });
+    // A name that begins with a dot is no ref to git, and stops neither.
+    repo.report_failures = true;
+    try repo.writeFile(io, ".git/refs/heads/.DS_Store", "not a ref\n");
+    try repo.exec(io, &.{"prune"});
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = try prune_mod.prune(gpa, io, &native, .{});
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true });
+    try repo.exec(io, &.{ "rev-list", "--objects", "v1" });
+}
+
+test "prune keeps what a loose ref names however deep its name goes" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitAt(&repo, testgit.fixture_date, "one");
+    const tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree);
+    const deep = try dangling(&repo, tree, null, "only the deep ref reaches this");
+    defer gpa.free(deep);
+    // A tag, which has no log to keep the commit.
+    const folders: [40][]const u8 = @splat("d/");
+    const below = try std.mem.concat(gpa, u8, &folders);
+    defer gpa.free(below);
+    const name = try gpa.print("refs/tags/{s}deep", .{below});
+    defer gpa.free(name);
+    try repo.exec(io, &.{ "update-ref", name, deep });
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = try prune_mod.prune(gpa, io, &native, .{});
+    try repo.exec(io, &.{ "rev-list", "--objects", name });
 }

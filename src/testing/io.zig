@@ -6,6 +6,8 @@ const expect = @import("expect.zig");
 const aegis = @import("aegis");
 const Io = std.Io;
 const shakedown = @import("shakedown");
+const hash = @import("../hash/hash.zig");
+const Oid = hash.Oid;
 
 pub const Counts = struct {
     /// Resolve nonblocking group work inline too: a single-threaded executor
@@ -55,6 +57,19 @@ fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8,
     _ = l.state.group_concurrent.fetchAdd(1, .monotonic);
     if (l.state.inline_groups) return l.base.vtable.groupAsync(l.base.userdata, group, context, context_alignment, start);
     return l.base.vtable.groupConcurrent(l.base.userdata, group, context, context_alignment, start);
+}
+
+/// The base's directory listings with every entry's kind unknown, as a
+/// filesystem that keeps no kind beside a name gives them; `hidden` counts
+/// the entries.
+pub const UnknownKinds = shakedown.Layer(struct { hidden: usize = 0 }, .{ .dirRead = readUnknown });
+
+fn readUnknown(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+    const l = UnknownKinds.of(userdata);
+    const n = try l.base.vtable.dirRead(l.base.userdata, reader, entries);
+    for (entries[0..n]) |*entry| entry.kind = .unknown;
+    l.state.hidden += n;
+    return n;
 }
 
 /// `function` run on a task of its own, so a test can stop waiting for it
@@ -149,6 +164,24 @@ pub fn moved(faults: *shakedown.FaultIo, call: shakedown.IoCall) u64 {
         .err => {},
     };
     return bytes;
+}
+
+/// How many times a file whose path ends in `end` was opened, by `faults`'
+/// trace, which must keep every record and the paths.
+pub fn opens(faults: *shakedown.FaultIo, end: []const u8) usize {
+    var count: usize = 0;
+    for (faults.trace().records()) |record| {
+        if (record.event.call != .dirOpenFile) continue;
+        const path = record.event.subject.path orelse continue;
+        if (std.mem.endsWith(u8, path, end)) count += 1;
+    }
+    return count;
+}
+
+/// How many times the loose object `oid` was opened.
+pub fn objectOpens(faults: *shakedown.FaultIo, oid: Oid) usize {
+    var hex: [hash.max_hex_len]u8 = undefined;
+    return opens(faults, oid.hex(&hex)[2..]);
 }
 
 /// `shakedown.everyFault` with a cancel at each cancelation point of the

@@ -18,6 +18,7 @@ const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
 const odb_mod = @import("../odb/odb.zig");
 const pack_mod = @import("../odb/pack.zig");
+const bitmap_mod = @import("../odb/bitmap.zig");
 const rev_index = @import("../odb/rev_index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
@@ -119,7 +120,8 @@ pub const Options = struct {
     /// `filter`: the promisor blobs that filter leaves out
     /// (`dropCandidates`, refused as it refuses) are dropped where they
     /// would be packed apart, and the packs they were in go (`delete` is
-    /// implied), for the promisor remote to send again. What the filter
+    /// implied), for the promisor remote to send again. With `-A` each is
+    /// first written loose, as git writes it, until a `prune`. What the filter
     /// leaves out that is no promisor object is still packed apart, where
     /// git 2.56's loses it. Not with `filter_to` or `write_bitmaps`;
     /// bitmaps the configuration asks for are not written.
@@ -239,12 +241,16 @@ const Existing = struct {
     cruft: std.ArrayList([]const u8) = .empty,
     non_kept: std.ArrayList([]const u8) = .empty,
     promisor: std.ArrayList([]const u8) = .empty,
+    /// Those of `kept` a fetch or a push under way holds: they are left as
+    /// they are, but may be taken away, so nothing is left to them alone.
+    under_way: std.ArrayList([]const u8) = .empty,
     /// Each pack's time and size, by base name.
     times: std.StringHashMapUnmanaged(i64) = .empty,
     sizes: std.StringHashMapUnmanaged(u64) = .empty,
 };
 
-/// git's `repack`, as `options` asks.
+/// git's `repack`, as `options` asks. In a partial clone what its promisor
+/// remotes can send again may be missing, and nothing is fetched.
 pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Error!Report {
     // git's repack, by its pack-objects, runs with replace refs off.
     const followed = repo.objectDatabase().pauseReplacements();
@@ -254,6 +260,9 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     const arena = arena_instance.allocator();
     const config = repo.configuration();
     const db = repo.objectDatabase();
+    const lazy = db.lazy;
+    db.lazy = null;
+    defer db.lazy = lazy;
 
     var options = asked;
     var mode = options.mode;
@@ -314,7 +323,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     // `--delta-islands` goes to the pack of what is reachable alone.
     if (islands) |*i| run.main_options.islands = i;
     for (run.existing.promisor.items) |name| try addPackObjects(gpa, db, name, &run.promised);
-    for (run.existing.kept.items) |name| try addPackObjects(gpa, db, name, &run.kept_objects);
+    try addKeptObjects(gpa, db, &run.existing, &run.kept_objects);
 
     if (mode != .loose) try run.writePromisorPack();
     var geometry: ?Geometry = if (options.geometric != 0) try run.geometry() else null;
@@ -336,7 +345,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
         if (config.has("repack.cruftdepth")) cruft_options.depth = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftdepth", 0), 0)) orelse std.math.maxInt(u32);
         if (config.has("repack.cruftthreads")) cruft_options.threads = std.math.cast(u16, @max(try config.getInt(c_int, "repack.cruftthreads", 0), 0)) orelse std.math.maxInt(u16);
         const limit: ?u64 = if (options.max_cruft_bytes) |l| @max(l, 1 << 20) else run.max_pack;
-        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, &run.existing, run.fresh.items, &run.retained, options, cruft_options, limit, pack_dir);
+        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects }, run.fresh.items, &run.retained, options, cruft_options, limit, pack_dir);
         try db.refresh(io);
         // `--expire-to`: the same cruft pack again, the one just written
         // among the packs it leaves out, with no expiration and nothing
@@ -351,7 +360,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
             var to_options = cruft_options;
             to_options.prefix = to.prefix;
             var elsewhere: std.ArrayList([]const u8) = .empty;
-            run.report.expired_written = try writeCruft(gpa, arena, io, repo, &run.existing, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
+            run.report.expired_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects }, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
         };
     }
     if (options.filter != .none) try run.writeFiltered();
@@ -390,6 +399,9 @@ const Run = struct {
     kept_objects: Oid.Set = .empty,
     /// What `drop_filtered` drops: in no pack this writes.
     drop: *const Oid.Set,
+    /// What the pack `writeReachable` wrote was written of, each entry's
+    /// hint as `bitmap_mod.nameHash` gives it.
+    reachable: []const odb_mod.PackEntry = &.{},
     /// Whether a reachable object was left to a kept pack, so the new pack
     /// cannot carry a bitmap.
     kept_skipped: bool = false,
@@ -404,12 +416,16 @@ const Run = struct {
     /// clone still knows what its promisor remote can send again.
     fn writePromisorPack(run: *Run) Self.Error!void {
         var entries: std.ArrayList(odb_mod.PackEntry) = .empty;
+        // Two of them may hold an object, and one may hold it twice.
+        var taken: Oid.Set = .empty;
+        defer taken.deinit(run.gpa);
         for (run.existing.promisor.items) |name| {
             if (isListed(run.existing.kept.items, name)) continue;
             const p = run.db.packNamed(name) orelse continue;
             for (0..p.index.count) |i| {
                 const oid = try p.index.nameAt(@intCast(i));
                 if (run.kept_objects.contains(oid) or run.drop.contains(oid)) continue;
+                if ((try taken.fetchPut(run.gpa, oid, {})) != null) continue;
                 try entries.append(run.arena, .{ .oid = oid, .in_pack = true });
             }
         }
@@ -434,7 +450,10 @@ const Run = struct {
         // `--keep-pack`'s packs, which `--pack-kept-objects` does not reach.
         var keep_pack_objects: Oid.Set = .empty;
         defer keep_pack_objects.deinit(gpa);
-        for (run.existing.kept.items) |name| if (!(try hasKeepFile(run.io, run.pack_dir.get(), name))) try addPackObjects(gpa, db, name, &keep_pack_objects);
+        for (run.existing.kept.items) |name| {
+            if (isListed(run.existing.under_way.items, name)) continue;
+            if (!(try hasKeepFile(run.io, run.pack_dir.get(), name))) try addPackObjects(gpa, db, name, &keep_pack_objects);
+        }
         for (collected.entries) |entry| {
             if (run.promised.contains(entry.oid)) continue;
             if (keep_pack_objects.contains(entry.oid) or (!run.pack_kept and run.kept_objects.contains(entry.oid))) {
@@ -442,7 +461,9 @@ const Run = struct {
                 continue;
             }
             if (run.mode == .loose and try db.isPacked(entry.oid)) continue;
-            if (run.options.local and !try db.existsOwn(run.io, entry.oid)) continue;
+            // What only an alternate holds is left there. An object nothing
+            // holds stays in, so that writing the pack is an error by name.
+            if (run.options.local and !try db.holdsOwn(run.io, entry.oid) and try db.exists(run.io, entry.oid)) continue;
             try taken.put(gpa, entry.oid, {});
             try entries.append(run.arena, entry);
         }
@@ -461,6 +482,12 @@ const Run = struct {
         defer db.allocator().free(reports);
         for (reports) |written| try run.fresh.append(run.arena, try baseName(run.arena, written.name));
         run.report.packs_written += @intCast(reports.len);
+        // The paths go with `collected`.
+        for (entries.items) |*entry| {
+            entry.hint_hash = entry.hint_hash orelse bitmap_mod.nameHash(entry.hint);
+            entry.hint = "";
+        }
+        run.reachable = entries.items;
         return if (reports.len == 1) reports[0] else null;
     }
 
@@ -474,7 +501,10 @@ const Run = struct {
         defer skip.deinit(gpa);
         for (run.fresh.items) |name| try addPackObjects(gpa, db, name, &skip);
         for (run.retained.items) |name| try addPackObjects(gpa, db, name, &skip);
-        if (!run.pack_kept) for (run.existing.kept.items) |name| try addPackObjects(gpa, db, name, &skip);
+        if (!run.pack_kept) {
+            var kept = run.kept_objects.keyIterator();
+            while (kept.next()) |oid| try skip.put(gpa, oid.*, {});
+        }
         var entries: std.ArrayList(odb_mod.PackEntry) = .empty;
         var sources: std.ArrayList([]const u8) = .empty;
         try sources.appendSlice(run.arena, run.existing.non_kept.items);
@@ -509,7 +539,7 @@ const Run = struct {
         const tips = try ops.repositoryTips(run.gpa, run.io, run.repo);
         defer run.gpa.free(tips);
         const name = try baseName(run.arena, written.name);
-        ops.writePackBitmap(run.gpa, run.io, run.db, .{ .pack_name = name, .tips = tips }, .{
+        ops.writePackBitmap(run.gpa, run.io, run.db, .{ .pack_name = name, .tips = tips, .entries = run.reachable }, .{
             .hash_cache = try config.getBool("pack.writebitmaphashcache", true),
             .lookup_table = try config.getBool("pack.writebitmaplookuptable", false),
         }) catch |err| switch (err) {
@@ -562,6 +592,7 @@ const Run = struct {
         defer skip.deinit(gpa);
         for (packs[split..]) |p| try addPackObjects(gpa, db, p.name, &skip);
         for (run.existing.kept.items) |name| {
+            if (isListed(run.existing.under_way.items, name)) continue;
             const keep_file = try hasKeepFile(run.io, run.pack_dir.get(), name);
             if ((keep_file and !run.pack_kept) or (!keep_file and main)) try addPackObjects(gpa, db, name, &skip);
         }
@@ -615,6 +646,7 @@ const Run = struct {
         }
         for (run.existing.cruft.items) |name| if (!run.doomed(name)) try stays.append(arena, name);
         for ([_][]const []const u8{ run.existing.kept.items, run.fresh.items, run.retained.items, stays.items }) |names| for (names) |name| {
+            if (isListed(run.existing.under_way.items, name)) continue;
             if (!isListed(include.items, name)) try include.append(arena, name);
         };
         if (include.items.len == 0) return null;
@@ -712,6 +744,9 @@ pub fn planGeometry(arena: Allocator, io: Io, db: *Odb, options: GeometryOptions
     var promisor: std.ArrayList(Odb.PackListing) = .empty;
     for (listed) |p| {
         if (options.local and !p.local) continue;
+        // One a fetch or a push under way holds may be taken away: it
+        // neither rolls up nor holds back what another pack holds.
+        if (p.under_way) continue;
         const keep_pack = p.local and for (options.keep_packs) |k| {
             if (std.mem.endsWith(u8, k, ".pack") and std.mem.eql(u8, k[0 .. k.len - 5], p.name)) break true;
         } else false;
@@ -796,6 +831,24 @@ fn addPackObjects(gpa: Allocator, db: *Odb, name: []const u8, set: *Oid.Set) pac
     for (0..p.index.count) |i| set.putAssumeCapacity(try p.index.nameAt(@intCast(i)), {});
 }
 
+/// What the kept packs hold, and so no other pack need, into `set`: of one
+/// a fetch or a push under way holds, only what no pack that is not kept
+/// holds too, since the copy there may be the one that is left.
+fn addKeptObjects(gpa: Allocator, db: *Odb, existing: *const Existing, set: *Oid.Set) pack_mod.IndexError!void {
+    for (existing.kept.items) |name| if (!isListed(existing.under_way.items, name)) try addPackObjects(gpa, db, name, set);
+    for (existing.under_way.items) |name| {
+        const p = db.packNamed(name) orelse continue;
+        objects: for (0..p.index.count) |i| {
+            const oid = try p.index.nameAt(@intCast(i));
+            for ([_][]const []const u8{ existing.non_kept.items, existing.cruft.items }) |names| for (names) |other| {
+                const q = db.packNamed(other) orelse continue;
+                if ((try q.index.find(oid)) != null) continue :objects;
+            };
+            try set.put(gpa, oid, {});
+        }
+    }
+}
+
 /// `existing_packs_collect`: the local packs by kind, a pack `keep_packs`
 /// names or with a `.keep` kept, the names copied into `arena`.
 fn collectExisting(gpa: Allocator, arena: Allocator, io: Io, db: *Odb, keep_packs: []const []const u8) Self.Error!Existing {
@@ -807,6 +860,7 @@ fn collectExisting(gpa: Allocator, arena: Allocator, io: Io, db: *Odb, keep_pack
         const kept = p.kept or for (keep_packs) |k| {
             if (std.mem.endsWith(u8, k, ".pack") and std.mem.eql(u8, k[0 .. k.len - 5], name)) break true;
         } else false;
+        if (p.under_way) try existing.under_way.append(arena, name);
         if (kept) {
             try existing.kept.append(arena, name);
         } else if (p.cruft) {
@@ -874,7 +928,7 @@ fn loosenUnreachable(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
         for (0..p.index.count) |i| {
             const oid = try p.index.nameAt(@intCast(i));
             if (fresh.contains(oid) or kept.contains(oid)) continue;
-            if (!try db.existsOwn(io, oid)) continue;
+            if (!try db.holdsOwn(io, oid)) continue;
             if (options.unpack_unreachable) |after| {
                 if (date.Expiry.fromRaw(time).compare(after) != .gt and !recent.contains(oid) and !recent_reached.contains(oid)) continue;
             }
@@ -898,7 +952,7 @@ fn writeCruft(
     arena: Allocator,
     io: Io,
     repo: *Repository,
-    existing: *const Existing,
+    given: struct { existing: *const Existing, kept_objects: *const Oid.Set },
     fresh_names: []const []const u8,
     retained: *std.ArrayList([]const u8),
     options: Options,
@@ -907,13 +961,15 @@ fn writeCruft(
     pack_dir: Io.Dir,
 ) Self.Error!u32 {
     const db = repo.objectDatabase();
+    const existing = given.existing;
     // The packs whose objects are not cruft: the new ones and the kept
     // ones, which `null` marks; a retained cruft pack's objects by time.
     var fresh: Oid.Map(?i64) = .empty;
     defer fresh.deinit(gpa);
     var discard: std.ArrayList([]const u8) = .empty;
     for (fresh_names) |name| try addFresh(gpa, db, name, &fresh, null);
-    for (existing.kept.items) |name| try addFresh(gpa, db, name, &fresh, null);
+    var kept = given.kept_objects.keyIterator();
+    while (kept.next()) |oid| try fresh.put(gpa, oid.*, null);
     try discard.appendSlice(arena, existing.non_kept.items);
     for (existing.cruft.items) |name| {
         if (options.combine_cruft_below != 0 and options.cruft_expiration == null and (existing.sizes.get(name) orelse 0) >= options.combine_cruft_below) {
@@ -983,7 +1039,7 @@ fn writeCruft(
             const t = held orelse continue;
             if (time <= t) continue;
         }
-        if (options.local and !try db.existsOwn(io, oid)) continue;
+        if (options.local and !try db.holdsOwn(io, oid)) continue;
         if (!try db.exists(io, oid)) continue;
         try entries.append(arena, .{ .oid = oid, .in_pack = try db.isPacked(oid) });
         // `oe_set_cruft_mtime`: a 32-bit time.

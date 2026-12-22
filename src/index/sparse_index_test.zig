@@ -48,7 +48,7 @@ fn expectSameEntries(want: *const index_mod.Index, got: *const index_mod.Index) 
 /// The two cache trees node for node: name, count, object name, and the
 /// children in the order the extension holds them, which is what makes the
 /// extension's bytes the same.
-fn expectSameNode(want: *const index_mod.CacheTreeNode, got: *const index_mod.CacheTreeNode) !void {
+pub fn expectSameNode(want: *const index_mod.CacheTreeNode, got: *const index_mod.CacheTreeNode) !void {
     try std.testing.expectEqualStrings(want.name, got.name);
     try expect.equal(want.entry_count, got.entry_count);
     try expect.equal(want.oid == null, got.oid == null);
@@ -134,6 +134,37 @@ test "expanding is what git's ensure_full_index writes, and collapsing is what i
     defer partial.deinit();
     try sparseindex_mod.expand(gpa, io, &partial, &db, &patterns);
     try expectSameEntries(&git_sparse, &partial);
+}
+
+test "an intent to add in the cone keeps no directory outside it from collapsing, as git collapses" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try setupTree(io, &repo);
+    try repo.exec(io, &.{ "sparse-checkout", "set", "--no-sparse-index", "A/B" });
+    try repo.writeFile(io, "A/B/new.txt", "new\n");
+    try repo.exec(io, &.{ "add", "-N", "A/B/new.txt" });
+    const full_bytes = try readIndexBytes(io, &repo);
+    defer gpa.free(full_bytes);
+    try repo.exec(io, &.{ "sparse-checkout", "reapply", "--sparse-index" });
+    const sparse_bytes = try readIndexBytes(io, &repo);
+    defer gpa.free(sparse_bytes);
+
+    var git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    var patterns = (try sparse.Patterns.load(gpa, io, git_dir, .{ .cone = true })).?;
+    defer patterns.deinit();
+    var git_sparse = try index_mod.Index.parse(gpa, .sha1, sparse_bytes);
+    defer git_sparse.deinit();
+    try std.testing.expect(git_sparse.find("D/") != null);
+    var collapsed = try index_mod.Index.parse(gpa, .sha1, full_bytes);
+    defer collapsed.deinit();
+    try std.testing.expect(try sparseindex_mod.collapse(gpa, io, &collapsed, &db, &patterns));
+    try expectSameEntries(&git_sparse, &collapsed);
+    try expectSameTree(gpa, &git_sparse, &collapsed);
 }
 
 test "patterns that are not a cone, or an unmerged entry, leave the index full" {

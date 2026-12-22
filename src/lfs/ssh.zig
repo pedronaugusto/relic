@@ -17,7 +17,9 @@
 //! share it (`-oControlMaster=no`), so one ssh session carries them all;
 //! `Transfer` does the same with the two invocations `lfsapi` hands it, and
 //! removes the directory the socket was in when it closes, which git-lfs
-//! leaves behind.
+//! leaves behind. An ssh that is a control master ends when the last session
+//! that shares it has, so the first connection is closed after the rest, as
+//! git-lfs closes it.
 //!
 //! What ssh says on its standard error is kept beside the conversation, as
 //! `connection.Process` keeps it, for the message when a connection does
@@ -41,11 +43,32 @@ const connection = core.wire.connection;
 pub const Error = error{
     /// The server wrote something that is not this protocol: no status
     /// line where one belongs, a status that is not a number, a delimiter
-    /// twice.
+    /// twice, more arguments and lines than `max_answer`.
     LfsSshProtocolError,
     /// The server does not offer `version=1`, or refused it.
     LfsSshVersionRefused,
 } || connection.Error || program.Error;
+
+/// The most memory one answer's arguments and lines take before it is
+/// refused: what a page of locks over HTTP may be. An object's data is not
+/// among them.
+const max_answer = 64 << 20;
+
+/// An answer's arguments, or its lines, copied as they are read.
+const Collected = struct {
+    items: std.ArrayList([]const u8) = .empty,
+
+    /// Copy `line` into `arena`, `held` being what the answer has taken so
+    /// far.
+    fn add(c: *Collected, arena: Allocator, held: *usize, line: []const u8) (Allocator.Error || error{LfsSshProtocolError})!void {
+        // The sum stays far below a usize: `held` is at most the limit,
+        // and a line one packet's.
+        const with = held.* + line.len + @sizeOf([]const u8);
+        if (with > max_answer) return error.LfsSshProtocolError;
+        held.* = with;
+        try c.items.append(arena, try arena.dupe(u8, line));
+    }
+};
 
 /// The head of an answer whose data follows: its status and arguments,
 /// with the data read by `Connection.nextData`.
@@ -101,7 +124,7 @@ pub const Connection = struct {
 
     /// Start `invocation` and agree on version 1. A server that does not
     /// start, or does not speak it, is an error, and `message` holds what
-    /// ssh said.
+    /// ssh said; nothing when the server broke the protocol.
     pub fn open(gpa: Allocator, io: Io, programs: program.Programs, invocation: program.Invocation, message: *std.ArrayList(u8)) Self.Error!Connection {
         // `message` belongs to `gpa`.
         const conn = try connection.Process.start(gpa, io, programs, invocation);
@@ -111,8 +134,10 @@ pub const Connection = struct {
             .conn = conn,
         };
         c.negotiate(io) catch |err| {
-            const said = try connection.Process.diagnose(conn, io);
             message.clearRetainingCapacity();
+            // The server's answer is what is wrong, not ssh.
+            if (err == error.LfsSshProtocolError) return err;
+            const said = try connection.Process.diagnose(conn, io);
             try message.appendSlice(gpa, std.mem.trim(u8, said.stderr, " \t\r\n"));
             return err;
         };
@@ -191,17 +216,19 @@ pub const Connection = struct {
     }
 
     /// Read an answer made of a status, arguments, and lines after a
-    /// delimiter, to its flush. Everything is copied into `arena`.
+    /// delimiter, to its flush. Everything is copied into `arena`, and an
+    /// answer past `max_answer` ends the conversation.
     pub fn readAnswer(c: *Connection, arena: Allocator, io: Io) Self.Error!Status {
         errdefer c.ended = true;
         try c.flushOut(io);
-        var args: std.ArrayList([]const u8) = .empty;
-        var lines: std.ArrayList([]const u8) = .empty;
+        var args: Collected = .{};
+        var lines: Collected = .{};
+        var held: usize = 0;
         var code: ?u16 = null;
         var delimited = false;
         while (true) {
             switch (try c.conn.readPacket((try connection.Process.streams(c.conn, io)).reader)) {
-                .flush => return .{ .code = code orelse return error.LfsSshProtocolError, .args = args.items, .lines = .init(lines.items) },
+                .flush => return .{ .code = code orelse return error.LfsSshProtocolError, .args = args.items.items, .lines = .init(lines.items.items) },
                 .delim => {
                     if (code == null or delimited) return error.LfsSshProtocolError;
                     delimited = true;
@@ -213,8 +240,8 @@ pub const Connection = struct {
                     if (code == null) {
                         code = parseStatus(line) orelse return error.LfsSshProtocolError;
                     } else if (delimited) {
-                        try lines.append(arena, try arena.dupe(u8, line));
-                    } else try args.append(arena, try arena.dupe(u8, line));
+                        try lines.add(arena, &held, line);
+                    } else try args.add(arena, &held, line);
                 },
             }
         }
@@ -225,21 +252,22 @@ pub const Connection = struct {
     pub fn readHead(c: *Connection, arena: Allocator, io: Io) Self.Error!Head {
         errdefer c.ended = true;
         try c.flushOut(io);
-        var args: std.ArrayList([]const u8) = .empty;
+        var args: Collected = .{};
+        var held: usize = 0;
         var code: ?u16 = null;
         while (true) {
             switch (try c.conn.readPacket((try connection.Process.streams(c.conn, io)).reader)) {
                 .flush, .response_end => return error.LfsSshProtocolError,
                 .delim => {
                     if (code == null) return error.LfsSshProtocolError;
-                    return .{ .code = code.?, .args = args.items };
+                    return .{ .code = code.?, .args = args.items.items };
                 },
                 .data => |unparsed| {
                     const d = unparsed.readForParse();
                     const line = text(d);
                     if (code == null) {
                         code = parseStatus(line) orelse return error.LfsSshProtocolError;
-                    } else try args.append(arena, try arena.dupe(u8, line));
+                    } else try args.add(arena, &held, line);
                 },
             }
         }
@@ -312,6 +340,9 @@ pub const Transfer = struct {
     /// What `held` guards.
     const Held = struct {
         lines: std.ArrayList(?*Line) = .empty,
+        /// First connections whose conversation broke while others may share
+        /// their ssh session, closed once those have been.
+        retired: std.ArrayList(Connection) = .empty,
         /// What ssh said when a connection would not start.
         message: std.ArrayList(u8) = .empty,
     };
@@ -366,11 +397,7 @@ pub const Transfer = struct {
         var held = try (try t.lineOf(io, n)).acquire(io);
         errdefer held.deinit(io);
         const c = held.value();
-        if (c.ended) {
-            const fresh = try t.start(io, n);
-            c.deinit(io);
-            c.* = fresh;
-        }
+        if (c.ended) try t.restart(io, n, c);
         return held;
     }
 
@@ -388,11 +415,21 @@ pub const Transfer = struct {
         return line;
     }
 
-    /// A new conversation for connection `n`.
-    fn start(t: *Transfer, io: Io, n: usize) Self.Error!Connection {
-        var guard = try t.held.acquire(io);
-        defer guard.deinit(io);
-        return Connection.open(t.gpa, io, t.programs, if (n == 0) t.first else t.rest, &guard.value().message);
+    /// A new conversation for connection `n`, in place of the one in `c`,
+    /// which is closed: at once, or with the transfer when it is the ssh
+    /// session the other connections share, which would not end before them.
+    fn restart(t: *Transfer, io: Io, n: usize, c: *Connection) ErrorNamespace.Error!void {
+        const shared = n == 0 and t.control_dir != null;
+        var old = c.*;
+        {
+            var guard = try t.held.acquire(io);
+            defer guard.deinit(io);
+            const h = guard.value();
+            if (shared) try h.retired.ensureUnusedCapacity(t.gpa, 1);
+            c.* = try Connection.open(t.gpa, io, t.programs, if (n == 0) t.first else t.rest, &h.message);
+            if (shared) h.retired.appendAssumeCapacity(old);
+        }
+        if (!shared) old.deinit(io);
     }
 
     /// What ssh said when a connection last did not start, copied with
@@ -403,14 +440,20 @@ pub const Transfer = struct {
         return out.dupe(u8, guard.value().message.items);
     }
 
-    /// Say `quit` on every connection, close them, and release everything.
+    /// Say `quit` on every connection, close them, the first last, and
+    /// release everything.
     pub fn deinit(t: *Transfer, io: Io) void {
         const h = t.held.teardown();
-        for (h.lines.items) |maybe| if (maybe) |line| {
+        while (h.lines.pop()) |maybe| if (maybe) |line| {
             line.teardown().deinit(io);
             t.gpa.destroy(line);
         };
         h.lines.deinit(t.gpa);
+        while (h.retired.pop()) |retired| {
+            var c = retired;
+            c.deinit(io);
+        }
+        h.retired.deinit(t.gpa);
         t.removeControlDir(io);
         h.message.deinit(t.gpa);
         t.arena.deinit();

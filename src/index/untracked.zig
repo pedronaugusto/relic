@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const hash = @import("../hash/hash.zig");
+const object = @import("../object/object.zig");
 const codec = @import("../codec.zig");
 const ewah = codec.ewah;
 const varint = codec.varint;
@@ -291,7 +292,7 @@ fn parseInto(a: Allocator, kind: hash.Kind, whole: []const u8) Allocator.Error!?
     const count = varint.takeOffset(&r) catch return null;
     if (count == 0) return if (r.bufferedLen() == 0) uc else null;
     var dirs: std.ArrayList(*Dir) = .empty;
-    uc.root = (try readDir(a, &r, &dirs)) orelse return null;
+    uc.root = (try readDir(a, &r, &dirs, 0)) orelse return null;
     if (dirs.items.len != count) return null;
     var bitmaps: [3]ewah.Bits = undefined;
     for (&bitmaps) |*bits| {
@@ -324,7 +325,9 @@ fn parseInto(a: Allocator, kind: hash.Kind, whole: []const u8) Allocator.Error!?
 }
 
 /// git's `read_one_dir`: a directory and, after it, each one under it.
-fn readDir(a: Allocator, r: *std.Io.Reader, all: *std.ArrayList(*Dir)) Allocator.Error!?*Dir {
+/// One nested past the depth of any tree is not read.
+fn readDir(a: Allocator, r: *std.Io.Reader, all: *std.ArrayList(*Dir), depth: u32) Allocator.Error!?*Dir {
+    if (depth > object.max_tree_depth) return null;
     const untracked_count = varint.takeOffset(r) catch return null;
     const dir_count = varint.takeOffset(r) catch return null;
     const name = r.takeSentinel(0) catch return null;
@@ -336,7 +339,7 @@ fn readDir(a: Allocator, r: *std.Io.Reader, all: *std.ArrayList(*Dir)) Allocator
     }
     try all.append(a, d);
     for (0..std.math.cast(usize, dir_count) orelse return null) |_| {
-        const child = (try readDir(a, r, all)) orelse return null;
+        const child = (try readDir(a, r, all, depth + 1)) orelse return null;
         try d.dirs.append(a, child);
     }
     return d;

@@ -28,6 +28,8 @@ const diff = @import("../diff/diff.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const commit_graph = @import("../odb/commit_graph.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const walk_commit = @import("../walk/commit.zig");
+const walk_graph = @import("graph.zig");
 const repo_mod = @import("../repo/repo.zig");
 
 const Oid = hash.Oid;
@@ -90,10 +92,12 @@ pub fn lastModified(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, o
     if (options.max_depth != null) if (options.paths) |paths| if (paths.hasWildcard()) return error.MaxDepthWithWildcard;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
-    const a = arena_state.allocator();
-    var graph = try repo.objectDatabase().commitGraph(io);
+    var walk_state: std.heap.ArenaAllocator = .init(gpa);
+    defer walk_state.deinit();
+    const a = walk_state.allocator();
+    var graph = try walk_graph.open(io, repo);
     defer if (graph) |*g| g.deinit();
-    var lm: LastModified = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options, .graph = if (graph) |*g| g else null };
+    var lm: LastModified = .{ .gpa = gpa, .kept = arena_state.allocator(), .a = a, .io = io, .repo = repo, .options = options, .graph = if (graph) |*g| g else null };
     defer lm.deinit();
     const target = try lm.commitOf(inputs.revision orelse "HEAD");
     var bottoms: std.ArrayList(*Node) = .empty;
@@ -140,6 +144,9 @@ const Queue = std.PriorityQueue(Queued, void, byGenerationThenDate);
 
 const LastModified = struct {
     gpa: Allocator,
+    /// What the result holds: the paths and their entries.
+    kept: Allocator,
+    /// What the walk holds while it lasts: its commits and its tables.
     a: Allocator,
     io: Io,
     repo: *Repository,
@@ -167,18 +174,16 @@ const LastModified = struct {
         const entry = try lm.nodes.getOrPut(lm.gpa, oid);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = lm.nodes.remove(oid);
-        const db = lm.repo.objectDatabase();
-        const found = try db.read(lm.io, oid);
-        defer db.allocator().free(found.bytes);
-        if (found.type != .commit) return error.NotACommit;
-        const commit = try object.Commit.parse(lm.a, lm.repo.objectFormat(), try lm.a.dupe(u8, found.bytes));
-        const generation: u64 = blk: {
-            const g = lm.graph orelse break :blk std.math.maxInt(u64);
-            const at = (try g.find(oid)) orelse break :blk std.math.maxInt(u64);
-            break :blk (try g.commitAt(at)).generation orelse std.math.maxInt(u64);
-        };
+        const followed = try walk_commit.read(lm.gpa, lm.io, lm.repo.objectDatabase(), oid, lm.graph);
+        defer lm.gpa.free(followed.parents);
         const n = try lm.a.create(Node);
-        n.* = .{ .oid = oid, .parents = commit.parents, .tree = commit.tree, .time = commit.committer.when_secs, .generation = generation };
+        n.* = .{
+            .oid = oid,
+            .parents = try lm.a.dupe(Oid, followed.parents),
+            .tree = followed.tree,
+            .time = followed.time,
+            .generation = followed.generation orelse std.math.maxInt(u64),
+        };
         entry.value_ptr.* = n;
         return n;
     }
@@ -199,7 +204,7 @@ const LastModified = struct {
         var inserted: std.ArrayList([]const u8) = .empty;
         for (changes.items) |change| {
             const e = change.new orelse continue;
-            const path = try lm.a.dupe(u8, e.path);
+            const path = try lm.kept.dupe(u8, e.path);
             try lm.open.put(lm.a, path, .{ .oid = e.oid, .index = 0 });
             try inserted.append(lm.a, path);
         }
@@ -321,7 +326,7 @@ const LastModified = struct {
         const open = lm.open.get(path) orelse return;
         if (oid) |o| if (!o.eql(open.oid)) return;
         const key = lm.all[open.index];
-        try lm.out.append(lm.a, .{ .path = key, .commit = commit.oid, .boundary = boundary });
+        try lm.out.append(lm.kept, .{ .path = key, .commit = commit.oid, .boundary = boundary });
         _ = lm.open.remove(key);
     }
 };

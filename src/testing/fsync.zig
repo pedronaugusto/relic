@@ -104,6 +104,52 @@ test "a repack syncs the directory its pack lands in before the loose objects go
     }
 }
 
+test "a ref migration syncs as often however many entries the logs have, and not where core.fsync leaves references out" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const migrate = @import("../maintenance/migrate.zig").migrate;
+    var syncs: [3][2]u32 = undefined;
+    for ([_]struct { entries: usize, fsync: []const u8 }{
+        .{ .entries = 100, .fsync = "reference" },
+        .{ .entries = 400, .fsync = "reference" },
+        .{ .entries = 100, .fsync = "none" },
+    }, &syncs) |case, *counted| {
+        var target = try testgit.Repo.init(gpa, io, &.{});
+        defer target.deinit();
+        try target.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+        try target.setConfig(io, "core.fsync", case.fsync);
+        // Names no two of which are alike, so no block packs them small.
+        var log: std.Io.Writer.Allocating = .init(gpa);
+        defer log.deinit();
+        var before: [20]u8 = @splat(0);
+        for (0..case.entries) |n| {
+            var after: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(&before, &after, .{});
+            try log.writer.print("{x} {x} Fixture <fixture@example.com> {d} +0130\tmove {d}\n", .{ &before, &after, 1_700_000_000 + n, n });
+            before = after;
+        }
+        try target.writeFile(io, ".git/logs/refs/heads/main", log.written());
+        for ([_]@import("../refs/refs.zig").Format{ .reftable, .files }, counted) |format, *count| {
+            const h = try seam.Seam.create(gpa, io, .{});
+            defer h.destroy();
+            const fault_io = h.io();
+            var repo = try repo_mod.Repository.open(gpa, fault_io, target.dir, .{});
+            defer repo.deinit(fault_io);
+            const start = h.syncs();
+            _ = try migrate(gpa, fault_io, &repo, .{ .format = format });
+            count.* = h.syncs() - start;
+        }
+        // Every entry came through both formats as it was.
+        const back = try target.readFile(io, ".git/logs/refs/heads/main");
+        defer gpa.free(back);
+        try testing.expectEqualStrings(log.written(), back);
+    }
+    try expect.equalSlices(u32, &syncs[0], &syncs[1]);
+    try std.testing.expect(syncs[0][0] != 0 and syncs[0][1] != 0);
+    // The configuration file is no reference.
+    try std.testing.expect(syncs[2][0] < syncs[0][0] and syncs[2][1] < syncs[0][1]);
+}
+
 fn expectSyncs(want: u32, got: u32, case: Case) !void {
     if (want == got) return;
     std.debug.print("core.fsync={?s} core.fsyncMethod={?s}: {d} syncs, wanted {d}\n", .{ case.fsync, case.method, got, want });

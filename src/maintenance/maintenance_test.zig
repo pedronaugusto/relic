@@ -331,6 +331,115 @@ test "MIDX repack and expire retain kept packs and match git's two-step semantic
     }
 }
 
+/// The packs of `repo` whose `.idx` has no `.pack` beside it.
+fn orphans(repo: *testgit.Repo) !usize {
+    const dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (std.mem.endsWith(u8, entry.name, ".idx")) {
+        const path = try gpa.print("{s}.pack", .{entry.name[0 .. entry.name.len - 4]});
+        defer gpa.free(path);
+        dir.access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => count += 1,
+            else => |e| return e,
+        };
+    };
+    return count;
+}
+
+test "an index whose pack is gone is left out of a MIDX, as git leaves it out, and what another pack holds is indexed there" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..6) |n| {
+        try linearCommit(&repo, n);
+        if (n % 2 == 1) try repo.exec(io, &.{ "repack", "-q", "-d" });
+    }
+    const midx_path = ".git/objects/pack/multi-pack-index";
+    try repo.exec(io, &.{ "multi-pack-index", "write" });
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    const dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    {
+        // The index assigns the pack objects, which the pack of everything
+        // holds too by the time it goes.
+        var before = (try midx.Index.open(gpa, io, dir, .sha1)).?;
+        defer before.deinit();
+        try repo.exec(io, &.{ "repack", "-q", "-a" });
+        const gone = try gpa.print("{s}.pack", .{before.packName(0).?});
+        defer gpa.free(gone);
+        try dir.deleteFile(io, gone);
+    }
+    try expect.equal(@as(usize, 1), try orphans(&repo));
+    var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    _ = try ops.writeMidx(gpa, io, &db, .{});
+    try repo.exec(io, &.{ "multi-pack-index", "verify" });
+    {
+        var after = (try midx.Index.open(gpa, io, dir, .sha1)).?;
+        defer after.deinit();
+        try expect.equal(@as(u32, 3), after.pack_count);
+        const ids = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
+        defer gpa.free(ids);
+        var lines = std.mem.tokenizeScalar(u8, ids, '\n');
+        while (lines.next()) |line| try std.testing.expect((try after.find(try Oid.parse(.sha1, line[0..40]))) != null);
+    }
+    // With no earlier index, git's writer and relic's from the same packs.
+    try repo.dir.deleteFile(io, midx_path);
+    try repo.exec(io, &.{ "multi-pack-index", "write" });
+    const expected = try repo.readFile(io, midx_path);
+    defer gpa.free(expected);
+    try repo.dir.deleteFile(io, midx_path);
+    _ = try ops.writeMidx(gpa, io, &db, .{});
+    try sameFile(&repo, midx_path, expected);
+    _ = try ops.repackMidx(gpa, io, &db, .{ .pack = .{ .threads = 1 } });
+    try repo.exec(io, &.{ "multi-pack-index", "verify" });
+}
+
+test "a MIDX expire cut short leaves no index without its pack, and one that ends no .promisor" {
+    for ([_]bool{ true, false }) |cut| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        for (0..4) |n| {
+            try linearCommit(&repo, n);
+            if (n % 2 == 1) try repo.exec(io, &.{ "repack", "-q", "-d" });
+        }
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
+        defer db.deinit(io);
+        _ = try ops.writeMidx(gpa, io, &db, .{});
+        const dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+        defer dir.close(io);
+        {
+            var index = (try midx.Index.open(gpa, io, dir, .sha1)).?;
+            defer index.deinit();
+            for (0..index.pack_count) |i| {
+                const path = try gpa.print("{s}.promisor", .{index.packName(@intCast(i)).?});
+                defer gpa.free(path);
+                try dir.writeFile(io, .{ .sub_path = path, .data = "" });
+            }
+        }
+        _ = (try ops.repackMidx(gpa, io, &db, .{ .pack = .{ .threads = 1 } })).?;
+        if (cut) {
+            // The second file it takes away refuses to go.
+            const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 2 } }, .fault = .{ .fail = error.AccessDenied }, .times = 1 }};
+            const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+            defer faults.deinit();
+            try expect.failure(error.AccessDenied, ops.expireMidx(gpa, faults.io(), &db, .none));
+            try expect.equal(@as(usize, 0), try orphans(&repo));
+            _ = try ops.writeMidx(gpa, io, &db, .{});
+        } else {
+            try expect.equal(@as(u32, 2), try ops.expireMidx(gpa, io, &db, .none));
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".promisor"));
+        }
+        try repo.exec(io, &.{ "multi-pack-index", "verify" });
+        try repo.exec(io, &.{ "fsck", "--no-progress", "--no-dangling" });
+    }
+}
+
 test "configured maintenance writes full and split commit graphs and repack bitmaps" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
@@ -349,6 +458,45 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     try repo.exec(io, &.{ "commit-graph", "verify" });
     try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
+}
+
+test "a pack's bitmap is written without a loose file looked for per object, its name hashes from the entries given" {
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 5, 40 }, &opened) |length, *count| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        for (0..length) |n| try linearCommit(&repo, n);
+        try repo.exec(io, &.{ "repack", "-q", "-a", "-d" });
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
+        defer db.deinit(io);
+        const head = try tip(&repo, .sha1);
+        const listed = try db.listPacks(gpa, io, .own);
+        defer gpa.free(listed);
+        const name = try gpa.dupe(u8, listed[0].name);
+        defer gpa.free(name);
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        try ops.writePackBitmap(gpa, faults.io(), &db, .{ .pack_name = name, .tips = &.{head} }, .{});
+        count.* = faults.count(.dirOpenFile);
+        try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
+
+        // Hashes no path has: they are the entries' own.
+        var collected = try object_walk.missing(gpa, io, &db, &.{head}, .{ .use_bitmaps = false });
+        defer collected.deinit();
+        for (collected.entries, 1..) |*entry, n| entry.* = .{ .oid = entry.oid, .hint_hash = @intCast(n) };
+        try ops.writePackBitmap(gpa, io, &db, .{ .pack_name = name, .tips = &.{head}, .entries = collected.entries }, .{});
+        var store = (try bitmap_store.Store.open(gpa, io, db.objectsDirectory(), .sha1)).?;
+        defer store.deinit();
+        for (collected.entries) |entry| {
+            const at = for (store.names, 0..) |oid, i| {
+                if (oid.eql(entry.oid)) break i;
+            } else return error.TestUnexpectedResult;
+            try expect.equal(entry.hint_hash, store.bitmap.nameHashAt(@intCast(at)));
+        }
+    }
+    try expect.equal(opened[0], opened[1]);
 }
 
 test "bitmap commit selection past the dense region agrees byte for byte with git" {
@@ -674,6 +822,137 @@ test "a repository with replace refs is repacked; gc writes no commit graph whil
     try repo.dir.deleteFile(io, ".git/objects/info/commit-graph");
     try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
     try sameFile(&repo, ".git/objects/info/commit-graph", ours);
+}
+
+/// Each file of `repo`'s commit-graph chain, bottom first, one after the
+/// other.
+fn chainBytes(repo: *testgit.Repo) ![]u8 {
+    const chain = try repo.readFile(io, ".git/objects/info/commit-graphs/commit-graph-chain");
+    defer gpa.free(chain);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var names = std.mem.tokenizeScalar(u8, chain, '\n');
+    while (names.next()) |name| {
+        const path = try gpa.print(".git/objects/info/commit-graphs/graph-{s}.graph", .{name});
+        defer gpa.free(path);
+        const bytes = try repo.readFile(io, path);
+        defer gpa.free(bytes);
+        try out.appendSlice(gpa, bytes);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "a commit graph is written without the commits that are gone, by gc from the refs alone and by a merge of layers, as git writes both" {
+    for ([_]ops.Maintenance{ .gc, .maintenance }) |purpose| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        for (0..3) |n| try linearCommit(&repo, n);
+        try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+        for (3..5) |n| try linearCommit(&repo, n);
+        const topic = try tip(&repo, .sha1);
+        try repo.exec(io, &.{ "checkout", "-q", "main" });
+        try repo.exec(io, if (purpose == .gc) &.{ "commit-graph", "write", "--reachable" } else &.{ "commit-graph", "write", "--reachable", "--split" });
+        try repo.exec(io, &.{ "branch", "-q", "-D", "topic" });
+        try repo.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+        try repo.exec(io, &.{ "prune", "--expire=now" });
+        // Enough new commits for the layer to be merged into the next.
+        for (5..8) |n| try linearCommit(&repo, n);
+        var theirs = try testgit.Repo.copyOf(gpa, io, &repo);
+        defer theirs.deinit();
+        try theirs.exec(io, if (purpose == .gc) &.{ "commit-graph", "write", "--reachable" } else &.{ "commit-graph", "write", "--reachable", "--split" });
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, purpose);
+        try repo.exec(io, &.{ "commit-graph", "verify" });
+        const single = ".git/objects/info/commit-graph";
+        const expected = if (purpose == .gc) try theirs.readFile(io, single) else try chainBytes(&theirs);
+        defer gpa.free(expected);
+        const actual = if (purpose == .gc) try repo.readFile(io, single) else try chainBytes(&repo);
+        defer gpa.free(actual);
+        try expect.equalSlices(u8, expected, actual);
+        var parsed = (try graph.Graph.open(gpa, io, native.objectDatabase().objectsDirectory(), .sha1)).?;
+        defer parsed.deinit();
+        try expect.equal(@as(u32, 6), parsed.count);
+        try expect.equal(@as(?u32, null), try parsed.find(topic));
+        // A write that keeps what the graph held leaves out what is gone too.
+        _ = try ops.writeCommitGraph(gpa, io, native.objectDatabase(), &.{try tip(&repo, .sha1)}, .{});
+        try repo.exec(io, &.{ "commit-graph", "verify" });
+    }
+}
+
+test "a split commit-graph write opens as many objects however long the history below it" {
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 10, 40 }, &opened) |length, *count| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        for (0..length) |n| try linearCommit(&repo, n);
+        try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--split" });
+        try linearCommit(&repo, length);
+        const head = try tip(&repo, .sha1);
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
+        defer db.deinit(io);
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        const written = (try ops.writeCommitGraph(gpa, faults.io(), &db, &.{head}, .{ .split = .merge })).?;
+        count.* = faults.count(.dirOpenFile);
+        try repo.exec(io, &.{ "commit-graph", "verify" });
+        var parsed = (try graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1)).?;
+        defer parsed.deinit();
+        try expect.equal(@as(u32, 1), parsed.local_count);
+        try expect.equal(@as(u32, @intCast(length + 1)), parsed.count);
+        try parsed.verify();
+        // With nothing new, the chain is the one there is.
+        try std.testing.expect(written.eql((try ops.writeCommitGraph(gpa, io, &db, &.{head}, .{ .split = .merge })).?));
+    }
+    try expect.equal(opened[0], opened[1]);
+}
+
+/// `parent`'s child, or a first commit, committed at `date` as it stands.
+fn commitDated(repo: *testgit.Repo, date: []const u8, parent: ?[]const u8) ![]u8 {
+    const tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree);
+    const above = if (parent) |p| try gpa.print("parent {s}\n", .{p}) else try gpa.dupe(u8, "");
+    defer gpa.free(above);
+    const text = try gpa.print("tree {s}\n{s}author a <a@b> 1 +0000\ncommitter a <a@b> {s} +0000\n\ndated\n", .{ tree, above, date });
+    defer gpa.free(text);
+    const named = try repo.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--stdin", "--literally" }, text);
+    defer gpa.free(named);
+    return gpa.dupe(u8, std.mem.trim(u8, named, "\n"));
+}
+
+test "a commit dated before 1970 is in the commit graph as git writes it" {
+    for ([_][]const u8{ "-5", "-1" }) |date| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try linearCommit(&repo, 0);
+        const early = try commitDated(&repo, date, null);
+        defer gpa.free(early);
+        const child = try commitDated(&repo, "1700000000", early);
+        defer gpa.free(child);
+        try repo.exec(io, &.{ "update-ref", "refs/heads/early", child });
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
+        const path = ".git/objects/info/commit-graph";
+        const ours = try repo.readFile(io, path);
+        defer gpa.free(ours);
+        var parsed = try graph.Graph.parse(gpa, .sha1, try gpa.dupe(u8, ours));
+        defer parsed.deinit();
+        try expect.equal(@as(u32, 3), parsed.count);
+        const position = (try parsed.find(try Oid.parse(.sha1, child))).?;
+        try expect.equal(@as(u32, 2), try parsed.levelAt(position));
+        // The child of the last second there is has no later date to take:
+        // git's wraps to zero.
+        if (std.mem.eql(u8, date, "-1")) {
+            try expect.equal(@as(?u64, std.math.maxInt(u64)), (try parsed.commitAt(position)).generation);
+            continue;
+        }
+        try repo.dir.deleteFile(io, path);
+        try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+        try sameFile(&repo, path, ours);
+    }
 }
 
 test "a commit graph or MIDX that does not read is replaced by the writers, and describe --contains reads past it" {

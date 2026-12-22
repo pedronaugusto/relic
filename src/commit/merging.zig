@@ -7,9 +7,11 @@
 //! `MERGE_HEAD`, `MERGE_MSG` (with its `# Conflicts:` list), `MERGE_MODE`,
 //! `ORIG_HEAD` and `AUTO_MERGE` written, so `git commit` or `git merge
 //! --continue` finishes it and `git merge --abort` undoes it -- and the same
-//! is true the other way round. Several merge bases are merged into one
-//! first, as git does, nested conflict markers and all. Two or more heads
-//! make an octopus, merged as git's `merge-octopus` merges them.
+//! is true the other way round. A clean one that cannot be committed, its
+//! signing failed or a hook against it, is left the same way. Several merge
+//! bases are merged into one first, as git does, nested conflict markers and
+//! all. Two or more heads make an octopus, merged as git's `merge-octopus`
+//! merges them.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -218,7 +220,9 @@ fn describedTarget(description: []const u8) Error!Target {
 /// Find what `name` means the way `git merge <name>` does: a full ref, then
 /// `refs/<name>`, `refs/tags/<name>`, `refs/heads/<name>`,
 /// `refs/remotes/<name>` and `refs/remotes/<name>/HEAD`, and otherwise an
-/// object name or a unique prefix of one. `name` is borrowed by the result.
+/// object name or an abbreviation of one, four digits or more: of several
+/// objects it begins, the only commit or tag of one, where `git merge` asks
+/// for more digits. `name` is borrowed by the result.
 pub fn resolve(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) Self.Error!Target {
     const rules = ref_names.rev_parse_rules;
     inline for (rules) |rule| {
@@ -243,8 +247,8 @@ pub fn resolve(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) Self
             }
         }
     }
-    const oid = repo.objectDatabase().findPrefix(io, name) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+    const oid = rev_parse.shortCommit(gpa, io, repo.revisionSource(), name) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => return error.NotACommit,
     };
     return targetOf(io, repo, oid, .{ .oid = undefined, .name = name, .kind = .commit });
@@ -457,6 +461,11 @@ pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!bool {
 }
 
 /// Merge `target` into the current branch.
+///
+/// An error met before the merge is in the index leaves none in progress. One
+/// met while committing a clean merge -- a hook that rejects it, an empty
+/// message, a signing that fails -- leaves it to be concluded or aborted, as
+/// git does: `inProgress` says which, and an autostash waits with it.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, target: Target, options: Options) Self.Error!Outcome {
     return startHeads(gpa, io, repo, &.{target}, options);
 }
@@ -687,6 +696,9 @@ pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Ta
     // The conflicts list is written as for an editor, whether one runs or
     // not, as git's `suggest_conflicts` writes it.
     const hint_cleanup = asked_cleanup orelse try message.cleanupMode(cleanup_setting, true);
+    // git dies on a comment string it cannot take as it reads its
+    // configuration, before there is a merge to leave.
+    _ = try message.Comment.read(repo.configuration());
 
     if (targets.len == 0) return error.NoMergeTarget;
     if ((try inProgress(io, repo))) return error.MergeInProgress;
@@ -700,9 +712,9 @@ pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Ta
     // `git_merge_config` reads `merge.autoStash` with `git_config_bool`,
     // which dies on a value that is no boolean, asked for or not.
     const configured_autostash = try repo.configuration().getBool("merge.autostash", false);
-    options.autostash = given.autostash orelse configured_autostash;
+    options.autostash = options.autostash orelse configured_autostash;
     const configured_verify = try repo.configuration().getBool("merge.verifysignatures", false);
-    options.verify_signatures = given.verify_signatures orelse configured_verify;
+    options.verify_signatures = options.verify_signatures orelse configured_verify;
 
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
@@ -834,9 +846,10 @@ fn putAside(io: Io, repo: *Repository, options: Options) Error!?Oid {
 }
 
 /// A merge that failed after putting the work in its way aside gives it
-/// back, as git's does.
+/// back, as git's does. One left to be concluded keeps it in
+/// `MERGE_AUTOSTASH` until it is.
 fn giveBack(io: Io, repo: *Repository, stashed: ?Oid, options: Options) Error!void {
-    if (stashed == null) return;
+    if (stashed == null or try inProgress(io, repo)) return;
     _ = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
 }
 
@@ -874,7 +887,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
     const their_tree = try repo.commitTree(io, target.oid);
 
     if (one.forward) {
-        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked });
+        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked, .filters = options.filters, .programs = options.programs });
         defer outcome.deinit();
         try locked_index.commit(io);
         const log_message = try arena.print("{s}: Fast-forward", .{one.reflog_action});
@@ -902,18 +915,29 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
         .inner_messages = options.inner_messages,
     });
     defer outcome.deinit();
-    try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
-    return commitOrStop(gpa, io, repo, arena_instance, &outcome, .{
+    const parents = [_]Oid{ ours, target.oid };
+    // All that can fail to be made is made before the index is written.
+    const made: Made = .{
         .head = head,
-        .parents = &.{ ours, target.oid },
-        .merged = &.{target.oid},
+        .parents = &parents,
+        .waiting = try .init(arena, repo, &outcome, .{ .merged = &.{target.oid}, .message = one.message, .hint_cleanup = one.hint_cleanup, .fast_forward = one.fast_forward }),
         .message = one.message,
-        .hint_cleanup = one.hint_cleanup,
         .reflog_action = one.reflog_action,
         .strategy = "ort",
-        .fast_forward = one.fast_forward,
-    }, options);
+        .messages = try ort.dupeMessages(arena, outcome.messages),
+    };
+    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+    try putIndex(io, &locked_index);
+    return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
+}
+
+/// Put a merge in the index. A cancel waits until it is there: what comes
+/// next leaves the merge in progress when it is cancelled, and a cancel
+/// taken as the index went in place would leave it staged and nothing more.
+fn putIndex(io: Io, locked: *Repository.LockedIndex) Error!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try locked.commit(io);
 }
 
 /// The targets left once every one `HEAD` or another target reaches is
@@ -1031,20 +1055,20 @@ fn octopusHeads(
         .blocked = options.blocked,
     });
     defer outcome.deinit();
-    try locked.commit(io);
     var parents: std.ArrayList(Oid) = .empty;
     if (!asked.reduced.head_subsumed or fast_forward == .never) try parents.append(arena, ours);
     try parents.appendSlice(arena, heads);
-    return commitOrStop(gpa, io, repo, arena_instance, &outcome, .{
+    const made: Made = .{
         .head = head,
         .parents = parents.items,
-        .merged = heads,
+        .waiting = try .init(arena, repo, &outcome, .{ .merged = heads, .message = asked.message, .hint_cleanup = asked.hint_cleanup, .fast_forward = fast_forward }),
         .message = asked.message,
-        .hint_cleanup = asked.hint_cleanup,
         .reflog_action = asked.reflog_action,
         .strategy = "octopus",
-        .fast_forward = fast_forward,
-    }, options);
+        .messages = try ort.dupeMessages(arena, outcome.messages),
+    };
+    try putIndex(io, &locked);
+    return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
 }
 
 /// Whether the commits have any merge base at all, folded as git's
@@ -1064,22 +1088,83 @@ fn shareHistory(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, our
     return bases.items.len != 0;
 }
 
+/// The files that make a merge in the index one in progress, for `git
+/// commit`, `conclude` or an abort to end: git's `write_merge_state`.
+const Waiting = struct {
+    /// `MERGE_HEAD`: each commit merged, a line each.
+    heads: []const u8,
+    /// `MERGE_MODE`.
+    mode: []const u8,
+    /// `MERGE_MSG`: the message as made, ended with a newline whatever it
+    /// ended with, and the list of conflicts when it has them.
+    message: []const u8,
+    /// The conflicted paths the message lists.
+    conflicts: []const three_way.Conflict,
+
+    /// What the files say of a merge.
+    const Of = struct {
+        merged: []const Oid,
+        message: []const u8,
+        /// The cleanup the conflicts list is written for: `scissors` puts it
+        /// under the scissors line.
+        hint_cleanup: message.Cleanup,
+        fast_forward: FastForward,
+    };
+
+    /// The files of the merge that came to `outcome`, in `arena`.
+    fn init(arena: Allocator, repo: *Repository, outcome: *const three_way.Outcome, of: Of) Error!Waiting {
+        var heads: std.ArrayList(u8) = .empty;
+        for (of.merged) |oid| {
+            var hex: [hash.max_hex_len]u8 = undefined;
+            try heads.appendSlice(arena, oid.hex(&hex));
+            try heads.append(arena, '\n');
+        }
+        const conflicts = try arena.dupe(three_way.Conflict, outcome.conflicts);
+        const paths = try arena.alloc([]const u8, conflicts.len);
+        for (conflicts, paths) |*c, *path| {
+            c.path = try arena.dupe(u8, c.path);
+            path.* = c.path;
+        }
+        var msg: std.ArrayList(u8) = .empty;
+        try msg.appendSlice(arena, of.message);
+        try msg.append(arena, '\n');
+        if (!outcome.isClean()) {
+            const comment = (try message.Comment.read(repo.configuration())).text();
+            try message.appendConflictsHint(arena, &msg, paths, comment, of.hint_cleanup);
+        }
+        return .{
+            .heads = heads.items,
+            .mode = if (of.fast_forward == .never) "no-ff" else "",
+            .message = msg.items,
+            .conflicts = conflicts,
+        };
+    }
+
+    /// Write them, `MERGE_MSG` holding `text`. A cancel waits until all are
+    /// there: `MERGE_HEAD` alone says the index holds a merge.
+    fn write(w: Waiting, io: Io, repo: *Repository, text: []const u8) Error!void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try repo.refStore().special().write(repo.allocator(), io, .merge_head, w.heads);
+        try state_file.write(io, repo.gitDirectory(), "MERGE_MODE", w.mode);
+        try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", text);
+    }
+};
+
 /// How a merge was made and what it merged, for its end.
 const Made = struct {
     head: head_mod.Head,
     parents: []const Oid,
-    /// What `MERGE_HEAD` lists.
-    merged: []const Oid,
+    /// What is written when it is not committed.
+    waiting: Waiting,
     /// The message `git merge` makes: `-m`'s, or `fmt-merge-msg`'s title,
     /// with `merge.log`'s list after either.
     message: []const u8,
-    /// The cleanup the conflicts list is written for: `scissors` puts it
-    /// under the scissors line.
-    hint_cleanup: message.Cleanup,
     reflog_action: []const u8,
     /// The strategy the reflog names.
     strategy: []const u8,
-    fast_forward: FastForward,
+    /// `Outcome.messages`.
+    messages: []const ort.Message,
 };
 
 /// Commit a clean merge the index now holds, or stop with `MERGE_HEAD`,
@@ -1094,48 +1179,19 @@ fn commitOrStop(
     options: Options,
 ) Error!Outcome {
     const arena = arena_instance.allocator();
-    const comment = (try message.Comment.read(repo.configuration())).text();
-    var msg: std.ArrayList(u8) = .empty;
-    // The message as made, byte for byte: no newline at its end.
-    try msg.appendSlice(arena, made.message);
-    const conflicts = try arena.dupe(three_way.Conflict, outcome.conflicts);
-    for (conflicts) |*c| c.path = try arena.dupe(u8, c.path);
-    const messages = try ort.dupeMessages(arena, outcome.messages);
-    var merge_heads: std.ArrayList(u8) = .empty;
-    for (made.merged) |oid| {
-        var hex: [hash.max_hex_len]u8 = undefined;
-        try merge_heads.appendSlice(arena, oid.hex(&hex));
-        try merge_heads.append(arena, '\n');
-    }
-
     if (outcome.isClean() and (options.commit orelse true)) {
-        // `prepare_to_commit`: `pre-merge-commit` first, then the message,
-        // signed off, into `MERGE_MSG` beside `MERGE_HEAD` for the message
-        // hooks, and back out of it.
-        const h = try commit_hooks.Hooks.init(arena, io, repo, .{ .runner = options.hooks, .verify = options.verify orelse true });
-        if (options.signoff orelse false) try message.appendSignoff(arena, &msg, options.who, try message.trailerSettings(arena, repo.configuration()));
-        var text: []const u8 = msg.items;
-        if (h.runner) |runner| {
-            const e = try h.env(arena, null);
-            if (h.verify) _ = try runner.block(io, "pre-merge-commit", .{ .set = &.{
-                .{ .name = "GIT_INDEX_FILE", .value = e.index_path },
-                .{ .name = "GIT_EDITOR", .value = ":" },
-            } });
-            try repo.refStore().special().write(repo.allocator(), io, .merge_head, merge_heads.items);
-            try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", text);
-            const message_path = try h.path(arena, "MERGE_MSG");
-            _ = try runner.prepareCommitMsg(io, e, message_path, .{ .source = .merge, .commit = null });
-            if (h.verify) _ = try runner.commitMsg(io, e, message_path);
-            text = (try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MSG")) orelse "";
-        }
-        const cleaned = try message.cleanup(arena, text, options.cleanup.?, comment);
-        if (cleaned.len == 0) return error.EmptyMessage;
+        // git's `abort_commit`: whatever stops the message being made leaves
+        // the merge in progress, with the message as it was before the hooks.
+        const text = prepareMerge(arena, io, repo, made, options) catch |err| {
+            try made.waiting.write(io, repo, made.waiting.message);
+            return err;
+        };
         const commit = try repo.writeCommit(io, .{
             .tree = outcome.tree.?,
             .parents = made.parents,
             .author = options.author orelse options.who,
             .committer = options.who,
-            .message = cleaned,
+            .message = text,
             .signing = options.signing,
         }, .{ .diagnostic = options.diagnostic });
         const log_message = try arena.print("{s}: Merge made by the '{s}' strategy.", .{ made.reflog_action, made.strategy });
@@ -1144,30 +1200,52 @@ fn commitOrStop(
         if (options.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
         try removeMergeState(io, repo, options.who);
-        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .merged, .commit = commit, .messages = messages, .restored = restored };
+        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .merged, .commit = commit, .messages = made.messages, .restored = restored };
     }
 
     // Stopped: with conflicts, or before committing as asked.
-    try repo.refStore().special().write(repo.allocator(), io, .merge_head, merge_heads.items);
-    // `MERGE_MSG` ends the message with a newline whatever it ended with.
-    try msg.append(arena, '\n');
-    if (!outcome.isClean()) {
-        const paths = try arena.alloc([]const u8, conflicts.len);
-        for (conflicts, paths) |conflict, *path| path.* = conflict.path;
-        try message.appendConflictsHint(arena, &msg, paths, comment, made.hint_cleanup);
-    }
-    try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", msg.items);
-    try state_file.write(io, repo.gitDirectory(), "MERGE_MODE", if (made.fast_forward == .never) "no-ff" else "");
+    try made.waiting.write(io, repo, made.waiting.message);
     var reused: []const []const u8 = &.{};
-    if (!outcome.isClean()) reused = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = options.rerere_autoupdate });
+    if (!outcome.isClean()) reused = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = options.rerere_autoupdate, .filters = options.filters, .programs = options.programs });
     return .{
         .gpa = gpa,
         .arena = arena_instance.state,
         .result = if (outcome.isClean()) .staged else .conflicted,
-        .conflicts = conflicts,
-        .messages = messages,
+        .conflicts = made.waiting.conflicts,
+        .messages = made.messages,
         .reused = reused,
     };
+}
+
+/// git's `prepare_to_commit` for a clean merge: `pre-merge-commit` first, then
+/// the message, signed off, into `MERGE_MSG` beside `MERGE_HEAD` for the
+/// message hooks, and back out of it, cleaned. The merge is in progress from
+/// there until its commit is made, hooks or none. The result is `arena`'s.
+fn prepareMerge(arena: Allocator, io: Io, repo: *Repository, made: Made, options: Options) Error![]const u8 {
+    const comment = (try message.Comment.read(repo.configuration())).text();
+    const h = try commit_hooks.Hooks.init(arena, io, repo, .{ .runner = options.hooks, .verify = options.verify orelse true });
+    const e = try h.env(arena, null);
+    if (h.runner) |runner| {
+        if (h.verify) _ = try runner.block(io, "pre-merge-commit", .{ .set = &.{
+            .{ .name = "GIT_INDEX_FILE", .value = e.index_path },
+            .{ .name = "GIT_EDITOR", .value = ":" },
+        } });
+    }
+    // The message as made, byte for byte: no newline at its end.
+    var msg: std.ArrayList(u8) = .empty;
+    try msg.appendSlice(arena, made.message);
+    if (options.signoff orelse false) try message.appendSignoff(arena, &msg, options.who, try message.trailerSettings(arena, repo.configuration()));
+    try made.waiting.write(io, repo, msg.items);
+    var text: []const u8 = msg.items;
+    if (h.runner) |runner| {
+        const message_path = try h.path(arena, "MERGE_MSG");
+        _ = try runner.prepareCommitMsg(io, e, message_path, .{ .source = .merge, .commit = null });
+        if (h.verify) _ = try runner.commitMsg(io, e, message_path);
+        text = (try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MSG")) orelse "";
+    }
+    const cleaned = try message.cleanup(arena, text, options.cleanup.?, comment);
+    if (cleaned.len == 0) return error.EmptyMessage;
+    return cleaned;
 }
 
 /// How a merge waiting in the working tree is concluded.
@@ -1241,30 +1319,27 @@ pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOpti
     const mode = (try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MODE")) orelse "";
     const kept: []const Oid = if (std.mem.eql(u8, mode, "no-ff")) parents.items else try reduceHeads(gpa, arena, io, repo, parents.items);
 
-    var locked_index = try repo.lockIndex(io);
-    defer locked_index.deinit(io);
-    const index = &locked_index.index;
-    for (index.entries.items) |entry| {
-        if (entry.stage != 0) return error.UnresolvedConflicts;
-    }
-    const tree = try worktree.writeTree(gpa, io, index, repo.objectDatabase());
-    try locked_index.commit(io);
-
     const h = try commit_hooks.Hooks.init(arena, io, repo, .{ .runner = options.hooks, .verify = options.verify });
     const author = options.author orelse options.who;
+    h.preCommit(arena, io, repo, .{ .author = author }) catch |err| return unresolved(err);
+    var locked_index = commit_hooks.stagedIndex(io, repo, null) catch |err| return unresolved(err);
+    defer locked_index.deinit(io);
+    const tree = try worktree.writeTree(gpa, io, &locked_index.index, repo.objectDatabase());
+    try locked_index.commit(io);
+
     const given = options.message orelse ((try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MSG")) orelse "");
     // `git commit`'s `prepare_to_commit`: an `auto` comment character is
     // chosen against the message as given, whitespace cleaned, before the
     // hook sees it.
     const cleanup_mode = options.cleanup orelse try message.cleanupMode(try message.cleanupSetting(repo.configuration()), true);
     const comment = try (try message.Comment.read(repo.configuration())).forMessage(if (cleanup_mode == .verbatim) given else try message.stripSpace(arena, given, null));
-    const raw = try h.beforeCommit(arena, io, repo, .{ .text = given, .source = .merge, .author = author });
+    const raw = try h.messageHooks(arena, io, repo, .{ .text = given, .source = .merge, .author = author });
     const cleaned = try message.cleanup(arena, raw, cleanup_mode, comment);
-    if (cleaned.len == 0) return error.EmptyMessage;
+    if (commit_hooks.saysNothing(cleaned, cleanup_mode)) return error.EmptyMessage;
     const commit = try repo.writeCommit(io, .{
         .tree = tree,
         .parents = kept,
-        .author = options.author orelse options.who,
+        .author = author,
         .committer = options.who,
         .message = cleaned,
         .signing = options.signing,
@@ -1282,6 +1357,14 @@ pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOpti
     return .{ .commit = commit, .restored = restored };
 }
 
+/// A conflict left in the index by the name a stop gives it.
+fn unresolved(err: commit_hooks.StagedError) Error {
+    return switch (err) {
+        error.UnmergedIndex => error.UnresolvedConflicts,
+        else => |e| e,
+    };
+}
+
 /// How a merge is aborted.
 pub const AbortOptions = struct {
     /// Who the reflog line is by, and the stash list's if the autostash
@@ -1291,8 +1374,9 @@ pub const AbortOptions = struct {
     blocked: ?*three_way.Blocked = null,
     /// Told about the update to `refs/stash`, or `null`.
     hooks: ?*hooks_mod.Runner = null,
-    /// The filter drivers and the permission to run their programs, for
-    /// bringing back `MERGE_AUTOSTASH`.
+    /// The filter drivers and the permission to run their programs, for the
+    /// files put back and for bringing back `MERGE_AUTOSTASH`:
+    /// `three_way.Options.filters`.
     filters: ?*const filter.Drivers = null,
     programs: ?program.Programs = null,
 };
@@ -1301,6 +1385,12 @@ pub const AbortOptions = struct {
 /// --merge`. Changes a person made before the merge, to paths the merge did
 /// not touch, survive it. `MERGE_AUTOSTASH` is then brought back: what
 /// became of it, or `null` when there was none.
+///
+/// Until it is back on the working tree or on the stash list,
+/// `MERGE_AUTOSTASH` names it, whatever fails here; and `MERGE_HEAD` stays
+/// until the merge is undone, so an abort that failed can be made again.
+/// Where only bringing the work back failed, there is no merge left to
+/// abort: `stash.restoreAutostash` brings it back, or the next commit does.
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) Self.Error!?stash.Restored {
     const who = options.who;
     const blocked = options.blocked;
@@ -1311,20 +1401,16 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .merge, .blocked = blocked });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .merge, .blocked = blocked, .filters = options.filters, .programs = options.programs });
     try locked_index.commit(io);
-    // git takes `MERGE_AUTOSTASH` out of the way of the `git reset --merge`
-    // its `--abort` runs, which would put it on the list, and applies it
-    // once the reset is done.
-    const stashed = try repo.refStore().root().read(gpa, io, .merge_autostash);
-    if (stashed != null) try repo.refStore().root().delete(gpa, io, .merge_autostash);
-    try removeMergeState(io, repo, who);
     // `git reset` records where it moved from and logs the move, even to
     // where it already was.
     try repo.refStore().root().write(repo.allocator(), io, .orig_head, current);
     try head_mod.advance(io, repo, head, current, .{ .who = who, .message = "reset: moving to HEAD" });
-    const commit = stashed orelse return null;
-    return try stash.restoreStash(io, repo, commit, .{
+    // Applied, not put on the list as `git reset --merge` would put it: git's
+    // `--abort` takes it out of that reset's way first.
+    try removeMergeFiles(io, repo);
+    return stash.restoreAutostash(io, repo, autostash_place, .{
         .who = who,
         .hooks = options.hooks,
         .filters = options.filters,
@@ -1337,12 +1423,18 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
 /// on the stash list without applying it, by `who`, as git's
 /// `remove_merge_branch_state` saves it.
 pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature) Self.Error!void {
-    try repo.refStore().special().delete(io, .merge_head);
+    try removeMergeFiles(io, repo);
+    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false });
+}
+
+/// `removeMergeState` but for the autostash. `MERGE_HEAD` goes last: while
+/// any of it is left, the merge is still one to abort.
+fn removeMergeFiles(io: Io, repo: *Repository) Error!void {
     for ([_][]const u8{ "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
         try state_file.remove(io, repo.gitDirectory(), name);
     }
     try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
-    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false });
+    try repo.refStore().special().delete(io, .merge_head);
 }
 
 /// `merge.ff`, every value in order as `git_merge_config` reads it: git's

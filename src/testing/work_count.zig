@@ -12,6 +12,7 @@ const pack_mod = @import("../odb/pack.zig");
 const fs = @import("../fs/fs.zig");
 const worktree = @import("../checkout/checkout.zig");
 const repo_mod = @import("../repo/repo.zig");
+const subtree_shift = @import("../merge/subtree_shift.zig");
 const io_mod = @import("io.zig");
 const shakedown = @import("shakedown");
 
@@ -102,6 +103,49 @@ test "staging and cache-tree reuse count only the work they need" {
     try std.testing.expectEqualDeep(before_tree, repo.objectDatabase().stats);
 
     try std.testing.expect(result.entries.len >= file_count / 10);
+}
+
+test "lining two trees up reads each side's top level once, however many directories the other has" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for (0..40) |i| {
+        var path_buf: [32]u8 = undefined;
+        var text_buf: [32]u8 = undefined;
+        try git.writeFile(io, try std.mem.print(&path_buf, "d{d}/f{d}", .{ i, i }), try std.mem.print(&text_buf, "file {d}\n", .{i}));
+    }
+    try git.writeFile(io, "lib/a", "a\n");
+    try git.writeFile(io, "lib/b", "b\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "project" });
+
+    const git_dir = try git.gitDir(io);
+    defer git_dir.close(io);
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+    defer faults.deinit();
+    const counted = faults.io();
+    var db = try odb_mod.Odb.open(gpa, counted, git_dir, .sha1, .{});
+    defer db.deinit(counted);
+    const project_line = try git.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(project_line);
+    const project: hash.Oid = try .parse(.sha1, project_line);
+    // The library alone, with a file of its own, so that no tree is both.
+    var library_bytes: std.ArrayList(u8) = .empty;
+    defer library_bytes.deinit(gpa);
+    for ([_][2][]const u8{ .{ "a", "a\n" }, .{ "b", "b\n" }, .{ "c", "c\n" } }) |file| {
+        const blob = try db.write(counted, .blob, file[1]);
+        try library_bytes.print(gpa, "100644 {s}\x00", .{file[0]});
+        try library_bytes.appendSlice(gpa, blob.raw());
+    }
+    const library = try db.write(counted, .tree, library_bytes.items);
+
+    faults.reset();
+    const shifted = try subtree_shift.shift(gpa, counted, &db, .{ .one = project, .two = library }, .{});
+    try std.testing.expect(!shifted.eql(library));
+    try expect.equal(@as(usize, 1), io_mod.objectOpens(faults, library));
+    // Once to look through, and once to put the library in.
+    try expect.equal(@as(usize, 2), io_mod.objectOpens(faults, project));
 }
 
 /// What two passes over every object of a deep delta chain read: the

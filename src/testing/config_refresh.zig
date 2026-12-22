@@ -202,6 +202,103 @@ test "includeIf hasconfig:remote.*.url: holds for the URLs of every file, as it 
     try expect.failure(error.RemoteUrlInConditionalInclude, repo.refreshConfig(io, .{}));
 }
 
+test "an includeIf's ~/ is the home directory with its links resolved, as it is for git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    try testgit.requireGit(gpa, io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/work/proj");
+    tmp.dir.symLink(io, "real", "home", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const home = try gpa.print("{s}/home", .{root});
+    defer gpa.free(home);
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/.gitconfig", .data = "[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.gitconfig-work\n" ++
+        "[includeIf \"gitdir:~/elsewhere/\"]\n\tpath = ~/.gitconfig-never\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/.gitconfig-work", .data = "[test]\n\twork = yes\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/.gitconfig-never", .data = "[test]\n\tnever = yes\n" });
+    var proj = try tmp.dir.openDir(io, "real/work/proj", .{ .iterate = true });
+    defer proj.close(io);
+    const inited = try gitWithHome(gpa, io, proj, home, &.{ "init", "-q", "-b", "main" });
+    gpa.free(inited.?);
+
+    var home_dir = try tmp.dir.openDir(io, "home", .{});
+    defer home_dir.close(io);
+    var repo = try Repository.open(gpa, io, proj, .{
+        .discover = false,
+        .global_config = .{ .dir = .of(home_dir), .sub_path = ".gitconfig" },
+        .home = home,
+    });
+    defer repo.deinit(io);
+    try expectValue(&repo, "test.work", "yes");
+    try expectAgree(gpa, io, proj, home, &repo, &.{ "test.work", "test.never" });
+    // Values set in memory keep what the condition brought in.
+    try repo.editConfig(io, &.{.{ .name = "test.memory", .value = "yes" }}, .{});
+    try expectValue(&repo, "test.work", "yes");
+}
+
+test "an includeIf's gitdir: names a repository by the link it was reached through, as it does for git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    try testgit.requireGit(gpa, io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/proj");
+    tmp.dir.symLink(io, "real", "link", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[includeIf \"gitdir:~/link/\"]\n\tpath = work\n" ++
+        "[includeIf \"gitdir/i:LINK/\"]\n\tpath = icase\n" ++
+        "[includeIf \"gitdir:./link/proj/.git\"]\n\tpath = beside\n" ++
+        "[includeIf \"gitdir:~/real/\"]\n\tpath = resolved\n" ++
+        "[includeIf \"worktree:~/link/\"]\n\tpath = never\n" });
+    const names = [_][]const u8{ "work", "icase", "beside", "resolved", "never" };
+    for (names) |name| {
+        const text = try gpa.print("[test]\n\t{s} = yes\n", .{name});
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = text });
+    }
+    var proj = try tmp.dir.openDir(io, "link/proj", .{ .iterate = true });
+    defer proj.close(io);
+    const inited = try gitWithHome(gpa, io, proj, home, &.{ "init", "-q", "-b", "main" });
+    gpa.free(inited.?);
+
+    const path = try gpa.print("{s}/link/proj", .{home});
+    defer gpa.free(path);
+    const git_dir = try gpa.print("--git-dir={s}/.git", .{path});
+    defer gpa.free(git_dir);
+    // By its resolved path alone, and by the path it was reached by.
+    for ([_]?[]const u8{ null, path }) |given| {
+        var repo = try Repository.open(gpa, io, proj, .{
+            .path = given,
+            .global_config = .{ .dir = .of(tmp.dir), .sub_path = ".gitconfig" },
+            .home = home,
+        });
+        defer repo.deinit(io);
+        var again = try repo.openAgain(io);
+        defer again.deinit(io);
+        for (names) |name| {
+            const key = try gpa.print("test.{s}", .{name});
+            defer gpa.free(key);
+            const theirs = if (given == null)
+                try gitWithHome(gpa, io, proj, home, &.{ "config", "--get", key })
+            else
+                try gitWithHome(gpa, io, proj, home, &.{ git_dir, "config", "--get", key });
+            defer if (theirs) |t| gpa.free(t);
+            try expectValue(&repo, key, theirs);
+            try expectValue(&again, key, theirs);
+        }
+        try expectValue(&repo, "test.work", if (given == null) null else "yes");
+    }
+}
+
 /// `git` run in `cwd` with `home` as its `HOME` and no system file, so the
 /// `~/.gitconfig` it reads is the test's own. Its output, trimmed, or
 /// `null` when it exits non-zero, which is what `git config --get` does
@@ -470,7 +567,7 @@ test "sparse-checkout leaves the repository's configuration what the files say" 
     try expectValue(&repo, "core.sparsecheckoutcone", "true");
     try testing.expect(repo.configuration().sources.worktree != null);
     try testing.expect(!try repo.refreshConfig(io, .{}));
-    _ = try sparse_checkout.disable(io, &repo);
+    _ = try sparse_checkout.disable(io, &repo, .{ .filters = null, .programs = null });
     try expectValue(&repo, "core.sparsecheckout", "false");
     try testing.expect(!try repo.refreshConfig(io, .{}));
 }

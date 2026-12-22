@@ -378,16 +378,17 @@ pub const Server = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var command: ?[]const u8 = null;
-        // The command and its capabilities, to the delimiter.
-        while (true) {
+        // The command and its capabilities, to the delimiter its arguments
+        // come after, or to the end of a request that has none.
+        const has_args = while (true) {
             const packet = pkt_line.read(in) catch |err| switch (err) {
                 error.EndOfStream => return false,
                 error.ReadFailed => return error.ReadFailed,
                 else => return error.ProtocolError,
             };
             switch (packet) {
-                .flush => if (command == null) continue else return error.ProtocolError,
-                .delim => break,
+                .flush => if (command == null) continue else break false,
+                .delim => break true,
                 .response_end => return false,
                 .data => |unparsed| {
                     const raw = unparsed.readForParse();
@@ -402,9 +403,9 @@ pub const Server = struct {
                     }
                 },
             }
-        }
+        };
         var args: std.ArrayList([]const u8) = .empty;
-        while (true) {
+        while (has_args) {
             const packet = pkt_line.read(in) catch |err| switch (err) {
                 error.ReadFailed => return error.ReadFailed,
                 else => return error.ProtocolError,
@@ -623,8 +624,9 @@ pub const Server = struct {
 
         // The client's needs, to a flush.
         var caps: []const u8 = "";
-        var advertised: ?protocol.RefList = null;
-        defer if (advertised) |*r| r.deinit();
+        var offered: ?Oid.Set = null;
+        // The wants no ref's value is.
+        var others: std.ArrayList(Oid) = .empty;
         var any = false;
         while (true) {
             const packet = pkt_line.read(in) catch |err| switch (err) {
@@ -646,7 +648,12 @@ pub const Server = struct {
                 if (rest.len < hex_len) return s.refuse(&lines, "protocol error: bad want");
                 const oid = s.parseOid(rest[0..hex_len]) orelse return s.refuse(&lines, "protocol error: bad want");
                 if (n.wants.items.len == 0 and rest.len > hex_len) caps = try arena.dupe(u8, rest[hex_len..]);
-                if (!try s.wantAllowed(oid, &advertised)) return s.notOurRef(&lines, oid);
+                if (offered == null and !s.allow_any) offered = try s.offeredValues(arena);
+                const is_offered = if (offered) |values| values.contains(oid) else false;
+                if (!is_offered) {
+                    if (!try s.db().exists(s.io, oid)) return s.notOurRef(&lines, oid);
+                    if (!s.allow_any) try others.append(arena, oid);
+                }
                 if (!n.wanted.contains(oid)) {
                     try n.wanted.put(arena, oid, {});
                     try n.wants.append(arena, oid);
@@ -659,6 +666,7 @@ pub const Server = struct {
             } else return s.refuse(&lines, "protocol error: unexpected line");
         }
         if (n.wants.items.len == 0) return;
+        if (others.items.len != 0) if (try n.unreached(others.items, &offered.?)) |oid| return s.notOurRef(&lines, oid);
 
         var multi_ack: u2 = 0;
         var no_done = false;
@@ -686,39 +694,23 @@ pub const Server = struct {
         try n.sendPack(&lines, band);
     }
 
-    /// Whether a v0 client may want `oid`: an advertised ref's tip, or more
-    /// where `uploadpack.allow*SHA1InWant` says so — a hidden ref's tip
-    /// for either of tip and reachable, as git's `is_our_ref` allows it.
-    fn wantAllowed(s: *Server, oid: Oid, advertised: *?protocol.RefList) Error!bool {
-        if (s.allow_any) return s.db().exists(s.io, oid);
-        const with_hidden = s.allow_tip or s.allow_reachable;
-        if (advertised.* == null) advertised.* = if (with_hidden)
+    /// What a v0 client may want whatever else is allowed: the values of the
+    /// refs advertised, and what each peels to; a hidden ref's too where
+    /// `uploadpack.allowTipSHA1InWant` or `allowReachableSHA1InWant` is set,
+    /// as git's `is_our_ref` allows it. In `arena`.
+    fn offeredValues(s: *Server, arena: Allocator) Error!Oid.Set {
+        var refs = if (s.allow_tip or s.allow_reachable)
             try s.remote.listAllRefs(s.gpa, s.io, &.{})
         else
             try s.remote.listRefs(s.gpa, s.io, &.{});
-        const refs = advertised.*.?.refs;
-        for (refs) |ref| {
+        defer refs.deinit();
+        var values: Oid.Set = .empty;
+        for (refs.refs) |ref| {
             if (ref.unborn) continue;
-            if (ref.oid.eql(oid)) return true;
-            if (ref.peeled) |p| if (p.eql(oid)) return true;
+            try values.put(arena, ref.oid, {});
+            if (ref.peeled) |peeled| try values.put(arena, peeled, {});
         }
-        if (s.allow_reachable) {
-            if (!try s.db().exists(s.io, oid)) return false;
-            const header = try s.db().readHeader(s.io, oid);
-            if (header.type != .commit) return false;
-            for (refs) |ref| {
-                if (ref.unborn) continue;
-                const tip = ref.peeled orelse ref.oid;
-                if ((try s.db().readHeader(s.io, tip)).type != .commit) continue;
-                const reaches = rev_walk.isAncestor(s.gpa, s.io, s.db(), .{ .ancestor = oid, .descendant = tip }, .{}) catch |err| switch (err) {
-                    // A cancel is not "unreachable": the want is not refused for it.
-                    error.Canceled => return error.Canceled,
-                    else => false,
-                };
-                if (reaches) return true;
-            }
-        }
-        return false;
+        return values;
     }
 
     fn parseOid(s: *Server, text: []const u8) ?Oid {
@@ -813,6 +805,14 @@ const Negotiation = struct {
     /// once: what v2 acknowledges.
     have_obj: std.ArrayList(Oid) = .empty,
     oldest_have: i64 = 0,
+    /// The commits this request has read, each read once.
+    commits: Oid.Map(Commit) = .empty,
+    /// Commits, and wants, known to reach something the client has. What it
+    /// has only grows, so what is here stays true.
+    reaches_have: Oid.Set = .empty,
+    /// What the client had when a want last reached none of it: until it has
+    /// more, the answer is the same.
+    not_ready: ?Had = null,
     ofs_delta: bool = false,
     include_tag: bool = false,
     /// `thin-pack` and `no-progress`: what a pack-objects hook is told. The
@@ -842,6 +842,12 @@ const Negotiation = struct {
     /// `packfile-uris`: the protocols the client downloads packs over, on
     /// a side band; none, and every object goes in the pack.
     uri_protocols: []const []const u8 = &.{},
+
+    /// What a walk asks of a commit.
+    const Commit = struct { parents: []const Oid, when: i64 };
+
+    /// How much the client is known to have: what `okToGiveUp` goes by.
+    const Had = struct { count: u32, oldest: i64 };
 
     fn io(n: *Negotiation) Io {
         return n.server.io;
@@ -880,33 +886,74 @@ const Negotiation = struct {
             return true;
         }
         if (std.mem.startsWith(u8, line, "deepen ")) {
-            // git's `strtol(arg, &end, 0)`, the whole argument, above zero.
+            // git's `strtol(arg, &end, 0)` kept in an `int`, the whole
+            // argument, above zero.
             const depth = decimal.whole(i64, line["deepen ".len..], 0) orelse return error.ProtocolError;
-            n.depth = std.math.cast(u32, depth) orelse return error.ProtocolError;
+            n.depth = std.math.cast(u31, depth) orelse return error.ProtocolError;
             if (n.depth == 0) return error.ProtocolError;
             return true;
         }
         return false;
     }
 
-    fn commit(n: *Negotiation, oid: Oid) Error!?object.Commit {
+    /// The commit `oid`, or `null` when this server does not have it or it
+    /// is another object.
+    fn commit(n: *Negotiation, oid: Oid) Error!?Commit {
+        if (n.commits.get(oid)) |known| return known;
         if (!try n.db().exists(n.io(), oid)) return null;
         const found = try n.db().read(n.io(), oid);
         defer n.db().allocator().free(found.bytes);
         if (found.type != .commit) return null;
-        const parsed = try object.Commit.parse(n.arena, n.db().objectFormat(), found.bytes);
-        return parsed;
+        return try n.keepCommit(oid, found.bytes);
+    }
+
+    /// The commit `oid`, whose object `bytes` are, kept for the next to ask:
+    /// with no parents at this server's own shallow boundary.
+    fn keepCommit(n: *Negotiation, oid: Oid, bytes: []const u8) Error!Commit {
+        var parsed = try object.Commit.parse(n.server.gpa, n.db().objectFormat(), bytes);
+        defer parsed.deinit();
+        const kept: Commit = .{ .parents = try n.arena.dupe(Oid, rev_walk.parentsOf(n.db(), oid, parsed.parents)), .when = parsed.committer.when_secs };
+        try n.commits.put(n.arena, oid, kept);
+        return kept;
+    }
+
+    /// git's `check_non_tip`: the first of `others`, wants that are no ref's
+    /// value, that the client may not have, or `null` when it may have them
+    /// all. It may have a commit `offered` reaches, or a tag of one, where
+    /// `uploadpack.allowReachableSHA1InWant` says so, and where each request
+    /// stands alone: a ref may have moved since the client read it. One walk
+    /// answers for them all, and one that fails refuses them.
+    fn unreached(n: *Negotiation, others: []const Oid, offered: *const Oid.Set) Error!?Oid {
+        const s = n.server;
+        if (!s.stateless and !s.allow_reachable) return others[0];
+        const commits = try n.arena.alloc(Oid, others.len);
+        for (others, commits) |oid, *peeled| peeled.* = (try n.peelToCommit(oid)) orelse return oid;
+        const tips = try n.arena.alloc(Oid, offered.count());
+        var it = offered.keyIterator();
+        for (tips) |*tip| tip.* = it.next().?.*;
+        const reached = rev_walk.reachableSubset(s.gpa, s.io, s.db(), .{ .from = tips, .to = commits }, .{}) catch |err| switch (err) {
+            // Neither says a want is not reached.
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return others[0],
+        };
+        defer s.gpa.free(reached);
+        for (others, reached) |oid, is_reached| if (!is_reached) return oid;
+        return null;
     }
 
     fn peelToCommit(n: *Negotiation, start: Oid) Error!?Oid {
         var oid = start;
         var depth: u8 = 0;
         while (depth < 16) : (depth += 1) {
+            if (n.commits.contains(oid)) return oid;
             if (!try n.db().exists(n.io(), oid)) return null;
             const found = try n.db().read(n.io(), oid);
             defer n.db().allocator().free(found.bytes);
             switch (found.type) {
-                .commit => return oid,
+                .commit => {
+                    _ = try n.keepCommit(oid, found.bytes);
+                    return oid;
+                },
                 .tag => {
                     var tag = try object.Tag.parse(n.arena, n.db().objectFormat(), found.bytes);
                     oid = tag.target;
@@ -923,8 +970,7 @@ const Negotiation = struct {
     /// one cannot grow the request without end.
     fn gotHave(n: *Negotiation, oid: Oid) Error!bool {
         if (try n.commit(oid)) |c| {
-            const date = c.committer.when_secs;
-            if (n.oldest_have == 0 or date < n.oldest_have) n.oldest_have = date;
+            if (n.oldest_have == 0 or c.when < n.oldest_have) n.oldest_have = c.when;
             for (c.parents) |p| try n.they_have.put(n.arena, p, {});
         }
         const seen = try n.they_have.getOrPut(n.arena, oid);
@@ -937,25 +983,55 @@ const Negotiation = struct {
     /// looking no further back than its oldest have.
     fn okToGiveUp(n: *Negotiation) Error!bool {
         if (n.have_obj.items.len == 0) return false;
+        const had: Had = .{ .count = n.they_have.count(), .oldest = n.oldest_have };
+        if (n.not_ready) |then| if (then.count == had.count and then.oldest == had.oldest) return false;
+        var seen: Oid.Set = .empty;
+        defer seen.deinit(n.server.gpa);
         for (n.wants.items) |want| {
+            if (n.reaches_have.contains(want)) continue;
             const start = (try n.peelToCommit(want)) orelse continue;
-            var seen: Oid.Set = .empty;
-            var stack: std.ArrayList(Oid) = .empty;
-            try stack.append(n.arena, start);
-            var found = false;
-            while (stack.pop()) |oid| {
-                if ((try seen.getOrPut(n.arena, oid)).found_existing) continue;
-                if (n.they_have.contains(oid)) {
-                    found = true;
-                    break;
-                }
-                const c = (try n.commit(oid)) orelse continue;
-                if (c.committer.when_secs < n.oldest_have) continue;
-                for (c.parents) |p| try stack.append(n.arena, p);
+            if (!try n.reachesHave(start, &seen)) {
+                n.not_ready = had;
+                return false;
             }
-            if (!found) return false;
+            try n.reaches_have.put(n.arena, want, {});
         }
         return true;
+    }
+
+    /// Whether `start` reaches something the client has, looking no further
+    /// back than its oldest have. Every commit on the way there goes into
+    /// `reaches_have`. `seen` is what the walks for one answer have passed:
+    /// a commit in it and not in `reaches_have` leads nowhere, and is not
+    /// walked again.
+    fn reachesHave(n: *Negotiation, start: Oid, seen: *Oid.Set) Error!bool {
+        const gpa = n.server.gpa;
+        // The commits from `start` down to `at`, each with the parents not
+        // yet looked at.
+        const Step = struct { oid: Oid, parents: []const Oid };
+        var way: std.ArrayList(Step) = .empty;
+        defer way.deinit(gpa);
+        var at = start;
+        while (true) {
+            if (n.they_have.contains(at) or n.reaches_have.contains(at)) {
+                for (way.items) |step| try n.reaches_have.put(n.arena, step.oid, {});
+                return true;
+            }
+            if (!(try seen.getOrPut(gpa, at)).found_existing) {
+                if (try n.commit(at)) |c| {
+                    if (c.when >= n.oldest_have) try way.append(gpa, .{ .oid = at, .parents = c.parents });
+                }
+            }
+            at = while (way.items.len != 0) {
+                const last = &way.items[way.items.len - 1];
+                if (last.parents.len != 0) {
+                    const parent = last.parents[0];
+                    last.parents = last.parents[1..];
+                    break parent;
+                }
+                _ = way.pop();
+            } else return false;
+        }
     }
 
     /// git's `get_common_commits`, for v0. Whether a pack is to follow.
@@ -1103,6 +1179,7 @@ const Negotiation = struct {
     /// git's `get_shallow_commits_by_rev_list`: the commits reachable from
     /// the wants, newer than `deepen-since` and not reachable from the
     /// `deepen-not` refs; those with a parent outside them are the boundary.
+    /// When there are none the request is refused.
     fn deepenByRevList(n: *Negotiation, lines: *const side_band.Lines) Error!void {
         var excluded: Oid.Set = .empty;
         for (n.deepen_not.items) |name| {
@@ -1113,7 +1190,7 @@ const Negotiation = struct {
             while (stack.pop()) |oid| {
                 if ((try excluded.getOrPut(n.arena, oid)).found_existing) continue;
                 const c = (try n.commit(oid)) orelse continue;
-                for (rev_walk.parentsOf(n.db(), oid, c.parents)) |p| try stack.append(n.arena, p);
+                for (c.parents) |p| try stack.append(n.arena, p);
             }
         }
         var in_range: Oid.Set = .empty;
@@ -1123,16 +1200,18 @@ const Negotiation = struct {
         while (stack.pop()) |oid| {
             if (in_range.contains(oid) or excluded.contains(oid)) continue;
             const c = (try n.commit(oid)) orelse continue;
-            if (n.deepen_since) |since| if (c.committer.when_secs < since) continue;
+            if (n.deepen_since) |since| if (c.when < since) continue;
             try in_range.put(n.arena, oid, {});
             try order.append(n.arena, oid);
-            for (rev_walk.parentsOf(n.db(), oid, c.parents)) |p| try stack.append(n.arena, p);
+            for (c.parents) |p| try stack.append(n.arena, p);
         }
+        // No commit is no boundary, and the whole history would be sent.
+        if (order.items.len == 0) return n.server.refuse(lines, "no commits selected for shallow requests");
         var result: std.ArrayList(Oid) = .empty;
         for (order.items) |oid| {
             try n.not_shallow.put(n.arena, oid, {});
             const c = (try n.commit(oid)).?;
-            for (rev_walk.parentsOf(n.db(), oid, c.parents)) |p| {
+            for (c.parents) |p| {
                 if (!in_range.contains(p)) {
                     try result.append(n.arena, oid);
                     break;
@@ -1550,10 +1629,10 @@ pub fn bundleSettings(arena: Allocator, config: *const config_mod.Config, warnin
     return lines.items;
 }
 
-/// The client's end while a pack is made: only whole packets reach it,
-/// written under a lock that a keepalive task and the hook's progress
-/// share, so that what they send falls between two packets; and the time
-/// the last one went.
+/// The client's end while a pack is made: on a side band only whole packets
+/// reach it, written under a lock that a keepalive task and the hook's
+/// progress share, so that what they send falls between two packets; and
+/// the time the last one went.
 const Paced = struct {
     io: Io,
     band: Band,
@@ -1626,7 +1705,8 @@ const Paced = struct {
         return n;
     }
 
-    /// Every whole packet buffered; a packet begun waits for its end.
+    /// Every whole packet buffered; a packet begun waits for its end. With
+    /// no side band the pack is no packets, and all that is buffered goes.
     fn flush(w: *Io.Writer) Io.Writer.Error!void {
         const p: *Paced = @alignCast(@fieldParentPtr("interface", w)); // this function is installed only on a Paced's interface
         try p.forwardWhole();
@@ -1634,7 +1714,7 @@ const Paced = struct {
 
     fn forwardWhole(p: *Paced) Io.Writer.Error!void {
         const buffered = p.interface.buffered();
-        var whole: usize = 0;
+        var whole: usize = if (p.band == .none) buffered.len else 0;
         while (buffered.len - whole >= 4) {
             const len = pkt_line.parseLength(buffered[whole..][0..4]) orelse return error.WriteFailed;
             // A flush, a delimiter or an end is four bytes.

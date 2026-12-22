@@ -87,6 +87,8 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
                 .{ .args = &.{ "branch", "--no-track", "b10", "origin/main" }, .name = "b10", .start = "origin/main", .options = .{ .who = who, .track = .never } },
                 .{ .args = &.{ "branch", "--track=inherit", "b11", "b1" }, .name = "b11", .start = "b1", .options = .{ .who = who, .track = .inherit } },
                 .{ .args = &.{ "branch", "b12", "v1" }, .name = "b12", .start = "v1", .options = .{ .who = who } },
+                .{ .args = &.{ "branch", "found", ":/one" }, .name = "found", .start = ":/one", .options = .{ .who = who } },
+                .{ .args = &.{ "branch", "unfound", ":/three" }, .name = "unfound", .start = ":/three", .options = .{ .who = who }, .err = error.NotAValidObjectName },
                 .{ .args = &.{ "branch", "-f", "b2", "v1" }, .name = "b2", .start = "v1", .options = .{ .who = who, .force = true } },
                 .{ .args = &.{ "branch", "--track", "b13", "v1" }, .name = "b13", .start = "v1", .options = .{ .who = who, .track = .explicit }, .err = error.UpstreamNotBranch },
                 .{ .args = &.{ "branch", "b2", "main" }, .name = "b2", .start = "main", .options = .{ .who = who }, .err = error.BranchExists },

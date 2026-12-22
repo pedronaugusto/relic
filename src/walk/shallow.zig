@@ -164,6 +164,33 @@ test "the file is written sorted, read back, and removed when the boundary goes"
     try expect.equal(@as(u32, 0), whole.count());
 }
 
+test "a shallow file that is a symbolic link is checked and written where it leads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lives");
+    tmp.dir.symLink(io, "lives/shallow", file_name, .{}) catch |err| switch (err) {
+        // A link needs a privilege Windows may not grant.
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    var empty: Oid.Set = .empty;
+    var set = try apply(gpa, &empty, &.{try Oid.parse(.sha1, &@as([40]u8, @splat('a')))}, &.{});
+    defer set.deinit(gpa);
+    // A link to nothing yet is a file that is not there.
+    const written = try write(gpa, io, tmp.dir, &set, .{ .seen = null });
+    try std.testing.expect(written != null);
+    // Another writer's change is where the link leads, the link as it was.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lives/shallow", .data = @as([40]u8, @splat('c')) ++ "\n" ++ @as([40]u8, @splat('d')) ++ "\n" });
+    try expect.failure(error.ShallowChanged, write(gpa, io, tmp.dir, &set, .{ .seen = written }));
+    _ = try write(gpa, io, tmp.dir, &set, .{ .seen = try seen(io, tmp.dir) });
+    const text = try tmp.dir.readFileAlloc(io, "lives/shallow", gpa, .unlimited);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(@as([40]u8, @splat('a')) ++ "\n", text);
+    try expect.equal(Io.File.Kind.sym_link, (try tmp.dir.statFile(io, file_name, .{ .follow_symlinks = false })).kind);
+}
+
 test "the shallow file is read as git's is_repository_shallow reads it" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

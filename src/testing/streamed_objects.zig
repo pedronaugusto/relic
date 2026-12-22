@@ -201,12 +201,9 @@ test "a pack received again compares each object past the threshold as it reads 
     defer again.deinit(io);
     try std.testing.expect(counting.peak_bytes - before < big_len);
 
-    var hex: [40]u8 = undefined;
-    var base_buf: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buf, "pack-{s}", .{first.name.?.hex(&hex)});
     counting.resetPeak();
     before = counting.live_bytes;
-    try db.unpackPack(io, base);
+    try db.unpackPack(io, first.name.?, .{});
     try std.testing.expect(counting.peak_bytes - before < big_len);
 
     const checked = try ours.run(io, &.{ "fsck", "--full", "--strict", "--no-dangling" });

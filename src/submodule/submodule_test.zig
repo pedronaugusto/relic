@@ -21,8 +21,10 @@ const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const submodule = @import("submodule.zig");
+const changes = @import("changes.zig");
 const gitmodules_mod = @import("../config/gitmodules.zig");
 const hooks_mod = @import("../hooks.zig");
+const program = @import("../process.zig").program;
 const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -829,6 +831,133 @@ test "deinit leaves what git submodule deinit leaves, and refuses local changes 
     try fsck(io, &ours.git);
 }
 
+/// `deinit` refuses `vendor/lib` in both clones, and changes nothing.
+fn expectDeinitRefused(io: Io, repo: *Repository, theirs: *Clone) !void {
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.LocalModifications, submodule.deinit(testing.allocator, io, repo, .{ .refusal = &refusal }));
+    try testing.expectEqualStrings("vendor/lib", refusal.path());
+    theirs.git.report_failures = false;
+    defer theirs.git.report_failures = true;
+    try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "--all" }));
+}
+
+fn expectContent(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+    const found = try readAt(gpa, io, dir, path);
+    defer gpa.free(found);
+    try testing.expectEqualStrings(bytes, found);
+}
+
+test "deinit refuses a submodule's directory that holds files and no repository, as git submodule deinit does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var ours = try Clone.init(gpa, io, &f.super, false);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &f.super, false);
+    defer theirs.deinit(io);
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+        try g.exec(io, &.{ "submodule", "init", "-q" });
+        try g.writeFile(io, "vendor/lib/notes", "mine\n");
+    }
+    try reopen(gpa, io, &repo, ours.git.dir);
+    try expectDeinitRefused(io, &repo, &theirs);
+    try expectContent(gpa, io, ours.git.dir, "vendor/lib/notes", "mine\n");
+
+    // A `.git` file that names nothing is no repository either.
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.writeFile(io, "vendor/lib/.git", "gitdir: ../../.git/modules/gone\n");
+    try expectDeinitRefused(io, &repo, &theirs);
+    try expectContent(gpa, io, ours.git.dir, "vendor/lib/notes", "mine\n");
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
+
+    const outcome = try submodule.deinit(gpa, io, &repo, .{ .force = true });
+    try expect.equal(@as(u32, 1), outcome.cleared);
+    try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" });
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
+    try expect.failure(error.FileNotFound, ours.git.dir.statFile(io, "vendor/lib/notes", .{}));
+}
+
+test "deinit refuses a submodule whose own submodule has changes, whatever its settings ignore" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var ours = try Clone.init(gpa, io, &f.super, true);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &f.super, true);
+    defer theirs.deinit(io);
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.writeFile(io, "vendor/lib/deep/inner/i.txt", "edited\n");
+    for ([_][]const u8{ "untracked", "dirty", "all" }) |when| {
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.exec(io, &.{ "-C", "vendor/lib", "config", "submodule.deep/inner.ignore", when });
+        }
+        try expectDeinitRefused(io, &repo, &theirs);
+        try expectContent(gpa, io, ours.git.dir, "vendor/lib/deep/inner/i.txt", "edited\n");
+    }
+}
+
+// git's check does not see these, and its deinit removes them.
+test "deinit refuses a submodule whose own unpopulated submodule holds files" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var ours = try Clone.init(gpa, io, &f.super, false);
+    defer ours.deinit(io);
+    try ours.git.exec(io, &.{ "submodule", "update", "-q", "--init" });
+    try ours.git.writeFile(io, "vendor/lib/deep/inner/notes", "mine\n");
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    try expect.failure(error.LocalModifications, submodule.deinit(gpa, io, &repo, .{}));
+    try expectContent(gpa, io, ours.git.dir, "vendor/lib/deep/inner/notes", "mine\n");
+}
+
+test "deinit of a submodule with its .git directory in place finds the changes in the submodule inside it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var ours = try Clone.init(gpa, io, &f.super, false);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &f.super, false);
+    defer theirs.deinit(io);
+    const lib_url = try absolute(gpa, io, f.lib.dir);
+    defer gpa.free(lib_url);
+    const recorded = try ours.git.line(io, &.{ "rev-parse", "HEAD:vendor/lib" });
+    defer gpa.free(recorded);
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+        try g.dir.deleteDir(io, "vendor/lib");
+        try g.exec(io, &.{ "clone", "-q", lib_url, "vendor/lib" });
+        try g.exec(io, &.{ "-C", "vendor/lib", "checkout", "-q", "--detach", recorded });
+        try g.exec(io, &.{ "-C", "vendor/lib", "submodule", "update", "-q", "--init" });
+        try g.exec(io, &.{ "submodule", "init", "-q" });
+        try g.writeFile(io, "vendor/lib/deep/inner/i.txt", "edited\n");
+    }
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    try expectDeinitRefused(io, &repo, &theirs);
+    // Refused, nothing has moved: the change is there, in a repository git
+    // still opens.
+    try expectContent(gpa, io, ours.git.dir, "vendor/lib/deep/inner/i.txt", "edited\n");
+    const inner_status = try ours.git.line(io, &.{ "-C", "vendor/lib/deep/inner", "status", "--porcelain" });
+    defer gpa.free(inner_status);
+    try testing.expectEqualStrings(" M i.txt", inner_status);
+    try expect.equal(Io.File.Kind.directory, (try ours.git.dir.statFile(io, "vendor/lib/.git", .{})).kind);
+
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.exec(io, &.{ "-C", "vendor/lib/deep/inner", "checkout", "-q", "--", "i.txt" });
+    const outcome = try submodule.deinit(gpa, io, &repo, .{});
+    try expect.equal(@as(u32, 1), outcome.absorbed);
+    try expect.equal(@as(u32, 1), outcome.cleared);
+    try theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "--all" });
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/config");
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/modules/vendor/lib/modules/deep/inner/config");
+}
+
 test "absorbgitdirs moves nested .git directories where git moves them" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -985,6 +1114,52 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     try c.git.exec(io, &.{ "update-index", "--cacheinfo", "160000," ++ @as([40]u8, @splat('1')) ++ ",vendor/lib" });
     try expect.failure(error.CommitMissing, submodule.update(gpa, io, &repo, .{ .refusal = &refusal }));
     try testing.expectEqualStrings(&@as([40]u8, @splat('1')), refusal.setting());
+}
+
+test "update and a status run a submodule's own filters, required and not, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    // The blob is what the filter stores.
+    try f.lib.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try f.lib.writeFile(io, "a.up", "HELLO\n");
+    try f.lib.exec(io, &.{ "add", "-A" });
+    try f.lib.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+    try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
+    try f.super.exec(io, &.{ "commit", "-q", "-am", "lib filtered" });
+    var ours = try Clone.init(gpa, io, &f.super, true);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &f.super, true);
+    defer theirs.deinit(io);
+
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    for ([_][]const u8{ "true", "false" }) |required| {
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.exec(io, &.{ "-C", "vendor/lib", "config", "filter.up.clean", clean });
+            try g.exec(io, &.{ "-C", "vendor/lib", "config", "filter.up.smudge", smudge });
+            try g.exec(io, &.{ "-C", "vendor/lib", "config", "filter.up.required", required });
+            try g.exec(io, &.{ "checkout", "-q", "HEAD~1" });
+            try g.exec(io, &.{ "submodule", "update", "-q" });
+            try g.exec(io, &.{ "checkout", "-q", "-" });
+        }
+        var repo = try ours.open(gpa, io);
+        defer repo.deinit(io);
+        const programs: program.Programs = .{ .environ = ours.git.environMap() };
+        const outcome = try submodule.update(gpa, io, &repo, .{ .who = who, .programs = programs });
+        try expect.equal(@as(u32, 1), outcome.updated);
+        try theirs.git.exec(io, &.{ "submodule", "update", "-q" });
+        try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, "vendor/lib/a.up");
+        try expectContent(gpa, io, ours.git.dir, "vendor/lib/a.up", "hello\n");
+
+        // Written again as it was, so that only its content can say it is
+        // unchanged.
+        try ours.git.writeFile(io, "vendor/lib/a.up", "hello\n");
+        try expectPorcelainV2Agrees(gpa, io, &ours.git, .{ .programs = programs });
+    }
 }
 
 test "a !command update runs only with the permission to run programs" {
@@ -1528,4 +1703,292 @@ test "a cancel that one submodule's clone meets is returned, and the next submod
     var t: Canceling = .{};
     try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &t.interface }));
     try expect.equal(@as(u32, 1), t.clones);
+}
+
+/// A transport whose clones stop with a repository made and no objects in
+/// it, as a connection lost while the pack arrives leaves one.
+const LostTransport = struct {
+    err: submodule.TransportError,
+    clones: u32 = 0,
+    interface: submodule.Transport = .{ .vtable = &.{ .clone = clone, .fetch = fetch } },
+
+    fn clone(seam: *submodule.Transport, _: Allocator, io: Io, request: submodule.CloneRequest) submodule.TransportError!void {
+        const t: *LostTransport = @fieldParentPtr("interface", seam);
+        t.clones += 1;
+        const dir = request.git_dir.get();
+        for ([_][]const u8{ "objects/pack", "refs/heads" }) |path| dir.createDirPath(io, path) catch return error.TransportFailed;
+        dir.writeFile(io, .{ .sub_path = "HEAD", .data = "ref: refs/heads/main\n" }) catch return error.TransportFailed;
+        return t.err;
+    }
+
+    fn fetch(_: *submodule.Transport, _: Allocator, _: Io, _: submodule.FetchRequest) submodule.TransportError!void {
+        return error.TransportFailed;
+    }
+};
+
+test "a clone that stops partway leaves nothing behind: it is tried again as a clone, and so is the next update's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    for ([_]submodule.TransportError{ error.TransportFailed, error.Canceled }) |err| {
+        var c = try Clone.init(gpa, io, &f.super, false);
+        defer c.deinit(io);
+        var repo = try c.open(gpa, io);
+        defer repo.deinit(io);
+        var lost: LostTransport = .{ .err = err };
+        var refusal: submodule.Refusal = .{};
+        try expect.failure(err, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface, .refusal = &refusal }));
+        // A failed clone is tried once more; a cancel is not.
+        try expect.equal(@as(u32, if (err == error.Canceled) 1 else 2), lost.clones);
+        try expect.failure(error.FileNotFound, c.git.dir.access(io, ".git/modules/vendor/lib", .{}));
+
+        var t: GitTransport = .{ .git = &c.git };
+        const outcome = try submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .fetch = false });
+        try expect.equal(@as(u32, 1), outcome.cloned);
+        try expect.equal(@as(u32, 1), outcome.updated);
+        try expectSubmoduleStatusAgrees(gpa, io, &c.git, &repo);
+    }
+}
+
+test "a failed clone leaves what was in the submodule's git directory before it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var c = try Clone.init(gpa, io, &f.super, false);
+    defer c.deinit(io);
+    try c.git.writeFile(io, ".git/modules/vendor/lib/kept", "mine\n");
+    var repo = try c.open(gpa, io);
+    defer repo.deinit(io);
+    var lost: LostTransport = .{ .err = error.Canceled };
+    try expect.failure(error.Canceled, submodule.update(gpa, io, &repo, .{ .init = true, .transport = &lost.interface }));
+    try expectContent(gpa, io, c.git.dir, ".git/modules/vendor/lib/kept", "mine\n");
+}
+
+test "an update goes on past a submodule with an untracked file in the way and names both, and replaces an ignored one, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    try f.inner.writeFile(io, "gen.txt", "generated\n");
+    try f.inner.exec(io, &.{ "add", "-A" });
+    try f.inner.exec(io, &.{ "commit", "-q", "-m", "gen" });
+    const url = try gpa.print("../{s}", .{dirName(&f.inner)});
+    defer gpa.free(url);
+    for ([_][]const u8{ "one", "two" }) |path| try f.super.exec(io, &.{ "submodule", "add", "-q", url, path });
+    try f.super.exec(io, &.{ "commit", "-q", "-m", "one and two" });
+    var ours = try Clone.init(gpa, io, &f.super, true);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &f.super, true);
+    defer theirs.deinit(io);
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+        for ([_][]const u8{ "one", "two" }) |path| try g.exec(io, &.{ "-C", path, "checkout", "-q", "HEAD~1" });
+        try g.writeFile(io, "one/gen.txt", "mine\n");
+    }
+
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    var refusal: submodule.Refusal = .{};
+    var failed: submodule.Failed = .init(gpa);
+    defer failed.deinit();
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .who = who, .refusal = &refusal, .failed = &failed }));
+    try expect.equal(@as(usize, 1), failed.items.items.len);
+    try testing.expectEqualStrings("one", refusal.path());
+    try testing.expectEqualStrings("gen.txt", refusal.setting());
+    theirs.git.report_failures = false;
+    try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "submodule", "update", "-q" }));
+    theirs.git.report_failures = true;
+    for ([_][]const u8{ "one/gen.txt", "two/gen.txt" }) |path| try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, path);
+    try expectContent(gpa, io, ours.git.dir, "one/gen.txt", "mine\n");
+    try expectSubmoduleStatusAgrees(gpa, io, &ours.git, &repo);
+
+    for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.writeFile(io, ".git/modules/one/info/exclude", "gen.txt\n");
+    const outcome = try submodule.update(gpa, io, &repo, .{ .who = who });
+    try expect.equal(@as(u32, 1), outcome.updated);
+    try theirs.git.exec(io, &.{ "submodule", "update", "-q" });
+    try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, "one/gen.txt");
+    try expectContent(gpa, io, ours.git.dir, "one/gen.txt", "generated\n");
+}
+
+test "extensions.submodulePathConfig: a submodule named inside another's name is updated again and again, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var super = try testgit.Repo.init(gpa, io, &.{});
+    defer super.deinit();
+    try enablePathConfig(io, &super);
+    const url = try absolute(gpa, io, f.inner.dir);
+    defer gpa.free(url);
+    for ([_][2][]const u8{ .{ "a", "one" }, .{ "a/b", "two" } }) |sub| {
+        try super.exec(io, &.{ "submodule", "add", "-q", "--name", sub[0], url, sub[1] });
+    }
+    try super.exec(io, &.{ "commit", "-q", "-m", "subs" });
+
+    var ours = try Clone.init(gpa, io, &super, false);
+    defer ours.deinit(io);
+    var theirs = try Clone.init(gpa, io, &super, false);
+    defer theirs.deinit(io);
+    try enablePathConfig(io, &ours.git);
+    try enablePathConfig(io, &theirs.git);
+    var repo = try ours.open(gpa, io);
+    defer repo.deinit(io);
+    var t: GitTransport = .{ .git = &ours.git };
+    const first = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport() });
+    try expect.equal(@as(u32, 2), first.cloned);
+    const second = try submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.transport() });
+    try expect.equal(@as(u32, 2), second.unchanged);
+    for (0..2) |_| try theirs.git.exec(io, &.{ "submodule", "update", "-q", "--init" });
+    for ([_][]const u8{ "one/.git", "two/.git", "one/i.txt", "two/i.txt" }) |path| try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, path);
+    try expectSubmoduleStatusAgrees(gpa, io, &ours.git, &repo);
+}
+
+test "a fetch goes into a repository .gitmodules does not name, called by its path, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = try testgit.Repo.init(gpa, io, &.{});
+    defer fixture.deinit();
+    const path = "nested/embedded";
+    try fixture.dir.createDirPath(io, path);
+    try fixture.exec(io, &.{ "init", "-q", path });
+    try fixture.exec(io, &.{ "-C", path, "commit", "-q", "--allow-empty", "-m", "inner" });
+    try fixture.exec(io, &.{ "-c", "advice.addEmbeddedRepo=false", "add", path });
+    try fixture.exec(io, &.{ "commit", "-q", "-m", "embedded" });
+
+    var repo = try Repository.open(gpa, io, fixture.dir, .{});
+    defer repo.deinit(io);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const plan = try changes.planFetch(arena_instance.allocator(), gpa, io, &repo, .{
+        .range = .{ .tips = &.{}, .hidden = &.{} },
+        .explicit = .on,
+    });
+    try expect.equal(@as(usize, 1), plan.tasks.len);
+    try testing.expectEqualStrings(path, plan.tasks[0].name);
+    try testing.expectEqualStrings(path, plan.tasks[0].path);
+}
+
+/// The tree of `entries`, written to `repo`.
+fn writeTree(gpa: Allocator, io: Io, repo: *Repository, entries: []const object.Tree.Entry) !Oid {
+    var builder: object.Tree.Builder = .init(gpa, .sha1);
+    defer builder.deinit();
+    for (entries) |entry| try builder.add(entry.mode, entry.name, entry.oid);
+    const bytes = try builder.build();
+    defer gpa.free(bytes);
+    return repo.objectDatabase().write(io, .tree, bytes);
+}
+
+test "a gitlink is found moved where git's combined diff finds it, among names that sort apart as a directory and as a file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = try testgit.Repo.init(gpa, io, &.{});
+    defer fixture.deinit();
+    var repo = try Repository.open(gpa, io, fixture.dir, .{});
+    defer repo.deinit(io);
+    const blob = try repo.objectDatabase().write(io, .blob, "x\n");
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    const two = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    const old = try writeTree(gpa, io, &repo, &.{.{ .mode = .gitlink, .name = "x", .oid = one }});
+    const new = try writeTree(gpa, io, &repo, &.{.{ .mode = .gitlink, .name = "x", .oid = two }});
+
+    // Each name is absent, a file, a link or a directory holding one, in the
+    // old or the new shape, on each side: every pair of them for `a` beside
+    // the names that sort between a file `a` and a directory `a`.
+    const states = [_]?object.Tree.Entry{
+        null,
+        .{ .mode = .file, .name = "", .oid = blob },
+        .{ .mode = .gitlink, .name = "", .oid = one },
+        .{ .mode = .gitlink, .name = "", .oid = two },
+        .{ .mode = .tree, .name = "", .oid = old },
+        .{ .mode = .tree, .name = "", .oid = new },
+    };
+    const names = [_][]const u8{ "a", "a-b", "a.c", "a0" };
+    for (0..states.len * states.len) |n| {
+        var trees: [2]Oid = undefined;
+        for (&trees, [_]usize{ n % states.len, n / states.len }, 0..) |*tree, first, side| {
+            var entries: std.ArrayList(object.Tree.Entry) = .empty;
+            defer entries.deinit(gpa);
+            for (names, 0..) |name, i| {
+                var entry = states[(first + i * (side + 1)) % states.len] orelse continue;
+                entry.name = name;
+                try entries.append(gpa, entry);
+            }
+            tree.* = try writeTree(gpa, io, &repo, entries.items);
+        }
+        var hex: [2][hash.max_hex_len]u8 = undefined;
+        const raw = try fixture.run(io, &.{ "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", trees[0].hex(&hex[0]), trees[1].hex(&hex[1]) });
+        defer gpa.free(raw);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(gpa);
+        var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            // `:<mode> <mode> <oid> <oid> <status>\t<path>`, the new side's.
+            if (!std.mem.eql(u8, "160000", line[8..14])) continue;
+            const tab = std.mem.findScalar(u8, line, '\t').?;
+            try expected.print(gpa, "{s} {s}\n", .{ line[56..96], line[tab + 1 ..] });
+        }
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        var scan: changes.Scan = .{ .arena = arena_instance.allocator(), .repo = &repo };
+        try scan.add(io, trees[1], &.{trees[0]}, "");
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        for (scan.links.items) |link| try got.print(gpa, "{s} {s}\n", .{ link.oid.hex(&hex[0]), link.path });
+        try testing.expectEqualStrings(expected.items, got.items);
+    }
+}
+
+test "the submodules a history moves are found reading each tree once, in memory that does not grow with it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = try testgit.Repo.init(gpa, io, &.{});
+    defer fixture.deinit();
+    var repo = try Repository.open(gpa, io, fixture.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    var blobs: [2]Oid = undefined;
+    for (&blobs, [_][]const u8{ "0\n", "1\n" }) |*blob, text| blob.* = try db.write(io, .blob, text);
+    const same = try writeTree(gpa, io, &repo, &.{.{ .mode = .file, .name = "f", .oid = blobs[0] }});
+    const other = try writeTree(gpa, io, &repo, &.{.{ .mode = .file, .name = "f", .oid = blobs[1] }});
+
+    var trees: [2]Oid = undefined;
+    for ([_]usize{ 100, 1000 }) |width| {
+        // One directory of `width`, the last of which changes.
+        for (&trees, [_]Oid{ same, other }) |*tree, last| {
+            var names: std.heap.ArenaAllocator = .init(gpa);
+            defer names.deinit();
+            const entries = try names.allocator().alloc(object.Tree.Entry, width);
+            for (entries, 0..) |*entry, i| entry.* = .{ .mode = .tree, .name = try names.allocator().print("d{d:0>5}", .{i}), .oid = if (i + 1 == width) last else same };
+            tree.* = try writeTree(gpa, io, &repo, entries);
+        }
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        var scan: changes.Scan = .{ .arena = arena_instance.allocator(), .repo = &repo };
+        try scan.add(io, trees[1], &.{trees[0]}, "");
+        try expect.equal(@as(usize, 0), scan.links.items.len);
+        // Both trees, and both of the one directory that differs.
+        try expect.equal(2 * width + 1, scan.entries);
+    }
+
+    // The same directories, changed and changed back down a history.
+    var kept: [2]usize = undefined;
+    for (&kept, [_]usize{ 5, 200 }) |*bytes, length| {
+        var tip: ?Oid = null;
+        for (0..length) |i| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            var hex: [hash.max_hex_len]u8 = undefined;
+            try text.print(gpa, "tree {s}\n", .{trees[i % 2].hex(&hex)});
+            if (tip) |oid| try text.print(gpa, "parent {s}\n", .{oid.hex(&hex)});
+            try text.appendSlice(gpa, "author F <f@example.com> 1700000000 +0000\ncommitter F <f@example.com> 1700000000 +0000\n\nc\n");
+            tip = try db.write(io, .commit, text.items);
+        }
+        var result: std.heap.ArenaAllocator = .init(gpa);
+        defer result.deinit();
+        const moved = try changes.changedSubmodules(result.allocator(), gpa, io, &repo, .{ .tips = &.{tip.?}, .hidden = &.{} });
+        try expect.equal(@as(usize, 0), moved.len);
+        bytes.* = result.queryCapacity();
+    }
+    try expect.equal(kept[0], kept[1]);
 }

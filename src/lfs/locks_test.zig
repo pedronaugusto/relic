@@ -417,8 +417,11 @@ test "a repository with git-lfs's hooks works on a machine without git-lfs" {
         try expect.equal(@as(?u32, 2), ran.failure.?.status());
         try testing.expect(std.mem.find(u8, runner.captured.items, "'git-lfs' was not found") != null);
     }
-    // Handed to relic, they do git-lfs's work and succeed.
-    var native: lfshooks.Native = .{ .gpa = gpa, .repo = &repo };
+    // Handed to relic, they do git-lfs's work and succeed, whatever
+    // allocator that is given beside the repository's own.
+    var native_memory: std.heap.ArenaAllocator = .init(gpa);
+    defer native_memory.deinit();
+    var native: lfshooks.Native = .{ .gpa = native_memory.allocator(), .repo = &repo };
     var runner = try hooks.Runner.init(gpa, io, place, .{ .environ = &bare_env }, .{ .output = .capture, .lfs = native.lfsHooks() });
     defer runner.deinit();
     for ([_]hooks.Ran{
@@ -544,4 +547,153 @@ test "a cancel that lands in a native hook's work is returned, not taken for the
     };
     var merge: Merge = .{ .dir = tmp.dir, .environ = &environ };
     try testing_io.everyCancel(gpa, testing.io, &merge);
+}
+
+test "the write bits of named files are set without reading the index" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var made = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
+    made.deinit(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitattributes", .data = lockable_attributes });
+    // Read from the working tree, where git-lfs looks before the index.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".lfsconfig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.bin", .data = "x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/index", .data = "no index at all" });
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{ .discover = false });
+    defer repo.deinit(io);
+    const fixed = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .paths = &.{ "x.bin", ".gitattributes" }, .environ = &environ });
+    try expect.equal(@as(u32, 1), fixed.read_only);
+    try testing.expect(!try writable(io, tmp.dir, "x.bin"));
+    try testing.expect(try writable(io, tmp.dir, ".gitattributes"));
+}
+
+test "a lock is held whatever branch is checked out, until it is given back from any" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const hooks = core.hooks;
+    const lfshooks = @import("hooks.zig");
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A branch where both lockable files are others than main's.
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "-b", "topic" });
+    for ([_][]const u8{ "x.bin", "y.bin" }) |name| {
+        try pair.ours.deleteFile(io, name);
+        try pair.ours.writeFile(io, .{ .sub_path = name, .data = "topic's\n" });
+    }
+    try fx.gitIn(pair.ours, &.{ "-c", "core.hooksPath=/nonexistent", "commit", "-q", "-am", "topic" });
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "main" });
+
+    // `split` says whether the server's split was asked for on main first,
+    // which is where the lock is then kept.
+    for ([_]bool{ false, true }) |split| {
+        var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+        defer repo.deinit(io);
+        try repo.commonDirectory().deleteTree(io, "lfs/cache/locks");
+        const server = try pair.open(&repo);
+        defer server.deinit(io);
+        if (split) {
+            var verified = try lfslocks.verify(io, server, &repo, .{});
+            verified.deinit();
+        }
+        const taken = try lfslocks.lock(arena, io, server, &repo, .{ .path = "x.bin", .request = .{} });
+
+        const main = (try repo.head(io)).?;
+        defer gpa.free(main.name);
+        try fx.gitIn(pair.ours, &.{ "-c", "core.hooksPath=/nonexistent", "checkout", "-q", "topic" });
+        const topic = (try repo.head(io)).?;
+        defer gpa.free(topic.name);
+        try testing.expectEqualStrings("refs/heads/topic", topic.name);
+        var native: lfshooks.Native = .{ .gpa = gpa, .repo = &repo };
+        const old = try gpa.print("{f}", .{main.oid});
+        defer gpa.free(old);
+        const new = try gpa.print("{f}", .{topic.oid});
+        defer gpa.free(new);
+        const after: hooks.LfsHooks.Handed = .{ .args = &.{ old, new, "1" }, .input = "", .environ = &fx.env };
+        try testing.expect(try native.lfsHooks().run(io, "post-checkout", after));
+        try testing.expectEqual(@as(?[]const u8, null), native.failure);
+        try testing.expect(try writable(io, pair.ours, "x.bin"));
+        try testing.expect(!try writable(io, pair.ours, "y.bin"));
+
+        // Given back on this branch, it is held on neither.
+        _ = try lfslocks.unlock(arena, io, server, &repo, .{ .id = taken.locked.id, .request = .{} });
+        try testing.expect(!try writable(io, pair.ours, "x.bin"));
+        const store: lfs.Store = .{ .base = .of(repo.commonDirectory()), .root = "lfs" };
+        var table = try lfslocks.Table.cached(gpa, io, &store, "refs/heads/main");
+        defer table.deinit();
+        try testing.expect(table.find("x.bin") == null);
+        try fx.gitIn(pair.ours, &.{ "-c", "core.hooksPath=/nonexistent", "checkout", "-q", "main" });
+        const back: hooks.LfsHooks.Handed = .{ .args = &.{ new, old, "1" }, .input = "", .environ = &fx.env };
+        try testing.expect(try native.lfsHooks().run(io, "post-checkout", back));
+        try testing.expect(!try writable(io, pair.ours, "x.bin"));
+    }
+}
+
+test "taking a lock leaves what is cached of other people's, and is no listing by itself" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try fx.server.addLock("y.bin", "bob");
+    var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+    defer repo.deinit(io);
+    const server = try pair.open(&repo);
+    defer server.deinit(io);
+    const store: lfs.Store = .{ .base = .of(repo.commonDirectory()), .root = "lfs" };
+    const cache_path = "lfs/cache/locks/refs/heads/main";
+
+    // Nothing was asked: the lock is known, and no file says the server
+    // has only it.
+    _ = try lfslocks.lock(arena, io, server, &repo, .{ .path = "x.bin", .request = .{} });
+    for ([_][]const u8{ "/remote", "/verifiable" }) |name| {
+        const path = try arena.print("{s}{s}", .{ cache_path, name });
+        try expect.failure(error.FileNotFound, repo.commonDirectory().access(io, path, .{}));
+    }
+    {
+        var table = try lfslocks.Table.cached(gpa, io, &store, "refs/heads/main");
+        defer table.deinit();
+        try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
+        try testing.expect(table.find("y.bin") == null);
+    }
+    _ = try lfslocks.unlockPath(arena, io, server, &repo, .{ .path = "x.bin", .request = .{} });
+
+    // A listing, then a lock: bob's is still there, whose it is unsaid.
+    var all = try lfslocks.list(io, server, &repo, .{}, .{});
+    all.deinit();
+    _ = try lfslocks.lock(arena, io, server, &repo, .{ .path = "x.bin", .request = .{} });
+    {
+        var table = try lfslocks.Table.cached(gpa, io, &store, "refs/heads/main");
+        defer table.deinit();
+        try testing.expectEqualStrings("bob", table.find("y.bin").?.owner.?);
+        try expect.equal(@as(?bool, null), table.find("y.bin").?.ours);
+        try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
+    }
+    // git-lfs shows offline what it shows when it asks.
+    {
+        const cached = try fx.gitOut(pair.ours, &.{ "lfs", "locks", "--cached" });
+        defer gpa.free(cached);
+        const live = try fx.gitOut(pair.ours, &.{ "lfs", "locks" });
+        defer gpa.free(live);
+        try testing.expectEqualStrings(live, cached);
+    }
+
+    // The split says whose each is, and takes the lock over.
+    var split = try lfslocks.verify(io, server, &repo, .{});
+    split.deinit();
+    try expect.failure(error.FileNotFound, repo.commonDirectory().access(io, cache_path ++ "/taken", .{}));
+    var table = try lfslocks.Table.cached(gpa, io, &store, "refs/heads/main");
+    defer table.deinit();
+    try expect.equal(@as(?bool, false), table.find("y.bin").?.ours);
+    try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
 }

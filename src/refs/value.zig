@@ -268,7 +268,9 @@ pub const Edit = struct {
     /// new value: git's no-op update, which writes neither the ref nor a
     /// log line for it (a ref logged through it still gains its line).
     unchanged: bool = false,
-    //// This edit's own log text, owned: `EditOptions.message`.
+    /// Set by `commit` once the new value is in the ref's place.
+    installed: bool = false,
+    /// This edit's own log text, owned: `EditOptions.message`.
     message: ?[]const u8 = null,
     /// Set by `prepare` on the ref at the end of a symbolic chain: the
     /// edit it was split from, whose name git's messages give.
@@ -396,21 +398,44 @@ pub fn leftOut(edits: []const Edit, edit: Edit) bool {
 
 /// The other names a transaction writes that git's name check holds
 /// `index`'s against: every edit's own, short of those refused. The
-/// first one at `name` exactly, when `below` is false; the least one
-/// under `name/`, when it is true.
+/// one at `name` exactly, when `below` is false; the least one under
+/// `name/`, when it is true. Found through the transaction's `by_name` and
+/// `sorted`, so a check costs no more in a large transaction than a few
+/// comparisons.
 pub fn otherEdit(tx: anytype, index: usize, name: []const u8, below: bool) ?[]const u8 {
-    var best: ?[]const u8 = null;
-    for (tx.edits.items, 0..) |e, i| {
-        if (i == index or e.via != null or e.rejected) continue;
-        if (!below) {
-            if (std.mem.eql(u8, e.name, name)) return e.name;
-            continue;
-        }
-        if (e.name.len <= name.len or !std.mem.startsWith(u8, e.name, name) or e.name[name.len] != '/') continue;
-        if (best == null or std.mem.order(u8, e.name, best.?) == .lt) best = e.name;
+    const edits = tx.edits.items;
+    if (!below) {
+        tx.compared += 1;
+        const at = tx.by_name.get(name) orelse return null;
+        return if (at != index and edits[at].via == null and !edits[at].rejected) edits[at].name else null;
     }
-    return best;
+    const folder: Folder = .{ .name = name, .edits = edits, .compared = &tx.compared };
+    const from = std.sort.lowerBound(usize, tx.sorted.items, folder, Folder.order);
+    for (tx.sorted.items[from..]) |at| {
+        if (folder.order(at) != .eq) return null;
+        if (at != index and edits[at].via == null and !edits[at].rejected) return edits[at].name;
+    }
+    return null;
 }
+
+/// `<name>/` against the edits' names.
+const Folder = struct {
+    name: []const u8,
+    edits: []const Edit,
+    compared: *usize,
+
+    /// `.eq` for an edit's name that begins with it.
+    fn order(f: Folder, at: usize) std.math.Order {
+        f.compared.* += 1;
+        const other = f.edits[at].name;
+        const shared = @min(f.name.len, other.len);
+        const leading = std.mem.order(u8, f.name[0..shared], other[0..shared]);
+        if (leading != .eq) return leading;
+        // One that ends within `<name>/` comes before it.
+        if (other.len <= f.name.len) return .gt;
+        return std.math.order(@as(u8, '/'), other[f.name.len]);
+    }
+};
 
 /// All errors reported by this namespace.
 pub const Error = ReadError || TransactionError || CreateError;

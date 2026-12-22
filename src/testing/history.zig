@@ -11,6 +11,7 @@
 const std = @import("std");
 const expect = @import("expect.zig");
 const suite = @import("helpers.zig");
+const Counting = @import("shakedown").alloc.Counting;
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -202,7 +203,7 @@ fn sameOutput(gpa: Allocator, io: Io, a: *testgit.Repo, b: *testgit.Repo, args: 
 
 fn readOrMissing(gpa: Allocator, io: Io, repo: *testgit.Repo, path: []const u8) ![]u8 {
     return repo.dir.readFileAlloc(io, path, gpa, .limited(1 << 24)) catch |err| switch (err) {
-        error.FileNotFound => gpa.dupe(u8, "<missing>"),
+        error.FileNotFound, error.NotDir => gpa.dupe(u8, "<missing>"),
         // A submodule's checkout, which `git status` has already compared.
         error.IsDir => gpa.dupe(u8, "<directory>"),
         else => |e| return e,
@@ -826,7 +827,7 @@ test "a stopped sequence's opts, head and abort-safety are read as git reads the
         var repo = try pair.open(io);
         defer repo.deinit(io);
         if (case.abort) {
-            try expect.failure(error.MalformedState, sequencer.abort(gpa, io, &repo, who, null));
+            try expect.failure(error.MalformedState, sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
         } else if (case.ok) {
             var outcome = try sequencer.proceed(gpa, io, &repo, .{ .who = who });
             defer outcome.deinit();
@@ -903,7 +904,7 @@ test "a single pick and a revert sequence stop, abort and skip as git's do" {
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                try sequencer.abort(gpa, io, &repo, who, null);
+                try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
 
@@ -929,7 +930,7 @@ test "a single pick and a revert sequence stop, abort and skip as git's do" {
             {
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                try sequencer.abort(gpa, io, &repo, who, null);
+                try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
             }
             try expectSameState(&pair, io, &pick_state, &.{ "HEAD", "refs/heads/topic" });
         }
@@ -1149,6 +1150,47 @@ test "a merge commit is picked and reverted against the mainline parent it is gi
                 defer picked.deinit();
                 var reverted = try sequencer.revert(gpa, io, &repo, &.{picked.made[0]}, .{ .who = who, .mainline = 1 });
                 defer reverted.deinit();
+            }
+            try expectSameState(&pair, io, &pick_state, &main_logs);
+        }
+    }.inFormat);
+}
+
+/// Three commits, each adding a file, cut below the second as a clone of
+/// depth two is.
+fn cutScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][]const u8{ "f1", "f2", "f3" }) |name| {
+        try repo.writeFile(io, name, name);
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", name });
+    }
+    const boundary = try repo.run(io, &.{ "rev-parse", "HEAD~1" });
+    defer repo.gpa.free(boundary);
+    try repo.writeFile(io, ".git/shallow", boundary);
+    try repo.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+    try repo.exec(io, &.{ "gc", "-q", "--prune=now" });
+}
+
+test "the commit a shallow repository ends at is reverted and picked as a root commit, as git's is" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, cutScript);
+            defer pair.deinit();
+            const boundary = try oidOf(gpa, io, &pair.ours, "HEAD~1");
+            try pair.git.exec(io, &.{ "revert", "--no-edit", "HEAD~1" });
+            try pair.git.exec(io, &.{ "cherry-pick", "HEAD~2" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var reverted = try sequencer.revert(gpa, io, &repo, &.{boundary}, .{ .who = who });
+                defer reverted.deinit();
+                try std.testing.expect(reverted.stopped == null);
+                var picked = try sequencer.pick(gpa, io, &repo, &.{boundary}, .{ .who = who });
+                defer picked.deinit();
+                try std.testing.expect(picked.stopped == null);
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
         }
@@ -1438,7 +1480,7 @@ test "a cherry-pick and a rebase refuse what git's sequencer dies on as it begin
                 var aborted = try pair.git.capture(io, &.{ "cherry-pick", "--abort" });
                 defer aborted.deinit(gpa);
                 try std.testing.expect(std.mem.find(u8, aborted.stderr, case.says) != null);
-                try expect.failure(want, sequencer.abort(gpa, io, &repo, who, null));
+                try expect.failure(want, sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
             } else {
                 var outcome = try sequencer.pick(gpa, io, &repo, &.{one}, .{ .who = who });
                 outcome.deinit();
@@ -1615,7 +1657,7 @@ test "a pick's pseudo-refs are found and removed in a reftable repository, as gi
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
     try expect.equal(sequencer.Action.pick, (try sequencer.inProgress(io, &repo)).?);
-    try sequencer.abort(gpa, io, &repo, who, null);
+    try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
     r.report_failures = false;
     try expect.failure(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD" }));
 
@@ -1697,6 +1739,53 @@ test "a rebase that stops on a conflict leaves git's state, and either side fini
                 try expect.equal(@as(usize, 3), outcome.rewritten.len);
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+        }
+    }.inFormat);
+}
+
+/// A commit that conflicts, and that changes a file its attributes call
+/// binary and one whose driver names the lines above a hunk.
+fn driversScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    const lines = "part one\nother\n2\n3\n4\n5\n6\n7\n";
+    try repo.setConfig(io, "diff.parts.xfuncname", "^part .*$");
+    try repo.writeFile(io, ".gitattributes", "data -diff\nbook diff=parts\n");
+    try repo.writeFile(io, "f", "base\n");
+    try repo.writeFile(io, "data", "one\n");
+    try repo.writeFile(io, "book", lines ++ "8\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "f", "topic\n");
+    try repo.writeFile(io, "data", "two\n");
+    try repo.writeFile(io, "book", lines ++ "eight\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "f", "main\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "main" });
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+}
+
+test "the patch a stopped rebase leaves is written by the drivers its files take, as git's is" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, driversScript);
+            defer pair.deinit();
+            try gitMayFail(io, &pair.git, &.{ "rebase", "main" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main" });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.stopped, outcome.result);
+            }
+            const patch = try pair.ours.readFile(io, ".git/rebase-merge/patch");
+            defer gpa.free(patch);
+            try std.testing.expect(std.mem.find(u8, patch, "Binary files a/data and b/data differ") != null);
+            try std.testing.expect(std.mem.find(u8, patch, "@@ part one") != null);
+            try expectSameState(&pair, io, &.{"rebase-merge/patch"}, &.{});
         }
     }.inFormat);
 }
@@ -2128,6 +2217,317 @@ test "a rebase with a sheet it cannot read is still aborted or quit, and its lab
     }.inFormat);
 }
 
+test "an aborted rebase puts back a branch that was moved or deleted while it was stopped, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_][]const []const u8{
+                &.{ "update-ref", "refs/heads/topic", "main" },
+                &.{ "update-ref", "-d", "refs/heads/topic" },
+            }) |change| {
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, divergedScript);
+                defer pair.deinit();
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                    try r.exec(io, &.{ "checkout", "-q", "topic" });
+                    try gitMayFail(io, r, &.{ "rebase", "main" });
+                    try r.exec(io, change);
+                }
+                try pair.git.exec(io, &.{ "rebase", "--abort" });
+                {
+                    var repo = try pair.open(io);
+                    defer repo.deinit(io);
+                    _ = try rebase.abort(gpa, io, &repo, .{ .who = who });
+                }
+                try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+                try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "rev-parse", "topic" });
+            }
+        }
+    }.inFormat);
+}
+
+test "a rebase that signs off makes the commits again on a branch already in place, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]rebase.Backend{ .merge, .apply }) |backend| {
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, divergedScript);
+                defer pair.deinit();
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "topic" });
+                try pair.git.exec(io, &.{ "rebase", if (backend == .apply) "--apply" else "--merge", "--signoff", "main~1" });
+                {
+                    var repo = try pair.open(io);
+                    defer repo.deinit(io);
+                    var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main~1"), .{ .who = who, .onto_name = "main~1", .backend = backend, .signoff = true });
+                    defer outcome.deinit();
+                    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                }
+                try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+            }
+        }
+    }.inFormat);
+}
+
+test "a merge line refused for a file in its way is made once the file is gone, as git's is" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            try testgit.requireGit(gpa, io);
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, mergeCommitScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "side" });
+            const sheet = try sheetFor(gpa, io, &pair.git, &.{
+                "pick side~1",
+                "exec echo mine > feature",
+                "merge -C side feature # Merge branch 'feature' into side",
+            });
+            defer gpa.free(sheet);
+            try gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            const options: rebase.Options = .{ .who = who, .onto_name = "main", .todo = sheet, .programs = .{ .environ = &pair.env } };
+            try expect.failure(error.UntrackedWouldBeOverwritten, rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), options));
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.dir.deleteFile(io, "feature");
+            try pair.git.exec(io, &.{ "rebase", "--continue" });
+            {
+                var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+        }
+    }.inFormat);
+}
+
+/// `topic` with a file of its own, and `main` with three commits to `log`.
+fn unrelatedScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "log", "base\n");
+    try repo.exec(io, &.{ "add", "log" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "mine", "mine\n");
+    try repo.exec(io, &.{ "add", "mine" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "mine" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    for ([_][]const u8{ "one\n", "two\n", "three\n" }) |text| {
+        try repo.writeFile(io, "log", text);
+        try repo.exec(io, &.{ "commit", "-q", "-am", "log" });
+    }
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+}
+
+test "a rebase reads no file of an upstream commit that changes other paths, as git's reads none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]rebase.Backend{ .merge, .apply }) |backend| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, unrelatedScript);
+        defer pair.deinit();
+        // What only the commits between hold is out of reach.
+        const between = [_][]const u8{ "main~1:log", "main~2:log" };
+        var paths: [between.len][]const u8 = undefined;
+        for (between, &paths) |rev, *path| {
+            const oid = try oidOf(gpa, io, &pair.git, rev);
+            var hex: [hash.max_hex_len]u8 = undefined;
+            const name = oid.hex(&hex);
+            path.* = try gpa.print(".git/objects/{s}/{s}", .{ name[0..2], name[2..] });
+        }
+        defer for (paths) |path| gpa.free(path);
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            for (paths, 0..) |path, i| try r.dir.rename(path, r.dir, if (i == 0) ".git/kept-0" else ".git/kept-1", io);
+        }
+        try pair.git.exec(io, &.{ "rebase", if (backend == .apply) "--apply" else "--merge", "main" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .backend = backend });
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            for (paths, 0..) |path, i| try r.dir.rename(if (i == 0) ".git/kept-0" else ".git/kept-1", r.dir, path, io);
+        }
+        try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+    }
+}
+
+/// `side` and `main` each with a commit of its own over `submoduleScript`'s,
+/// the submodule checked out at a commit neither records.
+fn movedSubmoduleScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try submoduleScript(io, repo);
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try repo.writeFile(io, "s", "s\n");
+    try repo.exec(io, &.{ "add", "s" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "side" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "m", "m\n");
+    try repo.exec(io, &.{ "add", "m" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main moves on" });
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+    try repo.exec(io, &.{ "-C", "sub", "checkout", "-q", "main" });
+}
+
+test "a submodule checked out at another commit is no change to a rebase, as it is none to git's" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, movedSubmoduleScript);
+            defer pair.deinit();
+            const sheet = try sheetFor(gpa, io, &pair.git, &.{ "pick side", "exec true", "break" });
+            defer gpa.free(sheet);
+            try gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            {
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet, .programs = .{ .environ = &pair.env } });
+                defer outcome.deinit();
+                try expect.equal(rebase.Stop.@"break", outcome.stopped.?);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+            try pair.git.exec(io, &.{ "rebase", "--continue" });
+            {
+                var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+        }
+    }.inFormat);
+}
+
+/// `side` and `main` over files a filter keeps in capitals in the object
+/// database and in small letters on the disk.
+fn filteredScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    const up = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "upper");
+    defer repo.gpa.free(up);
+    const down = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "lower");
+    defer repo.gpa.free(down);
+    try repo.configure(io, &.{
+        .{ .set = .{ .name = "filter.up.clean", .value = up } },
+        .{ .set = .{ .name = "filter.up.smudge", .value = down } },
+    });
+    try repo.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try repo.writeFile(io, "kept.up", "kept\n");
+    try repo.writeFile(io, "main.up", "before\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try repo.writeFile(io, "side.up", "side\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "side" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "main.up", "after\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "main moves on" });
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+}
+
+test "a rebase reads and writes a filtered file through its filter, so a changed stat alone is no change, as in git" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, filteredScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try fs.setTimestamps(io, r.dir, "kept.up", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+            }
+            try pair.git.exec(io, &.{ "rebase", "--exec", "true", "main" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var drivers = try repo.loadFilters(io, .{});
+                defer drivers.deinit(io);
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{
+                    .who = who,
+                    .onto_name = "main",
+                    .exec = &.{"true"},
+                    .filters = &drivers,
+                    .programs = .{ .environ = &pair.env },
+                });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+            const text = try pair.ours.readFile(io, "main.up");
+            defer gpa.free(text);
+            try std.testing.expectEqualStrings("after\n", text);
+        }
+    }.inFormat);
+}
+
+/// `main` and `topic` from the third of three commits to one line, `main`'s
+/// own commit dated before that one, as a machine with a slow clock dates
+/// it.
+fn skewedScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    const env = repo.environ.?;
+    defer testgit.setDate(env, when) catch {};
+    for ([_][]const u8{ "1\n", "2\n", "3\n" }, 1..) |text, i| {
+        try testgit.setDate(env, when + 100 * @as(i64, @intCast(i)));
+        try repo.writeFile(io, "line", text);
+        try repo.exec(io, &.{ "add", "line" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", text[0..1] });
+    }
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try testgit.setDate(env, when + 400);
+    try repo.writeFile(io, "t", "t\n");
+    try repo.exec(io, &.{ "add", "t" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try testgit.setDate(env, when + 250);
+    try repo.writeFile(io, "u", "u\n");
+    try repo.exec(io, &.{ "add", "u" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "upstream" });
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+}
+
+/// `skewedScript`'s, with the history before the branches' common commit
+/// cut away, as a shallow clone has it.
+fn shallowScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try skewedScript(io, repo);
+    const boundary = try repo.run(io, &.{ "rev-parse", "topic~1" });
+    defer repo.gpa.free(boundary);
+    try repo.writeFile(io, ".git/shallow", boundary);
+    try repo.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+    try repo.exec(io, &.{ "gc", "-q", "--prune=now" });
+}
+
+test "a rebase replays the branch's own commits whatever the dates say, and in a shallow repository too, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]*const fn (Io, *testgit.Repo) anyerror!void{ skewedScript, shallowScript }) |script| {
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, script);
+                defer pair.deinit();
+                try pair.git.exec(io, &.{ "rebase", "main" });
+                {
+                    var repo = try pair.open(io);
+                    defer repo.deinit(io);
+                    const upstream = try oidOf(gpa, io, &pair.ours, "main");
+                    const sheet = try rebase.plan(gpa, io, &repo, upstream, .{ .who = who });
+                    defer gpa.free(sheet);
+                    try expect.equal(@as(usize, 1), std.mem.count(u8, sheet, "\npick ") + @intFromBool(std.mem.startsWith(u8, sheet, "pick ")));
+                    var outcome = try rebase.start(gpa, io, &repo, upstream, .{ .who = who, .onto_name = "main" });
+                    defer outcome.deinit();
+                    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                }
+                try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+            }
+        }
+    }.inFormat);
+}
+
 test "autosquash moves fixup and squash commits where git's does" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
@@ -2202,6 +2602,150 @@ test "an exec line runs only through the programs the caller hands in" {
             const ran = try pair.ours.readFile(io, "exec-log");
             defer gpa.free(ran);
             try std.testing.expectEqualStrings("ran\n", ran);
+        }
+    }.inFormat);
+}
+
+test "a sheet an exec line edits is worked through as it was left, as git's is" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            try testgit.requireGit(gpa, io);
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, sheetScript);
+            defer pair.deinit();
+            const sheet = try sheetFor(gpa, io, &pair.git, &.{
+                "pick side~4",
+                "exec echo 'exec echo added >> exec-log' >> .git/rebase-merge/git-rebase-todo",
+                "pick side~3",
+                "exec echo ran >> exec-log",
+                "break",
+            });
+            defer gpa.free(sheet);
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.writeFile(io, ".git/info/exclude", "exec-log\n");
+            try gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+            const options: rebase.Options = .{ .who = who, .onto_name = "main", .todo = sheet, .programs = .{ .environ = &pair.env } };
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), options);
+                defer outcome.deinit();
+                try expect.equal(rebase.Stop.@"break", outcome.stopped.?);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+            try pair.git.exec(io, &.{ "rebase", "--continue" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .programs = .{ .environ = &pair.env } });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+            const ran = try pair.ours.readFile(io, "exec-log");
+            defer gpa.free(ran);
+            try std.testing.expectEqualStrings("ran\nadded\n", ran);
+        }
+    }.inFormat);
+}
+
+test "what an exec line prints is not held in memory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, sheetScript);
+    defer pair.deinit();
+    // 4 MB in all, 100 KB at a time.
+    const command = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "bytes");
+    defer gpa.free(command);
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(gpa);
+    try sheet.appendSlice(gpa, "exec true");
+    for (0..40) |_| {
+        try sheet.appendSlice(gpa, " && ");
+        try sheet.appendSlice(gpa, command);
+    }
+    try sheet.append(gpa, '\n');
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var counting: Counting = .init(gpa);
+    var outcome = try rebase.start(counting.allocator(), io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{
+        .who = who,
+        .onto_name = "main",
+        .todo = sheet.items,
+        .programs = .{ .environ = &pair.env },
+        .exec_output = .ignore,
+    });
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    try std.testing.expect(counting.peak_bytes < 2 << 20);
+}
+
+/// The most memory a rebase holds that works through `count` long lines.
+fn sheetPeak(gpa: Allocator, io: Io, count: usize) !usize {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, sheetScript);
+    defer pair.deinit();
+    const oid = try pair.ours.line(io, &.{ "rev-parse", "side" });
+    defer gpa.free(oid);
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(gpa);
+    for (0..count) |_| {
+        try sheet.print(gpa, "drop {s} ", .{oid});
+        try sheet.appendNTimes(gpa, 'x', 2048);
+        try sheet.append(gpa, '\n');
+    }
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var counting: Counting = .init(gpa);
+    var outcome = try rebase.start(counting.allocator(), io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet.items });
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    return counting.peak_bytes;
+}
+
+test "the memory a rebase holds grows with its sheet, not with the sheet at each of its lines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const some = try sheetPeak(gpa, io, 40);
+    const more = try sheetPeak(gpa, io, 160);
+    try std.testing.expect(more < 8 * some);
+}
+
+test "a reworded commit keeps the headers git does not know, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, sheetScript);
+            defer pair.deinit();
+            // `side` is one commit on top of `main`, which a rebase onto
+            // `main` takes as it is.
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try r.exec(io, &.{ "checkout", "-q", "-B", "side", "main" });
+                try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "carries a header" });
+                const raw = try r.run(io, &.{ "cat-file", "commit", "HEAD" });
+                defer gpa.free(raw);
+                const carrying = try std.mem.replaceOwned(u8, gpa, raw, "\n\ncarries", "\nchange-id kkmpptxz\n\ncarries");
+                defer gpa.free(carrying);
+                const oid = try r.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--stdin" }, carrying);
+                defer gpa.free(oid);
+                try r.exec(io, &.{ "reset", "-q", "--hard", std.mem.trimEnd(u8, oid, "\n") });
+            }
+            const sheet = try sheetFor(gpa, io, &pair.git, &.{"reword side"});
+            defer gpa.free(sheet);
+            try gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/side" });
+            try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "side" });
         }
     }.inFormat);
 }
@@ -2332,6 +2876,95 @@ test "update-refs moves the other branches with the commits they point at, and n
             }
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean", "refs/heads/part", "refs/heads/zpart", "refs/heads/held" });
             try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "for-each-ref", "refs/heads" });
+        }
+    }.inFormat);
+}
+
+test "a planned sheet for a branch other than HEAD's leaves that branch to the rebase, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, branchesScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "main" });
+
+            try pair.git.exec(io, &.{ "rebase", "--update-refs", "main", "clean" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                const upstream = try oidOf(gpa, io, &pair.ours, "main");
+                var options: rebase.Options = .{ .who = who, .onto_name = "main", .branch = "clean", .update_refs = true };
+                const sheet = try rebase.plan(gpa, io, &repo, upstream, options);
+                defer gpa.free(sheet);
+                try std.testing.expect(std.mem.find(u8, sheet, "update-ref refs/heads/clean\n") == null);
+                try std.testing.expect(std.mem.find(u8, sheet, "# Ref refs/heads/clean checked out at '") != null);
+                // A line for it all the same changes nothing.
+                const with_line = try std.mem.concat(gpa, u8, &.{ sheet, "update-ref refs/heads/clean\n" });
+                defer gpa.free(with_line);
+                options.todo = with_line;
+                var outcome = try rebase.start(gpa, io, &repo, upstream, options);
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            }
+            try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/clean", "refs/heads/part", "refs/heads/zpart" });
+            try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "for-each-ref", "refs/heads" });
+        }
+    }.inFormat);
+}
+
+test "a branch update-refs records that was moved meanwhile stays, the others move, and the rebase finishes once it is back" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, divergedScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try r.exec(io, &.{ "checkout", "-q", "topic" });
+                try r.exec(io, &.{ "branch", "part", "topic~2" });
+                try r.exec(io, &.{ "branch", "zpart", "topic~2" });
+                try r.writeFile(io, "t3", "not committed\n");
+            }
+            const was = try pair.ours.line(io, &.{ "rev-parse", "part" });
+            defer gpa.free(was);
+            try gitMayFail(io, &pair.git, &.{ "rebase", "--update-refs", "--autostash", "main" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            {
+                var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .update_refs = true, .autostash = true });
+                defer outcome.deinit();
+                try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
+            }
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try r.exec(io, &.{ "update-ref", "refs/heads/part", "main" });
+                try r.writeFile(io, "f", "a\nboth\nc\n");
+                try r.exec(io, &.{ "add", "f" });
+            }
+            try gitMayFail(io, &pair.git, &.{ "rebase", "--continue" });
+            var blocked: three_way.Blocked = .{};
+            try expect.failure(error.ExpectedValueMismatch, rebase.proceed(gpa, io, &repo, .{ .who = who, .blocked = &blocked }));
+            try std.testing.expectEqualStrings("refs/heads/part", blocked.path());
+            try std.testing.expect(try rebase.inProgress(io, &repo));
+            try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "for-each-ref", "refs/heads" });
+
+            try pair.ours.exec(io, &.{ "update-ref", "refs/heads/part", was });
+            {
+                var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                try expect.equal(@as(usize, 3), outcome.rewritten.len);
+                try std.testing.expect(outcome.restored != null);
+            }
+            try std.testing.expect(!try rebase.inProgress(io, &repo));
+            const part = try oidOf(gpa, io, &pair.ours, "part");
+            try std.testing.expect(part.eql(try oidOf(gpa, io, &pair.ours, "topic~2")));
+            try std.testing.expect(part.eql(try oidOf(gpa, io, &pair.ours, "zpart")));
+            const kept = try pair.ours.readFile(io, "t3");
+            defer gpa.free(kept);
+            try std.testing.expectEqualStrings("not committed\n", kept);
         }
     }.inFormat);
 }
@@ -2566,7 +3199,7 @@ test "a cherry-pick sequence refused for an untracked file leaves what git's lea
             {
                 var repo = try repo_mod.Repository.open(gpa, io, pair.git.dir, .{});
                 defer repo.deinit(io);
-                try sequencer.abort(gpa, io, &repo, who, null);
+                try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
             }
             try expectSameState(&pair, io, &pick_state, &main_logs);
         }
@@ -2816,7 +3449,7 @@ test "a submodule both sides moved forward is fast-forwarded as git's merge does
 }
 
 /// The submodule's two sides diverge, and a merge of them exists in it.
-fn divergedSubmoduleScript(io: Io, repo: *testgit.Repo) anyerror!void {
+pub fn divergedSubmoduleScript(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.writeFile(io, "top", "top\n");
     try repo.exec(io, &.{ "add", "-A" });
     try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
@@ -2974,6 +3607,138 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
             }
         }
     }.inFormat);
+}
+
+test "a commit takes away what a squashed merge left and records how its conflicts were resolved, as git commit does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, divergedScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+                try gitMayFail(io, r, &.{ "merge", "--squash", "topic" });
+                try r.writeFile(io, "f", "a\nresolved by hand\nc\n");
+                try r.exec(io, &.{ "add", "f" });
+            }
+            try pair.git.exec(io, &.{ "commit", "-q", "-m", "squashed" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "squashed" }, .{});
+            }
+            try expectSameState(&pair, io, &(merge_state ++ .{"SQUASH_MSG"}), &main_logs);
+            try expectSameRerere(&pair, io);
+        }
+    }.inFormat);
+}
+
+/// Files `attributedScript` changes on both sides in the same line: one the
+/// attributes give CRLF line ends, one through a filter, two with markers of
+/// their own size, one executable and one only `topic` makes executable.
+const attributed = [_]struct { path: []const u8, eol: []const u8 = "\n" }{
+    .{ .path = "d/size.c" },
+    .{ .path = "eol.txt", .eol = "\r\n" },
+    .{ .path = "exec" },
+    .{ .path = "made-exec" },
+    .{ .path = "size.md" },
+    .{ .path = "upper.up" },
+};
+
+/// Every file of `attributed` with `word` in the line both sides change.
+/// Written over the file there, whose mode it keeps.
+fn writeAttributed(io: Io, repo: *testgit.Repo, word: []const u8) !void {
+    for (attributed) |file| {
+        const text = try repo.gpa.print("a{s}{s} {s}{s}c{s}", .{ file.eol, word, file.path, file.eol, file.eol });
+        defer repo.gpa.free(text);
+        try repo.writeFile(io, file.path, text);
+    }
+}
+
+fn attributedScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    const up = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "upper");
+    defer repo.gpa.free(up);
+    const down = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "lower");
+    defer repo.gpa.free(down);
+    try repo.configure(io, &.{
+        .{ .set = .{ .name = "filter.up.clean", .value = up } },
+        .{ .set = .{ .name = "filter.up.smudge", .value = down } },
+    });
+    try repo.writeFile(io, ".gitattributes", "*.txt text eol=crlf\n*.md conflict-marker-size=32\n*.up filter=up\n");
+    try repo.writeFile(io, "d/.gitattributes", "*.c conflict-marker-size=12\n");
+    try writeAttributed(io, repo, "base");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "update-index", "--chmod=+x", "exec" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    // The mode goes to the disk with the next checkout of the file.
+    try repo.dir.deleteFile(io, "exec");
+    try repo.exec(io, &.{ "checkout", "-q", "--", "exec" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try writeAttributed(io, repo, "theirs");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "update-index", "--chmod=+x", "made-exec" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "theirs" });
+    try repo.exec(io, &.{ "checkout", "-q", "-f", "main" });
+    try writeAttributed(io, repo, "ours");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "ours" });
+}
+
+test "rerere reads a path's attributes, stages a resolution as git add does and keeps the file's mode, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, attributedScript);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.setConfig(io, "rerere.enabled", "true");
+        try r.exec(io, &.{ "tag", "before" });
+    }
+    const merge_topic = struct {
+        fn run(p: *Pair, i: Io) !usize {
+            try gitMayFail(i, &p.git, &.{ "merge", "topic" });
+            var repo = try p.open(i);
+            defer repo.deinit(i);
+            var drivers = try repo.loadFilters(i, .{});
+            defer drivers.deinit(i);
+            const target = try merging.resolve(p.gpa, i, &repo, "topic");
+            var outcome = try merging.start(p.gpa, i, &repo, target, .{ .who = who, .filters = &drivers, .programs = .{ .environ = &p.env } });
+            defer outcome.deinit();
+            try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
+            return outcome.reused.len;
+        }
+    }.run;
+
+    // Each conflict is taken down, whatever its markers' size.
+    try expect.equal(@as(usize, 0), try merge_topic(&pair, io));
+    try expectSameState(&pair, io, &merge_state, &main_logs);
+    try expectSameRerere(&pair, io);
+
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try writeAttributed(io, r, "resolved");
+        try r.exec(io, &.{ "add", "-A" });
+    }
+    try pair.git.exec(io, &.{ "merge", "--continue" });
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        _ = try merging.conclude(gpa, io, &repo, .{ .who = who });
+    }
+    try expectSameState(&pair, io, &merge_state, &main_logs);
+    try expectSameRerere(&pair, io);
+
+    for ([_][]const u8{ "false", "true" }) |autoupdate| {
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
+            try r.setConfig(io, "rerere.autoUpdate", autoupdate);
+        }
+        try expect.equal(attributed.len, try merge_topic(&pair, io));
+        // The status has each file's mode on the disk, and the index's.
+        try expectSameState(&pair, io, &merge_state, &main_logs);
+        try expectSameRerere(&pair, io);
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "--abort" });
+    }
 }
 
 test "rerere records a cherry-pick's and a rebase's resolutions and replays them, as git's does" {
@@ -3146,7 +3911,7 @@ test "diff.algorithm and the strategy options choose the line diff of a merge, a
                 {
                     var repo = try pair.open(io);
                     defer repo.deinit(io);
-                    try sequencer.abort(gpa, io, &repo, who, null);
+                    try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
                 }
 
                 // A rebase of topic stops on its first commit; each side finishes
@@ -3468,7 +4233,7 @@ test "an aborted, skipped or quit pick, merge or rebase leaves rerere's records 
                     var repo = try pair.open(io);
                     defer repo.deinit(io);
                     if (std.mem.eql(u8, op, "--abort")) {
-                        try sequencer.abort(gpa, io, &repo, who, null);
+                        try sequencer.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
                     } else if (std.mem.eql(u8, op, "--skip")) {
                         var outcome = try sequencer.skip(gpa, io, &repo, .{ .who = who });
                         outcome.deinit();
@@ -3632,6 +4397,64 @@ test "a merge renormalizes when asked and writes its files through their attribu
             }
         }
     }.inFormat);
+}
+
+/// `main` and `topic` each adding a line at the end of `x.lock`, `topic`
+/// with a `.gitattributes` that would keep both, and `plain` with none.
+fn unionScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "x.lock", "1\n2\n3\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "branch", "plain" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "x.lock", "1\n2\n3\ntopic\n");
+    try repo.writeFile(io, ".gitattributes", "*.lock merge=union\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "x.lock", "1\n2\n3\nmain\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "main" });
+}
+
+test "a merge takes attr.tree's attributes in place of the working tree's and its own, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { working: bool, tree: bool };
+    for ([_]Case{
+        .{ .working = true, .tree = false },
+        .{ .working = true, .tree = true },
+        .{ .working = false, .tree = false },
+        .{ .working = false, .tree = true },
+    }) |case| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, unionScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            if (case.tree) try r.setConfig(io, "attr.tree", "plain");
+            // A file of the working tree's own, or, in a merge that
+            // renormalizes, the one the merge brings.
+            if (case.working) {
+                try r.dir.createDirPath(io, ".git/info");
+                try r.writeFile(io, ".git/info/exclude", ".gitattributes\n");
+                try r.exec(io, &.{ "checkout", "-q", "-b", "without", "topic" });
+                try r.exec(io, &.{ "rm", "-q", ".gitattributes" });
+                try r.exec(io, &.{ "commit", "-q", "-m", "without" });
+                try r.exec(io, &.{ "checkout", "-q", "main" });
+                try r.writeFile(io, ".gitattributes", "*.lock merge=union\n");
+            } else try r.setConfig(io, "merge.renormalize", "true");
+        }
+        const other = if (case.working) "without" else "topic";
+        try gitMayFail(io, &pair.git, &.{ "merge", other });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            const target = try merging.resolve(gpa, io, &repo, other);
+            var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who });
+            defer outcome.deinit();
+            try expect.equal(case.tree, outcome.result == .conflicted);
+        }
+        try expectSameState(&pair, io, &merge_state, &main_logs);
+    }
 }
 
 //=========================================================================
@@ -3934,6 +4757,49 @@ test "a rebase's fixup runs the hooks of the amend it makes, as git's does" {
             try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
         }
     }.inFormat);
+}
+
+test "what pre-commit stages is in the commit a rebase's reword makes, as it is in git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Picked onto a new base, and where it was already.
+    for ([_][]const u8{ "main", "topic~1" }) |onto| {
+        errdefer std.debug.print("onto {s}\n", .{onto});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, fixupScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try testgit.fixtureHook(gpa, io, r.dir, ".git/hooks/pre-commit", "commit_record", "stage");
+        const upstream = try oidOf(gpa, io, &pair.ours, "topic~1");
+        const two = try oidOf(gpa, io, &pair.ours, "topic");
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const sheet = try gpa.print("reword {s} two\n", .{two.hex(&hex)});
+        defer gpa.free(sheet);
+        try pair.git.writeFile(io, ".git/relic-sheet", sheet);
+        try useFixtureEditor(&pair, "GIT_SEQUENCE_EDITOR", "copy-file .git/relic-sheet");
+        try gitWithHooks(&pair, io, &.{ "rebase", "-i", "--onto", onto, "topic~1" });
+        _ = pair.env.swapRemove("GIT_SEQUENCE_EDITOR");
+        try pair.git.dir.deleteFile(io, ".git/relic-sheet");
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
+            defer runner.deinit();
+            var outcome = try rebase.start(gpa, io, &repo, upstream, .{
+                .who = who,
+                .onto = try oidOf(gpa, io, &pair.ours, onto),
+                .onto_name = onto,
+                .upstream_name = "topic~1",
+                .todo = sheet,
+                .hooks = &runner,
+            });
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        const generated = try pair.ours.line(io, &.{ "show", "HEAD:gen.txt" });
+        defer gpa.free(generated);
+        try std.testing.expectEqualStrings("generated", generated);
+        try expectSameState(&pair, io, &rebase_state, &.{ "HEAD", "refs/heads/topic" });
+    }
 }
 
 test "a rebase's squash and reword run the hooks of the commits git makes for them" {

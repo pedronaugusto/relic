@@ -14,9 +14,10 @@
 //! the vector is anchored at, and a match means the block is one half of a
 //! near-collision. Anything a repository actually holds fails the first test.
 //!
-//! This is off by default, costs what the `Speed` section of the README
-//! measures, and reports rather than repairs: a caller that turns it on gets
-//! a named error and not a quietly different name. It also cannot use the
+//! A bare `Hasher` leaves this off and a database asks for it
+//! (`Odb.Options.detect_sha1_collisions`). It costs what the `Speed` section
+//! of the README measures, and reports rather than repairs: a caller that has
+//! it on gets a named error and not a quietly different name. It cannot use the
 //! processor's SHA-1 instructions, because the method needs the expanded
 //! message and the intermediate states that those instructions do not hand
 //! back.

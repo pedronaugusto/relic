@@ -23,6 +23,8 @@ const testremote = @import("../testing/remote.zig");
 const core = @import("relic_core");
 const program = core.process.program;
 const http_backend = core.http_backend;
+const lfs = @import("lfs.zig");
+const lfsapi = @import("api.zig");
 const server = @import("server.zig");
 const lt = @import("transfer_test.zig");
 
@@ -492,4 +494,83 @@ test "git-lfs moves objects through URLs S3-compatible storage signed for relic'
     try expectFile(io, bob, "a b.bin", big);
     try testing.expect(fake.presigned.load(.monotonic) >= 2);
     try testing.expect(fake.signed.load(.monotonic) >= 2);
+}
+
+/// A store with no bytes behind it: every object but `lost` is there at 7
+/// bytes, and an answer waits until `wanted` questions are out, so that
+/// how many are asked at once is seen without a clock.
+const SlowStore = struct {
+    wanted: u32,
+    lost: [64]u8,
+    out: std.atomic.Value(u32) = .init(0),
+    most: std.atomic.Value(u32) = .init(0),
+    asked: std.atomic.Value(u32) = .init(0),
+    met: Io.Event = .unset,
+
+    fn store(s: *SlowStore) server.Store {
+        return .{ .context = s, .vtable = &.{ .size = size, .link = link } };
+    }
+
+    fn size(context: *anyopaque, io: Io, _: []const u8, oid: *const [64]u8) server.Store.Error!?u64 {
+        const s: *SlowStore = @ptrCast(@alignCast(context)); // the context is the SlowStore `store` was made from
+        _ = s.asked.fetchAdd(1, .monotonic);
+        const out = s.out.fetchAdd(1, .monotonic) + 1;
+        defer _ = s.out.fetchSub(1, .monotonic);
+        _ = s.most.fetchMax(out, .monotonic);
+        if (out >= s.wanted) s.met.set(io);
+        s.met.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
+            // Asked one at a time: `most` says so, and nobody waits again.
+            error.Timeout => s.met.set(io),
+            error.Canceled => return error.Canceled,
+        };
+        return if (std.mem.eql(u8, oid, &s.lost)) null else 7;
+    }
+
+    fn link(_: *anyopaque, _: Io, arena: Allocator, _: []const u8, _: lfsapi.Operation, pointer: *const lfs.Pointer) server.Store.Error!server.Link {
+        return .{ .href = try arena.print("http://store.invalid/{s}", .{&pointer.oid}) };
+    }
+};
+
+test "a batch asks the store about several of its objects at a time, a bounded number, and answers each in its place" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const w = try World.init(gpa, io);
+    defer w.deinit();
+    const count = 40;
+    var names: [count][64]u8 = undefined;
+    for (&names, 0..) |*name, i| {
+        var text: [4]u8 = undefined;
+        name.* = testlfs.sha256Hex(try std.mem.print(&text, "{d}", .{i}));
+    }
+    var slow: SlowStore = .{ .wanted = 4, .lost = names[17] };
+    try w.serve(slow.store());
+
+    var body: Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
+    try body.writer.writeAll("{\"operation\":\"download\",\"transfers\":[\"basic\"],\"objects\":[");
+    for (&names, 0..) |*name, i| try body.writer.print("{s}{{\"oid\":\"{s}\",\"size\":7}}", .{ if (i == 0) "" else ",", name });
+    try body.writer.writeAll("]}");
+    const url = try gpa.print("{s}/info/lfs/objects/batch", .{w.url});
+    defer gpa.free(url);
+    var client: uplink.Client = .init(gpa, .{});
+    defer client.deinit(io);
+    var response = try client.send(io, .{ .method = .post, .url = url, .headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }}, .body = .{ .bytes = body.written() } });
+    defer response.deinit(io);
+    const text = try response.collect(gpa, io, .limited(1 << 20));
+    defer gpa.free(text);
+    try expect.equal(std.http.Status.ok, response.status);
+
+    try expect.equal(@as(u32, count), slow.asked.load(.monotonic));
+    try testing.expect(slow.most.load(.monotonic) >= 4);
+    try testing.expect(slow.most.load(.monotonic) <= 8);
+    // Each object in the order it was asked, the lost one alone without an
+    // action.
+    try expect.equal(@as(usize, count - 1), std.mem.count(u8, text, "\"href\":"));
+    try expect.equal(@as(usize, 1), std.mem.count(u8, text, "\"code\":404"));
+    var at: usize = 0;
+    for (&names, 0..) |*name, i| {
+        at = std.mem.findPos(u8, text, at, name) orelse return error.TestUnexpectedResult;
+        const next = if (i + 1 < count) std.mem.findPos(u8, text, at, &names[i + 1]) orelse return error.TestUnexpectedResult else text.len;
+        try expect.equal(i == 17, std.mem.find(u8, text[at..next], "\"code\":404") != null);
+    }
 }

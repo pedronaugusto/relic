@@ -171,7 +171,7 @@ fn prepare(ext: *const External, a: Allocator, io: Io, spec: Run, side: ?Side) S
     const mode = try a.print("{s:0>6}", .{s.mode.text(&mode_buf)});
     if (s.mode != .gitlink and try lends(ext, a, io, s)) return .{ .name = s.path, .hex = hex, .mode = mode };
     const bytes = try blobBytes(ext, a, io, spec, s);
-    const temp = try fs.TempFile.create(a, io, ext.programs.environ, .{ .prefix = "git-blob-", .suffix = std.Io.Dir.path.basenamePosix(s.path), .directory = true }, bytes);
+    const temp = try fs.TempFile.create(a, io, ext.programs.environ, .{ .prefix = "git-blob-", .suffix = fs.TempFile.nameOf(s.path), .directory = true }, bytes);
     return .{ .name = temp.path, .hex = hex, .mode = mode, .temp = temp };
 }
 

@@ -75,22 +75,27 @@ pub fn changedSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Reposi
 
     var found: std.ArrayList(Changed) = .empty;
     var commits: std.ArrayList(std.ArrayList(Oid)) = .empty;
-    var links: std.ArrayList(Link) = .empty;
+    // What one commit takes, let go before the next: `arena` keeps only what
+    // is returned, however long the history.
+    var scratch_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_instance.deinit();
+    const scratch = scratch_instance.allocator();
     while (try walk.next(io)) |commit| {
         if (commit.parents.len == 0) continue;
-        links.clearRetainingCapacity();
-        const parent_trees = try arena.alloc(?Oid, commit.parents.len);
+        _ = scratch_instance.reset(.retain_capacity);
+        const parent_trees = try scratch.alloc(?Oid, commit.parents.len);
         for (commit.parents, parent_trees) |parent, *tree| tree.* = try repo.commitTree(io, parent);
-        try changedLinks(arena, io, repo, commit.tree, parent_trees, "", &links);
-        if (links.items.len == 0) continue;
+        var scan: Scan = .{ .arena = scratch, .repo = repo };
+        try scan.add(io, commit.tree, parent_trees, "");
+        if (scan.links.items.len == 0) continue;
         var modules = try submodule.gitmodulesOfTree(gpa, io, repo, commit.tree);
         defer modules.deinit();
-        for (links.items) |link| {
-            const name = try nameAt(arena, gpa, io, repo, &modules, commit.oid, link.path, range.warnings) orelse continue;
+        for (scan.links.items) |link| {
+            const name = try nameAt(gpa, io, repo, &modules, commit.oid, link.path, range.warnings) orelse continue;
             const at = for (found.items, 0..) |c, i| {
                 if (std.mem.eql(u8, c.name, name)) break i;
             } else blk: {
-                try found.append(arena, .{ .name = name, .path = link.path, .commit = commit.oid, .commits = &.{} });
+                try found.append(arena, .{ .name = try arena.dupe(u8, name), .path = try arena.dupe(u8, link.path), .commit = commit.oid, .commits = &.{} });
                 try commits.append(arena, .empty);
                 break :blk found.items.len - 1;
             };
@@ -104,8 +109,9 @@ pub fn changedSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Reposi
 /// The name of the submodule at `path` in `commit`: its `.gitmodules`
 /// section's, else the path while a repository is checked out there --
 /// unless a section already has that name, which git warns of and skips.
-fn nameAt(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, modules: *const Gitmodules, commit: Oid, path: []const u8, warnings: ?*warning.Warnings) Self.Error!?[]const u8 {
-    if (modules.byPath(path)) |sub| return try arena.dupe(u8, sub.name);
+/// Borrowed from `modules` or `path`.
+fn nameAt(gpa: Allocator, io: Io, repo: *Repository, modules: *const Gitmodules, commit: Oid, path: []const u8, warnings: ?*warning.Warnings) Self.Error!?[]const u8 {
+    if (modules.byPath(path)) |sub| return sub.name;
     const name = try populatedPath(gpa, io, repo, path) orelse return null;
     if (modules.byName(name) != null) {
         var hex: [hash.max_hex_len]u8 = undefined;
@@ -122,47 +128,93 @@ fn populatedPath(gpa: Allocator, io: Io, repo: *Repository, path: []const u8) Se
     return if (try gitlink.isRepository(gpa, io, wt, path)) path else null;
 }
 
-const Link = struct { path: []const u8, oid: Oid };
-
-/// The gitlinks under `tree` that differ from the entry at the same path in
+/// The gitlinks of a tree that differ from the entry at the same path in
 /// every parent tree: git's multi-tree scan for a combined diff, kept to
-/// gitlinks. A subtree the same as one parent's holds nothing that does.
-fn changedLinks(arena: Allocator, io: Io, repo: *Repository, tree: Oid, parents: []const ?Oid, prefix: []const u8, out: *std.ArrayList(Link)) Self.Error!void {
-    const db = repo.objectDatabase();
-    const found = try db.read(io, tree);
-    defer db.allocator().free(found.bytes);
-    if (found.type != .tree) return error.UnexpectedObjectType;
-    const parent_bytes = try arena.alloc(?[]const u8, parents.len);
-    defer for (parent_bytes) |bytes| if (bytes) |b| db.allocator().free(b);
-    for (parents, parent_bytes) |parent, *bytes| {
-        bytes.* = null;
-        const oid = parent orelse continue;
-        const read = try db.read(io, oid);
-        if (read.type != .tree) {
-            db.allocator().free(read.bytes);
-            continue;
+/// gitlinks. Each tree is read once, the parents' in step with the tree's
+/// own, all being in git's order.
+pub const Scan = struct {
+    /// Holds the links and what the scan keeps while it goes down.
+    arena: Allocator,
+    repo: *Repository,
+    links: std.ArrayList(Link) = .empty,
+    /// How many tree entries were read: what the scan cost.
+    entries: usize = 0,
+
+    pub const Link = struct { path: []const u8, oid: Oid };
+
+    /// Add those under `tree`, which is at `prefix`. A subtree the same as
+    /// one parent's holds none.
+    pub fn add(s: *Scan, io: Io, tree: Oid, parents: []const ?Oid, prefix: []const u8) Self.Error!void {
+        const db = s.repo.objectDatabase();
+        const kind = s.repo.objectFormat();
+        const found = try db.read(io, tree);
+        defer db.allocator().free(found.bytes);
+        if (found.type != .tree) return error.UnexpectedObjectType;
+        const besides = try s.arena.alloc(Beside, parents.len);
+        for (besides) |*beside| beside.* = .{};
+        defer for (besides) |beside| db.allocator().free(beside.bytes);
+        for (parents, besides) |parent, *beside| {
+            const read = try db.read(io, parent orelse continue);
+            beside.bytes = read.bytes;
+            if (read.type == .tree) beside.it = object.Tree.parse(kind, read.bytes).iterate();
         }
-        bytes.* = read.bytes;
+        const below = try s.arena.alloc(?Oid, parents.len);
+        var it = object.Tree.parse(kind, found.bytes).iterate();
+        entries: while (try it.next()) |entry| {
+            s.entries += 1;
+            const is_link = entry.mode == .gitlink;
+            if (!is_link and !entry.mode.isTree()) continue;
+            for (besides, below) |*beside, *sub| {
+                sub.* = null;
+                const theirs = try beside.at(entry, &s.entries) orelse continue;
+                if (theirs.mode == entry.mode and theirs.oid.eql(entry.oid)) continue :entries;
+                if (theirs.mode.isTree()) sub.* = theirs.oid;
+            }
+            const path = if (prefix.len == 0) try s.arena.dupe(u8, entry.name) else try s.arena.print("{s}/{s}", .{ prefix, entry.name });
+            if (is_link) {
+                try s.links.append(s.arena, .{ .path = path, .oid = entry.oid });
+            } else {
+                try s.add(io, entry.oid, below, path);
+            }
+        }
     }
-    var it = object.Tree.parse(repo.objectFormat(), found.bytes).iterate();
-    const below = try arena.alloc(?Oid, parents.len);
-    entries: while (try it.next()) |entry| {
-        const is_link = entry.mode == .gitlink;
-        if (!is_link and !entry.mode.isTree()) continue;
-        for (parent_bytes, below) |bytes, *sub| {
-            sub.* = null;
-            const theirs = (try object.Tree.parse(repo.objectFormat(), bytes orelse continue).find(entry.name)) orelse continue;
-            if (theirs.mode == entry.mode and theirs.oid.eql(entry.oid)) continue :entries;
-            if (theirs.mode.isTree()) sub.* = theirs.oid;
-        }
-        const path = if (prefix.len == 0) try arena.dupe(u8, entry.name) else try arena.print("{s}/{s}", .{ prefix, entry.name });
-        if (is_link) {
-            try out.append(arena, .{ .path = path, .oid = entry.oid });
-        } else {
-            try changedLinks(arena, io, repo, entry.oid, try arena.dupe(?Oid, below), path, out);
+};
+
+/// A parent's tree, read in step with the tree beside it.
+const Beside = struct {
+    bytes: []const u8 = "",
+    /// `null` for a parent with no tree here, and at the end.
+    it: ?object.Tree.Iterator = null,
+    /// The entry the walk stands at.
+    held: ?object.Tree.Entry = null,
+
+    /// The entry that sorts where `entry` does: its name, and a directory
+    /// where it is one. Asked of entries in git's order.
+    fn at(b: *Beside, entry: object.Tree.Entry, read: *usize) Self.Error!?object.Tree.Entry {
+        while (true) {
+            if (b.held) |held| switch (order(held, entry)) {
+                .lt => {},
+                .eq => return held,
+                .gt => return null,
+            };
+            if (b.it == null) return null;
+            b.held = try b.it.?.next();
+            if (b.held == null) b.it = null else read.* += 1;
         }
     }
-}
+
+    /// git's `base_name_compare`: a directory sorts as its name and a `/`.
+    fn order(a: object.Tree.Entry, b: object.Tree.Entry) std.math.Order {
+        const len = @min(a.name.len, b.name.len);
+        const head = std.mem.order(u8, a.name[0..len], b.name[0..len]);
+        return if (head != .eq) head else std.math.order(after(a, len), after(b, len));
+    }
+
+    fn after(entry: object.Tree.Entry, len: usize) u8 {
+        if (len < entry.name.len) return entry.name[len];
+        return if (entry.mode.isTree()) '/' else 0;
+    }
+};
 
 /// `oid` peeled to a commit, or `null` when it names something else or
 /// nothing this repository has.
@@ -289,7 +341,8 @@ pub fn planFetch(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, ch
 
     var seen: std.ArrayList([]const u8) = .empty;
     for (listing.entries) |entry| {
-        const name = if (entry.name()) |n| try arena.dupe(u8, n) else try populatedPath(arena, io, repo, entry.path) orelse continue;
+        // The listing goes when this returns, and a name may be its path.
+        const name = try arena.dupe(u8, entry.name() orelse try populatedPath(gpa, io, repo, entry.path) orelse continue);
         if (containsName(seen.items, name)) continue;
         const wanted = for (changed) |c| {
             if (std.mem.eql(u8, c.name, name)) break c.commits;

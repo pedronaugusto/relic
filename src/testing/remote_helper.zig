@@ -16,8 +16,8 @@
 //!   the bytes `RELIC_HELPER_SCRIPT` names for it, so that what a client
 //!   makes of an answer, however malformed, can be compared. The script is
 //!   blocks, each a `== <command>` line and the answer, byte for byte, up
-//!   to the next such line: `capabilities`, `list`, `connect`, `push` (for
-//!   a batch of pushes), and `option <name>` or `option` (for any other).
+//!   to the next such line: `capabilities`, `list`, `connect`, `push` and
+//!   `fetch` (for a batch of them), and `option <name>` or `option` (for any other).
 //!   An answer that does not end in a newline is the helper's last: it
 //!   exits once it has written it.
 
@@ -335,7 +335,7 @@ fn scripted(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !vo
     var out_buf: [64 * 1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var line: Io.Writer.Allocating = .init(gpa);
-    var pushing = false;
+    var batch: ?[]const u8 = null;
     while (true) {
         line.clearRetainingCapacity();
         _ = try in.interface.streamDelimiterEnding(&line.writer, '\n');
@@ -343,11 +343,14 @@ fn scripted(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !vo
         if (in.interface.bufferedLen() != 0) in.interface.toss(1);
         const text = line.written();
         const key: []const u8 = if (text.len == 0) blk: {
-            if (!pushing) return;
-            pushing = false;
-            break :blk "push";
+            const name = batch orelse return;
+            batch = null;
+            break :blk name;
         } else if (std.mem.startsWith(u8, text, "push ")) {
-            pushing = true;
+            batch = "push";
+            continue;
+        } else if (std.mem.startsWith(u8, text, "fetch ")) {
+            batch = "fetch";
             continue;
         } else if (std.mem.startsWith(u8, text, "option ")) blk: {
             const rest = text["option ".len..];

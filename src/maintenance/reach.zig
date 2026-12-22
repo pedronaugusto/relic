@@ -17,7 +17,12 @@ const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
+const object = @import("../object/object.zig");
+const rev_walk = @import("../walk/walk.zig");
 const object_walk = @import("../walk/object.zig").walk;
+const object_filter = @import("../walk/object.zig").filter;
+const pack_mod = @import("../odb/pack.zig");
+const promisors = @import("../wire.zig").promisors;
 const program = @import("../process/program.zig");
 const Repository = repo_mod.Repository;
 
@@ -62,18 +67,20 @@ pub const ReachOptions = struct {
 /// the recent ones and what they reach. An object a ref or the index
 /// names that is missing, or one missing below it, is an error, as git
 /// dies on it; a reflog's missing object is passed over, as are missing
-/// objects below a recent one.
+/// objects below a recent one, and in a partial clone what its promisor
+/// remotes can send again (`promisedObjects`).
 pub fn reachableObjects(gpa: Allocator, io: Io, repo: *Repository, options: ReachOptions) Self.Error!Oid.Set {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const starts = try collectStarts(gpa, arena, io, repo, .{ .heads = options.heads, .rebase_state = true });
+    const promised = try promisedObjects(gpa, arena, io, repo);
 
     var reached: Oid.Set = .empty;
     errdefer reached.deinit(gpa);
     for (starts.blobs) |blob| try reached.put(gpa, blob.oid, {});
     {
-        var walked = try object_walk.missing(gpa, io, repo.objectDatabase(), starts.roots, .{});
+        var walked = try object_walk.missing(gpa, io, repo.objectDatabase(), starts.roots, .{ .promised = if (promised) |*set| set else null });
         defer walked.deinit();
         for (walked.entries) |entry| try reached.put(gpa, entry.oid, {});
     }
@@ -101,7 +108,11 @@ pub const StartOptions = struct {
 
 /// Every worktree's index, every ref, every worktree's `HEAD`, the rebase
 /// state as asked, every reflog entry whose object is there: what git's
-/// reachability walks start from, in `arena`.
+/// reachability walks start from, in `arena`. A ref no read takes may stand
+/// before one that named objects nothing else does, so it is an error, as
+/// git dies on it: `error.MalformedRef` for its content,
+/// `error.InvalidRefName` for its name. `refs.Store.list` names it in
+/// `broken`.
 pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, options: StartOptions) Self.Error!Starts {
     const db = repo.objectDatabase();
     const store = repo.refStore();
@@ -133,6 +144,10 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
     {
         var listed = try store.list(gpa, io, "refs/");
         defer listed.deinit();
+        if (listed.broken.len != 0) return switch (listed.broken[0].why) {
+            .bad_content => error.MalformedRef,
+            .bad_name, .unsafe_name => error.InvalidRefName,
+        };
         for (listed.entries) |entry| switch (entry.target) {
             .direct => |oid| try roots.append(arena, oid),
             .symbolic => if (try store.resolve(arena, io, entry.name)) |resolved| try roots.append(arena, resolved.oid),
@@ -196,12 +211,17 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
 /// git's `pack-objects --all --reflog --indexed-objects`: every object
 /// `collectStarts` reaches without the rebase state, as a set to pack,
 /// each with the path it was found at as its delta hint; `odb.Odb.Collected`
-/// is the caller's.
+/// is the caller's. In a partial clone what is not here and its promisor
+/// remotes can send again (`promisedObjects`) is left out.
 pub fn reachableToPack(gpa: Allocator, io: Io, repo: *Repository, filter: object_walk.Filter) Self.Error!odb_mod.Odb.Collected {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
-    const starts = try collectStarts(gpa, arena_instance.allocator(), io, repo, .{ .rebase_state = false });
-    var walked = try object_walk.missing(gpa, io, repo.objectDatabase(), starts.roots, .{ .filter = filter });
+    const arena = arena_instance.allocator();
+    const db = repo.objectDatabase();
+    const starts = try collectStarts(gpa, arena, io, repo, .{ .rebase_state = false });
+    const held_elsewhere = try promisedObjects(gpa, arena, io, repo);
+    const promised: ?*const Oid.Set = if (held_elsewhere) |*set| set else null;
+    var walked = try object_walk.missing(gpa, io, db, starts.roots, .{ .filter = filter, .promised = promised });
     errdefer walked.deinit();
     if (starts.blobs.len == 0) return walked;
     const out = walked.arena.allocator();
@@ -212,10 +232,63 @@ pub fn reachableToPack(gpa: Allocator, io: Io, repo: *Repository, filter: object
     try entries.appendSlice(out, walked.entries);
     for (starts.blobs) |blob| {
         if ((try seen.fetchPut(gpa, blob.oid, {})) != null) continue;
+        if (try object_filter.keptElsewhere(io, db, promised, blob.oid)) continue;
         try entries.append(out, .{ .oid = blob.oid, .hint = try out.dupe(u8, blob.path) });
     }
     walked.entries = try entries.toOwnedSlice(out);
     return walked;
+}
+
+/// How many bytes of delta bases `promisedObjects` keeps as it reads a pack.
+const promised_cache_bytes = 32 << 20;
+
+/// What the promisor remotes of a partial clone can send again, as git's
+/// `is_promisor_object` knows it: every object of a promisor pack, an
+/// alternate's too, and every object one of those names. `null` in a
+/// repository with no promisor remote. The set is `arena`'s.
+fn promisedObjects(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository) Self.Error!?Oid.Set {
+    if ((try promisors.remotes(arena, repo.configuration())).len == 0) return null;
+    const db = repo.objectDatabase();
+    const format = db.objectFormat();
+    var set: Oid.Set = .empty;
+    const listed = try db.listPacks(gpa, io, .all);
+    defer gpa.free(listed);
+    var bytes: std.ArrayList(u8) = .empty;
+    for (listed) |listing| {
+        if (!listing.promisor) continue;
+        const p = db.packNamed(listing.name) orelse continue;
+        // `readAtInto` grows it with the pack's own allocator.
+        defer bytes.clearAndFree(p.gpa);
+        var cache = try pack_mod.Cache.init(gpa, promised_cache_bytes);
+        defer cache.deinit();
+        const headers = try p.headers(gpa, io);
+        defer gpa.free(headers);
+        for (headers, 0..) |header, i| {
+            try io.checkCancel();
+            try set.put(arena, try p.index.nameAt(@intCast(i)), {});
+            if (header.type == .blob) continue;
+            _ = try p.readAtInto(io, try p.index.offsetAt(@intCast(i)), &bytes, .{ .cache = &cache });
+            switch (header.type) {
+                .blob => unreachable,
+                .commit => {
+                    var commit = try object.Commit.parse(gpa, format, bytes.items);
+                    defer commit.deinit();
+                    try set.put(arena, commit.tree, {});
+                    for (rev_walk.parentsOf(db, try p.index.nameAt(@intCast(i)), commit.parents)) |parent| try set.put(arena, parent, {});
+                },
+                .tag => {
+                    var tag = try object.Tag.parse(gpa, format, bytes.items);
+                    defer tag.deinit();
+                    try set.put(arena, tag.target, {});
+                },
+                .tree => {
+                    var entries = object.Tree.parse(format, bytes.items).iterate();
+                    while (try entries.next()) |entry| if (entry.mode != .gitlink) try set.put(arena, entry.oid, {});
+                },
+            }
+        }
+    }
+    return set;
 }
 
 /// git's `add_unseen_recent_objects_to_traversal` for `mark_recent`: each
@@ -229,15 +302,15 @@ fn addRecent(gpa: Allocator, io: Io, repo: *Repository, arena: Allocator, reache
     var hooked: ?Oid.Set = null;
     defer if (hooked) |*set| set.deinit(gpa);
     var unseen: std.ArrayList(Oid) = .empty;
-    for (timed) |object| {
-        if (date.Expiry.fromRaw(object.time).compare(options.recent) != .gt) {
+    for (timed) |held| {
+        if (date.Expiry.fromRaw(held.time).compare(options.recent) != .gt) {
             // git runs the hooks once, at the first object too old to
             // be recent by its time, reached or not.
             if (hooked == null) hooked = try hookedObjects(gpa, io, repo, options.programs);
-            if (!hooked.?.contains(object.oid)) continue;
+            if (!hooked.?.contains(held.oid)) continue;
         }
-        if (reached.contains(object.oid)) continue;
-        try unseen.append(arena, object.oid);
+        if (reached.contains(held.oid)) continue;
+        try unseen.append(arena, held.oid);
     }
     if (unseen.items.len != 0) {
         // What the refs reach is walked already: the walk stops there.

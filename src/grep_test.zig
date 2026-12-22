@@ -9,6 +9,7 @@ const Io = std.Io;
 
 const grep_mod = @import("grep.zig");
 const hash = @import("hash/hash.zig");
+const shakedown = @import("shakedown");
 const repo_mod = @import("repo/repo.zig");
 const testgit = @import("testing/git.zig");
 const suite = @import("testing/helpers.zig");
@@ -119,6 +120,10 @@ test "git grep's output for patterns, options and sources comes out byte for byt
     try compare(gpa, io, &git, &repo, &.{ "-a", "count" }, .{ .patterns = &.{"count"}, .binary = .text });
     try compare(gpa, io, &git, &repo, &.{ "-I", "count" }, .{ .patterns = &.{"count"}, .binary = .skip });
     try compare(gpa, io, &git, &repo, &.{ "-e", "alpha", "-e", "hello" }, .{ .patterns = &.{ "alpha", "hello" } });
+    // a pattern of several lines is a pattern to each
+    try compare(gpa, io, &git, &repo, &.{ "-n", "-e", "count\nhello" }, .{ .patterns = &.{"count\nhello"}, .line_number = true });
+    try compare(gpa, io, &git, &repo, &.{ "-e", "alpha\n^int\ngam.a", "-e", "doubled" }, .{ .patterns = &.{ "alpha\n^int\ngam.a", "doubled" } });
+    try compare(gpa, io, &git, &repo, &.{ "-F", "--all-match", "-l", "-e", "count\nreturn" }, .{ .patterns = &.{"count\nreturn"}, .syntax = .fixed, .all_match = true, .show = .files_with_matches });
     try compareEmpty(gpa, io, &git, &repo);
     try compare(gpa, io, &git, &repo, &.{"nothing-matches-this"}, .{ .patterns = &.{"nothing-matches-this"} });
     // basic, extended and fixed expressions
@@ -148,6 +153,169 @@ test "git grep's output for patterns, options and sources comes out byte for byt
     try compare(gpa, io, &git, &repo, &.{ "-n", "-C2", "a" }, .{ .patterns = &.{"a"}, .line_number = true, .before = 2, .after = 2, .threads = 4 });
 }
 
+test "a sparse checkout's index is searched in the directories it holds whole, and its working tree in the files that are there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "--sparse-index", "--no-sparse-index" }) |kept| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        for ([_][]const u8{ "top.txt", "in/a.txt", "out/b.txt", "out/deep/c.txt", "out/deep/d.txt", "zz/e.txt" }) |path| {
+            try git.writeFile(io, path, "a needle in it\n");
+        }
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+        try git.exec(io, &.{ "sparse-checkout", "set", "--cone", kept, "in" });
+        var repo = try Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+
+        try compare(gpa, io, &git, &repo, &.{ "--cached", "-n", "needle" }, .{ .patterns = &.{"needle"}, .line_number = true, .source = .index });
+        try compare(gpa, io, &git, &repo, &.{ "--cached", "needle", "--", "out/deep" }, .{ .patterns = &.{"needle"}, .source = .index, .pathspecs = &.{"out/deep"} });
+        try compare(gpa, io, &git, &repo, &.{ "--cached", "-l", "needle", "--", "*c.txt", "in" }, .{ .patterns = &.{"needle"}, .show = .files_with_matches, .source = .index, .pathspecs = &.{ "*c.txt", "in" } });
+        try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+
+        // a file the patterns leave out, there anyway
+        try git.writeFile(io, "out/deep/c.txt", "another needle\n");
+        try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+        try compare(gpa, io, &git, &repo, &.{ "--cached", "needle" }, .{ .patterns = &.{"needle"}, .source = .index });
+        // and a directory they leave out that lets nobody look in it
+        if (builtin.target.os.tag != .windows) {
+            try git.writeFile(io, "zz/other", "a needle\n");
+            try git.dir.setFilePermissions(io, "zz", @fromBackingInt(@intCast(@as(std.posix.mode_t, 0))), .{});
+            defer git.dir.setFilePermissions(io, "zz", @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))), .{}) catch {};
+            try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+        }
+        try git.setConfig(io, "sparse.expectFilesOutsideOfPatterns", "true");
+        _ = try repo.refreshConfig(io, .{});
+        try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+    }
+}
+
+test "a path that holds something other than its tracked file is passed over, as git grep passes over it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "a.txt", "gone.txt", "directory.txt", "link.txt", "z.txt" }) |path| try git.writeFile(io, path, "nothing\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+    for ([_][]const u8{ "gone.txt", "directory.txt", "link.txt" }) |path| try git.dir.deleteFile(io, path);
+    try git.writeFile(io, "directory.txt/inner", "a needle\n");
+    try git.writeFile(io, "elsewhere", "a needle\n");
+    git.dir.symLink(io, "elsewhere", "link.txt", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    try git.writeFile(io, "z.txt", "a needle\n");
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+    try compare(gpa, io, &git, &repo, &.{ "-L", "needle" }, .{ .patterns = &.{"needle"}, .show = .files_without_match });
+
+    var out: Io.Writer.Discarding = .init(&.{});
+    const outcome = try grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"needle"} });
+    try expect.equal(@as(usize, 2), outcome.files);
+    try expect.equal(@as(usize, 0), outcome.unread);
+}
+
+test "a file that cannot be read is told of, and the rest are searched as git grep searches them" {
+    // Windows needs ACL changes, not chmod, to deny reading a file.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "a.txt", "closed.txt", "z.txt" }) |path| try git.writeFile(io, path, "a needle\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try git.dir.setFilePermissions(io, "closed.txt", @fromBackingInt(@intCast(@as(std.posix.mode_t, 0))), .{});
+    defer git.dir.setFilePermissions(io, "closed.txt", .default_file, .{}) catch {};
+    const denied = if (git.dir.openFile(io, "closed.txt", .{})) |file| {
+        // Whoever runs this reads any file.
+        file.close(io);
+        return error.SkipZigTest;
+    } else |err| err;
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try compare(gpa, io, &git, &repo, &.{"needle"}, .{ .patterns = &.{"needle"} });
+
+    var unread: grep_mod.Unread = .init(gpa);
+    defer unread.deinit();
+    var out: Io.Writer.Discarding = .init(&.{});
+    const outcome = try grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"needle"}, .unread = &unread });
+    try expect.equal(@as(usize, 2), outcome.files);
+    try expect.equal(@as(usize, 1), outcome.unread);
+    try expect.equal(@as(usize, 1), unread.failures.items.len);
+    try std.testing.expectEqualStrings("closed.txt", unread.failures.items[0].name);
+    try expect.equal(@as(anyerror, denied), @as(anyerror, unread.failures.items[0].err));
+}
+
+/// The most bytes a grep of `files` files of text, every line of them a
+/// match, holds beside the files' own, which are the repository's
+/// allocator's.
+fn peakOfGrep(gpa: Allocator, io: Io, files: usize, text: []const u8) !usize {
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for (0..files) |i| {
+        var name: [16]u8 = undefined;
+        try git.writeFile(io, try std.mem.print(&name, "f{d}", .{i}), text);
+    }
+    try git.exec(io, &.{ "add", "-A" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var out: Io.Writer.Discarding = .init(&.{});
+    const outcome = try grep_mod.grep(counting.allocator(), io, &out.writer, &repo, .{ .patterns = &.{"needle"}, .threads = 1 });
+    try expect.equal(files, outcome.files);
+    try std.testing.expect(out.fullCount() > files * text.len);
+    return counting.peak_bytes;
+}
+
+test "a grep holds one file's output at a time, however much it writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Longer than a task's buffer of output, so each file is searched again
+    // into a buffer of its own.
+    const line = "a line with a needle in it, and enough besides to be a long one\n";
+    const text = try gpa.alloc(u8, line.len * (20 << 10));
+    defer gpa.free(text);
+    for (text, 0..) |*byte, i| byte.* = line[i % line.len];
+    const few = try peakOfGrep(gpa, io, 2, text);
+    const many = try peakOfGrep(gpa, io, 8, text);
+    if (many > few + text.len) {
+        std.debug.print("2 files: {d} bytes at most, 8 files: {d}\n", .{ few, many });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a grep that runs short of memory for a file says so, and is never a grep that found nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a.txt", "a needle\n");
+    try git.exec(io, &.{ "add", "-A" });
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    var failing: std.testing.FailingAllocator = .init(no_resize.allocator(), .{});
+    // The files are read with the repository's allocator.
+    var repo = try Repository.open(failing.allocator(), io, git.dir, .{});
+    defer repo.deinit(io);
+    var allowed: usize = 0;
+    // More than it allocates, so that one that never succeeds ends too.
+    while (allowed < 10_000) : (allowed += 1) {
+        failing.has_induced_failure = false;
+        failing.fail_index = failing.alloc_index + allowed;
+        defer failing.fail_index = std.math.maxInt(usize);
+        var out: Io.Writer.Discarding = .init(&.{});
+        const outcome = grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{"needle"}, .threads = 1 }) catch |err| {
+            try expect.equal(@as(anyerror, error.OutOfMemory), err);
+            continue;
+        };
+        try std.testing.expect(outcome.matched);
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(allowed != 0);
+}
+
 test "back-references match where git grep's matcher matches" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -170,6 +338,25 @@ test "back-references match where git grep's matcher matches" {
     try compare(gpa, io, &git, &repo, &.{ "-i", "-n", "\\(ab\\)\\1" }, .{ .patterns = &.{"\\(ab\\)\\1"}, .ignore_case = true, .line_number = true });
 }
 
+test "a back-reference is looked for in lines of any length, as git grep looks for it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const long: [70_000]u8 = @splat('x');
+    const between = try std.mem.concat(gpa, u8, &.{ "foo", long[0..2000], "foo end\nfoo\n" });
+    defer gpa.free(between);
+    try git.writeFile(io, "a.txt", &long);
+    try git.writeFile(io, "b.txt", between);
+    try git.writeFile(io, "c.txt", "foo then foo\n");
+    try git.exec(io, &.{ "add", "-A" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    for ([_]u16{ 1, 3 }) |threads| {
+        try compare(gpa, io, &git, &repo, &.{ "-n", "\\(foo\\).*\\1" }, .{ .patterns = &.{"\\(foo\\).*\\1"}, .line_number = true, .threads = threads });
+    }
+}
+
 test "--and, --or, --not, parentheses and --all-match select lines and files as git's do" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -184,6 +371,8 @@ test "--and, --or, --not, parentheses and --all-match select lines and files as 
     try compare(gpa, io, &git, &repo, &.{ "(", "-e", "alpha", "-e", "count", ")", "--and", "--not", "-e", "notes" }, .{ .expression = &.{ .open, .{ .pattern = "alpha" }, .{ .pattern = "count" }, .close, .@"and", .not, .{ .pattern = "notes" } } });
     try compare(gpa, io, &git, &repo, &.{ "-e", "a", "--and", "(", "-e", "b", "-e", "c", ")" }, .{ .expression = &.{ .{ .pattern = "a" }, .@"and", .open, .{ .pattern = "b" }, .{ .pattern = "c" }, .close } });
     try compare(gpa, io, &git, &repo, &.{ "--not", "--not", "-e", "count" }, .{ .expression = &.{ .not, .not, .{ .pattern = "count" } } });
+    // the lines of one pattern stand side by side, the operator before them the first one's
+    try compare(gpa, io, &git, &repo, &.{ "-n", "-e", "count", "--and", "--not", "-e", "int\nhello" }, .{ .expression = &.{ .{ .pattern = "count" }, .@"and", .not, .{ .pattern = "int\nhello" } }, .line_number = true });
     // columns: an earlier match under a `--not` counts for `-v`
     try compare(gpa, io, &git, &repo, &.{ "-n", "--column", "-e", "count", "--and", "--not", "-e", "int" }, .{ .expression = &.{ .{ .pattern = "count" }, .@"and", .not, .{ .pattern = "int" } }, .line_number = true, .column = true });
     try compare(gpa, io, &git, &repo, &.{ "-v", "-n", "--column", "--not", "-e", "count" }, .{ .expression = &.{ .not, .{ .pattern = "count" } }, .invert = true, .line_number = true, .column = true });
@@ -544,6 +733,7 @@ test "grep --recurse-submodules searches submodules as git's does" {
     try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-e", "1", "--", "sub/inner" }, .{ .patterns = &.{"1"}, .recurse_submodules = true, .pathspecs = &.{"sub/inner"} });
     try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-l", "2", "two", "--", "sub/s", "top" }, .{ .patterns = &.{"2"}, .recurse_submodules = true, .show = .files_with_matches, .pathspecs = &.{ "sub/s", "top" }, .source = .{ .tree = .{ .oid = two, .name = "two" } } });
     try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-l", "2", "two", "--", "sub", "top" }, .{ .patterns = &.{"2"}, .recurse_submodules = true, .show = .files_with_matches, .pathspecs = &.{ "sub", "top" }, .source = .{ .tree = .{ .oid = two, .name = "two" } } });
+    try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-l", "2", "two", "--", "sub/", "top" }, .{ .patterns = &.{"2"}, .recurse_submodules = true, .show = .files_with_matches, .pathspecs = &.{ "sub/", "top" }, .source = .{ .tree = .{ .oid = two, .name = "two" } } });
     try compare(gpa, io, &git, &repo, &.{ "--recurse-submodules", "-l", "1", "--", "sub/s", "top" }, .{ .patterns = &.{"1"}, .recurse_submodules = true, .show = .files_with_matches, .pathspecs = &.{ "sub/s", "top" } });
     try compare(gpa, io, &git, &repo, &.{ "-e", "1" }, .{ .patterns = &.{"1"} });
 

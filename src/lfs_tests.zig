@@ -11,6 +11,7 @@ const api_mod = @import("lfs/api.zig");
 const root = @import("lfs.zig");
 
 test "the plumbing is relic_lfs's own: no public name reaches it" {
+    try std.testing.expect(!@hasDecl(lfs, "go_text"));
     try std.testing.expect(!@hasDecl(lfs, "time_text"));
     try std.testing.expect(!@hasDecl(lfs, "mime_sniff"));
     try std.testing.expect(!@hasDecl(api_mod, "timeoutsFor"));
@@ -28,6 +29,7 @@ test {
     namespaces(root, 1);
     if (builtin.is_test) {
         // the plumbing the module keeps to itself
+        _ = @import("lfs/go_text.zig");
         _ = @import("lfs/time_text.zig");
         _ = @import("lfs/mime_sniff.zig");
         _ = @import("lfs/input.zig");
@@ -41,6 +43,7 @@ test {
         _ = @import("lfs/custom.zig");
         _ = @import("testing/lfs.zig");
         _ = @import("lfs/lfs_test.zig");
+        _ = @import("lfs/api_test.zig");
         _ = @import("lfs/transfer_test.zig");
         _ = @import("lfs/locks_test.zig");
         _ = @import("lfs/guarantees_test.zig");

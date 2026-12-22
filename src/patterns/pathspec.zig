@@ -6,7 +6,8 @@
 //! unless `:(glob)` asks otherwise. Magic is git's, long and short:
 //! `:(top)`/`:/`, `:(exclude)`/`:!`/`:^`, `:(icase)`, `:(literal)`,
 //! `:(glob)`. Paths are from the top of the working tree: there is no
-//! current directory to be relative to. `:(attr:...)` is refused by name.
+//! current directory to be relative to, and an absolute path is refused, as
+//! git refuses one outside the repository. `:(attr:...)` is refused by name.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -30,7 +31,10 @@ pub const Error = error{
     UnsupportedPathspecMagic,
     /// `literal` and `glob` together, which git refuses.
     IncompatiblePathspecMagic,
-    /// A `..` that climbs above the top of the working tree.
+    /// A `..` that climbs above the top of the working tree, or an absolute
+    /// path: git's "is outside repository". The working tree's own place is
+    /// not known here, so an absolute path inside it is refused too, where
+    /// git takes it.
     PathspecOutsideRepository,
 } || Allocator.Error;
 
@@ -71,6 +75,13 @@ pub const Pathspec = struct {
     /// `matches` for a directory, which `dir/` also names.
     pub fn matchesDir(p: *const Pathspec, path: []const u8) bool {
         return p.matchesAs(path, true);
+    }
+
+    /// `matches` for an entry of a tree or an index that is no subtree: a
+    /// gitlink is named as a directory is, as git's `match_entry` and
+    /// `ie_match` name it.
+    pub fn matchesEntry(p: *const Pathspec, path: []const u8, gitlink: bool) bool {
+        return p.matchesAs(path, gitlink);
     }
 
     fn matchesAs(p: *const Pathspec, path: []const u8, is_dir: bool) bool {
@@ -183,10 +194,12 @@ pub const Pathspec = struct {
             // the directory is under the item's literal part, or the item
             // reaches into the directory
             const lit = m[0..item.nowildcard_len];
-            if (std.mem.startsWith(u8, dir, lit) and (lit.len == 0 or lit[lit.len - 1] == '/' or dir.len == lit.len or dir[lit.len] == '/')) return true;
-            if (lit.len > dir.len and std.mem.startsWith(u8, lit, dir) and lit[dir.len] == '/') return true;
-            if (item.nowildcard_len < m.len and std.mem.startsWith(u8, dir, lit[0..@min(lit.len, dir.len)])) return true;
-            if (item.nowildcard_len < m.len and std.mem.startsWith(u8, lit, dir)) return true;
+            const shared = @min(lit.len, dir.len);
+            if (!eqlIcase(dir[0..shared], lit[0..shared], item.icase)) continue;
+            if (item.nowildcard_len < m.len) return true;
+            if (lit.len > dir.len) {
+                if (lit[dir.len] == '/') return true;
+            } else if (lit[lit.len - 1] == '/' or dir.len == lit.len or dir[lit.len] == '/') return true;
         }
         return false;
     }
@@ -294,8 +307,10 @@ fn matchItem(item: Item, name: []const u8, is_dir: bool) bool {
 
 /// The path with `.` and empty components gone and `..` taken back, a
 /// trailing `/` kept: git's `normalize_path_copy`, so `.` names the whole
-/// tree and `./src/` names `src/`.
+/// tree and `./src/` names `src/`. An absolute path is outside the
+/// repository, as git's `prefix_path` refuses it.
 pub fn normalize(a: Allocator, path: []const u8) Error![]u8 {
+    if (std.Io.Dir.path.isAbsolute(path)) return error.PathspecOutsideRepository;
     var out: std.ArrayList(u8) = .empty;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -377,7 +392,9 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
         }
         if (literal and glob) return error.IncompatiblePathspecMagic;
         if (exclude) has_exclude = true else all_exclude = false;
-        const match = try normalize(a, rest);
+        // What follows `:(top)` git takes as written: `:/.`, `:(top)../a` and
+        // `:(top)/a` name nothing, for no path in a tree is spelled so.
+        const match = if (top) try a.dupe(u8, rest) else try normalize(a, rest);
         const nowildcard_len = if (literal) match.len else glob_mod.literalPrefix(match);
         var onestar = false;
         if (!glob and nowildcard_len < match.len and match[nowildcard_len] == '*') {
@@ -424,6 +441,8 @@ test "shared pathspec magic and exclusions" {
     defer magic.deinit();
     try std.testing.expect(magic.matches("src/public/main.zig"));
     try std.testing.expect(!magic.matches("src/private/main.zig"));
+    try std.testing.expect(magic.couldMatchUnder("src/public"));
+    try std.testing.expect(!magic.couldMatchUnder("lib"));
     var literal = try parse(gpa, &.{":(literal)a*b"});
     defer literal.deinit();
     try std.testing.expect(literal.matches("a*b"));
@@ -466,9 +485,12 @@ test "a pathspec's magic is read as git's parse_short_magic and parse_long_magic
     try repo.exec(io, &.{ "add", "--", "." });
     repo.report_failures = false;
     for ([_][]const u8{
-        "",              ":/",            ":!a",          ":^a",       ":-a",          ":%a",
-        ":_a",           ":/a",           ":xyz",         ":(top)a",   ":(prefix:0)a", ":(prefix:x)a",
-        ":(prefix:1 )a", ":(prefix:+0)a", ":(nonsense)a", ":(exclude", ":(,top,)a",
+        "",              ":/",            ":!a",          ":^a",          ":-a",          ":%a",
+        ":_a",           ":/a",           ":xyz",         ":(top)a",      ":(prefix:0)a", ":(prefix:x)a",
+        ":(prefix:1 )a", ":(prefix:+0)a", ":(nonsense)a", ":(exclude",    ":(,top,)a",    "/a",
+        "//b/c",         "/",             ":(glob)/a",    ":(literal)/a", ":(exclude)/a", ":(top)/a",
+        "://a",          ":!/a",          ":/.",          ":/./a",        ":(top)./a",    ":(top)b/../a",
+        ":(top)../a",    ":(top)b//c",    ":(top)b/",     ":(top)b/.",    ":(top)/",      ":/b/",
     }) |spec| {
         const theirs: ?[]u8 = repo.run(io, &.{ "ls-files", "--", spec }) catch |err| switch (err) {
             error.GitFailed => null,

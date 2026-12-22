@@ -51,6 +51,7 @@ const object_walk = @import("../walk/object/walk.zig");
 const protocol = @import("../wire.zig").protocol;
 const credential = @import("../wire.zig").credential;
 const auth = @import("../wire.zig").auth;
+const connection = @import("../wire.zig").connection;
 const remote_mod = @import("../wire.zig").remote;
 const warning = @import("../report.zig").warning;
 const bundle = @import("bundle.zig");
@@ -102,33 +103,7 @@ pub const Error = error{
 
 /// Filter resources for a clone checkout. Drivers are released before the
 /// optional operation resource, so fetch contexts remain alive throughout.
-pub const Filters = struct {
-    pub const Error = ErrorNamespace.Error;
-
-    drivers: filter.Drivers,
-    /// What the drivers borrow, released after them.
-    held: ?*Held = null,
-
-    /// A resource the loader made for the drivers: a node its owner
-    /// embeds, found again from the node by `@fieldParentPtr`.
-    pub const Held = struct {
-        vtable: *const VTable,
-
-        pub const VTable = struct {
-            release: *const fn (held: *Held, io: Io) void,
-        };
-
-        pub fn release(h: *Held, io: Io) void {
-            h.vtable.release(h, io);
-        }
-    };
-
-    pub fn deinit(f: *Filters, io: Io) void {
-        f.drivers.deinit(io);
-        if (f.held) |held| held.release(io);
-        f.* = undefined;
-    }
-};
+pub const Filters = submodule.Filters;
 pub const FilterOptions = struct {
     remote: []const u8,
     /// What the remote's LFS server, or a filter's, is reached with.
@@ -299,6 +274,9 @@ pub const Options = struct {
     /// Filled in, when the operation fails for want of a credential, with
     /// what a person needs to put it right: see `auth.Failure`.
     auth_failure: ?*auth.Failure = null,
+    /// Where the last thing said about a failure to reach the remote is kept,
+    /// for a message beside the error: see `transport.Options.message`.
+    message: ?*connection.Message = null,
     /// Where what git would print as a warning goes, as values: see
     /// `warning.Warnings`.
     warnings: ?*warning.Warnings = null,
@@ -395,12 +373,20 @@ fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const
         .template = options.submodule_template,
     });
     defer t.deinit();
+    const filters: ?SubmoduleFilters = if (options.native_filters) |loader| .{ .loader = loader, .options = .{
+        .remote = options.origin.?,
+        .means = options.means,
+        .prompt = options.prompt,
+        .auth_failure = options.auth_failure,
+        .skip_smudge = skipsSmudge(options.means),
+    } } else null;
     _ = submodule.update(gpa, io, repo, .{
         .init = true,
         .recursive = true,
         .who = options.who,
         .transport = t.transport(),
         .programs = options.means.programs,
+        .filters = if (filters) |*f| &f.interface else null,
         .remote = options.remote_submodules,
         .fetch = !options.remote_submodules,
         .jobs = options.submodule_jobs,
@@ -473,6 +459,29 @@ fn isEmpty(io: Io, dir: Io.Dir) Self.Error!bool {
     return try it.next(io) == null;
 }
 
+/// Take what a clone that failed made out of `dir`, which held nothing when
+/// it began, as git's `remove_junk` does, which leaves a directory it was
+/// given there, empty. A cancel does not cut it short, and what cannot be
+/// removed is left.
+fn removeJunk(io: Io, dir: Io.Dir) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var listed = dir.openDir(io, ".", .{ .iterate = true }) catch return;
+    defer listed.close(io);
+    // A removal may move the listing past an entry, so it is read again
+    // until it gives none that goes; only so often, since a file system may
+    // list what it has removed.
+    for (0..16) |_| {
+        var removed = false;
+        var it = listed.iterate();
+        while (it.next(io) catch return) |entry| {
+            listed.deleteTree(io, entry.name) catch continue;
+            removed = true;
+        }
+        if (!removed) return;
+    }
+}
+
 /// The shallow history `--depth`, `--shallow-since` and `--shallow-exclude`
 /// ask for; null for the whole of it.
 fn deepenAsked(options: Options) ?fetch_pack.Deepen {
@@ -481,7 +490,9 @@ fn deepenAsked(options: Options) ?fetch_pack.Deepen {
 }
 
 /// Clone `url` into `dir`, which must be empty, and return the new
-/// repository, open.
+/// repository, open. A clone that fails or is canceled leaves `dir` empty
+/// again, until its refs are written and only the checkout is left: from
+/// there the repository is kept, as git's clone keeps it.
 pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Options) Self.Error!Repository {
     // Before the repository exists, the caller's own configuration is what
     // git reads.
@@ -495,6 +506,9 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     const single_branch = options.single_branch orelse (deepen != null);
     if (!remote_mod.validName(options.origin.?)) return error.InvalidRemoteName;
     if (!try isEmpty(io, dir)) return error.DestinationNotEmpty;
+    var cloned = false;
+    // Runs once everything opened in `dir` below is closed.
+    errdefer if (!cloned) removeJunk(io, dir);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -534,11 +548,8 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     var remote_refs = try session.listRefs(gpa, io, &.{ "HEAD", "refs/heads/", "refs/tags/" });
     defer remote_refs.deinit();
     const default_name = options.default_branch orelse try settingString(settings, "init.defaultbranch") orelse "master";
-    const head = try chooseHead(arena, &remote_refs, options.branch, default_name);
-    const initial = if (head.branch) |b|
-        (if (std.mem.startsWith(u8, b, "refs/heads/")) b["refs/heads/".len..] else options.default_branch)
-    else
-        options.default_branch;
+    const head = try chooseHead(arena, &remote_refs, .{ .branch = options.branch, .default_name = default_name, .single_branch = single_branch });
+    const initial = if (head.branch) |b| b["refs/heads/".len..] else options.default_branch;
 
     if (repo_made) {
         try moveHelperHead(arena, gpa, io, &repo, session.objectFormat(), initial);
@@ -556,7 +567,7 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     // One branch, or one tag, when that is all that is fetched.
     const single_tag = try singleTagRef(arena, head, single_branch, options);
     try configureSubmodules(arena, io, &repo, settings, options);
-    try configureRemote(arena, io, &repo, target.recorded, filter_spec, single_branch, head.branch, single_tag, options);
+    try configureRemote(arena, io, &repo, target.recorded, filter_spec, single_branch, head.fetchedBranch(&remote_refs), single_tag, options);
     try reference.borrow(arena, io, &repo, options.reference, options.warnings);
 
     const tips = try takeBundles(arena, gpa, io, &repo, &session, reached, settings, options);
@@ -593,6 +604,7 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
         repo.deinit(io);
         repo = reopened;
     }
+    cloned = true;
 
     if (!options.bare and !options.separate_git_dir and options.checkout) if (head_commit) |commit| {
         try checkOutCloned(arena, gpa, io, &repo, &session, commit, send_filter != null, options);
@@ -736,7 +748,12 @@ fn receiveObjects(
     // A pack named by URI is one too, its file empty as index-pack's
     // `--promisor` leaves it.
     if (ask.filter != null) {
-        if (fetched.pack) |name| try partial.writePromisor(gpa, io, repo.objectDatabase(), name, try promisorRefs(arena, session, ask.remote_refs, chosen.wants.items));
+        if (fetched.pack) |name| {
+            var wanted: Oid.Set = .empty;
+            for (chosen.wants.items) |oid| try wanted.put(arena, oid, {});
+            const named: []const partial.PromisorRef = if (session.promisorNamesRefs()) try promisorRefs(arena, ask.remote_refs, &wanted) else &.{};
+            try partial.writePromisor(gpa, io, repo.objectDatabase(), name, named);
+        }
         for (fetched.uri_packs) |p| try partial.writePromisor(gpa, io, repo.objectDatabase(), p.name, &.{});
     }
     if (ask.deepen == null) try shallow_info.shallow.appendSlice(gpa, session.advertisedShallow());
@@ -807,6 +824,7 @@ fn transferOptions(local_copy: bool, settings: ?*const config_mod.Config, repo: 
         .progress = options.progress,
         .prompt = options.prompt,
         .auth_failure = options.auth_failure,
+        .message = options.message,
         .warnings = options.warnings,
         // A credential's expiry is checked against the caller's time.
         .now = gitdate.timestamp(options.who.when_secs),
@@ -864,24 +882,62 @@ fn takeBundles(
     return bundle.repositoryTips(arena, io, repo);
 }
 
-/// Which branch `HEAD` will name, or the commit it is detached at.
-const Head = struct { branch: ?[]const u8 = null, detached: ?Oid = null };
+/// Which branch `HEAD` will name, or what it is detached at.
+const Head = struct {
+    /// A `refs/heads/` ref: one the remote lists, or an unborn one.
+    branch: ?[]const u8 = null,
+    detached: ?Oid = null,
 
-/// The branch or tag `branch` names, else what the remote's `HEAD` is.
-fn chooseHead(arena: Allocator, remote_refs: *const protocol.RefList, branch: ?[]const u8, default_name: []const u8) Error!Head {
-    if (branch) |name| {
+    /// The branch when the remote lists it: an unborn one is there to be
+    /// on, not to be fetched.
+    fn fetchedBranch(h: Head, remote_refs: *const protocol.RefList) ?[]const u8 {
+        const name = h.branch orelse return null;
+        return if (remote_refs.find(name) != null) name else null;
+    }
+};
+
+/// What `chooseHead` goes by, beside the remote's refs.
+const Asked = struct {
+    /// `Options.branch`.
+    branch: ?[]const u8 = null,
+    /// `init.defaultBranch`, or what stands for it.
+    default_name: []const u8,
+    single_branch: bool = false,
+};
+
+/// The branch or tag `asked.branch` names, else what the remote's `HEAD`
+/// is, as git's `guess_remote_head` and `update_head` take it: on the
+/// branch it names, when the remote lists that branch or `HEAD` is unborn,
+/// and detached where it names anything else. With no `HEAD` to go by, the
+/// default branch, when the remote lists it and every branch is fetched.
+fn chooseHead(arena: Allocator, remote_refs: *const protocol.RefList, asked: Asked) Error!Head {
+    if (asked.branch) |name| {
         const branch_ref = try arena.print("refs/heads/{s}", .{name});
         const tag_ref = try arena.print("refs/tags/{s}", .{name});
         if (remote_refs.find(branch_ref) != null) return .{ .branch = branch_ref };
         if (remote_refs.find(tag_ref)) |tag| return .{ .detached = tag.peeled orelse tag.oid };
         return error.RemoteBranchNotFound;
     }
-    const head = remote_refs.find("HEAD") orelse return .{};
-    if (head.symref_target) |target| return .{ .branch = try arena.dupe(u8, target) };
-    if (head.unborn) return .{};
-    const default_ref = try arena.print("refs/heads/{s}", .{default_name});
+    const default_ref = try arena.print("refs/heads/{s}", .{asked.default_name});
+    const no_head: Head = if (!asked.single_branch and isBranch(default_ref) and remote_refs.find(default_ref) != null) .{ .branch = default_ref } else .{};
+    const head = remote_refs.find("HEAD") orelse return no_head;
+    if (head.symref_target) |target| {
+        const listed = remote_refs.find(target) != null;
+        // A remote helper lists no value for a symbolic ref whose target it
+        // does not list, and has no word for unborn.
+        const unborn = head.unborn or (!listed and head.oid.isZero());
+        if ((listed or unborn) and isBranch(target)) return .{ .branch = try arena.dupe(u8, target) };
+        if (unborn) return no_head;
+        return .{ .detached = head.oid };
+    }
+    if (head.unborn) return no_head;
     if (guessedBranch(remote_refs, head, default_ref)) |name| return .{ .branch = try arena.dupe(u8, name) };
     return .{ .detached = head.oid };
+}
+
+/// Whether `name`, which came from the remote, is the full name of a branch.
+fn isBranch(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "refs/heads/") and ref_names.checkFormat(name, .{});
 }
 
 /// git's `guess_remote_head` for a `HEAD` that names no ref, as a dumb
@@ -892,13 +948,16 @@ fn guessedBranch(remote_refs: *const protocol.RefList, head: protocol.RemoteRef,
         if (remote_refs.find(name)) |ref| if (ref.oid.eql(head.oid)) return ref.name;
     }
     for (remote_refs.refs) |ref| {
-        if (std.mem.startsWith(u8, ref.name, "refs/heads/") and ref.oid.eql(head.oid)) return ref.name;
+        if (ref.oid.eql(head.oid) and isBranch(ref.name)) return ref.name;
     }
     return null;
 }
 
 /// The remote, in the new configuration: its URL, its tags, the refspec
-/// for what is fetched, and a partial clone's promisor settings.
+/// for what is fetched, and a partial clone's promisor settings. A single
+/// branch's clone that fetches no branch and no tag has no refspec, as
+/// git's `write_refspec_config` leaves it: its next fetch takes `HEAD`.
+/// `fetched_branch` is the full name of a branch the remote lists.
 fn configureRemote(
     arena: Allocator,
     io: Io,
@@ -906,7 +965,7 @@ fn configureRemote(
     recorded: []const u8,
     filter_spec: ?[]const u8,
     single_branch: bool,
-    head_branch: ?[]const u8,
+    fetched_branch: ?[]const u8,
     single_tag: ?[]const u8,
     options: Options,
 ) Error!void {
@@ -915,13 +974,15 @@ fn configureRemote(
     try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.url", .{origin}), .value = recorded } });
     if (!options.tags) try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.tagopt", .{origin}), .value = "--no-tags" } });
     if (!options.bare) {
-        const spec = if (single_branch and head_branch != null)
-            try arena.print("+{s}:refs/remotes/{s}/{s}", .{ head_branch.?, origin, head_branch.?["refs/heads/".len..] })
+        const spec: ?[]const u8 = if (!single_branch)
+            try remote_mod.defaultFetchRefspec(arena, origin)
+        else if (fetched_branch) |branch|
+            try arena.print("+{s}:refs/remotes/{s}/{s}", .{ branch, origin, branch["refs/heads/".len..] })
         else if (single_tag) |tag|
             try arena.print("+{s}:{s}", .{ tag, tag })
         else
-            try remote_mod.defaultFetchRefspec(arena, origin);
-        try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.fetch", .{origin}), .value = spec } });
+            null;
+        if (spec) |value| try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.fetch", .{origin}), .value = value } });
     }
     if (filter_spec) |spec| {
         try edits.append(arena, .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } });
@@ -997,17 +1058,13 @@ fn chooseRefs(arena: Allocator, remote_refs: []const protocol.RemoteRef, head: H
 }
 
 /// The refs a partial clone's promisor pack names: `HEAD` and the branches
-/// and tags at what was asked for, when the session names refs at all.
-fn promisorRefs(arena: Allocator, session: *const transport.Session, remote_refs: []const protocol.RemoteRef, wants: []const Oid) Error![]const partial.PromisorRef {
+/// and tags at what was asked for.
+fn promisorRefs(arena: Allocator, remote_refs: []const protocol.RemoteRef, wanted: *const Oid.Set) Allocator.Error![]const partial.PromisorRef {
     var sought: std.ArrayList(partial.PromisorRef) = .empty;
-    if (!session.promisorNamesRefs()) return sought.items;
     for (remote_refs) |ref| {
         if (ref.unborn or std.mem.endsWith(u8, ref.name, "^{}")) continue;
-        const listed = if (std.mem.eql(u8, ref.name, "HEAD"))
-            true
-        else for (wants) |want| {
-            if (want.eql(ref.oid)) break (std.mem.startsWith(u8, ref.name, "refs/heads/") or std.mem.startsWith(u8, ref.name, "refs/tags/"));
-        } else false;
+        const listed = std.mem.eql(u8, ref.name, "HEAD") or
+            ((std.mem.startsWith(u8, ref.name, "refs/heads/") or std.mem.startsWith(u8, ref.name, "refs/tags/")) and wanted.contains(ref.oid));
         if (listed) try sought.append(arena, .{ .oid = ref.oid, .name = ref.name });
     }
     return sought.items;
@@ -1022,7 +1079,7 @@ fn checkCloned(gpa: Allocator, io: Io, repo: *Repository, pack_dir: Io.Dir, pack
         var hex: [hash.max_hex_len]u8 = undefined;
         var idx_buf: [96]u8 = undefined;
         const idx_name = std.mem.print(&idx_buf, "pack-{s}.idx", .{name.hex(&hex)}) catch assert.never("the longest hex name is 64 digits, 73 bytes with the words around it");
-        fresh = try pack.Index.open(gpa, io, pack_dir, idx_name, .{ .kind = repo.objectFormat(), .max_bytes = 1 << 30 });
+        fresh = try pack.Index.open(gpa, io, pack_dir, idx_name, .{ .kind = repo.objectFormat() });
     }
     const connected = if (fresh) |*index|
         object_walk.checkReceived(gpa, io, repo.objectDatabase(), wants, .{ .fresh = index, .links = links, .missing_out = null, .promisor = promisor })
@@ -1060,11 +1117,12 @@ fn pointHead(
         return value;
     }
     if (detached) |oid| {
+        const commit = try peelOrSelf(io, repo, oid);
         var tx = repo.beginRefs();
         defer tx.deinit(io);
-        try tx.change("HEAD", .{ .direct = oid }, .any, .{ .no_deref = true });
+        try tx.change("HEAD", .{ .direct = commit }, .any, .{ .no_deref = true });
         try tx.commit(io, log);
-        return detached;
+        return commit;
     }
     // An empty remote that names no branch: `HEAD` is on the default one.
     return trackUnborn(arena, io, repo, null, options);
@@ -1090,7 +1148,8 @@ fn track(arena: Allocator, io: Io, repo: *Repository, branch: []const u8, option
 
 /// `refs/remotes/<origin>/HEAD` at the branch the remote's `HEAD` names,
 /// when that branch was fetched: a single branch's clone has only that
-/// branch to point at.
+/// branch to point at. It is written over the ref a remote's branch named
+/// `HEAD` has there, as git's clone writes it.
 fn followRemoteHead(
     arena: Allocator,
     io: Io,
@@ -1105,12 +1164,12 @@ fn followRemoteHead(
     const head_branch = branches.head_branch;
     const target = remote_head.symref_target orelse guessedBranch(remote_refs, remote_head, branches.default_ref) orelse return;
     const fetched_target = !single_branch or (head_branch != null and std.mem.eql(u8, target, head_branch.?));
-    if (!std.mem.startsWith(u8, target, "refs/heads/") or remote_refs.find(target) == null or !fetched_target) return;
+    if (!isBranch(target) or remote_refs.find(target) == null or !fetched_target) return;
     var tx = repo.beginRefs();
     defer tx.deinit(io);
     const local_head = try arena.print("refs/remotes/{s}/HEAD", .{origin});
     const local_target = try arena.print("refs/remotes/{s}/{s}", .{ origin, target["refs/heads/".len..] });
-    try tx.update(local_head, .{ .symbolic = local_target }, .must_not_exist);
+    try tx.change(local_head, .{ .symbolic = local_target }, .any, .{ .no_deref = true });
     try tx.commit(io, log);
 }
 
@@ -1236,6 +1295,28 @@ fn initRepository(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, object_
     return repo;
 }
 
+/// Whether the environment asks for LFS files left as their pointers.
+fn skipsSmudge(means: Means) bool {
+    const programs = means.programs orelse return false;
+    const value = programs.environ.get("GIT_LFS_SKIP_SMUDGE") orelse return false;
+    return config_mod.parseBool(value) catch false;
+}
+
+/// A clone's own filters for its submodules, each loaded for the remote its
+/// own repository has.
+const SubmoduleFilters = struct {
+    loader: *const FilterLoader,
+    options: FilterOptions,
+    interface: submodule.FilterLoader = .{ .vtable = &.{ .load = load } },
+
+    fn load(seam: *const submodule.FilterLoader, gpa: Allocator, io: Io, repo: *Repository, remote: []const u8) Repository.LoadFiltersError!Filters {
+        const f: *const SubmoduleFilters = @fieldParentPtr("interface", seam);
+        var options = f.options;
+        options.remote = remote;
+        return f.loader.load(gpa, io, repo, options);
+    }
+};
+
 /// Check out the commit using its attributes and configured filter programs.
 /// The operation owner supplies native formats through `native_filters`.
 fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Options) Error!void {
@@ -1243,17 +1324,13 @@ fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Opt
     const tree = try repo.commitTree(io, try peelOrSelf(io, repo, commit));
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    const skip_smudge = if (programs) |p|
-        (if (p.environ.get("GIT_LFS_SKIP_SMUDGE")) |v| config_mod.parseBool(v) catch false else false)
-    else
-        false;
     var filters = if (options.native_filters) |loader|
         try loader.load(gpa, io, repo, .{
             .remote = options.origin.?,
             .means = options.means,
             .prompt = options.prompt,
             .auth_failure = options.auth_failure,
-            .skip_smudge = skip_smudge,
+            .skip_smudge = skipsSmudge(options.means),
         })
     else
         Filters{ .drivers = try repo.loadFilters(io, .{}) };
@@ -1813,6 +1890,290 @@ test "an empty remote clones to an unborn branch, as git's does" {
     defer gpa.free(ours);
     try testing.expect(std.mem.startsWith(u8, ours, "refs/heads/trunk"));
     try testing.expectEqualStrings(theirs, ours);
+}
+
+test "a remote HEAD that names no branch it lists clones as git's does: detached, or unborn, and a single branch's clone fetches no branch after" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    // A commit no branch is at.
+    try source.exec(io, &.{ "checkout", "-q", "--detach" });
+    try source.writeFile(io, "proposed.txt", "proposed\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "proposed" });
+    try source.exec(io, &.{ "update-ref", "refs/pull/1/head", "HEAD" });
+    const proposed = try source.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(proposed);
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    const bare = try gpa.print("{s}/repo.git", .{root_path});
+    defer gpa.free(bare);
+    try source.exec(io, &.{ "clone", "-q", "--mirror", source_path, bare });
+    const from = try gpa.print("file://{s}", .{bare});
+    defer gpa.free(from);
+
+    const heads = [_][]const []const u8{
+        &.{ "symbolic-ref", "HEAD", "refs/pull/1/head" },
+        &.{ "update-ref", "--no-deref", "HEAD", proposed },
+        &.{ "symbolic-ref", "HEAD", "refs/pull/9/head" },
+        &.{ "symbolic-ref", "HEAD", "refs/heads/trunk" },
+    };
+    const Case = struct { git_args: []const []const u8 = &.{}, bare: bool = false, depth: ?u32 = null, single_branch: ?bool = null, tags: bool = true };
+    const cases = [_]Case{
+        .{},
+        .{ .git_args = &.{"--bare"}, .bare = true },
+        .{ .git_args = &.{"--depth=1"}, .depth = 1 },
+        .{ .git_args = &.{"--single-branch"}, .single_branch = true },
+        .{ .git_args = &.{ "--single-branch", "--no-tags" }, .single_branch = true, .tags = false },
+    };
+    for (heads) |head| {
+        try source.exec(io, &.{ "--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/main" });
+        const at_bare = [_][]const u8{ "--git-dir", bare };
+        const set = try std.mem.concat(gpa, []const u8, &.{ &at_bare, head });
+        defer gpa.free(set);
+        try source.exec(io, set);
+        for (cases) |case| {
+            var by_git = try Twin.init(gpa, io);
+            defer by_git.deinit(gpa, io);
+            var by_relic = try Twin.init(gpa, io);
+            defer by_relic.deinit(gpa, io);
+            const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "-c", "init.defaultBranch=stem", "clone", "-q" }, case.git_args, &.{ from, by_git.path } });
+            defer gpa.free(argv);
+            const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv);
+            gpa.free(out);
+            var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{
+                .who = test_who,
+                .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+                .default_branch = "stem",
+                .bare = case.bare,
+                .depth = case.depth,
+                .single_branch = case.single_branch,
+                .tags = case.tags,
+            });
+            repo.deinit(io);
+            try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
+            const theirs = try gitOrEmpty(gpa, io, &env, by_git.dir.borrow().*, &.{ "rev-parse", "--verify", "-q", "HEAD" });
+            defer gpa.free(theirs);
+            const ours = try gitOrEmpty(gpa, io, &env, by_relic.dir.borrow().*, &.{ "rev-parse", "--verify", "-q", "HEAD" });
+            defer gpa.free(ours);
+            try testing.expectEqualStrings(theirs, ours);
+        }
+    }
+}
+
+test "what a remote's HEAD is said to name is a branch only when it is a branch's whole name" {
+    const gpa = testing.allocator;
+    const at = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A server's text for the target can be anything.
+    for ([_][]const u8{ "x", "", "refs/heads/", "refs/heads", "refs/pull/1/head", "refs/heads/../x", "refs/heads/gone" }) |target| {
+        const refs = [_]protocol.RemoteRef{
+            .{ .name = "HEAD", .oid = at, .symref_target = target },
+            .{ .name = "refs/heads/main", .oid = at },
+        };
+        var list: protocol.RefList = .{ .arena = .init(gpa), .refs = &refs };
+        defer list.deinit();
+        const head = try chooseHead(arena, &list, .{ .default_name = "main" });
+        try testing.expect(head.branch == null);
+        try testing.expect(at.eql(head.detached.?));
+    }
+    const Named = struct { target: []const u8, branch: ?[]const u8 };
+    for ([_]Named{
+        .{ .target = "x", .branch = null },
+        .{ .target = "refs/pull/1/head", .branch = null },
+        .{ .target = "refs/heads/trunk", .branch = "refs/heads/trunk" },
+        .{ .target = "refs/heads/", .branch = null },
+    }) |case| {
+        const refs = [_]protocol.RemoteRef{.{ .name = "HEAD", .oid = .zero(.sha1), .symref_target = case.target, .unborn = true }};
+        var list: protocol.RefList = .{ .arena = .init(gpa), .refs = &refs };
+        defer list.deinit();
+        const head = try chooseHead(arena, &list, .{ .default_name = "main" });
+        try testing.expectEqualStrings(case.branch orelse "(none)", head.branch orelse "(none)");
+        try testing.expect(head.detached == null);
+    }
+}
+
+test "a remote whose HEAD names nothing there clones onto the default branch it lists, as git's does, and a single branch's clone onto none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    try source.exec(io, &.{ "symbolic-ref", "HEAD", "refs/pull/9/head" });
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    const from = try gpa.print("file://{s}", .{source_path});
+    defer gpa.free(from);
+    const Case = struct { git_args: []const []const u8 = &.{}, bare: bool = false, single_branch: ?bool = null };
+    for ([_]Case{
+        .{},
+        .{ .git_args = &.{"--bare"}, .bare = true },
+        .{ .git_args = &.{"--single-branch"}, .single_branch = true },
+    }) |case| {
+        var by_git = try Twin.init(gpa, io);
+        defer by_git.deinit(gpa, io);
+        var by_relic = try Twin.init(gpa, io);
+        defer by_relic.deinit(gpa, io);
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "-c", "init.defaultBranch=main", "clone", "-q" }, case.git_args, &.{ from, by_git.path } });
+        defer gpa.free(argv);
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv);
+        gpa.free(out);
+        var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{
+            .who = test_who,
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .default_branch = "main",
+            .bare = case.bare,
+            .single_branch = case.single_branch,
+        });
+        repo.deinit(io);
+        try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
+    }
+}
+
+test "a remote with a branch named HEAD clones as git's does, its remote HEAD at the branch the remote is on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    try source.exec(io, &.{ "update-ref", "refs/heads/HEAD", "main~1" });
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    const from = try gpa.print("file://{s}", .{source_path});
+    defer gpa.free(from);
+    const Case = struct { git_args: []const []const u8 = &.{}, bare: bool = false, single_branch: ?bool = null };
+    for ([_]Case{
+        .{},
+        .{ .git_args = &.{"--bare"}, .bare = true },
+        .{ .git_args = &.{"--single-branch"}, .single_branch = true },
+    }) |case| {
+        var by_git = try Twin.init(gpa, io);
+        defer by_git.deinit(gpa, io);
+        var by_relic = try Twin.init(gpa, io);
+        defer by_relic.deinit(gpa, io);
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "clone", "-q" }, case.git_args, &.{ from, by_git.path } });
+        defer gpa.free(argv);
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv);
+        gpa.free(out);
+        var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{
+            .who = test_who,
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .bare = case.bare,
+            .single_branch = case.single_branch,
+        });
+        repo.deinit(io);
+        try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
+    }
+}
+
+test "a partial clone's promisor pack names HEAD and the branches and tags at what was asked for" {
+    const one = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    const two = try Oid.parse(.sha1, "2222222222222222222222222222222222222222");
+    const three = try Oid.parse(.sha1, "3333333333333333333333333333333333333333");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var wanted: Oid.Set = .empty;
+    try wanted.put(arena, one, {});
+    try wanted.put(arena, two, {});
+    const named = try promisorRefs(arena, &.{
+        .{ .name = "HEAD", .oid = three },
+        .{ .name = "refs/heads/main", .oid = one },
+        .{ .name = "refs/heads/other", .oid = three },
+        .{ .name = "refs/pull/1/head", .oid = one },
+        .{ .name = "refs/tags/v1", .oid = two },
+        .{ .name = "refs/tags/v1^{}", .oid = one },
+        .{ .name = "refs/heads/unborn", .oid = one, .unborn = true },
+    }, &wanted);
+    try expect.equal(@as(usize, 3), named.len);
+    for ([_][]const u8{ "HEAD", "refs/heads/main", "refs/tags/v1" }, named) |name, ref| try testing.expectEqualStrings(name, ref.name);
+}
+
+test "a clone that fails leaves the directory it was given empty, and the next one into it clones" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    // The source lacks a file's content until it is put back.
+    const blob = try source.line(io, &.{ "rev-parse", "HEAD:src/a.txt" });
+    defer gpa.free(blob);
+    const object_path = try gpa.print(".git/objects/{s}/{s}", .{ blob[0..2], blob[2..] });
+    defer gpa.free(object_path);
+    const held = try source.readFile(io, object_path);
+    defer gpa.free(held);
+    try source.dir.deleteFile(io, object_path);
+
+    var into = testing.tmpDir(.{ .iterate = true });
+    defer into.cleanup();
+    if (clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who })) |opened| {
+        var repo = opened;
+        repo.deinit(io);
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expect(err != error.DestinationNotEmpty);
+    try testing.expect(try isEmpty(io, into.dir));
+
+    // A submodule's too, whose directory is then not taken for its
+    // repository.
+    var config = try config_mod.Config.parseText(gpa, "[protocol \"file\"]\n\tallow = always\n", .global);
+    defer config.deinit();
+    var module = testing.tmpDir(.{ .iterate = true });
+    defer module.cleanup();
+    var t: SubmoduleTransport = .init(.{ .means = .none, .who = test_who, .config = &config });
+    defer t.deinit();
+    try expect.failure(error.TransportFailed, t.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(module.dir) }));
+    try testing.expect(try isEmpty(io, module.dir));
+
+    try source.writeFile(io, object_path, held);
+    var repo = try clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who });
+    repo.deinit(io);
+    try t.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(module.dir) });
+    var kept = t.take(io);
+    defer kept.auth_failure.deinit();
+    try expect.equal(@as(u32, 1), kept.clones);
+}
+
+test "a clone canceled at any file it creates leaves nothing behind" {
+    const shakedown = @import("shakedown");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 1);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    var canceled: u32 = 0;
+    var n: u32 = 1;
+    // More files than it creates, so that one that never succeeds ends too.
+    while (n < 500) : (n += 1) {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirCreateFile, .n = n } }, .fault = .cancel, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        var into = testing.tmpDir(.{ .iterate = true });
+        defer into.cleanup();
+        if (clone(gpa, faults.io(), source_path, into.dir, .{ .means = .none, .who = test_who, .bare = true })) |opened| {
+            var repo = opened;
+            repo.deinit(io);
+            if (faults.fired().len == 0) break;
+        } else |err| {
+            errdefer std.debug.print("file {d}: {t}\n", .{ n, err });
+            canceled += 1;
+            try testing.expect(try isEmpty(io, into.dir));
+        }
+    } else return error.TestUnexpectedResult;
+    try testing.expect(canceled != 0);
 }
 
 test "a destination that is not empty and a filter git does not have are refused by name" {
@@ -2462,6 +2823,44 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         try expect.equal(.{ number, theirs }, .{ number, ours });
         if (case.references.len > 1) try expect.equal(@as(usize, 1), warnings.items.items.len);
     }
+}
+
+test "what is written through a dissociated clone is its own, a lender's object too" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const lender = try gpa.print("{s}/lender", .{root_path});
+    defer gpa.free(lender);
+    try source.exec(io, &.{ "clone", "-q", "--bare", source_path, lender });
+    // In the lender, and nothing the clone's refs reach.
+    const text = "held by the lender alone\n";
+    var lender_dir = try Io.Dir.cwd().openDir(io, lender, .{});
+    defer lender_dir.close(io);
+    const named = try testremote.gitInput(gpa, io, lender_dir, &.{ "hash-object", "-w", "--stdin" }, text);
+    defer gpa.free(named);
+    const oid = try Oid.parse(.sha1, std.mem.trimEnd(u8, named, "\r\n"));
+
+    var made = try Twin.init(gpa, io);
+    defer made.deinit(gpa, io);
+    {
+        var repo = try clone(gpa, io, source_path, made.dir.borrow().*, .{ .who = test_who, .means = .none, .reference = &.{.{ .path = lender }}, .dissociate = true });
+        defer repo.deinit(io);
+        try testing.expect(!repo.objectDatabase().hasAlternates());
+        try testing.expect(oid.eql(try repo.objectDatabase().write(io, .blob, text)));
+        try testing.expect(try repo.objectDatabase().existsOwn(io, oid));
+    }
+    var again = try Repository.open(gpa, io, made.dir.borrow().*, .{});
+    defer again.deinit(io);
+    const found = try again.objectDatabase().read(io, oid);
+    defer again.objectDatabase().allocator().free(found.bytes);
+    try testing.expectEqualStrings(text, found.bytes);
 }
 
 /// How many objects a repository holds itself, in packs and loose.

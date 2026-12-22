@@ -432,14 +432,11 @@ pub const Signature = struct {
     };
 
     pub fn write(sig: Signature, w: *Io.Writer, strictness: Strictness) WriteError!void {
-        const name = crud.trimmed(sig.name);
-        if (strictness == .strict and name.len == 0) return error.InvalidSignature;
-        try crud.writeWithout(w, name);
-        try w.writeAll(" <");
-        try crud.writeWithout(w, crud.trimmed(sig.email));
+        if (strictness == .strict and crud.trimmed(sig.name).len == 0) return error.InvalidSignature;
+        try crud.writePerson(w, sig.name, sig.email);
         const sign: u8 = if (sig.offset_minutes < 0) '-' else '+';
         const abs: u32 = @intCast(@abs(sig.offset_minutes));
-        try w.print("> {d} {c}{d:0>2}{d:0>2}", .{
+        try w.print(" {d} {c}{d:0>2}{d:0>2}", .{
             sig.when_secs,
             sign,
             abs / 60,

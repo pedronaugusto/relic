@@ -32,6 +32,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const fs = @import("../fs/fs.zig");
+const hash = @import("../hash/hash.zig");
 const conduit = @import("conduit");
 const repo_mod = @import("../repo/repo.zig");
 const shakedown = @import("shakedown");
@@ -975,6 +976,17 @@ pub fn fixtureHook(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, action
     const description = try gpa.print("{s}\n{s}", .{ action, data });
     defer gpa.free(description);
     try dir.writeFile(io, .{ .sub_path = sidecar, .data = description });
+}
+
+/// The blob `<lead><n>` and a newline, in `buffer`, of the first `n` whose
+/// SHA-1 name begins with `digits`: a second object for an abbreviation.
+/// Four digits take 65,536 tries on average; 64 times that is an error.
+pub fn textNamed(buffer: []u8, lead: []const u8, digits: []const u8) ![]const u8 {
+    for (0..1 << 22) |n| {
+        const text = try std.mem.print(buffer, "{s}{d}\n", .{ lead, n });
+        if (hash.Hasher.object(.sha1, "blob", text).startsWithHex(digits)) return text;
+    }
+    return error.NoSuchName;
 }
 
 /// A shell command naming one fixture executable and its fixed arguments.

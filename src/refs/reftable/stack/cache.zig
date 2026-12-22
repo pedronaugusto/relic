@@ -258,6 +258,28 @@ pub const Stack = struct {
         try sorting.stable(reftable.LogRecord, gpa, out.items, {}, newerFirst);
         return out.items;
     }
+
+    /// Whether `logsFor` would find an entry for `name`, asked of the newest
+    /// tables first and answered by the first entry no tombstone takes out.
+    pub fn hasLog(s: *const Stack, gpa: Allocator, name: []const u8) ErrorNamespace.Error!bool {
+        const start = try reftable.logKey(gpa, name, std.math.maxInt(u64));
+        defer gpa.free(start);
+        var gone: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer gone.deinit(gpa);
+        var i = s.tables.len;
+        while (i > 0) {
+            i -= 1;
+            var it = try s.tables[i].seek(gpa, .log, start);
+            defer it.deinit();
+            while (try it.nextLog()) |record| {
+                if (!std.mem.eql(u8, record.name, name)) break;
+                if (record.value == .deletion) {
+                    try gone.put(gpa, record.update_index, {});
+                } else if (!gone.contains(record.update_index)) return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// The newest record for each ref beginning with `prefix` across `tables`,

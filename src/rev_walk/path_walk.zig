@@ -34,6 +34,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const walk_mod = @import("../walk/walk.zig");
+const walk_graph = @import("graph.zig");
 const commit_graph = @import("../odb/commit_graph.zig");
 const patterns = @import("../patterns.zig");
 const filter_spec = @import("../wire.zig").filter_spec;
@@ -249,7 +250,7 @@ pub const PathWalk = struct {
     /// The commit walk, the root trees from it, and the commits' batch.
     fn walkCommits(pw: *PathWalk, io: Io, repo: *Repository, inputs: Inputs, options: Options) Self.Error!void {
         const gpa = pw.gpa;
-        var graph = try pw.db.commitGraph(io);
+        var graph = try walk_graph.open(io, repo);
         defer if (graph) |*g| g.deinit();
         var w = walk_mod.Walk.init(gpa, pw.db);
         defer w.deinit();

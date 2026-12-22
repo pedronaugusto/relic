@@ -258,6 +258,28 @@ test "keep, keep-non-patch, sign-off and message ids shape the commits as git's 
     }.inFormat);
 }
 
+fn addressless(io: Io, r: *testgit.Repo) !void {
+    try r.writeFile(io, "new.txt", "brand new\n");
+    try r.exec(io, &.{ "add", "new.txt" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "No address", "--author=alice <>" });
+}
+
+test "a mail whose author has no address is committed as its author's, as git's is" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mbox = try makeMailbox(gpa, io, &.{}, addressless);
+    defer gpa.free(mbox);
+    var p = try Pair.init(gpa, io, .files);
+    defer p.deinit();
+    try setupPair(&p, io);
+    try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
+    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer })) == null);
+    try expectSame(gpa, io, &p);
+    const author = try p.ours.line(io, &.{ "log", "-1", "--format=%an <%ae>" });
+    defer gpa.free(author);
+    try std.testing.expectEqualStrings("alice <>", author);
+}
+
 test "a patch that does not apply stops both at the same mail with the same state, and either finishes the other's session" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
@@ -420,12 +442,140 @@ test "the three-way fallback leaves git's conflict, and skip and abort put thing
                     done.deinit();
                 } else {
                     try p.git.exec(io, &.{ "am", "--abort" });
-                    try am.abort(gpa, io, &ours, committer);
+                    try am.abort(gpa, io, &ours, .{ .committer = committer });
                 }
                 try expectSame(gpa, io, &p);
             }
         }
     }.inFormat);
+}
+
+fn changeThree(io: Io, r: *testgit.Repo) !void {
+    try r.writeFile(io, "base.txt", "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\neight\n");
+    try r.exec(io, &.{ "commit", "-q", "-a", "-m", "three" });
+}
+
+test "the three-way fallback finds the blob an index line abbreviates among objects of other types, and stops where two blobs have the name, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mbox = try makeMailbox(gpa, io, &.{"--abbrev=4"}, changeThree);
+    defer gpa.free(mbox);
+    // `base.txt` is b00a0f1b, and each of these begins with b00a.
+    try std.testing.expect(std.mem.find(u8, mbox, "\nindex b00a..") != null);
+    const commit = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Fixture <fixture@example.com> 101058 +0000\ncommitter Fixture <fixture@example.com> 1700000000 +0000\n\nsame digits\n";
+    const blob = "7966\n";
+    for ([_]struct { type: []const u8, bytes: []const u8, applies: bool }{
+        .{ .type = "commit", .bytes = commit, .applies = true },
+        .{ .type = "blob", .bytes = blob, .applies = false },
+    }) |other| {
+        var p = try Pair.init(gpa, io, .files);
+        defer p.deinit();
+        try setupPair(&p, io);
+        for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+            const named = try r.runInput(io, &.{ "hash-object", "-w", "-t", other.type, "--stdin" }, other.bytes);
+            defer gpa.free(named);
+            try std.testing.expect(std.mem.startsWith(u8, named, "b00a"));
+        }
+        // The context moved on, so the patch is merged.
+        try p.write(io, "base.txt", "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n");
+        try p.both(io, &.{ "commit", "-q", "-a", "-m", "five" });
+        try expect.equal(other.applies, try gitAm(gpa, io, &p, &.{"-3"}, mbox) == 0);
+        const stop = try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true });
+        try expect.equal(@as(?am.StopReason, if (other.applies) null else .does_not_apply), if (stop) |at| at.reason else null);
+        try expectSame(gpa, io, &p);
+    }
+}
+
+/// The submodule `lib` recorded at the commit `digit` repeats, not checked
+/// out.
+fn recordLib(io: Io, r: *testgit.Repo, digit: u8) !void {
+    try r.dir.createDirPath(io, "lib");
+    var info: [128]u8 = undefined;
+    const commit: [40]u8 = @splat(digit);
+    try r.exec(io, &.{ "update-index", "--add", "--cacheinfo", try std.mem.print(&info, "160000,{s},lib", .{&commit}) });
+}
+
+fn moveLibAndThree(io: Io, r: *testgit.Repo) !void {
+    try recordLib(io, r, '1');
+    try r.exec(io, &.{ "commit", "-q", "-m", "lib" });
+    try r.exec(io, &.{ "tag", "-f", "base" });
+    try recordLib(io, r, '2');
+    try r.writeFile(io, "base.txt", "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\neight\n");
+    try r.exec(io, &.{ "add", "base.txt" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "lib and three" });
+}
+
+test "the three-way fallback merges a patch that moves a submodule too, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mbox = try makeMailbox(gpa, io, &.{}, moveLibAndThree);
+    defer gpa.free(mbox);
+    // The mail as it is, and one whose submodule line names no whole commit.
+    const cut = try std.mem.replaceOwned(u8, gpa, mbox, "-Subproject commit 1111", "-Subproject commit ");
+    defer gpa.free(cut);
+    for ([_][]const u8{ mbox, cut }, [_]bool{ true, false }) |mail, applies| {
+        var p = try Pair.init(gpa, io, .files);
+        defer p.deinit();
+        try setupPair(&p, io);
+        // The context moved on, so the patch is merged.
+        try p.write(io, "base.txt", "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n");
+        for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+            try recordLib(io, r, '1');
+            try r.exec(io, &.{ "add", "base.txt" });
+            try r.exec(io, &.{ "commit", "-q", "-m", "five" });
+        }
+        try expect.equal(applies, try gitAm(gpa, io, &p, &.{"-3"}, mail) == 0);
+        const stop = try oursAm(gpa, io, &p, mail, .{ .committer = committer, .three_way = true });
+        try expect.equal(applies, stop == null);
+        try expectSame(gpa, io, &p);
+    }
+}
+
+/// Each side a cone-mode checkout of `in` with a sparse index, `out` one
+/// entry in it.
+fn sparsePair(gpa: Allocator, io: Io) !Pair {
+    var p = try Pair.init(gpa, io, .files);
+    errdefer p.deinit();
+    for ([_][]const u8{ "in/f", "out/f", "out/deep/f", "top" }) |path| try p.write(io, path, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "sparse-checkout", "set", "--cone", "--sparse-index", "in" });
+    for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+        const collapsed = try r.run(io, &.{ "ls-files", "--sparse" });
+        defer gpa.free(collapsed);
+        try std.testing.expectEqualStrings("in/f\nout/\ntop\n", collapsed);
+    }
+    return p;
+}
+
+test "a session in a repository with a sparse index applies inside the cone and outside it, merges and goes on as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    for ([_][]const u8{ "in/f", "out/f", "out/deep/f", "top" }) |path| try source.writeFile(io, path, "1\n2\n3\n4\n5\n6\n7\n8\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try source.writeFile(io, "in/f", "1\n2\nTHREE\n4\n5\n6\n7\n8\n");
+    try source.exec(io, &.{ "commit", "-q", "-a", "-m", "inside" });
+    try source.writeFile(io, "out/f", "1\n2\nTHREE\n4\n5\n6\n7\n8\n");
+    try source.exec(io, &.{ "commit", "-q", "-a", "-m", "outside" });
+    const mbox = try source.run(io, &.{ "format-patch", "--stdout", "--no-signature", "HEAD~2" });
+    defer gpa.free(mbox);
+
+    for ([_]bool{ false, true }) |merged| {
+        var p = try sparsePair(gpa, io);
+        defer p.deinit();
+        if (merged) {
+            // The context moved on, so the first mail is merged.
+            try p.write(io, "in/f", "1\n2\n3\n4\nFIVE\n6\n7\n8\n");
+            try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
+        }
+        const args: []const []const u8 = if (merged) &.{"-3"} else &.{};
+        try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, args, mbox));
+        try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = merged })) == null);
+        try expectSame(gpa, io, &p);
+    }
 }
 
 test "the three-way fallback reads the patch under --directory as the apply did, and a stray rebase-apply goes on abort and quit, as git's do" {
@@ -451,7 +601,7 @@ test "the three-way fallback reads the patch under --directory as the apply did,
             {
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
-                try am.abort(gpa, io, &ours, committer);
+                try am.abort(gpa, io, &ours, .{ .committer = committer });
             }
             try expectSame(gpa, io, &p);
 
@@ -460,7 +610,7 @@ test "the three-way fallback reads the patch under --directory as the apply did,
                 try p.git.exec(io, &.{ "am", how });
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
-                if (std.mem.eql(u8, how, "--abort")) try am.abort(gpa, io, &ours, committer) else try am.quit(io, &ours);
+                if (std.mem.eql(u8, how, "--abort")) try am.abort(gpa, io, &ours, .{ .committer = committer }) else try am.quit(io, &ours);
                 try expect.failure(error.FileNotFound, p.ours.dir.statFile(io, ".git/rebase-apply", .{}));
                 try expect.failure(error.NoAmInProgress, am.quit(io, &ours));
             }
@@ -526,6 +676,68 @@ test "mails in quoted-printable, base64, Latin-1, flowed and multipart text, wit
             }
         }
     }.inFormat);
+}
+
+test "a mail and its patch may be larger than a state file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mails = try makeMailbox(gpa, io, &.{}, threeCommits);
+    defer gpa.free(mails);
+    // What stands after the last mail's diff is in its patch too.
+    const mbox = try gpa.alloc(u8, mails.len + (65 << 20));
+    defer gpa.free(mbox);
+    @memcpy(mbox[0..mails.len], mails);
+    @memset(mbox[mails.len..], 'x');
+    mbox[mbox.len - 1] = '\n';
+    var p = try Pair.init(gpa, io, .files);
+    defer p.deinit();
+    try setupPair(&p, io);
+    try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
+    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer })) == null);
+    try expectSame(gpa, io, &p);
+}
+
+/// What `am` held for a mailbox of `count` commits, applied as a rebase
+/// has it apply them: at its most, and once it was done, the outcome's.
+const Held = struct { peak: usize, kept: usize, mailbox: usize };
+
+fn heldFor(gpa: Allocator, io: Io, count: usize) !Held {
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    const who = "committer Fixture <fixture@example.com> 1700000000 +0000";
+    try stream.print(gpa, "commit refs/heads/main\nmark :1\n{s}\ndata 4\nbase\nM 100644 inline base\ndata 5\nbase\n\n", .{who});
+    try stream.appendSlice(gpa, "reset refs/heads/topic\nfrom :1\n\n");
+    var text: [1024]u8 = @splat('x');
+    text[text.len - 1] = '\n';
+    for (0..count) |i| {
+        try stream.print(gpa, "commit refs/heads/topic\n{s}\ndata 7\nadd {d:0>3}\nM 100644 inline f{d:0>3}\ndata {d}\n{s}\n", .{ who, i, i, text.len, &text });
+    }
+    try stream.appendSlice(gpa, "done\n");
+    gpa.free(try r.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try r.exec(io, &.{ "reset", "-q", "--hard", "main" });
+    const mbox = try r.run(io, &.{ "format-patch", "--stdout", "--no-signature", "main..topic" });
+    defer gpa.free(mbox);
+
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var outcome = try am.start(counting.allocator(), io, &repo, &.{mbox}, .{ .committer = committer, .rebasing = true });
+    defer outcome.deinit();
+    try std.testing.expect(outcome.stopped == null);
+    try expect.equal(count, outcome.commits.len);
+    return .{ .peak = counting.peak_bytes, .kept = counting.live_bytes, .mailbox = mbox.len };
+}
+
+test "a session holds one mail at a time, and twice the commits take no more than twice the memory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const once = try heldFor(gpa, io, 64);
+    const twice = try heldFor(gpa, io, 128);
+    errdefer std.debug.print("{any}\n{any}\n", .{ once, twice });
+    for ([_]Held{ once, twice }) |held| try std.testing.expect(held.kept < held.mailbox / 4);
+    try std.testing.expect(twice.peak <= 2 * once.peak + (64 << 10));
 }
 
 const shakedown = @import("shakedown");

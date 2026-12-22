@@ -20,6 +20,7 @@ const history = @import("history.zig");
 const replay = @import("../commit/replay.zig");
 const rewrite = @import("../commit/history.zig");
 const hash = @import("../hash/hash.zig");
+const program = @import("../process.zig").program;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -124,6 +125,28 @@ test "history reword rewrites a message and moves the branches on and above it, 
 
             try expect.failure(error.NotAncestorOfHead, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = message }, .{ .who = who, .update_refs = .head }));
             try expect.failure(error.EmptyMessage, rewrite.reword(gpa, io, &repo, .{ .commit = "side", .message = "# only a comment\n\n" }, .{ .who = who }));
+        }
+    }.f);
+}
+
+test "history reword of the commit a shallow repository ends at leaves it a root commit, as git's" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, script);
+            defer pair.deinit();
+            try useMessage(&pair, io);
+            const boundary = try pair.git.run(io, &.{ "rev-parse", "main~1" });
+            defer gpa.free(boundary);
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.writeFile(io, ".git/shallow", boundary);
+            try pair.git.exec(io, &.{ "history", "reword", "main~1" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rewrite.reword(gpa, io, &repo, .{ .commit = "main~1", .message = message }, .{ .who = who });
+            defer outcome.deinit();
+            try expectSame(&pair, io);
         }
     }.f);
 }
@@ -283,4 +306,50 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
             try expect.failure(error.MergeCommit, rewrite.drop(gpa, io, &repo, .{ .commit = "main" }, .{ .who = who }));
         }
     }.f);
+}
+
+/// `main`: a filtered file as its filter stores it, `two` changing it,
+/// `three`.
+fn filteredScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try repo.writeFile(io, "a.up", "ONE\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.writeFile(io, "a.up", "TWO\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "two" });
+    try repo.exec(io, &.{ "branch", "side" });
+    try repo.writeFile(io, "c", "c\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "three" });
+}
+
+test "history drop writes the working tree through its required filter, as git 2.56's, and moves no ref where that cannot run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, filteredScript);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.setConfig(io, "filter.up.clean", clean);
+        try r.setConfig(io, "filter.up.smudge", smudge);
+        try r.setConfig(io, "filter.up.required", "true");
+    }
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    try expect.failure(error.UnsupportedAttribute, rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who }));
+    try expectSame(&pair, io);
+
+    var drivers = try repo.loadFilters(io, .{});
+    defer drivers.deinit(io);
+    const programs: program.Programs = .{ .environ = &pair.env };
+    var dropped = try rewrite.drop(gpa, io, &repo, .{ .commit = "main~1" }, .{ .who = who, .filters = &drivers, .programs = programs });
+    defer dropped.deinit();
+    try pair.git.exec(io, &.{ "history", "drop", "main~1" });
+    try expectSame(&pair, io);
+    try same(&pair, io, &.{ "status", "--porcelain=v1", "--untracked-files=all" });
+    try same(&pair, io, &.{ "hash-object", "--no-filters", "a.up" });
 }

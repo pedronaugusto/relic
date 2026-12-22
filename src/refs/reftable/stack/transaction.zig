@@ -143,15 +143,12 @@ fn resolveIn(gpa: Allocator, stacks: *const Stacks, name: []const u8, pending: a
         var owned: ?[]const u8 = null;
         defer if (owned) |o| gpa.free(o);
         var overridden = false;
-        const Maybe = if (@TypeOf(pending) == @TypeOf(null)) ?*const struct { edits: struct { items: []const refs.Edit } } else if (@typeInfo(@TypeOf(pending)) == .optional) @TypeOf(pending) else ?@TypeOf(pending);
+        const Maybe = if (@TypeOf(pending) == @TypeOf(null)) ?*const struct { edits: struct { items: []const refs.Edit }, by_name: std.StringHashMapUnmanaged(usize) } else if (@typeInfo(@TypeOf(pending)) == .optional) @TypeOf(pending) else ?@TypeOf(pending);
         const maybe: Maybe = pending;
-        if (maybe) |tx| {
-            for (tx.edits.items) |edit| {
-                if (edit.rejected or !std.mem.eql(u8, edit.name, current)) continue;
-                overridden = true;
-                value = edit.new;
-            }
-        }
+        if (maybe) |tx| if (tx.by_name.get(current)) |at| if (!tx.edits.items[at].rejected) {
+            overridden = true;
+            value = tx.edits.items[at].new;
+        };
         if (!overridden) {
             value = try readIn(gpa, stacks, current);
             if (value) |v| switch (v) {
@@ -331,9 +328,18 @@ fn put(bytes: []u8, at: *usize, text: []const u8) []const u8 {
 /// Whether a log for `name` exists: any entry at all, the existence marker
 /// included.
 pub fn logExists(gpa: Allocator, io: Io, store: anytype, name: []const u8) refs.ReadError!bool {
-    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_instance.deinit();
-    return (try logRecords(gpa, arena_instance.allocator(), io, store, name)).len != 0;
+    const where = ref_names.parseWorktreeRef(name);
+    if (where.owner == .other) {
+        if (where.bare.len == 0) return false;
+        var stack = (try loadWorktree(gpa, io, store, where.id)) orelse return false;
+        defer stack.deinit();
+        return stack.hasLog(gpa, where.bare);
+    }
+    var owned: ?Stacks = null;
+    var view = try View.acquire(gpa, io, store, &owned);
+    defer view.release(io, &owned);
+    if (where.owner == .main) return view.stacks.main.hasLog(gpa, where.bare);
+    return cache.internal.forName(view.stacks, name).hasLog(gpa, name);
 }
 
 /// git's zone number -- `+0130` read as 130 -- as minutes east of UTC.
@@ -399,7 +405,7 @@ fn lockStack(gpa: Allocator, io: Io, parent: Io.Dir, options: Options) refs.Tran
     const buffer = try gpa.alloc(u8, 4096);
     errdefer gpa.free(buffer);
     const sync = options.fsync.sync(.reference);
-    const lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = sync, .sync_directory = namesDurable(sync), .write_pid = options.pid_file });
+    const lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = sync, .sync_directory = namesDurable(sync), .write_pid = options.pid_file, .follow_links = false });
     return .{ .dir = fs.OwnedDir.init(dir), .lock = lock, .buffer = buffer, .shared = options.shared, .sync = sync };
 }
 
@@ -467,6 +473,10 @@ fn checkNames(tx: anytype, stacks: *const Stacks, to_check: []const usize) refs.
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
+    // The directories found to be no ref, in this worktree's stack and in
+    // the shared one: git's `dirnames` in the same check. Nothing here makes
+    // one a ref, since an edit once refused stays refused.
+    var clear: [2]std.StringHashMapUnmanaged(void) = @splat(.empty);
     next: for (to_check) |i| {
         const name = tx.edits.items[i].name;
         const stack = cache.internal.forName(stacks, name);
@@ -474,6 +484,8 @@ fn checkNames(tx: anytype, stacks: *const Stacks, to_check: []const usize) refs.
         var end: usize = 0;
         while (std.mem.findScalarPos(u8, name, end + 1, '/')) |slash| : (end = slash) {
             const parent = name[0..slash];
+            const seen = &clear[@intFromBool(stack == &stacks.main)];
+            if (seen.contains(parent)) continue;
             if (!deletedHere(tx, parent)) if (try stack.lookup(gpa, parent, .{ .out = arena })) |record| if (record.value != .deletion) {
                 try refs.reject(tx, i, .name_conflict, "'{s}' exists; cannot create '{s}'", .{ parent, name });
                 continue :next;
@@ -482,6 +494,8 @@ fn checkNames(tx: anytype, stacks: *const Stacks, to_check: []const usize) refs.
                 try refs.reject(tx, i, .name_conflict, "cannot process '{s}' and '{s}' at the same time", .{ name, other });
                 continue :next;
             }
+            // Its bytes are the edit's own, which outlive the check.
+            try seen.put(arena, parent, {});
         }
         // Refs where this one's directory would be.
         const below = try arena.print("{s}/", .{name});
@@ -495,10 +509,8 @@ fn checkNames(tx: anytype, stacks: *const Stacks, to_check: []const usize) refs.
 }
 
 fn deletedHere(tx: anytype, name: []const u8) bool {
-    for (tx.edits.items) |edit| {
-        if (edit.via == null and edit.new == null and !edit.rejected and std.mem.eql(u8, edit.name, name)) return true;
-    }
-    return false;
+    const edit = tx.edits.items[tx.by_name.get(name) orelse return false];
+    return edit.via == null and edit.new == null and !edit.rejected;
 }
 
 /// `Transaction.commit` over reftable: one table per stack the edits touch,
@@ -539,10 +551,6 @@ pub fn appendLog(
     log: refs.LogMessage,
 ) refs.TransactionError!void {
     const name = inputs.name;
-    const old = inputs.old;
-    const new = inputs.new;
-    const who = log.who;
-    const message = log.message;
     const parent = if (isLinked(store) and ref_names.isCurrentWorktree(name)) store.gitDir() else store.commonDir();
     var locked = try lockStack(gpa, io, parent, store.reftableOptions());
     defer releaseLocked(gpa, io, &locked);
@@ -551,19 +559,64 @@ pub fn appendLog(
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const update_index = try stack.nextUpdateIndex();
-    const record: reftable.LogRecord = .{ .name = name, .update_index = update_index, .value = .{ .update = .{
-        .old = old,
-        .new = new,
-        .name = try crud.without(arena_instance.allocator(), who.name),
-        .email = try crud.without(arena_instance.allocator(), who.email),
-        .time = std.math.cast(u64, who.when_secs) orelse 0,
-        .tz_offset = zoneFromMinutes(who.offset_minutes),
-        .message = try logMessage(arena_instance.allocator(), try reflog.normalizeMessage(arena_instance.allocator(), message), store.reftableOptions().write.block_size),
-    } } };
+    const record = try recordOf(arena_instance.allocator(), store, name, update_index, .{ .old = inputs.old, .new = inputs.new, .who = log.who, .message = log.message });
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = &.{record} }, store.reftableOptions().write);
     defer gpa.free(bytes);
     try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
     try compactAfter(gpa, io, parent, store);
+}
+
+/// `entry` of `name`'s log as a table records it, its message kept as a
+/// transaction's is; what is not `entry`'s own is `arena`'s.
+fn recordOf(arena: Allocator, store: anytype, name: []const u8, update_index: u64, entry: reflog.Entry) Allocator.Error!reftable.LogRecord {
+    return .{ .name = name, .update_index = update_index, .value = .{ .update = .{
+        .old = entry.old,
+        .new = entry.new,
+        .name = try crud.without(arena, entry.who.name),
+        .email = try crud.without(arena, entry.who.email),
+        .time = std.math.cast(u64, entry.who.when_secs) orelse 0,
+        .tz_offset = zoneFromMinutes(entry.who.offset_minutes),
+        .message = try logMessage(arena, try reflog.normalizeMessage(arena, entry.message), store.reftableOptions().write.block_size),
+    } } };
+}
+
+/// `Store.writeInitialLogs` over reftable: `logs`, sorted, as one table of
+/// each stack they belong to, the entries of a log at one update index
+/// after another. A log with no entry has the marker alone.
+pub fn writeInitialLogs(gpa: Allocator, io: Io, store: anytype, logs: anytype) refs.TransactionError!void {
+    const linked = isLinked(store);
+    for ([_]bool{ false, true }) |own| {
+        if (own and !linked) continue;
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+        const parent = if (own) store.gitDir() else store.commonDir();
+        var locked = try lockStack(gpa, io, parent, store.reftableOptions());
+        defer releaseLocked(gpa, io, &locked);
+        var stack = try Stack.load(gpa, io, locked.dir.borrow().*, store.objectFormat());
+        defer stack.deinit();
+        const first = try stack.nextUpdateIndex();
+        var last = first;
+        var records: std.ArrayList(reftable.LogRecord) = .empty;
+        for (logs) |log| {
+            if (linked and ref_names.isCurrentWorktree(log.name) != own) continue;
+            if (try stack.hasLog(gpa, log.name)) return error.PathAlreadyExists;
+            if (log.entries.len == 0) try records.append(arena, marker(store.objectFormat(), log.name, first));
+            // Newest first, as a table holds them.
+            var i = log.entries.len;
+            while (i > 0) {
+                i -= 1;
+                const update_index = std.math.add(u64, first, i) catch return error.UpdateIndexOutOfRange;
+                last = @max(last, update_index);
+                try records.append(arena, try recordOf(arena, store, log.name, update_index, log.entries[i]));
+            }
+        }
+        if (records.items.len == 0) continue;
+        const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .{ .min = first, .max = last }, .refs = &.{}, .logs = records.items }, store.reftableOptions().write);
+        defer gpa.free(bytes);
+        try install(gpa, io, &locked, &stack, bytes, first, last);
+        try compactAfter(gpa, io, parent, store);
+    }
 }
 
 /// What `copyRef` moves: `old` to `new`, deleting `old` for a rename.
@@ -727,9 +780,7 @@ pub fn createLog(gpa: Allocator, io: Io, store: anytype, name: []const u8) refs.
     defer releaseLocked(gpa, io, &locked);
     var stack = try Stack.load(gpa, io, locked.dir.borrow().*, store.objectFormat());
     defer stack.deinit();
-    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_instance.deinit();
-    if ((try stack.logsFor(gpa, name, .{ .arena = arena_instance.allocator() })).len != 0) return;
+    if (try stack.hasLog(gpa, name)) return;
     const update_index = try stack.nextUpdateIndex();
     const logs = [_]reftable.LogRecord{marker(store.objectFormat(), name, update_index)};
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = &logs }, store.reftableOptions().write);
@@ -824,6 +875,9 @@ fn compactAfter(gpa: Allocator, io: Io, parent: Io.Dir, store: anytype) refs.Tra
 fn install(gpa: Allocator, io: Io, locked: *Pending.Locked, stack: *const Stack, bytes: []const u8, min: u64, max: u64) refs.TransactionError!void {
     var name_buf: [64]u8 = undefined;
     const name = tableName(io, &name_buf, min, max).bytes;
+    // A table no list names goes with the failure; one the list names stays,
+    // whatever fails once the list is in place.
+    errdefer if (!locked.lock.finished) fs.removeLeftover(io, locked.dir.borrow().*, name);
     try writeTable(gpa, io, locked.dir.borrow().*, name, bytes, locked.shared, locked.sync);
     // The lock's own writes, so a write that fails returns the file's
     // error, a cancel among them, not a bare WriteFailed.
@@ -895,8 +949,7 @@ fn addTable(
             continue;
         }
         const message = log orelse continue;
-        const exists = (try stack.logsFor(gpa, edit.name, .{ .arena = arena })).len != 0;
-        if (!reflog.shouldLog(message.policy, edit.name, exists)) continue;
+        if (!(reflog.settled(message.policy, edit.name) orelse try stack.hasLog(gpa, edit.name))) continue;
         const new_oid = if (source.new) |new| switch (new) {
             .direct => |oid| oid,
             // git writes no entry for a symbolic ref whose target does not
@@ -964,7 +1017,7 @@ fn namesDurable(sync: fs.Sync) bool {
 /// reader sees half of it.
 fn writeTable(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, shared: fs.Shared, sync: fs.Sync) refs.TransactionError!void {
     var buffer: [16 * 1024]u8 = undefined;
-    var lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync, .sync_directory = namesDurable(sync) });
+    var lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync, .sync_directory = namesDurable(sync), .follow_links = false });
     defer lock.deinit(io);
     try lock.writeAll(bytes);
     try lock.commit(io);
@@ -1003,7 +1056,7 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     };
     defer dir.close(io);
     var buffer: [4096]u8 = undefined;
-    var list_lock: ?fs.LockFile = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = &buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = options.fsync.sync(.reference), .sync_directory = namesDurable(options.fsync.sync(.reference)), .write_pid = options.pid_file });
+    var list_lock: ?fs.LockFile = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = &buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = options.fsync.sync(.reference), .sync_directory = namesDurable(options.fsync.sync(.reference)), .write_pid = options.pid_file, .follow_links = false });
     defer if (list_lock) |*lock| lock.deinit(io);
     var stack = try Stack.load(gpa, io, dir, kind);
     defer stack.deinit();
@@ -1044,22 +1097,25 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
 
     var new_name: ?[]const u8 = null;
     var name_buf: [64]u8 = undefined;
+    // A merged table no list names goes. Once the list names it, it stays
+    // whatever fails: the list may be in place and its directory's sync not.
+    defer if (new_name) |name| {
+        const in_place = if (list_lock) |*lock| lock.finished else false;
+        if (!in_place) fs.removeLeftover(io, dir, name);
+    };
     if (merged_refs.len != 0 or merged_logs.len != 0) {
         const min = tables[0].updates.min;
         const max = tables[tables.len - 1].updates.max;
         const bytes = try reftable.write(gpa, kind, .{ .updates = .{ .min = min, .max = max }, .refs = merged_refs, .logs = merged_logs }, options.write);
         defer gpa.free(bytes);
         const name = tableName(io, &name_buf, min, max).bytes;
-        try writeTable(gpa, io, dir, name, bytes, options.shared, options.fsync.sync(.reference));
         new_name = name;
+        try writeTable(gpa, io, dir, name, bytes, options.shared, options.fsync.sync(.reference));
     }
-    var installed = false;
-    // A merged table no list names is only left for the next compaction to find.
-    defer if (!installed) if (new_name) |name| fs.removeLeftover(io, dir, name);
 
     // The list again, as it is now: writers may have added tables, and the
     // merged ones are wherever it has them, in the order they were merged.
-    list_lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = &buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = options.fsync.sync(.reference), .sync_directory = namesDurable(options.fsync.sync(.reference)), .write_pid = options.pid_file });
+    list_lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = "tables.list", .buffer = &buffer }, .{ .on_contention = options.lock, .shared = options.shared, .sync = options.fsync.sync(.reference), .sync_directory = namesDurable(options.fsync.sync(.reference)), .write_pid = options.pid_file, .follow_links = false });
     const listed = (try fs.readFileAlloc(gpa, io, dir, "tables.list", 1 << 20)) orelse try gpa.alloc(u8, 0);
     defer gpa.free(listed);
     var current: std.ArrayList([]const u8) = .empty;
@@ -1076,7 +1132,6 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     if (new_name) |name| try w.print("{s}\n", .{name});
     for (current.items[offset + merged.len ..]) |name| try w.print("{s}\n", .{name});
     try list_lock.?.commit(io);
-    installed = true;
 
     // The old tables are out of the list; a reader that read the list
     // before the rename may still be opening one, and goes back to the list
@@ -1132,7 +1187,7 @@ fn clean(gpa: Allocator, io: Io, parent: Io.Dir, kind: Kind, options: Options) r
     const max = stack.maxUpdateIndex();
     var dir = try parent.openDir(io, "reftable", .{ .iterate = true });
     defer dir.close(io);
-    var iterator = dir.iterate();
+    var iterator: fs.Names = .init(dir, false);
     while (try iterator.next(io)) |entry| {
         if (entry.kind != .file) continue;
         const table = (foundTableName(entry.name) orelse continue).bytes;

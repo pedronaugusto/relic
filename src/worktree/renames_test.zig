@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
+const fs = @import("../fs/fs.zig");
 const renames = @import("renames.zig");
 const order = @import("../text.zig").order;
 
@@ -137,6 +138,32 @@ test "status finds the staged renames and copies git status finds, under each st
             return err;
         };
     }
+}
+
+test "a staged rename reads HEAD's trees above it and no other" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a/b/old.txt", "one\ntwo\nthree\n");
+    try git.writeFile(io, "a/kept/file.txt", "kept\n");
+    try git.writeFile(io, "kept/deep/file.txt", "kept too\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try git.exec(io, &.{ "mv", "a/b/old.txt", "a/b/new.txt" });
+    // The trees of the directories nothing is staged in are not there to
+    // read.
+    for ([_][]const u8{ "HEAD:kept/deep", "HEAD:kept", "HEAD:a/kept" }) |name| {
+        const hex = try git.line(io, &.{ "rev-parse", name });
+        defer gpa.free(hex);
+        const path = try gpa.print(".git/objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+        defer gpa.free(path);
+        // git's objects are read-only, which Windows does not remove.
+        try fs.deleteFile(io, git.dir, path);
+    }
+    const got = try ours(gpa, io, &git);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("R  a/b/old.txt -> a/b/new.txt\n", got);
 }
 
 test "status finds the working tree's renames and copies git status finds: deletions paired with intents to add" {

@@ -11,6 +11,10 @@
 //! binary file -- by its `diff` attribute, as git's diff decides, or by its
 //! bytes -- contributes its two object names instead of its lines. A merge
 //! commit has no patch id.
+//!
+//! Reading every file of a far upstream to take its ids would cost more
+//! than the rebase, so `Ids` tells two commits apart by the paths and
+//! modes they change where it can, as git's `patch-ids.c` does.
 
 const Self = @This();
 
@@ -28,6 +32,7 @@ const diff = @import("diff.zig");
 const driver = @import("driver.zig");
 const parallax = @import("parallax");
 const attributes = @import("../patterns.zig").attributes;
+const rev_walk = @import("../walk/walk.zig");
 
 const Oid = hash.Oid;
 
@@ -43,39 +48,101 @@ pub const Error = diff.Error || diff.TextError || object.ParseError || attribute
 };
 
 /// The patch id of `commit` against its parent, or against nothing for a
-/// root commit. `null` for a merge, which has none. `binary` says which
-/// files are drivers: a rebase hands it the repository's attributes, as
-/// git's patch ids read them.
+/// root commit and for one at a shallow repository's boundary. `null` for a
+/// merge, which has none. `drivers` says which files are binary: a rebase
+/// hands it the repository's attributes, as git's patch ids read them.
 pub fn ofCommit(gpa: Allocator, io: Io, db: *odb_mod.Odb, commit_oid: Oid, drivers: driver.Drivers) Self.Error!?Oid {
     const found = try db.read(io, commit_oid);
     defer db.allocator().free(found.bytes);
     if (found.type != .commit) return error.NotACommit;
     var commit = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
     defer commit.deinit();
-    if (commit.parents.len > 1) return null;
+    const parents = rev_walk.parentsOf(db, commit_oid, commit.parents);
+    if (parents.len > 1) return null;
     var parent_tree: ?Oid = null;
-    if (commit.parents.len == 1) {
-        const parent = try db.read(io, commit.parents[0]);
+    if (parents.len == 1) {
+        const parent = try db.read(io, parents[0]);
         defer db.allocator().free(parent.bytes);
         if (parent.type != .commit) return error.NotACommit;
         var parsed = try object.Commit.parse(gpa, db.objectFormat(), parent.bytes);
         defer parsed.deinit();
         parent_tree = parsed.tree;
     }
-    const id = try ofTrees(gpa, io, db, .{ .old = parent_tree, .new = commit.tree }, drivers);
-    return id;
+    return try ofTrees(gpa, io, db, .{ .old = parent_tree, .new = commit.tree }, drivers);
 }
 
 /// The patch id of the change from `old` to `new`, either of which may be
 /// the empty tree.
 pub fn ofTrees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs, drivers: driver.Drivers) Self.Error!Oid {
+    return summed(gpa, io, db, inputs, drivers);
+}
+
+/// git's header-only patch id of the change from `old` to `new`: the paths
+/// and the modes it changes, no file read. Two changes with one patch id
+/// have one of these.
+pub fn headerOfTrees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs) Self.Error!Oid {
+    return summed(gpa, io, db, inputs, null);
+}
+
+/// git's `struct patch_ids`: the changes some commits make, to ask of
+/// another whether it is one of them. What is added is kept by its
+/// header-only id, and has its files read only when a change with the same
+/// one is asked about, and once.
+pub const Ids = struct {
+    arena: Allocator,
+    /// What says which files are a driver's, for every change read.
+    drivers: driver.Drivers,
+    slots: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, Slot) = .empty,
+
+    /// The changes with one header-only id.
+    const Slot = struct {
+        /// Those whose files are not read yet, and the ids of the others.
+        pending: std.ArrayList(diff.TreeInputs) = .empty,
+        whole: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, void) = .empty,
+    };
+
+    /// No changes yet; everything kept is `arena`'s, and `drivers` outlives
+    /// it.
+    pub fn init(arena: Allocator, drivers: driver.Drivers) Ids {
+        return .{ .arena = arena, .drivers = drivers };
+    }
+
+    /// Add the change from `change.old` to `change.new`.
+    pub fn add(ids: *Ids, gpa: Allocator, io: Io, db: *odb_mod.Odb, change: diff.TreeInputs) Self.Error!void {
+        const header = try headerOfTrees(gpa, io, db, change);
+        const slot = try ids.slots.getOrPut(ids.arena, header.bytes);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        try slot.value_ptr.pending.append(ids.arena, change);
+    }
+
+    /// Whether a change added has the patch id of `change`.
+    pub fn has(ids: *Ids, gpa: Allocator, io: Io, db: *odb_mod.Odb, change: diff.TreeInputs) Self.Error!bool {
+        if (ids.slots.count() == 0) return false;
+        const header = try headerOfTrees(gpa, io, db, change);
+        const slot = ids.slots.getPtr(header.bytes) orelse return false;
+        const id = try ofTrees(gpa, io, db, change, ids.drivers);
+        if (slot.whole.contains(id.bytes)) return true;
+        while (slot.pending.items.len != 0) {
+            const known = try ofTrees(gpa, io, db, slot.pending.items[slot.pending.items.len - 1], ids.drivers);
+            try slot.whole.put(ids.arena, known.bytes, {});
+            _ = slot.pending.pop();
+            if (known.eql(id)) return true;
+        }
+        return false;
+    }
+};
+
+/// The hashes of the files changed, summed: their headers alone without
+/// `drivers`.
+fn summed(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs, drivers: ?driver.Drivers) Error!Oid {
     var changes = try diff.tree(gpa, io, db, inputs, .{});
     defer changes.deinit();
     var result: [hash.max_raw_len]u8 = @splat(0);
     const raw_len = db.objectFormat().rawLen();
     for (changes.items) |change| {
         var h: hash.Hasher = .init(db.objectFormat());
-        try hashChange(gpa, io, db, &h, change, drivers);
+        hashHeader(&h, change);
+        if (drivers) |d| try hashContent(gpa, io, db, &h, change, d);
         const part = h.final();
         // Summed byte by byte with a carry, from the first byte up.
         var carry: u16 = 0;
@@ -112,26 +179,26 @@ fn addMode(h: *hash.Hasher, mode: object.Mode) void {
         aegis.assert.never("a mode is a u32, at most 11 octal digits in a 16-byte buffer"));
 }
 
-/// Read a side of a change: a blob's bytes, a symlink's target, or what git
-/// prints for a submodule.
 /// A side as its driver is found by.
 fn side(entry: ?diff.Entry) ?driver.Drivers.File {
     const e = entry orelse return null;
     return .{ .path = e.path, .mode = e.mode };
 }
 
-fn sideBytes(gpa: Allocator, io: Io, db: *odb_mod.Odb, entry: ?diff.Entry) Error![]u8 {
+/// Read a side of a change: a blob's bytes, a symlink's target, or what git
+/// prints for a submodule. The bytes are `db`'s allocator's to free.
+fn sideBytes(io: Io, db: *odb_mod.Odb, entry: ?diff.Entry) Error![]u8 {
+    const gpa = db.allocator();
     const e = entry orelse return gpa.alloc(u8, 0);
     if (e.mode == .gitlink) {
         var hex: [hash.max_hex_len]u8 = undefined;
         return gpa.print("Subproject commit {s}\n", .{e.oid.hex(&hex)});
     }
-    const found = try db.read(io, e.oid);
-    defer db.allocator().free(found.bytes);
-    return gpa.dupe(u8, found.bytes);
+    return (try db.read(io, e.oid)).bytes;
 }
 
-fn hashChange(gpa: Allocator, io: Io, db: *odb_mod.Odb, h: *hash.Hasher, change: diff.Change, drivers: driver.Drivers) Error!void {
+/// The part of a file's diff that names it and its modes.
+fn hashHeader(h: *hash.Hasher, change: diff.Change) void {
     const path = change.path();
     h.update("diff--git");
     h.update("a/");
@@ -152,11 +219,18 @@ fn hashChange(gpa: Allocator, io: Io, db: *odb_mod.Odb, h: *hash.Hasher, change:
         h.update("newmode");
         addMode(h, new.?.mode);
     }
+}
 
-    const old_bytes = try sideBytes(gpa, io, db, old);
-    defer gpa.free(old_bytes);
-    const new_bytes = try sideBytes(gpa, io, db, new);
-    defer gpa.free(new_bytes);
+/// The part that says what changed in it: its lines, or the two object
+/// names of a binary file.
+fn hashContent(gpa: Allocator, io: Io, db: *odb_mod.Odb, h: *hash.Hasher, change: diff.Change, drivers: driver.Drivers) Error!void {
+    const path = change.path();
+    const old = change.old;
+    const new = change.new;
+    const old_bytes = try sideBytes(io, db, old);
+    defer db.allocator().free(old_bytes);
+    const new_bytes = try sideBytes(io, db, new);
+    defer db.allocator().free(new_bytes);
     var lookup: std.heap.ArenaAllocator = .init(gpa);
     defer lookup.deinit();
     const old_binary = try drivers.isBinary(lookup.allocator(), io, side(old), old_bytes);

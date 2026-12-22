@@ -414,3 +414,49 @@ test "a walk, a merge-base paint, a reachability walk and an object walk cancele
     const fixture: CancelFixture = .{ .repo = &repo, .root = oids[0], .main = oids[length], .side = oids[2 * length], .late = oids[2 * length + 1], .length = length };
     try cancel.eachBackend(&fixture, CancelFixture.run);
 }
+
+test "a walk in date order loads the commits it is asked for, and in the end those git rev-list lists" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const length = 300;
+    var repo = try twoLines(gpa, io, length);
+    defer repo.deinit();
+    const oids = try marks(gpa, io, &repo);
+    defer gpa.free(oids);
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+
+    var walk: rev_walk.Walk = .init(gpa, &db);
+    defer walk.deinit();
+    try walk.push(oids[length]);
+    for (1..11) |asked| {
+        try testing.expect((try walk.next(io)) != null);
+        // Those handed out, and the parent whose date is next.
+        try expect.equal(asked + 1, walk.nodes.count());
+    }
+    // Again from the first, and on to the last.
+    walk.reset();
+    var tip_hex: [hash.max_hex_len]u8 = undefined;
+    const theirs = try repo.run(io, &.{ "rev-list", oids[length].hex(&tip_hex) });
+    defer gpa.free(theirs);
+    var walked: std.ArrayList(u8) = .empty;
+    defer walked.deinit(gpa);
+    while (try walk.next(io)) |commit| {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        try walked.print(gpa, "{s}\n", .{commit.oid.hex(&hex)});
+    }
+    try testing.expectEqualStrings(theirs, walked.items);
+    try expect.equal(@as(usize, length + 1), try walk.count(io));
+
+    // The bound is on what is loaded, and a walk that met it stays there.
+    var bounded: rev_walk.Walk = .init(gpa, &db);
+    defer bounded.deinit();
+    bounded.max_commits = 5;
+    try bounded.push(oids[length]);
+    for (0..4) |i| try testing.expect((try bounded.next(io)).?.oid.eql(oids[length - i]));
+    for (0..2) |_| try expect.failure(error.WalkTooLong, bounded.next(io));
+    bounded.max_commits = 1 << 22;
+    try testing.expect((try bounded.next(io)).?.oid.eql(oids[length - 4]));
+}

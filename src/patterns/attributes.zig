@@ -28,6 +28,7 @@ const sets = @import("set.zig");
 const sweep = @import("sweep");
 const Kind = sweep.Kind;
 const encoding = @import("../text.zig").encoding;
+const decimal = @import("../text.zig").decimal;
 const fs = @import("../fs/fs.zig");
 const sorting = @import("../sorting.zig");
 
@@ -93,6 +94,12 @@ pub const Level = struct {
     /// Loaded by `enter` rather than by the caller, so `leave` takes it
     /// away again.
     entered: bool = false,
+    /// How many levels the attributes were given before this one, those
+    /// gone since among them.
+    number: usize,
+    /// Private: the level's rules, macros and names, and the text where the
+    /// attributes read it themselves. Goes with the level.
+    storage: std.heap.ArenaAllocator.State,
 };
 
 /// The precedence `info/attributes` is given, above every `.gitattributes`.
@@ -107,8 +114,9 @@ pub const global_precedence: u32 = 0;
 
 /// The attributes that apply to one path.
 pub const Attributes = struct {
-    /// Every assignment that applied, most significant first. Borrowed from
-    /// the `Attrs` that produced it.
+    /// Every assignment that applied, most significant first. All of it is
+    /// the allocator's the lookup was given, and outlives the levels it came
+    /// from.
     items: []const Assignment,
 
     /// The state of `name`, or `null` when nothing set it.
@@ -140,6 +148,15 @@ pub const Attributes = struct {
             else => null,
         };
     }
+
+    /// How many characters a conflict marker of the file has: the number
+    /// the value of `conflict-marker-size` starts with, as git's `atoi`
+    /// reads it, or seven.
+    pub fn conflictMarkerSize(a: Attributes) u32 {
+        const text = a.value("conflict-marker-size") orelse return 7;
+        const size = std.math.cast(i32, decimal.strtol(text, 10, 32).value) orelse return 7;
+        return if (size > 0) @intCast(size) else 7;
+    }
 };
 
 /// The loaded attributes for a working tree. Each level holds the cache its
@@ -151,6 +168,10 @@ pub const Attrs = struct {
     arena: *std.heap.ArenaAllocator,
     levels: std.ArrayList(Level),
     macros: std.ArrayList(Macro),
+    /// Where in `macros` the definition of each name that holds is.
+    macros_by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    /// How many levels were ever added.
+    added: usize = 0,
     case_fold: bool,
     /// The directory `enter` last loaded the levels down to, and whether it
     /// has loaded any.
@@ -170,6 +191,9 @@ pub const Attrs = struct {
         /// the higher file's holds, and within a file the later line's, as
         /// git's `determine_macros` picks.
         precedence: u32 = global_precedence,
+        /// The `number` of the level it was defined in, which it goes with;
+        /// `null` for git's own.
+        level: ?usize = null,
     };
 
     /// Empty attributes, plus git's one built-in macro.
@@ -194,30 +218,70 @@ pub const Attrs = struct {
         };
         const a = arena.allocator();
         try attrs.macros.append(a, .{ .name = "binary", .assignments = &builtin_binary });
+        try attrs.macros_by_name.put(gpa, "binary", 0);
         return attrs;
     }
 
     /// Release everything.
     pub fn deinit(attrs: *Attrs) void {
-        for (attrs.levels.items) |level| levelMatcher(level).deinit();
+        for (attrs.levels.items) |level| attrs.release(level);
+        attrs.macros_by_name.deinit(attrs.gpa);
         attrs.arena.deinit();
         attrs.gpa.destroy(attrs.arena);
         attrs.entered_dir.deinit(attrs.gpa);
         attrs.* = undefined;
     }
 
-    /// Position before an operation adds transient tree attributes.
+    /// Position before an operation adds transient tree attributes: how many
+    /// levels were ever added by then, and how many macros there were.
     pub const Checkpoint = struct { levels: usize, macros: usize };
     pub fn checkpoint(attrs: *const Attrs) Checkpoint {
-        return .{ .levels = attrs.levels.items.len, .macros = attrs.macros.items.len };
+        return .{ .levels = attrs.added, .macros = attrs.macros.items.len };
     }
-    /// Release matchers added since the checkpoint before dropping levels.
+    /// Drop every level added since the checkpoint, whatever became of those
+    /// from before it.
     pub fn restore(attrs: *Attrs, before: Checkpoint) void {
-        aegis.assert.invariant(before.levels <= attrs.levels.items.len, "a checkpoint is restored before the levels it saw are dropped");
-        aegis.assert.invariant(before.macros <= attrs.macros.items.len, "a checkpoint is restored before the macros it saw are dropped");
-        for (attrs.levels.items[before.levels..]) |level| levelMatcher(level).deinit();
-        attrs.levels.shrinkRetainingCapacity(before.levels);
-        attrs.macros.shrinkRetainingCapacity(before.macros);
+        var i: usize = 0;
+        while (i < attrs.levels.items.len) {
+            if (attrs.levels.items[i].number >= before.levels) attrs.drop(i) else i += 1;
+        }
+    }
+
+    /// Take the level at `at` out, with its macros and all it holds.
+    fn drop(attrs: *Attrs, at: usize) void {
+        const level = attrs.levels.orderedRemove(at);
+        // What `enter` loaded is no longer all there, so the next `enter`
+        // starts again.
+        if (level.entered) {
+            attrs.entered_any = false;
+            attrs.entered_dir.clearRetainingCapacity();
+        }
+        var kept: usize = 0;
+        for (attrs.macros.items) |macro| {
+            if (macro.level == level.number) continue;
+            attrs.macros.items[kept] = macro;
+            kept += 1;
+        }
+        if (kept != attrs.macros.items.len) {
+            attrs.macros.shrinkRetainingCapacity(kept);
+            attrs.macros_by_name.clearRetainingCapacity();
+            for (0..kept) |i| attrs.nameMacro(i);
+        }
+        attrs.release(level);
+    }
+
+    fn release(attrs: *const Attrs, level: Level) void {
+        levelMatcher(level).deinit();
+        level.storage.promote(attrs.gpa).deinit();
+    }
+
+    /// Let the macro at `at` hold for its name, over one defined before it
+    /// in a file no higher. `macros_by_name` has room for it.
+    fn nameMacro(attrs: *Attrs, at: usize) void {
+        const macro = attrs.macros.items[at];
+        const held = attrs.macros_by_name.getOrPutAssumeCapacity(macro.name);
+        if (held.found_existing and macro.precedence < attrs.macros.items[held.value_ptr.*].precedence) return;
+        held.value_ptr.* = at;
     }
 
     /// Load the `.gitattributes` of every directory from the root of the
@@ -286,8 +350,7 @@ pub const Attrs = struct {
             if (level.precedence == depth + 1 and std.mem.eql(u8, level.base, base)) return;
         }
         const before = attrs.levels.items.len;
-        // The base must outlive the level, and `base` is the caller's.
-        try attrs.addDirectory(io, wt, try attrs.arena.allocator().dupe(u8, base), depth);
+        try attrs.addDirectory(io, wt, base, depth);
         if (attrs.levels.items.len > before) attrs.levels.items[before].entered = true;
     }
 
@@ -295,11 +358,7 @@ pub const Attrs = struct {
         var i: usize = 0;
         while (i < attrs.levels.items.len) {
             const level = attrs.levels.items[i];
-            if (level.entered and level.precedence >= precedence) {
-                levelMatcher(attrs.levels.orderedRemove(i)).deinit();
-                continue;
-            }
-            i += 1;
+            if (level.entered and level.precedence >= precedence) attrs.drop(i) else i += 1;
         }
     }
 
@@ -360,17 +419,16 @@ pub const Attrs = struct {
             }) orelse return;
             if (found.kind != .file) return;
         }
-        const a = attrs.arena.allocator();
-        const bytes = (fs.readFileAlloc(a, io, dir, path, max_file_size) catch |err| switch (err) {
-            error.StreamTooLong => return,
+        var storage: std.heap.ArenaAllocator = .init(attrs.gpa);
+        errdefer storage.deinit();
+        const read = fs.readFileAlloc(storage.allocator(), io, dir, path, max_file_size) catch |err| switch (err) {
+            error.StreamTooLong => null,
             else => |e| return e,
-        }) orelse return;
-        // The rules name their source for as long as they live.
-        try attrs.addText(bytes, .{ .base = base, .source = try a.dupe(u8, source), .precedence = precedence });
+        };
+        const bytes = read orelse return storage.deinit();
+        try attrs.addLevel(&storage, bytes, .{ .base = base, .source = source, .precedence = precedence });
     }
 
-    /// Add a level from text already in memory, which must outlive the
-    /// attributes.
     /// How git reads an attributes text: a file line by line (a UTF-8 BOM
     /// before the first line passed over, each line ending at a NUL in it),
     /// or a blob from the index or a tree as one C string (ending at its
@@ -386,13 +444,27 @@ pub const Attrs = struct {
         form: Form = .file,
     };
 
+    /// Add a level from text already in memory, which must outlive the
+    /// level.
     pub fn addText(attrs: *Attrs, text: []const u8, options: TextOptions) Self.Error!void {
-        const base = options.base;
-        const source = options.source;
+        var storage: std.heap.ArenaAllocator = .init(attrs.gpa);
+        errdefer storage.deinit();
+        try attrs.addLevel(&storage, text, options);
+    }
+
+    /// Add the level `text` makes, which holds what is in `storage` from
+    /// then on; a text that says nothing makes none, and `storage` goes. On
+    /// an error nothing is added and `storage` is still the caller's.
+    fn addLevel(attrs: *Attrs, storage: *std.heap.ArenaAllocator, text: []const u8, options: TextOptions) Self.Error!void {
         const precedence = options.precedence;
         const form = options.form;
-        const a = attrs.arena.allocator();
+        const a = storage.allocator();
+        // The rules name both for as long as they live.
+        const base = try a.dupe(u8, options.base);
+        const source = try a.dupe(u8, options.source);
+        const number = attrs.added;
         var rules: std.ArrayList(Rule) = .empty;
+        var macros: std.ArrayList(Macro) = .empty;
         var builder: sets.Builder = try .init(attrs.gpa);
         defer builder.deinit();
         var line_number: u32 = 0;
@@ -411,7 +483,7 @@ pub const Attrs = struct {
             const line = (try parseLine(a, raw_line, base.len == 0)) orelse continue;
             switch (line) {
                 .macro => |macro| {
-                    try attrs.macros.append(a, .{ .name = macro.name, .assignments = macro.assignments, .precedence = precedence });
+                    try macros.append(a, .{ .name = macro.name, .assignments = macro.assignments, .precedence = precedence, .level = number });
                     continue;
                 },
                 .rule => {},
@@ -430,15 +502,26 @@ pub const Attrs = struct {
                 .line = line_number,
             });
         }
-        if (rules.items.len == 0) return;
+        if (rules.items.len == 0 and macros.items.len == 0) return storage.deinit();
+        const lists = attrs.arena.allocator();
+        try attrs.levels.ensureUnusedCapacity(lists, 1);
+        try attrs.macros.ensureUnusedCapacity(lists, macros.items.len);
+        const names = std.math.cast(u32, attrs.macros.items.len + macros.items.len) orelse return error.OutOfMemory;
+        try attrs.macros_by_name.ensureTotalCapacity(attrs.gpa, names);
         const compiled = try sets.Matcher.build(&builder);
-        errdefer compiled.deinit();
-        try attrs.levels.append(a, .{
+        for (macros.items) |macro| {
+            attrs.macros.appendAssumeCapacity(macro);
+            attrs.nameMacro(attrs.macros.items.len - 1);
+        }
+        attrs.levels.appendAssumeCapacity(.{
             .base = base,
             .rules = rules.items,
             .compiled = compiled,
             .precedence = precedence,
+            .number = number,
+            .storage = storage.state,
         });
+        attrs.added += 1;
     }
 
     /// Drop every level whose precedence is at or above `precedence` and
@@ -448,27 +531,73 @@ pub const Attrs = struct {
         var i: usize = 0;
         while (i < attrs.levels.items.len) {
             const level = attrs.levels.items[i];
-            if (level.precedence >= precedence and level.precedence != info_precedence) {
-                // What `enter` loaded is no longer all there, so the next
-                // `enter` starts again.
-                if (level.entered) {
-                    attrs.entered_any = false;
-                    attrs.entered_dir.clearRetainingCapacity();
-                }
-                levelMatcher(attrs.levels.orderedRemove(i)).deinit();
-                continue;
-            }
-            i += 1;
+            if (level.precedence >= precedence and level.precedence != info_precedence) attrs.drop(i) else i += 1;
         }
     }
 
     /// The attributes that apply to `path`.
     ///
     /// The result borrows the allocator passed in, which is usually an arena
-    /// the caller resets per path.
+    /// the caller resets per path, and nothing of the levels, which may go
+    /// before it.
     pub fn lookup(attrs: *const Attrs, a: Allocator, path: []const u8, kind: Kind) Allocator.Error!Attributes {
-        var out: std.ArrayList(Assignment) = .empty;
-        errdefer out.deinit(a);
+        var decided = try attrs.decide(a, path, kind);
+        defer decided.names.deinit(a);
+        errdefer decided.items.deinit(a);
+        var size: usize = 0;
+        for (decided.items.items) |assignment| {
+            size += assignment.name.len;
+            if (assignment.state == .value) size += assignment.state.value.len;
+        }
+        var held: std.ArrayList(u8) = try .initCapacity(a, size);
+        for (decided.items.items) |*assignment| {
+            const name_at = held.items.len;
+            held.appendSliceAssumeCapacity(assignment.name);
+            assignment.name = held.items[name_at..];
+            if (assignment.state != .value) continue;
+            const value_at = held.items.len;
+            held.appendSliceAssumeCapacity(assignment.state.value);
+            assignment.state = .{ .value = held.items[value_at..] };
+        }
+        return .{ .items = decided.items.items };
+    }
+
+    /// What a lookup has decided so far, most significant first; each
+    /// attribute is decided once.
+    const Decided = struct {
+        items: std.ArrayList(Assignment) = .empty,
+        /// The names in `items`, once there are more than `few`.
+        names: std.StringHashMapUnmanaged(void) = .empty,
+        /// How many names were compared one by one.
+        compared: usize = 0,
+
+        /// Up to this many are looked through one by one, which costs less
+        /// than a table of them.
+        const few = 16;
+
+        /// Add `assignment` where nothing decided its attribute already, and
+        /// return whether it was added.
+        fn add(d: *Decided, a: Allocator, assignment: Assignment) Allocator.Error!bool {
+            if (d.items.items.len < few) {
+                for (d.items.items) |existing| {
+                    d.compared += 1;
+                    if (std.mem.eql(u8, existing.name, assignment.name)) return false;
+                }
+            } else {
+                if (d.names.count() == 0) for (d.items.items) |existing| try d.names.put(a, existing.name, {});
+                if ((try d.names.getOrPut(a, assignment.name)).found_existing) return false;
+            }
+            try d.items.append(a, assignment);
+            return true;
+        }
+    };
+
+    fn decide(attrs: *const Attrs, a: Allocator, path: []const u8, kind: Kind) Allocator.Error!Decided {
+        var out: Decided = .{};
+        errdefer {
+            out.items.deinit(a);
+            out.names.deinit(a);
+        }
 
         // Highest precedence first, and within a file the last line first:
         // the first assignment found for an attribute is the one that holds,
@@ -483,6 +612,7 @@ pub const Attrs = struct {
         try sorting.stable(*const Level, a, order, {}, higherPrecedenceFirst);
 
         for (order) |level| {
+            if (level.rules.len == 0) continue;
             const relative = relativeTo(level.base, path) orelse continue;
             var hit_buffer: [16]sweep.Set.Index = undefined;
             var hit_scratch: std.heap.BufferFirstAllocator = .init(std.mem.asBytes(&hit_buffer), a);
@@ -496,7 +626,7 @@ pub const Attrs = struct {
                 try attrs.fill(a, &out, level.rules[hits.items[i].raw()].assignments);
             }
         }
-        return .{ .items = out.items };
+        return out;
     }
 
     /// git's `fill_one` and `macroexpand_one`: a line's assignments last
@@ -506,7 +636,7 @@ pub const Attrs = struct {
     /// macro is expanded at most once per lookup however its definitions
     /// name each other; the expansion keeps its own stack, so a chain of
     /// macros as long as a file can hold runs no recursion off the stack.
-    fn fill(attrs: *const Attrs, a: Allocator, out: *std.ArrayList(Assignment), assignments: []const Assignment) Allocator.Error!void {
+    fn fill(attrs: *const Attrs, a: Allocator, out: *Decided, assignments: []const Assignment) Allocator.Error!void {
         var pending: std.ArrayList([]const Assignment) = .empty;
         defer pending.deinit(a);
         var current = assignments;
@@ -517,30 +647,13 @@ pub const Attrs = struct {
             }
             const assignment = current[current.len - 1];
             current = current[0 .. current.len - 1];
-            if (decided(out.items, assignment.name)) continue;
-            try out.append(a, assignment);
+            if (!try out.add(a, assignment)) continue;
             if (assignment.state != .set) continue;
-            if (attrs.macroNamed(assignment.name)) |macro| {
+            if (attrs.macros_by_name.get(assignment.name)) |at| {
                 if (current.len != 0) try pending.append(a, current);
-                current = macro.assignments;
+                current = attrs.macros.items[at].assignments;
             }
         }
-    }
-
-    fn decided(out: []const Assignment, name: []const u8) bool {
-        for (out) |existing| {
-            if (std.mem.eql(u8, existing.name, name)) return true;
-        }
-        return false;
-    }
-
-    fn macroNamed(attrs: *const Attrs, name: []const u8) ?Macro {
-        var best: ?Macro = null;
-        for (attrs.macros.items) |macro| {
-            if (!std.mem.eql(u8, macro.name, name)) continue;
-            if (best == null or macro.precedence >= best.?.precedence) best = macro;
-        }
-        return best;
     }
 
     fn higherPrecedenceFirst(_: void, a: *const Level, b: *const Level) bool {
@@ -823,8 +936,11 @@ pub const Conversion = struct {
     bytes: []const u8,
     /// Whether `bytes` was allocated and must be freed by the caller.
     owned: bool,
-    /// Whether the conversion would not survive a round trip — a file with
-    /// both CRLF and lone LF line endings, which `core.safecrlf` reports.
+    /// Whether a checkout of what is stored would not give the bytes back:
+    /// CRLF endings of which it would write none, or lone LF ones of which
+    /// it would leave none, which is what `core.safecrlf` reports. Bytes
+    /// stored as they are may be so too: an LF file that a checkout writes
+    /// with CRLF.
     irreversible: bool = false,
 
     /// Release the bytes if they were allocated.
@@ -966,28 +1082,51 @@ pub fn toGit(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreSetting
 pub fn toGitStored(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreSettings, stored: Stored) Allocator.Error!Conversion {
     const action = crlfAction(a, core);
     if (action == .binary) return .{ .bytes = bytes, .owned = false };
-    if (action.isAuto() and isBinaryForCheckIn(bytes)) return .{ .bytes = bytes, .owned = false };
-    if (action.isAuto() and stored.has_crlf) return .{ .bytes = bytes, .owned = false };
-    if (std.mem.findScalar(u8, bytes, '\r') == null) return .{ .bytes = bytes, .owned = false };
+    if (!action.isAuto() and std.mem.findScalar(u8, bytes, '\r') == null) {
+        const irreversible = action.writesCrlf(core) and std.mem.findScalar(u8, bytes, '\n') != null;
+        return .{ .bytes = bytes, .owned = false, .irreversible = irreversible };
+    }
+    const stat = gatherStats(bytes);
+    if (action.isAuto() and statsAreBinary(stat)) return .{ .bytes = bytes, .owned = false };
+    const converts = stat.crlf != 0 and !(action.isAuto() and stored.has_crlf);
+    const irreversible = !survivesRoundTrip(stat, converts, action, core);
+    if (!converts) return .{ .bytes = bytes, .owned = false, .irreversible = irreversible };
 
     var out = try std.ArrayList(u8).initCapacity(gpa, bytes.len);
     errdefer out.deinit(gpa);
-    var had_lone_lf = false;
-    var i: usize = 0;
-    while (i < bytes.len) : (i += 1) {
-        const c = bytes[i];
+    for (bytes, 0..) |c, i| {
         if (c == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') continue;
-        if (c == '\n' and (i == 0 or bytes[i - 1] != '\r')) had_lone_lf = true;
         out.appendAssumeCapacity(c);
     }
-    const converted = try out.toOwnedSlice(gpa);
-    return .{
-        .bytes = converted,
-        .owned = true,
-        // A file mixing CRLF and bare LF endings does not come back as it
-        // went in, which is exactly what `core.safecrlf` exists to report.
-        .irreversible = had_lone_lf,
-    };
+    return .{ .bytes = try out.toOwnedSlice(gpa), .owned = true, .irreversible = irreversible };
+}
+
+/// git's `check_global_conv_flags_eol`: whether the endings `stat` counted
+/// come through being stored, their CRLFs `converts`ed or not, and checked
+/// out again. A kind of ending that is in the file and would not be in what
+/// comes back does not.
+fn survivesRoundTrip(stat: TextStat, converts: bool, action: CrlfAction, core: CoreSettings) bool {
+    var back = stat;
+    if (converts) {
+        back.lonelf += back.crlf;
+        back.crlf = 0;
+    }
+    if (writesEveryLf(back, action, core)) {
+        back.crlf += back.lonelf;
+        back.lonelf = 0;
+    }
+    if (stat.crlf != 0 and back.crlf == 0) return false;
+    return stat.lonelf == 0 or back.lonelf != 0;
+}
+
+/// git's `will_convert_lf_to_crlf`: whether a checkout of a blob with these
+/// endings writes its lone LFs as CRLF. Where the content decides, one that
+/// already has a carriage return in it is left as it is, CRLF or not: the
+/// content deciding means not guessing twice.
+fn writesEveryLf(stat: TextStat, action: CrlfAction, core: CoreSettings) bool {
+    if (!action.writesCrlf(core) or stat.lonelf == 0) return false;
+    if (!action.isAuto()) return true;
+    return stat.lonecr == 0 and stat.crlf == 0 and !statsAreBinary(stat);
 }
 
 /// Convert for the working tree: LF becomes CRLF where the attributes and
@@ -995,12 +1134,7 @@ pub fn toGitStored(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreS
 pub fn toWorktree(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreSettings) Allocator.Error!Conversion {
     const action = crlfAction(a, core);
     if (!action.writesCrlf(core)) return .{ .bytes = bytes, .owned = false };
-    if (action.isAuto()) {
-        // A file that already has a carriage return in it is left as it
-        // is, CRLF or not: the content deciding means not guessing twice.
-        const stat = gatherStats(bytes);
-        if (stat.lonecr != 0 or stat.crlf != 0 or statsAreBinary(stat)) return .{ .bytes = bytes, .owned = false };
-    }
+    if (action.isAuto() and !writesEveryLf(gatherStats(bytes), action, core)) return .{ .bytes = bytes, .owned = false };
     if (std.mem.findScalar(u8, bytes, '\n') == null) return .{ .bytes = bytes, .owned = false };
 
     var out = try std.ArrayList(u8).initCapacity(gpa, bytes.len + bytes.len / 16 + 8);
@@ -1014,6 +1148,21 @@ pub fn toWorktree(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreSe
         try out.append(gpa, c);
     }
     return .{ .bytes = try out.toOwnedSlice(gpa), .owned = true };
+}
+
+test "a conflict marker is as long as the number its attribute starts with, or seven" {
+    for ([_]struct { State, u32 }{
+        .{ .{ .value = "10" }, 10 },
+        .{ .{ .value = "12px" }, 12 },
+        .{ .{ .value = "0" }, 7 },
+        .{ .{ .value = "-3" }, 7 },
+        .{ .{ .value = "wide" }, 7 },
+        .{ .set, 7 },
+    }) |case| {
+        const applied: Attributes = .{ .items = &.{.{ .name = "conflict-marker-size", .state = case[0] }} };
+        try expect.equal(case[1], applied.conflictMarkerSize());
+    }
+    try expect.equal(@as(u32, 7), (Attributes{ .items = &.{} }).conflictMarkerSize());
 }
 
 test "text=auto normalises a text file and leaves a binary one" {
@@ -1037,6 +1186,39 @@ test "text=auto normalises a text file and leaves a binary one" {
     defer binary.deinit(gpa);
     try std.testing.expectEqualStrings("one\rtwo\r\n", binary.bytes);
     try std.testing.expect(!binary.owned);
+}
+
+test "a conversion is irreversible where git's core.safecrlf says so" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try testgit.requireGit(gpa, io);
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const names = [_][]const u8{ "every-lf", "every-crlf", "mixed", "lone-cr", "one-line", "empty" };
+    const contents = [names.len][]const u8{ "a\nb\n", "a\r\nb\r\n", "a\r\nb\n", "a\rb\r\n", "a", "" };
+    for (names, contents) |name, bytes| try repo.writeFile(io, name, bytes);
+    for ([_][]const u8{ "", "* text\n", "* text=auto\n", "* text eol=lf\n", "* text eol=crlf\n", "* -text\n" }) |rules| {
+        try repo.writeFile(io, ".gitattributes", rules);
+        var attrs: Attrs = try .init(gpa, .{});
+        defer attrs.deinit();
+        try attrs.addText(rules, .{ .base = "", .source = ".gitattributes", .precedence = 1 });
+        inline for (.{ "false", "true", "input" }) |autocrlf| {
+            // It writes each blob, as an add does, and warns of the file.
+            var said = try repo.capture(io, &([_][]const u8{ "-c", "core.autocrlf=" ++ autocrlf, "-c", "core.safecrlf=warn", "hash-object", "-w", "--" } ++ names));
+            defer said.deinit(gpa);
+            try expect.equal(@as(u8, 0), said.code);
+            for (names, contents) |name, bytes| {
+                errdefer std.debug.print("{s} under \"{s}\", core.autocrlf={s}\n", .{ name, rules, autocrlf });
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                defer arena.deinit();
+                const applied = try attrs.lookup(arena.allocator(), name, .file);
+                const converted = try toGit(gpa, bytes, applied, .{ .autocrlf = @field(CoreSettings.AutoCrlf, autocrlf) });
+                defer converted.deinit(gpa);
+                try expect.equal(std.mem.find(u8, said.stderr, name) != null, converted.irreversible);
+            }
+        }
+    }
 }
 
 test "the two binary rules disagree, and each is used where it belongs" {
@@ -1150,6 +1332,110 @@ test "macros naming each other many times over expand once each, where each expa
     const found = try attrs.lookup(arena.allocator(), "f", .file);
     try std.testing.expect(found.isSet("leaf"));
     try expect.equal(@as(usize, 10), found.items.len);
+}
+
+test "deciding an attribute is not a look through all the others, however many a file names" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 1000, 4000 }) |n| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (0..n) |i| {
+            if (i % 100 == 0) try text.appendSlice(gpa, if (i == 0) "*" else "\n*");
+            try text.print(gpa, " a{d}=v{d}", .{ i, i });
+        }
+        // Two are named twice, and decided once, by the last line.
+        try text.appendSlice(gpa, "\n* a0=last a1=last\n");
+        var attrs: Attrs = try .init(gpa, .{});
+        defer attrs.deinit();
+        try attrs.addText(text.items, .{ .base = "", .source = ".gitattributes", .precedence = 1 });
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const decided = try attrs.decide(arena.allocator(), "f", .file);
+        try expect.equal(n, decided.items.items.len);
+        try std.testing.expect(decided.compared <= Attrs.Decided.few * Attrs.Decided.few);
+        const found = try attrs.lookup(arena.allocator(), "f", .file);
+        try std.testing.expectEqualStrings("last", found.value("a1").?);
+        try std.testing.expectEqualStrings("v999", found.value("a999").?);
+    }
+}
+
+test "a level takes its macros and its storage with it, and a lookup keeps what it found" {
+    const testgit = @import("../testing/git.zig");
+    const io = std.testing.io;
+    const outer = std.testing.allocator;
+    try testgit.requireGit(outer, io);
+    var repo = try testgit.Repo.init(outer, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, "sub/.gitattributes", "*.txt bin\n");
+    var counting: shakedown_mod.alloc.Counting = .init(outer);
+    const gpa = counting.allocator();
+    var attrs: Attrs = try .init(gpa, .{});
+    defer attrs.deinit();
+    var arena: std.heap.ArenaAllocator = .init(outer);
+    defer arena.deinit();
+    var settled: usize = 0;
+    // With the macro, and without the line that defines it.
+    for ([_][]const u8{ "[attr]bin -text diff=raw\n*.dat bin\n", "[attr]bin -text diff=raw\n", "*.dat bin\n" }) |root| {
+        try repo.writeFile(io, ".gitattributes", root);
+        for (0..50) |round| {
+            // As a caller going path by path loads them, and as a walk does.
+            const walks = round % 2 == 1;
+            if (walks) {
+                try attrs.addDirectory(io, repo.dir, "", 0);
+                try attrs.addDirectory(io, repo.dir, "sub", 1);
+            } else try attrs.enter(io, repo.dir, "sub/f");
+            _ = arena.reset(.retain_capacity);
+            const names = [_][]const u8{ "a.dat", "sub/a.dat", "sub/a.txt" };
+            var applied: [names.len]Attributes = undefined;
+            for (names, &applied) |name, *found| found.* = try attrs.lookup(arena.allocator(), name, .file);
+            if (walks) attrs.popTo(1) else attrs.leave();
+            try expect.equal(@as(usize, 1), attrs.macros.items.len);
+            try expect.equal(@as(usize, 0), attrs.levels.items.len);
+            // The lists have grown to what two directories take by now.
+            if (settled == 0 and round == 9) settled = counting.live_bytes;
+            if (settled != 0) try std.testing.expect(counting.live_bytes <= settled);
+            if (round != 0) continue;
+            for (names, applied) |name, found| {
+                const theirs = try repo.run(io, &.{ "check-attr", "text", "diff", "--", name });
+                defer outer.free(theirs);
+                var ours: std.ArrayList(u8) = .empty;
+                defer ours.deinit(outer);
+                for ([_][]const u8{ "text", "diff" }) |attribute| {
+                    const state = found.get(attribute) orelse .unspecified;
+                    const said: []const u8 = if (state == .value) state.value else @tagName(state);
+                    try ours.print(outer, "{s}: {s}: {s}\n", .{ name, attribute, said });
+                }
+                try std.testing.expectEqualStrings(theirs, ours.items);
+            }
+        }
+    }
+}
+
+test "a checkpoint restored drops what was added after it, though levels from before it are gone" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try testgit.requireGit(gpa, io);
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, "one/.gitattributes", "* from=one\n");
+    try repo.writeFile(io, "two/.gitattributes", "* from=two\n");
+    var attrs: Attrs = try .init(gpa, .{});
+    defer attrs.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try attrs.enter(io, repo.dir, "one/f");
+    const before = attrs.checkpoint();
+    try attrs.addText("[attr]mine from=tree\n* mine\n", .{ .base = "", .source = ".gitattributes", .precedence = 1, .form = .blob });
+    try attrs.enter(io, repo.dir, "two/f");
+    attrs.restore(before);
+    try expect.equal(@as(usize, 1), attrs.macros.items.len);
+    try std.testing.expect((try attrs.lookup(arena.allocator(), "f", .file)).get("from") == null);
+    for ([_][]const u8{ "two", "one" }) |dir| {
+        const path = try arena.allocator().print("{s}/f", .{dir});
+        try attrs.enter(io, repo.dir, path);
+        try std.testing.expectEqualStrings(dir, (try attrs.lookup(arena.allocator(), path, .file)).value("from").?);
+    }
 }
 
 test "a deeper file wins, and info/attributes wins over both" {

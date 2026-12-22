@@ -365,7 +365,7 @@ test "a commit brings back the MERGE_AUTOSTASH a squashed merge left, as git com
                 const outcome = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "squashed" }, .{});
                 try expect.equal(stash.Restored.applied, outcome.restored.?);
             }
-            try expectSameState(&pair, io, &merge_state, &.{ "HEAD", "refs/heads/main", "refs/stash" });
+            try expectSameState(&pair, io, &(merge_state ++ .{"SQUASH_MSG"}), &.{ "HEAD", "refs/heads/main", "refs/stash" });
         }
     }.inFormat);
 }

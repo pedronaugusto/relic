@@ -101,6 +101,186 @@ test "every expression reads as git rev-parse reads it" {
     }
 }
 
+/// Expect `expr` to name here what `git rev-parse --verify` in `r` says it
+/// names, or both to refuse it.
+fn expectAsGit(r: *testgit.Repo, repo: *Repository, expr: []const u8) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    errdefer std.debug.print("for {s}\n", .{expr});
+    const reported = r.report_failures;
+    r.report_failures = false;
+    defer r.report_failures = reported;
+    const theirs: ?[]u8 = r.line(io, &.{ "rev-parse", "--verify", "--quiet", expr }) catch |err| switch (err) {
+        error.GitFailed => null,
+        else => return err,
+    };
+    defer if (theirs) |t| gpa.free(t);
+    const ours: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), expr) catch |err| switch (err) {
+        error.BadRevision, error.AmbiguousRevision => null,
+        else => return err,
+    };
+    var hex: [hash.max_hex_len]u8 = undefined;
+    try testing.expectEqualStrings(theirs orelse "(refused)", if (ours) |oid| oid.hex(&hex) else "(refused)");
+}
+
+test "a reflog's count ends where the ref was made: past it nothing is named, as git refuses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    for ([_][]const u8{ "one", "two" }) |message| {
+        try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        for ([_][]const u8{ "main@{0}", "main@{1}", "HEAD@{1}", "@{1}", "main@{2}", "HEAD@{2}", "@{2}", "main@{3}" }) |expr| try expectAsGit(&r, &repo, expr);
+    }
+    // A log whose first entries were expired says what its oldest replaced.
+    try r.exec(io, &.{ "reflog", "delete", "main@{1}" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_][]const u8{ "main@{0}", "main@{1}", "main@{2}" }) |expr| try expectAsGit(&r, &repo, expr);
+    // An orphan branch's first commit replaced nothing in `HEAD`'s log
+    // either, and the count goes on past it. Its own place is refused, where
+    // git warns and gives what `HEAD` holds now.
+    try r.exec(io, &.{ "checkout", "-q", "--orphan", "apart" });
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "three" });
+    for ([_][]const u8{ "HEAD@{0}", "HEAD@{2}", "HEAD@{3}", "HEAD@{4}" }) |expr| try expectAsGit(&r, &repo, expr);
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD@{1}"));
+}
+
+test "a commit at a shallow repository's boundary has no parents to name, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |message| try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
+    // The boundary at HEAD~1, whose parent is still in the repository.
+    const boundary = try r.line(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(boundary);
+    const text = try gpa.print("{s}\n", .{boundary});
+    defer gpa.free(text);
+    try r.writeFile(io, ".git/shallow", text);
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_][]const u8{ "HEAD^", "HEAD~1", "HEAD~2", "HEAD~1^", "HEAD^^1", "HEAD~1^0", "HEAD~1~0", "HEAD~1^2" }) |expr| try expectAsGit(&r, &repo, expr);
+}
+
+test "a suffix after another @{...} reads the ref the first one stands for, as git reads it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    for ([_][]const u8{ "one", "two" }) |message| try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
+    try r.addRemote(io, "origin", "https://example.invalid/r.git");
+    try r.setConfig(io, "branch.main.remote", "origin");
+    try r.setConfig(io, "branch.main.merge", "refs/heads/main");
+    try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD~1" });
+    try r.exec(io, &.{ "update-ref", "refs/remotes/origin/main", "HEAD" });
+    try r.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "three" });
+    const cases = [_][]const u8{
+        "@{-1}@{u}",
+        "@{-1}@{upstream}",
+        "@{-1}@{push}",
+        "@{-1}@{0}",
+        "@{-1}@{1}",
+        "@{-1}@{2}",
+        "main@{u}@{0}",
+        "main@{u}@{1}",
+        "main@{u}@{2}",
+        "main@{push}@{1}",
+        "@@{0}",
+        "@@{1}",
+        "@@{u}",
+        "@{u}@{0}",
+        "@{-1}@{-1}",
+        "@{-9}@{u}",
+        "@{-9}@{1}",
+        "main@{u}@{u}",
+        "@{-1}@{u}^",
+    };
+    {
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        for (cases) |expr| try expectAsGit(&r, &repo, expr);
+        // `dwimRef` takes the name the same way.
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const upstream = (try rev_parse.dwimRef(arena.allocator(), io, repo.revisionSource(), "@{-1}@{u}")).?;
+        try testing.expectEqualStrings("refs/remotes/origin/main", upstream.ref);
+    }
+    try r.exec(io, &.{ "checkout", "-q", "main" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for (cases) |expr| try expectAsGit(&r, &repo, expr);
+}
+
+test ":/ searches from every ref and a detached HEAD, and from no other root ref, in both ref formats as git does" {
+    try testgit.eachRefFormat(struct {
+        fn run(format: testgit.RefFormat) anyerror!void {
+            const gpa = testing.allocator;
+            const io = testing.io;
+            var r = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer r.deinit();
+            const env = &r.isolated.?;
+            // The commits a minute apart, so that the youngest is one.
+            try env.put("GIT_COMMITTER_DATE", "1700000000 +0000");
+            try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "fix the parser" });
+            try env.put("GIT_COMMITTER_DATE", "1700000060 +0000");
+            try r.exec(io, &.{ "checkout", "-q", "--detach" });
+            try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "abandoned" });
+            const abandoned = try r.line(io, &.{ "rev-parse", "HEAD" });
+            defer gpa.free(abandoned);
+            try r.exec(io, &.{ "checkout", "-q", "--detach", "main" });
+            try r.exec(io, &.{ "update-ref", "ORIG_HEAD", abandoned });
+            try env.put("GIT_COMMITTER_DATE", "1700000120 +0000");
+            try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "fix the parser again" });
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            for ([_][]const u8{ ":/again", ":/fix the parser", ":/abandoned" }) |expr| try expectAsGit(&r, &repo, expr);
+        }
+    }.run);
+}
+
+test "an abbreviation several objects begin with is the one its place asks for, as git picks it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "f", "one\n");
+    try r.exec(io, &.{ "add", "f" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const commit_text = try r.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(commit_text);
+    const tree_text = try r.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree_text);
+    // A blob beginning with the tree's four digits, in one pack with it,
+    // and one beginning with the commit's, loose.
+    for ([_][]const u8{ tree_text, commit_text }, 0..) |text, i| {
+        var buffer: [32]u8 = undefined;
+        try r.writeFile(io, "twin", try testgit.textNamed(&buffer, "", text[0..4]));
+        const twin = try r.line(io, &.{ "hash-object", "-w", "twin" });
+        defer gpa.free(twin);
+        try testing.expectEqualStrings(text[0..4], twin[0..4]);
+        if (i == 0) {
+            try r.exec(io, &.{ "update-ref", "refs/keep/twin", twin });
+            try r.exec(io, &.{ "repack", "-adq" });
+        }
+    }
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_][]const u8{ commit_text[0..4], tree_text[0..4] }) |digits| {
+        for ([_][]const u8{ "", "^{commit}", "^{tree}", "^{blob}", "^{}", "^{object}", "^{/one}", "~0", "^0", "~1", ":f", ":" }) |suffix| {
+            const expr = try std.mem.concat(gpa, u8, &.{ digits, suffix });
+            defer gpa.free(expr);
+            try expectAsGit(&r, &repo, expr);
+        }
+        const described = try gpa.print("v1-3-g{s}", .{digits});
+        defer gpa.free(described);
+        try expectAsGit(&r, &repo, described);
+    }
+}
+
 test "git 2.56, @{push} is what git rev-parse makes of it: push.default, push refspecs, a mirror, and a push remote given as a URL" {
     const gpa = testing.allocator;
     const io = testing.io;

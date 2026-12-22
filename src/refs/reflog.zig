@@ -33,7 +33,7 @@ pub const AppendError = errors: {
     break :errors Io.File.OpenError || Io.Writer.Error ||
         Io.File.WritePositionalError || Io.File.StatError ||
         Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || Allocator.Error ||
-        fs.SyncError;
+        fs.SyncError || fs.RemoveEmptyTreeError;
 };
 
 /// Errors from reading a log.
@@ -78,16 +78,23 @@ pub const Policy = enum {
 /// Whether a log should be written for `ref` under `policy`, given whether a
 /// log file is already there.
 pub fn shouldLog(policy: Policy, ref: []const u8, log_exists: bool) bool {
-    return switch (policy) {
-        .never => false,
-        .existing_only => log_exists,
-        .always => log_exists or std.mem.startsWith(u8, ref, "refs/") or std.mem.eql(u8, ref, "HEAD"),
-        .standard => log_exists or
-            std.mem.eql(u8, ref, "HEAD") or
+    return settled(policy, ref) orelse log_exists;
+}
+
+/// `shouldLog` where `policy` and the name alone say, `null` where it is
+/// whether the ref has a log: the refs most written are settled here, with
+/// no log looked for.
+pub fn settled(policy: Policy, ref: []const u8) ?bool {
+    const made = switch (policy) {
+        .never => return false,
+        .existing_only => false,
+        .always => std.mem.startsWith(u8, ref, "refs/") or std.mem.eql(u8, ref, "HEAD"),
+        .standard => std.mem.eql(u8, ref, "HEAD") or
             std.mem.startsWith(u8, ref, "refs/heads/") or
             std.mem.startsWith(u8, ref, "refs/remotes/") or
             std.mem.startsWith(u8, ref, "refs/notes/"),
     };
+    return if (made) true else null;
 }
 
 /// A log message as git writes one: every run of whitespace, newlines
@@ -114,15 +121,65 @@ pub fn pathFor(gpa: Allocator, ref: []const u8) Allocator.Error![]u8 {
     return gpa.print("logs/{s}", .{ref});
 }
 
-/// Whether a log already exists for `ref`.
+/// Whether a log already exists for `ref`: a file, as git's
+/// `files_reflog_exists` asks, not the directory the logs of refs below that
+/// name were in.
 pub fn exists(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8) (Allocator.Error || Io.Cancelable)!bool {
     const path = try pathFor(gpa, ref);
     defer gpa.free(path);
-    git_dir.access(io, path, .{}) catch |err| return switch (err) {
+    const stat = git_dir.statFile(io, path, .{}) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         else => false,
     };
-    return true;
+    return stat.kind == .file;
+}
+
+/// `entry` as its line of a log, into a writer that fails only for memory.
+fn writeEntry(w: *Io.Writer, entry: Entry) Allocator.Error!void {
+    var hex: [hash.max_hex_len]u8 = undefined;
+    w.writeAll(entry.old.hex(&hex)) catch return error.OutOfMemory;
+    w.writeByte(' ') catch return error.OutOfMemory;
+    w.writeAll(entry.new.hex(&hex)) catch return error.OutOfMemory;
+    w.writeByte(' ') catch return error.OutOfMemory;
+    // A reflog's ident is git's lenient one, which refuses no name.
+    entry.who.write(w, .lenient) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        // unreachable: lenient refuses nothing
+        error.InvalidSignature => unreachable,
+    };
+    if (entry.message.len != 0) {
+        w.writeByte('\t') catch return error.OutOfMemory;
+        // A message is one line: a newline inside it would make one entry
+        // read as two.
+        for (entry.message) |c| {
+            if (c == '\n' or c == '\r') {
+                w.writeByte(' ') catch return error.OutOfMemory;
+            } else {
+                w.writeByte(c) catch return error.OutOfMemory;
+            }
+        }
+    }
+    w.writeByte('\n') catch return error.OutOfMemory;
+}
+
+/// Write `logs/<ref>`, which is not there yet, whole: a line for each of
+/// `entries`, oldest first, in one write and one sync, and with none an
+/// empty log. The directories and permissions are `append`'s.
+pub const WholeOptions = struct { ref: []const u8, entries: []const Entry, shared: fs.Shared = .umask, sync: fs.Sync = .none };
+pub fn writeWhole(gpa: Allocator, io: Io, git_dir: Io.Dir, options: WholeOptions) AppendError!void {
+    const path = try pathFor(gpa, options.ref);
+    defer gpa.free(path);
+    var lines: std.Io.Writer.Allocating = .init(gpa);
+    defer lines.deinit();
+    for (options.entries) |entry| {
+        const message = try normalizeMessage(gpa, entry.message);
+        defer gpa.free(message);
+        try writeEntry(&lines.writer, .{ .old = entry.old, .new = entry.new, .who = entry.who, .message = message });
+    }
+    const file = try start(io, git_dir, path, .{ .exclusive = true, .lock = .exclusive }, options.shared);
+    defer file.close(io);
+    try file.writePositionalAll(io, lines.written(), 0);
+    try fs.syncFile(io, file, .{ .policy = options.sync });
 }
 
 /// Append one line to `logs/<ref>`, making the directories it needs, which
@@ -134,48 +191,13 @@ pub fn exists(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8) (Allocat
 /// line is written in a single call.
 pub const AppendOptions = struct { ref: []const u8, old: Oid, new: Oid, who: object.Signature, message: []const u8 = "", shared: fs.Shared = .umask, sync: fs.Sync = .none };
 pub fn append(gpa: Allocator, io: Io, git_dir: Io.Dir, options: AppendOptions) AppendError!void {
-    const ref = options.ref;
-    const old = options.old;
-    const new = options.new;
-    const who = options.who;
-    const message = options.message;
     const shared = options.shared;
-    const path = try pathFor(gpa, ref);
+    const path = try pathFor(gpa, options.ref);
     defer gpa.free(path);
-    if (std.Io.Dir.path.dirnamePosix(path)) |parent| {
-        fs.makeDirs(io, git_dir, parent, shared) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        };
-    }
 
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
-    const w = &line.writer;
-    var hex: [hash.max_hex_len]u8 = undefined;
-    w.writeAll(old.hex(&hex)) catch return error.OutOfMemory;
-    w.writeByte(' ') catch return error.OutOfMemory;
-    w.writeAll(new.hex(&hex)) catch return error.OutOfMemory;
-    w.writeByte(' ') catch return error.OutOfMemory;
-    // A reflog's ident is git's lenient one, which refuses no name.
-    who.write(w, .lenient) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-        // unreachable: lenient refuses nothing
-        error.InvalidSignature => unreachable,
-    };
-    if (message.len != 0) {
-        w.writeByte('\t') catch return error.OutOfMemory;
-        // A message is one line: a newline inside it would make one entry
-        // read as two.
-        for (message) |c| {
-            if (c == '\n' or c == '\r') {
-                w.writeByte(' ') catch return error.OutOfMemory;
-            } else {
-                w.writeByte(c) catch return error.OutOfMemory;
-            }
-        }
-    }
-    w.writeByte('\n') catch return error.OutOfMemory;
+    try writeEntry(&line.writer, .{ .old = options.old, .new = options.new, .who = options.who, .message = options.message });
 
     // Hold the file's exclusive advisory lock across the length query and
     // the single positional write. Every relic appender therefore observes
@@ -183,11 +205,7 @@ pub fn append(gpa: Allocator, io: Io, git_dir: Io.Dir, options: AppendOptions) A
     // Opened for reading too because Windows does not let a write-only handle
     // query the length.
     const file = git_dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive }) catch |err| switch (err) {
-        error.FileNotFound => blk: {
-            const created = try git_dir.createFile(io, path, .{ .truncate = false, .read = true, .lock = .exclusive });
-            try fs.adjustShared(io, git_dir, path, shared);
-            break :blk created;
-        },
+        error.FileNotFound, error.IsDir => try start(io, git_dir, path, .{ .truncate = false, .read = true, .lock = .exclusive }, shared),
         else => |e| return e,
     };
     defer file.close(io);
@@ -195,6 +213,31 @@ pub fn append(gpa: Allocator, io: Io, git_dir: Io.Dir, options: AppendOptions) A
     try file.writePositionalAll(io, line.written(), end);
     // A log is a reference to git's `core.fsync`.
     try fs.syncFile(io, file, .{ .policy = options.sync });
+}
+
+/// Create the log at `path`, the directories it needs made, and those the
+/// logs of refs below its name left empty taken out of its place, as git's
+/// `raceproof_create_file` does both for one. `error.IsDir` where such a
+/// log is still there.
+fn start(io: Io, git_dir: Io.Dir, path: []const u8, flags: Io.Dir.CreateFileOptions, shared: fs.Shared) (Io.File.OpenError || Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || fs.RemoveEmptyTreeError)!Io.File {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        if (std.Io.Dir.path.dirnamePosix(path)) |parent| {
+            fs.makeDirs(io, git_dir, parent, shared) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => |e| return e,
+            };
+        }
+        if (!try fs.removeEmptyTree(io, git_dir, path)) return error.IsDir;
+        const file = git_dir.createFile(io, path, flags) catch |err| switch (err) {
+            // Another writer took the directory away as empty in between.
+            error.FileNotFound => if (tries == 3) return error.FileNotFound else continue,
+            else => |e| return e,
+        };
+        errdefer file.close(io);
+        try fs.adjustShared(io, git_dir, path, shared);
+        return file;
+    }
 }
 
 /// Every entry in `logs/<ref>`, oldest first.
@@ -233,7 +276,8 @@ pub const Log = struct {
     }
 };
 
-/// Read `logs/<ref>`. An absent log is an empty one. A line that is not an
+/// Read `logs/<ref>`. An absent log is an empty one, and so is a directory
+/// of other refs' logs at its name. A line that is not an
 /// entry is left out, as git's `show_one_reflog_ent` leaves it out, so one
 /// damaged line does not take the rest of the log with it.
 pub fn read(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8, kind: hash.Kind) Self.ReadError!Log {
@@ -338,7 +382,7 @@ pub fn expire(
 }
 
 /// Errors from `create`.
-pub const CreateError = Allocator.Error || Io.File.OpenError || Io.Dir.CreateDirError || Io.Dir.CreateDirPathError;
+pub const CreateError = Allocator.Error || Io.File.OpenError || Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || fs.RemoveEmptyTreeError;
 
 /// Make an empty `logs/<ref>` where there is none, as git's
 /// `files_create_reflog` does: the directories it needs, and the file,
@@ -346,30 +390,23 @@ pub const CreateError = Allocator.Error || Io.File.OpenError || Io.Dir.CreateDir
 pub fn create(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8, shared: fs.Shared) CreateError!void {
     const path = try pathFor(gpa, ref);
     defer gpa.free(path);
-    if (std.Io.Dir.path.dirnamePosix(path)) |parent| {
-        fs.makeDirs(io, git_dir, parent, shared) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        };
-    }
-    const file = git_dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+    const file = start(io, git_dir, path, .{ .exclusive = true }, shared) catch |err| switch (err) {
         error.PathAlreadyExists => return,
         else => |e| return e,
     };
     file.close(io);
-    try fs.adjustShared(io, git_dir, path, shared);
 }
 
 /// Errors from `delete`.
 pub const DeleteError = Allocator.Error || Io.Dir.DeleteFileError;
 
 /// Remove `logs/<ref>`, as git's `files_delete_reflog` does. A log that is
-/// not there is no error.
+/// not there is no error, and a directory at its name is not a log.
 pub fn delete(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8) DeleteError!void {
     const path = try pathFor(gpa, ref);
     defer gpa.free(path);
     git_dir.deleteFile(io, path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
+        error.FileNotFound, error.NotDir, error.IsDir => {},
         else => |e| return e,
     };
 }

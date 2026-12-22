@@ -11,11 +11,19 @@ const expect = @import("../testing/expect.zig");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
+const shakedown = @import("shakedown");
 const repack_mod = @import("repack.zig");
+const islands_mod = @import("islands.zig");
+const prune_mod = @import("prune.zig");
+const collect = @import("collect.zig");
+const run_mod = @import("run.zig");
 const repo_mod = @import("../repo/repo.zig");
+const odb_mod = @import("../odb/odb.zig");
 const pack_mod = @import("../odb/pack.zig");
 const mtimes = @import("../odb/mtimes.zig");
 const midx = @import("../odb/midx.zig");
+const retention = @import("../odb/keep.zig");
+const ops = @import("maintenance.zig");
 const hash = @import("../hash/hash.zig");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
@@ -574,6 +582,33 @@ test "--geometric rolls the promisor packs up into a promisor pack, as git's" {
     try testgit.eachRefFormat(promisorInFormat);
 }
 
+test "an object two promisor packs hold goes once into the one they become" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const both = try blob(&repo, "in both\n");
+    defer gpa.free(both);
+    const first = try blob(&repo, "in the first\n");
+    defer gpa.free(first);
+    const second = try blob(&repo, "in the second\n");
+    defer gpa.free(second);
+    for ([_][]const u8{ first, second }) |own| {
+        const list = try gpa.print("{s}\n{s}\n", .{ both, own });
+        defer gpa.free(list);
+        const name = try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, list);
+        defer gpa.free(name);
+        var path: [256]u8 = undefined;
+        try repo.writeFile(io, try std.mem.print(&path, ".git/objects/pack/pack-{s}.promisor", .{std.mem.trim(u8, name, "\r\n")}), "");
+    }
+    try repo.exec(io, &.{"prune-packed"});
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    // The promisor pack, and the commit's.
+    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .update_server_info = false });
+    try expect.equal(@as(u32, 2), report.packs_written);
+    for ([_][]const u8{ both, first, second }) |name| try repo.exec(io, &.{ "cat-file", "-e", name });
+}
+
 test "repack refuses what git refuses" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
@@ -834,6 +869,104 @@ test "repack -i keeps every delta within its object's islands, as git's" {
         }
         try ours.exec(io, &.{ "fsck", "--no-progress" });
     }
+}
+
+/// Everything in the working tree committed at `secs`, and nothing written
+/// to it.
+fn commitAll(repo: *testgit.Repo, secs: i64, message: []const u8) !void {
+    try at(repo, secs);
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", message });
+}
+
+test "an object is in the islands of every ref git's rev-list reaches it from" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    // Histories that share a base, fork, merge and meet again in a tree one
+    // of them moved; a history of its own that holds the same tree; and refs
+    // to a tag of a tag, a tree and a blob.
+    try repo.writeFile(io, "dir/deep/a.txt", "a\n");
+    try repo.writeFile(io, "dir/b.txt", "b\n");
+    try commitAll(&repo, testgit.fixture_date, "base");
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/1/heads/main", "HEAD" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "two" });
+    try repo.exec(io, &.{ "mv", "dir/deep", "moved" });
+    try commitAll(&repo, testgit.fixture_date + 60, "moved");
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/2/heads/main", "HEAD" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "dir/c.txt", "c\n");
+    // Older than its parent, as a clock that drifts leaves one.
+    try commitAll(&repo, testgit.fixture_date - 60, "drifted");
+    try repo.exec(io, &.{ "merge", "-q", "-m", "merged", "two" });
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/3/heads/main", "HEAD" });
+    try repo.exec(io, &.{ "checkout", "-q", "--orphan", "alone" });
+    try commitAll(&repo, testgit.fixture_date + 120, "alone");
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/4/heads/main", "HEAD" });
+    try repo.exec(io, &.{ "tag", "-a", "-m", "inner", "inner", "refs/virtual/2/heads/main" });
+    try repo.exec(io, &.{ "tag", "-a", "-m", "outer", "outer", "inner" });
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/5/tags/outer", "refs/tags/outer" });
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/6/tree", "refs/virtual/2/heads/main^{tree}" });
+    try repo.exec(io, &.{ "update-ref", "refs/virtual/7/blob", "refs/virtual/3/heads/main:dir/c.txt" });
+    try repo.setConfig(io, "pack.island", "refs/virtual/([0-9]+)/");
+
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    var islands = (try islands_mod.load(gpa, io, &native)).?;
+    defer islands.deinit();
+    var expected: hash.Oid.Map(u64) = .empty;
+    defer expected.deinit(gpa);
+    // The islands are numbered as their refs are listed, by name.
+    for ([_][]const u8{ "1/heads/main", "2/heads/main", "3/heads/main", "4/heads/main", "5/tags/outer", "6/tree", "7/blob" }, 0..) |ref, island| {
+        var name: [64]u8 = undefined;
+        const listed = try repo.run(io, &.{ "rev-list", "--objects", try std.mem.print(&name, "refs/virtual/{s}", .{ref}) });
+        defer gpa.free(listed);
+        var lines = std.mem.tokenizeScalar(u8, listed, '\n');
+        while (lines.next()) |line| {
+            const slot = try expected.getOrPut(gpa, try hash.Oid.parse(.sha1, line[0..40]));
+            if (!slot.found_existing) slot.value_ptr.* = 0;
+            slot.value_ptr.* |= @as(u64, 1) << @intCast(island);
+        }
+    }
+    try expect.equal(expected.count(), islands.marks.count());
+    var it = expected.iterator();
+    while (it.next()) |of| {
+        const set = islands.marks.get(of.key_ptr.*).?;
+        try expect.equal(@as(usize, 1), set.len);
+        try expect.equal(of.value_ptr.*, set[0]);
+    }
+}
+
+test "the islands are found by one walk of what their refs share, however many there are" {
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 1, 40 }, &opened) |count, *out| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        const commits = 10;
+        for (0..commits) |i| {
+            var text: [16]u8 = undefined;
+            try repo.writeFile(io, "one/two/three.txt", try std.mem.print(&text, "{d}\n", .{i}));
+            try commitAll(&repo, testgit.fixture_date + @as(i64, @intCast(i)), "c");
+        }
+        for (0..count) |i| {
+            var ref: [64]u8 = undefined;
+            try repo.exec(io, &.{ "update-ref", try std.mem.print(&ref, "refs/virtual/{d}/heads/main", .{i}), "HEAD" });
+        }
+        try repo.exec(io, &.{ "pack-refs", "--all" });
+        try repo.setConfig(io, "pack.island", "refs/virtual/([0-9]+)/");
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        var native = try repo_mod.Repository.open(gpa, faults.io(), repo.dir, .{});
+        defer native.deinit(faults.io());
+        const before = faults.count(.dirOpenFile);
+        var islands = (try islands_mod.load(gpa, faults.io(), &native)).?;
+        defer islands.deinit();
+        // Every object is a file of its own: one opened is one read.
+        out.* = faults.count(.dirOpenFile) - before;
+        // Ten commits, their thirty trees and their ten blobs.
+        try expect.equal(@as(usize, commits * 5), islands.marks.count());
+    }
+    // Each ref more is one object asked its type, and no history more.
+    try std.testing.expect(opened[1] < opened[0] + 2 * 40);
 }
 
 /// The packs in `dir`, each as its objects with their `.mtimes` times.
@@ -1155,4 +1288,332 @@ test "repack --drop-filtered keeps a large blob made here, which no promisor rem
     try repo.exec(io, &.{ "fsck", "--no-progress", "--connectivity-only" });
     repo.report_failures = false;
     try expect.failure(error.GitFailed, repo.exec(io, &.{ "cat-file", "-e", f.big[0..f.hex_len] }));
+}
+
+/// Unpack every pack of `repo` into loose objects and take the pack files
+/// away, as `git repack -A -d` and a fetch of a few objects leave them.
+fn loosenEveryPack(repo: *testgit.Repo) !void {
+    var pack_dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = pack_dir.iterate();
+    while (try it.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    var packs: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| {
+        if (std.mem.endsWith(u8, name, ".pack")) try packs.append(arena, try pack_dir.readFileAlloc(io, name, arena, .limited(1 << 24)));
+        // git writes them read-only.
+        try pack_dir.deleteFile(io, name);
+    }
+    for (packs.items) |bytes| gpa.free(try repo.runInput(io, &.{ "unpack-objects", "-q" }, bytes));
+}
+
+const Tidying = enum { repack, prune, prune_packed_dry, loose_objects };
+
+fn tidyAfterPackWent(tidying: Tidying) !void {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitAt(&repo, testgit.fixture_date, "one");
+    try commitAt(&repo, testgit.fixture_date + 1, "two");
+    try repo.exec(io, &.{ "repack", "-q", "-a", "-d" });
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    const db = native.objectDatabase();
+    const head = (try native.head(io)).?;
+    defer gpa.free(head.name);
+    // The pack is open here, and read from.
+    try std.testing.expect(try db.exists(io, head.oid));
+    try loosenEveryPack(&repo);
+    switch (tidying) {
+        .repack => {
+            var pack_options = db.packOptions();
+            pack_options.threads = 1;
+            const report = try repack_mod.repack(gpa, io, &native, .{ .delete = true, .pack = pack_options });
+            // Each object is in the new pack, so its loose file may go.
+            try expect.equal(@as(u32, 1), report.packs_written);
+            try expect.equal(@as(u32, 6), report.loose_removed);
+        },
+        .prune => {
+            const report = try prune_mod.prune(gpa, io, &native, .{});
+            try expect.equal(@as(u32, 0), report.objects.packed_removed);
+        },
+        .prune_packed_dry => try expect.equal(@as(u32, 0), try db.prunePacked(io, true)),
+        .loose_objects => {
+            const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.loose_objects} });
+            try std.testing.expect(report.succeeded());
+        },
+    }
+    try repo.exec(io, &.{ "fsck", "--no-progress", "--strict" });
+    const listed = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
+    defer gpa.free(listed);
+    try expect.equal(@as(usize, 6), std.mem.countScalar(u8, listed, '\n'));
+}
+
+test "a loose object is kept when the pack that held it, still open here, has been taken away" {
+    // Windows removes no file that is open.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    for (std.enums.values(Tidying)) |tidying| try tidyAfterPackWent(tidying);
+}
+
+/// Take the files of every pack of `repo` but `keep` away, as a repack of
+/// another process does.
+fn removePacksBut(repo: *testgit.Repo, keep: ?[]const u8) !void {
+    var pack_dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = pack_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (keep) |base| if (std.mem.startsWith(u8, entry.name, base)) continue;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    for (names.items) |name| try pack_dir.deleteFile(io, name);
+}
+
+/// The two commits' six objects are whole in the repository git reads.
+fn expectTwoCommits(repo: *testgit.Repo) !void {
+    try repo.exec(io, &.{ "fsck", "--no-progress", "--strict" });
+    const listed = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
+    defer gpa.free(listed);
+    try expect.equal(@as(usize, 6), std.mem.countScalar(u8, listed, '\n'));
+}
+
+test "a repack is refused by name where only a pack that has been taken away held an object, and removes nothing" {
+    // Windows removes no file that is open.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    for ([_]repack_mod.Mode{ .all, .cruft }) |mode| for ([_]bool{ false, true }) |local| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try commitAt(&repo, testgit.fixture_date, "one");
+        const name = try repo.line(io, &.{ "rev-parse", "HEAD:file.txt" });
+        defer gpa.free(name);
+        const lost = try hash.Oid.parse(.sha1, name);
+        // The blob goes into a pack of its own; the commit and its tree
+        // stay loose.
+        gpa.free(try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, name));
+        try repo.exec(io, &.{"prune-packed"});
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        const db = native.objectDatabase();
+        try std.testing.expect(try db.exists(io, lost));
+        try removePacksBut(&repo, null);
+        var pack_options = db.packOptions();
+        pack_options.threads = 1;
+        try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = mode, .delete = true, .local = local, .pack = pack_options }));
+        try repo.exec(io, &.{ "cat-file", "-e", "HEAD^{tree}" });
+    };
+}
+
+test "a pack unpacked leaves loose what else only a pack that has been taken away held" {
+    // Windows removes no file that is open.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitAt(&repo, testgit.fixture_date, "one");
+    try commitAt(&repo, testgit.fixture_date + 1, "two");
+    try repo.exec(io, &.{ "repack", "-q", "-a", "-d" });
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    const db = native.objectDatabase();
+    // The same objects and one more, in a pack of another name.
+    const more = try blob(&repo, "one more\n");
+    defer gpa.free(more);
+    const reachable = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
+    defer gpa.free(reachable);
+    const objects = try std.mem.concat(gpa, u8, &.{ reachable, more, "\n" });
+    defer gpa.free(objects);
+    const made = try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, objects);
+    defer gpa.free(made);
+    var base_buf: [128]u8 = undefined;
+    const base = try std.mem.print(&base_buf, "pack-{s}", .{std.mem.trim(u8, made, "\n")});
+    // Both are open here when the first goes.
+    try db.refresh(io);
+    try expect.equal(@as(usize, 2), db.packCount());
+    try removePacksBut(&repo, base);
+    try db.unpackPack(io, try hash.Oid.parse(.sha1, base["pack-".len..]), .{});
+    try expect.equal(@as(usize, 0), db.packCount());
+    try expectTwoCommits(&repo);
+}
+
+test "a repack and a multi-pack index leave no object to a pack a fetch or a push under way holds" {
+    // Windows removes no file that is open.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const Step = enum { all, all_loosen, cruft, expire };
+    for (std.enums.values(Step)) |step| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try commitAt(&repo, testgit.fixture_date, "one");
+        try commitAt(&repo, testgit.fixture_date + 1, "two");
+        try repo.exec(io, &.{ "repack", "-q", "-a", "-d" });
+        // The same objects and one more, in the pack that was received.
+        const more = try blob(&repo, "one more\n");
+        defer gpa.free(more);
+        const reachable = try repo.run(io, &.{ "rev-list", "--objects", "--all" });
+        defer gpa.free(reachable);
+        const objects = try std.mem.concat(gpa, u8, &.{ reachable, more, "\n" });
+        defer gpa.free(objects);
+        const made = try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, objects);
+        defer gpa.free(made);
+        const name = std.mem.trim(u8, made, "\n");
+        var pack_dir = try repo.dir.openDir(io, ".git/objects/pack", .{});
+        defer pack_dir.close(io);
+        var token = try retention.Token.open(gpa, io, pack_dir, try hash.Oid.parse(.sha1, name));
+        defer token.deinit(io);
+        {
+            var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+            defer native.deinit(io);
+            switch (step) {
+                .expire => {
+                    const db = native.objectDatabase();
+                    _ = try ops.writeMidx(gpa, io, db, .{});
+                    const listed = try db.listPacks(gpa, io, .own);
+                    defer gpa.free(listed);
+                    try expect.equal(@as(usize, 2), listed.len);
+                    for (listed) |p| try expect.equal(!p.under_way, p.in_midx);
+                    // git's covers both, and gives the newer pack the objects.
+                    try repo.exec(io, &.{ "multi-pack-index", "write" });
+                    try expect.equal(@as(u32, 0), try ops.expireMidx(gpa, io, db, null));
+                },
+                inline .all, .all_loosen, .cruft => |mode| _ = try repack_mod.repack(gpa, io, &native, .{ .mode = @field(repack_mod.Mode, @tagName(mode)), .delete = true, .pack = .{ .threads = 1 } }),
+            }
+        }
+        // Its receiver saw the old pack hold the objects, and takes its own
+        // away.
+        for ([_][]const u8{ ".idx", ".pack" }) |extension| {
+            var buf: [128]u8 = undefined;
+            try pack_dir.deleteFile(io, try std.mem.print(&buf, "pack-{s}{s}", .{ name, extension }));
+        }
+        pack_dir.deleteFile(io, "multi-pack-index") catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+        try expectTwoCommits(&repo);
+    }
+}
+
+/// How many times a repack of everything, as `gc` runs it, asks whether a
+/// file is there, in a repository of `files` files, all of it in one pack.
+fn filesAskedFor(files: usize) !u64 {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..files) |i| {
+        var name: [32]u8 = undefined;
+        var text: [32]u8 = undefined;
+        try repo.writeFile(io, try std.mem.print(&name, "f{d}.txt", .{i}), try std.mem.print(&text, "file {d}\n", .{i}));
+    }
+    try repo.exec(io, &.{ "add", "." });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "all" });
+    try repo.exec(io, &.{ "repack", "-q", "-a", "-d" });
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    const counted = faults.io();
+    var native = try repo_mod.Repository.open(gpa, counted, repo.dir, .{});
+    defer native.deinit(counted);
+    var pack_options = native.objectDatabase().packOptions();
+    pack_options.threads = 1;
+    const before = faults.count(.dirAccess);
+    _ = try repack_mod.repack(gpa, counted, &native, .{ .mode = .all, .delete = true, .local = true, .pack = pack_options });
+    return faults.count(.dirAccess) - before;
+}
+
+test "a local repack asks the disk for no file per object already in a pack of its own" {
+    const few = try filesAskedFor(10);
+    const many = try filesAskedFor(210);
+    try std.testing.expect(many <= few + 20);
+}
+
+/// A promisor remote that gives nothing, and how often it was asked.
+const Asked = struct {
+    count: u32 = 0,
+    interface: odb_mod.Odb.Lazy = .{ .vtable = &.{ .fetch = fetch } },
+
+    fn fetch(lazy: *odb_mod.Odb.Lazy, _: Io, _: []const hash.Oid) odb_mod.Odb.Lazy.FetchError!void {
+        const asked: *Asked = @fieldParentPtr("interface", lazy);
+        asked.count += 1;
+        return error.PromisorFetchFailed;
+    }
+};
+
+/// `repo`'s clone `partial`, filtered by `filter`, with a commit of its own
+/// on what it was sent.
+fn partialClone(repo: *testgit.Repo, filter: []const u8) !void {
+    for ([_][]const u8{ "one", "two", "three" }) |text| {
+        try repo.dir.createDirPath(io, "dir");
+        try repo.writeFile(io, "dir/below.txt", text);
+        try repo.writeFile(io, "file.txt", text);
+        try repo.exec(io, &.{ "add", "." });
+        try repo.exec(io, &.{ "commit", "-q", "-m", text });
+    }
+    try repo.exec(io, &.{ "tag", "-a", "-m", "the first", "v1", "HEAD~2" });
+    try repo.setConfig(io, "uploadpack.allowFilter", "true");
+    try repo.setConfig(io, "uploadpack.allowAnySHA1InWant", "true");
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try repo.dir.realPath(io, &path_buf)];
+    const spec = try gpa.print("--filter={s}", .{filter});
+    defer gpa.free(spec);
+    try repo.exec(io, &.{ "clone", "-q", "--no-local", spec, path, "partial" });
+    try repo.writeFile(io, "partial/ours.txt", "made here\n");
+    try repo.exec(io, &.{ "-C", "partial", "add", "ours.txt" });
+    try repo.exec(io, &.{ "-C", "partial", "commit", "-q", "-m", "ours" });
+}
+
+test "a partial clone is repacked, pruned and collected without what its promisor remote keeps, and nothing is fetched, as git does it" {
+    const Job = enum { repack, repack_all, repack_filtered, prune, gc };
+    for ([_][]const u8{ "blob:none", "tree:0" }) |filter| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try partialClone(&repo, filter);
+        const listing: []const []const u8 = &.{ "-C", "partial", "rev-list", "--all", "--objects", "--missing=print" };
+        const before = try repo.run(io, listing);
+        defer gpa.free(before);
+        // Some of the history is not there.
+        try std.testing.expect(std.mem.findScalar(u8, before, '?') != null);
+        for (std.enums.values(Job)) |job| {
+            var dir = try repo.dir.openDir(io, "partial", .{});
+            defer dir.close(io);
+            var native = try repo_mod.Repository.open(gpa, io, dir, .{});
+            defer native.deinit(io);
+            var asked: Asked = .{};
+            native.objectDatabase().lazy = &asked.interface;
+            switch (job) {
+                .repack => _ = try repack_mod.repack(gpa, io, &native, .{}),
+                .repack_all => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }),
+                .repack_filtered => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none }),
+                .prune => _ = try prune_mod.prune(gpa, io, &native, .{}),
+                .gc => _ = try collect.collect(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .programs = .{ .environ = &repo.isolated.? } }),
+            }
+            try expect.equal(@as(u32, 0), asked.count);
+            // Reads of the database ask again.
+            try std.testing.expect(native.objectDatabase().lazy == &asked.interface);
+            const after = try repo.run(io, listing);
+            defer gpa.free(after);
+            std.testing.expectEqualStrings(before, after) catch |err| {
+                std.debug.print("{s} with --filter={s}\n", .{ @tagName(job), filter });
+                return err;
+            };
+            try repo.exec(io, &.{ "-C", "partial", "fsck", "--no-progress", "--no-dangling" });
+        }
+    }
+}
+
+test "a repack of a partial clone fails on a missing object no promisor remote was to keep, as git's does" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try partialClone(&repo, "blob:none");
+    const lost = try repo.line(io, &.{ "-C", "partial", "rev-parse", "HEAD:ours.txt" });
+    defer gpa.free(lost);
+    var path_buf: [128]u8 = undefined;
+    try repo.dir.deleteFile(io, try std.mem.print(&path_buf, "partial/.git/objects/{s}/{s}", .{ lost[0..2], lost[2..] }));
+    var dir = try repo.dir.openDir(io, "partial", .{});
+    defer dir.close(io);
+    var native = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer native.deinit(io);
+    try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+    const kept = try repo.run(io, &.{ "-C", "partial", "log", "--format=%s", "origin/main" });
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("three\ntwo\none\n", kept);
 }

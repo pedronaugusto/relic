@@ -478,6 +478,14 @@ const Run = struct {
         received.deinit(io);
         for (opened.header.references) |ref| {
             if (!std.mem.startsWith(u8, ref.name, "refs/")) continue;
+            // git's ref transaction refuses a ref to an object that is
+            // neither in the pack nor here.
+            const here = repo.objectDatabase().exists(io, ref.oid) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (!here) continue;
             const name = try std.mem.concat(run.arena, u8, &.{ "refs/bundles/", ref.name["refs/".len..] });
             var tx = repo.refStore().begin(run.gpa);
             defer tx.deinit(io);

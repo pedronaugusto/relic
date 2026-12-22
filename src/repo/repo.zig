@@ -220,6 +220,21 @@ const Discovered = struct {
     /// worktree's; `null` where it is `git_dir`.
     common_dir: ?fs.OwnedDir,
     work_dir: ?fs.OwnedDir,
+    git_dir_is: GitDirIs = .elsewhere,
+
+    /// Where the git directory was found, for the path git knows it by
+    /// before any link is resolved.
+    const GitDirIs = enum {
+        /// The directory `open` was given.
+        start,
+        /// The `.git` in it.
+        in_start,
+        /// The `.git` of a directory above it.
+        in_parent,
+        /// Named by a `.git` file, a bare one above the start, or one just
+        /// made: known by its resolved path alone.
+        elsewhere,
+    };
 
     fn close(d: *Discovered, io: Io) void {
         if (d.common_dir) |*common| common.deinit(io);
@@ -635,8 +650,10 @@ pub const Repository = struct {
     /// what this handle keeps open, and must be deinited before it.
     pub fn openAgain(repo: *const Repository, io: Io) Self.Error!Repository {
         const config = repo.configuration();
+        const given = config.context.git_dir_given;
         return open(repo.data().gpa, io, repo.topDirectory(), .{
             .discover = false,
+            .path = if (given) |path| if (repo.workDirectory() != null) std.mem.cutSuffix(u8, path, "/.git") else path else null,
             .ownership = .trust,
             .odb = repo.objectDatabase().settings(),
             .system_config = config.sources.system,
@@ -670,6 +687,11 @@ pub const Repository = struct {
         diagnostic: ?*Diagnostic = null,
         /// Whether to walk upwards looking for a `.git`.
         discover: bool = true,
+        /// The absolute path the directory was reached by, `/`-separated and
+        /// its symbolic links as they are, as git reads `PWD`. An
+        /// `includeIf "gitdir:"` that names a repository through a link
+        /// holds by it; without it only the resolved path is matched.
+        path: ?[]const u8 = null,
         /// What the object database is told.
         odb: odb_mod.Options = .{},
         /// A system-wide configuration file, if the caller wants one read.
@@ -754,7 +776,9 @@ pub const Repository = struct {
                     else => false,
                 };
                 try checkOwnership(gpa, io, options, if (is_file) work.borrow().* else null, work.borrow().*, git_dir.borrow().*);
-                return withCommon(io, git_dir, &work);
+                var found = try withCommon(io, git_dir, &work);
+                found.git_dir_is = if (is_file) .elsewhere else if (depth == 0) .in_start else .in_parent;
+                return found;
             }
 
             // The directory may itself be a git directory — a bare
@@ -764,7 +788,9 @@ pub const Repository = struct {
                 errdefer git_dir.deinit(io);
                 try checkBare(gpa, io, options, git_dir.borrow().*);
                 try checkOwnership(gpa, io, options, null, null, git_dir.borrow().*);
-                return withCommon(io, &git_dir, null);
+                var found = try withCommon(io, &git_dir, null);
+                if (depth == 0) found.git_dir_is = .start;
+                return found;
             }
 
             if (!options.discover) break;
@@ -973,6 +999,14 @@ pub const Repository = struct {
         const git_dir_path = try fs.realPath(io, repo.gitDirectory(), &path_buffer);
         var work_buffer: [4096]u8 = undefined;
         const work_tree_path = if (repo.workDirectory()) |work| try fs.realPath(io, work, &work_buffer) else null;
+        const start_path: ?[]const u8 = if (options.path) |path| std.mem.trimEnd(u8, path, "/") else null;
+        const given: ?[]u8 = switch (discovered.git_dir_is) {
+            .start => if (start_path) |path| try gpa.dupe(u8, path) else null,
+            .in_start => try gpa.print("{s}/.git", .{start_path orelse work_tree_path.?}),
+            .in_parent => try gpa.print("{s}/.git", .{work_tree_path.?}),
+            .elsewhere => null,
+        };
+        defer if (given) |path| gpa.free(path);
         // The format is the repository's own file's to say, read alone, as
         // git's `read_repository_format` reads it: no include, no other
         // file and no `-c` decides which hash a repository's objects are
@@ -987,7 +1021,7 @@ pub const Repository = struct {
             .local = .{ .dir = .of(repo.commonDirectory()), .sub_path = "config" },
             .command = options.config_overrides,
             .pairs = options.config_pairs,
-        }, .{ .git_dir = git_dir_path, .work_tree = work_tree_path, .branch = branch, .home = options.home }, format, null);
+        }, .{ .git_dir = git_dir_path, .git_dir_given = given, .work_tree = work_tree_path, .branch = branch, .home = options.home }, format, null);
         repo.data().config_state = try config_owner.create(config);
         errdefer config_owner.destroy(repo.data().config_state);
         repo.data().shared = try sharedOf(repo.configuration());
@@ -1326,8 +1360,20 @@ pub const Repository = struct {
     /// Create a repository at `dir`.
     ///
     /// Writes `HEAD`, `config`, `objects/`, `refs/heads`, `refs/tags` and
-    /// `info/`, which is what a repository needs to be one.
+    /// `info/`, which is what a repository needs to be one. A failure or a
+    /// cancel takes the `.git` it made away again. In a bare one, where
+    /// `dir` is the caller's, what was written stays: until `objects/`, which
+    /// comes last, is there it is no repository and the same call finishes
+    /// it, and from then on it is one, which `open` opens.
     pub fn create(gpa: Allocator, io: Io, dir: Io.Dir, options: CreateOptions) Self.Error!Repository {
+        if (options.default_branch) |name| try checkInitialBranch(gpa, name);
+        if (options.bare) {
+            if (try discover_directory.isGitDirectory(io, dir)) return error.RepositoryExists;
+        } else dir.createDir(io, ".git", .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.RepositoryExists,
+            else => |e| return e,
+        };
+        errdefer if (!options.bare) fs.removeLeftoverTree(io, dir, ".git");
         var discovered: Discovered = .{ .git_dir = try layOut(gpa, io, dir, options), .common_dir = null, .work_dir = null };
         if (!options.bare) discovered.work_dir = fs.OwnedDir.init(dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
             discovered.close(io);
@@ -1336,7 +1382,7 @@ pub const Repository = struct {
         return finish(gpa, io, &discovered, .{ .discover = false, .odb = options.odb });
     }
 
-    /// `create`'s git directory, written, and its handle.
+    /// `create`'s git directory, which is there, written, and its handle.
     fn layOut(gpa: Allocator, io: Io, dir: Io.Dir, options: CreateOptions) ErrorNamespace.Error!fs.OwnedDir {
         // git's `repository_format_configure` reads the levels above the
         // repository; `repo_default_branch_name` reads the template's too.
@@ -1350,17 +1396,9 @@ pub const Repository = struct {
         defer user.deinit();
 
         const git_path = if (options.bare) "." else ".git";
-        if (!options.bare) {
-            dir.createDir(io, ".git", .default_dir) catch |err| switch (err) {
-                error.PathAlreadyExists => return error.RepositoryExists,
-                else => |e| return e,
-            };
-            // git for Windows' `mingw_mkdir` hides it, as
-            // `core.hideDotFiles` says.
-            fs.hideIfAsked(io, dir, ".git", try hideDotFilesOf(&user));
-        } else if (try discover_directory.isGitDirectory(io, dir)) {
-            return error.RepositoryExists;
-        }
+        // git for Windows' `mingw_mkdir` hides it, as `core.hideDotFiles`
+        // says.
+        if (!options.bare) fs.hideIfAsked(io, dir, ".git", try hideDotFilesOf(&user));
         var owned = fs.OwnedDir.init(try dir.openDir(io, git_path, .{ .iterate = true }));
         errdefer owned.deinit(io);
         const git_dir = owned.borrow().*;
@@ -1396,8 +1434,6 @@ pub const Repository = struct {
         const branch = choices.branch;
         defer gpa.free(branch);
 
-        try fs.makeDirs(io, git_dir, "objects/pack", shared);
-        try fs.makeDirs(io, git_dir, "objects/info", shared);
         try git_dir.createDirPath(io, "info");
 
         // The refs as the format lays them down, then `HEAD` on the unborn
@@ -1420,6 +1456,10 @@ pub const Repository = struct {
         }
 
         try initConfig(gpa, io, git_dir, options, .{ .object_format = object_format, .ref_format = ref_format, .submodule_path_config = choices.submodule_path_config }, shared, logs_set);
+
+        // Last, as git makes them: with `objects` there it is a repository.
+        try fs.makeDirs(io, git_dir, "objects/pack", shared);
+        try fs.makeDirs(io, git_dir, "objects/info", shared);
 
         return owned.move();
     }
@@ -1471,10 +1511,15 @@ pub const Repository = struct {
             break :blk try gpa.dupe(u8, entry.value orelse return error.MalformedValue);
         };
         errdefer gpa.free(name);
+        try checkInitialBranch(gpa, name);
+        return .{ .branch = name, .submodule_path_config = submodule_path_config };
+    }
+
+    /// Whether a new repository's `HEAD` can be on `name`.
+    fn checkInitialBranch(gpa: Allocator, name: []const u8) (Allocator.Error || error{InvalidBranchName})!void {
         const ref = try std.mem.concat(gpa, u8, &.{ "refs/heads/", name });
         defer gpa.free(ref);
         if (!names_ref.checkFormat(ref, .{})) return error.InvalidBranchName;
-        return .{ .branch = name, .submodule_path_config = submodule_path_config };
     }
 
     /// The configuration of a new repository: the values git's `init` sets
@@ -1541,7 +1586,7 @@ pub const Repository = struct {
     /// `to`, a directory merged, anything already there kept, a symbolic
     /// link copied as one and a file with its executable bit.
     fn copyTemplate(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir, shared: fs.Shared) ErrorNamespace.Error!void {
-        var it = from.iterate();
+        var it: fs.Names = .init(from, false);
         while (try it.next(io)) |entry| {
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
             const exists = if (to.statFile(io, entry.name, .{ .follow_symlinks = false })) |_| true else |err| switch (err) {
@@ -1800,8 +1845,18 @@ pub const Repository = struct {
         try pairs.appendSlice(repo.data().gpa, values);
         var next = try current.withCommandValues(io, current.sources.command, pairs.items);
         errdefer next.deinit();
-        const format: RepositoryFormat = .{ .kind = repo.objectFormat(), .ref_storage = repo.refStore().refFormat() };
-        try repo.publishConfig(next, format, diagnostic);
+        try repo.publishConfig(next, repo.publishedFormat(), diagnostic);
+    }
+
+    /// The format the published configuration was read in, every field of
+    /// it: what a change that reads no file leaves as it is.
+    fn publishedFormat(repo: *const Repository) RepositoryFormat {
+        return .{
+            .kind = repo.objectFormat(),
+            .ref_storage = repo.refStore().refFormat(),
+            .worktree_config = repo.configuration().sources.worktree != null,
+            .submodule_path_config = repo.submodulePathConfig(),
+        };
     }
 
     /// Whether two full names are one key: section and name without case,
@@ -2000,10 +2055,45 @@ pub const Repository = struct {
     pub fn loadAttrs(repo: *Repository, io: Io) Self.Error!attributes.Attrs {
         var attrs = try repo.loadGlobalAttrs(io);
         errdefer attrs.deinit();
-        const tree = (try repo.attrTree(io)) orelse return attrs;
-        try repo.addAttrsOfTree(io, &attrs, tree, "", 0);
-        attrs.from_tree = true;
+        try repo.addAttrTree(io, &attrs, null);
         return attrs;
+    }
+
+    /// Directories of a tree by path, `""` its top.
+    const Directories = std.StringHashMapUnmanaged(void);
+
+    /// The attributes `loadAttrs` gives, for the racily clean entries of
+    /// `index` alone: of `attr.tree`, only the directories above one are
+    /// read. `null` where no entry is racily clean.
+    fn loadRacyAttrs(repo: *Repository, io: Io, index: *const index_mod.Index) Self.Error!?attributes.Attrs {
+        const gpa = repo.data().gpa;
+        var above: Directories = .empty;
+        defer above.deinit(gpa);
+        for (index.entries.items) |entry| {
+            if (!index.isRacy(entry)) continue;
+            // A directory already there has all those above it there too.
+            var dir: []const u8 = entry.path;
+            while (dir.len != 0) {
+                dir = std.Io.Dir.path.dirnamePosix(dir) orelse "";
+                if ((try above.getOrPut(gpa, dir)).found_existing) break;
+            }
+        }
+        if (above.count() == 0) return null;
+        var attrs = try repo.loadGlobalAttrs(io);
+        errdefer attrs.deinit();
+        try repo.addAttrTree(io, &attrs, &above);
+        return attrs;
+    }
+
+    /// The `.gitattributes` of the tree `attr.tree` names, where it names
+    /// one, into `attrs`: every one, or those of the directories in `only`,
+    /// which holds each one's parents too.
+    fn addAttrTree(repo: *Repository, io: Io, attrs: *attributes.Attrs, only: ?*const Directories) Self.Error!void {
+        const tree = (try repo.attrTree(io)) orelse return;
+        var path: std.ArrayList(u8) = .empty;
+        defer path.deinit(repo.data().gpa);
+        try repo.addAttrsOfTree(io, attrs, tree, &path, 0, only);
+        attrs.from_tree = true;
     }
 
     /// `attr.tree`, as git's `compute_default_attr_source` takes it: any
@@ -2027,26 +2117,35 @@ pub const Repository = struct {
         };
     }
 
-    /// Every `.gitattributes` blob under `tree`, at `base`, into `attrs`, at
-    /// the precedence its depth gives, as git's `read_attr_from_blob` reads
-    /// one for each directory.
-    fn addAttrsOfTree(repo: *Repository, io: Io, attrs: *attributes.Attrs, tree: Oid, base: []const u8, depth: u32) Self.Error!void {
+    /// The `.gitattributes` blobs under `tree`, which is at `path`, into
+    /// `attrs`, at the precedence each one's depth gives, as git's
+    /// `read_attr_from_blob` reads one for each directory. `path` is as it
+    /// was when this returns; `attrs` keeps the paths of what it takes.
+    fn addAttrsOfTree(repo: *Repository, io: Io, attrs: *attributes.Attrs, tree: Oid, path: *std.ArrayList(u8), depth: u32, only: ?*const Directories) Self.Error!void {
+        const file_name = ".gitattributes";
         if (depth > repo.settings().max_tree_depth) return;
         const db = repo.objectDatabase();
         const found = try db.read(io, tree);
         defer db.allocator().free(found.bytes);
         if (found.type != .tree) return;
+        const gpa = repo.data().gpa;
         const arena = attrs.arena.allocator();
+        const base_len = path.items.len;
         var it = (object.Tree.parse(repo.objectFormat(), found.bytes)).iterate();
         while (try it.next()) |entry| {
-            const path = if (base.len == 0) try arena.dupe(u8, entry.name) else try arena.print("{s}/{s}", .{ base, entry.name });
             if (entry.mode == .tree) {
-                try repo.addAttrsOfTree(io, attrs, entry.oid, path, depth + 1);
-            } else if (entry.mode.isBlob() and std.mem.eql(u8, entry.name, ".gitattributes")) {
+                defer path.shrinkRetainingCapacity(base_len);
+                if (base_len != 0) try path.append(gpa, '/');
+                try path.appendSlice(gpa, entry.name);
+                if (only) |wanted| if (!wanted.contains(path.items)) continue;
+                try repo.addAttrsOfTree(io, attrs, entry.oid, path, depth + 1, only);
+            } else if (entry.mode.isBlob() and std.mem.eql(u8, entry.name, file_name)) {
                 const blob = try db.read(io, entry.oid);
                 defer db.allocator().free(blob.bytes);
                 if (blob.type != .blob) continue;
-                try attrs.addText(try arena.dupe(u8, blob.bytes), .{ .base = base, .source = path, .precedence = depth + 1, .form = .blob });
+                const base = try arena.dupe(u8, path.items);
+                const source: []const u8 = if (base.len == 0) file_name else try arena.print("{s}/" ++ file_name, .{base});
+                try attrs.addText(try arena.dupe(u8, blob.bytes), .{ .base = base, .source = source, .precedence = depth + 1, .form = .blob });
             }
         }
     }
@@ -2211,6 +2310,21 @@ pub const Repository = struct {
         d.shallow_seen = try shallow.write(d.gpa, io, repo.commonDirectory(), &d.odb.shallow, .{ .seen = d.shallow_seen, .shared = d.shared, .pid_file = d.settings.lockfile_pid });
     }
 
+    /// Errors from `rereadShallow`.
+    pub const RereadShallowError = shallow.ReadError || fs.StatError;
+
+    /// Take the shallow boundary `.git/shallow` holds now, after another
+    /// handle on the repository wrote it, as opening the repository again
+    /// would. What this handle holds stays when the file cannot be read.
+    pub fn rereadShallow(repo: *Repository, io: Io) RereadShallowError!void {
+        const d = repo.data();
+        const seen = try shallow.seen(io, repo.commonDirectory());
+        const boundary = try shallow.read(d.gpa, io, repo.commonDirectory(), repo.objectFormat());
+        d.odb.shallow.deinit(d.gpa);
+        d.odb.shallow = boundary;
+        d.shallow_seen = seen;
+    }
+
     /// Errors from `lockIndex`.
     pub const LockIndexError = fs.LockFile.OpenError || index_mod.ReadError;
 
@@ -2239,10 +2353,10 @@ pub const Repository = struct {
             defer if (attrs) |*a| a.deinit();
             var check: worktree.RacyCheck = undefined;
             if (repo.workDirectory()) |wt| {
-                attrs = try repo.loadAttrs(io);
+                attrs = try repo.loadRacyAttrs(io, &locked.index);
                 var rules = try repo.worktreeRules();
-                rules.attrs = &attrs.?;
-                check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules };
+                rules.attrs = if (attrs) |*a| a else null;
+                check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules, .db = repo.objectDatabase() };
                 options.racy = check.racy();
             }
             const freshen = try repo.writeSharedIfDue(io, &locked.index, options);

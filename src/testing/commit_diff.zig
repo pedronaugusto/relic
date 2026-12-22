@@ -214,6 +214,31 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
     }
 }
 
+test "a merge a shallow repository ends at has no parents to be combined with or merged again" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    git.environ = &env;
+    try setup(io, &git);
+    const boundary = try git.run(io, &.{ "rev-parse", "merged" });
+    defer gpa.free(boundary);
+    try git.writeFile(io, ".git/shallow", boundary);
+    for ([_]commit_diff.Merges{ .separate, .dense_combined, .remerge }) |merges| {
+        try expectDiffTree(gpa, io, &git, .{ .rev = "merged", .merges = merges, .root = true });
+    }
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const commit = try oidOf(gpa, io, &git, "merged");
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .{ .combined = .{ .dense = false } } }, .{});
+    try std.testing.expectEqualStrings("", out.written());
+    try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{}));
+}
+
 test "-m shows what log.diffMerges names, as git log -m -p writes it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

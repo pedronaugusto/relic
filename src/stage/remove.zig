@@ -5,17 +5,24 @@
 
 const Self = @This();
 const std = @import("std");
+const aegis = @import("aegis");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
+const object = @import("../object/object.zig");
+const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
 const sparse_index = @import("../index/sparse_index.zig");
+const odb_mod = @import("../odb/odb.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const submodule = @import("../submodule/submodule.zig");
 const Repository = repo_mod.Repository;
+const Index = index_mod.Index;
 
 /// What `remove` is asked: `git rm`'s options.
 pub const Options = struct {
@@ -33,8 +40,17 @@ pub const Options = struct {
     dry_run: bool = false,
     /// `--sparse`: entries outside the sparse-checkout cone may go too.
     sparse: bool = false,
-    /// What runs a submodule's status, and opens it.
+    /// What looks into a submodule for what its removal would lose, always
+    /// `for_removal`: no `ignore` and no setting leaves anything out, as git
+    /// looks for it. Without `programs` of its own it runs its filters with
+    /// the ones below.
     submodules: submodule.StatusProbe.ProbeOptions = .{},
+    /// The filter drivers and relic's own LFS a file whose stat changed is
+    /// compared through, as `Repository.loadFilters` gives them. `null`
+    /// passes every driver over and refuses a required one.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs = null,
 };
 
 /// What `remove` did, or refused. Release it with `deinit`.
@@ -43,7 +59,8 @@ pub const Outcome = struct {
 
     arena: std.heap.ArenaAllocator,
     /// The paths taken out of the index, in index order: git's `rm '<path>'`
-    /// lines.
+    /// lines. A file past a symbolic link on the disk is not the working
+    /// tree's: its path is here and the file stays.
     removed: []const []const u8 = &.{},
     /// Pathspecs that named only entries outside the sparse-checkout cone:
     /// git's advice to use `--sparse`, and its exit status 1.
@@ -137,60 +154,77 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     outcome.sparse_only = try sparse_only.toOwnedSlice(arena);
     if (!seen_any) return outcome;
 
-    const head_tree = try repo.headTree(io);
-    var status: ?checkout.Status = null;
-    defer if (status) |*s| s.deinit();
-    if (!options.force) if (wt) |work| {
-        var probe = try submodule.StatusProbe.init(gpa, io, repo, index, options.submodules);
-        defer probe.deinit();
-        status = try checkout.status(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(),
-            .head_tree = head_tree,
-            .untracked = .no,
-            .submodules = probe.probe(),
-        });
-    };
+    var rules = try repo.worktreeRules();
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    rules.attrs = &attrs;
+    rules.required_filters = try repo.requiredFilters(arena);
+    rules.filters = options.filters;
     for (picked.items) |p| if (p.gitlink) {
         if (!try submodule.gitmodulesStaged(gpa, io, repo, index)) return error.GitmodulesNotStaged;
         break;
     };
 
-    if (!options.cached) if (wt) |work| try absorbIfNeeded(gpa, io, repo, work, picked.items);
-    if (!options.force) if (try localChanges(arena, io, repo, picked.items, if (status) |*s| s else null, head_tree, index, options.cached, &outcome)) return outcome;
-
-    var removed: std.ArrayList([]const u8) = .empty;
-    for (picked.items) |p| {
-        try removed.append(arena, try arena.dupe(u8, p.path));
-        if (index.cache_tree) |*tree| tree.invalidate(p.path);
-        _ = index.remove(p.path);
+    if (wt) |work| {
+        if (!options.cached) try absorbIfNeeded(gpa, io, repo, work, picked.items, options.submodules.open);
+        if (!options.force) {
+            const check: LocalCheck = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .index = index, .work = .of(work), .rules = rules, .options = &options };
+            if (try check.run(picked.items, &outcome)) return outcome;
+        }
     }
-    outcome.removed = try removed.toOwnedSlice(arena);
+
+    outcome.removed = try takeOut(arena, index, picked.items);
     if (options.dry_run) return outcome;
 
     if (!options.cached) if (wt) |work| {
-        var any_removed = false;
-        var gitmodules_changed = false;
-        for (outcome.removed, picked.items) |path, p| {
-            if (p.gitlink) {
-                work.deleteTree(io, path) catch |err| return err;
-                any_removed = true;
-                if (try submodule.removeFromGitmodules(gpa, io, repo, index, path)) gitmodules_changed = true;
-                continue;
-            }
-            if (try removePath(io, work, path)) {
-                any_removed = true;
-            } else if (!any_removed) return error.RemoveFailed;
-        }
         // `stage_updated_gitmodules`.
-        if (gitmodules_changed) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(), .prefix = ".gitmodules", .stage_deletions = false });
+        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .prefix = ".gitmodules", .stage_deletions = false });
     };
     try locked.commit(io);
     return outcome;
 }
 
-/// `submodules_absorb_gitdir_if_needed`: a submodule about to go whose
-/// `.git` is a directory has it moved into the superproject first.
-fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picked: []const Picked) Self.Error!void {
+/// The picked paths out of the index together, every stage of each, in the
+/// index's own order, as they were picked. The result is theirs, in
+/// `arena`.
+fn takeOut(arena: Allocator, index: *Index, picked: []const Picked) Allocator.Error![]const []const u8 {
+    const paths = try arena.alloc([]const u8, picked.len);
+    for (picked, paths) |p, *path| path.* = try arena.dupe(u8, p.path);
+    index.removeMany(paths);
+    return paths;
+}
+
+/// The working tree's side of the removal: the file or the submodule at
+/// each of `paths`, and a submodule's `.gitmodules` section. Whether
+/// `.gitmodules` changed.
+fn removeFiles(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, index: *const Index, paths: []const []const u8, picked: []const Picked) Self.Error!bool {
+    var any_removed = false;
+    var gitmodules_changed = false;
+    // The directory last found to be the working tree's own: the paths are
+    // sorted, so a directory's files cost one look at what is above them.
+    var own: []const u8 = "";
+    for (paths, picked) |path, p| {
+        const parent = std.Io.Dir.path.dirnamePosix(path) orelse "";
+        const inside = std.mem.eql(u8, parent, own) or try checkout.realLeadingPath(io, work, path);
+        if (inside) own = parent;
+        if (p.gitlink) {
+            if (inside) try work.deleteTree(io, path);
+            any_removed = true;
+            if (try submodule.removeFromGitmodules(gpa, io, repo, index, path)) gitmodules_changed = true;
+            continue;
+        }
+        if (!inside or try removePath(io, work, path)) {
+            any_removed = true;
+        } else if (!any_removed) return error.RemoveFailed;
+    }
+    return gitmodules_changed;
+}
+
+/// `submodules_absorb_gitdir_if_needed`: a submodule about to go, and each
+/// one inside it, whose `.git` is a directory has it moved into the
+/// superproject first. One behind a symbolic link is
+/// `error.SymlinkInPath`, as git refuses it.
+fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picked: []const Picked, open: Repository.OpenOptions) Self.Error!void {
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(gpa);
     for (picked) |p| {
@@ -200,59 +234,143 @@ fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picke
             else => continue,
         };
         defer dir.close(io);
-        const stat = dir.statFile(io, ".git", .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        if (stat.kind == .directory) try paths.append(gpa, p.path);
+        if (try fs.statAt(io, dir, ".git") == null) continue;
+        try paths.append(gpa, p.path);
     }
     if (paths.items.len == 0) return;
-    _ = try submodule.absorbGitDirs(gpa, io, repo, .{ .paths = paths.items });
+    _ = try submodule.absorbGitDirs(gpa, io, repo, .{ .paths = paths.items, .open = open });
 }
 
-/// `check_local_mod`: each path's local change (the file is not what the
-/// index holds, or a submodule's working tree has changes) and staged
-/// change (the index is not `HEAD`), sorted into git's three refusals.
-/// Whether any was found.
-fn localChanges(
+/// `check_local_mod`: what the removal of each picked path would lose. It
+/// looks at the path itself, through whatever the disk has above it, and
+/// at no other.
+const LocalCheck = struct {
+    gpa: Allocator,
+    /// The outcome's.
     arena: Allocator,
     io: Io,
     repo: *Repository,
-    picked: []const Picked,
-    status: ?*const checkout.Status,
-    head_tree: ?Oid,
-    index: *const @import("../index/index.zig").Index,
-    cached: bool,
-    outcome: *Outcome,
-) Self.Error!bool {
-    _ = io;
-    _ = repo;
-    var both: std.ArrayList([]const u8) = .empty;
-    var staged_only: std.ArrayList([]const u8) = .empty;
-    var local_only: std.ArrayList([]const u8) = .empty;
-    for (picked) |p| {
-        const entry = index.find(p.path) orelse continue;
-        const state = if (status) |s| s.find(p.path) else null;
-        // A file already gone from the working tree, or one that is now a
-        // directory, is nothing to lose.
-        const unstaged = if (state) |s| s.unstaged else .unmodified;
-        if (unstaged == .deleted) continue;
-        var local = unstaged != .unmodified;
-        if (p.gitlink) if (state) |s| if (s.submodule) |sub| {
-            if (sub.modified_content or sub.untracked_content) local = true;
+    index: *const Index,
+    /// The working tree, the caller's.
+    work: aegis.own.Unowned(Io.Dir),
+    rules: checkout.Rules,
+    options: *const Options,
+
+    /// Each path's local change (the file is not what the index holds, or a
+    /// submodule has something its commit does not) and staged change (the
+    /// index is not `HEAD`), sorted into git's three refusals. Whether any
+    /// was found.
+    fn run(c: *const LocalCheck, picked: []const Picked, outcome: *Outcome) Self.Error!bool {
+        const cached = c.options.cached;
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        var head: Head = .{ .arena = scratch.allocator(), .io = c.io, .db = c.repo.objectDatabase(), .root = try c.repo.headTree(c.io) };
+        var asked: ?submodule.StatusProbe = null;
+        defer if (asked) |*probe| probe.deinit();
+        var both: std.ArrayList([]const u8) = .empty;
+        var staged_only: std.ArrayList([]const u8) = .empty;
+        var local_only: std.ArrayList([]const u8) = .empty;
+        for (picked) |p| {
+            // A conflicted path goes unasked, but for our side's submodule
+            // with something in its directory (`get_ours_cache_pos`).
+            const entry = (c.index.find(p.path) orelse c.index.findStage(p.path, 2) orelse continue).*;
+            if (entry.stage != 0 and entry.mode != .gitlink) continue;
+            // A file already gone from the working tree, or one that is now
+            // a directory, is nothing to lose.
+            const found = (try fs.statAt(c.io, c.work.get(), p.path)) orelse continue;
+            if (found.kind == .directory and entry.mode != .gitlink) continue;
+            if (entry.stage != 0 and found.kind == .directory and try isEmptyDirectory(c.io, c.work.get(), p.path)) continue;
+            const local = if (entry.mode == .gitlink) try c.submoduleChanged(&asked, entry, found) else try c.fileChanged(entry);
+            const in_head = try head.find(p.path);
+            const staged = in_head == null or in_head.?.mode != entry.mode or !in_head.?.oid.eql(entry.oid);
+            if (local and staged) {
+                if (!cached or !entry.intent_to_add) try both.append(c.arena, try c.arena.dupe(u8, p.path));
+            } else if (!cached) {
+                if (staged) try staged_only.append(c.arena, try c.arena.dupe(u8, p.path));
+                if (local) try local_only.append(c.arena, try c.arena.dupe(u8, p.path));
+            }
+        }
+        outcome.staged_and_local = try both.toOwnedSlice(c.arena);
+        outcome.staged = try staged_only.toOwnedSlice(c.arena);
+        outcome.local = try local_only.toOwnedSlice(c.arena);
+        return outcome.refused();
+    }
+
+    fn fileChanged(c: *const LocalCheck, entry: index_mod.Entry) Self.Error!bool {
+        // An intent to add has no content the index could give back.
+        if (entry.intent_to_add) return true;
+        // git's `ie_match_stat` takes it as the index has it. An entry out
+        // of the sparse checkout is on the disk after all, or it would not
+        // be asked, and git's index reader has it as any other then.
+        if (entry.assume_valid) return false;
+        return checkout.differsFromIndex(c.gpa, c.io, c.work.get(), .{
+            .index = c.index,
+            .entry = entry,
+            .db = c.repo.objectDatabase(),
+            .programs = c.options.programs,
+        }, c.rules);
+    }
+
+    /// `ie_match_stat` and `bad_to_remove_submodule`: another commit checked
+    /// out, or anything in the directory a clone would not bring back.
+    /// `asked` asks each submodule `for_removal`; made for the first one.
+    fn submoduleChanged(c: *const LocalCheck, asked: *?submodule.StatusProbe, entry: index_mod.Entry, found: fs.Entry) Self.Error!bool {
+        if (found.kind != .directory) return true;
+        if (asked.* == null) {
+            var options = c.options.submodules;
+            options.for_removal = true;
+            options.programs = options.programs orelse c.options.programs;
+            asked.* = try submodule.StatusProbe.init(c.gpa, c.io, c.repo, c.index, options);
+        }
+        const state = try asked.*.?.probe().inspect(c.io, entry.path, entry.oid);
+        return !state.isClean();
+    }
+};
+
+/// `HEAD`'s tree asked path by path, each directory of it read once, when
+/// the first path in it is asked for.
+const Head = struct {
+    /// Holds what was read.
+    arena: Allocator,
+    io: Io,
+    db: *odb_mod.Odb,
+    /// `null` on an unborn branch, which has nothing.
+    root: ?Oid,
+    entries: std.StringHashMapUnmanaged(checkout.TreeEntry) = .empty,
+    read: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn find(h: *Head, path: []const u8) Self.Error!?checkout.TreeEntry {
+        try h.readDirectory(std.Io.Dir.path.dirnamePosix(path) orelse "");
+        return h.entries.get(path);
+    }
+
+    fn readDirectory(h: *Head, dir: []const u8) Self.Error!void {
+        if (h.read.contains(dir)) return;
+        try h.read.put(h.arena, try h.arena.dupe(u8, dir), {});
+        const root = h.root orelse return;
+        const oid = if (dir.len == 0) root else blk: {
+            const above = (try h.find(dir)) orelse return;
+            if (above.mode != .tree) return;
+            break :blk above.oid;
         };
-        const staged = head_tree == null or (if (state) |s| s.staged != .unmodified else false);
-        if (local and staged) {
-            if (!cached or !entry.intent_to_add) try both.append(arena, p.path);
-        } else if (!cached) {
-            if (staged) try staged_only.append(arena, p.path);
-            if (local) try local_only.append(arena, p.path);
+        const found = try h.db.read(h.io, oid);
+        defer h.db.allocator().free(found.bytes);
+        if (found.type != .tree) return;
+        const tree: object.Tree = .parse(h.db.objectFormat(), found.bytes);
+        var it = tree.iterate();
+        while (try it.next()) |entry| {
+            const path = if (dir.len == 0) try h.arena.dupe(u8, entry.name) else try h.arena.print("{s}/{s}", .{ dir, entry.name });
+            try h.entries.put(h.arena, path, .{ .mode = entry.mode, .oid = entry.oid });
         }
     }
-    outcome.staged_and_local = try both.toOwnedSlice(arena);
-    outcome.staged = try staged_only.toOwnedSlice(arena);
-    outcome.local = try local_only.toOwnedSlice(arena);
-    return outcome.refused();
+};
+
+/// git's `is_empty_dir`.
+fn isEmptyDirectory(io: Io, work: Io.Dir, path: []const u8) Self.Error!bool {
+    var dir = try work.openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    return try it.next(io) == null;
 }
 
 /// `remove_path`: the file, then each directory above it left empty.
@@ -268,4 +386,34 @@ fn removePath(io: Io, work: Io.Dir, path: []const u8) Io.Cancelable!bool {
         if (!try fs.removeIfEmpty(io, work, d)) break;
     }
     return true;
+}
+
+test "the paths a removal takes leave the index in one pass over its entries" {
+    const gpa = std.testing.allocator;
+    var moved: [2]u64 = undefined;
+    for ([_]usize{ 32, 64 }, &moved) |n, *cost| {
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+        var index: Index = .initEmpty(gpa, .sha1);
+        defer index.deinit();
+        const oid = try Oid.parse(.sha1, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        const entries = try arena.alloc(index_mod.Entry, 2 * n);
+        for (0..n) |i| {
+            entries[i] = .{ .path = try arena.print("a/{d:0>3}", .{i}), .oid = oid, .mode = .file };
+            entries[n + i] = .{ .path = try arena.print("z/{d:0>3}", .{i}), .oid = oid, .mode = .file };
+        }
+        try index.addMany(entries);
+        const picked = try arena.alloc(Picked, n);
+        for (index.items()[0..n], picked) |entry, *p| p.* = .{ .path = entry.path, .gitlink = false };
+
+        const before = index.entries_moved;
+        const taken = try takeOut(arena, &index, picked);
+        cost.* = index.entries_moved - before;
+        try std.testing.expect(taken.len == n and index.items().len == n);
+        try std.testing.expectEqualStrings("a/000", taken[0]);
+        try std.testing.expectEqualStrings("z/000", index.items()[0].path);
+    }
+    // Twice the paths, twice the moves.
+    try std.testing.expect(moved[1] <= 2 * moved[0]);
 }

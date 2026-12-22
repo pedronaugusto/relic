@@ -27,6 +27,8 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const sorting = @import("../sorting.zig");
 const similarity = @import("similarity.zig");
+const attributes = @import("../patterns.zig").attributes;
+const driver_mod = @import("driver.zig");
 
 const Oid = hash.Oid;
 
@@ -34,7 +36,10 @@ const Oid = hash.Oid;
 pub const Error = error{
     /// A path's object is not a blob.
     NotABlob,
-} || Allocator.Error || odb_mod.Error;
+    /// A `diff.<name>.binary` that is neither a boolean nor `auto`, which
+    /// git dies on.
+    InvalidDriverBinary,
+} || Allocator.Error || odb_mod.Error || attributes.Error;
 
 /// A mode as git keeps it, 0 for none.
 pub const Mode = u32;
@@ -121,35 +126,43 @@ pub const Options = struct {
     /// hash to, as git's `hash_filespec` names a file it read from the
     /// working tree.
     contents: ?*const std.AutoHashMapUnmanaged(Oid, []const u8) = null,
+    /// The diff drivers the files take, which may say a file is text or
+    /// binary whatever its bytes, and so whether the carriage returns of
+    /// its line ends are scored.
+    drivers: driver_mod.Drivers = .{},
 };
 
 /// What the pairing reports back.
 pub const Outcome = struct {
-    /// When the scoring was skipped for want of a higher limit, the limit
-    /// that would have run it; otherwise 0.
+    /// When the scoring was skipped for want of a higher limit, or left out
+    /// the unchanged files `--find-copies-harder` offers, the limit that
+    /// would have run it whole; otherwise 0.
     needed_limit: u64 = 0,
 };
 
 /// Pair the additions and deletions in `queue`, as `diffcore_rename`
 /// does, and write the queue back as git does: a rename or copy stands
 /// where its destination stood, and a deletion whose file went somewhere is
-/// gone. Everything allocated is `arena`'s.
+/// gone. What the queue and the maps of `options` are given is `arena`'s;
+/// what the search needs besides goes when it ends.
 pub fn detect(arena: Allocator, io: Io, db: *odb_mod.Odb, queue: *std.ArrayList(*Pair), options: Options) rename.Error!Outcome {
-    var r: Run = .{ .arena = arena, .io = io, .db = db, .options = options };
+    var scratch: std.heap.ArenaAllocator = .init(db.allocator());
+    defer scratch.deinit();
+    var r: Run = .{ .arena = arena, .scratch = scratch.allocator(), .io = io, .db = db, .options = options };
     const empty = hash.Hasher.object(db.objectFormat(), "blob", "");
     for (queue.items) |p| {
         if (!p.one.valid()) {
             if (!p.two.valid()) continue;
             if (options.single_follow) |only| if (!std.mem.eql(u8, only, p.two.path)) continue;
             if (!options.rename_empty and p.two.oid.eql(empty)) continue;
-            try r.dst.append(arena, .{ .p = p });
+            try r.dst.append(r.scratch, .{ .p = p });
         } else if (!options.rename_empty and p.one.oid.eql(empty)) {
             continue;
         } else if (!p.unmerged and !p.two.valid()) {
-            try r.src.append(arena, .{ .p = p, .score = p.score });
+            try r.src.append(r.scratch, .{ .p = p, .score = p.score });
         } else if (options.copies) {
             p.one.rename_used += 1;
-            try r.src.append(arena, .{ .p = p, .score = p.score });
+            try r.src.append(r.scratch, .{ .p = p, .score = p.score });
         }
     }
     var minimum = options.minimum_score;
@@ -200,8 +213,19 @@ const Src = struct { p: *Pair, score: u32 };
 const Dst = struct { p: *Pair, is_rename: bool = false };
 const Score = struct { src: i32 = -1, dst: i32 = -1, score: u32 = 0, name_score: i32 = 0 };
 
+/// What is known of one side of the pairs it is scored in: its size, and
+/// its spans once a pair's sizes leave something to score.
+const Side = struct { path: []const u8, oid: Oid, size: ?u64 = null, spans: ?similarity.Spans = null };
+
+/// A blob, and what the driver of a path it stands at says of it: its spans
+/// are the same wherever that is.
+const Counted = struct { oid: Oid, binary: ?bool };
+
 const Run = struct {
+    /// What the caller keeps comes from here: the maps of `options`.
     arena: Allocator,
+    /// What goes when the search ends.
+    scratch: Allocator,
     io: Io,
     db: *odb_mod.Odb,
     options: Options,
@@ -209,41 +233,73 @@ const Run = struct {
     dst: std.ArrayList(Dst) = .empty,
     idx_map: std.StringHashMapUnmanaged(i64) = .empty,
     dir_rename_guess: std.StringHashMapUnmanaged([]const u8) = .empty,
-    blobs: std.AutoHashMapUnmanaged(Oid, []const u8) = .empty,
-    /// Each blob's spans, counted the first time it is scored.
-    spans: std.AutoHashMapUnmanaged(Oid, similarity.Spans) = .empty,
+    /// Each blob's size, read the first time it is weighed.
+    sizes: std.AutoHashMapUnmanaged(Oid, u64) = .empty,
+    /// Each blob's spans, counted the first time it is scored. The blob
+    /// itself is let go once they are.
+    spans: std.AutoHashMapUnmanaged(Counted, similarity.Spans) = .empty,
     /// `dir_rename_info.setup`: whether directory renames are tracked.
     setup: bool = false,
     needed_limit: u64 = 0,
+    /// How many sources the search for identical files looked at, which is
+    /// what it costs.
+    looked: usize = 0,
 
-    fn blob(r: *Run, oid: Oid) Error![]const u8 {
-        if (r.blobs.get(oid)) |bytes| return bytes;
-        if (r.options.contents) |held| {
-            if (held.get(oid)) |bytes| return bytes;
-        }
-        const found = try r.db.read(r.io, oid);
-        defer r.db.allocator().free(found.bytes);
-        if (found.type != .blob) return error.NotABlob;
-        const bytes = try r.arena.dupe(u8, found.bytes);
-        try r.blobs.put(r.arena, oid, bytes);
-        return bytes;
+    /// The size of `oid`'s blob, for which it is not read.
+    fn sizeOf(r: *Run, oid: Oid) Error!u64 {
+        if (r.options.contents) |held| if (held.get(oid)) |bytes| return bytes.len;
+        if (r.sizes.get(oid)) |size| return size;
+        const header = try r.db.readHeader(r.io, oid);
+        if (header.type != .blob) return error.NotABlob;
+        try r.sizes.put(r.scratch, oid, header.size);
+        return header.size;
     }
 
-    /// The spans of `oid`'s blob, counted once.
-    fn spansOf(r: *Run, oid: Oid) Error!similarity.Spans {
-        if (r.spans.get(oid)) |found| return found;
-        const counted = try similarity.spans(r.arena, try r.blob(oid));
-        try r.spans.put(r.arena, oid, counted);
-        return counted;
+    /// The spans of the regular file `side`, counted once for its blob.
+    fn spansOf(r: *Run, side: *const Side) Error!similarity.Spans {
+        const drivers = r.options.drivers;
+        const taken = try drivers.of(r.scratch, r.io, .{ .path = side.path, .mode = .file });
+        const what: Counted = .{ .oid = side.oid, .binary = try taken.says(drivers.config) };
+        if (r.spans.get(what)) |found| return found;
+        if (r.options.contents) |held| if (held.get(what.oid)) |bytes| return r.countSpans(what, bytes);
+        const found = try r.db.read(r.io, what.oid);
+        defer r.db.allocator().free(found.bytes);
+        if (found.type != .blob) return error.NotABlob;
+        return r.countSpans(what, found.bytes);
+    }
+
+    /// Count the spans of `bytes`, which are `what`'s, and keep them alone:
+    /// counting takes more room than what it comes to.
+    fn countSpans(r: *Run, what: Counted, bytes: []const u8) Allocator.Error!similarity.Spans {
+        const gpa = r.db.allocator();
+        var counted = try similarity.spansAs(gpa, bytes, what.binary orelse attributes.isBinaryForDiff(bytes));
+        defer counted.deinit(gpa);
+        const kept: similarity.Spans = .{ .size = counted.size, .entries = try r.scratch.dupe(similarity.Span, counted.entries) };
+        try r.spans.put(r.scratch, what, kept);
+        return kept;
     }
 
     /// `estimate_similarity`.
     fn estimate(r: *Run, one: *const Spec, two: *const Spec, minimum: u32) Error!u32 {
         if (!isReg(one.mode) or !isReg(two.mode)) return 0;
-        // The sizes first: a pair they rule out is not cut into spans.
-        if (similarity.sizesRuleOut((try r.blob(one.oid)).len, (try r.blob(two.oid)).len, minimum)) return 0;
-        const src = try r.spansOf(one.oid);
-        const dst = try r.spansOf(two.oid);
+        var from: Side = .{ .path = one.path, .oid = one.oid };
+        var into: Side = .{ .path = two.path, .oid = two.oid };
+        return r.estimateSides(&from, &into, minimum);
+    }
+
+    /// `estimate` of two regular files, each side keeping what is learned of
+    /// it for the next pair it is in. The sizes come first: a pair they rule
+    /// out has neither blob read.
+    fn estimateSides(r: *Run, from: *Side, into: *Side, minimum: u32) Error!u32 {
+        const src_size = from.size orelse try r.sizeOf(from.oid);
+        from.size = src_size;
+        const dst_size = into.size orelse try r.sizeOf(into.oid);
+        into.size = dst_size;
+        if (similarity.sizesRuleOut(src_size, dst_size, minimum)) return 0;
+        const src = from.spans orelse try r.spansOf(from);
+        from.spans = src;
+        const dst = into.spans orelse try r.spansOf(into);
+        into.spans = dst;
         return similarity.scoreSpans(&src, &dst, minimum);
     }
 
@@ -311,22 +367,42 @@ const Run = struct {
         return splitLast(path).component;
     }
 
-    /// `find_exact_renames`.
-    fn findExactRenames(r: *Run) usize {
+    /// `find_exact_renames`: each destination looks only at the sources of
+    /// its own object, found by name and in their order.
+    fn findExactRenames(r: *Run) Allocator.Error!usize {
+        const none = std.math.maxInt(usize);
+        // The first source of each object, and after each source the next
+        // one of its object: filled from the last, as git fills its table.
+        var first: std.AutoHashMapUnmanaged(Oid, usize) = .empty;
+        const next = try r.scratch.alloc(usize, r.src.items.len);
+        var i = r.src.items.len;
+        while (i > 0) {
+            i -= 1;
+            const found = try first.getOrPut(r.scratch, r.src.items[i].p.one.oid);
+            next[i] = if (found.found_existing) found.value_ptr.* else none;
+            found.value_ptr.* = i;
+        }
         var renames: usize = 0;
         for (r.dst.items, 0..) |d, dst_index| {
             const target = d.p.two;
             var best: ?usize = null;
             var best_score: i32 = -1;
             var tries: u32 = 100;
-            for (r.src.items, 0..) |s, src_index| {
-                const source = s.p.one;
-                if (!source.oid.eql(target.oid)) continue;
+            var link = first.getPtr(target.oid) orelse continue;
+            while (link.* != none) {
+                const src_index = link.*;
+                const source = r.src.items[src_index].p.one;
+                r.looked += 1;
+                if (source.rename_used != 0 and !r.options.copies) {
+                    // Gone, and to every later destination too.
+                    link.* = next[src_index];
+                    continue;
+                }
+                link = &next[src_index];
                 if (!isReg(source.mode) or !isReg(target.mode)) {
                     if (source.mode != target.mode) continue;
                 }
                 var score: i32 = if (source.rename_used == 0) 1 else 0;
-                if (source.rename_used != 0 and !r.options.copies) continue;
                 score += if (basenameSame(source.path, target.path)) 1 else 0;
                 if (score > best_score) {
                     best = src_index;
@@ -365,7 +441,7 @@ const Run = struct {
         r.setup = true;
         for (r.dst.items, 0..) |d, i| {
             if (!d.is_rename) {
-                try r.idx_map.put(r.arena, d.p.two.path, @intCast(i));
+                try r.idx_map.put(r.scratch, d.p.two.path, @intCast(i));
                 continue;
             }
             try r.updateDirRenameCounts(d.p.one.path, d.p.two.path);
@@ -390,14 +466,14 @@ const Run = struct {
                     best = c.key;
                 }
             }
-            try r.dir_rename_guess.put(r.arena, entry.key, best orelse "");
+            try r.dir_rename_guess.put(r.scratch, entry.key, best orelse "");
         }
     }
 
     fn idxPossibleRename(r: *Run, filename: []const u8) Allocator.Error!i64 {
         if (!r.setup) return -1;
         const new_dir = r.dir_rename_guess.get(dirname(filename)) orelse return -1;
-        const new_path = try std.mem.concat(r.arena, u8, &.{ new_dir, "/", basename(filename) });
+        const new_path = try std.mem.concat(r.scratch, u8, &.{ new_dir, "/", basename(filename) });
         return r.idx_map.get(new_path) orelse -1;
     }
 
@@ -408,12 +484,12 @@ const Run = struct {
         var dests: std.StringHashMapUnmanaged(i64) = .empty;
         for (r.src.items, 0..) |s, i| {
             const base = basename(s.p.one.path);
-            if (sources.contains(base)) try sources.put(r.arena, base, -1) else try sources.put(r.arena, base, @intCast(i));
+            if (sources.contains(base)) try sources.put(r.scratch, base, -1) else try sources.put(r.scratch, base, @intCast(i));
         }
         for (r.dst.items, 0..) |d, i| {
             if (d.is_rename) continue;
             const base = basename(d.p.two.path);
-            if (dests.contains(base)) try dests.put(r.arena, base, -1) else try dests.put(r.arena, base, @intCast(i));
+            if (dests.contains(base)) try dests.put(r.scratch, base, -1) else try dests.put(r.scratch, base, @intCast(i));
         }
         for (r.src.items, 0..) |s, i| {
             const filename = s.p.one.path;
@@ -542,8 +618,16 @@ const Run = struct {
         return count;
     }
 
+    /// Whether scoring so many pairs is past the limit, a square of
+    /// `rename_limit` on a side.
+    fn overLimit(r: *const Run, num_destinations: usize, num_sources: usize) bool {
+        if (r.options.rename_limit <= 0) return false;
+        const limit: u64 = @intCast(r.options.rename_limit);
+        return @as(u128, num_destinations) * num_sources > @as(u128, limit) * limit;
+    }
+
     fn run(r: *Run, minimum_score: u32) Error!void {
-        var rename_count = r.findExactRenames();
+        var rename_count = try r.findExactRenames();
         if (minimum_score == similarity.max_score) return;
 
         if (r.options.copies) {
@@ -561,34 +645,32 @@ const Run = struct {
         const num_sources = r.src.items.len;
         if (num_destinations == 0 or num_sources == 0) return;
 
-        // `too_many_rename_candidates`.
-        if (r.options.rename_limit > 0) {
-            const limit: u64 = @intCast(r.options.rename_limit);
-            if (@as(u128, num_destinations) * num_sources > @as(u128, limit) * limit) {
-                r.needed_limit = @max(num_sources, num_destinations);
-                return;
-            }
+        // `too_many_rename_candidates`: past the limit with the unchanged
+        // files `--find-copies-harder` offers, the changed ones are scored
+        // alone where they are within it, as under `-C`.
+        var skip_unmodified = false;
+        if (r.overLimit(num_destinations, num_sources)) {
+            r.needed_limit = @max(num_sources, num_destinations);
+            var changed: usize = 0;
+            for (r.src.items) |s| changed += @intFromBool(!unmodified(s.p));
+            if (r.overLimit(num_destinations, changed)) return;
+            skip_unmodified = true;
         }
 
         var mx: std.ArrayList(Score) = .empty;
-        // Every source's spans, counted the first time a pair needs them,
-        // as git keeps them on the file: the matrix is then comparisons.
-        const src_spans = try r.arena.alloc(?similarity.Spans, r.src.items.len);
-        @memset(src_spans, null);
+        // What is learned of each source, as git keeps it on the file: the
+        // matrix is then comparisons.
+        const sources = try r.scratch.alloc(Side, r.src.items.len);
+        for (sources, r.src.items) |*side, s| side.* = .{ .path = s.p.one.path, .oid = s.p.one.oid };
         for (r.dst.items, 0..) |d, i| {
             if (d.is_rename) continue;
             var m4: [4]Score = .{ .{}, .{}, .{}, .{} };
-            var dst_spans: ?similarity.Spans = null;
-            for (r.src.items, 0..) |s, j| {
+            const two = d.p.two;
+            var into: Side = .{ .path = two.path, .oid = two.oid };
+            for (r.src.items, sources, 0..) |s, *from, j| {
+                if (skip_unmodified and unmodified(s.p)) continue;
                 const one = s.p.one;
-                const two = d.p.two;
-                const score: u32 = if (!isReg(one.mode) or !isReg(two.mode)) 0 else blk: {
-                    const a = src_spans[j] orelse try r.spansOf(one.oid);
-                    src_spans[j] = a;
-                    const b = dst_spans orelse try r.spansOf(two.oid);
-                    dst_spans = b;
-                    break :blk similarity.scoreSpans(&a, &b, minimum_score);
-                };
+                const score: u32 = if (!isReg(one.mode) or !isReg(two.mode)) 0 else try r.estimateSides(from, &into, minimum_score);
                 const this: Score = .{
                     .score = score,
                     .name_score = if (basenameSame(one.path, two.path)) 1 else 0,
@@ -597,9 +679,9 @@ const Run = struct {
                 };
                 recordIfBetter(&m4, this);
             }
-            try mx.appendSlice(r.arena, &m4);
+            try mx.appendSlice(r.scratch, &m4);
         }
-        try sorting.stable(Score, r.arena, mx.items, {}, lessThanScore);
+        try sorting.stable(Score, r.scratch, mx.items, {}, lessThanScore);
         _ = try r.findRenames(mx.items, minimum_score, false);
         if (r.options.copies) _ = try r.findRenames(mx.items, minimum_score, true);
     }
@@ -613,7 +695,7 @@ const Run = struct {
         var it = counts_map.iterator();
         while (it.next()) |entry| {
             if ((dirs_removed.get(entry.key) orelse DirRelevance.not_relevant) == DirRelevance.not_relevant) {
-                try to_remove.append(r.arena, entry.key);
+                try to_remove.append(r.scratch, entry.key);
                 continue;
             }
             if (entry.value.contains(unknown_dir)) try entry.value.remove(r.arena, unknown_dir);
@@ -767,4 +849,53 @@ pub fn GitMapIterator(comptime Map: type) type {
             }
         }
     };
+}
+
+//=========================================================================
+// Tests
+//=========================================================================
+
+const expect = @import("../testing/expect.zig");
+
+/// Pair `n` files moved from one directory to another, each with contents
+/// of its own or all with the `same`, and return how many sources that took
+/// a look at.
+fn lookedAt(n: usize, same: bool) !usize {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Run = .{ .arena = a, .scratch = a, .io = undefined, .db = undefined, .options = .{} };
+    const absent = Oid.zero(.sha1);
+    for (0..n) |i| {
+        const oid = hash.Hasher.object(.sha1, "blob", try a.print("{d}\n", .{if (same) 0 else i}));
+        const from = try a.print("from/{d}", .{i});
+        const to = try a.print("to/{d}", .{i});
+        const specs = try a.create([4]Spec);
+        specs.* = .{
+            .{ .path = from, .mode = 0o100644, .oid = oid },
+            .{ .path = from, .oid = absent },
+            .{ .path = to, .oid = absent },
+            .{ .path = to, .mode = 0o100644, .oid = oid },
+        };
+        const pairs = try a.create([2]Pair);
+        pairs.* = .{ .{ .one = &specs[0], .two = &specs[1] }, .{ .one = &specs[2], .two = &specs[3] } };
+        try r.src.append(a, .{ .p = &pairs[0], .score = 0 });
+        try r.dst.append(a, .{ .p = &pairs[1] });
+    }
+    try expect.equal(n, try r.findExactRenames());
+    // The most similar of the identical sources is the one of the same name.
+    for (r.src.items, r.dst.items) |s, d| try std.testing.expectEqualStrings(s.p.one.path, d.p.one.path);
+    return r.looked;
+}
+
+test "a file moved unchanged is looked for among the files of its contents, not among all that moved" {
+    for ([_]usize{ 500, 2000 }) |n| {
+        for ([_]bool{ false, true }) |same| {
+            const looked = try lookedAt(n, same);
+            if (looked > 2 * n) {
+                std.debug.print("{d} files moved, {d} sources looked at\n", .{ n, looked });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }

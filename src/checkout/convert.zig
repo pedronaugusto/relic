@@ -192,7 +192,12 @@ pub const Session = struct {
     pub const FileInputs = struct { path: []const u8, size: u64, applied: attributes.Attributes };
     pub const GitInputs = struct { path: []const u8, bytes: []const u8, applied: attributes.Attributes };
     pub const WorktreeInputs = struct { path: []const u8, blob: []const u8, applied: attributes.Attributes };
-    pub const ToGitOptions = struct { storing: native.Storing = .store };
+    pub const ToGitOptions = struct {
+        storing: native.Storing = .store,
+        /// git's `CONV_EOL_KEEP_CRLF`: the line endings stay as the file has
+        /// them, and everything else is converted.
+        keep_crlf: bool = false,
+    };
 
     /// Read `path` from the working tree and convert it for storage. `size`
     /// is what a stat said, a hint for the read. A file relic's own LFS
@@ -202,15 +207,14 @@ pub const Session = struct {
         const path = inputs.path;
         const size = inputs.size;
         const applied = inputs.applied;
-        const storing = options.storing;
         if (attributes.unsupported(applied, &.{}) != null) return error.UnsupportedAttribute;
         const resolved = try s.resolve(path, applied);
         if (resolved == .native) {
-            const pointer_bytes = try (try s.nativeOf()).cleanFile(a, s.io, .{ .path = path, .storing = storing });
-            return s.afterFilter(a, path, pointer_bytes, applied, storing);
+            const pointer_bytes = try (try s.nativeOf()).cleanFile(a, s.io, .{ .path = path, .storing = options.storing });
+            return s.afterFilter(a, path, pointer_bytes, applied, options);
         }
         const bytes = try fs.readFileSized(a, s.io, s.options.wt.get(), path, .{ .size = size, .max_bytes = 1 << 31 });
-        return s.convertToGit(a, path, bytes, applied, resolved, storing);
+        return s.convertToGit(a, path, bytes, applied, resolved, options);
     }
 
     /// Whether storing a file at `path` would change it, as git's
@@ -231,10 +235,9 @@ pub const Session = struct {
         const path = inputs.path;
         const bytes = inputs.bytes;
         const applied = inputs.applied;
-        const storing = options.storing;
         if (attributes.unsupported(applied, &.{}) != null) return error.UnsupportedAttribute;
         const resolved = try s.resolve(path, applied);
-        return s.convertToGit(a, path, bytes, applied, resolved, storing);
+        return s.convertToGit(a, path, bytes, applied, resolved, options);
     }
 
     fn convertToGit(
@@ -244,20 +247,21 @@ pub const Session = struct {
         bytes: []const u8,
         applied: attributes.Attributes,
         resolved: filter.Drivers.Resolved,
-        storing: native.Storing,
+        options: ToGitOptions,
     ) ErrorNamespace.Error!ToGit {
         var cleaned = bytes;
         switch (resolved) {
             .none => {},
-            .native => cleaned = try (try s.nativeOf()).clean(a, s.io, .{ .bytes = bytes, .storing = storing }),
+            .native => cleaned = try (try s.nativeOf()).clean(a, s.io, .{ .bytes = bytes, .storing = options.storing }),
             .program => |driver| {
                 if (try s.clean(a, path, driver, bytes)) |out| cleaned = out;
             },
         }
-        return s.afterFilter(a, path, cleaned, applied, storing);
+        return s.afterFilter(a, path, cleaned, applied, options);
     }
 
-    fn afterFilter(s: *Session, a: Allocator, path: []const u8, filtered: []const u8, applied: attributes.Attributes, storing: native.Storing) ErrorNamespace.Error!ToGit {
+    fn afterFilter(s: *Session, a: Allocator, path: []const u8, filtered: []const u8, applied: attributes.Attributes, options: ToGitOptions) ErrorNamespace.Error!ToGit {
+        const storing = options.storing;
         var bytes = filtered;
         if (try encodingOf(applied)) |e| {
             bytes = encoding.toUtf8(a, e, filtered) catch |err| switch (err) {
@@ -274,11 +278,14 @@ pub const Session = struct {
                 if (!std.mem.eql(u8, back, filtered)) return error.WorkingTreeEncodingRoundtrip;
             }
         }
-        var stored: attributes.Stored = .{};
-        if (attributes.crlfAction(applied, s.options.core).isAuto() and std.mem.find(u8, bytes, "\r\n") != null) {
-            stored.has_crlf = try s.storedHasCrlf(path);
+        var crlf: attributes.Conversion = .{ .bytes = bytes, .owned = false };
+        if (!options.keep_crlf) {
+            var stored: attributes.Stored = .{};
+            if (attributes.crlfAction(applied, s.options.core).isAuto() and std.mem.find(u8, bytes, "\r\n") != null) {
+                stored.has_crlf = try s.storedHasCrlf(path);
+            }
+            crlf = try attributes.toGitStored(a, bytes, applied, s.options.core, stored);
         }
-        const crlf = try attributes.toGitStored(a, bytes, applied, s.options.core, stored);
         const ident = if (identOn(applied)) try identToGit(a, crlf.bytes) else null;
         return .{ .bytes = ident orelse crlf.bytes, .irreversible = crlf.irreversible };
     }
@@ -314,6 +321,27 @@ pub const Session = struct {
                 .bytes => |text| .{ .bytes = text },
                 .delayed => .delayed,
             },
+        }
+    }
+
+    /// Refuse a file at `path` that `toWorktree` would refuse whatever its
+    /// blob holds: one with an attribute or a `working-tree-encoding` this
+    /// does not convert, or a required filter with no driver, no permission
+    /// to run it or no smudge command, which git dies on. An operation asks
+    /// this of everything it will write before it changes anything. Nothing
+    /// is run.
+    pub fn verifyToWorktree(s: *Session, path: []const u8, applied: attributes.Attributes) ErrorNamespace.Error!void {
+        if (attributes.unsupported(applied, &.{}) != null) return error.UnsupportedAttribute;
+        _ = try encodingOf(applied);
+        const driver = switch (try s.resolve(path, applied)) {
+            .none, .native => return,
+            .program => |found| found,
+        };
+        if (!driver.required) return;
+        if (s.options.programs == null) {
+            _ = try s.passOver(path, driver, .needs_program, "");
+        } else if (driver.process == null and driver.smudge == null) {
+            _ = try s.passOver(path, driver, .no_command, "");
         }
     }
 
@@ -369,7 +397,7 @@ pub const Session = struct {
         const index = s.options.index;
         s.options.index = null;
         defer s.options.index = index;
-        return (try s.convertToGit(a, path, out, applied, resolved, .hash_only)).bytes;
+        return (try s.convertToGit(a, path, out, applied, resolved, .{ .storing = .hash_only })).bytes;
     }
 
     /// The name `working-tree-encoding` gives, as written; `encodingOf`

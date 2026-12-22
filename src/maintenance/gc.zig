@@ -8,7 +8,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
-const object = @import("../object/object.zig");
+const odb_mod = @import("../odb/odb.zig");
+const commit_graph = @import("../odb/commit_graph.zig");
+const walk_commit = @import("../walk/commit.zig");
 const refs_mod = @import("../refs/refs.zig");
 const fs = @import("../fs/fs.zig");
 const ref_names = @import("../names.zig").ref;
@@ -148,8 +150,10 @@ pub fn expireReflogs(gpa: Allocator, io: Io, repo: *Repository, options: ReflogE
     const arena = arena_instance.allocator();
     const settings = try Settings.read(arena, repo.configuration(), options.clock);
     const names = options.refs orelse try repo.refStore().logNames(gpa, arena, io, .{ .every_worktree = !options.single_worktree });
+    var history: History = .init(gpa, repo);
+    defer history.deinit();
     for (names) |name| {
-        var keeper: Keeper = .{ .gpa = gpa, .io = io, .repo = repo, .ref = name, .policy = try settings.forRef(arena, name, options) };
+        var keeper: Keeper = .{ .gpa = gpa, .io = io, .repo = repo, .history = &history, .ref = name, .policy = try settings.forRef(arena, name, options) };
         defer keeper.deinit();
         // Another worktree's own log is written by a store opened in it,
         // under the same lock git's takes; the keeper reads by the full
@@ -185,7 +189,9 @@ pub fn countExpiring(gpa: Allocator, io: Io, repo: *Repository, inputs: CountInp
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const settings = try Settings.read(arena, repo.configuration(), clock);
-    var keeper: Keeper = .{ .gpa = gpa, .io = io, .repo = repo, .ref = ref, .policy = try settings.forRef(arena, ref, .{ .clock = clock }) };
+    var history: History = .init(gpa, repo);
+    defer history.deinit();
+    var keeper: Keeper = .{ .gpa = gpa, .io = io, .repo = repo, .history = &history, .ref = ref, .policy = try settings.forRef(arena, ref, .{ .clock = clock }) };
     defer keeper.deinit();
     var log = try repo.refStore().readLog(gpa, io, ref);
     defer log.deinit();
@@ -209,9 +215,14 @@ const Keeper = struct {
     policy: Policy,
     /// git's `unreachable_expire_kind`, once prepared.
     kind: ?Kind = null,
-    /// The commits the tips reach, walked the first time an entry asks.
-    reached: ?Oid.Set = null,
+    /// The commits the tips are known to reach, `marked` once an entry has
+    /// asked.
+    reached: Oid.Set = .empty,
+    marked: bool = false,
+    /// What is still to be walked from: the ref's tip, or every ref's, and
+    /// after a walk that stopped at a date, what lies below it.
     tips: std.ArrayList(Oid) = .empty,
+    history: *History,
     /// What went wrong reading the objects: every entry from there on is
     /// kept, and `expireReflogs` reports it.
     failure: ?Self.Error = null,
@@ -226,7 +237,7 @@ const Keeper = struct {
     };
 
     fn deinit(k: *Keeper) void {
-        if (k.reached) |*set| set.deinit(k.gpa);
+        k.reached.deinit(k.gpa);
         k.tips.deinit(k.gpa);
     }
 
@@ -293,31 +304,91 @@ const Keeper = struct {
 
     /// git's `is_unreachable`: whether `oid` names a commit the tips do
     /// not reach. The null name, and anything not a commit, is reached.
+    /// History older than the log's expiry is walked only for a commit not
+    /// found above it: what an entry still in the log names is seldom older.
     fn isUnreachable(k: *Keeper, oid: Oid) Self.Error!bool {
         const commit = (try k.commitOf(oid)) orelse return false;
-        if (k.reached == null) k.reached = try k.walk();
-        return !k.reached.?.contains(commit);
+        if (!k.marked) try k.mark(k.policy.total);
+        k.marked = true;
+        if (k.reached.contains(commit)) return false;
+        try k.mark(null);
+        return !k.reached.contains(commit);
     }
 
-    /// Every commit the tips reach; a commit that cannot be read reaches
-    /// nothing further, as git's walk skips it.
-    fn walk(k: *Keeper) Self.Error!Oid.Set {
-        var reached: Oid.Set = .empty;
-        errdefer reached.deinit(k.gpa);
-        var pending: std.ArrayList(Oid) = .empty;
-        defer pending.deinit(k.gpa);
-        try pending.appendSlice(k.gpa, k.tips.items);
-        const db = k.repo.objectDatabase();
-        while (pending.pop()) |oid| {
-            if ((try reached.getOrPut(k.gpa, oid)).found_existing) continue;
-            if (!try db.exists(k.io, oid)) continue;
-            const found = try db.read(k.io, oid);
-            defer db.allocator().free(found.bytes);
-            if (found.type != .commit) continue;
-            var commit = try object.Commit.parse(k.gpa, k.repo.objectFormat(), found.bytes);
-            defer commit.deinit();
-            try pending.appendSlice(k.gpa, commit.parents);
+    /// git's `mark_reachable`: every commit the tips reach is put in
+    /// `reached`, each line down to its first commit older than `limit`,
+    /// whose parents are the tips of the next call. A commit that cannot
+    /// be read reaches nothing further, as git's walk skips it.
+    fn mark(k: *Keeper, limit: ?date.Expiry) Self.Error!void {
+        var below: std.ArrayList(Oid) = .empty;
+        errdefer below.deinit(k.gpa);
+        while (k.tips.pop()) |oid| {
+            try k.io.checkCancel();
+            if ((try k.reached.getOrPut(k.gpa, oid)).found_existing) continue;
+            const commit = (try k.history.read(k.io, oid)) orelse continue;
+            const older = if (limit) |l| commit.when.compare(l) == .lt else false;
+            try (if (older) &below else &k.tips).appendSlice(k.gpa, commit.parents);
         }
-        return reached;
+        k.tips.deinit(k.gpa);
+        k.tips = below;
+    }
+};
+
+/// The commits read to judge a repository's logs, each once however many
+/// logs' refs reach it, as git keeps the commits it parsed.
+const History = struct {
+    db: *odb_mod.Odb,
+    arena: std.heap.ArenaAllocator,
+    commits: Oid.Map(?Parsed) = .empty,
+    graph: ?commit_graph.Graph = null,
+    /// Whether `graph` was looked for: only a log judged by reach needs it.
+    opened: bool = false,
+
+    const Parsed = struct { when: date.Expiry, parents: []const Oid };
+
+    fn init(gpa: Allocator, repo: *Repository) History {
+        return .{ .db = repo.objectDatabase(), .arena = .init(gpa) };
+    }
+
+    fn deinit(h: *History) void {
+        if (h.graph) |*graph| graph.deinit();
+        h.arena.deinit();
+    }
+
+    /// The commit `oid`, from the commit-graph where that has it, or `null`
+    /// for an object that is missing or no commit.
+    fn read(h: *History, io: Io, oid: Oid) Self.Error!?Parsed {
+        if (h.commits.get(oid)) |known| return known;
+        const commit = try h.load(io, oid);
+        try h.commits.put(h.arena.allocator(), oid, commit);
+        return commit;
+    }
+
+    fn load(h: *History, io: Io, oid: Oid) Self.Error!?Parsed {
+        const arena = h.arena.allocator();
+        if (try h.graphOf(io)) |graph| if (try walk_commit.fromGraph(arena, graph, oid)) |found|
+            return .{ .when = .fromRaw(found.time), .parents = found.parents };
+        if (!try h.db.exists(io, oid)) return null;
+        const gpa = h.arena.child_allocator;
+        const found = walk_commit.read(gpa, io, h.db, oid, null) catch |err| switch (err) {
+            error.NotACommit => return null,
+            else => |e| return e,
+        };
+        defer gpa.free(found.parents);
+        return .{ .when = .fromRaw(found.time), .parents = try arena.dupe(Oid, found.parents) };
+    }
+
+    /// The commit-graph, or `null` in a shallow repository, whose commits it
+    /// does not cut off, and where there is none that opens: a graph is a
+    /// shortcut, and every commit is an object too.
+    fn graphOf(h: *History, io: Io) Self.Error!?*const commit_graph.Graph {
+        if (!h.opened) {
+            if (h.db.shallow.count() == 0) h.graph = h.db.commitGraph(io) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => null,
+            };
+            h.opened = true;
+        }
+        return if (h.graph) |*graph| graph else null;
     }
 };

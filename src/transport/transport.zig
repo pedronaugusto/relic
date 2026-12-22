@@ -69,6 +69,7 @@ const config_mod = @import("../config/config.zig");
 const warning = @import("../report.zig").warning;
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
+const submodule = @import("../submodule/submodule.zig");
 
 const Oid = hash.Oid;
 const Connection = connection.Connection;
@@ -141,6 +142,10 @@ pub const Options = struct {
     /// Filled in, when the operation fails for want of a credential, with
     /// what a person needs to put it right: see `auth.Failure`.
     auth_failure: ?*auth.Failure = null,
+    /// Where the last thing said about a failure is kept, for a message
+    /// beside the error: an HTTP status, the server's words, what TLS found
+    /// wrong. Borrowed for the session's life.
+    message: ?*connection.Message = null,
     /// The caller's time, for a credential's expiry: `credential.Options.now`.
     now: ?std.Io.Timestamp = null,
     /// Read a repository on this machine directly, as git's local clone
@@ -155,6 +160,9 @@ pub const Options = struct {
     /// Who the refs a remote helper's import writes are logged as, and the
     /// refs a push to a repository on this machine writes there.
     who: ?object.Signature = null,
+    /// `receive_pack.Options.filters`, for a push to a repository on this
+    /// machine.
+    receive_filters: ?*const submodule.FilterLoader = null,
     /// The repository is a clone's, new: a remote helper is told so.
     cloning: bool = false,
     /// `--server-option`s for every v2 request of the session, `ls-refs`
@@ -412,6 +420,7 @@ pub const Session = struct {
                 const conn = try upload_pack.connect(gpa, io, here, if (v2) .v2 else .v0, .{ .programs = options.means.programs });
                 owned = false;
                 errdefer conn.deinit(io);
+                conn.message_to = options.message;
                 return fromConnection(gpa, conn, service, kind);
             } else if (service == .receive_pack) {
                 // A push to this machine goes through receive-pack, as
@@ -426,11 +435,13 @@ pub const Session = struct {
                 const conn = try receive_pack.connect(gpa, io, here, .{
                     .who = options.who orelse unknown_pusher,
                     .programs = options.means.programs,
+                    .filters = options.receive_filters,
                     // The path git's receive-pack would be started on.
                     .service_dir = parsed.path,
                 });
                 owned = false;
                 errdefer conn.deinit(io);
+                conn.message_to = options.message;
                 return fromConnection(gpa, conn, service, kind);
             } else {
                 const here = try gpa.create(local.Remote);
@@ -451,6 +462,7 @@ pub const Session = struct {
                     .warnings = options.warnings,
                 });
                 errdefer conn.deinit(io);
+                conn.message_to = options.message;
                 return fromConnection(gpa, conn, service, kind) catch |err| switch (err) {
                     error.RemoteHungUp, error.ConnectionFailed, error.ProtocolError => return ssh.explain(gpa, io, conn, err, .{ .url = identity.url, .failure = options.auth_failure }),
                     else => |e| return e,
@@ -469,6 +481,7 @@ pub const Session = struct {
         switch (try network.connect(gpa, io, parsed, service, httpOptions(options))) {
             .smart => |conn| {
                 errdefer conn.deinit(io);
+                conn.message_to = options.message;
                 return fromConnection(gpa, conn, service, kind);
             },
             .dumb => |files| {
@@ -497,6 +510,7 @@ pub const Session = struct {
             .protocol_v2 = options.protocol_v2 orelse wantsV2(options.config),
         });
         errdefer conn.deinit(io);
+        conn.message_to = options.message;
         return fromConnection(gpa, conn, service, kind);
     }
 
@@ -511,6 +525,7 @@ pub const Session = struct {
             .protocol_v2 = options.protocol_v2 orelse wantsV2(options.config),
             .prompt = options.prompt,
             .auth_failure = options.auth_failure,
+            .message = options.message,
             .warnings = options.warnings,
             .now = options.now,
             .from_user = options.from_user,
@@ -548,6 +563,7 @@ pub const Session = struct {
             .progress = options.progress != null,
             .object_format = kind orelse .sha1,
             .warnings = options.warnings,
+            .message = options.message,
         });
         errdefer h.deinit(io);
         if (try h.connect(service, options.service_program)) {
@@ -877,15 +893,16 @@ pub const Session = struct {
                 // those the list gave each object.
                 var wants: std.ArrayList(remote_helper.Want) = .empty;
                 defer wants.deinit(gpa);
+                var named: Oid.Map([]const u8) = .empty;
+                defer named.deinit(gpa);
+                if (request.want_names.len == 0) for (helper.h.listed) |ref| {
+                    // The first name an object is listed under is its own.
+                    const entry = try named.getOrPut(gpa, ref.oid);
+                    if (!entry.found_existing) entry.value_ptr.* = ref.name;
+                };
                 for (request.wants, 0..) |oid, i| {
-                    if (i < request.want_names.len) {
-                        try wants.append(gpa, .{ .name = request.want_names[i], .oid = oid });
-                        continue;
-                    }
-                    for (helper.h.listed) |ref| if (ref.oid.eql(oid)) {
-                        try wants.append(gpa, .{ .name = ref.name, .oid = oid });
-                        break;
-                    };
+                    const name = if (i < request.want_names.len) request.want_names[i] else named.get(oid) orelse continue;
+                    try wants.append(gpa, .{ .name = name, .oid = oid });
                 }
                 try helper.h.fetch(wants.items, .{
                     .repo = helper.repository,

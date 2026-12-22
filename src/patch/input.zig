@@ -1,8 +1,9 @@
 //! The patch layer's input seam: where bytes from outside enter it, each read
 //! held to a limit named here. The working tree's copy of a path a patch
-//! applies to (a file's bytes or a symbolic link's target) and the signature
-//! file `format.signatureFile` names are read here and nowhere else in the
-//! patch layer; what reads the bytes these hand back parses them as the input
+//! applies to (a file's bytes or a symbolic link's target), the mails and
+//! patches an `am` session keeps and the signature file
+//! `format.signatureFile` names are read here and nowhere else in the patch
+//! layer; what reads the bytes these hand back parses them as the input
 //! they are.
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
@@ -15,12 +16,19 @@ pub const Limit = enum {
     /// stored as: no larger than the object database holds an object
     /// whole by default (`max_object_bytes`).
     worktree_file,
+    /// A mail of an `am` session: its patch, no larger than `patch`, as
+    /// base64 at the most, and the message.
+    mail,
+    /// The patch of the mail in hand: past what `apply` takes
+    /// (`apply.max_patch_size`), so `apply` is what refuses one.
+    patch,
     /// `format.signatureFile`: the lines that end a patch mail.
     signature,
 
     fn bytes(limit: Limit) aegis.units.Bytes(u64) {
         return switch (limit) {
-            .worktree_file => .literal("2GiB"),
+            .worktree_file, .mail => .literal("2GiB"),
+            .patch => .literal("1GiB"),
             .signature => .literal("1MiB"),
         };
     }

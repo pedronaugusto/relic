@@ -15,8 +15,8 @@ const Repository = repo_mod.Repository;
 pub const Error = error{};
 
 /// Which operations a worktree is in the middle of, as `git status` says:
-/// git's `wt_status_get_state`. More than one can be: a cherry-pick stopped
-/// inside a rebase, a bisect under either.
+/// git's `wt_status_get_state`. More than one can be: a cherry-pick or a merge
+/// stopped inside a rebase, a bisect under either.
 pub const InProgress = struct {
     /// `MERGE_HEAD`: a merge waits to be committed.
     merge: bool = false,
@@ -41,14 +41,14 @@ pub const InProgress = struct {
     }
 };
 
-/// What `repo`'s worktree is in the middle of, in git's order of looking,
-/// so a merge hides a rebase as it does there.
+/// What `repo`'s worktree is in the middle of. A rebase counts beside a
+/// merge too: one that makes its merges again (`rebase -r`), or runs `git
+/// merge` as a step, stops with both under way.
 pub fn read(io: Io, repo: *Repository) Io.Cancelable!InProgress {
     const dir = repo.gitDirectory();
     var p: InProgress = .{};
-    if ((try repo.refStore().special().exists(io, .merge_head))) {
-        p.merge = true;
-    } else if (try state.exists(io, dir, "rebase-apply")) {
+    if ((try repo.refStore().special().exists(io, .merge_head))) p.merge = true;
+    if (try state.exists(io, dir, "rebase-apply")) {
         if (try state.exists(io, dir, "rebase-apply/applying")) p.am = true else p.rebase = true;
     } else if (try state.exists(io, dir, "rebase-merge")) {
         p.rebase_merge = true;

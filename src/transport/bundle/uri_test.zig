@@ -96,8 +96,17 @@ test "clone --bundle-uri and fetch.bundleURI take bundles before the server as g
     try out.dir.writeFile(io, .{ .sub_path = "bundles.list", .data = listed });
     const url = try arena.print("file://{s}", .{top});
 
+    // The first one again, naming an object it does not hold.
+    const strayed = try std.Io.Dir.path.join(arena, &.{ outside, "strayed.bundle" });
+    {
+        const bytes = try out.dir.readFileAlloc(io, "b0.bundle", arena, .unlimited);
+        const at = std.mem.find(u8, bytes, " refs/heads/main\n").?;
+        @memset(bytes[at - 40 .. at], '1');
+        try out.dir.writeFile(io, .{ .sub_path = "strayed.bundle", .data = bytes });
+    }
+
     const Case = struct { uri: []const u8, name: []const u8 };
-    for ([_]Case{ .{ .uri = bundles[0], .name = "one" }, .{ .uri = list, .name = "list" }, .{ .uri = "/nowhere/at/all.bundle", .name = "missing" } }) |case| {
+    for ([_]Case{ .{ .uri = bundles[0], .name = "one" }, .{ .uri = list, .name = "list" }, .{ .uri = strayed, .name = "strayed" }, .{ .uri = "/nowhere/at/all.bundle", .name = "missing" } }) |case| {
         const by_git = try std.Io.Dir.path.join(arena, &.{ outside, try arena.print("git-{s}", .{case.name}) });
         const by_relic = try std.Io.Dir.path.join(arena, &.{ outside, try arena.print("relic-{s}", .{case.name}) });
         const said = src.run(io, &.{ "clone", "-q", try arena.print("--bundle-uri={s}", .{case.uri}), url, by_git }) catch |err| return err;

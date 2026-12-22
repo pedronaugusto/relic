@@ -42,6 +42,9 @@ const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
 const color = @import("../config/color.zig");
 const rev_walk = @import("../walk/walk.zig");
+const walk_commit = @import("../walk/commit.zig");
+const walk_graph = @import("../rev_walk/graph.zig");
+const commit_graph = @import("../odb/commit_graph.zig");
 const describe_mod = @import("../rev_walk/describe.zig");
 const mailmap_mod = @import("../rev_walk/mailmap.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
@@ -78,7 +81,9 @@ pub const Error = errors: {
         RawNeedsBinarySafeQuote,
         /// `%(rest)`, which only `cat-file` has.
         RejectedField,
-        /// A ref names an object the repository does not have: "missing object".
+        /// A ref names an object the repository does not have, and the format,
+        /// a sort key or `points_at` reads it: "missing object". A format of
+        /// names alone lists the ref.
         MissingObject,
         /// A tag that does not peel: "bad tag".
         BadTag,
@@ -588,6 +593,14 @@ const Value = struct {
 
 const Handler = enum { append, @"align", end, @"if", then, @"else" };
 
+/// What an object is, without its content: an item's own, or what it peels
+/// to.
+pub const ObjectHeader = struct {
+    oid: Oid,
+    type: object.Type,
+    size: u64,
+};
+
 /// An object a value is read from: an item's own, or what it peels to.
 pub const ObjectData = struct {
     oid: Oid,
@@ -611,11 +624,19 @@ pub const Item = struct {
     /// The commit it peels to, when a filter needed one.
     commit: ?Oid = null,
     values: std.ArrayList(?Value) = .empty,
+    /// Its place in the order `collect` gathered the refs in, which a sort
+    /// leaves as it was.
+    place: usize = 0,
     counts: ?[]?[2]usize = null,
     is_base: ?[]?[]const u8 = null,
+    header: ?ObjectHeader = null,
+    deref_header: ?ObjectHeader = null,
+    /// Whether `deref_header` is known, `null` for what is no tag.
+    deref_done: bool = false,
+    /// The two objects' content, the object database's allocator's, while
+    /// the item is being sorted or written.
     object: ?ObjectData = null,
     deref: ?ObjectData = null,
-    deref_done: bool = false,
 };
 
 /// A compiled `--format`.
@@ -648,6 +669,8 @@ pub const Listing = struct {
     repo: *Repository,
     context: Context,
     items: std.ArrayList(*Item) = .empty,
+    /// How many refs `collect` has gathered.
+    gathered: usize = 0,
     atoms: std.ArrayList(Atom) = .empty,
     sort_keys: []const SortKey = &.{},
     sort_atoms: []const usize = &.{},
@@ -657,6 +680,10 @@ pub const Listing = struct {
     worktree_map: ?std.StringHashMapUnmanaged([]const u8) = null,
     describers: std.ArrayList(?*describe_mod.Describer) = .empty,
     commits: Oid.Map(CommitNode) = .empty,
+    /// The commit-graph every question about history reads through, once
+    /// the first has looked for one.
+    graph: ?commit_graph.Graph = null,
+    graph_sought: bool = false,
     /// What the memoized walk has found of `contains` and of
     /// `no_contains`: git's two `contains_cache`s.
     contains_found: [2]Oid.Map(Reach) = .{ .empty, .empty },
@@ -671,6 +698,7 @@ pub const Listing = struct {
     /// Release everything.
     pub fn deinit(l: *Listing) void {
         if (l.mailmap) |*m| m.deinit();
+        if (l.graph) |*g| g.deinit();
         for (l.describers.items) |d| if (d) |describer| describer.deinit();
         l.arena.deinit();
         l.* = undefined;
@@ -758,10 +786,12 @@ pub const Listing = struct {
         switch (target) {
             .direct => |direct| oid = direct,
             .symbolic => |to| {
-                // a symbolic ref that resolves nowhere is broken, and left out
+                // a symbolic ref that resolves nowhere is broken, and left
+                // out, one to a name the file system cannot hold among them;
+                // one that could not be read is an error
                 const resolved = (store.resolve(gpa, io, name) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
-                    else => return,
+                    error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName, error.NameTooLong, error.BadPathName => return,
+                    else => |e| return e,
                 }) orelse return;
                 defer gpa.free(resolved.name);
                 oid = resolved.oid;
@@ -771,14 +801,9 @@ pub const Listing = struct {
                 packed_at_end = resolved.from_packed;
             },
         }
-        // a ref naming no object, or the null one, is broken too
+        // a ref naming the null object is broken too; one whose object is
+        // not here is listed, and an atom that reads the object says so
         if (oid.isZero()) return;
-        if (!try l.repo.objectDatabase().exists(io, oid)) {
-            _ = l.repo.objectDatabase().readHeader(io, oid) catch |err| switch (err) {
-                error.ObjectNotFound => return,
-                else => |e| return e,
-            };
-        }
         var kind = if (filter.kinds.onlyOne()) |only| only else Kind.of(name);
         if (filter.kinds.root_refs and kind == .detached_head) {
             kind = .root_ref;
@@ -805,21 +830,33 @@ pub const Listing = struct {
             .is_packed = is_packed or packed_at_end,
             .kind = kind,
             .commit = commit,
+            .place = l.gathered,
         };
         try l.items.append(l.a(), item);
+        l.gathered += 1;
     }
 
+    /// git's `match_points_at`: whether `oid`, or what a tag there names, is
+    /// one of `wanted`. Only tags are read, and what the last one names is
+    /// not looked for.
     fn pointsAt(l: *Listing, wanted: []const Oid, oid: Oid) ErrorNamespace.Error!bool {
         for (wanted) |w| if (w.eql(oid)) return true;
+        const db = l.repo.objectDatabase();
         var current = oid;
         var depth: usize = 0;
         while (depth < 64) : (depth += 1) {
-            const found = try l.repo.objectDatabase().read(l.io, current);
-            defer l.repo.objectDatabase().allocator().free(found.bytes);
-            if (found.type != .tag) return false;
+            const header = db.readHeader(l.io, current) catch |err| switch (err) {
+                // git's "malformed object at '<ref>'"
+                error.ObjectNotFound => return error.MissingObject,
+                else => |e| return e,
+            };
+            if (header.type != .tag) return false;
+            const found = try db.read(l.io, current);
+            defer db.allocator().free(found.bytes);
             var tag = try object.Tag.parse(l.gpa, l.repo.objectFormat(), found.bytes);
             defer tag.deinit();
             for (wanted) |w| if (w.eql(tag.target)) return true;
+            if (tag.target_type != .tag) return false;
             current = tag.target;
         }
         return false;
@@ -909,7 +946,7 @@ pub const Listing = struct {
 
     fn containsAny(l: *Listing, commit: Oid, wanted: []const Oid) ErrorNamespace.Error!bool {
         for (wanted) |w| {
-            if (try rev_walk.isAncestor(l.gpa, l.io, l.repo.objectDatabase(), .{ .ancestor = w, .descendant = commit }, .{})) return true;
+            if (try rev_walk.isAncestor(l.gpa, l.io, l.repo.objectDatabase(), .{ .ancestor = w, .descendant = commit }, .{ .graph = try l.commitGraph() })) return true;
         }
         return false;
     }
@@ -917,16 +954,18 @@ pub const Listing = struct {
     /// git's `reach_filter`: keep the refs one of `bases` reaches, or
     /// those none does.
     fn reachFilter(l: *Listing, bases: []const Oid, include_reached: bool) ErrorNamespace.Error!void {
-        if (bases.len == 0) return;
+        if (bases.len == 0 or l.items.items.len == 0) return;
+        const db = l.repo.objectDatabase();
+        for (bases) |base| {
+            if ((try db.readHeader(l.io, base)).type != .commit) return error.NotACommit;
+        }
+        const tips = try l.gpa.alloc(Oid, l.items.items.len);
+        defer l.gpa.free(tips);
+        for (l.items.items, tips) |item, *tip| tip.* = item.commit.?;
+        const reaches = try rev_walk.reachableSubset(l.gpa, l.io, db, .{ .from = bases, .to = tips, .missing = .refused }, .{ .graph = try l.commitGraph() });
+        defer l.gpa.free(reaches);
         var kept: usize = 0;
-        for (l.items.items) |item| {
-            var reached = false;
-            for (bases) |base| {
-                if (try rev_walk.isAncestor(l.gpa, l.io, l.repo.objectDatabase(), .{ .ancestor = item.commit.?, .descendant = base }, .{})) {
-                    reached = true;
-                    break;
-                }
-            }
+        for (l.items.items, reaches) |item, reached| {
             if (reached == include_reached) {
                 l.items.items[kept] = item;
                 kept += 1;
@@ -1209,11 +1248,8 @@ pub const Listing = struct {
         l.sort_options = options;
         // values first, so a comparison cannot fail
         for (l.items.items) |item| {
-            for (indexes) |index| _ = try l.atomValue(item, index);
-        }
-        try l.prepare();
-        for (l.items.items) |item| {
-            for (indexes) |index| _ = try l.atomValue(item, index);
+            defer l.releaseObjects(item);
+            for (indexes) |index| try l.keepValue(item, index);
         }
         if (l.prereleases == null) l.prereleases = try prereleaseSuffixes(l.a(), l.repo.configuration());
         try sorting.stable(*Item, l.gpa, l.items.items, l, lessItem);
@@ -1263,50 +1299,79 @@ pub const Listing = struct {
 
     // -- values -----------------------------------------------------------
 
-    /// Batch work some atoms need over the whole listing: `ahead-behind`
-    /// and `is-base`. git does it after filtering and before sorting.
-    fn prepare(l: *Listing) ErrorNamespace.Error!void {
-        var bases: usize = 0;
-        var is_bases: usize = 0;
+    /// How many atoms of `kind` the formats and sort keys so far name.
+    fn atomCount(l: *const Listing, kind: AtomKind) usize {
+        var n: usize = 0;
+        for (l.atoms.items) |atom| n += @intFromBool(atom.kind == kind);
+        return n;
+    }
+
+    /// `item`'s commits ahead and behind for each `ahead-behind` atom, by
+    /// `ordinal`: `null` where it is no commit. An atom a later format or
+    /// sort key brings is counted when it is first asked of the item.
+    fn countsOf(l: *Listing, item: *Item) ErrorNamespace.Error![]const ?[2]usize {
+        const have: []const ?[2]usize = item.counts orelse &.{};
+        const wanted = l.atomCount(.@"ahead-behind");
+        if (have.len == wanted) return have;
+        const tip = try l.commitByName(item.name);
+        const counts = try l.a().alloc(?[2]usize, wanted);
+        @memcpy(counts[0..have.len], have);
+        var n: usize = 0;
         for (l.atoms.items) |atom| {
-            if (atom.kind == .@"ahead-behind") bases += 1;
-            if (atom.kind == .@"is-base") is_bases += 1;
+            if (atom.kind != .@"ahead-behind") continue;
+            if (n >= have.len) counts[n] = if (tip) |t| .{ try l.countOnly(t, atom.base.?), try l.countOnly(atom.base.?, t) } else null;
+            n += 1;
         }
-        if (bases != 0) {
-            for (l.items.items) |item| {
-                if (item.counts != null) continue;
-                const tip = (try l.commitByName(item.name)) orelse {
-                    item.counts = &.{};
-                    continue;
-                };
-                const counts = try l.a().alloc(?[2]usize, bases);
-                var j: usize = 0;
-                for (l.atoms.items) |atom| {
-                    if (atom.kind != .@"ahead-behind") continue;
-                    counts[j] = .{ try l.countOnly(tip, atom.base.?), try l.countOnly(atom.base.?, tip) };
-                    j += 1;
-                }
-                item.counts = counts;
-            }
+        item.counts = counts;
+        return counts;
+    }
+
+    /// `item`'s answers to each `is-base` atom, by `ordinal`: the name of
+    /// the base it is the likeliest base of, or `null`. The answer is one
+    /// item of the listing, the first gathered of those as likely, so every
+    /// item is asked at once, and again when a later format or sort key
+    /// brings an atom.
+    fn isBaseOf(l: *Listing, item: *Item) ErrorNamespace.Error![]const ?[]const u8 {
+        const wanted = l.atomCount(.@"is-base");
+        if (item.is_base) |have| if (have.len == wanted) return have;
+        const gathered = try l.gpa.dupe(*Item, l.items.items);
+        defer l.gpa.free(gathered);
+        try sorting.stable(*Item, l.gpa, gathered, {}, gatheredFirst);
+        var commits: std.ArrayList(Oid) = .empty;
+        defer commits.deinit(l.gpa);
+        var owners: std.ArrayList(*Item) = .empty;
+        defer owners.deinit(l.gpa);
+        for (gathered) |each| {
+            const c = (try l.commitByName(each.name)) orelse continue;
+            try commits.append(l.gpa, c);
+            try owners.append(l.gpa, each);
         }
-        if (is_bases != 0 and l.items.items.len != 0 and l.items.items[0].is_base == null) {
-            var commits: std.ArrayList(Oid) = .empty;
-            var owners: std.ArrayList(*Item) = .empty;
-            for (l.items.items) |item| {
-                item.is_base = try l.a().alloc(?[]const u8, is_bases);
-                @memset(item.is_base.?, null);
-                const c = (try l.commitByName(item.name)) orelse continue;
-                try commits.append(l.a(), c);
-                try owners.append(l.a(), item);
-            }
-            var j: usize = 0;
-            for (l.atoms.items) |atom| {
-                if (atom.kind != .@"is-base") continue;
-                const at = try l.branchBaseForTip(atom.base.?, commits.items);
-                if (at) |index| owners.items[index].is_base.?[j] = atom.base_name;
-                j += 1;
-            }
+        const Answer = struct { name: []const u8, item: ?*Item };
+        var answers: std.ArrayList(Answer) = .empty;
+        defer answers.deinit(l.gpa);
+        for (l.atoms.items) |atom| {
+            if (atom.kind != .@"is-base") continue;
+            const at = try l.branchBaseForTip(atom.base.?, commits.items);
+            try answers.append(l.gpa, .{ .name = atom.base_name, .item = if (at) |index| owners.items[index] else null });
         }
+        for (l.items.items) |each| {
+            const names = try l.a().alloc(?[]const u8, wanted);
+            for (answers.items, names) |answer, *name| name.* = if (answer.item == each) answer.name else null;
+            each.is_base = names;
+        }
+        return item.is_base.?;
+    }
+
+    fn gatheredFirst(_: void, x: *Item, y: *Item) bool {
+        return x.place < y.place;
+    }
+
+    fn commitGraph(l: *Listing) ErrorNamespace.Error!?*const commit_graph.Graph {
+        if (!l.graph_sought) {
+            l.graph = try walk_graph.open(l.io, l.repo);
+            l.graph_sought = true;
+        }
+        return if (l.graph) |*g| g else null;
     }
 
     /// The commit `name` names, as git's `lookup_commit_reference_by_name`.
@@ -1322,6 +1387,7 @@ pub const Listing = struct {
     fn countOnly(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error!usize {
         var walk = rev_walk.Walk.init(l.gpa, l.repo.objectDatabase());
         defer walk.deinit();
+        walk.graph = try l.commitGraph();
         try walk.push(tip);
         try walk.hide(base);
         return walk.count(l.io);
@@ -1396,12 +1462,9 @@ pub const Listing = struct {
 
     fn commitNode(l: *Listing, oid: Oid) ErrorNamespace.Error!CommitNode {
         if (l.commits.get(oid)) |node| return node;
-        const found = try l.repo.objectDatabase().read(l.io, oid);
-        defer l.repo.objectDatabase().allocator().free(found.bytes);
-        if (found.type != .commit) return error.NotACommit;
-        var commit = try object.Commit.parse(l.gpa, l.repo.objectFormat(), found.bytes);
-        defer commit.deinit();
-        const node: CommitNode = .{ .parents = try l.a().dupe(Oid, commit.parents), .date = commit.committer.when_secs };
+        const followed = try walk_commit.read(l.gpa, l.io, l.repo.objectDatabase(), oid, try l.commitGraph());
+        defer l.gpa.free(followed.parents);
+        const node: CommitNode = .{ .parents = try l.a().dupe(Oid, followed.parents), .date = followed.time };
         try l.commits.put(l.a(), oid, node);
         return node;
     }
@@ -1446,12 +1509,38 @@ pub const Listing = struct {
         return cache.get(oid).?;
     }
 
+    /// The value of the atom at `index` for `item`, good until
+    /// `releaseObjects` where it is a part of an object's content.
     fn atomValue(l: *Listing, item: *Item, index: usize) ErrorNamespace.Error!Value {
         while (item.values.items.len < l.atoms.items.len) try item.values.append(l.a(), null);
         if (item.values.items[index]) |v| return v;
         const v = try l.compute(item, l.atoms.items[index]);
-        item.values.items[index] = v;
+        if (!isPartOf(item.object, v.s) and !isPartOf(item.deref, v.s)) item.values.items[index] = v;
         return v;
+    }
+
+    /// `atomValue`, kept for as long as the listing.
+    fn keepValue(l: *Listing, item: *Item, index: usize) ErrorNamespace.Error!void {
+        var v = try l.atomValue(item, index);
+        if (item.values.items[index] != null) return;
+        v.s = try l.a().dupe(u8, v.s);
+        item.values.items[index] = v;
+    }
+
+    fn isPartOf(held: ?ObjectData, text: []const u8) bool {
+        const data = held orelse return false;
+        const start = @intFromPtr(data.bytes.ptr);
+        const at = @intFromPtr(text.ptr);
+        return text.len != 0 and at >= start and at < start + data.bytes.len;
+    }
+
+    /// Let go of the content `item`'s values were read from.
+    fn releaseObjects(l: *Listing, item: *Item) void {
+        const held = l.repo.objectDatabase().allocator();
+        if (item.object) |data| held.free(data.bytes);
+        if (item.deref) |data| held.free(data.bytes);
+        item.object = null;
+        item.deref = null;
     }
 
     fn compute(l: *Listing, item: *Item, atom: Atom) ErrorNamespace.Error!Value {
@@ -1492,25 +1581,22 @@ pub const Listing = struct {
             .@"else" => return .{ .handler = .@"else" },
             .rest => return .{},
             .@"ahead-behind" => {
-                if (item.counts == null) try l.prepare();
-                const counts = item.counts.?;
-                if (counts.len == 0) return .{};
-                const n = l.ordinal(atom, .@"ahead-behind");
-                const pair = counts[n].?;
+                const counts = try l.countsOf(item);
+                const pair = counts[l.ordinal(atom, .@"ahead-behind")] orelse return .{};
                 return .{ .s = try ar.print("{d} {d}", .{ pair[0], pair[1] }) };
             },
             .@"is-base" => {
-                if (item.is_base == null) try l.prepare();
-                const n = l.ordinal(atom, .@"is-base");
-                const name = item.is_base.?[n] orelse return .{};
+                const names = try l.isBaseOf(item);
+                const name = names[l.ordinal(atom, .@"is-base")] orelse return .{};
                 return .{ .s = try ar.print("({s})", .{name}) };
             },
             .objectname => if (!atom.deref) return .{ .s = try l.showOid(atom.oid, item.oid) },
             else => {},
         }
-        // what the object holds
-        const data = if (atom.deref) (try l.derefObject(item)) orelse return .{} else try l.itemObject(item);
-        return l.objectValue(atom, data);
+        // what the object is, and only then what it holds
+        const header = if (atom.deref) (try l.derefHeader(item)) orelse return .{} else try l.itemHeader(item);
+        if (try l.headerAtom(atom, header)) |v| return v;
+        return l.contentAtom(atom, if (atom.deref) try l.derefObject(item, header.oid) else try l.itemObject(item));
     }
 
     /// Which of the atoms of `kind` this is, counting in the order they
@@ -1525,55 +1611,92 @@ pub const Listing = struct {
         return n;
     }
 
-    fn itemObject(l: *Listing, item: *Item) ErrorNamespace.Error!ObjectData {
-        if (item.object) |data| return data;
-        const found = l.repo.objectDatabase().read(l.io, item.oid) catch |err| switch (err) {
+    fn itemHeader(l: *Listing, item: *Item) ErrorNamespace.Error!ObjectHeader {
+        if (item.header) |header| return header;
+        item.header = l.readHeader(item.oid) catch |err| switch (err) {
             error.ObjectNotFound => return error.MissingObject,
             else => |e| return e,
         };
-        defer l.repo.objectDatabase().allocator().free(found.bytes);
-        item.object = .{ .oid = item.oid, .type = found.type, .bytes = try l.a().dupe(u8, found.bytes) };
+        return item.header.?;
+    }
+
+    /// What `item` peels to, or `null` when it is no tag: the tags on the
+    /// way are read, and of the last object only what it is.
+    fn derefHeader(l: *Listing, item: *Item) ErrorNamespace.Error!?ObjectHeader {
+        if (item.deref_done) return item.deref_header;
+        const own = try l.itemHeader(item);
+        if (own.type == .tag) item.deref_header = if (item.peeled) |peeled|
+            l.readHeader(peeled) catch |err| switch (err) {
+                error.ObjectNotFound => return error.MissingObject,
+                else => |e| return e,
+            }
+        else
+            try l.peelTag((try l.itemObject(item)).bytes);
+        item.deref_done = true;
+        return item.deref_header;
+    }
+
+    /// The object the tag `bytes` holds leads to, through every tag between.
+    fn peelTag(l: *Listing, bytes: []const u8) ErrorNamespace.Error!ObjectHeader {
+        const held = l.repo.objectDatabase().allocator();
+        var next = try l.tagTarget(bytes);
+        var depth: usize = 0;
+        while (next.type == .tag) : (depth += 1) {
+            if (depth > 64) return error.BadTag;
+            const found = try l.repo.objectDatabase().read(l.io, next.oid);
+            defer held.free(found.bytes);
+            next = try l.tagTarget(found.bytes);
+        }
+        return next;
+    }
+
+    /// The object a tag names, which is what the tag says it is.
+    fn tagTarget(l: *Listing, bytes: []const u8) ErrorNamespace.Error!ObjectHeader {
+        var tag = object.Tag.parse(l.gpa, l.repo.objectFormat(), bytes) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return error.BadTag,
+        };
+        defer tag.deinit();
+        const target = l.readHeader(tag.target) catch |err| switch (err) {
+            error.ObjectNotFound => return error.BadTag,
+            else => |e| return e,
+        };
+        if (target.type != tag.target_type) return error.BadTag;
+        return target;
+    }
+
+    fn readHeader(l: *Listing, oid: Oid) ErrorNamespace.Error!ObjectHeader {
+        const header = try l.repo.objectDatabase().readHeader(l.io, oid);
+        return .{ .oid = oid, .type = header.type, .size = header.size };
+    }
+
+    fn itemObject(l: *Listing, item: *Item) ErrorNamespace.Error!ObjectData {
+        if (item.object == null) item.object = try l.readObject(item.oid);
         return item.object.?;
     }
 
-    fn derefObject(l: *Listing, item: *Item) ErrorNamespace.Error!?ObjectData {
-        if (item.deref_done) return item.deref;
-        item.deref_done = true;
-        const own = try l.itemObject(item);
-        if (own.type != .tag) return null;
-        const peeled = item.peeled orelse {
-            var current = own;
-            var depth: usize = 0;
-            while (current.type == .tag) : (depth += 1) {
-                if (depth > 64) return error.BadTag;
-                var tag = object.Tag.parse(l.gpa, l.repo.objectFormat(), current.bytes) catch return error.BadTag;
-                defer tag.deinit();
-                const next = l.repo.objectDatabase().read(l.io, tag.target) catch |err| switch (err) {
-                    error.ObjectNotFound => return error.BadTag,
-                    else => |e| return e,
-                };
-                defer l.repo.objectDatabase().allocator().free(next.bytes);
-                if (next.type != tag.target_type) return error.BadTag;
-                current = .{ .oid = tag.target, .type = next.type, .bytes = try l.a().dupe(u8, next.bytes) };
-            }
-            item.deref = current;
-            return current;
-        };
-        const found = l.repo.objectDatabase().read(l.io, peeled) catch |err| switch (err) {
+    /// The content of `peeled`, which is what `item` peels to.
+    fn derefObject(l: *Listing, item: *Item, peeled: Oid) ErrorNamespace.Error!ObjectData {
+        if (item.deref == null) item.deref = try l.readObject(peeled);
+        return item.deref.?;
+    }
+
+    fn readObject(l: *Listing, oid: Oid) ErrorNamespace.Error!ObjectData {
+        const found = l.repo.objectDatabase().read(l.io, oid) catch |err| switch (err) {
             error.ObjectNotFound => return error.MissingObject,
             else => |e| return e,
         };
-        defer l.repo.objectDatabase().allocator().free(found.bytes);
-        item.deref = .{ .oid = peeled, .type = found.type, .bytes = try l.a().dupe(u8, found.bytes) };
-        return item.deref;
+        return .{ .oid = oid, .type = found.type, .bytes = found.bytes };
     }
 
-    fn objectValue(l: *Listing, atom: Atom, data: ObjectData) ErrorNamespace.Error!Value {
+    /// The value of an atom that asks what the object is and not what it
+    /// holds, or `null` for one its content answers.
+    fn headerAtom(l: *Listing, atom: Atom, header: ObjectHeader) ErrorNamespace.Error!?Value {
         const ar = l.a();
         switch (atom.kind) {
-            .objecttype => return .{ .s = data.type.name() },
+            .objecttype => return .{ .s = header.type.name() },
             .objectsize => {
-                const n: u64 = if (atom.size_disk) (try l.repo.objectDatabase().placement(l.io, data.oid)).disk_size else data.bytes.len;
+                const n: u64 = if (atom.size_disk) (try l.repo.objectDatabase().placement(l.io, header.oid)).disk_size else header.size;
                 return .{ .s = try ar.print("{d}", .{n}), .num = n };
             },
             .deltabase => {
@@ -1583,17 +1706,24 @@ pub const Listing = struct {
                 const base = if (l.contentWanted(atom.deref))
                     Oid.zero(l.repo.objectFormat())
                 else
-                    (try l.repo.objectDatabase().placement(l.io, data.oid)).delta_base orelse Oid.zero(l.repo.objectFormat());
+                    (try l.repo.objectDatabase().placement(l.io, header.oid)).delta_base orelse Oid.zero(l.repo.objectFormat());
                 var buf: [hash.max_hex_len]u8 = undefined;
                 return .{ .s = try ar.dupe(u8, base.hex(&buf)) };
             },
-            .objectname => return .{ .s = try l.showOid(atom.oid, data.oid) },
+            .objectname => return .{ .s = try l.showOid(atom.oid, header.oid) },
             .raw => {
-                if (atom.raw_length) return .{ .s = try ar.print("{d}", .{data.bytes.len}), .num = data.bytes.len };
-                return .{ .s = data.bytes, .sized = true };
+                if (!atom.raw_length) return null;
+                return .{ .s = try ar.print("{d}", .{header.size}), .num = header.size };
             },
-            else => {},
+            // a tree or a blob has nothing for any other
+            else => return if (header.type == .tag or header.type == .commit) null else .{},
         }
+    }
+
+    /// The value of an atom the object's content answers.
+    fn contentAtom(l: *Listing, atom: Atom, data: ObjectData) ErrorNamespace.Error!Value {
+        const ar = l.a();
+        if (atom.kind == .raw) return .{ .s = data.bytes, .sized = true };
         const buf = cString(.{ .s = data.bytes });
         switch (data.type) {
             .tag => switch (atom.kind) {
@@ -2229,7 +2359,7 @@ pub const Listing = struct {
     /// written to `w`.
     pub fn formatItem(l: *Listing, gpa: Allocator, w: *Io.Writer, index: usize, format: Format) WriteError!void {
         const item = l.items.items[index];
-        try l.prepareFor(format);
+        defer l.releaseObjects(item);
         var stack: std.ArrayList(Frame) = .empty;
         defer {
             for (stack.items) |*f| f.output.deinit(gpa);
@@ -2247,16 +2377,6 @@ pub const Listing = struct {
         if (format.reset_at_end) try handle(gpa, &stack, .{ .s = color.reset }, .{ .kind = .color, .name = "", .deref = false, .field = .str }, format.quote);
         if (stack.items.len != 1) return error.UnbalancedBlock;
         try w.writeAll(stack.items[0].output.items);
-    }
-
-    fn prepareFor(l: *Listing, format: Format) ErrorNamespace.Error!void {
-        for (format.parts) |part| switch (part) {
-            .atom => |at| switch (l.atoms.items[at].kind) {
-                .@"ahead-behind", .@"is-base" => return l.prepare(),
-                else => {},
-            },
-            else => {},
-        };
     }
 
     /// Errors from `write`.

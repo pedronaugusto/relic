@@ -431,6 +431,91 @@ test "each transfer worker has its own git-lfs-transfer, sharing the first's ssh
     try expect.equal(lines - 1, std.mem.count(u8, ssh_log, "[-oControlMaster=no]"));
 }
 
+test "the ssh session the other connections share is closed after them, and one started in its place waits for none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]bool{ false, true }) |broken| {
+        var s = try Ssh.init("");
+        defer s.deinit();
+        var d = try s.repo("ours", &.{});
+        defer d.close(io);
+        try s.fx.gitIn(d, &.{ "config", "lfs.ssh.automultiplex", "true" });
+        const outlived = try gpa.print("{s}.outlived", .{s.fake_ssh});
+        defer gpa.free(outlived);
+        var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+        defer repo.deinit(io);
+        {
+            const server = try t.openServer(s.fx, &repo);
+            defer server.deinit(io);
+            const transfer = (try server.client.sshTransfer(io, .download)).?;
+            for (0..3) |n| {
+                var line = try transfer.connection(io, n);
+                line.deinit(io);
+            }
+            if (broken) {
+                {
+                    var line = try transfer.connection(io, 0);
+                    defer line.deinit(io);
+                    line.value().ended = true;
+                }
+                var line = try transfer.connection(io, 0);
+                defer line.deinit(io);
+                try testing.expect(!line.value().ended);
+                try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, outlived, .{}));
+            }
+        }
+        try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, outlived, .{}));
+        const taken = try s.take();
+        defer free(taken);
+        try expect.equal(@as(usize, if (broken) 2 else 1), std.mem.count(u8, taken[1], "[-oControlMaster=yes]"));
+        try expect.equal(@as(usize, 2), std.mem.count(u8, taken[1], "[-oControlMaster=no]"));
+    }
+}
+
+test "an answer with more arguments or lines than a client keeps ends the conversation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]struct { extra: []const u8, head: bool }{
+        .{ .extra = "--long-answer=args", .head = false },
+        .{ .extra = "--long-answer=lines", .head = false },
+        .{ .extra = "--long-answer=args", .head = true },
+    }) |case| {
+        var s = try Ssh.init(case.extra);
+        defer s.deinit();
+        var d = try s.repo("ours", &.{});
+        defer d.close(io);
+        var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+        defer repo.deinit(io);
+        const server = try t.openServer(s.fx, &repo);
+        defer server.deinit(io);
+        const transfer = (try server.client.sshTransfer(io, .download)).?;
+        var line = try transfer.connection(io, 0);
+        defer line.deinit(io);
+        const conn = line.value();
+        try conn.send(io, "list-lock", &.{});
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        if (case.head) {
+            try expect.failure(error.LfsSshProtocolError, conn.readHead(arena.allocator(), io));
+        } else try expect.failure(error.LfsSshProtocolError, conn.readAnswer(arena.allocator(), io));
+        try testing.expect(conn.ended);
+    }
+}
+
+test "a server whose first answer is longer than a client keeps is closed, and its transfer protocol not used" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("--long-answer=version");
+    defer s.deinit();
+    var d = try s.repo("ours", &.{});
+    defer d.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    const server = try t.openServer(s.fx, &repo);
+    defer server.deinit(io);
+    try testing.expect(try server.client.sshTransfer(io, .download) == null);
+}
+
 test "against a real git-lfs-transfer server, what git-lfs puts there relic gets, what relic puts there git-lfs gets, and the locks are shared" {
     const server_program = build_options_mod.lfs_transfer_server;
     if (server_program.len == 0) return error.SkipZigTest;
@@ -687,5 +772,68 @@ test "a cancel that stops a read of an object going up over git-lfs-transfer, or
     // the task draining its standard error, which only the upload cancels.
     for ([_]shakedown_mod.IoCall{ .fileReadPositional, .file_write_streaming }) |call| {
         try testing_io.eachCallCanceled(gpa, io, &up, call);
+    }
+}
+
+test "an object that cannot be read while it goes up over git-lfs-transfer costs the next one no attempt" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("");
+    defer s.deinit();
+    const first = "cannot be read\n";
+    const second = "goes up at once\n";
+    var d = try s.repo("ours", &.{ .{ "a.bin", first }, .{ "b.bin", second } });
+    defer d.close(io);
+    const objects = [_]lfstransfer.Object{
+        .{ .oid = testlfs.sha256Hex(first), .size = first.len, .name = "a.bin" },
+        .{ .oid = testlfs.sha256Hex(second), .size = second.len, .name = "b.bin" },
+    };
+    const plan = [_]shakedown_mod.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1, .path = .{ .contains = &objects[0].oid } } }, .fault = .{ .fail = error.InputOutput } }};
+    const faults = try shakedown_mod.FaultIo.init(gpa, io, .{ .plan = &plan });
+    defer faults.deinit();
+    const fio = faults.io();
+    {
+        var repo = try repo_mod.Repository.open(gpa, fio, d, .{});
+        defer repo.deinit(fio);
+        const server = try lfsapi.Server.open(gpa, fio, &repo, "origin", .{ .means = .{ .programs = s.fx.programs(), .network = &testlfs.network } });
+        defer server.deinit(fio);
+        var uploaded = try lfstransfer.upload(fio, server, &objects, .{});
+        defer uploaded.deinit();
+        try expect.equal(@as(usize, 1), faults.fired().len);
+        try expect.equal(lfstransfer.Result.Status.failed, uploaded.results[0].status);
+        try expect.equal(lfstransfer.Result.Status.transferred, uploaded.results[1].status);
+    }
+    const asked = try s.take();
+    defer free(asked);
+    // An object tried again is asked about in a batch of its own.
+    try expect.equal(@as(usize, 1), std.mem.count(u8, asked[0], "> batch"));
+}
+
+test "a download over git-lfs-transfer that cannot be stored, or is canceled as it is stored, reads no more of the object" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("");
+    defer s.deinit();
+    // A pipe gives a read 64 KiB at most: 128 reads and more for the whole.
+    const big = try t.noise(gpa, 8 << 20, 44);
+    defer gpa.free(big);
+    var d = try s.repo("ours", &.{.{ "b.bin", big }});
+    defer d.close(io);
+    try relicPrePush(s.fx, d);
+    for ([_]error{ NoSpaceLeft, Canceled }{ error.NoSpaceLeft, error.Canceled }) |failure| {
+        try t.emptyStore(s.fx, d);
+        const plan = [_]shakedown_mod.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1, .path = .{ .contains = "lfs/tmp/" } } }, .fault = .{ .fail = failure } }};
+        const faults = try shakedown_mod.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        const fio = faults.io();
+        {
+            var repo = try repo_mod.Repository.open(gpa, fio, d, .{});
+            defer repo.deinit(fio);
+            const server = try lfsapi.Server.open(gpa, fio, &repo, "origin", .{ .means = .{ .programs = s.fx.programs(), .network = &testlfs.network } });
+            defer server.deinit(fio);
+            try expect.failure(failure, lfstransfer.fetch(fio, server, &repo, .{}));
+        }
+        try expect.equal(@as(usize, 1), faults.fired().len);
+        try testing.expect(faults.count(.file_read_streaming) < 64);
     }
 }

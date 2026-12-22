@@ -20,10 +20,14 @@
 //! error: it is recorded the way git records one — the stages in the index
 //! and the marked-up file in the working tree — and `pop` then keeps the
 //! stash, as git does. What git does not do is refuse an ignored file in
-//! the way; it overwrites it, and here that is a refusal as well.
+//! the way; it overwrites it, and here that is a refusal as well. Nor does
+//! git ask, before it puts files back to `HEAD`, whether an untracked file
+//! standing where one goes is in the stash: `push`, and an operation's
+//! autostash, refuse to lose one the stash was not asked to take.
 //!
-//! Merging does not look for renames, so a path the stash renamed and the
-//! branch changed meets as a deletion and a change rather than as one file.
+//! The merge is the one every command makes: renames followed, and the merge
+//! attributes and settings read. `--index` alone is a patch, as git applies
+//! it, and reads none of them.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -39,10 +43,12 @@ const object = @import("../object/object.zig");
 const message = @import("../object/message.zig");
 const pretty = @import("../pretty/pretty.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const merge = @import("../merge/merge.zig");
+const three_way = @import("../merge/three_way.zig");
 const diff = @import("../diff/diff.zig");
 const hooks = @import("../hooks.zig");
 const fs = @import("../fs/fs.zig");
@@ -57,6 +63,7 @@ const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 const state_file = @import("../repo/state.zig");
 const reset = @import("reset.zig");
+const losses = @import("losses.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -96,6 +103,8 @@ pub const Error = error{
     /// An untracked directory holding a repository of its own, which a stash
     /// would record as a submodule. `Refusal` names it.
     NestedRepository,
+    /// `merge.conflictStyle` names no style git has, which git dies on.
+    InvalidConflictStyle,
 } || pretty.Error || pathspec_mod.Error || repo_mod.WriteError || refs_mod.TransactionError || worktree.Error || merge.Error || diff.TextError ||
     diff.Error || hooks.Error || refs_mod.LogReadError || fs.LockError || fs.CommitError ||
     ignore.FileError || attributes.Error || convert.Error || state_file.Error || aegis.own.ReadFileError ||
@@ -217,7 +226,7 @@ pub const Applied = struct {
     /// asks for and which is only needed when the stash's index differed.
     index_restored: bool = false,
     /// Whether `pop` dropped the stash, which it does only when nothing
-    /// conflicted.
+    /// conflicted, and where another process has not dropped it first.
     dropped: bool = false,
     /// Whether the merge's rename processing came out clean:
     /// `merge.Result.renames_clean`.
@@ -309,6 +318,8 @@ const Ctx = struct {
     /// converts are written into as they are read, as `addAll` writes them;
     /// begun by the first and finished with the tree they are in.
     streamed: ?odb_mod.Odb.OpenPack = null,
+    /// `takenAbove`'s answer for each directory asked about.
+    above: std.StringHashMapUnmanaged(?[]const u8) = .empty,
 
     fn init(
         ctx: *Ctx,
@@ -342,6 +353,12 @@ const Ctx = struct {
         ctx.rules.required_filters = try arena.dupe([]const u8, required);
         ctx.rules.filters = filters;
         ctx.locked = try repo.lockIndex(io);
+        errdefer ctx.locked.deinit(io);
+        // The index as git reads one: full, with no path marked
+        // `skip-worktree` in a sparse checkout whose file is there after all.
+        const db = repo.objectDatabase();
+        if (try repo.configuration().getBool("core.sparsecheckout", false)) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, io, wt, &ctx.locked.index, db);
+        try sparse_index.expand(ctx.gpa, io, &ctx.locked.index, db, null);
         ctx.conv = .open(repo.allocator(), io, .{
             .wt = .of(wt),
             .kind = repo.objectFormat(),
@@ -350,13 +367,21 @@ const Ctx = struct {
             .drivers = filters,
             .programs = programs,
             .index = &ctx.locked.index,
-            .db = repo.objectDatabase(),
+            .db = db,
         });
     }
 
     /// How the working tree is written: as a checkout writes it.
     fn checkoutOptions(ctx: *const Ctx) worktree.CheckoutOptions {
         return .{ .rules = ctx.rules, .programs = ctx.programs };
+    }
+
+    /// How a stash's files go back: as `reset --hard` writes them, since
+    /// what the working tree gives up is in the stash just written.
+    fn resetOptions(ctx: *const Ctx) worktree.CheckoutOptions {
+        var options = ctx.checkoutOptions();
+        options.force = true;
+        return options;
     }
 
     fn deinit(ctx: *Ctx) void {
@@ -376,13 +401,15 @@ const Ctx = struct {
     }
 
     /// The path in the working tree as a tree entry would have it, or
-    /// `null` when nothing but a directory, or nothing at all, is there. An
-    /// entry whose recorded stat still matches is taken from the index
-    /// without reading the file, which is what git's refreshed index lets it
-    /// do. With `write`, the blob is stored.
+    /// `null` when nothing but a directory, or nothing at all, is there; what
+    /// is past a symbolic link is not the working tree's. An entry whose
+    /// recorded stat still matches is taken from the index without reading
+    /// the file, which is what git's refreshed index lets it do. With
+    /// `write`, the blob is stored.
     fn side(ctx: *Ctx, raw_path: []const u8, entry: ?*const index_mod.Entry, write: bool) Error!?merge.Side {
         const checked = try worktree.readable(raw_path, ctx.rules.protect);
         const path = checked.bytes;
+        if (try ctx.takenAbove(path) != null) return null;
         const found = (try fs.statAt(ctx.io, ctx.wt.get(), path)) orelse return null;
         if (found.kind == .directory) return null;
         const indexed_mode: ?object.Mode = if (entry) |e| e.mode else null;
@@ -396,7 +423,7 @@ const Ctx = struct {
 
         if (entry) |e| {
             if (e.mode == mode and !ctx.locked.index.isRacy(e.*) and
-                e.stat.matches(found.stat, ctx.rules.statCompare()))
+                e.matchesStat(found.stat, ctx.rules.statCompare()))
             {
                 return .{ .mode = mode, .oid = e.oid };
             }
@@ -433,6 +460,18 @@ const Ctx = struct {
         else
             hash.Hasher.object(ctx.repo.objectFormat(), "blob", content);
         return .{ .mode = mode, .oid = oid };
+    }
+
+    /// The first of the directories above `path` that a file or a symbolic
+    /// link stands for, or `null`: as it was when a path of the directory was
+    /// first asked about, before a stash writes anything.
+    fn takenAbove(ctx: *Ctx, path: []const u8) Error!?[]const u8 {
+        const dir = std.Io.Dir.path.dirnamePosix(path) orelse return null;
+        if (ctx.above.get(dir)) |known| return known;
+        const kept = try ctx.arena.dupe(u8, path);
+        const taken = try worktree.notDirectoryAbove(ctx.io, ctx.wt.get(), kept);
+        try ctx.above.put(ctx.arena, kept[0..dir.len], taken);
+        return taken;
     }
 
     /// Finish the pack the streamed files went into, if any did.
@@ -541,10 +580,13 @@ const Saving = enum {
     push,
     /// `create`: nothing.
     create,
+    /// `createAutostash`: nothing, but the caller then puts the index and
+    /// the working tree back to `HEAD`.
+    autostash,
 };
 
-/// The one path every stash is made by: `push`'s whole, `create`'s
-/// commits alone.
+/// The one path every stash is made by: `push`'s whole, `create`'s and an
+/// autostash's commits alone.
 fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Error!?Oid {
     const gpa = repo.allocator();
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -569,40 +611,11 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
 
     if (options.untracked == .none) try requireTracked(arena, &ctx.locked.index, options.paths, options.refusal);
 
-    // What differs, and what the working-tree commit takes from the disk:
-    // every tracked path whose file is not what `HEAD` has.
-    var candidates: std.array_hash_map.String(void) = .empty;
-    var head_it = head_map.keyIterator();
-    while (head_it.next()) |key| {
-        if (parsed_paths.matches(key.*)) try candidates.put(arena, key.*, {});
-    }
-    for (ctx.locked.index.entries.items) |e| {
-        if (parsed_paths.matches(e.path)) try candidates.put(arena, e.path, {});
-    }
-    var updates: std.ArrayList(Update) = .empty;
-    var changed = false;
-    for (candidates.keys()) |path| {
-        const entry = ctx.stage0(path);
-        const in_head = mapSide(&head_map, path);
-        if (entry) |e| if (e.mode == .gitlink) continue;
-        if (in_head) |h| if (h.mode == .gitlink) continue;
-        if (!sameSide(entrySide(entry), in_head)) changed = true;
-        // A directory where a file was is not something a tree can record
-        // in its place, and git leaves the entry as the index has it.
-        if (try fs.statAt(io, ctx.wt.get(), path)) |found| {
-            if (found.kind == .directory) {
-                if (entry != null) changed = true;
-                continue;
-            }
-        }
-        const on_disk = try ctx.side(path, entry, false);
-        if (entry != null and !sameSide(on_disk, entrySide(entry))) changed = true;
-        if (!sameSide(on_disk, in_head)) try updates.append(arena, .{ .path = path, .side = on_disk });
-    }
-
+    const found = try findChanges(&ctx, &head_map, options.keep_index);
     var untracked_files: std.ArrayList([]const u8) = .empty;
     if (options.untracked != .none) try collectUntracked(&ctx, options, &untracked_files);
-    if (!changed and untracked_files.items.len == 0) return null;
+    if (!found.changed and untracked_files.items.len == 0) return null;
+    if (saving != .create) try refuseUnstashed(&ctx, found.displaced.keys(), untracked_files.items, options.refusal);
 
     // A log that is gone with its ref still there is cleared first, as git
     // does, so the new stash starts a list rather than joining a broken one.
@@ -613,7 +626,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // `<branch>: <abbrev> <subject>`, which every message builds on.
     const branch = (try repo.refStore().currentBranch(arena, io)) orelse "(no branch)";
     var abbrev_buf: [hash.max_hex_len]u8 = undefined;
-    const abbrev = try abbreviate(io, repo, head.oid, &abbrev_buf);
+    const abbrev = try abbrev_mod.unique(io, repo.objectDatabase(), head.oid, abbrev_mod.defaultLength(repo.configuration(), repo.objectDatabase()), &abbrev_buf);
     // git's `pp_commit_easy`: the subject in the log's encoding
     const shown = try pretty.reencodeCommit(arena, head_commit_bytes, try message.logOutputEncoding(repo.configuration()));
     const subject = try message.onelineSubject(arena, (try object.Commit.parse(arena, repo.objectFormat(), shown.bytes)).message);
@@ -629,7 +642,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
         const tree = try untrackedTree(&ctx, untracked_files.items);
         untracked_commit = try writeCommit(io, repo, tree, &.{}, options.who, try arena.print("untracked files on {s}\n", .{label}));
     }
-    const work_tree = try workTree(&ctx, updates.items);
+    const work_tree = try workTree(&ctx, found.updates.items);
     const stash_message = if (options.message) |m|
         try arena.print("On {s}: {s}", .{ branch, m })
     else
@@ -641,7 +654,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // the index, then the untracked files.
     aegis.assert.invariant(parents.items.len == 2 + @as(usize, @intFromBool(untracked_commit != null)), "a stash's parents are its base, its index and, when kept, its untracked files");
     const stash_commit = try writeCommit(io, repo, work_tree, parents.items, options.who, stash_message);
-    if (saving == .create) return stash_commit;
+    if (saving != .push) return stash_commit;
 
     try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.hooks });
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
@@ -651,6 +664,100 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
 
 /// A path whose file `push` takes from the disk: `null` where it is gone.
 const Update = struct { path: []const u8, side: ?merge.Side };
+
+/// What a stash finds in the working tree.
+const Found = struct {
+    /// Whether anything differs, in the index or on the disk.
+    changed: bool = false,
+    /// Every tracked path whose file is not what the index has, which the
+    /// working-tree commit takes from the disk.
+    updates: std.ArrayList(Update) = .empty,
+    /// What stands on the disk where a file goes back, other than a file at
+    /// its path: a directory there, or a file or a symbolic link where one
+    /// above it was.
+    displaced: std.array_hash_map.String(void) = .empty,
+};
+
+/// Compare every path the stash covers, in the index, in `HEAD` and on the
+/// disk. With `keep_index` the paths only the index has go back as well.
+fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep_index: bool) Error!Found {
+    var candidates: std.array_hash_map.String(void) = .empty;
+    var head_it = head_map.keyIterator();
+    while (head_it.next()) |key| {
+        if (ctx.paths.?.matches(key.*)) try candidates.put(ctx.arena, key.*, {});
+    }
+    for (ctx.locked.index.entries.items) |e| {
+        if (ctx.paths.?.matches(e.path)) try candidates.put(ctx.arena, e.path, {});
+    }
+    var found: Found = .{};
+    for (candidates.keys()) |path| {
+        const entry = ctx.stage0(path);
+        const in_head = mapSide(head_map, path);
+        const head_link = if (in_head) |h| h.mode == .gitlink else false;
+        if (entry) |e| if (e.mode == .gitlink) {
+            // `HEAD`'s file goes back where the submodule is checked out.
+            if (in_head != null and !head_link) try found.displaced.put(ctx.arena, path, {});
+            continue;
+        };
+        // A submodule no longer tracked is no change to stash by itself, but
+        // a file standing where it was goes with the rest.
+        if (!sameSide(entrySide(entry), in_head) and (entry != null or !head_link)) found.changed = true;
+        // A path left out of the working tree is what the index has. One
+        // marked by hand whose file is there is written over where the index
+        // is not `HEAD`'s, so what the file holds is taken.
+        if (entry) |e| if (e.skip_worktree) {
+            if (sameSide(entrySide(e), in_head) or try fs.statAt(ctx.io, ctx.wt.get(), path) == null) continue;
+        };
+        const goes_back = in_head != null or keep_index;
+        if (try ctx.takenAbove(path)) |above| {
+            if (goes_back) try found.displaced.put(ctx.arena, above, {});
+        } else if (try fs.statAt(ctx.io, ctx.wt.get(), path)) |there| {
+            // A directory where a file was is not something a tree can
+            // record in its place, and git leaves the entry as the index
+            // has it. A submodule's stays where the submodule goes back.
+            if (there.kind == .directory) {
+                if (entry != null) found.changed = true;
+                if (goes_back and (!head_link or keep_index)) try found.displaced.put(ctx.arena, path, {});
+                continue;
+            }
+        }
+        const on_disk = try ctx.side(path, entry, false);
+        if (entry != null and !sameSide(on_disk, entrySide(entry))) found.changed = true;
+        // An entry that only says a file will be added is in no tree.
+        const recorded: ?merge.Side = if (entry) |e| (if (e.intent_to_add) null else entrySide(e)) else null;
+        if (!sameSide(on_disk, recorded)) try found.updates.append(ctx.arena, .{ .path = path, .side = on_disk });
+    }
+    return found;
+}
+
+/// Refuse a stash whose files would go back over something it does not
+/// hold: an untracked file in a directory standing where a file goes, or
+/// one standing where a directory goes, that the stash was not asked to
+/// take. git's stash loses it.
+fn refuseUnstashed(ctx: *Ctx, displaced: []const []const u8, untracked: []const []const u8, refusal: ?*Refusal) Error!void {
+    if (displaced.len == 0) return;
+    var held: std.StringHashMapUnmanaged(void) = .empty;
+    for (untracked) |path| try held.put(ctx.arena, path, {});
+    for (displaced) |path| {
+        const lost = (try unheld(ctx, &held, path)) orelse continue;
+        if (refusal) |r| r.set(lost);
+        return error.UntrackedWouldBeOverwritten;
+    }
+}
+
+/// The first file at `path` or under it that is neither tracked nor in
+/// `held`, or `null`.
+fn unheld(ctx: *Ctx, held: *const std.StringHashMapUnmanaged(void), path: []const u8) Error!?[]const u8 {
+    const found = (try fs.statAt(ctx.io, ctx.wt.get(), path)) orelse return null;
+    if (found.kind != .directory) return if (ctx.stage0(path) != null or held.contains(path)) null else path;
+    var dir = try ctx.wt.get().openDir(ctx.io, path, .{ .iterate = true });
+    defer dir.close(ctx.io);
+    var it: fs.Names = .init(dir, ctx.repo.settings().precompose_unicode);
+    while (try it.next(ctx.io)) |item| {
+        if (try unheld(ctx, held, try ctx.arena.print("{s}/{s}", .{ path, item.name }))) |lost| return lost;
+    }
+    return null;
+}
 
 /// Refuse a pathspec that names nothing the index tracks.
 fn requireTracked(arena: Allocator, index: *const Index, paths: []const []const u8, refusal: ?*Refusal) Error!void {
@@ -680,18 +787,18 @@ fn untrackedTree(ctx: *Ctx, paths: []const []const u8) Error!Oid {
 }
 
 /// The tree of a stash's `W` commit: the index, with every tracked file
-/// whose content differs from `HEAD` taken from the disk.
+/// that is not what the index has taken from the disk.
 fn workTree(ctx: *Ctx, updates: []const Update) Error!Oid {
     var temp: Index = .initEmpty(ctx.gpa, ctx.repo.objectFormat());
     defer temp.deinit();
     try temp.addMany(ctx.locked.index.entries.items);
     for (updates) |u| {
-        if (u.side == null) {
+        const taken = if (u.side != null) try ctx.side(u.path, ctx.stage0(u.path), true) else null;
+        // Gone, then or since it was found.
+        const s = taken orelse {
             _ = temp.remove(u.path);
             continue;
-        }
-        // A file `push` found on the disk is still there to read.
-        const s = (try ctx.side(u.path, ctx.stage0(u.path), true)).?;
+        };
         try temp.add(.{ .path = u.path, .oid = s.oid, .mode = s.mode });
     }
     try ctx.finishStreamed();
@@ -755,12 +862,6 @@ fn resetAfterPush(
     options: PushOptions,
 ) Error!void {
     const io = ctx.io;
-    const db = ctx.repo.objectDatabase();
-    var checkout_options = ctx.checkoutOptions();
-    // The working tree goes back to `HEAD` as `reset --hard` takes it: what
-    // it gives up is in the stash just written.
-    checkout_options.force = true;
-
     if (options.paths.len == 0) {
         for (untracked) |path| {
             fs.deleteFile(io, ctx.wt.get(), path) catch |err| switch (err) {
@@ -769,14 +870,22 @@ fn resetAfterPush(
             };
             if (std.Io.Dir.path.dirnamePosix(path)) |parent| try removeEmptyDirectories(io, ctx.wt.get(), parent);
         }
-        _ = try worktree.checkout(ctx.gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .tree = head_tree }, checkout_options);
-        if (options.keep_index and !isEmptyTree(ctx.repo.objectFormat(), index_tree)) {
-            _ = try worktree.checkout(ctx.gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .tree = index_tree }, checkout_options);
-        }
-        return;
+        try reset.toTree(ctx.gpa, io, ctx.repo, .{
+            .index = &ctx.locked.index,
+            .tree = head_tree,
+            .mode = .hard,
+            .filters = ctx.rules.filters,
+            .programs = ctx.programs,
+        });
+    } else {
+        try resetPaths(ctx, head_map, untracked);
     }
+    if (options.keep_index and !isEmptyTree(ctx.repo.objectFormat(), index_tree)) try restoreIndex(ctx, index_tree);
+}
 
-    // Only the named paths go back to `HEAD`.
+/// Only the named paths back to `HEAD`, in the index and the working tree,
+/// and the untracked files the stash took gone.
+fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untracked: []const []const u8) Error!void {
     var paths: std.array_hash_map.String(void) = .empty;
     var head_it = head_map.keyIterator();
     while (head_it.next()) |key| if (ctx.paths.?.matches(key.*)) try paths.put(ctx.arena, key.*, {});
@@ -786,26 +895,57 @@ fn resetAfterPush(
     for (paths.keys()) |path| {
         const want = mapSide(head_map, path);
         const entry = ctx.stage0(path);
-        const on_disk = try ctx.side(path, entry, false);
-        if (sameSide(entrySide(entry), want) and sameSide(on_disk, want)) continue;
+        if (sameSide(entrySide(entry), want)) {
+            // Left out of the working tree, it stays out.
+            if (entry) |e| if (e.skip_worktree) continue;
+            if (sameSide(try ctx.side(path, entry, false), want)) continue;
+        }
+        if (want == null) if (entry) |e| if (e.mode == .gitlink) {
+            try takeSubmodule(ctx, path);
+            continue;
+        };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
-    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = writes.items }, checkout_options);
+    _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items }, ctx.resetOptions());
+}
 
-    if (options.keep_index and !isEmptyTree(ctx.repo.objectFormat(), index_tree)) {
-        var index_map = try worktree.flatten(ctx.arena, io, db, index_tree);
-        var keep: std.array_hash_map.String(void) = .empty;
-        var it = index_map.keyIterator();
-        while (it.next()) |key| if (ctx.paths.?.matches(key.*)) try keep.put(ctx.arena, key.*, {});
-        for (ctx.locked.index.entries.items) |e| if (ctx.paths.?.matches(e.path)) try keep.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
-        writes.clearRetainingCapacity();
-        for (keep.keys()) |path| {
-            const want = mapSide(&index_map, path);
-            if (sameSide(entrySide(ctx.stage0(path)), want)) continue;
-            try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
-        }
-        _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = writes.items }, checkout_options);
+/// What was staged back over `HEAD`, in the index and the working tree, as
+/// `--keep-index` leaves it: git's `checkout --no-overlay` of the index's
+/// tree, which brings a path it changes into a sparse working tree.
+fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
+    const io = ctx.io;
+    const db = ctx.repo.objectDatabase();
+    const index = &ctx.locked.index;
+    var index_map = try worktree.flatten(ctx.arena, io, db, index_tree);
+    var attrs = try ctx.repo.loadAttrs(io);
+    defer attrs.deinit();
+    try worktree.addTreeAttributes(ctx.arena, io, db, &attrs, &index_map);
+    var checkout_options = ctx.resetOptions();
+    checkout_options.rules.attrs = &attrs;
+
+    var keep: std.array_hash_map.String(void) = .empty;
+    var it = index_map.keyIterator();
+    while (it.next()) |key| if (ctx.paths.?.matches(key.*)) try keep.put(ctx.arena, key.*, {});
+    for (index.entries.items) |e| if (ctx.paths.?.matches(e.path)) try keep.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
+    var writes: std.ArrayList(worktree.PathWrite) = .empty;
+    for (keep.keys()) |path| {
+        const want = mapSide(&index_map, path);
+        const entry = ctx.stage0(path);
+        if (sameSide(entrySide(entry), want)) continue;
+        if (want == null) if (entry) |e| if (e.mode == .gitlink) {
+            try takeSubmodule(ctx, path);
+            continue;
+        };
+        try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
+    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = index, .db = db, .writes = writes.items }, checkout_options);
+}
+
+/// Take a submodule out of the index, and its directory with it unless it
+/// holds anything.
+fn takeSubmodule(ctx: *Ctx, path: []const u8) Error!void {
+    try worktree.removeGitlink(ctx.io, ctx.wt.get(), path, ctx.rules);
+    _ = ctx.locked.index.remove(path);
 }
 
 fn isEmptyTree(kind: hash.Kind, oid: Oid) bool {
@@ -835,24 +975,6 @@ fn writeCommit(io: Io, repo: *Repository, tree: Oid, parents: []const Oid, who: 
     }, .{});
 }
 
-/// The shortest prefix of `oid`, seven digits or more, that names nothing
-/// else: git's default abbreviation for a repository of this size, or
-/// `core.abbrev` as git reads it (a number, `auto` or a boolean), then longer
-/// until the prefix names one object.
-fn abbreviate(io: Io, repo: *Repository, oid: Oid, buf: *[hash.max_hex_len]u8) Error![]const u8 {
-    const hex = oid.hex(buf);
-    var len = @min(abbrev_mod.defaultLength(repo.configuration(), repo.objectDatabase()), hex.len);
-    while (len < hex.len) : (len += 1) {
-        _ = repo.objectDatabase().findPrefix(io, hex[0..len]) catch |err| switch (err) {
-            error.AmbiguousPrefix => continue,
-            error.ObjectNotFound => break,
-            else => |e| return e,
-        };
-        break;
-    }
-    return hex[0..len];
-}
-
 /// `git stash apply stash@{n}`: merge the stash onto the working tree and
 /// the index as they are.
 pub fn apply(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Error!Applied {
@@ -867,8 +989,7 @@ pub fn pop(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Erro
     var applied = try applyEntry(io, repo, stash, options);
     errdefer applied.deinit();
     if (applied.isClean()) {
-        _ = try drop(io, repo, n, .{ .hooks = options.hooks });
-        applied.dropped = true;
+        applied.dropped = try dropCommit(io, repo, .{ .commit = stash.commit, .n = n }, .{ .hooks = options.hooks });
     }
     return applied;
 }
@@ -893,54 +1014,18 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     const use_index = options.index orelse (try repo.configuration().getBool("stash.index", false));
     const restored_index = if (use_index) try stagedTree(gpa, io, db, stash, current_tree) else null;
 
-    const labels: merge.Labels = .{
-        .ours = if (stash.base_tree.eql(current_tree)) "Version stash was based on" else "Updated upstream",
-        .base = "Stash base",
-        .theirs = "Stashed changes",
-    };
-    var result = try merge.trees(gpa, io, db, .{ .base = stash.base_tree, .ours = current_tree, .theirs = stash.tree }, .{
-        .content_merge = true,
-        .blob = .{ .labels = labels },
-    });
+    var result = try mergeStash(&ctx, stash, current_tree, options.refusal);
     defer result.deinit();
 
     var current_map = try worktree.flatten(arena, io, db, current_tree);
 
-    // Every path the merge changes in the working tree, decided and checked
+    // Every path the stash changes in the working tree, decided and checked
     // before anything is written.
-    var writes: std.ArrayList(worktree.PathWrite) = .empty;
-    var conflicted: std.StringHashMapUnmanaged(void) = .empty;
-    for (result.conflicts) |c| {
-        try conflicted.put(arena, c.path, {});
-        // What git's merge leaves in the working tree for the path: the
-        // marked file, the side a modify/delete kept, a file moved aside
-        // from a directory.
-        const want = c.result orelse continue;
-        if (sameSide(mapSide(&current_map, c.path), want)) continue;
-        try checkWritable(&ctx, c.path, options.refusal);
-        try writes.append(arena, .{ .path = c.path, .blob = .{ .mode = want.mode, .oid = want.oid }, .index = false });
-    }
-    var merged_paths: std.StringHashMapUnmanaged(void) = .empty;
-    for (result.index.entries.items) |e| {
-        if (e.stage != 0) continue;
-        try merged_paths.put(arena, e.path, {});
-        const want: merge.Side = .{ .mode = e.mode, .oid = e.oid };
-        if (sameSide(mapSide(&current_map, e.path), want)) continue;
-        try checkWritable(&ctx, e.path, options.refusal);
-        try writes.append(arena, .{ .path = e.path, .blob = .{ .mode = e.mode, .oid = e.oid } });
-    }
-    var current_it = current_map.keyIterator();
-    while (current_it.next()) |key| {
-        if (merged_paths.contains(key.*) or conflicted.contains(key.*)) continue;
-        try checkWritable(&ctx, key.*, options.refusal);
-        try writes.append(arena, .{ .path = key.*, .blob = null });
-    }
-
-    var untracked_writes: std.ArrayList(worktree.PathWrite) = .empty;
-    if (stash.untracked_tree) |tree| try untrackedWrites(arena, io, ctx.wt.get(), db, tree, options.refusal, &untracked_writes);
+    var plan = try planApply(&ctx, stash, &result, &current_map);
+    try refuseLosses(&ctx, &plan, options.refusal);
 
     const checkout_options = ctx.checkoutOptions();
-    _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = writes.items }, checkout_options);
+    _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.writes.items }, checkout_options);
     // git's `merge_switch_to_result`: the index is `unpack_trees`' result,
     // which remembers no resolutions, and `AUTO_MERGE` names the tree the
     // merge wrote, conflicts and all.
@@ -955,8 +1040,6 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
         // conflict sits at its stages.
         for (result.conflicts) |c| {
             _ = ctx.locked.index.remove(c.path);
-            const tree_cache = try ctx.locked.index.cacheTree();
-            tree_cache.invalidate(c.path);
             try conflicts.append(result_alloc, try result_alloc.dupe(u8, c.path));
         }
         for (result.index.entries.items) |e| {
@@ -971,7 +1054,7 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
         try unstageUnlessNew(&ctx, &current_map);
     }
 
-    _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = untracked_writes.items }, checkout_options);
+    _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.untracked.items }, checkout_options);
     try ctx.locked.commit(io);
 
     return .{
@@ -981,6 +1064,33 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
         .index_restored = applied_index,
         .renames_clean = result.renames_clean,
     };
+}
+
+/// The stash merged onto the tree the index holds, as git's
+/// `do_apply_stash` merges it: with the merge's own settings, the attributes
+/// of the working tree and `merge.conflictStyle`. A path the merge refuses
+/// goes into `refusal`.
+fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, refusal: ?*Refusal) Error!merge.Result {
+    var blocked: merge.Blocked = .{};
+    var merged = three_way.inCore(ctx.gpa, ctx.io, ctx.repo, .{ .base = stash.base_tree, .ours = current_tree, .theirs = stash.tree }, .{
+        .blob = .{
+            .algorithm = .histogram,
+            .conflict_style = try merge.configuredStyle(ctx.repo.configuration()),
+            .labels = .{
+                .ours = if (stash.base_tree.eql(current_tree)) "Version stash was based on" else "Updated upstream",
+                .base = "Stash base",
+                .theirs = "Stashed changes",
+            },
+        },
+        .filters = ctx.rules.filters,
+        .programs = ctx.programs,
+        .blocked = &blocked,
+    }) catch |err| {
+        if (refusal) |r| if (blocked.len != 0) r.set(blocked.path());
+        return err;
+    };
+    defer merged.deinit();
+    return merge.fromOrt(ctx.gpa, ctx.io, ctx.repo.objectDatabase(), &merged);
 }
 
 /// The index with the stash's staged changes merged onto it, as `--index`
@@ -999,29 +1109,138 @@ fn stagedTree(gpa: Allocator, io: Io, db: *odb_mod.Odb, stash: Stash, current_tr
     return tree;
 }
 
-/// The stash's untracked files, to come back only where nothing is.
-fn untrackedWrites(
-    arena: Allocator,
-    io: Io,
-    wt: Io.Dir,
-    db: *odb_mod.Odb,
-    tree: Oid,
-    refusal: ?*Refusal,
-    out: *std.ArrayList(worktree.PathWrite),
-) Error!void {
-    var untracked_map = try worktree.flatten(arena, io, db, tree);
-    var it = untracked_map.iterator();
+/// What applying a stash does to the working tree, decided before any of it
+/// is done.
+const Plan = struct {
+    /// The merge's paths, in the index too unless one is in conflict.
+    writes: std.ArrayList(worktree.PathWrite) = .empty,
+    /// The untracked files, written after them.
+    untracked: std.ArrayList(worktree.PathWrite) = .empty,
+    /// What each path will hold.
+    updates: losses.Updates = .empty,
+
+    fn put(plan: *Plan, arena: Allocator, path: []const u8, want: ?merge.Side, in_index: bool) Allocator.Error!void {
+        try plan.writes.append(arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null, .index = in_index });
+        try plan.updates.put(arena, path, if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null);
+    }
+
+    /// Whether the merge takes the file at `path` away.
+    fn removes(plan: *const Plan, path: []const u8) bool {
+        const want = plan.updates.get(path) orelse return false;
+        return want == null;
+    }
+};
+
+/// Every path `result` changes against `current`, the tree the index holds,
+/// and the stash's untracked files.
+fn planApply(ctx: *Ctx, stash: Stash, result: *const merge.Result, current: *const std.StringHashMapUnmanaged(TreeEntry)) Error!Plan {
+    const arena = ctx.arena;
+    var plan: Plan = .{};
+    var settled: std.StringHashMapUnmanaged(void) = .empty;
+    for (result.conflicts) |c| {
+        try settled.put(arena, c.path, {});
+        // What git's merge leaves in the working tree for the path: the
+        // marked file, the side a modify/delete kept, a file moved aside
+        // from a directory, or nothing.
+        if (sameSide(mapSide(current, c.path), c.result)) continue;
+        try plan.put(arena, c.path, c.result, false);
+    }
+    for (result.index.entries.items) |e| {
+        if (e.stage != 0) continue;
+        try settled.put(arena, e.path, {});
+        const want: merge.Side = .{ .mode = e.mode, .oid = e.oid };
+        if (sameSide(mapSide(current, e.path), want)) continue;
+        try plan.put(arena, e.path, want, true);
+    }
+    var current_it = current.keyIterator();
+    while (current_it.next()) |key| {
+        if (!settled.contains(key.*)) try plan.put(arena, key.*, null, true);
+    }
+    const tree = stash.untracked_tree orelse return plan;
+    const files = try worktree.flatten(arena, ctx.io, ctx.repo.objectDatabase(), tree);
+    const tracked = try worktree.flatten(arena, ctx.io, ctx.repo.objectDatabase(), stash.tree);
+    var it = files.iterator();
     while (it.next()) |pair| {
-        if (try fs.statAt(io, wt, pair.key_ptr.*)) |_| {
-            if (refusal) |r| r.set(pair.key_ptr.*);
+        const path = pair.key_ptr.*;
+        const side: merge.Side = .{ .mode = pair.value_ptr.mode, .oid = pair.value_ptr.oid };
+        // A file taken out of the index and kept is in both trees, and the
+        // merge brings it back. git's stash stops at it, once all is written.
+        if (sameSide(mapSide(&tracked, path), side)) continue;
+        try plan.untracked.append(arena, .{ .path = path, .blob = .{ .mode = side.mode, .oid = side.oid }, .index = false });
+    }
+    return plan;
+}
+
+/// Refuse a plan that would write over something the stash must not lose --
+/// a tracked file with changes of its own, or anything untracked, at a path
+/// or standing where a directory above it goes -- or that writes a file no
+/// conversion can be made for. The path goes into `refusal`.
+fn refuseLosses(ctx: *Ctx, plan: *Plan, refusal: ?*Refusal) Error!void {
+    var blocked: merge.Blocked = .{};
+    errdefer if (refusal) |r| if (blocked.len != 0) r.set(blocked.path());
+    const index = &ctx.locked.index;
+    const wt = ctx.wt.get();
+    for (plan.updates.keys(), plan.updates.values()) |path, want| {
+        const entry = index.find(path) orelse continue;
+        // A submodule's checkout is no file to remove.
+        if (want != null or entry.mode != .gitlink or !try isDirectory(ctx, path)) continue;
+        blocked.set(path);
+        return error.LocalChangesWouldBeOverwritten;
+    }
+    // The untracked files come back only where nothing is once the merge has
+    // taken away what it takes.
+    for (plan.untracked.items) |write| {
+        if (try trackedInTheWay(ctx, plan, write.path)) |path| {
+            blocked.set(path);
             return error.UntrackedWouldBeOverwritten;
         }
-        try out.append(arena, .{
-            .path = pair.key_ptr.*,
-            .blob = .{ .mode = pair.value_ptr.mode, .oid = pair.value_ptr.oid },
-            .index = false,
-        });
     }
+    for (plan.untracked.items) |write| {
+        const slot = try plan.updates.getOrPut(ctx.arena, write.path);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .mode = write.blob.?.mode, .oid = write.blob.?.oid };
+    }
+    try losses.refuse(ctx.gpa, ctx.io, ctx.repo, .{ .index = index, .updates = &plan.updates, .db = ctx.repo.objectDatabase() }, .{
+        .rules = ctx.rules,
+        .programs = ctx.programs,
+        .blocked = &blocked,
+    });
+    // A `.gitattributes` the stash brings is on the disk by the time the
+    // files after it are written.
+    var brought: std.StringHashMapUnmanaged(TreeEntry) = .empty;
+    for (plan.updates.keys(), plan.updates.values()) |path, want| {
+        if (!std.mem.eql(u8, std.Io.Dir.path.basenamePosix(path), ".gitattributes")) continue;
+        try brought.put(ctx.arena, path, want orelse continue);
+    }
+    var attrs = try ctx.repo.loadAttrs(ctx.io);
+    defer attrs.deinit();
+    try worktree.addTreeAttributes(ctx.arena, ctx.io, ctx.repo.objectDatabase(), &attrs, &brought);
+    for ([_][]const worktree.PathWrite{ plan.writes.items, plan.untracked.items }) |writes| for (writes) |write| {
+        const blob = write.blob orelse continue;
+        if (blob.mode == .gitlink or blob.mode == .symlink) continue;
+        try attrs.enter(ctx.io, wt, write.path);
+        ctx.conv.verifyToWorktree(write.path, try attrs.lookup(ctx.arena, write.path, .file)) catch |err| {
+            blocked.set(write.path);
+            return err;
+        };
+    };
+}
+
+/// The tracked file at `path`, or where a directory above it goes, that the
+/// merge leaves there, or `null`.
+fn trackedInTheWay(ctx: *Ctx, plan: *const Plan, path: []const u8) Error!?[]const u8 {
+    var at: usize = 0;
+    while (true) {
+        const slash = std.mem.findScalarPos(u8, path, at, '/');
+        const prefix = if (slash) |s| path[0..s] else path;
+        const found = (try fs.statAt(ctx.io, ctx.wt.get(), prefix)) orelse return null;
+        if (found.kind != .directory) return if (ctx.stage0(prefix) != null and !plan.removes(prefix)) prefix else null;
+        at = (slash orelse return null) + 1;
+    }
+}
+
+fn isDirectory(ctx: *Ctx, path: []const u8) Error!bool {
+    const found = (try fs.statAt(ctx.io, ctx.wt.get(), path)) orelse return false;
+    return found.kind == .directory;
 }
 
 /// Whether the stash's index changes, as a patch with three lines of context,
@@ -1094,36 +1313,6 @@ fn patchApplies(gpa: Allocator, io: Io, db: *odb_mod.Odb, base: Oid, current: Oi
     return true;
 }
 
-/// Refuse to write over something the merge must not lose: a tracked file
-/// with changes of its own, or anything untracked.
-fn checkWritable(ctx: *Ctx, path: []const u8, refusal: ?*Refusal) Error!void {
-    const entry = ctx.stage0(path);
-    const found = try fs.statAt(ctx.io, ctx.wt.get(), path);
-    if (entry) |e| {
-        if (found) |f| if (f.kind == .directory) {
-            if (refusal) |r| r.set(path);
-            return error.UntrackedWouldBeOverwritten;
-        };
-        if (!sameSide(try ctx.side(path, e, false), entrySide(e))) {
-            if (refusal) |r| r.set(path);
-            return error.LocalChangesWouldBeOverwritten;
-        }
-        return;
-    }
-    const f = found orelse return;
-    if (f.kind == .directory) {
-        var dir = ctx.wt.get().openDir(ctx.io, path, .{ .iterate = true }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return,
-        };
-        defer dir.close(ctx.io);
-        var it = dir.iterate();
-        if ((try it.next(ctx.io)) == null) return;
-    }
-    if (refusal) |r| r.set(path);
-    return error.UntrackedWouldBeOverwritten;
-}
-
 /// After a clean merge without `--index`, what the merge staged goes back
 /// to the index as it was — except a file that is new, which stays added,
 /// so it is not lost as untracked. git's `unstage_changes_unless_new`.
@@ -1133,8 +1322,6 @@ fn unstageUnlessNew(ctx: *Ctx, before: *std.StringHashMapUnmanaged(TreeEntry)) E
         const path = pair.key_ptr.*;
         const was: merge.Side = .{ .mode = pair.value_ptr.mode, .oid = pair.value_ptr.oid };
         if (sameSide(entrySide(ctx.stage0(path)), was)) continue;
-        const tree_cache = try ctx.locked.index.cacheTree();
-        tree_cache.invalidate(path);
         try ctx.locked.index.add(.{ .path = path, .oid = was.oid, .mode = was.mode, .stat = .none });
     }
 }
@@ -1152,32 +1339,68 @@ pub const DropOptions = struct {
 /// `reference-transaction` hook. The last stash dropped takes `refs/stash`
 /// with it, as `clear` does. Returns the commit dropped.
 pub fn drop(io: Io, repo: *Repository, n: usize, options: DropOptions) Self.Error!Oid {
-    const gpa = repo.allocator();
-    {
+    const commit = blk: {
         var l = try list(io, repo);
         defer l.deinit();
         if (n >= l.entries.len) return error.NoSuchStash;
-    }
-    var dropping: Dropping = .{ .n = n };
-    try repo.refStore().expireLog(gpa, io, &dropping, .{ .name = ref_name, .rewrite = true, .update_ref = true });
+        break :blk l.entries[n].commit;
+    };
     // Another process may have dropped it first.
-    const dropped = dropping.dropped orelse return error.NoSuchStash;
-    if (dropping.remaining == 0) try clear(io, repo, options);
-    return dropped;
+    if (!try dropCommit(io, repo, .{ .commit = commit, .n = n }, options)) return error.NoSuchStash;
+    return commit;
 }
 
-/// Which entry of the list `drop` takes out, and what it learns doing so.
+/// An entry of the list by what it is, and where it stood.
+const Listed = struct { commit: Oid, n: usize };
+
+/// Take the entry that is `listed.commit` out of the list, at
+/// `listed.n` or wherever stashes pushed and dropped since have moved it;
+/// whether it was there.
+fn dropCommit(io: Io, repo: *Repository, listed: Listed, options: DropOptions) Error!bool {
+    const gpa = repo.allocator();
+    while (true) {
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        const before = try repo.refStore().read(arena_instance.allocator(), io, ref_name);
+        const at = try placeOf(io, repo, listed) orelse return false;
+        var dropping: Dropping = .{ .commit = listed.commit, .n = at };
+        try repo.refStore().expireLog(gpa, io, &dropping, .{ .name = ref_name, .rewrite = true, .update_ref = true });
+        // The list moved between the look and the lock: look again.
+        if (!dropping.dropped) continue;
+        // A stash pushed since the last one went has moved the ref, and
+        // stays with it.
+        if (dropping.remaining == 0) if (before) |ref| deleteRef(io, repo, ref, options) catch |err| switch (err) {
+            error.ExpectedValueMismatch => {},
+            else => |e| return e,
+        };
+        return true;
+    }
+}
+
+/// Where `listed` stands in the list now, the place it had when it is there
+/// still; `null` when it is not in the list.
+fn placeOf(io: Io, repo: *Repository, listed: Listed) Error!?usize {
+    var l = try list(io, repo);
+    defer l.deinit();
+    if (listed.n < l.entries.len and l.entries[listed.n].commit.eql(listed.commit)) return listed.n;
+    for (l.entries, 0..) |entry, at| if (entry.commit.eql(listed.commit)) return at;
+    return null;
+}
+
+/// Which entry of the list `dropCommit` takes out, and what it learns doing
+/// so.
 pub const Dropping = struct {
+    commit: Oid,
     n: usize,
-    dropped: ?Oid = null,
+    dropped: bool = false,
     remaining: usize = 0,
 
     pub fn keep(d: *Dropping, entry: refs_mod.LogEntry, nth: usize) Io.Cancelable!bool {
-        if (nth != d.n) {
+        if (nth != d.n or !entry.new.eql(d.commit)) {
             d.remaining += 1;
             return true;
         }
-        d.dropped = entry.new;
+        d.dropped = true;
         return false;
     }
 };
@@ -1186,17 +1409,20 @@ pub const Dropping = struct {
 pub fn clear(io: Io, repo: *Repository, options: DropOptions) Self.Error!void {
     var arena_instance: std.heap.ArenaAllocator = .init(repo.allocator());
     defer arena_instance.deinit();
-    if (try repo.refStore().read(arena_instance.allocator(), io, ref_name)) |current| {
-        var tx = repo.beginRefs();
-        defer tx.deinit(io);
-        tx.hooks = options.hooks;
-        switch (current) {
-            .direct => |oid| try tx.delete(ref_name, .{ .matches = oid }),
-            .symbolic => try tx.delete(ref_name, .any),
-        }
-        // Deleting the ref deletes its log, which is the list.
-        try tx.commit(io, null);
+    if (try repo.refStore().read(arena_instance.allocator(), io, ref_name)) |current| try deleteRef(io, repo, current, options);
+}
+
+/// Remove `refs/stash` while it is `current`, and with it its log, which is
+/// the list.
+fn deleteRef(io: Io, repo: *Repository, current: refs_mod.Ref, options: DropOptions) Error!void {
+    var tx = repo.beginRefs();
+    defer tx.deinit(io);
+    tx.hooks = options.hooks;
+    switch (current) {
+        .direct => |oid| try tx.delete(ref_name, .{ .matches = oid }),
+        .symbolic => try tx.delete(ref_name, .any),
     }
+    try tx.commit(io, null);
 }
 
 /// Where an operation keeps the stash it made of the work in its way.
@@ -1221,14 +1447,11 @@ pub const AutostashOptions = struct {
 /// stash `create` makes, with the message `autostash`, its name kept at
 /// `place`, then the index and the working tree reset to `HEAD`. Untracked
 /// files stay where they are. `null`, with nothing done, when nothing
-/// differs from `HEAD`. A ref at `place` must not be there already.
+/// differs from `HEAD`. A ref at `place` must not be there already. Where
+/// the reset fails, nothing is left at `place`: the work is still where it
+/// was, or, with some of it reset, on the stash list as `autostash`.
 pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, options: AutostashOptions) Self.Error!?Oid {
-    const made = (try create(io, repo, .{
-        .who = options.who,
-        .message = "autostash",
-        .filters = options.filters,
-        .programs = options.programs,
-    })) orelse return null;
+    const made = (try save(io, repo, autostashPush(options), .autostash)) orelse return null;
     // The name is kept before anything is reset, so the work is never only
     // in an object nothing names.
     switch (place) {
@@ -1245,12 +1468,56 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, options: Aut
             try tx.commit(io, null);
         },
     }
+    resetToHead(io, repo, options) catch |err| {
+        giveUpAutostash(io, repo, place, made, options);
+        return err;
+    };
+    return made;
+}
+
+fn autostashPush(options: AutostashOptions) PushOptions {
+    return .{ .who = options.who, .message = "autostash", .filters = options.filters, .programs = options.programs };
+}
+
+/// The index and the working tree back to `HEAD`, once an autostash holds
+/// what they had.
+fn resetToHead(io: Io, repo: *Repository, options: AutostashOptions) Error!void {
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const head_tree = (try repo.headTree(io)) orelse return error.NoInitialCommit;
-    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard });
+    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard, .filters = options.filters, .programs = options.programs });
     try locked.commit(io);
-    return made;
+}
+
+/// Leave nothing at `place` after a reset that failed, whose error is the
+/// one to report. A stash made now that is the one made before says nothing
+/// was reset, and the name is forgotten; otherwise the stash goes on the
+/// list first. Where that fails too the name stays, so the work always has
+/// one.
+fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, options: AutostashOptions) void {
+    // The cancel that stopped the reset does not stop this.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const now: ?Oid = save(io, repo, autostashPush(options), .create) catch null;
+    if (now == null or !now.?.eql(made)) {
+        store(io, repo, made, .{ .who = options.who, .message = "autostash" }) catch return;
+    }
+    forgetAutostash(io, repo, place) catch return;
+    // The directory made for the name, unless it holds anything else.
+    switch (place) {
+        .file => |sub_path| if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| {
+            _ = fs.removeIfEmpty(io, repo.gitDirectory(), parent) catch return;
+        },
+        .ref => {},
+    }
+}
+
+/// Remove the name kept at `place`.
+fn forgetAutostash(io: Io, repo: *Repository, place: Autostash) Error!void {
+    switch (place) {
+        .file => |sub_path| try state_file.remove(io, repo.gitDirectory(), sub_path),
+        .ref => |root| try repo.refStore().root().delete(repo.allocator(), io, root),
+    }
 }
 
 /// What became of an autostash at the operation's end, which git tells
@@ -1302,10 +1569,7 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
         .ref => |root| (try repo.refStore().root().read(gpa, io, root)) orelse return null,
     };
     const restored = try restoreStash(io, repo, commit, options);
-    switch (place) {
-        .file => |sub_path| try state_file.remove(io, repo.gitDirectory(), sub_path),
-        .ref => |root| try repo.refStore().root().delete(gpa, io, root),
-    }
+    try forgetAutostash(io, repo, place);
     return restored;
 }
 
@@ -1327,6 +1591,11 @@ fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOption
         error.IndexConflict,
         error.LocalChangesWouldBeOverwritten,
         error.UntrackedWouldBeOverwritten,
+        error.UnsupportedMergeDriver,
+        error.UnsupportedAttribute,
+        error.InvalidConflictStyle,
+        error.InvalidMergeSetting,
+        error.UnknownDiffAlgorithm,
         => return false,
         else => |e| return e,
     };

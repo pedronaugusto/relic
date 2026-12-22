@@ -533,13 +533,14 @@ pub const Session = struct {
     }
 
     /// The credential worked: every helper is told to `store` it — unless
-    /// it has expired, which git does not store. Once.
+    /// it has expired, which git does not store. Once. With no programs
+    /// granted there is nobody to tell.
     pub fn approve(s: *Session, io: Io, opts: Options) Self.Error!void {
         if (s.approved) return;
         if (!s.hasCredential() or s.expired(opts.now)) return;
         s.nextState();
         try s.configure(opts.config);
-        try s.tellHelpers(io, opts, .store);
+        if (opts.programs != null) try s.tellHelpers(io, opts, .store);
         s.approved = true;
     }
 
@@ -1072,21 +1073,13 @@ pub const Session = struct {
     fn askpass(s: *Session, io: Io, opts: Options, prompt: []const u8) ErrorNamespace.Error!?SecretBytes {
         var command: ?[]const u8 = null;
         if (opts.programs) |programs| command = programs.environ.get("GIT_ASKPASS");
-        var config_value: ?[]u8 = null;
-        defer if (config_value) |v| s.gpa.free(v);
         if (command == null) {
-            if (opts.config) |config| {
-                if (config.get("core.askpass")) |raw| {
-                    config_value = s.gpa.dupe(u8, raw) catch null;
-                    if (config_value) |v| {
-                        if (v.len != 0) command = v;
-                    }
-                }
-            }
+            if (opts.config) |config| command = config.get("core.askpass");
         }
         if (command == null) {
             if (opts.programs) |programs| command = programs.environ.get("SSH_ASKPASS");
         }
+        // The first that is set decides, an empty one for no program.
         const line = command orelse return null;
         if (line.len == 0) return null;
         const programs = opts.programs orelse return error.ProgramsNotGranted;

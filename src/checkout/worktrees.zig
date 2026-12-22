@@ -26,6 +26,9 @@ const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
 const input = @import("input.zig");
 const gitfile = @import("../discover.zig").gitfile;
+const gitlink = @import("../discover.zig").gitlink;
+const format = @import("../discover.zig").format;
+const Index = @import("../index/index.zig").Index;
 const safe_path = @import("../names.zig").path;
 const ref_names = @import("../names.zig").ref;
 const refs_mod = @import("../refs/refs.zig");
@@ -41,6 +44,10 @@ pub const Error = error{
     /// The worktree has a `locked` file beside it, so it is not pruned or
     /// removed. `lockReason` says why, when a reason was given.
     WorktreeLocked,
+    /// The working tree holds a submodule's, or `<common>/worktrees/<id>/`
+    /// the `modules` its submodules' repositories are in: git's "working
+    /// trees containing submodules cannot be moved or removed".
+    WorktreeHasSubmodules,
     /// The destination is not empty, and `add` will not write into a
     /// directory that already holds something.
     DestinationNotEmpty,
@@ -80,8 +87,8 @@ pub const Entry = struct {
     locked: bool,
     /// The text of that file, when it has any. Owned by the listing.
     lock_reason: ?[]const u8,
-    /// Whether the working tree the `gitdir` file names is gone, which is
-    /// what makes it prunable.
+    /// Whether the working tree the `gitdir` file names is gone, or not to
+    /// be reached from here, which is what makes it prunable, as git says.
     prunable: bool,
 };
 
@@ -155,16 +162,19 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
         const named = try namedTree(arena, io, admin) orelse continue;
 
         // A worktree whose `.git` file is gone is one git prunes: the
-        // directory it pointed at has been deleted by hand.
-        var prunable = true;
-        if (std.Io.Dir.accessAbsolute(io, named.gitfile, .{})) |_| {
-            prunable = false;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => |other| return other,
-        }
+        // directory it pointed at has been deleted by hand. One that cannot
+        // be asked for, under a directory this process may not search, is
+        // the same to git, and still holds its branch.
+        const prunable = if (std.Io.Dir.accessAbsolute(io, named.gitfile, .{})) |_| false else |err| switch (err) {
+            error.Canceled, error.SystemResources => |e| return e,
+            else => true,
+        };
 
-        const lock_text = try fs.readFileAlloc(arena, io, admin, "locked", 4096);
+        // A reason longer than anyone reads is left out; the lock holds.
+        const lock_text: ?[]const u8 = fs.readFileAlloc(arena, io, admin, "locked", max_lock_reason) catch |err| switch (err) {
+            error.StreamTooLong => "",
+            else => |e| return e,
+        };
         var branch: ?[]const u8 = null;
         var head: ?Oid = null;
         const head_name = try arena.print("worktrees/{s}/HEAD", .{dir_entry.name});
@@ -201,6 +211,9 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
     return .{ .gpa = gpa, .arena = arena_instance.state, .entries = entries.items };
 }
 
+/// The longest lock reason `list` gives.
+const max_lock_reason = 1 << 20;
+
 fn lessThanName(_: void, a: Entry, b: Entry) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
@@ -219,16 +232,16 @@ const Named = struct {
 /// The `gitdir` file of a working tree's administrative directory, or
 /// null where there is none: where the working tree's `.git` file is, as
 /// `worktree add` wrote it.
-fn readGitdir(arena: Allocator, io: Io, admin: Io.Dir, limit: input.Limit) aegis.own.ReadFileError!?[]u8 {
+fn readGitdir(arena: Allocator, io: Io, admin: Io.Dir) aegis.own.ReadFileError!?[]u8 {
     // the gitdir file this program, or git, wrote into the repository's own directory
-    return input.file(io, admin, "gitdir", arena, limit) catch |err| switch (err) {
+    return input.file(io, admin, "gitdir", arena, .gitdir) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         else => |e| return e,
     };
 }
 
 fn namedTree(arena: Allocator, io: Io, admin: Io.Dir) Self.Error!?Named {
-    const text = (try readGitdir(arena, io, admin, .gitdir)) orelse return null;
+    const text = (try readGitdir(arena, io, admin)) orelse return null;
     const written = std.mem.trim(u8, text, " \t\r\n");
     if (written.len == 0) return null;
     const dot_git = if (std.Io.Dir.path.isAbsolute(written)) written else blk: {
@@ -262,12 +275,49 @@ fn pointsBack(arena: Allocator, io: Io, admin: Io.Dir, named: Named) Self.Error!
     return std.mem.eql(u8, try fs.realPath(io, target_dir.borrow().*, &target_buf), try fs.realPath(io, admin, &admin_buf));
 }
 
+/// git's `validate_no_submodules`, for a working tree that is there: the
+/// repositories of a linked worktree's submodules are in its administrative
+/// directory's `modules`, which counts even empty, and one checked out in
+/// place is where the index has a gitlink.
+fn hasSubmodules(arena: Allocator, io: Io, common_dir: Io.Dir, admin: Io.Dir, named: Named) Self.Error!bool {
+    var work = Io.Dir.openDirAbsolute(io, named.work, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => |e| return e,
+    };
+    defer work.close(io);
+    if (admin.statFile(io, "modules", .{})) |stat| {
+        if (stat.kind == .directory) return true;
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        error.Canceled => return error.Canceled,
+        // What cannot be looked at may be one.
+        else => return true,
+    }
+    const kind = (format.read(arena, io, common_dir, null) catch |err| return unreadable(err)).kind;
+    // Only the entries' names and modes are asked, so no clock is measured.
+    const index = Index.read(arena, io, admin, "index", .{ .kind = kind, .timestamp_resolution = .nanosecond }) catch |err| return unreadable(err);
+    for (index.items()) |entry| {
+        if (entry.mode == .gitlink and try gitlink.isRepository(arena, io, work, entry.path)) return true;
+    }
+    return false;
+}
+
+/// A worktree's configuration or index that would not read.
+fn unreadable(err: anyerror) ErrorNamespace.Error {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CorruptWorktree,
+    };
+}
+
 /// What `add` is asked to create.
 pub const AddOptions = struct {
     /// The object `HEAD` will point at when detached.
     detach_at: ?Oid = null,
     /// The branch `HEAD` will point at, without `refs/heads/`. Exactly one
-    /// of this and `detach_at` is used; `detach_at` wins.
+    /// of this and `detach_at` is used; `detach_at` wins, and neither is
+    /// `error.CorruptWorktree`.
     branch: ?[]const u8 = null,
     /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
     hide_dot_files: fs.HideDotFiles = .dot_git_only,
@@ -294,6 +344,10 @@ pub const Added = struct {
 /// written: git's comes from the checkout's reset, which
 /// `git worktree add --no-checkout` leaves out.
 ///
+/// A `locked` file stands in the administrative directory until the rest is
+/// there, as git's does, so that a prune running beside this leaves it. A
+/// call that fails or is canceled takes back what it made.
+///
 /// The checkout is a separate call, because it needs an object database and
 /// an index and this does not: `worktree.checkout` into `Added.work_dir`.
 pub const AddInputs = struct { name: []const u8, dest_dir: aegis.own.Unowned(Io.Dir) };
@@ -314,7 +368,7 @@ pub fn add(
             var ref_buf: [512]u8 = undefined;
             const ref = std.mem.print(&ref_buf, "refs/heads/{s}", .{branch}) catch return error.InvalidBranchName;
             if (!ref_names.checkFormat(ref, .{})) return error.InvalidBranchName;
-        }
+        } else return error.CorruptWorktree;
     }
 
     const owned_name = try gpa.dupe(u8, name);
@@ -337,9 +391,12 @@ pub fn add(
         error.PathAlreadyExists => return error.WorktreeExists,
         else => |e| return e,
     };
+    // Declared before the handle on it, which goes first.
+    errdefer fs.removeLeftoverTree(io, worktrees_dir, name);
     var admin = fs.OwnedDir.init(try worktrees_dir.openDir(io, name, .{ .iterate = true }));
     errdefer admin.deinit(io);
     const admin_dir = admin.borrow().*;
+    try writeLine(io, admin_dir, "locked", "initializing");
 
     // `commondir` is relative to the administrative directory, which is what
     // makes a repository movable as a whole.
@@ -364,12 +421,10 @@ pub fn add(
         defer tx.deinit(io);
         if (options.detach_at) |oid| {
             try tx.change("HEAD", .{ .direct = oid }, .any, .{ .no_deref = true });
-        } else if (options.branch) |branch| {
-            const target = try std.mem.concat(gpa, u8, &.{ "refs/heads/", branch });
+        } else {
+            const target = try std.mem.concat(gpa, u8, &.{ "refs/heads/", options.branch.? });
             defer gpa.free(target);
             try tx.update("HEAD", .{ .symbolic = target }, .any);
-        } else {
-            return error.CorruptWorktree;
         }
         try tx.commit(io, null);
     }
@@ -383,7 +438,16 @@ pub fn add(
     // directory a worktree at all.
     var admin_abs_buf: [4096]u8 = undefined;
     const admin_abs = try fs.realPath(io, admin_dir, &admin_abs_buf);
+    // Made only where there is still none, so that the one written, and
+    // taken back, is this one.
+    const claimed = dest_dir.createFile(io, ".git", .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.DestinationNotEmpty,
+        else => |e| return e,
+    };
+    claimed.close(io);
+    errdefer fs.removeLeftoverTree(io, dest_dir, ".git");
     try gitfile.write(io, dest_dir, admin_abs, options.hide_dot_files);
+    try admin_dir.deleteFile(io, "locked");
 
     return .{ .name = owned_name, .admin_dir = admin.move(), .work_dir = opened_work_dir.move() };
 }
@@ -399,8 +463,9 @@ fn writeLine(io: Io, dir: Io.Dir, name: []const u8, text: []const u8) Error!void
 
 /// How `remove` behaves.
 pub const RemoveOptions = struct {
-    /// Whether to remove a worktree with a `locked` file. Without this a
-    /// locked worktree is `error.WorktreeLocked`.
+    /// Whether to remove a worktree with a `locked` file, or with
+    /// submodules, whose repositories go with it. Without this they are
+    /// `error.WorktreeLocked` and `error.WorktreeHasSubmodules`.
     force: bool = false,
     /// Whether to delete the working tree's files as well as the
     /// administrative directory.
@@ -412,7 +477,8 @@ pub const RemoveOptions = struct {
 /// The working tree is removed only when its `.git` points back at the
 /// administrative directory, as git's `validate_worktree` checks, so a
 /// `gitdir` file naming some other directory is `error.CorruptWorktree`
-/// and nothing goes. Unlike `git worktree remove`, this does not look for
+/// and nothing goes; one with submodules goes only with `force`, as git's.
+/// Unlike `git worktree remove`, this does not look for
 /// local changes or untracked files first: that takes the worktree's index
 /// and a status, which are the caller's to run before asking.
 pub fn remove(
@@ -444,14 +510,15 @@ pub fn remove(
     // As git's delete_git_work_tree: a working tree that will not go is
     // reported, after the administrative directory has gone all the same.
     var files_error: ?Io.Dir.DeleteTreeError = null;
-    if (options.delete_files) {
+    if (options.delete_files or !options.force) {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         defer arena_instance.deinit();
         const arena = arena_instance.allocator();
         if (try namedTree(arena, io, admin)) |named| {
-            if (!try pointsBack(arena, io, admin, named)) return error.CorruptWorktree;
+            if (options.delete_files and !try pointsBack(arena, io, admin, named)) return error.CorruptWorktree;
+            if (!options.force and try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
             const cwd: Io.Dir = .cwd();
-            cwd.deleteTree(io, named.work) catch |err| switch (err) {
+            if (options.delete_files) cwd.deleteTree(io, named.work) catch |err| switch (err) {
                 // Stopped: the worktree stays registered, for a removal
                 // asked again to finish.
                 error.Canceled => return error.Canceled,
@@ -611,7 +678,7 @@ fn judge(arena: Allocator, io: Io, worktrees_dir: Io.Dir, name: []const u8, expi
         else => |e| return e,
     };
     if (locked) return .locked;
-    const read = readGitdir(arena, io, admin, .gitdir_judged) catch |err| switch (err) {
+    const read = readGitdir(arena, io, admin) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return .{ .prune = .unreadable_gitdir },
     };
@@ -705,6 +772,7 @@ pub fn repair(
 
 /// Move a worktree's files to `new_dest` and repair the two paths.
 ///
+/// One with submodules is `error.WorktreeHasSubmodules`, as git refuses it.
 /// The move itself is a rename, so it fails across filesystems rather than
 /// copying: a worktree that has to cross a device is one the caller should
 /// remove and add again.
@@ -740,6 +808,9 @@ pub fn move(
     const arena = arena_instance.allocator();
     const named = try namedTree(arena, io, admin) orelse return error.CorruptWorktree;
     if (!try pointsBack(arena, io, admin, named)) return error.CorruptWorktree;
+    // The submodules' `.git` files and `core.worktree` name each other by
+    // paths this does not rewrite.
+    if (try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
 
     const cwd: Io.Dir = .cwd();
     try cwd.rename(named.work, new_parent, new_name, io);

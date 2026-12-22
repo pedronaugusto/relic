@@ -75,6 +75,35 @@ pub fn readFileAlloc(
     };
 }
 
+/// A whole file, and its stat from the handle it was read through.
+pub const Stated = struct {
+    /// The caller's.
+    bytes: []u8,
+    stat: Io.File.Stat,
+};
+
+/// `readFileAlloc`, with the stat of the very file read: the name may be
+/// another file's by the time a stat by path would look.
+pub fn readFileStated(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    sub_path: []const u8,
+    max_bytes: usize,
+) (aegis.own.ReadFileError)!?Stated {
+    return openStated(gpa, io, dir, sub_path, max_bytes) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.IsDir => return null,
+        else => |e| return e,
+    };
+}
+
+fn openStated(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, max_bytes: usize) aegis.own.ReadFileError!Stated {
+    var file = try dir.openFile(io, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    return .{ .stat = stat, .bytes = try aegis.own.readOpened(io, file, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes)) };
+}
+
 /// `readFileAlloc` for a file that holds a secret (`.netrc`, a private
 /// key): read into an owner that wipes its bytes when let go, growing
 /// through `reserve`, which wipes what it leaves, so no copy is freed

@@ -48,8 +48,8 @@ transaction cannot expose refs to objects that collection has already removed.
 Airlock owns replacing a file and making it durable. A lock is an airlock temp
 named `<path>.lock`, created exclusively; relic adds git's protocol over it, the
 backoff while another process holds it and the holder's pid in its first bytes,
-and never breaks one. A replacement that has no lock, a state file or the
-alternates, is an airlock temp renamed over its name. Relic chooses each file's
+and never breaks one. A replacement that has no lock, a state file, is an
+airlock temp renamed over its name. Relic chooses each file's
 `Sync`: none; the bytes ordered before the name, with the end of the batch making
 them durable (`Odb.syncBatch` flushes the fan-out directories that received loose
 objects, once each, and a written pack flushes its directory); or the bytes
@@ -130,6 +130,10 @@ OpenInputs count selects header patching at finish, while openStream requires a
 known count before output begins. Index/reverse-index options retain the same
 checksums, entry order and durability policy. Indexpack Inputs borrow the receive
 directory and input reader; Result still owns its keep token through publication.
+A received pack passes through one buffer: what is read out of it is written,
+hashed and summed for its entry before the buffer moves, as git's index-pack does,
+so nothing is read back for a checksum. Options.stream says whether the stream ends
+with the pack; where it does not, the reader keeps what follows the trailer.
 
 Merge strategy aliases change only the selected algorithm; an existing minimal
 policy survives bare patience/histogram. The shared algorithm grammar still

@@ -75,6 +75,7 @@ const std = @import("std");
 const decimal = core.text.decimal;
 const gitdate = core.text.date;
 const percent = core.text.percent;
+const quote = core.text.quote;
 const warp = @import("warp");
 test "a URL's host is looked up in .netrc as git-lfs's getNetrcHostname takes it" {
     const cases = [_]struct { []const u8, ?[]const u8 }{
@@ -640,8 +641,29 @@ pub fn sshArguments(
     ssh: Endpoint.Ssh,
     operation: Operation,
 ) Self.Error!program.Invocation {
-    const remote = try arena.print("git-lfs-authenticate {s} {s}", .{ ssh.path, @tagName(operation) });
+    const remote = try remoteCommand(arena, "git-lfs-authenticate", ssh.path, operation);
     return sshInvocation(arena, environ, settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
+}
+
+/// `<program_name> <path> <operation>`, the command line an ssh server's
+/// shell is handed. The path is one word of it whatever it holds: as git-lfs
+/// writes it when it is made only of characters every shell reads as
+/// themselves, and quoted as git's `sq_quote` quotes it otherwise: an empty
+/// one too, and one that is not ASCII, whose bytes a shell reads by its
+/// locale. A path that begins with `-` would be read as an option, and is
+/// refused as git refuses it; one with a NUL is no argument at all.
+fn remoteCommand(arena: Allocator, program_name: []const u8, path: []const u8, operation: Operation) (Allocator.Error || error{MalformedUrl})![]const u8 {
+    if (std.mem.startsWith(u8, path, "-") or std.mem.findScalar(u8, path, 0) != null) return error.MalformedUrl;
+    const plain = for (path) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '_', '-', '+', '~', '@', ':', ',', '%' => {},
+        else => break false,
+    } else path.len != 0;
+    const word = if (plain) path else quoted: {
+        var out: Io.Writer.Allocating = .init(arena);
+        quote.sq(&out.writer, path) catch return error.OutOfMemory;
+        break :quoted out.written();
+    };
+    return arena.print("{s} {s} {s}", .{ program_name, word, @tagName(operation) });
 }
 
 /// The ssh program git-lfs runs, and the option dialect it speaks.
@@ -963,7 +985,9 @@ pub const Client = struct {
     };
 
     const Cred = struct {
-        url: []const u8,
+        /// What the helpers are asked about, and what another request for
+        /// the same finds it by. In `Shared.arena`.
+        parts: credential.Parts,
         session: credential.Session,
         approved: bool = false,
     };
@@ -1259,7 +1283,7 @@ pub const Client = struct {
             if (!std.mem.eql(u8, mode, "negotiate") and !std.mem.eql(u8, mode, "always")) return null;
         }
         const programs = c.options.means.programs orelse return error.ProgramsNotGranted;
-        const remote = try arena.print("git-lfs-transfer {s} {s}", .{ ssh.path, @tagName(operation) });
+        const remote = try remoteCommand(arena, "git-lfs-transfer", ssh.path, operation);
         var first = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
         var rest = first;
         var control_dir: ?[]const u8 = null;
@@ -1352,23 +1376,37 @@ pub const Client = struct {
         return .{ .url = e.url };
     }
 
-    fn credentialFor(c: *Client, shared: *Shared, url: []const u8) ErrorNamespace.Error!*Cred {
-        // One credential per URL for the operation, which is git-lfs's
-        // in-memory cache: a helper is asked once, however many requests
-        // follow.
-        const key = credentialKey(url);
+    /// The credential the helpers are asked about for `url`. One for the
+    /// operation however many URLs it covers, which is git-lfs's in-memory
+    /// cache, kept by what a helper is told rather than by the URL: the
+    /// objects of one host share theirs, and a helper is asked once.
+    fn credentialFor(c: *Client, shared: *Shared, scratch: Allocator, url: []const u8) ErrorNamespace.Error!*Cred {
+        const wanted = try c.credentialParts(scratch, url);
         for (shared.credentials.items) |cred| {
-            if (std.mem.eql(u8, credentialKey(cred.url), key)) return cred;
+            if (sameParts(cred.parts, wanted)) return cred;
         }
         const arena = shared.arena.allocator();
-        const owned_url = try arena.dupe(u8, url);
-        const parsed = url_mod.Url.parse(owned_url) catch return error.MalformedUrl;
-        const parts = try c.credentialParts(arena, owned_url);
+        const parsed = url_mod.Url.parse(try arena.dupe(u8, url)) catch return error.MalformedUrl;
+        const parts: credential.Parts = .{
+            .protocol = try arena.dupe(u8, wanted.protocol),
+            .host = try arena.dupe(u8, wanted.host),
+            .path = if (wanted.path) |p| try arena.dupe(u8, p) else null,
+            .username = if (wanted.username) |u| try arena.dupe(u8, u) else null,
+        };
         const cred = try c.gpa.create(Cred);
         errdefer c.gpa.destroy(cred);
-        cred.* = .{ .url = owned_url, .session = .forParts(c.gpa, parsed, parts) };
+        cred.* = .{ .parts = parts, .session = .forParts(c.gpa, parsed, parts) };
         try shared.credentials.append(c.gpa, cred);
         return cred;
+    }
+
+    fn sameParts(a: credential.Parts, b: credential.Parts) bool {
+        return std.mem.eql(u8, a.protocol, b.protocol) and std.mem.eql(u8, a.host, b.host) and
+            sameText(a.path, b.path) and sameText(a.username, b.username);
+    }
+
+    fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
+        return if (a) |x| (if (b) |y| std.mem.eql(u8, x, y) else false) else b == null;
     }
 
     /// What git-lfs hands `git credential fill` for `url`, as its
@@ -1407,6 +1445,11 @@ pub const Client = struct {
         /// A JSON request to the API itself, whose content type and accept
         /// header are the API's.
         api: bool = false,
+        /// What the request is for, where its method does not say: a batch
+        /// that asks for downloads is a POST. It is whose
+        /// `git-lfs-authenticate` answer a refusal ends; `null` reads the
+        /// method, as git-lfs does for the credential.
+        operation: ?Operation = null,
         /// The server said the request needs no credential of ours.
         authenticated: bool = false,
         /// The URL whose `lfs.<url>.access` decides whether a credential is
@@ -1416,11 +1459,12 @@ pub const Client = struct {
         network_retries: u32 = 0,
         /// The `Accept-Encoding` an object's download sends.
         accept: Accept = .default,
-        /// Told of every chunk of an `object` body as it goes out.
+        /// Told of every chunk of an `object` body as it goes out, and of
+        /// what an attempt sent that is made again.
         on_bytes: ?*BytesSent = null,
-        /// Where the bytes of an `object` body sent so far are counted, so a
-        /// caller can take them back off its progress when the request
-        /// fails.
+        /// Where the bytes of an `object` body the last attempt sent are
+        /// counted, so a caller can take them back off its progress when the
+        /// request fails.
         sent: ?*u64 = null,
     };
 
@@ -1444,10 +1488,18 @@ pub const Client = struct {
 
         pub const VTable = struct {
             add: *const fn (sent: *BytesSent, n: u64) void,
+            /// `n` bytes told of before were an attempt's that is made
+            /// again: they go out once more. `null` when what is kept does
+            /// not go down.
+            takeBack: ?*const fn (sent: *BytesSent, n: u64) void = null,
         };
 
         pub fn add(sent: *BytesSent, n: u64) void {
             sent.vtable.add(sent, n);
+        }
+
+        pub fn takeBack(sent: *BytesSent, n: u64) void {
+            if (sent.vtable.takeBack) |call| call(sent, n);
         }
     };
 
@@ -1461,7 +1513,8 @@ pub const Client = struct {
 
     /// Make `request`, handling a credential the server asks for and the
     /// redirects git-lfs follows. The answer is open for its body and is the
-    /// caller's to `close`, whatever its status.
+    /// caller's to `deinit`, whatever its status; one that ends in an error
+    /// has left none open.
     pub fn send(c: *Client, io: Io, request: Request) Self.Error!*Exchange {
         const eng = try c.networkEngine();
         const operation: Operation = switch (request.method) {
@@ -1478,11 +1531,19 @@ pub const Client = struct {
         // The request as it goes now: a redirect to another host leaves its
         // own `Authorization` behind.
         var current = request;
+        var counted: u64 = 0;
+        const sent = request.sent orelse &counted;
+        current.sent = sent;
+        const sent_before = sent.*;
         var redirects: u8 = 0;
         var retries_left = request.network_retries;
         var has_auth = hasHeader(request.headers, "authorization");
         var refusal: Refusal = .{};
         while (true) {
+            // What an attempt made again had sent goes out from the start.
+            const again = sent.* - sent_before;
+            sent.* = sent_before;
+            if (again != 0) if (request.on_bytes) |told| told.takeBack(again);
             const access_url = request.access_url orelse url;
             var attempt: Attempt = blk: {
                 var guard = try c.shared.acquire(io);
@@ -1504,27 +1565,25 @@ pub const Client = struct {
             };
             const status = ex.status();
             if (status == .unauthorized) {
-                try c.refused(scratch, io, ex, url, access_url, operation, has_auth, &attempt, &refusal);
+                try c.refused(scratch, io, ex, url, access_url, request.operation orelse operation, has_auth, &attempt, &refusal);
                 continue;
             }
-            if (status.class() == .success) if (attempt.cred) |cr| {
-                // The credential is the shared list's.
-                var guard = try c.shared.acquire(io);
-                defer guard.deinit(io);
-                if (!cr.approved) {
-                    cr.approved = true;
-                    try cr.session.setChallenges(&.{});
-                    try cr.session.approve(io, c.credentialOptions());
-                }
-            };
+            if (status.class() == .success) {
+                c.accepted(io, &attempt) catch |err| {
+                    ex.deinit(io);
+                    return err;
+                };
+                return ex;
+            }
             switch (status) {
                 .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                     const location = ex.location() orelse {
                         ex.deinit(io);
                         return c.fail("redirect with no location from {s}", io, .{stripQuery(url)}, error.HttpStatus);
                     };
-                    const next = try resolveLocation(scratch, url, location);
+                    const resolved = resolveLocation(scratch, url, location);
                     ex.deinit(io);
+                    const next = try resolved;
                     if (std.ascii.startsWithIgnoreCase(url, "https:") and std.ascii.startsWithIgnoreCase(next, "http:")) {
                         return error.InsecureRedirect;
                     }
@@ -1589,6 +1648,16 @@ pub const Client = struct {
         fn headerValue(a: *const Attempt) ?[]const u8 {
             return if (a.header) |*h| h.expose() else null;
         }
+
+        /// The credential the attempt went with, or null when it went with
+        /// none or another task has had it refused since: what the shared
+        /// one holds now is another, which this attempt's answer says
+        /// nothing about. Holds `Client.shared`.
+        fn current(a: *const Attempt) ?*Cred {
+            const cr = a.cred orelse return null;
+            const holds = cr.session.authorization() orelse return null;
+            return if (std.mem.eql(u8, holds, a.headerValue().?)) cr else null;
+        }
     };
 
     /// The authorization for an attempt at `url`, as git-lfs chooses it:
@@ -1630,7 +1699,7 @@ pub const Client = struct {
             return attempt;
         }
         const cred_url = found.url orelse return attempt;
-        const cr = try c.credentialFor(shared, cred_url);
+        const cr = try c.credentialFor(shared, scratch, cred_url);
         if (cr.session.authorization() == null) {
             // The server's challenges go to the helpers as `wwwauth[]`,
             // unless git-lfs's `credential.<url>.skipwwwauth` says not.
@@ -1657,10 +1726,24 @@ pub const Client = struct {
         return attempt;
     }
 
-    /// A 401 to `attempt`: its credential rejected, and the next attempt
-    /// prepared — another `.netrc` host, basic access, or another
-    /// credential — or the request failed, after three credentials or a
-    /// header the server handed over itself.
+    /// A success of `attempt`: the credential it went with approved, once.
+    fn accepted(c: *Client, io: Io, attempt: *const Attempt) ErrorNamespace.Error!void {
+        if (attempt.cred == null) return;
+        // The credential is the shared list's.
+        var guard = try c.shared.acquire(io);
+        defer guard.deinit(io);
+        const cr = attempt.current() orelse return;
+        if (cr.approved) return;
+        cr.approved = true;
+        try cr.session.setChallenges(&.{});
+        try cr.session.approve(io, c.credentialOptions());
+    }
+
+    /// A 401 to `attempt`: its credential rejected, unless another task has
+    /// had it refused already, and the next attempt prepared — another
+    /// `.netrc` host, basic access, or another credential — or the request
+    /// failed, after three credentials or a header the server handed over
+    /// itself, which `operation`'s requests are not sent with again.
     fn refused(
         c: *Client,
         scratch: Allocator,
@@ -1674,14 +1757,15 @@ pub const Client = struct {
         refusal: *Refusal,
     ) ErrorNamespace.Error!void {
         const offers = ex.authenticateOffers();
-        refusal.challenges = try ex.challenges(scratch);
+        const challenges = ex.challenges(scratch);
         const said = ex.refusalText(scratch, io);
         ex.deinit(io);
+        refusal.challenges = try challenges;
         refusal.said = try said;
         var guard = try c.shared.acquire(io);
         defer guard.deinit(io);
         const shared = guard.value();
-        if (attempt.cred) |cr| {
+        if (attempt.current()) |cr| {
             cr.approved = false;
             // git-lfs asks a helper that said `continue=1` again, and
             // rejects any other credential.
@@ -2154,6 +2238,7 @@ pub const Client = struct {
                 .headers = base.headers,
                 .body = if (body) |b| .{ .bytes = b } else .none,
                 .api = true,
+                .operation = operation,
                 .access_url = e.url,
                 .network_retries = network_retries,
             }) catch |err| switch (err) {
@@ -2585,7 +2670,7 @@ pub const Server = struct {
                 // A branch with no commit yet is no branch to git-lfs, whose
                 // current ref comes from resolving `HEAD`.
                 const head = try repo.head(io);
-                defer if (head) |h| gpa.free(h.name);
+                defer if (head) |h| repo.allocator().free(h.name);
                 const branch = if (head != null) try repo.refStore().currentBranch(scratch.allocator(), io) else null;
                 break :blk try defaultRemote(scratch.allocator(), &s.settings, branch, .download);
             };
@@ -2805,12 +2890,6 @@ fn resolveLocation(a: Allocator, base: []const u8, location: []const u8) Error![
     return a.print("{s}/{s}", .{ base[0 .. origin_end + dir_end], location });
 }
 
-/// The part of a URL that names a credential for git-lfs's cache:
-/// the scheme, the host and the path.
-fn credentialKey(url: []const u8) []const u8 {
-    return stripQuery(url);
-}
-
 const testing = std.testing;
 
 fn testSettings(text: []const u8, file_text: ?[]const u8) !struct { config: *Config, settings: Settings } {
@@ -2968,6 +3047,40 @@ test "ssh is started as git-lfs starts it for git-lfs-authenticate" {
     inv = try sshArguments(a, &env, &t.settings, .{ .user_and_host = "-oProxyCommand=x", .path = "r" }, .upload);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "ssh -i key", "--", "-oProxyCommand=x", "git-lfs-authenticate r upload" }), inv.argv);
     try testing.expect(inv.shell);
+}
+
+test "a remote's path is one word of the command ssh is given, whatever it holds" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "/org/repo.git", "/org/repo.git" },
+        .{ "~ada/a_b-c+d.git", "~ada/a_b-c+d.git" },
+        .{ "", "''" },
+        .{ "/caf\u{e9}/r", "'/caf\u{e9}/r'" },
+        .{ "=r", "'=r'" },
+        .{ "/my games/r.git", "'/my games/r.git'" },
+        .{ "/it's!", "'/it'\\''s'\\!''" },
+        .{ "/r;x", "'/r;x'" },
+        .{ "/$(x)`y`", "'/$(x)`y`'" },
+        .{ "/a\nb", "'/a\nb'" },
+        .{ "/a*?[b]&|<>\"\\#", "'/a*?[b]&|<>\"\\#'" },
+    }) |case| {
+        const want = try a.print("git-lfs-transfer {s} upload", .{case[1]});
+        try testing.expectEqualStrings(want, try remoteCommand(a, "git-lfs-transfer", case[0], .upload));
+    }
+    for ([_][]const u8{ "-x", "--root=/", "/a\x00b" }) |path| {
+        try testing.expectError(error.MalformedUrl, remoteCommand(a, "git-lfs-transfer", path, .upload));
+    }
+
+    // The path of an `ssh://` URL is decoded before it is written.
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var t = try testSettings("[remote \"origin\"]\n\turl = \"ssh://git@host/a%20b;c.git\"\n", null);
+    defer freeSettings(&t);
+    const e = try findEndpoint(a, &t.settings, "origin", .download, .{});
+    const inv = try sshArguments(a, &env, &t.settings, e.ssh.?, .download);
+    try testing.expectEqualStrings("git-lfs-authenticate '/a b;c.git' download", inv.argv[inv.argv.len - 1]);
 }
 
 test "git-lfs-authenticate's answer is read, and a header with a line break is refused" {

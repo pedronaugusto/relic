@@ -10,8 +10,8 @@
 //!   branch's; `@{-<n>}`, the n-th branch checked out before;
 //!   `<branch>@{upstream}` (`@{u}`) and `<branch>@{push}`;
 //! - `<rev>^<n>`, `<rev>~<n>`, `<rev>^{<type>}`, `<rev>^{}` and
-//!   `<rev>^{/<regex>}`, and `:/<regex>` from every ref, with `:/!-` to
-//!   negate and `:/!!` for a literal `!`;
+//!   `<rev>^{/<regex>}`, and `:/<regex>` from every ref and `HEAD`, with
+//!   `:/!-` to negate and `:/!!` for a literal `!`;
 //! - `<rev>:<path>`, and `:<path>` or `:<n>:<path>` from the index.
 //!
 //! `<ref>@{<date>}` and `@{<date>}` pick the reflog entry in force at a
@@ -127,6 +127,18 @@ pub fn dwimRef(arena: Allocator, io: Io, source: Source, name: []const u8) Self.
     return found;
 }
 
+/// The object the abbreviated name `digits`, four hexadecimal digits or
+/// more, begins, read where a commit must stand: of several objects, the
+/// only one that is a commit or a tag of one, as git reads the name in
+/// `<digits>^{commit}`. No ref is looked for.
+pub fn shortCommit(gpa: Allocator, io: Io, source: Source, digits: []const u8) Self.Error!Oid {
+    if (digits.len < 4 or !Resolver.allHex(digits)) return error.BadRevision;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = null };
+    return r.short(digits, .committish);
+}
+
 fn resolveWith(gpa: Allocator, io: Io, source: Source, expr: []const u8, clock: ?Clock) Error!Oid {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -167,22 +179,41 @@ const Resolver = struct {
         var depth: usize = 0;
         for (name, 0..) |c, i| {
             if (c == '{') depth += 1 else if (depth > 0 and c == '}') depth -= 1 else if (depth == 0 and c == ':') {
-                const tree = try r.peelTo(try r.one(name[0..i]), .tree);
+                const tree = try r.peelTo(try r.one(name[0..i], .treeish), .tree);
                 return r.inTree(tree, name[i + 1 ..]);
             }
         }
-        return r.one(name);
+        return r.one(name, .any);
     }
 
+    /// What the place an abbreviation is written in says it names, git's
+    /// `GET_OID_DISAMBIGUATORS`: of several objects it begins, the one of
+    /// that kind is meant.
+    const Hint = enum {
+        any,
+        commit,
+        /// A commit, or a tag of one.
+        committish,
+        /// A tree or a commit, or a tag of either.
+        treeish,
+    };
+
     /// git's `get_oid_1`: suffixes from the end, then the name.
-    fn one(r: *Resolver, name: []const u8) Error!Oid {
+    fn one(r: *Resolver, name: []const u8, hint: Hint) Error!Oid {
         if (name.len == 0) return error.BadRevision;
         // `^{...}`
         if (name[name.len - 1] == '}') {
             var sp = name.len - 1;
             while (sp > 0) : (sp -= 1) {
                 if (name[sp] == '{' and name[sp - 1] == '^') {
-                    return r.peelOnion(try r.one(name[0 .. sp - 1]), name[sp + 1 .. name.len - 1]);
+                    const what = name[sp + 1 .. name.len - 1];
+                    const wanted: Hint = if (std.mem.eql(u8, what, "commit") or std.mem.startsWith(u8, what, "/"))
+                        .committish
+                    else if (std.mem.eql(u8, what, "tree"))
+                        .treeish
+                    else
+                        .any;
+                    return r.peelOnion(try r.one(name[0 .. sp - 1], wanted), what);
                 }
             }
         }
@@ -193,15 +224,15 @@ const Resolver = struct {
             const kind = name[cp - 1];
             const digits = name[cp..];
             const n: u32 = if (digits.len == 0) 1 else decimal.digits(u32, digits) orelse return error.BadRevision;
-            const base = try r.one(name[0 .. cp - 1]);
+            const base = try r.one(name[0 .. cp - 1], .committish);
             return if (kind == '^') r.parent(base, n) else r.ancestor(base, n);
         }
-        return r.basic(name);
+        return r.basic(name, hint);
     }
 
     /// A name with no suffix: `@{...}`, an object name, a ref, a `describe`
     /// name, an abbreviation.
-    fn basic(r: *Resolver, name: []const u8) Error!Oid {
+    fn basic(r: *Resolver, name: []const u8, hint: Hint) Error!Oid {
         const kind = r.src.refs.objectFormat();
         // Text that is no full object id is resolved as a name below, as
         // git's get_oid_basic reads it.
@@ -216,9 +247,9 @@ const Resolver = struct {
         // `git describe`'s `<tag>-<n>-g<hex>`.
         if (std.mem.findLast(u8, name, "-g")) |g| {
             const hex = name[g + 2 ..];
-            if (hex.len >= 4 and allHex(hex)) return r.short(hex);
+            if (hex.len >= 4 and allHex(hex)) return r.short(hex, .commit);
         }
-        if (name.len >= 4 and allHex(name)) return r.short(name);
+        if (name.len >= 4 and allHex(name)) return r.short(name, hint);
         return error.BadRevision;
     }
 
@@ -227,17 +258,49 @@ const Resolver = struct {
         return true;
     }
 
-    fn short(r: *Resolver, hex: []const u8) Error!Oid {
+    fn short(r: *Resolver, hex: []const u8, hint: Hint) Error!Oid {
         var lower: [hash.max_hex_len]u8 = undefined;
         if (hex.len > lower.len) return error.BadRevision;
         for (hex, 0..) |c, i| lower[i] = std.ascii.toLower(c);
-        return r.src.odb.findPrefix(r.io, lower[0..hex.len]) catch |err| switch (err) {
-            error.AmbiguousPrefix => error.AmbiguousRevision,
+        const prefix = lower[0..hex.len];
+        return r.src.odb.findPrefix(r.io, prefix) catch |err| switch (err) {
+            error.AmbiguousPrefix => r.shortOf(prefix, hint),
             error.ObjectNotFound => error.BadRevision,
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => |e| revisionError(e),
         };
+    }
+
+    /// Of the objects whose names begin with `prefix`, more than one, the
+    /// only one `hint` can mean.
+    fn shortOf(r: *Resolver, prefix: []const u8, hint: Hint) Error!Oid {
+        if (hint == .any) return error.AmbiguousRevision;
+        const db = r.src.odb;
+        var named = db.listPrefix(r.io, prefix) catch |err| return revisionError(err);
+        defer named.deinit(db.allocator());
+        var found: ?Oid = null;
+        var it = named.keyIterator();
+        while (it.next()) |oid| {
+            if (!try r.fits(oid.*, hint)) continue;
+            if (found != null) return error.AmbiguousRevision;
+            found = oid.*;
+        }
+        return found orelse error.AmbiguousRevision;
+    }
+
+    /// Whether `oid` is of the kind `hint` says, its tags followed where the
+    /// kind takes a tag.
+    fn fits(r: *Resolver, oid: Oid, hint: Hint) Error!bool {
+        const at = if (hint == .commit) oid else r.peelTo(oid, .any) catch |err| {
+            if (err == error.BadRevision) return false;
+            return err;
+        };
+        const is = r.typeOf(at) catch |err| {
+            if (err == error.BadRevision) return false;
+            return err;
+        };
+        return is == .commit or (hint == .treeish and is == .tree);
     }
 
     /// git's `ref_rev_parse_rules`, in order: the first that names a ref.
@@ -294,10 +357,19 @@ const Resolver = struct {
         const what = name[at + 2 .. name.len - 1];
         if (std.ascii.eqlIgnoreCase(what, "u") or std.ascii.eqlIgnoreCase(what, "upstream")) return r.upstreamOf(try r.branchOf(base));
         if (std.ascii.eqlIgnoreCase(what, "push")) return r.pushOf(try r.branchOf(base));
-        if (at != 0 or what.len < 2 or what[0] != '-') return name;
+        if (at != 0) return name;
+        return (try r.previousName(priorCount(what) orelse return name)) orelse name;
+    }
+
+    /// The n of `@{-<n>}`, given `-<n>`, or `null` where it is none: git's
+    /// `interpret_nth_prior_checkout` reads the count with `strtol` (spaces
+    /// and a sign before it, leading zeros), which must end at the brace
+    /// and be above zero.
+    fn priorCount(what: []const u8) ?u32 {
+        if (what.len < 2 or what[0] != '-') return null;
         const read = decimal.strtol(what[1..], 10, 64);
-        if (read.end != what.len - 1 or read.value <= 0) return name;
-        return (try r.previousName(std.math.cast(u32, read.value) orelse std.math.maxInt(u32))) orelse name;
+        if (read.end != what.len - 1 or read.value <= 0) return null;
+        return std.math.cast(u32, read.value) orelse std.math.maxInt(u32);
     }
 
     fn ref(r: *Resolver, full: []const u8) Error!Oid {
@@ -314,12 +386,7 @@ const Resolver = struct {
         }
         if (what.len > 1 and what[0] == '-') {
             if (base.len != 0) return error.BadRevision;
-            // git's `interpret_nth_prior_checkout` reads the count with
-            // `strtol` (spaces and a sign before it, leading zeros), which
-            // must end at the brace and be above zero.
-            const read = decimal.strtol(what[1..], 10, 64);
-            if (read.end != what.len - 1 or read.value <= 0) return error.BadRevision;
-            return r.previousBranch(std.math.cast(u32, read.value) orelse std.math.maxInt(u32));
+            return r.previousBranch(priorCount(what) orelse return error.BadRevision);
         }
         // All digits is an entry's place, or seconds since the epoch from
         // 100000000 on, as git reads it; anything else is a date.
@@ -334,19 +401,25 @@ const Resolver = struct {
             @intCast(@min(n, std.math.maxInt(i64))) // clamped to i64's range
         else
             null;
-        // `@{<n>}` with nothing before it is the current branch's reflog.
+        // `@{<n>}` with nothing before it is the current branch's reflog;
+        // before it `@`, `@{-<n>}`, `@{upstream}` and `@{push}` stand for a
+        // ref, as git's `repo_dwim_log` puts one in their place.
         const full = if (base.len == 0)
             try r.currentBranchRef()
         else
-            (try r.dwimName(base)) orelse return error.BadRevision;
+            (try r.dwimName(try r.substituteBranch(base))) orelse return error.BadRevision;
         var log = r.src.refs.readLog(r.src.gpa, r.io, full) catch |err| return revisionError(err);
         defer log.deinit();
         if (log.entries.len == 0) return error.BadRevision;
         if (at_time) |time| return r.reflogAt(full, log.entries, time);
         if (n == 0) return log.entries[log.entries.len - 1].new;
         if (n > log.entries.len) return error.BadRevision;
-        const entry = log.entries[log.entries.len - n];
-        return entry.old;
+        // What the entry replaced: nothing where it made the ref. Where older
+        // entries follow one (`HEAD`'s after a commit on an orphan branch),
+        // git warns that the log ended and gives what the ref holds now;
+        // there is no warning to give here, so that is refused too.
+        const old = log.entries[log.entries.len - n].old;
+        return if (old.isZero()) error.BadRevision else old;
     }
 
     fn approximate(r: *Resolver, text: []const u8) ?i64 {
@@ -390,8 +463,8 @@ const Resolver = struct {
         };
     }
 
-    /// The branch `base` names — the current one when it is empty — as a
-    /// short name.
+    /// The branch `base` names — the current one when it is empty, the one
+    /// left n checkouts ago for `@{-<n>}` — as a short name.
     fn branchOf(r: *Resolver, base: []const u8) Error![]const u8 {
         if (base.len == 0 or std.mem.eql(u8, base, "HEAD") or std.mem.eql(u8, base, "@")) {
             const full = try r.currentBranchRef();
@@ -399,6 +472,9 @@ const Resolver = struct {
             return full["refs/heads/".len..];
         }
         if (std.mem.startsWith(u8, base, "refs/heads/")) return base["refs/heads/".len..];
+        if (std.mem.startsWith(u8, base, "@{") and base[base.len - 1] == '}') {
+            if (priorCount(base[2 .. base.len - 1])) |n| return (try r.previousName(n)) orelse error.BadRevision;
+        }
         return base;
     }
 
@@ -534,9 +610,10 @@ const Resolver = struct {
         return r.src.commitTree(r.io, commit) catch |err| revisionError(err);
     }
 
+    /// A commit's parents, none for one at a shallow repository's boundary.
     fn parents(r: *Resolver, commit: Oid) Error![]const Oid {
         const info = r.src.commits.get(r.src.gpa, r.io, r.src.odb, commit, .{ .out = r.a }) catch |err| return revisionError(err);
-        return info.parents;
+        return rev_walk.parentsOf(r.src.odb, commit, info.parents);
     }
 
     fn parent(r: *Resolver, base: Oid, n: u32) Error!Oid {
@@ -579,8 +656,18 @@ const Resolver = struct {
         return r.peelTo(base, want);
     }
 
+    /// Start `walk` at the commit `name` ends at, if it ends at one.
+    fn pushRef(r: *Resolver, walk: *rev_walk.Walk, name: []const u8) Error!void {
+        const oid = (try r.refMaybe(name)) orelse return;
+        const commit = r.peelTo(oid, .commit) catch |err| {
+            if (err == error.BadRevision) return;
+            return err;
+        };
+        try walk.push(commit);
+    }
+
     /// The youngest commit whose message the pattern matches: reached from
-    /// `from`, or from every ref when it is `null`, as git's
+    /// `from`, or from every ref and `HEAD` when it is `null`, as git's
     /// `get_oid_oneline` searches.
     fn oneline(r: *Resolver, raw: []const u8, from: ?Oid) Error!Oid {
         var pattern_text = raw;
@@ -600,16 +687,12 @@ const Resolver = struct {
         if (from) |oid| {
             try walk.push(oid);
         } else {
-            var listing = r.src.refs.list(r.gpa, r.io, "") catch |err| return revisionError(err);
+            // Every ref, and `HEAD`, which is on none of them when it is
+            // detached.
+            var listing = r.src.refs.list(r.gpa, r.io, "refs/") catch |err| return revisionError(err);
             defer listing.deinit();
-            for (listing.entries) |entry| {
-                const oid = (try r.refMaybe(entry.name)) orelse continue;
-                const commit = r.peelTo(oid, .commit) catch |err| {
-                    if (err == error.BadRevision) continue;
-                    return err;
-                };
-                try walk.push(commit);
-            }
+            for (listing.entries) |entry| try r.pushRef(&walk, entry.name);
+            try r.pushRef(&walk, "HEAD");
         }
         while (walk.next(r.io) catch |err| return revisionError(err)) |c| {
             const found = r.src.odb.read(r.io, c.oid) catch |err| return revisionError(err);

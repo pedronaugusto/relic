@@ -30,6 +30,7 @@ const date = @import("../text.zig").date;
 const unicode_width = @import("../text.zig").unicode_width;
 const mailmap_mod = @import("../rev_walk/mailmap.zig");
 const pretty = @import("pretty.zig");
+const walk_commit = @import("../walk/commit.zig");
 
 const Oid = hash.Oid;
 const Context = pretty.Context;
@@ -248,7 +249,10 @@ pub fn writeEntry(a: Allocator, io: Io, w: *std.Io.Writer, inputs: EntryInputs, 
     defer db.allocator().free(found.bytes);
     if (found.type != .commit) return error.NotACommit;
     const raw = try a.dupe(u8, found.bytes);
-    const commit = try object.Commit.parse(a, db.objectFormat(), raw);
+    var commit = try object.Commit.parse(a, db.objectFormat(), raw);
+    // `raw` copies the header's lines; what else tells of parents has the
+    // history's.
+    commit.parents = walk_commit.parentsOf(db, inputs.oid, commit.parents);
     if (options.after_another and !options.terminator) try w.writeByte('\n');
 
     const reset: []const u8 = if (ctx.colors != null) color.reset else "";

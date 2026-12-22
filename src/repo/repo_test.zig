@@ -1362,6 +1362,31 @@ test "repository configuration edits publish policy only after validating the wh
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
 
+test "a configuration edit in memory leaves the repository's format as its file says it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |on| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var r = try repo_mod.Repository.create(gpa, io, tmp.dir, .{
+            .default_branch = "main",
+            .config_pairs = &.{.{ .name = "init.defaultSubmodulePathConfig", .value = if (on) "true" else "false" }},
+        });
+        defer r.deinit(io);
+        _ = try r.writeConfig(io, .local, &.{
+            .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
+            .{ .set = .{ .name = "extensions.worktreeconfig", .value = "true" } },
+        }, .{});
+        try expect.equal(on, r.submodulePathConfig());
+        try r.editConfig(io, &.{.{ .name = "user.name", .value = "x" }}, .{});
+        try expect.equal(on, r.submodulePathConfig());
+        try std.testing.expect(r.configuration().sources.worktree != null);
+        // The files are as they were read, so nothing is read again.
+        try expect.equal(false, try r.refreshConfig(io, .{}));
+        try expect.equal(on, r.submodulePathConfig());
+    }
+}
+
 test "repository configuration edits keep their owners when allocation stops" {
     const Check = struct {
         fn run(gpa: std.mem.Allocator) !void {
@@ -1622,6 +1647,52 @@ test "init copies a template and starts from its configuration, as git init does
     try compareInit(gpa, io, &scratch, "all", &.{}, null);
 }
 
+test "a create that fails or is canceled leaves nothing in the way of the next, which git opens" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Pairs = []const config_mod.Sources.Pair;
+    const Case = struct { branch: ?[]const u8 = null, pairs: Pairs = &.{}, bare: bool = false };
+    for ([_]Case{
+        .{ .branch = "bad..name" },
+        .{ .branch = "bad..name", .bare = true },
+        .{ .pairs = &.{.{ .name = "init.defaultBranch", .value = "bad..name" }} },
+        .{ .pairs = &.{.{ .name = "init.defaultBranch", .value = "bad..name" }}, .bare = true },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try expect.failure(error.InvalidBranchName, repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = case.branch, .config_pairs = case.pairs, .bare = case.bare }));
+        if (!case.bare) try expect.failure(error.FileNotFound, tmp.dir.access(io, ".git", .{}));
+        var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = case.bare });
+        defer repo.deinit(io);
+        var env = try testgit.isolatedEnviron(gpa, "/nowhere");
+        defer env.deinit();
+        const testremote = @import("../testing/remote.zig");
+        const head = try testremote.gitInputEnv(gpa, io, tmp.dir, &env, &.{ "symbolic-ref", "HEAD" }, "", false);
+        defer gpa.free(head);
+        try std.testing.expectEqualStrings("refs/heads/main", std.mem.trimEnd(u8, head, "\r\n"));
+    }
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const Create = struct {
+        root: Io.Dir,
+        pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
+        pub fn run(c: *@This(), run_io: Io) !void {
+            var repo = try repo_mod.Repository.create(std.testing.allocator, run_io, c.root, .{ .default_branch = "main", .odb = .{ .probe_timestamp_resolution = false } });
+            repo.deinit(run_io);
+        }
+        pub fn check(c: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            if (result) |_| {} else |_| try expect.failure(error.FileNotFound, c.root.access(std.testing.io, ".git", .{}));
+            try testing_io.cancelKept(check_io, result, injected);
+        }
+        pub fn tearDown(c: *@This()) void {
+            c.root.deleteTree(std.testing.io, ".git") catch return;
+        }
+    };
+    var creates: Create = .{ .root = tmp.dir };
+    try testing_io.everyCancel(gpa, io, &creates);
+}
+
 test "init.templateDir names the template git init copies" {
     const gpa = std.testing.allocator;
     var config = try config_mod.Config.parseText(gpa, "[init]\n\ttemplateDir = ~/templates\n", .global);
@@ -1715,6 +1786,69 @@ test "an index writer holds index.lock from its read to its write: git and relic
     // A lock git holds refuses relic in turn.
     try git.writeFile(io, ".git/index.lock", "");
     try expect.failure(error.LockHeld, repo.lockIndex(io));
+}
+
+test "with attr.tree, an index write reads the trees above its racily clean entries alone, and a load keeps the paths of attributes files alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Cost = struct { settled: u64, racy: u64, kept: usize };
+    var costs: [2]Cost = undefined;
+    for ([_]usize{ 4, 300 }, &costs) |directories, *cost| {
+        var r = try testgit.Repo.init(gpa, io, &.{});
+        defer r.deinit();
+        // Files older than any index, so that none is racily clean.
+        const old: Io.File.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } };
+        for (0..directories) |i| {
+            var buf: [64]u8 = undefined;
+            const path = try std.mem.print(&buf, "a-directory-with-a-long-name-{d:0>3}/file", .{i});
+            try r.writeFile(io, path, "a\r\n");
+            try fs_mod.setTimestamps(io, r.dir, path, old);
+        }
+        const racy = "a-directory-with-a-long-name-003/file";
+        const rules = "a-directory-with-a-long-name-003/.gitattributes";
+        try r.writeFile(io, rules, "file text eol=crlf\n");
+        try fs_mod.setTimestamps(io, r.dir, rules, old);
+        try r.exec(io, &.{ "add", "-A" });
+        try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+        try r.exec(io, &.{ "repack", "-adq" });
+        const options: repo_mod.Repository.OpenOptions = .{ .config_overrides = &.{"attr.tree=HEAD"} };
+        {
+            var repo = try repo_mod.Repository.open(gpa, io, r.dir, options);
+            defer repo.deinit(io);
+            // Every object is in the one pack, and every read of one asks it.
+            const before = repo.objectDatabase().stats.pack_scans;
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            try locked.commit(io);
+            cost.settled = repo.objectDatabase().stats.pack_scans - before;
+            var attrs = try repo.loadAttrs(io);
+            defer attrs.deinit();
+            cost.kept = attrs.arena.queryCapacity();
+        }
+
+        // A file dated after the index is racily clean in it, and only the
+        // tree says how it is converted.
+        try fs_mod.setTimestamps(io, r.dir, racy, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 4_000_000_000 * std.time.ns_per_s } } });
+        try r.exec(io, &.{ "add", racy });
+        try r.dir.deleteFile(io, rules);
+        var repo = try repo_mod.Repository.open(gpa, io, r.dir, options);
+        defer repo.deinit(io);
+        const before = repo.objectDatabase().stats.pack_scans;
+        {
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            try std.testing.expect(locked.index.isRacy(locked.index.find(racy).?.*));
+            try locked.commit(io);
+        }
+        cost.racy = repo.objectDatabase().stats.pack_scans - before;
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        try std.testing.expect(index.find(racy).?.stat.size != 0);
+    }
+    try expect.equal(@as(u64, 0), costs[0].settled);
+    try expect.equal(@as(u64, 0), costs[1].settled);
+    try expect.equal(costs[0].racy, costs[1].racy);
+    try std.testing.expect(costs[1].kept <= 2 * costs[0].kept);
 }
 
 test "a linked worktree's split index is read with the shared index beside it, in its own git directory" {
@@ -1925,6 +2059,109 @@ test "refs migrate moves the refs and their logs into the other format as git's 
         defer reopened.deinit(io);
         try expect.equal(to, reopened.refStore().refFormat());
     }
+}
+
+test "a HEAD kept as a symbolic link is listed with the root refs and migrated, its branch born or not" {
+    // Windows has no link for core.preferSymlinkRefs to write.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "refs/heads/main", "refs/heads/unborn" }) |branch| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+        try git.dir.deleteFile(io, ".git/HEAD");
+        try git.dir.symLink(io, branch, ".git/HEAD", .{});
+        {
+            var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+            defer repo.deinit(io);
+            var roots = try repo.refStore().root().list(gpa, io);
+            defer roots.deinit();
+            try expect.equal(@as(usize, 1), roots.entries.len);
+            try std.testing.expectEqualStrings("HEAD", roots.entries[0].name);
+            try std.testing.expectEqualStrings(branch, roots.entries[0].target.symbolic);
+            _ = try migrate_refs(gpa, io, &repo, .{ .format = .reftable });
+        }
+        const head = try git.line(io, &.{ "symbolic-ref", "HEAD" });
+        defer gpa.free(head);
+        try std.testing.expectEqualStrings(branch, head);
+    }
+}
+
+test "a config, packed-refs and index that are symbolic links are written where they lead, as git writes them" {
+    // git makes no links on Windows unless asked to.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "branch", "gone" });
+    try git.exec(io, &.{ "pack-refs", "--all" });
+    try git.writeFile(io, "staged", "staged\n");
+    try git.exec(io, &.{ "add", "staged" });
+    // As contrib's git-new-workdir links one repository's files to another's.
+    const linked = [_][]const u8{ "config", "packed-refs", "index" };
+    try git.dir.createDirPath(io, "lives");
+    var git_dir = fs_mod.OwnedDir.init(try git.gitDir(io));
+    defer git_dir.deinit(io);
+    const dir = git_dir.borrow().*;
+    for (linked) |name| {
+        var target_buf: [32]u8 = undefined;
+        const target = try std.mem.print(&target_buf, "../lives/{s}", .{name});
+        try dir.rename(name, dir, target, io);
+        try dir.symLink(io, target, name, .{});
+    }
+    {
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        _ = try repo.writeConfig(io, .local, &.{.{ .set = .{ .name = "linked.here", .value = "yes" } }}, .{});
+        var tx = repo.beginRefs();
+        defer tx.deinit(io);
+        try tx.delete("refs/heads/gone", .must_exist);
+        try tx.commit(io, null);
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        try dir.access(io, "../lives/index.lock", .{});
+        try locked.commit(io);
+    }
+    for (linked) |name| try expect.equal(Io.File.Kind.sym_link, (try fs_mod.statAt(io, dir, name)).?.kind);
+    const value = try git.line(io, &.{ "config", "-f", "lives/config", "linked.here" });
+    defer gpa.free(value);
+    try std.testing.expectEqualStrings("yes", value);
+    const pack = try git.readFile(io, "lives/packed-refs");
+    defer gpa.free(pack);
+    try std.testing.expect(std.mem.find(u8, pack, "refs/heads/gone") == null);
+    try std.testing.expect(std.mem.find(u8, pack, "refs/heads/main") != null);
+    const staged = try git.line(io, &.{ "ls-files", "staged" });
+    defer gpa.free(staged);
+    try std.testing.expectEqualStrings("staged", staged);
+}
+
+test "refs migrate moves every root ref, however long its name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, testgit.RefFormat.reftable.initArgs());
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const name = "THE_NAME_OF_A_ROOT_REF_LONGER_THAN_MOST_OF_THEM_HEAD";
+    try git.exec(io, &.{ "update-ref", name, "HEAD" });
+    const format = "--format=%(refname) %(objectname) %(symref)";
+    const expected = try git.run(io, &.{ "for-each-ref", "--include-root-refs", format });
+    defer gpa.free(expected);
+    try std.testing.expect(std.mem.find(u8, expected, name) != null);
+    {
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        _ = try migrate_refs(gpa, io, &repo, .{ .format = .files });
+    }
+    const actual = try git.run(io, &.{ "for-each-ref", "--include-root-refs", format });
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    var git_dir = fs_mod.OwnedDir.init(try git.dir.openDir(io, ".git", .{ .iterate = true }));
+    defer git_dir.deinit(io);
+    var it = git_dir.borrow().iterate();
+    while (try it.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "ref_migration."));
 }
 
 test "refs migrate --dry-run leaves the repository as it was and the new store in its directory" {

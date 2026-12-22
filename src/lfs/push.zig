@@ -3,10 +3,12 @@
 //! uploaded, before any ref is sent.
 //!
 //! The objects are the ones the push itself is about to send: every blob it
-//! found missing on the remote that reads as a pointer, which is the set
-//! git-lfs finds with `rev-list` over the same range. Those the server
+//! found missing on the remote that reads as a pointer, listed as the
+//! `rev-list --objects` git-lfs runs lists them. Those the server
 //! already has are not sent again; one the store does not have and the
 //! server lacks fails the push, unless `lfs.allowincompletepush`.
+//! A pointer that names LFS extensions is sent as any other: what it stores is
+//! what they made, and no extension runs to move it.
 //!
 //! The lock check is git-lfs's, with its three states, read from
 //! `lfs.<url>.locksverify` for the upload endpoint. Set true, a path the push
@@ -38,6 +40,7 @@ const lfsapi = @import("api.zig");
 const lfs_settings = @import("settings.zig");
 const lfstransfer = @import("transfer.zig");
 const lfslocks = @import("locks.zig");
+const go_text = @import("go_text.zig");
 const auth = core.wire.auth;
 const push_mod = core.transport.push;
 
@@ -189,8 +192,8 @@ pub fn beforePush(
                 },
             };
             defer split.deinit();
-            for (split.ours) |l| try ours.put(a, try a.dupe(u8, l.path), try copyLock(a, l));
-            for (split.theirs) |l| try theirs.put(a, try a.dupe(u8, l.path), try copyLock(a, l));
+            for (split.ours) |l| try putLock(a, &ours, l);
+            for (split.theirs) |l| try putLock(a, &theirs, l);
         }
         var others: std.ArrayList(lfslocks.Lock) = .empty;
         var own: std.ArrayList(lfslocks.Lock) = .empty;
@@ -199,8 +202,10 @@ pub fn beforePush(
             if (e.hint.len == 0) continue;
             const gop = try seen.getOrPut(a, e.hint);
             if (gop.found_existing) continue;
-            if (theirs.get(e.hint)) |l| try others.append(a, l);
-            if (ours.get(e.hint)) |l| try own.append(a, l);
+            // A lock's path has been through JSON.
+            const path = try go_text.replaced(a, e.hint);
+            if (theirs.get(path)) |l| try others.append(a, l);
+            if (ours.get(path)) |l| try own.append(a, l);
         }
         report.locked_by_others = try others.toOwnedSlice(a);
         report.own_locks_touched = try own.toOwnedSlice(a);
@@ -223,6 +228,12 @@ pub fn beforePush(
     if (outcome.failures() != 0) return error.LfsUploadFailed;
 }
 
+/// Keep `l` under its path, as JSON keeps one.
+fn putLock(a: Allocator, held: *std.StringHashMapUnmanaged(lfslocks.Lock), l: lfslocks.Lock) Allocator.Error!void {
+    const own = try copyLock(a, l);
+    try held.put(a, try go_text.replaced(a, own.path), own);
+}
+
 fn copyLock(a: Allocator, l: lfslocks.Lock) Allocator.Error!lfslocks.Lock {
     return .{
         .id = try a.dupe(u8, l.id),
@@ -243,7 +254,7 @@ fn pointersIn(a: Allocator, io: Io, db: *odb_mod.Odb, pushed: []const odb_mod.Pa
         const found = try db.read(io, e.oid);
         defer db.allocator().free(found.bytes);
         const pointer = lfs.Pointer.recognize(found.bytes) orelse continue;
-        if (pointer.size == 0 or pointer.extension_count != 0) continue;
+        if (pointer.size == 0) continue;
         try out.append(a, .of(pointer, try a.dupe(u8, e.hint)));
     }
     return out.items;

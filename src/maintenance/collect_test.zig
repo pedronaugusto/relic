@@ -433,6 +433,52 @@ test "gc.repackFilter filters the repack of every pack, as git's gc does" {
     }, null);
 }
 
+test "gc.repackFilterTo is found from the top of the working tree, and only by a gc that repacks every pack" {
+    var theirs = try testgit.Repo.init(gpa, io, &.{});
+    defer theirs.deinit();
+    var ours = try testgit.Repo.init(gpa, io, &.{});
+    defer ours.deinit();
+    for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
+        // The first commit's file is what the filter takes out: the index
+        // names the second's, which stays.
+        try shared.commitAt(r, testgit.fixture_date, "one");
+        try shared.commitAt(r, testgit.fixture_date + 1, "two");
+        // What a filter takes out goes to the other pack from the packs.
+        try r.exec(io, &.{ "repack", "-adq" });
+        try r.setConfig(io, "gc.repackFilter", "blob:none");
+        try r.setConfig(io, "gc.repackFilterTo", "cold/pack");
+    }
+    {
+        // The directory is not there yet: no gc that writes nothing to it
+        // looks for it.
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var auto = clock();
+        auto.auto = true;
+        auto.detach = false;
+        try expect.equal(collect.Outcome.not_needed, (try collect.collect(gpa, io, &native, auto)).outcome);
+    }
+    var packs: [2]usize = @splat(0);
+    for ([_]*testgit.Repo{ &theirs, &ours }, &packs) |r, *count| {
+        try r.dir.createDirPath(io, "cold");
+        // A cruft pack would take the blob before the filter's pack is
+        // written, and git then writes that one with no object in it.
+        if (r == &theirs) try gitGc(r, &.{ "gc", "-q", "--no-cruft" }) else {
+            var native = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+            defer native.deinit(io);
+            var manual = clock();
+            manual.cruft = false;
+            try expect.equal(collect.Outcome.ran, (try collect.collect(gpa, io, &native, manual)).outcome);
+        }
+        var cold = try r.dir.openDir(io, "cold", .{ .iterate = true });
+        defer cold.close(io);
+        var it = cold.iterate();
+        while (try it.next(io)) |entry| count.* += @intFromBool(std.mem.startsWith(u8, entry.name, "pack-") and std.mem.endsWith(u8, entry.name, ".pack"));
+    }
+    try expect.equal(@as(usize, 1), packs[0]);
+    try expect.equal(packs[0], packs[1]);
+}
+
 test "a detached gc a cancel stops returns it and writes no gc.log, which would hold the next gc --auto back" {
     const shakedown = @import("shakedown");
     const testing_io = @import("../testing/io.zig");

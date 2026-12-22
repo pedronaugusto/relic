@@ -43,6 +43,9 @@ const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
+const convert = @import("../checkout/convert.zig");
+const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const attributes = @import("../patterns.zig").attributes;
 const blob_merge = @import("blob_merge.zig");
 const fs = @import("../fs/fs.zig");
@@ -83,6 +86,12 @@ pub const Options = struct {
     /// when `true`, `--no-rerere-autoupdate` when `false`, and
     /// `rerere.autoUpdate` when `null`.
     autoupdate: ?bool = null,
+    /// The filter drivers a resolution is staged through, as
+    /// `Repository.loadFilters` gives them. `null` passes every driver
+    /// over and refuses a required one.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the filters' programs.
+    programs: ?program.Programs = null,
 };
 
 /// What a run did, path by path, as git reports it.
@@ -198,16 +207,16 @@ const Run = struct {
         try state_file.remove(r.io, r.repo.commonDirectory(), sub);
     }
 
+    /// The attributes of `path`, from every file git reads them from: the
+    /// `.gitattributes` of the working tree's directories down to it too.
+    fn attributesOf(r: *Run, path: []const u8) Error!attributes.Attributes {
+        const attrs = r.rules.attrs orelse return .{ .items = &.{} };
+        try attrs.enter(r.io, r.wt.get(), path);
+        return attrs.lookup(r.arena, path, .file);
+    }
+
     fn markerSize(r: *Run, path: []const u8) Error!u32 {
-        const attrs = r.rules.attrs orelse return 7;
-        const applied = try attrs.lookup(r.arena, path, .file);
-        if (applied.value("conflict-marker-size")) |text| {
-            // git's `atoi`: the number the value starts with.
-            if (std.math.cast(i32, decimal.strtol(text, 10, 32).value)) |size| {
-                if (size > 0) return @intCast(size);
-            }
-        }
-        return 7;
+        return (try r.attributesOf(path)).conflictMarkerSize();
     }
 };
 
@@ -275,17 +284,28 @@ const Normalized = struct {
     id: ?[]const u8,
 };
 
-/// `handle_conflict`: one conflict, from after its `<` marker, into `out`.
-fn handleConflict(arena: Allocator, out: *std.ArrayList(u8), lines: *Lines, size: u32, hasher: ?*hash.Hasher) Allocator.Error!i8 {
+/// How many conflicts deep a file is read. One inside another is a file
+/// merged again with its markers still in it, a few deep at most; the
+/// conflicts of a file that nests deeper cannot be parsed.
+const max_nesting = 128;
+
+/// `handle_conflict`: one conflict, `depth` deep, from after its `<`
+/// marker, into `out`, which is `gpa`'s. A conflict's text is let go once
+/// it is in the one around it.
+fn handleConflict(gpa: Allocator, out: *std.ArrayList(u8), lines: *Lines, size: u32, hasher: ?*hash.Hasher, depth: u32) Allocator.Error!i8 {
     var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
     var two: std.ArrayList(u8) = .empty;
+    defer two.deinit(gpa);
     const Hunk = enum { side1, side2, original };
     var hunk: Hunk = .side1;
     while (lines.next()) |line| {
         if (isMarker(line, '<', size)) {
+            if (depth == max_nesting) break;
             var nested: std.ArrayList(u8) = .empty;
-            if (try handleConflict(arena, &nested, lines, size, null) < 0) break;
-            if (hunk == .side1) try one.appendSlice(arena, nested.items) else try two.appendSlice(arena, nested.items);
+            defer nested.deinit(gpa);
+            if (try handleConflict(gpa, &nested, lines, size, null, depth + 1) < 0) break;
+            if (hunk == .side1) try one.appendSlice(gpa, nested.items) else try two.appendSlice(gpa, nested.items);
         } else if (isMarker(line, '|', size)) {
             if (hunk != .side1) break;
             hunk = .original;
@@ -295,11 +315,11 @@ fn handleConflict(arena: Allocator, out: *std.ArrayList(u8), lines: *Lines, size
         } else if (isMarker(line, '>', size)) {
             if (hunk != .side2) break;
             if (std.mem.order(u8, one.items, two.items) == .gt) std.mem.swap(std.ArrayList(u8), &one, &two);
-            try putMarker(arena, out, '<', size);
-            try out.appendSlice(arena, one.items);
-            try putMarker(arena, out, '=', size);
-            try out.appendSlice(arena, two.items);
-            try putMarker(arena, out, '>', size);
+            try putMarker(gpa, out, '<', size);
+            try out.appendSlice(gpa, one.items);
+            try putMarker(gpa, out, '=', size);
+            try out.appendSlice(gpa, two.items);
+            try putMarker(gpa, out, '>', size);
             if (hasher) |h| {
                 h.update(one.items);
                 h.update(&.{0});
@@ -308,21 +328,21 @@ fn handleConflict(arena: Allocator, out: *std.ArrayList(u8), lines: *Lines, size
             }
             return 1;
         } else switch (hunk) {
-            .side1 => try one.appendSlice(arena, line),
+            .side1 => try one.appendSlice(gpa, line),
             .original => {},
-            .side2 => try two.appendSlice(arena, line),
+            .side2 => try two.appendSlice(gpa, line),
         }
     }
     return -1;
 }
 
-fn putMarker(arena: Allocator, out: *std.ArrayList(u8), c: u8, size: u32) Allocator.Error!void {
-    for (0..size) |_| try out.append(arena, c);
-    try out.append(arena, '\n');
+fn putMarker(gpa: Allocator, out: *std.ArrayList(u8), c: u8, size: u32) Allocator.Error!void {
+    for (0..size) |_| try out.append(gpa, c);
+    try out.append(gpa, '\n');
 }
 
-/// `handle_path`.
-fn normalize(arena: Allocator, bytes: []const u8, size: u32, kind: hash.Kind) Allocator.Error!Normalized {
+/// `handle_path`. What comes back is `arena`'s.
+fn normalize(gpa: Allocator, arena: Allocator, bytes: []const u8, size: u32, kind: hash.Kind) Allocator.Error!Normalized {
     var hasher: hash.Hasher = .init(kind);
     var out: std.ArrayList(u8) = .empty;
     var lines: Lines = .{ .bytes = bytes };
@@ -330,7 +350,8 @@ fn normalize(arena: Allocator, bytes: []const u8, size: u32, kind: hash.Kind) Al
     while (lines.next()) |line| {
         if (isMarker(line, '<', size)) {
             var chunk: std.ArrayList(u8) = .empty;
-            conflicts = try handleConflict(arena, &chunk, &lines, size, &hasher);
+            defer chunk.deinit(gpa);
+            conflicts = try handleConflict(gpa, &chunk, &lines, size, &hasher, 1);
             if (conflicts < 0) break;
             try out.appendSlice(arena, chunk.items);
         } else try out.appendSlice(arena, line);
@@ -366,6 +387,8 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
     defer attrs.deinit();
     var rules = try repo.worktreeRules();
     rules.attrs = &attrs;
+    rules.required_filters = try repo.requiredFilters(arena);
+    rules.filters = options.filters;
     var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
     const autoupdate = options.autoupdate orelse (try repo.configuration().getBool("rerere.autoupdate", false));
 
@@ -397,7 +420,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
     // `do_plain_rerere`.
     for (conflicts.items) |path| {
         const bytes = (try readWorktree(&r, path)) orelse continue;
-        const n = try normalize(arena, bytes, try r.markerSize(path), repo.objectFormat());
+        const n = try normalize(gpa, arena, bytes, try r.markerSize(path), repo.objectFormat());
         if (n.conflicts != 0) {
             if (rr.get(path)) |existing| {
                 if (existing) |id| try removeVariant(&r, id);
@@ -428,7 +451,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
         }
         slot.* = outcome_kind.id;
     }
-    for (update.items) |path| try stagePath(&r, index, path);
+    if (update.items.len != 0) try stagePaths(&r, index, update.items, options.programs);
 
     try writeMergeRr(&r, &rr);
 
@@ -554,7 +577,7 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
     // Resolved by hand already?
     if (id.variant >= 0) {
         if (try readWorktree(r, path)) |bytes| {
-            const n = try normalize(r.arena, bytes, size, r.repo.objectFormat());
+            const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
             if (n.conflicts == 0) {
                 try r.writeFile(try r.pathOf(id, "postimage"), bytes);
                 st.items[@intCast(id.variant)] |= has_postimage;
@@ -582,7 +605,7 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
     }
     try fit(r.arena, st, id.variant);
     if (try readWorktree(r, path)) |bytes| {
-        const n = try normalize(r.arena, bytes, size, r.repo.objectFormat());
+        const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
         try r.writeFile(try r.pathOf(id, "preimage"), n.text);
     }
     if (st.items[@intCast(id.variant)] & has_postimage != 0) {
@@ -597,7 +620,7 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
 /// the conflict at `path`; the file is rewritten when that is clean.
 fn replay(r: *Run, vid: Id, path: []const u8, size: u32) Error!bool {
     const bytes = (try readWorktree(r, path)) orelse return false;
-    const n = try normalize(r.arena, bytes, size, r.repo.objectFormat());
+    const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
     if (n.conflicts < 0) return false;
     try r.writeFile(try r.pathOf(vid, "thisimage"), n.text);
     const merged = (try tryMerge(r, vid, path, n.text, size)) orelse return false;
@@ -607,7 +630,7 @@ fn replay(r: *Run, vid: Id, path: []const u8, size: u32) Error!bool {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => {},
         else => |e| return e,
     };
-    try fs.atomicWrite(r.io, r.wt.get(), path, merged, .{ .prefix = ".relic-rerere-", .sync = .none });
+    try fs.atomicWrite(r.io, r.wt.get(), path, merged, .{ .prefix = ".relic-rerere-", .sync = .none, .permissions = .destination });
     return true;
 }
 
@@ -623,31 +646,14 @@ fn tryMerge(r: *Run, vid: Id, path: []const u8, cur: []const u8, size: u32) Erro
 /// `ll_merge` with its defaults: the driver the path's attributes name,
 /// Myers, and `merge.conflictStyle`.
 fn llMerge(r: *Run, path: []const u8, base: []const u8, ours: []const u8, theirs: []const u8, size: u32, labels: blob_merge.Labels) Error!struct { bytes: []const u8, clean: bool } {
-    // `find_ll_merge_driver`: set is text, unset binary, a name the driver
-    // of that name, and nothing said `merge.default`.
-    var name: ?[]const u8 = r.repo.configuration().get("merge.default");
-    if (r.rules.attrs) |attrs| {
-        const applied = try attrs.lookup(r.arena, path, .file);
-        if (applied.get("merge")) |state| switch (state) {
-            .unset => return .{ .bytes = ours, .clean = false },
-            .set => name = null,
-            .value => |named| name = named,
-            .unspecified => {},
-        };
-    }
-    var resolve: blob_merge.Resolve = .markers;
-    if (name) |driver| {
-        if (r.repo.configuration().get(try r.arena.print("merge.{s}.driver", .{driver})) != null) {
-            return error.UnsupportedMergeDriver;
-        } else if (std.mem.eql(u8, driver, "binary")) {
-            return .{ .bytes = ours, .clean = false };
-        } else if (std.mem.eql(u8, driver, "union")) resolve = .both;
-    }
+    const drivers: blob_merge.Drivers = try .read(r.arena, r.repo.configuration());
+    const driver = try drivers.of(try r.attributesOf(path));
+    if (driver.kind == .binary) return .{ .bytes = ours, .clean = false };
     const style = try blob_merge.configuredStyle(r.repo.configuration());
     var merged = blob_merge.blobs(r.arena, r.io, .{ .ancestor = base, .ours = ours, .theirs = theirs }, .{
         .labels = labels,
         .marker_size = size,
-        .resolve = resolve,
+        .resolve = if (driver.kind == .union_) .both else .markers,
         .conflict_style = style,
     }) catch |err| switch (err) {
         // `ll_xdl_merge` hands a binary file to the binary driver.
@@ -658,26 +664,43 @@ fn llMerge(r: *Run, path: []const u8, base: []const u8, ours: []const u8, theirs
     return .{ .bytes = merged.bytes, .clean = merged.isClean() };
 }
 
-/// `add_file_to_index`: the file as it is now, at stage 0.
-fn stagePath(r: *Run, index: *Index, path: []const u8) Error!void {
+/// `update_paths`: each file as it is now at stage 0, as `git add` stages
+/// it.
+fn stagePaths(r: *Run, index: *Index, paths: []const []const u8, programs: ?program.Programs) Error!void {
+    const db = r.repo.objectDatabase();
+    var conv: convert.Session = .open(r.gpa, r.io, .{
+        .wt = r.wt,
+        .kind = db.objectFormat(),
+        .core = r.rules.core,
+        .required_filters = r.rules.required_filters,
+        .drivers = r.rules.filters,
+        .programs = programs,
+        .index = index,
+        .db = db,
+    });
+    defer conv.deinit(r.io);
+    for (paths) |path| try stagePath(r, index, &conv, path);
+}
+
+/// `add_file_to_index`: the file at `path`, of the mode it has on the disk
+/// where the file system records one, and else of the index's.
+fn stagePath(r: *Run, index: *Index, conv: *convert.Session, path: []const u8) Error!void {
+    // Looked at before it is read, as git's `add_to_index` does: a file
+    // changed while it is converted then differs from its entry.
+    const found = (try fs.statAt(r.io, r.wt.get(), path)) orelse return;
     const bytes = (try readWorktree(r, path)) orelse return;
+    const converted = try conv.toGit(r.arena, .{ .path = path, .bytes = bytes, .applied = try r.attributesOf(path) }, .{});
+    if (converted.irreversible and r.rules.core.safecrlf == .true) return error.IrreversibleConversion;
+    const oid = try r.repo.objectDatabase().write(r.io, .blob, converted.bytes);
     var mode: object.Mode = .file;
     if (index.findStage(path, 2)) |ours| mode = ours.mode;
-    var content: []const u8 = bytes;
-    if (r.rules.attrs) |attrs| {
-        const applied = try attrs.lookup(r.arena, path, .file);
-        content = (try attributes.toGit(r.arena, bytes, applied, r.rules.core)).bytes;
-    }
-    const oid = try r.repo.objectDatabase().write(r.io, .blob, content);
-    const found = try fs.statAt(r.io, r.wt.get(), path);
+    if (r.rules.file_mode) mode = if (found.executable) .exec else .file;
     // A stage-0 entry replaces the path's stages, which git remembers.
     _ = try index.resolveStages(path);
     _ = index.remove(path);
     var entry: index_mod.Entry = .{ .path = path, .oid = oid, .mode = mode };
-    if (found) |f| r.rules.fillStat(&entry, f.stat);
+    r.rules.fillStat(&entry, found.stat);
     try index.add(entry);
-    const tree = try index.cacheTree();
-    tree.invalidate(path);
 }
 
 /// `rerere_clear`: forget the conflicts in play that have no resolution,
@@ -715,17 +738,18 @@ pub fn clear(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
 /// What `git commit` does to a stop's files once the commit that ends it
 /// is made: `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `SQUASH_MSG` and
 /// `AUTO_MERGE` go, and rerere records how each conflict it took down was
-/// resolved.
+/// resolved. It only reads the index, and takes no lock on it.
 pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     try repo.refStore().special().delete(io, .merge_head);
     for ([_][]const u8{ "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
         try state_file.remove(io, repo.gitDirectory(), name);
     }
-    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
-    var locked_index = try repo.lockIndex(io);
-    defer locked_index.deinit(io);
-    const index = &locked_index.index;
-    var outcome = try run(gpa, io, repo, index, .{ .autoupdate = false });
+    const root = repo.refStore().root();
+    if (try root.exists(repo.allocator(), io, .auto_merge)) try root.delete(repo.allocator(), io, .auto_merge);
+    if (!try enabled(io, repo)) return;
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var outcome = try run(gpa, io, repo, &index, .{ .autoupdate = false });
     outcome.deinit();
 }
 
@@ -733,13 +757,19 @@ pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
 /// written its index: the index is taken under its lock, and written again
 /// when rerere staged a resolution. The paths it resolved come back in
 /// `arena`.
-pub const AfterStopOptions = struct { arena: Allocator, autoupdate: ?bool = null };
+pub const AfterStopOptions = struct {
+    arena: Allocator,
+    /// `Options.autoupdate`, `Options.filters` and `Options.programs`.
+    autoupdate: ?bool = null,
+    filters: ?*const filter.Drivers = null,
+    programs: ?program.Programs = null,
+};
 
 pub fn afterStop(gpa: Allocator, io: Io, repo: *Repository, options: AfterStopOptions) Self.Error![]const []const u8 {
     const arena = options.arena;
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
-    var outcome = try run(gpa, io, repo, &locked.index, .{ .autoupdate = options.autoupdate });
+    var outcome = try run(gpa, io, repo, &locked.index, .{ .autoupdate = options.autoupdate, .filters = options.filters, .programs = options.programs });
     defer outcome.deinit();
     if (outcome.staged.len != 0) try locked.commit(io);
     var reused: std.ArrayList([]const u8) = .empty;
@@ -1006,7 +1036,7 @@ fn handleCache(r: *Run, path: []const u8, stages: Stages, size: u32) Error!Norma
         text.* = try r.arena.dupe(u8, found.bytes);
     }
     const merged = try llMerge(r, path, texts[0], texts[1], texts[2], size, .{ .ours = "ours", .base = "", .theirs = "theirs" });
-    return normalize(r.arena, merged.bytes, size, r.repo.objectFormat());
+    return normalize(r.gpa, r.arena, merged.bytes, size, r.repo.objectFormat());
 }
 
 /// `git rerere gc`: prune the records of conflicts not met or used for
@@ -1159,13 +1189,13 @@ test "a conflict is named and normalized as git's rerere names it, whichever sid
     const a = arena.allocator();
     const ours_first = "top\n<<<<<<< HEAD\nmine\n||||||| base\nold\n=======\nyours\n>>>>>>> topic\nend\n";
     const theirs_first = "top\n<<<<<<< topic\nyours\n=======\nmine\n>>>>>>> HEAD\nend\n";
-    const one = try normalize(a, ours_first, 7, .sha1);
-    const two = try normalize(a, theirs_first, 7, .sha1);
+    const one = try normalize(gpa, a, ours_first, 7, .sha1);
+    const two = try normalize(gpa, a, theirs_first, 7, .sha1);
     try expect.equal(@as(i8, 1), one.conflicts);
     try std.testing.expectEqualStrings(one.id.?, two.id.?);
     try std.testing.expectEqualStrings("top\n<<<<<<<\nmine\n=======\nyours\n>>>>>>>\nend\n", one.text);
     try std.testing.expectEqualStrings(one.text, two.text);
-    const clean = try normalize(a, "no markers here\n<<<<<<<< eight\n", 7, .sha1);
+    const clean = try normalize(gpa, a, "no markers here\n<<<<<<<< eight\n", 7, .sha1);
     try expect.equal(@as(i8, 0), clean.conflicts);
 }
 
@@ -1177,7 +1207,7 @@ test "a marker ends at a space, a tab or a line end, as git's isspace has it, an
     // A vertical tab or a form feed after the marker is content.
     for ([_][]const u8{ "\x0b", "\x0c" }) |space| {
         const text = try a.print("<<<<<<< a\nmine\n=======\nyours\n======={s}\n>>>>>>> b\n", .{space});
-        const n = try normalize(a, text, 7, .sha1);
+        const n = try normalize(gpa, a, text, 7, .sha1);
         try expect.equal(@as(i8, 1), n.conflicts);
         const want = try a.print("<<<<<<<\nmine\n=======\nyours\n======={s}\n>>>>>>>\n", .{space});
         try std.testing.expectEqualStrings(want, n.text);
@@ -1186,7 +1216,21 @@ test "a marker ends at a space, a tab or a line end, as git's isspace has it, an
     var merged = try blob_merge.blobs(a, std.testing.io, .{ .ancestor = "base\n", .ours = "mine\n", .theirs = "yours\n" }, .{ .marker_size = 300 });
     defer merged.deinit();
     try std.testing.expect(std.mem.startsWith(u8, merged.bytes, @as([300]u8, @splat('<')) ++ " "));
-    try expect.equal(@as(i8, 1), (try normalize(a, merged.bytes, 300, .sha1)).conflicts);
+    try expect.equal(@as(i8, 1), (try normalize(gpa, a, merged.bytes, 300, .sha1)).conflicts);
+}
+
+test "conflicts nest as deep as rerere reads them, and a file that nests deeper is unparsable" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 1, 2, max_nesting, max_nesting + 1 }) |depth| {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..depth) |_| try text.appendSlice(a, "<<<<<<< ours\n");
+        for (0..depth) |_| try text.appendSlice(a, "mine\n=======\nyours\n>>>>>>> theirs\n");
+        const n = try normalize(gpa, a, text.items, 7, .sha1);
+        try expect.equal(@as(i8, if (depth > max_nesting) -1 else 1), n.conflicts);
+    }
 }
 
 test "a variant is digits, no sign, and no more than rerere keeps" {
@@ -1231,7 +1275,7 @@ fn fuzzNormalize(_: void, case: *shakedown.Case) anyerror!void {
     case.source.bytes(text);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    _ = try normalize(arena.allocator(), text, 7, .sha1);
+    _ = try normalize(std.testing.allocator, arena.allocator(), text, 7, .sha1);
 }
 
 test "a rerere run holds MERGE_RR.lock from its read to its write, and is refused while another holds it" {

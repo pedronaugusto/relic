@@ -45,7 +45,9 @@ const pack = @import("pack.zig");
 const delta = @import("../codec.zig").delta;
 const fs = @import("../fs/fs.zig");
 const policy = @import("policy.zig");
-const Database = @import("database.zig").Database;
+const opening = @import("open.zig");
+const database = @import("database.zig");
+const Database = database.Database;
 const odb_mod = @import("odb.zig"); // Test fixtures only.
 const fsck = @import("../object/fsck.zig");
 const pack_input = @import("index_pack/input.zig");
@@ -66,7 +68,8 @@ pub const Error = error{
     UnsupportedPackVersion,
     /// The stream ended inside the header, an entry, or the trailer.
     TruncatedPack,
-    /// Bytes after the last entry and before the trailer.
+    /// Bytes after the last entry and before the trailer, in a stream that
+    /// is the pack and nothing else (`Options.stream`).
     PackTrailingGarbage,
     /// A type field of 0 or 5, which git reserves and never writes.
     InvalidPackEntryType,
@@ -112,8 +115,26 @@ pub const Error = error{
     ReadFailed,
 } || retention.Error || delta.Error || policy.Error || Io.File.Reader.Error || Io.File.SetLengthError;
 
+/// What the stream a pack is read from holds.
+pub const Stream = enum {
+    /// The pack, and then its end: it is read to there, and anything after
+    /// the pack is refused, as git's index-pack refuses a file with junk at
+    /// the end. A damaged pack is `error.PackChecksumMismatch`, whatever the
+    /// damage did to an entry.
+    whole,
+    /// The pack, and then whatever the caller reads next, or nothing while
+    /// the other side waits for an answer, as a push over a pipe does. The
+    /// pack ends itself: nothing past its trailer is waited for, and what
+    /// the reader had already buffered past it is left in the reader; one
+    /// with no buffer has nowhere to keep it. A damaged pack is refused at
+    /// the entry that shows it.
+    leading,
+};
+
 /// How a pack is received.
 pub const Options = struct {
+    /// Whether the stream ends with the pack.
+    stream: Stream = .whole,
     /// Retain a received pack until the caller releases Result.
     keep: bool = false,
     /// Complete a thin pack from the object database. Off, a reference
@@ -364,8 +385,21 @@ const Entry = struct {
     /// The object's type; for a delta, its base's, once resolved.
     type: object.Type = .blob,
     resolved: bool = false,
-    /// A reference delta a thread has taken to resolve.
+    /// The first of the reference deltas on one name, once a thread has
+    /// taken them all to resolve.
     claimed: bool = false,
+    /// What a delta was resolved against.
+    base: Base = .none,
+};
+
+/// Where the object a delta was resolved against is.
+const Base = union(enum) {
+    /// The entry is whole, or not resolved.
+    none,
+    /// This entry of the pack.
+    entry: u32,
+    /// This one of `Indexer.thin_bases`, read from the database.
+    thin: u32,
 };
 
 /// A reference delta and the name of its base.
@@ -376,6 +410,21 @@ const RefBase = struct {
     fn lessThan(_: void, a: RefBase, b: RefBase) bool {
         return a.base.order(b.base) == .lt;
     }
+
+    fn inPackOrder(_: void, a: RefBase, b: RefBase) bool {
+        return a.child < b.child;
+    }
+};
+
+/// A base reference deltas name that the pack did not carry when it was
+/// looked for, read from the database.
+const ThinBase = struct {
+    oid: Oid,
+    /// The longest chain of deltas resolved from it.
+    deepest: u32 = 0,
+    /// The entry that turned out to hold the same object, which is then
+    /// the deltas' base, with nothing appended.
+    carried: ?u32 = null,
 };
 
 /// An offset delta and the entry its base is.
@@ -393,7 +442,9 @@ const OfsBase = struct {
 ///
 /// `db` is where a thin pack's missing bases are read from and where the
 /// received objects' names are checked for a collision attack when it asks
-/// for that. On any error nothing is left in `pack_dir`.
+/// for that. On any error nothing temporary is left in `pack_dir`, and no
+/// index; a pack whose index alone could not be given its name stays, which
+/// nothing reads and the same pack received again replaces.
 pub const Inputs = struct {
     /// `objects/pack`, which the caller keeps open and closes.
     pack_dir: aegis.own.Unowned(Io.Dir),
@@ -428,9 +479,7 @@ pub fn receive(
     var indexer: Indexer = try .init(gpa, io, Database.from(db), .of(file), options);
     defer indexer.deinit();
     const streamed = try indexStream(&indexer, inputs.in) orelse return .{ .name = null, .objects = 0, .deltas = 0, .appended = 0 };
-
-    const index_entries = try indexEntries(gpa, &indexer, options);
-    defer gpa.free(index_entries);
+    defer gpa.free(streamed.entries);
 
     // The pack and its indexes are synced as the database's `core.fsync`
     // says: a received pack is a `pack`, its indexes `pack-metadata`.
@@ -444,7 +493,7 @@ pub fn receive(
     const result: Result = .{
         .keep = token,
         .name = streamed.name,
-        .objects = @intCast(index_entries.len), // one entry per object of the stream, which counts them in a u32
+        .objects = @intCast(streamed.entries.len), // one entry per object of the stream, which counts them in a u32
         .deltas = indexer.deltas,
         .appended = streamed.appended,
     };
@@ -452,7 +501,7 @@ pub fn receive(
         .pack_dir = .of(pack_dir),
         .temp = temp,
         .name = streamed.name,
-        .entries = index_entries,
+        .entries = streamed.entries,
         .fsync = fsync,
         .kept = &kept,
     }, options);
@@ -460,34 +509,39 @@ pub fn receive(
     return result;
 }
 
-/// What reading a pack stream found: the name the pack takes, and how many
-/// bases a thin pack's deltas needed appended.
-const Streamed = struct { name: Oid, appended: u32 = 0 };
+/// What reading a pack stream found: the name the pack takes, how many
+/// bases a thin pack's deltas needed appended, and the index's entries,
+/// `indexEntries`'s, which the caller frees.
+const Streamed = struct { name: Oid, appended: u32 = 0, entries: []pack.IndexEntry };
 
 /// Read the stream `in` once into `indexer`'s file, each entry as it
 /// arrives, its bytes kept in the file on the way, as git's index-pack reads
 /// its input, so that naming the objects goes on while the rest is still
-/// coming. Then resolve the deltas, check the names against the database,
-/// and append the bases a thin pack left out, which renames the pack.
-/// `null` for a pack of no objects.
+/// coming, each object compared with the database's as it is named. Then
+/// resolve the deltas, append the bases a thin pack left out, which renames
+/// the pack, and check that each name is there once before anything looks an
+/// entry up by its name. `null` for a pack of no objects.
 fn indexStream(indexer: *Indexer, in: *Io.Reader) Self.Error!?Streamed {
     const tee_buffer = try indexer.gpa.alloc(u8, 64 * 1024);
     defer indexer.gpa.free(tee_buffer);
     var tee: Tee = .init(indexer.io, indexer.file, in, indexer.kind, tee_buffer, indexer.options);
     const count = try readPackHeader(&tee);
-    const read = try readEntries(&tee, indexer, count, indexer.kind);
+    const read = try readEntries(&tee, indexer, count);
     if (count == 0) return null;
     try indexer.findBases();
     try indexer.resolve();
-    try indexer.checkCollisions();
 
-    var streamed: Streamed = .{ .name = read.trailer };
-    if (indexer.thin_bases.items.len != 0) {
-        streamed.name = try indexer.appendBases(read.body_end, count);
-        streamed.appended = @intCast(indexer.thin_bases.items.len); // one base for each of at most `count` deltas, a u32
-    }
-    try indexer.checkFound();
-    return streamed;
+    const appended = indexer.missingBases();
+    const name = if (appended != 0) try indexer.appendBases(read.body_end, count) else read.trailer;
+    const entries = try indexEntries(indexer.gpa, indexer, indexer.options);
+    errdefer indexer.gpa.free(entries);
+    try indexer.checkStreamed();
+    try indexer.checkFound(entries);
+    return .{
+        .name = name,
+        .appended = @intCast(appended), // one base for each of at most `count` deltas, a u32
+        .entries = entries,
+    };
 }
 
 /// A received pack, closed at `temp` in `pack_dir`, and what `publish`
@@ -509,7 +563,10 @@ const Publication = struct {
 /// the index last, as git renames them, since a reader finds a pack by its
 /// index. The names are then synced as the pack is. The same pack received
 /// twice has the same name, and the one already there, which a reader may
-/// have open, is kept: `false`, nothing put in place.
+/// have open, is kept: `false`, nothing put in place. An index with no pack
+/// beside it holds nothing, and is replaced. A pack that has its name stays
+/// when a rename after it fails: another process may have received the same
+/// one meanwhile, and be reading it by an index of its own.
 fn publish(gpa: Allocator, io: Io, db: anytype, p: Publication, options: Options) Self.Error!bool {
     const pack_dir = p.pack_dir.get();
     const kind = db.objectFormat();
@@ -520,12 +577,7 @@ fn publish(gpa: Allocator, io: Io, db: anytype, p: Publication, options: Options
     var idx_name_buf: PackFileName = undefined;
     const idx_name = packFileName(&idx_name_buf, text, "idx");
 
-    if (pack_dir.access(io, idx_name, .{})) |_| {
-        return false;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => |other| return other,
-    }
+    if (try opening.exists(io, pack_dir, idx_name) and try opening.exists(io, pack_dir, pack_name)) return false;
 
     var idx_temp_buf: [64]u8 = undefined;
     const idx_temp = fs.tempName(io, &idx_temp_buf, "tmp_idx_");
@@ -548,9 +600,9 @@ fn publish(gpa: Allocator, io: Io, db: anytype, p: Publication, options: Options
     if (rev_temp) |t| {
         var rev_name_buf: PackFileName = undefined;
         const rev_name = packFileName(&rev_name_buf, text, "rev");
-        try renameBesidePack(io, pack_dir, t, rev_name, pack_name);
+        try fs.rename(io, pack_dir, t, rev_name);
     }
-    try renameBesidePack(io, pack_dir, idx_temp, idx_name, pack_name);
+    try fs.rename(io, pack_dir, idx_temp, idx_name);
     try pack.syncNames(io, pack_dir, p.fsync);
     return true;
 }
@@ -566,34 +618,64 @@ fn packFileName(buf: *PackFileName, text: []const u8, comptime extension: []cons
     return std.mem.print(buf, "pack-{s}." ++ extension, .{text}) catch aegis.assert.never("the buffer holds pack-, the longest hex name, a dot and four letters");
 }
 
+/// A pack's own checksum, and where its entries end, which is where that
+/// begins.
+const Trailer = struct { trailer: Oid, body_end: u64 };
+
 /// Read every entry of the stream through `tee` into `indexer`, then the
-/// trailer: the stream's own checksum, which must end the entries exactly.
-fn readEntries(tee: *Tee, indexer: *Indexer, count: u32, kind: Kind) Error!struct { trailer: Oid, body_end: u64 } {
-    const raw_len = kind.rawLen();
-    const parsed_end = indexer.parse(tee, count) catch |err| switch (err) {
+/// trailer: the pack's own checksum, which must end it exactly.
+fn readEntries(tee: *Tee, indexer: *Indexer, count: u32) Error!Trailer {
+    return readToTrailer(tee, indexer, count) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.ReadFailed, error.PackTooLarge => return err,
-        // A damaged stream is named by its checksum, as when it was read
-        // whole before any entry was looked at.
         else => {
-            tee.drain() catch return err;
-            const whole = tee.finish();
-            if (whole.size >= 12 + raw_len and !whole.trailerMatches(kind)) return error.PackChecksumMismatch;
+            if (tee.options.stream == .leading) return err;
+            // A damaged stream is named by its checksum, as when it was read
+            // whole before any entry was looked at. One whose rest cannot be
+            // read is named by the entry.
+            const intact = restIsIntact(tee, indexer) catch |rest| {
+                if (rest == error.Canceled) return error.Canceled;
+                return err;
+            };
+            if (!intact) return error.PackChecksumMismatch;
             return err;
         },
     };
+}
+
+/// Whether the stream, read to its end, ends in the hash of what comes
+/// before that.
+fn restIsIntact(tee: *Tee, indexer: *Indexer) Error!bool {
     try tee.drain();
-    const copied = tee.finish();
-    if (copied.size < 12 + raw_len) return error.TruncatedPack;
-    if (!copied.trailerMatches(kind)) return error.PackChecksumMismatch;
-    const trailer = Oid.fromCut(kind, copied.tail[0..raw_len]);
-    const body_end = copied.size - raw_len;
-    if (parsed_end > body_end) return error.TruncatedPack;
-    if (parsed_end != body_end) return error.PackTrailingGarbage;
+    return indexer.endsInChecksum(tee.written);
+}
+
+/// `readEntries`, any damage the entry's or the trailer's error.
+fn readToTrailer(tee: *Tee, indexer: *Indexer, count: u32) Error!Trailer {
+    const kind = indexer.kind;
+    const body_end = try indexer.parse(tee, count);
+    const checksum = try tee.checksum();
+    var raw: [hash.max_raw_len]u8 = undefined;
+    tee.interface.readSliceAll(raw[0..kind.rawLen()]) catch |err| return switch (err) {
+        error.EndOfStream => error.TruncatedPack,
+        error.ReadFailed => tee.err orelse error.ReadFailed,
+    };
+    const trailer = Oid.fromCut(kind, raw[0..kind.rawLen()]);
+    switch (tee.options.stream) {
+        // What follows the entries is not the trailer, or not all there is:
+        // either garbage before a trailer that is right, or damage, which
+        // the checksum at the stream's end tells apart.
+        .whole => if (!trailer.eql(checksum) or try tee.goesOn()) return error.PackTrailingGarbage,
+        .leading => {
+            if (!trailer.eql(checksum)) return error.PackChecksumMismatch;
+            tee.giveBack();
+        },
+    }
+    try tee.settle();
     return .{ .trailer = trailer, .body_end = body_end };
 }
 
-/// The index's entries, sorted by name. Every name once: the index cannot
-/// hold one twice. The caller frees them.
+/// The index's entries, sorted by name, every name once: a pack that holds
+/// an object twice is not received. The caller frees them.
 fn indexEntries(gpa: Allocator, indexer: *const Indexer, options: Options) Error![]pack.IndexEntry {
     const index_entries = try gpa.alloc(pack.IndexEntry, indexer.entries.items.len);
     errdefer gpa.free(index_entries);
@@ -610,16 +692,6 @@ fn indexEntries(gpa: Allocator, indexer: *const Indexer, options: Options) Error
     return index_entries;
 }
 
-/// Rename `from` to `to` beside the pack already at `pack_name`. When the
-/// rename fails the pack goes too: a pack with no index is never read.
-fn renameBesidePack(io: Io, pack_dir: Io.Dir, from: []const u8, to: []const u8, pack_name: []const u8) Io.Dir.RenameError!void {
-    fs.rename(io, pack_dir, from, to) catch |err| {
-        // The rename's error is the one to report; a pack with no index is unreachable, and `git gc` prunes it.
-        fs.removeLeftover(io, pack_dir, pack_name);
-        return err;
-    };
-}
-
 fn readPackHeader(tee: *Tee) Error!u32 {
     var header: [12]u8 = undefined;
     tee.interface.readSliceAll(&header) catch |err| return switch (err) {
@@ -632,45 +704,36 @@ fn readPackHeader(tee: *Tee) Error!u32 {
     return std.mem.readInt(u32, header[8..12], .big);
 }
 
-const Copied = struct {
-    size: u64,
-    /// The hash of everything but the last `rawLen` bytes.
-    checksum: Oid,
-    /// The last `rawLen` bytes, which should be that hash.
-    tail: [hash.max_raw_len]u8,
-
-    fn trailerMatches(c: *const Copied, kind: Kind) bool {
-        const trailer = Oid.fromCut(kind, c.tail[0..kind.rawLen()]);
-        return trailer.eql(c.checksum);
-    }
-};
-
-/// The stream as the entries are read from it: every byte taken is written
-/// to the file at its offset and hashed — all but the last `rawLen`, which
-/// are only known to be the trailer at the end, so a window of that many is
-/// held back from the hash.
+/// The stream as the entries are read from it, through one buffer, as git's
+/// index-pack reads its input: what has been read out of the buffer goes to
+/// the file and into the pack's hash when the buffer makes room for more,
+/// and into the checksum of the entry it is part of, so that nothing is read
+/// back for either.
 const Tee = struct {
     interface: Io.Reader,
     io: Io,
     /// The temporary pack, which `receive` opened and closes.
     file: PackFile,
     in: *Io.Reader,
-    kind: Kind,
     options: Options,
-    /// Bytes taken from `in` and written, which is where the next go.
+    /// Bytes taken from `in` into the buffer.
+    taken: u64 = 0,
+    /// Bytes in the file and in `hasher`.
     written: u64 = 0,
     hasher: hash.Hasher,
-    tail: [hash.max_raw_len]u8 = undefined,
-    tail_len: usize = 0,
+    /// Bytes in `crc`, or before the entry it is of.
+    summed: u64 = 0,
+    crc: warp.Crc32 = .init,
     err: ?Error = null,
+
+    const vtable: Io.Reader.VTable = .{ .stream = stream, .discard = discard, .readVec = readVec, .rebase = rebase };
 
     fn init(io: Io, file: PackFile, in: *Io.Reader, kind: Kind, buffer: []u8, options: Options) Tee {
         return .{
-            .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 },
+            .interface = .{ .vtable = &vtable, .buffer = buffer, .seek = 0, .end = 0 },
             .io = io,
             .file = file,
             .in = in,
-            .kind = kind,
             .options = options,
             .hasher = .init(kind),
         };
@@ -679,74 +742,174 @@ const Tee = struct {
     /// Where in the pack the next byte read is.
     fn position(t: *const Tee) u64 {
         const buffered = t.interface.bufferedLen();
-        aegis.assert.invariant(buffered <= t.written, "what is buffered was written");
-        return t.written - buffered;
+        aegis.assert.invariant(buffered <= t.taken, "what is buffered was taken");
+        return t.taken - buffered;
+    }
+
+    /// The bytes read since `at`, which the buffer still holds: they are
+    /// settled before it moves.
+    fn readSince(t: *const Tee, at: u64) []const u8 {
+        const len = t.position() - at;
+        const seek = t.interface.seek;
+        aegis.assert.invariant(len <= seek, "what was read and not settled is in the buffer");
+        const n: usize = @intCast(len); // no more than `seek`
+        return t.interface.buffer[seek - n .. seek];
+    }
+
+    /// Write and hash what has been read.
+    fn settle(t: *Tee) Error!void {
+        t.sum();
+        const bytes = t.readSince(t.written);
+        if (bytes.len == 0) return;
+        if (t.options.max_pack_bytes) |most| {
+            if (Bytes.fromRaw(t.position()).compare(most) == .gt) return error.PackTooLarge;
+        }
+        try t.file.get().writePositionalAll(t.io, bytes, t.written);
+        t.hasher.update(bytes);
+        t.written += bytes.len;
+        Progress.emit(t.options.progress, .{ .received = t.written });
+    }
+
+    fn sum(t: *Tee) void {
+        const bytes = t.readSince(t.summed);
+        t.crc.update(bytes);
+        t.summed += bytes.len;
+    }
+
+    /// The next byte read is an entry's first.
+    fn beginEntry(t: *Tee) void {
+        t.sum();
+        t.crc = .init;
+    }
+
+    /// The checksum of the entry whose last byte was just read.
+    fn endEntry(t: *Tee) u32 {
+        t.sum();
+        return t.crc.final();
+    }
+
+    /// The hash of the pack up to here.
+    fn checksum(t: *Tee) Error!Oid {
+        try t.settle();
+        var hasher = t.hasher;
+        return hasher.final();
     }
 
     fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        _ = w;
+        _ = limit;
+        try more(r);
+        return 0;
+    }
+
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        _ = data;
+        try more(r);
+        return 0;
+    }
+
+    fn discard(r: *Io.Reader, limit: Io.Limit) Io.Reader.Error!usize {
+        try more(r);
+        const n = limit.minInt(r.bufferedLen());
+        r.seek += n;
+        return n;
+    }
+
+    fn rebase(r: *Io.Reader, capacity: usize) Io.Reader.RebaseError!void {
+        _ = capacity;
         const t: *Tee = @alignCast(@fieldParentPtr("interface", r)); // this function is installed only on a Tee's interface
-        const dest = limit.slice(try w.writableSliceGreedy(1));
-        const n = t.pull(dest) catch |err| {
+        t.compact() catch |err| {
+            t.err = err;
+            return error.ReadFailed;
+        };
+    }
+
+    fn more(r: *Io.Reader) Io.Reader.Error!void {
+        const t: *Tee = @alignCast(@fieldParentPtr("interface", r)); // this function is installed only on a Tee's interface
+        const n = t.fill() catch |err| {
             t.err = err;
             return error.ReadFailed;
         };
         if (n == 0) return error.EndOfStream;
-        w.advance(n);
+    }
+
+    /// Move what is not yet read to the front of the buffer.
+    fn compact(t: *Tee) Error!void {
+        try t.settle();
+        const r = &t.interface;
+        const unread = r.buffered();
+        @memmove(r.buffer[0..unread.len], unread);
+        r.seek = 0;
+        r.end = unread.len;
+    }
+
+    /// Take into the buffer what the stream has now, waiting for a byte of
+    /// it and no more. Returns how many came: zero at the stream's end.
+    fn fill(t: *Tee) Error!usize {
+        const r = &t.interface;
+        if (r.end == r.buffer.len) try t.compact();
+        aegis.assert.invariant(r.end < r.buffer.len, "nothing the entries are read by asks for a whole buffer at once");
+        const n = try t.pull(r.buffer[r.end..]);
+        r.end += n;
+        t.taken += n;
         return n;
     }
 
-    /// Take from `in` into `dest` — read straight into it, as a reader
-    /// with no buffer of its own, like the side-band's, needs — until it is
-    /// full or the stream ends; zero at the end.
+    /// One read of `in` into `dest`: straight into it, as a reader with no
+    /// buffer of its own, like the side-band's, needs. Where the stream goes
+    /// on past the pack it is through `in`'s buffer, so that `giveBack` can
+    /// leave there what is not the pack's. Zero at the end.
     fn pull(t: *Tee, dest: []u8) Error!usize {
-        const n = t.in.readSliceShort(dest) catch return error.ReadFailed;
-        try t.keep(dest[0..n]);
-        return n;
-    }
-
-    fn keep(t: *Tee, chunk: []const u8) Error!void {
-        const raw_len = t.kind.rawLen();
-        try t.file.get().writePositionalAll(t.io, chunk, t.written);
-        t.written += chunk.len;
-        if (t.options.max_pack_bytes) |most| {
-            if (Bytes.fromRaw(t.written).compare(most) == .gt) return error.PackTooLarge;
-        }
-        const n = chunk.len;
-        const held = t.tail_len + n;
-        if (held <= raw_len) {
-            @memcpy(t.tail[t.tail_len..][0..n], chunk);
-            t.tail_len = held;
-        } else {
-            const release = held - raw_len;
-            if (release <= t.tail_len) {
-                t.hasher.update(t.tail[0..release]);
-                @memmove(t.tail[0 .. t.tail_len - release], t.tail[release..t.tail_len]);
-                t.tail_len -= release;
-                @memcpy(t.tail[t.tail_len..][0..n], chunk);
-                t.tail_len += n;
-            } else {
-                t.hasher.update(t.tail[0..t.tail_len]);
-                t.hasher.update(chunk[0 .. release - t.tail_len]);
-                @memcpy(t.tail[0..raw_len], chunk[n - raw_len ..]);
-                t.tail_len = raw_len;
+        const in = t.in;
+        if (t.options.stream == .whole or in.buffer.len == 0) {
+            var data = [1][]u8{dest};
+            while (in.bufferedLen() == 0) {
+                const n = in.readVec(&data) catch |err| switch (err) {
+                    error.EndOfStream => return 0,
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                if (n != 0) return n;
             }
         }
-        Progress.emit(t.options.progress, .{ .received = t.written });
+        const held = in.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return 0,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const n = @min(dest.len, held.len);
+        @memcpy(dest[0..n], held[0..n]);
+        in.toss(n);
+        return n;
     }
 
-    /// Read the rest of the stream into the file: the trailer, and
-    /// anything after it.
+    /// Leave in `in` what it gave past the pack, all of whose bytes have
+    /// been read. It is the end of what the last `pull` took: that one was
+    /// for bytes of the pack. `in` has not been read since, so its buffer
+    /// still holds it.
+    fn giveBack(t: *Tee) void {
+        const past = t.interface.bufferedLen();
+        if (t.in.buffer.len == 0) return;
+        aegis.assert.invariant(past <= t.in.seek, "what is past the pack came from the reader's buffer");
+        t.in.seek -= past;
+        t.interface.end -= past;
+        t.taken -= past;
+    }
+
+    /// Whether the stream goes on.
+    fn goesOn(t: *Tee) Error!bool {
+        _ = t.interface.peekByte() catch |err| return switch (err) {
+            error.EndOfStream => false,
+            error.ReadFailed => t.err orelse error.ReadFailed,
+        };
+        return true;
+    }
+
+    /// Read the rest of the stream into the file.
     fn drain(t: *Tee) Error!void {
-        var chunk: [64 * 1024]u8 = undefined;
         while (true) {
-            const n = try t.pull(&chunk);
-            if (n == 0) return;
+            t.interface.tossBuffered();
+            if (try t.fill() == 0) break;
         }
-    }
-
-    /// Everything read, and its hash.
-    fn finish(t: *Tee) Copied {
-        return .{ .size = t.written, .checksum = t.hasher.final(), .tail = t.tail };
+        try t.settle();
     }
 };
 
@@ -771,8 +934,14 @@ const Indexer = struct {
     ref_bases: std.ArrayList(RefBase) = .empty,
     /// Bases a thin pack named and the database supplied, in the order they
     /// are appended.
-    thin_bases: std.ArrayList(Oid) = .empty,
+    thin_bases: std.ArrayList(ThinBase) = .empty,
     deltas: u32 = 0,
+    /// Which of the pack's names the database holds. Whoever holds it is
+    /// the one thread reading the database.
+    held: aegis.BlockingGuarded(database.Held) = .init(.{}),
+    /// The blobs too large to hold, compared with the database's once the
+    /// file holds the pack.
+    streamed: std.ArrayList(u32) = .empty,
     /// Held by the threads resolving deltas for what they share: the
     /// first failure and the found blobs, and around `Links`, the
     /// progress, the warnings and the reference deltas claimed.
@@ -826,6 +995,8 @@ const Indexer = struct {
         x.ofs_bases.deinit(x.gpa);
         x.ref_bases.deinit(x.gpa);
         x.thin_bases.deinit(x.gpa);
+        x.held.teardown().deinit(x.gpa);
+        x.streamed.deinit(x.gpa);
         x.gpa.destroy(x.read_buffer);
         x.inflater.deinit();
         x.gpa.free(x.roots);
@@ -900,6 +1071,7 @@ const Indexer = struct {
         while (i < count) : (i += 1) {
             try x.io.checkCancel();
             const offset = tee.position();
+            tee.beginEntry();
             var entry = try x.readHeader(offset);
             entry.data_at = tee.position();
             switch (entry.kind) {
@@ -910,8 +1082,7 @@ const Indexer = struct {
                     try x.inflate(entry.size, .discard, null);
                 },
             }
-            const end = tee.position();
-            entry.crc = try x.crcOf(offset, end);
+            entry.crc = tee.endEntry();
             try x.entries.append(gpa, entry);
             Progress.emit(x.options.progress, .{ .indexed = .{ .done = i + 1, .total = count } });
         }
@@ -1009,26 +1180,39 @@ const Indexer = struct {
         return x.inflater.run(source, size, sink, hasher);
     }
 
-    /// Name a whole object as it is inflated. A blob streams through the
-    /// hash; a commit, tree or tag is held long enough to be checked.
+    /// Name a whole object as it is inflated, and check it while its bytes
+    /// are in hand. A blob too large to hold streams through the hash.
     fn inflateWhole(x: *Indexer, entry: *Entry) Error!void {
         var hasher: hash.Hasher = .initOptions(x.kind, x.hashOptions());
         hasher.updateHeader(entry.type.name(), entry.size);
         if (entry.type == .blob or (x.options.fsck == null and x.options.links == null)) {
             try x.inflate(entry.size, .{ .hash = &hasher }, null);
-            entry.oid = hasher.final();
+            entry.oid = try x.takeName(&hasher, entry.offset);
+            // One past the cap is compared as it streams, held by neither side.
+            const whole = if (x.tooLarge(entry.size)) null else x.inflater.held(entry.size);
+            if (whole) |bytes| {
+                try x.checkCollision(entry.oid, entry.type, bytes, entry.offset);
+            } else try x.streamed.append(x.gpa, @intCast(x.entries.items.len));
         } else {
             const len = std.math.cast(usize, entry.size) orelse return x.fail(error.ObjectTooLarge, .{ .offset = entry.offset });
             if (x.object_limit.exceeds(len)) return x.fail(error.ObjectTooLarge, .{ .offset = entry.offset });
             const bytes = try x.gpa.alloc(u8, len);
             defer x.gpa.free(bytes);
             try x.inflate(entry.size, .{ .buffer = bytes }, &hasher);
-            entry.oid = hasher.final();
+            entry.oid = try x.takeName(&hasher, entry.offset);
+            try x.checkCollision(entry.oid, entry.type, bytes, entry.offset);
             try x.checkObject(entry.oid, entry.type, bytes, entry.offset);
             if (x.options.links) |l| try l.take(x.kind, entry.type, entry.oid, bytes);
         }
-        if (hasher.collisionAttack()) return x.fail(error.CollisionAttack, .{ .oid = entry.oid, .offset = entry.offset });
         entry.resolved = true;
+    }
+
+    /// The name `hasher` took over the entry at `offset`, unless its bytes
+    /// carry the signature of a collision.
+    fn takeName(x: *Indexer, hasher: *hash.Hasher, offset: u64) Error!Oid {
+        const oid = hasher.final();
+        if (hasher.collisionAttack()) return x.fail(error.CollisionAttack, .{ .oid = oid, .offset = offset });
+        return oid;
     }
 
     fn hashOptions(x: *const Indexer) hash.Hasher.Options {
@@ -1077,8 +1261,9 @@ const Indexer = struct {
 
     /// Read back and check every blob a tree named as `.gitmodules` or
     /// `.gitattributes`, from the pack or else the database, as git's
-    /// `fsck_finish` does once the pack is in.
-    fn checkFound(x: *Indexer) Error!void {
+    /// `fsck_finish` does once the pack is in. `sorted` is what
+    /// `indexEntries` gave.
+    fn checkFound(x: *Indexer, sorted: []const pack.IndexEntry) Error!void {
         const rules = x.options.fsck orelse return;
         // Taken out of `shared`: a finding's warning takes the lock.
         var named = blk: {
@@ -1097,10 +1282,6 @@ const Indexer = struct {
             }
             return;
         }
-        var by_name: Oid.Map(u32) = .empty;
-        defer by_name.deinit(x.gpa);
-        try by_name.ensureTotalCapacity(x.gpa, @intCast(x.entries.items.len));
-        for (x.entries.items, 0..) |entry, at| by_name.putAssumeCapacity(entry.oid, @intCast(at));
         var w: Worker = try .init(x);
         defer w.deinit();
         for ([_]fsck.Special{ .modules, .attributes }) |as| {
@@ -1111,11 +1292,11 @@ const Indexer = struct {
             var it = set.keyIterator();
             while (it.next()) |oid_ptr| {
                 const oid = oid_ptr.*;
-                const finding = if (by_name.get(oid)) |at| blk: {
+                const finding = if (x.entryNamed(sorted, oid)) |at| blk: {
                     const entry = (try x.entryOf(at)).*;
                     if (entry.type != .blob) break :blk try fsck.checkFoundObject(rules, oid, as, false, x.fsckSink());
                     if (x.tooLarge(entry.size)) break :blk try fsck.checkBlob(x.gpa, rules, .{ .oid = oid, .as = as, .bytes = null }, .{ .sink = x.fsckSink() });
-                    const bytes = try x.readBack(&w, at, by_name);
+                    const bytes = try x.readBack(&w, at);
                     defer x.gpa.free(bytes);
                     break :blk try fsck.checkBlob(x.gpa, rules, .{ .oid = oid, .as = as, .bytes = bytes }, .{ .sink = x.fsckSink() });
                 } else if (try x.db.exists(x.io, oid)) blk: {
@@ -1129,36 +1310,59 @@ const Indexer = struct {
         }
     }
 
-    /// git's `sha1_object` check: every object the pack carries that the
+    /// git's `sha1_object` check: an object the pack carries that the
     /// database already holds must have the bytes the database holds, or
     /// the pack is refused, whatever the hash and however the detector
-    /// above is set. Only names already present cost a read.
-    fn checkCollisions(x: *Indexer) Error!void {
-        var by_name: Oid.Map(u32) = .empty;
-        defer by_name.deinit(x.gpa);
-        var w: ?Worker = null;
-        defer if (w) |*worker| worker.deinit();
-        for (x.entries.items, 0..) |entry, at| {
-            try x.io.checkCancel();
-            if (!try x.db.exists(x.io, entry.oid)) continue;
-            const header = try x.db.readHeader(x.io, entry.oid);
-            const sized = entry.kind != .whole or header.size == entry.size;
-            if (header.type != entry.type or !sized) return x.fail(error.HashCollision, .{ .oid = entry.oid, .offset = entry.offset });
-            if (entry.kind == .whole and (x.tooLarge(header.size) or header.size > x.db.big_file_bytes)) {
-                if (!try x.sameStreamed(entry)) return x.fail(error.HashCollision, .{ .oid = entry.oid, .offset = entry.offset });
-                continue;
-            }
-            if (w == null) {
-                w = try .init(x);
-                try by_name.ensureTotalCapacity(x.gpa, @intCast(x.entries.items.len));
-                for (x.entries.items, 0..) |e, i| by_name.putAssumeCapacity(e.oid, @intCast(i));
-            }
-            const ours = try x.readBack(&w.?, @intCast(at), by_name);
-            defer x.gpa.free(ours);
-            const theirs = try x.db.read(x.io, entry.oid);
+    /// above is set. `bytes` are the object's, compared when it is named, so
+    /// nothing is read back for it. Only a name already present costs a
+    /// read, one thread's at a time.
+    fn checkCollision(x: *Indexer, oid: Oid, t: object.Type, bytes: []const u8, offset: u64) Error!void {
+        try x.io.checkCancel();
+        const same = blk: {
+            var guard = x.held.acquireUncancelable(x.io);
+            defer guard.deinit(x.io);
+            const header = (try x.heldHeader(guard.value(), oid)) orelse return;
+            if (header.type != t or header.size != bytes.len) break :blk false;
+            const theirs = x.db.read(x.io, oid) catch |err| switch (err) {
+                error.ObjectNotFound => return,
+                else => |e| return e,
+            };
             defer x.db.allocator().free(theirs.bytes);
-            if (!std.mem.eql(u8, ours, theirs.bytes)) return x.fail(error.HashCollision, .{ .oid = entry.oid, .offset = entry.offset });
+            break :blk std.mem.eql(u8, bytes, theirs.bytes);
+        };
+        if (!same) return x.fail(error.HashCollision, .{ .oid = oid, .offset = offset });
+    }
+
+    /// `checkCollision` for the blobs that streamed through the hash, now
+    /// that the file holds the pack.
+    fn checkStreamed(x: *Indexer) Error!void {
+        for (x.streamed.items) |at| {
+            try x.io.checkCancel();
+            const entry = (try x.entryOf(at)).*;
+            const same = blk: {
+                var guard = x.held.acquireUncancelable(x.io);
+                defer guard.deinit(x.io);
+                const header = (try x.heldHeader(guard.value(), entry.oid)) orelse continue;
+                if (header.type != entry.type or header.size != entry.size) break :blk false;
+                break :blk x.sameStreamed(entry) catch |err| switch (err) {
+                    error.ObjectNotFound => continue,
+                    else => |e| return e,
+                };
+            };
+            if (!same) return x.fail(error.HashCollision, .{ .oid = entry.oid, .offset = entry.offset });
         }
+    }
+
+    /// What the database holds under `oid`, or `null` when it holds nothing
+    /// there, or no longer: another process may have pruned it since it was
+    /// listed.
+    fn heldHeader(x: *Indexer, held: *database.Held, oid: Oid) Error!?object.Header {
+        if (!try held.holds(x.db, x.io, x.gpa, oid)) return null;
+        const header = x.db.readHeader(x.io, oid) catch |err| switch (err) {
+            error.ObjectNotFound => return null,
+            else => |e| return e,
+        };
+        return header;
     }
 
     /// Whether the whole entry `entry` holds what the database holds under
@@ -1184,89 +1388,156 @@ const Indexer = struct {
         };
     }
 
-    /// The whole object entry `at` holds, read back from the pack: a
-    /// delta's base first, as far down as its chain goes.
-    fn readBack(x: *Indexer, w: *Worker, at: u32, by_name: Oid.Map(u32)) Error![]u8 {
-        const entry = (try x.entryOf(at)).*;
-        const base_at: u32 = switch (entry.kind) {
-            .whole => return w.load(at),
-            .ofs_delta => x.entryAt(entry.base_offset) orelse return error.BadDeltaOffset,
-            .ref_delta => blk: {
-                for (x.ref_bases.items) |ref| {
-                    if (ref.child != at) continue;
-                    if (by_name.get(ref.base)) |base_at| break :blk base_at;
-                    // A thin pack's base, which the database holds.
-                    const found = try x.db.read(x.io, ref.base);
-                    defer x.db.allocator().free(found.bytes);
-                    const patch = try w.load(at);
-                    defer x.gpa.free(patch);
-                    return delta.apply(x.gpa, found.bytes, patch);
-                }
-                return error.DeltaBaseMissing;
-            },
-        };
-        const base = try x.readBack(w, base_at, by_name);
-        defer x.gpa.free(base);
-        const patch = try w.load(at);
-        defer x.gpa.free(patch);
-        return delta.apply(x.gpa, base, patch);
+    /// The entry of the object named `oid`, or `null` where the pack does
+    /// not carry it. `sorted` is what `indexEntries` gave: each name once.
+    fn entryNamed(x: *const Indexer, sorted: []const pack.IndexEntry, oid: Oid) ?u32 {
+        const at = lowerBound(pack.IndexEntry, sorted, oid, struct {
+            fn before(item: pack.IndexEntry, key: Oid) bool {
+                return item.oid.order(key) == .lt;
+            }
+        }.before);
+        if (at == sorted.len or !sorted[at].oid.eql(oid)) return null;
+        return x.entryAt(sorted[at].offset);
     }
 
-    fn crcOf(x: *Indexer, start: u64, end: u64) Error!u32 {
-        var crc: warp.Crc32 = .init;
-        var buf: [16 * 1024]u8 = undefined;
-        var at = start;
+    /// The whole object the resolved entry `at` holds, read back from the
+    /// pack along the bases it was resolved against. A base was resolved
+    /// before what hangs from it, so the chain ends, at a whole entry or at
+    /// a thin pack's base.
+    fn readBack(x: *Indexer, w: *Worker, at: u32) Error![]u8 {
+        // The deltas from the object down to that end.
+        var chain: std.ArrayList(u32) = .empty;
+        defer chain.deinit(x.gpa);
+        var below = at;
+        var bytes: []u8 = while (true) {
+            switch ((try x.entryOf(below)).base) {
+                .none => break try w.load(below),
+                .entry => |base| {
+                    try chain.append(x.gpa, below);
+                    below = base;
+                },
+                .thin => |i| {
+                    try chain.append(x.gpa, below);
+                    const base = x.thin_bases.items[i];
+                    if (base.carried) |copy| {
+                        below = copy;
+                        continue;
+                    }
+                    const found = try x.db.read(x.io, base.oid);
+                    defer x.db.allocator().free(found.bytes);
+                    break try x.gpa.dupe(u8, found.bytes);
+                },
+            }
+        };
+        errdefer x.gpa.free(bytes);
+        while (chain.pop()) |child| {
+            const patch = try w.load(child);
+            defer x.gpa.free(patch);
+            const applied = try delta.apply(x.gpa, bytes, patch);
+            x.gpa.free(bytes);
+            bytes = applied;
+        }
+        return bytes;
+    }
+
+    /// The hash of the file's bytes before `end`.
+    fn hashFile(x: *Indexer, end: u64) Error!Oid {
+        var hasher: hash.Hasher = .init(x.kind);
+        var at: u64 = 0;
         while (at < end) {
-            const got = try pack_input.readPackAt(x.io, x.file, &buf, at, end);
+            const got = try pack_input.readPackAt(x.io, x.file, x.read_buffer, at, end);
             if (got.len == 0) return error.TruncatedPack;
-            crc.update(got);
+            hasher.update(got);
             at += got.len;
         }
-        return crc.final();
+        return hasher.final();
+    }
+
+    /// Whether the file, `size` bytes long, ends in the hash of what comes
+    /// before that, as a pack does; one too short to be a pack is left to
+    /// the error that says so.
+    fn endsInChecksum(x: *Indexer, size: u64) Error!bool {
+        const raw_len = x.kind.rawLen();
+        if (size < 12 + raw_len) return true;
+        const body_end = size - raw_len;
+        const checksum = try x.hashFile(body_end);
+        var raw: [hash.max_raw_len]u8 = undefined;
+        const got = try pack_input.readPackAt(x.io, x.file, raw[0..raw_len], body_end, size);
+        return got.len == raw_len and Oid.fromCut(x.kind, got).eql(checksum);
     }
 
     /// The range of `ofs_bases` whose base is `base`.
     fn ofsChildren(x: *const Indexer, base: u32) []const OfsBase {
-        const items = x.ofs_bases.items;
-        const lo = lowerBound(OfsBase, items, base, struct {
-            fn before(item: OfsBase, key: u32) bool {
-                return item.base < key;
+        return rangeOf(OfsBase, x.ofs_bases.items, base, struct {
+            fn order(item: OfsBase, key: u32) std.math.Order {
+                return std.math.order(item.base, key);
             }
-        }.before);
-        var hi = lo;
-        while (hi < items.len and items[hi].base == base) hi += 1;
-        return items[lo..hi];
+        }.order);
     }
 
     /// The range of `ref_bases` whose base is named `oid`.
     fn refChildren(x: *const Indexer, oid: Oid) []const RefBase {
-        const items = x.ref_bases.items;
-        const lo = lowerBound(RefBase, items, oid, struct {
-            fn before(item: RefBase, key: Oid) bool {
-                return item.base.order(key) == .lt;
+        return rangeOf(RefBase, x.ref_bases.items, oid, struct {
+            fn order(item: RefBase, key: Oid) std.math.Order {
+                return item.base.order(key);
             }
-        }.before);
-        var hi = lo;
-        while (hi < items.len and items[hi].base.eql(oid)) hi += 1;
-        return items[lo..hi];
+        }.order);
     }
 
-    /// One object on the chain being resolved: its bytes, and which of its
-    /// children comes next.
+    /// One object on the chain being resolved: its bytes, the deltas on it
+    /// this thread resolves, and which of them comes next.
     const Frame = struct {
-        /// The entry, or `null` for a thin pack's base from the database.
-        at: ?u32,
-        oid: Oid,
+        /// The entry, or a thin pack's base from the database: what the
+        /// deltas on the object have for `Entry.base`.
+        at: Base,
         type: object.Type,
         /// The object, or nothing while `dropped`.
         bytes: []u8,
         depth: u32,
+        /// The offset deltas on it: an offset delta hangs from one entry,
+        /// whose thread alone comes to it.
+        ofs: []const OfsBase,
+        /// The reference deltas on its name, if this frame took them.
+        refs: []const RefBase,
         next_ofs: usize = 0,
         next_ref: usize = 0,
         /// Whether the bytes were let go to keep within
         /// `Options.delta_base_cache_limit`, and are rebuilt when wanted.
         dropped: bool = false,
+
+        /// The next delta on the object, each once; `null` after the last.
+        fn next(f: *Frame) ?u32 {
+            if (f.next_ofs < f.ofs.len) {
+                f.next_ofs += 1;
+                return f.ofs[f.next_ofs - 1].child;
+            }
+            if (f.next_ref < f.refs.len) {
+                f.next_ref += 1;
+                return f.refs[f.next_ref - 1].child;
+            }
+            return null;
+        }
     };
+
+    /// An object deltas may hang from, for `frameOf`.
+    const Resolved = struct { at: Base, oid: Oid, type: object.Type, bytes: []u8, depth: u32 };
+
+    /// The frame of `resolved`, whose bytes it takes, with the deltas on it:
+    /// found here, once for the object.
+    fn frameOf(x: *Indexer, resolved: Resolved) Frame {
+        const refs = x.refChildren(resolved.oid);
+        return .{
+            .at = resolved.at,
+            .type = resolved.type,
+            .bytes = resolved.bytes,
+            .depth = resolved.depth,
+            .ofs = switch (resolved.at) {
+                .entry => |at| x.ofsChildren(at),
+                .thin, .none => &.{},
+            },
+            .refs = if (x.claimRefs(refs)) refs else &.{},
+        };
+    }
 
     /// How many threads resolve deltas.
     fn threadCount(x: *const Indexer) usize {
@@ -1322,44 +1593,7 @@ const Indexer = struct {
         };
         if (x.firstFailure()) |err| return err;
 
-        // What is left is reference deltas whose base the pack does not
-        // carry: a thin pack, completed from the database. A base may also
-        // be a delta in the pack that hangs off such a base, so the groups
-        // are gone over until a pass resolves nothing more.
-        if (x.options.fix_thin) {
-            const w = &workers[0];
-            var progressed = true;
-            while (progressed) {
-                progressed = false;
-                var i: usize = 0;
-                while (i < x.ref_bases.items.len) {
-                    try x.io.checkCancel();
-                    const base = x.ref_bases.items[i].base;
-                    const group_items = x.refChildren(base);
-                    i += group_items.len;
-                    var pending = false;
-                    for (group_items) |ref| {
-                        if (!(try x.entryOf(ref.child)).resolved) pending = true;
-                    }
-                    if (!pending) continue;
-                    if (!try x.db.exists(x.io, base)) continue;
-                    const found = try x.db.read(x.io, base);
-                    // The database's bytes are its allocator's; the stack
-                    // frees with this one.
-                    const bytes = x.gpa.dupe(u8, found.bytes) catch |err| {
-                        x.db.allocator().free(found.bytes);
-                        return err;
-                    };
-                    x.db.allocator().free(found.bytes);
-                    x.thin_bases.append(x.gpa, base) catch |err| {
-                        x.gpa.free(bytes);
-                        return err;
-                    };
-                    try w.walk(.{ .at = null, .oid = base, .type = found.type, .bytes = bytes, .depth = 0 });
-                    progressed = true;
-                }
-            }
-        }
+        if (x.options.fix_thin) try x.complete(&workers[0]);
 
         for (x.ref_bases.items) |ref| {
             const entry = (try x.entryOf(ref.child)).*;
@@ -1372,15 +1606,107 @@ const Indexer = struct {
         }
     }
 
-    /// Take a reference delta to resolve: whether no other thread has. A
-    /// reference delta hangs from a name, which a damaged pack may carry
-    /// twice.
-    fn claimRef(x: *Indexer, at: u32) bool {
+    /// Resolve what is left: reference deltas whose base the pack does not
+    /// carry, a thin pack's, completed from the database. A base may also be
+    /// a delta in the pack that hangs off such a base, so they are gone
+    /// through in the pack's order, as git's `fix_unresolved_deltas` goes:
+    /// one resolved on the way is not looked for.
+    fn complete(x: *Indexer, w: *Worker) Error!void {
+        var pending: std.ArrayList(RefBase) = .empty;
+        defer pending.deinit(x.gpa);
+        var i: usize = 0;
+        while (i < x.ref_bases.items.len) {
+            // The deltas on a name are resolved together, so the first
+            // stands for them all.
+            const first = x.ref_bases.items[i];
+            i += x.refChildren(first.base).len;
+            if (!(try x.entryOf(first.child)).resolved) try pending.append(x.gpa, first);
+        }
+        try sorting.stable(RefBase, x.gpa, pending.items, {}, RefBase.inPackOrder);
+        for (pending.items) |ref| {
+            try x.io.checkCancel();
+            if ((try x.entryOf(ref.child)).resolved) continue;
+            if (!try x.db.exists(x.io, ref.base)) continue;
+            const found = try x.db.read(x.io, ref.base);
+            // The database's bytes are its allocator's; the stack
+            // frees with this one.
+            const bytes = blk: {
+                defer x.db.allocator().free(found.bytes);
+                break :blk try x.gpa.dupe(u8, found.bytes);
+            };
+            x.thin_bases.append(x.gpa, .{ .oid = ref.base }) catch |err| {
+                x.gpa.free(bytes);
+                return err;
+            };
+            const thin: u32 = @intCast(x.thin_bases.items.len - 1); // one base for each of at most as many deltas as a u32 counts
+            w.deepest = 0;
+            try w.walk(x.frameOf(.{ .at = .{ .thin = thin }, .oid = ref.base, .type = found.type, .bytes = bytes, .depth = 0 }));
+            x.thin_bases.items[thin].deepest = w.deepest;
+        }
+        try x.dropCarried();
+    }
+
+    /// Let the pack's own copy of an object stand for the one read from the
+    /// database: a base looked for before the delta that makes it was
+    /// resolved. A copy that itself hangs from the database's cannot, and
+    /// the name is then in the pack twice.
+    fn dropCarried(x: *Indexer) Error!void {
+        if (x.thin_bases.items.len == 0) return;
+        var by_name: Oid.Map(u32) = .empty;
+        defer by_name.deinit(x.gpa);
+        for (x.thin_bases.items, 0..) |thin, i| try by_name.put(x.gpa, thin.oid, @intCast(i)); // counted by a u32 in `complete`
+        for (x.entries.items, 0..) |entry, at| {
+            if (!entry.resolved) continue;
+            // The first of the name alone is asked: a second is the name twice
+            // whichever stands, which `indexEntries` refuses.
+            const i = (by_name.fetchRemove(entry.oid) orelse continue).value;
+            if (try x.depthOf(@intCast(at), i) != null) x.thin_bases.items[i].carried = @intCast(at);
+        }
+        // The chains below such a base are longer by the copy's own.
+        for (x.thin_bases.items) |thin| {
+            const at = thin.carried orelse continue;
+            const above = (try x.depthOf(at, null)).?;
+            if (above +| thin.deepest > x.options.max_delta_depth) return x.fail(error.DeltaChainTooDeep, .{ .oid = thin.oid });
+        }
+    }
+
+    /// How many deltas the resolved entry `at` is from a whole object, or
+    /// `null` when it hangs from the thin base `from`.
+    fn depthOf(x: *Indexer, at: u32, from: ?u32) Error!?u32 {
+        var below = at;
+        var depth: u32 = 0;
+        while (depth <= x.options.max_delta_depth) : (depth += 1) {
+            switch ((try x.entryOf(below)).base) {
+                .none => return depth,
+                .entry => |base| below = base,
+                .thin => |i| {
+                    if (from == i) return null;
+                    below = x.thin_bases.items[i].carried orelse return depth + 1;
+                },
+            }
+        }
+        return x.fail(error.DeltaChainTooDeep, .{ .offset = (try x.entryOf(at)).offset });
+    }
+
+    /// How many of `thin_bases` the pack is to have appended.
+    fn missingBases(x: *const Indexer) usize {
+        var n: usize = 0;
+        for (x.thin_bases.items) |thin| {
+            if (thin.carried == null) n += 1;
+        }
+        return n;
+    }
+
+    /// Take the reference deltas on one name to resolve, all of them:
+    /// whether there are any and no frame has. They hang from a name, which
+    /// a damaged pack may carry many times.
+    fn claimRefs(x: *Indexer, refs: []const RefBase) bool {
+        if (refs.len == 0) return false;
         var guard = x.shared.acquireUncancelable(x.io);
         defer guard.deinit(x.io);
-        const entry = x.entryOf(at) catch return false;
-        if (entry.resolved or entry.claimed) return false;
-        entry.claimed = true;
+        const first = x.entryOf(refs[0].child) catch return false;
+        if (first.claimed) return false;
+        first.claimed = true;
         return true;
     }
 
@@ -1395,8 +1721,9 @@ const Indexer = struct {
         defer compressed.deinit();
         var compressor = try pack.Deflater.init(x.gpa);
         defer compressor.deinit(x.gpa);
-        for (x.thin_bases.items) |oid| {
-            const found = try x.db.read(io, oid);
+        for (x.thin_bases.items) |base| {
+            if (base.carried != null) continue;
+            const found = try x.db.read(io, base.oid);
             defer x.db.allocator().free(found.bytes);
 
             var head: [16]u8 = undefined;
@@ -1413,7 +1740,7 @@ const Indexer = struct {
                 .offset = end,
                 .data_at = end + head_len,
                 .size = found.bytes.len,
-                .oid = oid,
+                .oid = base.oid,
                 .crc = crc.final(),
                 .kind = .whole,
                 .type = found.type,
@@ -1423,19 +1750,11 @@ const Indexer = struct {
         }
 
         var count_bytes: [4]u8 = undefined;
-        const thin = std.math.cast(u32, x.thin_bases.items.len) orelse return error.PackTooLarge;
+        const thin = std.math.cast(u32, x.missingBases()) orelse return error.PackTooLarge;
         std.mem.writeInt(u32, &count_bytes, std.math.add(u32, count, thin) catch return error.PackTooLarge, .big);
         try x.file.get().writePositionalAll(io, &count_bytes, 8);
 
-        var hasher: hash.Hasher = .init(x.kind);
-        var at: u64 = 0;
-        while (at < end) {
-            const got = try pack_input.readPackAt(io, x.file, x.read_buffer, at, end);
-            if (got.len == 0) return error.TruncatedPack;
-            hasher.update(got);
-            at += got.len;
-        }
-        const checksum = hasher.final();
+        const checksum = try x.hashFile(end);
         try x.file.get().writePositionalAll(io, checksum.raw(), end);
         return checksum;
     }
@@ -1501,6 +1820,15 @@ const Inflater = struct {
         f.scratch.deinit(f.gpa);
         if (f.window) |w| f.gpa.free(w);
         f.* = undefined;
+    }
+
+    /// The bytes of the entry just decoded, `size` of them, which `run` was
+    /// not given a buffer for: `null` where they streamed by. They hold
+    /// until the next entry is decoded.
+    fn held(f: *const Inflater, size: u64) ?[]const u8 {
+        const len = std.math.cast(usize, size) orelse return null;
+        if (f.whole_limit.exceeds(len)) return null;
+        return f.scratch.items[0..len];
     }
 
     /// Inflate the entry at `source`'s position, which must yield exactly
@@ -1575,6 +1903,8 @@ const Worker = struct {
     stack: std.ArrayList(Indexer.Frame) = .empty,
     /// The bytes the frames on `stack` hold.
     held: u64 = 0,
+    /// The most deltas one object resolved here was from its root.
+    deepest: u32 = 0,
 
     fn init(x: *Indexer) Allocator.Error!Worker {
         const read_buffer = try x.gpa.create(pack_input.Buffer);
@@ -1616,7 +1946,7 @@ const Worker = struct {
     fn walkFrom(w: *Worker, index: u32) Error!void {
         const entry = (try w.x.entryOf(index)).*;
         const bytes = try w.load(index);
-        try w.walk(.{ .at = index, .oid = entry.oid, .type = entry.type, .bytes = bytes, .depth = 0 });
+        try w.walk(w.x.frameOf(.{ .at = .{ .entry = index }, .oid = entry.oid, .type = entry.type, .bytes = bytes, .depth = 0 }));
     }
 
     /// The bytes of the entry at `at`, inflated. For a delta, the delta.
@@ -1649,23 +1979,7 @@ const Worker = struct {
             if (x.failed.load(.monotonic) == .failed) return;
             try x.io.checkCancel();
             const top = &stack.items[stack.items.len - 1];
-            const ofs = if (top.at) |at| x.ofsChildren(at) else &.{};
-            const refs = x.refChildren(top.oid);
-            var child: ?u32 = null;
-            while (child == null) {
-                if (top.next_ofs < ofs.len) {
-                    // An offset delta hangs from one entry, whose thread
-                    // alone comes to it.
-                    const candidate = ofs[top.next_ofs].child;
-                    top.next_ofs += 1;
-                    if (!(try x.entryOf(candidate)).resolved) child = candidate;
-                } else if (top.next_ref < refs.len) {
-                    const candidate = refs[top.next_ref].child;
-                    top.next_ref += 1;
-                    if (x.claimRef(candidate)) child = candidate;
-                } else break;
-            }
-            const at = child orelse {
+            const at = top.next() orelse {
                 const done = stack.pop().?;
                 w.held -= done.bytes.len;
                 x.gpa.free(done.bytes);
@@ -1687,7 +2001,10 @@ const Worker = struct {
             if (named.collision_attack) return x.fail(error.CollisionAttack, .{ .oid = named.oid, .offset = entry.offset });
             entry.oid = named.oid;
             entry.type = top.type;
+            entry.base = top.at;
+            w.deepest = @max(w.deepest, top.depth + 1);
             entry.resolved = true;
+            try x.checkCollision(named.oid, top.type, bytes, entry.offset);
             try x.checkObject(named.oid, top.type, bytes, entry.offset);
             {
                 var guard = x.shared.acquireUncancelable(x.io);
@@ -1697,9 +2014,9 @@ const Worker = struct {
                 Progress.emit(x.options.progress, .{ .resolved = .{ .done = guard.value().resolved, .total = x.deltas } });
             }
 
-            if (x.ofsChildren(at).len != 0 or x.refChildren(named.oid).len != 0) {
-                const depth = top.depth + 1;
-                try stack.append(x.gpa, .{ .at = at, .oid = named.oid, .type = entry.type, .bytes = bytes, .depth = depth });
+            const frame = x.frameOf(.{ .at = .{ .entry = at }, .oid = named.oid, .type = entry.type, .bytes = bytes, .depth = top.depth + 1 });
+            if (frame.ofs.len != 0 or frame.refs.len != 0) {
+                try stack.append(x.gpa, frame);
                 keep = true;
                 w.held += bytes.len;
                 w.prune(stack.items.len - 1);
@@ -1715,7 +2032,7 @@ const Worker = struct {
         const x = w.x;
         for (w.stack.items, 0..) |*frame, i| {
             if (Bytes.fromRaw(w.held).compare(x.options.delta_base_cache_limit) != .gt) return;
-            if (i == keep or frame.dropped or frame.at == null) continue;
+            if (i == keep or frame.dropped or frame.at == .thin) continue;
             w.held -= frame.bytes.len;
             x.gpa.free(frame.bytes);
             frame.bytes = &.{};
@@ -1735,15 +2052,15 @@ const Worker = struct {
         while (from > 0 and frames[from].dropped) from -= 1;
         if (frames[from].dropped) {
             // A whole object, read from the pack again.
-            frames[from].bytes = try w.load(frames[from].at.?);
+            frames[from].bytes = try w.load(frames[from].at.entry);
             frames[from].dropped = false;
             w.held += frames[from].bytes.len;
         }
         var k = from;
         while (k < index) : (k += 1) {
-            const patch = try w.load(frames[k + 1].at.?);
+            const patch = try w.load(frames[k + 1].at.entry);
             defer x.gpa.free(patch);
-            const bytes = delta.apply(x.gpa, frames[k].bytes, patch) catch |err| return x.fail(err, .{ .offset = (try x.entryOf(frames[k + 1].at.?)).offset });
+            const bytes = delta.apply(x.gpa, frames[k].bytes, patch) catch |err| return x.fail(err, .{ .offset = (try x.entryOf(frames[k + 1].at.entry)).offset });
             frames[k + 1].bytes = bytes;
             frames[k + 1].dropped = false;
             w.held += bytes.len;
@@ -1760,6 +2077,22 @@ fn lowerBound(comptime T: type, items: []const T, key: anytype, before: fn (T, @
         if (before(items[mid], key)) lo = mid + 1 else hi = mid;
     }
     return lo;
+}
+
+/// The items `order` finds equal to `key`, of `items` sorted by it: both
+/// ends by bisection, however many lie between them.
+fn rangeOf(comptime T: type, items: []const T, key: anytype, comptime order: fn (T, @TypeOf(key)) std.math.Order) []const T {
+    const Key = @TypeOf(key);
+    const S = struct {
+        fn before(item: T, k: Key) bool {
+            return order(item, k) == .lt;
+        }
+        fn notAfter(item: T, k: Key) bool {
+            return order(item, k) != .gt;
+        }
+    };
+    const rest = items[lowerBound(T, items, key, S.before)..];
+    return rest[0..lowerBound(T, rest, key, S.notAfter)];
 }
 
 fn encodeTypeAndSize(buf: *[16]u8, t: object.Type, size: u64) usize {
@@ -1934,6 +2267,12 @@ fn onlyPack(gpa: Allocator, io: Io, pack_dir: Io.Dir) ![]u8 {
         found = try gpa.dupe(u8, entry.name[0 .. entry.name.len - 5]);
     }
     return found orelse error.TestUnexpectedResult;
+}
+
+/// `onlyPack`, in `buffer`.
+fn onlyPackIn(io: Io, pack_dir: Io.Dir, buffer: *[4096]u8) ![]const u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return try onlyPack(fixed.allocator(), io, pack_dir);
 }
 
 fn countEntries(io: Io, dir: Io.Dir) !usize {
@@ -2291,6 +2630,342 @@ test "a .gitmodules a tree names and nobody has is refused unless promised" {
     try expect.equal(@as(usize, 0), warnings.items.items.len);
 }
 
+test "a pack ends itself in a stream that goes on: nothing past its trailer is asked for, and what follows is left in the reader" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const patch = try appendDelta(gpa, 4, "more\n");
+    defer gpa.free(patch);
+    const good = try buildPack(gpa, .sha1, &.{
+        .{ .whole = .{ .t = .blob, .bytes = "base" } },
+        .{ .ofs_delta = .{ .back = 1, .patch = patch } },
+    });
+    defer gpa.free(good);
+    const flipped = try gpa.dupe(u8, good);
+    defer gpa.free(flipped);
+    flipped[good.len - 1] ^= 1;
+    // A pipe whose other side waits for an answer once the pack is sent: a
+    // read past what it sent would never come back, and here it fails.
+    const Open = struct {
+        rest: []const u8,
+        /// The most one read gives.
+        most: usize,
+        interface: Io.Reader,
+
+        fn init(sent: []const u8, most: usize, buffer: []u8) @This() {
+            return .{ .rest = sent, .most = most, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+        }
+
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const o: *@This() = @alignCast(@fieldParentPtr("interface", r)); // the reader is an Open's interface
+            if (o.rest.len == 0) return error.ReadFailed;
+            const dest = limit.slice(try w.writableSliceGreedy(1));
+            const n = @min(dest.len, o.rest.len, o.most);
+            @memcpy(dest[0..n], o.rest[0..n]);
+            w.advance(n);
+            o.rest = o.rest[n..];
+            return n;
+        }
+    };
+    const next = "what the caller reads next";
+    const followed = try std.mem.concat(gpa, u8, &.{ good, next });
+    defer gpa.free(followed);
+    for ([_][]const u8{ good, followed }) |sent| {
+        for ([_]usize{ 1, 7, 4096 }) |most| {
+            for ([_]usize{ 64, 4096 }) |buffer_len| {
+                var tmp = testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                var repo = try emptyDatabase(gpa, io, tmp.dir);
+                defer repo.deinit(io);
+                var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+                defer pack_dir.close(io);
+                var buffer: [4096]u8 = undefined;
+                var in: Open = .init(sent, most, buffer[0..buffer_len]);
+                const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in.interface }, .{ .stream = .leading });
+                try expect.equal(@as(u32, 2), result.objects);
+                const left = try std.mem.concat(gpa, u8, &.{ in.interface.buffered(), in.rest });
+                defer gpa.free(left);
+                try testing.expectEqualStrings(sent[good.len..], left);
+
+                // What is kept is the pack alone, as git reads it.
+                var p = try pack.Pack.open(gpa, io, pack_dir, .{ .base = try onlyPackIn(io, pack_dir, &buffer), .kind = .sha1 }, .{});
+                defer p.deinit(io);
+                try expect.equal(@as(u64, good.len), p.size);
+                try expect.equal(@as(u32, 2), (try p.verify(io, .{})).objects);
+            }
+        }
+    }
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try emptyDatabase(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    var buffer: [64]u8 = undefined;
+    // Damage is answered as soon as it is met, with nothing more waited for.
+    var damaged: Open = .init(flipped, 4096, &buffer);
+    try expect.failure(error.PackChecksumMismatch, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &damaged.interface }, .{ .stream = .leading }));
+    // A stream that is the pack and nothing else has nothing after it.
+    var junk: Io.Reader = .fixed(followed);
+    try expect.failure(error.PackChecksumMismatch, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &junk }, .{}));
+    try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+}
+
+test "receiving a pack reads none of it back to check its entries, however many they are" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
+    defer faults.deinit();
+    const counted = faults.io();
+    var reads: [2]u64 = undefined;
+    for ([_]usize{ 8, 64 }, &reads) |count, *n| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const entries = try arena.alloc(TestEntry, count);
+        for (entries, 0..) |*entry, i| entry.* = .{ .whole = .{ .t = .blob, .bytes = try arena.print("blob {d}\n", .{i}) } };
+        const bytes = try buildPack(arena, .sha1, entries);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try emptyDatabase(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+        var in: Io.Reader = .fixed(bytes);
+        faults.reset();
+        const result = try receive(gpa, counted, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = 1 });
+        n.* = faults.count(.fileReadPositional);
+        try expect.equal(@as(u32, @intCast(count)), result.objects);
+        // The checksums the index gives are the entries'.
+        var p = try pack.Pack.open(gpa, io, pack_dir, .{ .base = try onlyPackIn(io, pack_dir, try arena.create([4096]u8)), .kind = .sha1 }, .{});
+        defer p.deinit(io);
+        try expect.equal(result.objects, (try p.verify(io, .{})).objects);
+    }
+    try expect.equal(reads[0], reads[1]);
+}
+
+test "the deltas on one base are found in a few steps however many they are, and each is resolved once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Counted = struct {
+        base: u32,
+        steps: *u32,
+        fn order(item: OfsBase, key: @This()) std.math.Order {
+            key.steps.* += 1;
+            return std.math.order(item.base, key.base);
+        }
+    };
+    var steps: [2]u32 = .{ 0, 0 };
+    for ([_]usize{ 1_000, 16_000 }, &steps) |count, *n| {
+        const items = try gpa.alloc(OfsBase, count + 2);
+        defer gpa.free(items);
+        for (items, 0..) |*item, i| item.* = .{ .child = @intCast(i), .base = if (i == 0) 1 else if (i <= count) 2 else 3 };
+        const found = rangeOf(OfsBase, items, Counted{ .base = 2, .steps = n }, Counted.order);
+        try expect.equalSlices(OfsBase, items[1 .. count + 1], found);
+        try expect.equal(@as(usize, 0), rangeOf(OfsBase, items, Counted{ .base = 4, .steps = n }, Counted.order).len);
+    }
+    // Sixteen times the deltas: four more halvings for each end looked for.
+    try testing.expect(steps[1] <= steps[0] + 4 * 4 + 4);
+
+    // Half of them by offset and half by name, all on one base.
+    const count = 600;
+    const base = "base\n";
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var entries: [count + 1]TestEntry = undefined;
+    entries[0] = .{ .whole = .{ .t = .blob, .bytes = base } };
+    for (entries[1..], 1..) |*entry, i| {
+        const patch = try appendDelta(arena, base.len, try arena.print("{d}\n", .{i}));
+        entry.* = if (i % 2 == 0)
+            .{ .ofs_delta = .{ .back = i, .patch = patch } }
+        else
+            .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", base), .patch = patch } };
+    }
+    const bytes = try buildPack(arena, .sha1, &entries);
+    for ([_]u32{ 1, 4 }) |threads| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try emptyDatabase(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+        var in: Io.Reader = .fixed(bytes);
+        const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = threads });
+        try expect.equal(@as(u32, count + 1), result.objects);
+        try expect.equal(@as(u32, count), result.deltas);
+        for (1..count + 1) |i| try testing.expect(try repo.exists(io, hash.Hasher.object(.sha1, "blob", try arena.print("{s}{d}\n", .{ base, i }))));
+    }
+}
+
+test "a pack that carries an object twice, whole and as a delta, is refused by name before the object is read back" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // An object whole and as a delta, and a tree that names it as its
+    // `.gitmodules`.
+    const base = "[submodule \"a\"]\n\tpath = a\n";
+    const longer = base ++ "#";
+    const base_oid = hash.Hasher.object(.sha1, "blob", base);
+    const grow = try appendDelta(gpa, base.len, "#");
+    defer gpa.free(grow);
+    const shrink = [_]u8{ longer.len, base.len, 0x90, base.len };
+    var tree: std.ArrayList(u8) = .empty;
+    defer tree.deinit(gpa);
+    try tree.appendSlice(gpa, "100644 .gitmodules\x00");
+    try tree.appendSlice(gpa, base_oid.raw());
+    const entries = [_]TestEntry{
+        .{ .whole = .{ .t = .blob, .bytes = base } },
+        .{ .ref_delta = .{ .base = base_oid, .patch = grow } },
+        .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", longer), .patch = &shrink } },
+        .{ .whole = .{ .t = .tree, .bytes = tree.items } },
+    };
+    // Read back for the tree's sake, and to compare with the one held.
+    for ([_]usize{ 4, 3 }, [_]bool{ false, true }) |count, held| {
+        const bytes = try buildPack(gpa, .sha1, entries[0..count]);
+        defer gpa.free(bytes);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try emptyDatabase(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        if (held) _ = try repo.write(io, .blob, base);
+        var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+        var diagnostic: Diagnostic = .{};
+        var in: Io.Reader = .fixed(bytes);
+        try expect.failure(error.DuplicateObject, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+        try testing.expect(diagnostic.oid.?.eql(base_oid));
+        try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+    }
+}
+
+test "a .gitmodules that is a reference delta is read back along the bases it was resolved against, a thin pack's among them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const old = "[submodule \"a\"]\n\tpath = a\n";
+    const middle = old ++ "# more\n";
+    const more = try appendDelta(gpa, old.len, "# more\n");
+    defer gpa.free(more);
+    for ([_][]const u8{ "\turl = ../x\n", "\turl = -u/x\n" }, [_]bool{ true, false }) |url, good| {
+        const patch = try appendDelta(gpa, middle.len, url);
+        defer gpa.free(patch);
+        const text = try std.mem.concat(gpa, u8, &.{ middle, url });
+        defer gpa.free(text);
+        var tree: std.ArrayList(u8) = .empty;
+        defer tree.deinit(gpa);
+        try tree.appendSlice(gpa, "100644 .gitmodules\x00");
+        try tree.appendSlice(gpa, hash.Hasher.object(.sha1, "blob", text).raw());
+        const bytes = try buildPack(gpa, .sha1, &.{
+            .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", middle), .patch = patch } },
+            .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", old), .patch = more } },
+            .{ .whole = .{ .t = .tree, .bytes = tree.items } },
+        });
+        defer gpa.free(bytes);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var repo = try emptyDatabase(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        _ = try repo.write(io, .blob, old);
+        var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+        var diagnostic: Diagnostic = .{};
+        var in: Io.Reader = .fixed(bytes);
+        const received = receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic });
+        if (good) {
+            try expect.equal(@as(u32, 1), (try received).appended);
+        } else {
+            try expect.failure(error.MalformedBlob, received);
+            try expect.equal(fsck.Problem.gitmodules_url, diagnostic.problem.?);
+            try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+        }
+    }
+}
+
+test "a pack received where its index was left without it is put in place, and one that is whole is kept" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const patch = try appendDelta(gpa, 4, "more\n");
+    defer gpa.free(patch);
+    const bytes = try buildPack(gpa, .sha1, &.{
+        .{ .whole = .{ .t = .blob, .bytes = "base" } },
+        .{ .ofs_delta = .{ .back = 1, .patch = patch } },
+    });
+    defer gpa.free(bytes);
+    const oid = hash.Hasher.object(.sha1, "blob", "basemore\n");
+    var name: ?Oid = null;
+    // Received, received over its orphan index, and received again whole.
+    try tmp.dir.createDirPath(io, "objects/pack");
+    var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    for ([_]bool{ false, true, false }) |orphan| {
+        if (orphan) {
+            var buf: PackFileName = undefined;
+            var hex: [hash.max_hex_len]u8 = undefined;
+            try fs.deleteFile(io, pack_dir, packFileName(&buf, name.?.hex(&hex), "pack"));
+        }
+        var repo = try emptyDatabase(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        if (orphan) try testing.expect(!try repo.exists(io, oid));
+        var in: Io.Reader = .fixed(bytes);
+        const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .reverse_index = false });
+        name = result.name;
+        const read = try repo.read(io, oid);
+        defer gpa.free(read.bytes);
+        try testing.expectEqualStrings("basemore\n", read.bytes);
+        // The pack and its index, and nothing temporary.
+        try expect.equal(@as(usize, 2), try countEntries(io, pack_dir));
+    }
+}
+
+test "a thin pack's delta on an object it carries as a delta is on that one, in either order and whichever name sorts first" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]std.math.Order{ .lt, .gt }) |order| {
+        // The database's object and the first delta's, named in that order.
+        const old, const middle = for (0..256) |i| {
+            const old = try arena.print("base {d}\n", .{i});
+            const middle = try std.mem.concat(arena, u8, &.{ old, "more\n" });
+            if (hash.Hasher.object(.sha1, "blob", middle).order(hash.Hasher.object(.sha1, "blob", old)) == order) break .{ old, middle };
+        } else return error.TestUnexpectedResult;
+        const new = try std.mem.concat(arena, u8, &.{ middle, "yet more\n" });
+        const first: TestEntry = .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", old), .patch = try appendDelta(arena, old.len, "more\n") } };
+        const second: TestEntry = .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", middle), .patch = try appendDelta(arena, middle.len, "yet more\n") } };
+        for ([_][2]TestEntry{ .{ first, second }, .{ second, first } }) |entries| {
+            for ([_]u32{ 2, 1 }) |most| {
+                var tmp = testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                var repo = try emptyDatabase(gpa, io, tmp.dir);
+                defer repo.deinit(io);
+                _ = try repo.write(io, .blob, old);
+                _ = try repo.write(io, .blob, middle);
+                var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+                defer pack_dir.close(io);
+                var in: Io.Reader = .fixed(try buildPack(arena, .sha1, &entries));
+                const received = receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .max_delta_depth = most });
+                // The second object is two deltas from a whole one.
+                if (most == 1) {
+                    try expect.failure(error.DeltaChainTooDeep, received);
+                    try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+                    continue;
+                }
+                const result = try received;
+                try expect.equal(@as(u32, 1), result.appended);
+                try expect.equal(@as(u32, 3), result.objects);
+                var p = try pack.Pack.open(gpa, io, pack_dir, .{ .base = try onlyPack(arena, io, pack_dir), .kind = .sha1 }, .{});
+                defer p.deinit(io);
+                try expect.equal(@as(u32, 3), (try p.verify(io, .{})).objects);
+                const read = try repo.read(io, hash.Hasher.object(.sha1, "blob", new));
+                defer gpa.free(read.bytes);
+                try testing.expectEqualStrings(new, read.bytes);
+            }
+        }
+    }
+}
+
 test "a damaged stream is a named error and leaves nothing behind" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2346,6 +3021,8 @@ const Peak = struct {
     child: Allocator,
     held: usize = 0,
     most: usize = 0,
+    /// All it ever gave out.
+    total: usize = 0,
 
     fn allocator(p: *Peak) Allocator {
         return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -2353,6 +3030,7 @@ const Peak = struct {
 
     fn note(p: *Peak, grown: usize, shrunk: usize) void {
         p.held = p.held + grown - shrunk;
+        p.total += grown -| shrunk;
         p.most = @max(p.most, p.held);
     }
 
@@ -2390,6 +3068,44 @@ test "a chain of large bases resolves within the base budget, rebuilding the one
     const short = try receiveChain(10, 0);
     const long = try receiveChain(40, 1);
     try testing.expect(long < short + 2 * 64 * 1024);
+}
+
+test "a pack whose objects are all held is compared with them a delta at a time, whatever the depth of its chains" {
+    // Four times the chain: about four times the bytes, where rebuilding
+    // each object from its chain's start would be sixteen times.
+    const short = try receiveHeldChain(10);
+    const long = try receiveHeldChain(40);
+    try testing.expect(long < 5 * short);
+}
+
+/// Receive a 64 KiB base and a chain of `chain` deltas each a byte longer
+/// into a database that holds them all, and say how many bytes the receive
+/// allocated in all.
+fn receiveHeldChain(chain: usize) !usize {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try emptyDatabase(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try arena.alloc(u8, 64 * 1024);
+    for (base, 0..) |*b, i| b.* = @truncate(i *% 7);
+    const entries = try arena.alloc(TestEntry, chain + 1);
+    entries[0] = .{ .whole = .{ .t = .blob, .bytes = base } };
+    for (entries[1..], 0..) |*entry, i| entry.* = .{ .ofs_delta = .{ .back = 1, .patch = try appendDelta(arena, base.len + i, "x") } };
+    const bytes = try buildPack(arena, .sha1, entries);
+    var first: Io.Reader = .fixed(bytes);
+    _ = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &first }, .{ .threads = 1 });
+    var again: Io.Reader = .fixed(bytes);
+    var peak: Peak = .{ .child = gpa };
+    const result = try receive(peak.allocator(), io, &repo, .{ .pack_dir = .of(pack_dir), .in = &again }, .{ .threads = 1 });
+    try expect.equal(@as(u32, @intCast(chain + 1)), result.objects);
+    return peak.total;
 }
 
 /// Receive a 64 KiB base and a chain of `chain` deltas each a byte longer,
@@ -2448,6 +3164,84 @@ fn receiveChain(chain: usize, seed: u8) !usize {
     return peak.most;
 }
 
+/// A loose object of the database in `dir` under the name `oid`, holding
+/// `content`, header and all, whatever it is the name of.
+fn writeLooseAs(gpa: Allocator, io: Io, dir: Io.Dir, oid: Oid, content: []const u8) !void {
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const text = oid.hex(&hex);
+    const loose_path = try gpa.print("objects/{s}/{s}", .{ text[0..2], text[2..] });
+    defer gpa.free(loose_path);
+    try dir.createDirPath(io, loose_path[0.."objects/xx".len]);
+    var compressed: Io.Writer.Allocating = try .initCapacity(gpa, 256);
+    defer compressed.deinit();
+    var compressor = try pack.Deflater.init(gpa);
+    defer compressor.deinit(gpa);
+    try compressor.deflate(&compressed.writer, content, .fast);
+    try dir.writeFile(io, .{ .sub_path = loose_path, .data = compressed.written() });
+}
+
+test "which of a pack's objects the database holds is asked of one listing of its directories, an alternate's among them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
+    defer faults.deinit();
+    const counted = faults.io();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls: [2]u64 = undefined;
+    for ([_]usize{ 100, 1000 }, &calls) |count, *n| {
+        const entries = try arena.alloc(TestEntry, count);
+        for (entries, 0..) |*entry, i| entry.* = .{ .whole = .{ .t = .blob, .bytes = try arena.print("blob {d}\n", .{i}) } };
+        const bytes = try buildPack(arena, .sha1, entries);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "theirs/objects/pack");
+        try tmp.dir.createDirPath(io, "ours");
+        var ours_dir = try tmp.dir.openDir(io, "ours", .{ .iterate = true });
+        defer ours_dir.close(io);
+        var repo = try emptyDatabase(gpa, io, ours_dir);
+        defer repo.deinit(io);
+        const their_objects = try tmp.dir.realPathFileAlloc(io, "theirs/objects", gpa);
+        defer gpa.free(their_objects);
+        try repo.addAlternate(io, their_objects);
+        var pack_dir = try ours_dir.openDir(io, "objects/pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+
+        var in: Io.Reader = .fixed(bytes);
+        faults.reset();
+        const result = try receive(gpa, counted, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = 1 });
+        try expect.equal(@as(u32, @intCast(count)), result.objects);
+        n.* = faults.count(.dirAccess) + faults.count(.dirOpenDir) + faults.count(.dirRead);
+    }
+    try expect.equal(calls[0], calls[1]);
+
+    // One the alternate alone holds, loose, with other bytes.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "theirs/objects/pack");
+    try tmp.dir.createDirPath(io, "ours");
+    var theirs_dir = try tmp.dir.openDir(io, "theirs", .{ .iterate = true });
+    defer theirs_dir.close(io);
+    const oid = hash.Hasher.object(.sha1, "blob", "base");
+    try writeLooseAs(gpa, io, theirs_dir, oid, "blob 4\x00evil");
+    var ours_dir = try tmp.dir.openDir(io, "ours", .{ .iterate = true });
+    defer ours_dir.close(io);
+    var repo = try emptyDatabase(gpa, io, ours_dir);
+    defer repo.deinit(io);
+    const their_objects = try tmp.dir.realPathFileAlloc(io, "theirs/objects", gpa);
+    defer gpa.free(their_objects);
+    try repo.addAlternate(io, their_objects);
+    var pack_dir = try ours_dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    const bytes = try buildPack(gpa, .sha1, &.{.{ .whole = .{ .t = .blob, .bytes = "base" } }});
+    defer gpa.free(bytes);
+    var diagnostic: Diagnostic = .{};
+    var in: Io.Reader = .fixed(bytes);
+    try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+    try testing.expect(diagnostic.oid.?.eql(oid));
+}
+
 test "an object the database holds under the same name with other bytes is refused, as git's index-pack refuses it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2462,19 +3256,7 @@ test "an object the database holds under the same name with other bytes is refus
     // what a collision would look like from here, made the way git's own
     // test makes it.
     const oid = hash.Hasher.object(.sha1, "blob", "base");
-    var hex: [hash.max_hex_len]u8 = undefined;
-    const text = oid.hex(&hex);
-    const loose_path = try gpa.print("objects/{s}/{s}", .{ text[0..2], text[2..] });
-    defer gpa.free(loose_path);
-    try tmp.dir.createDirPath(io, loose_path[0.."objects/xx".len]);
-    {
-        var compressed: Io.Writer.Allocating = try .initCapacity(gpa, 256);
-        defer compressed.deinit();
-        var compressor = try pack.Deflater.init(gpa);
-        defer compressor.deinit(gpa);
-        try compressor.deflate(&compressed.writer, "blob 4\x00evil", .fast);
-        try tmp.dir.writeFile(io, .{ .sub_path = loose_path, .data = compressed.written() });
-    }
+    try writeLooseAs(gpa, io, tmp.dir, oid, "blob 4\x00evil");
 
     const patch = try appendDelta(gpa, 4, "more\n");
     defer gpa.free(patch);
@@ -2800,7 +3582,7 @@ test "the names a pack holds are collected as it is indexed, and one that is now
     var hex: [hash.max_hex_len]u8 = undefined;
     var idx_buf: [96]u8 = undefined;
     const idx_name = try std.mem.print(&idx_buf, "pack-{s}.idx", .{result.name.?.hex(&hex)});
-    var index = try pack.Index.open(gpa, io, pack_dir, idx_name, .{ .kind = repo.objectFormat(), .max_bytes = 1 << 30 });
+    var index = try pack.Index.open(gpa, io, pack_dir, idx_name, .{ .kind = repo.objectFormat() });
     defer index.deinit();
     try testing.expect(!links.unreadable);
     // The commit's parent is not there either; what the tree names is
@@ -2861,11 +3643,11 @@ test "a thin pack canceled as a task while its bases are read from the database 
                 const before = cancel.points(&refused);
                 var counter = cancel.counted(io);
                 const objects, const appended = try into(counter.io(), c, threads, true);
-                // Then a point for each base looked for on each pass over
-                // them, the last finding none left to read, and one for each
-                // object kept checked against the database.
-                try testing.expect(appended > 0);
-                try testing.expect(cancel.points(&counter) - before >= 2 * appended + objects);
+                // Then a point for each base looked for, and one for each
+                // delta on it resolved and one for it checked against the
+                // database.
+                try testing.expect(appended > 0 and objects > appended);
+                try testing.expect(cancel.points(&counter) - before >= 3 * appended);
                 try expect.equal(packs, try c.packFiles(io));
                 // Canceled among the bases: `error.Canceled`, and nothing
                 // left of the pack.
@@ -2977,9 +3759,10 @@ test "a pack received as a task and canceled, reading its stream or resolving it
                 try target.dir.deleteTree(io, "objects/pack");
                 try target.dir.createDirPath(io, "objects/pack");
                 // Canceled while it reads the stream, with the stream half
-                // read, then while it resolves, with it all read:
+                // read, then while it resolves, with it all read: every
+                // delta has two points there, so the last ones are.
                 // `error.Canceled`, and the temporary pack gone.
-                for ([_]u64{ objects / 2, objects + (points - objects) / 2 }, [_]bool{ false, true }) |at, whole| {
+                for ([_]u64{ objects / 2, points - deltas }, [_]bool{ false, true }) |at, whole| {
                     try cancel.expectCanceled(io, at, if (threads == 1) 0 else points, into, .{ gpa, target.dir, c.pack_bytes, threads, &read });
                     try expect.equal(whole, read == c.pack_bytes.len);
                     var emptied = try target.dir.openDir(io, "objects/pack", .{ .iterate = true });

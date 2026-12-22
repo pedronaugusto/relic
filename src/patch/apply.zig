@@ -1,8 +1,10 @@
 //! `git apply`: a patch carried into the working tree, the index, or both.
 //!
-//! Every file the patch touches is checked and patched in memory first;
-//! nothing is written until every one of them applies, so a patch that does
-//! not apply leaves everything as it was, which is git's own rule. With
+//! Every file the patch touches is checked and patched in memory first, and
+//! has room where it goes; nothing is written until every one of them
+//! applies, so a patch that does not apply leaves everything as it was,
+//! which is git's own rule. A file changed under its own name is replaced in
+//! one step, never taken away first. With
 //! `reject` the files that apply are written and each rejected hunk goes
 //! into `<file>.rej`; with `three_way` a file whose hunks do not apply is
 //! merged from the blobs its `index` line names, its conflicts left in the
@@ -10,11 +12,12 @@
 //!
 //! A hunk is placed as git places one: at its own line first, then a line
 //! further away on alternate sides until it fits, its context trimmed only
-//! as far as `min_context` allows; a hunk at the start or the end of a file
-//! must stay there unless its context is gone. Whitespace is checked and,
-//! under `.fix`, corrected with git's rules, `core.whitespace` and the
-//! `whitespace` attribute; `ignore_space_change` matches context lines
-//! regardless of their whitespace, and corrects the context to the file's.
+//! where `min_context` is given and as far as it allows; a hunk at the
+//! start or the end of a file must stay there unless its context is gone.
+//! Whitespace is checked and, under `.fix`, corrected with git's rules,
+//! `core.whitespace` and the `whitespace` attribute; `ignore_space_change`
+//! matches context lines regardless of their whitespace, and corrects the
+//! context to the file's.
 //! This is git's `apply.c` from `apply_one_fragment` down, decision for
 //! decision. One check differs: with the index as a target, a file whose
 //! stat no longer matches its entry is compared by content, and taken as
@@ -40,10 +43,12 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const attributes = @import("../patterns.zig").attributes;
 const convert = @import("../checkout/convert.zig");
+const filter = @import("../checkout/filter.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const diff = @import("../diff/diff.zig");
 const fs = @import("../fs/fs.zig");
@@ -89,7 +94,7 @@ pub const Error = error{
 } || patchparse.Error || worktree.Error || index_mod.ReadError || index_mod.WriteError || odb_mod.Error ||
     convert.Error || attributes.Error || rerere.Error || repo_mod.Error || aegis.own.ReadFileError ||
     Io.Dir.ReadLinkError || fs.StatError || Io.Dir.DeleteFileError || Io.Dir.CreateDirPathError ||
-    Io.Dir.WriteFileError;
+    Io.Dir.WriteFileError || Io.Dir.RenamePreserveError || fs.RemoveEmptyTreeError || Io.Dir.CreateDirError;
 
 /// What `apply` does with whitespace errors in the lines a patch adds:
 /// git's `--whitespace`.
@@ -142,7 +147,8 @@ pub const Options = struct {
     check: bool = false,
     /// `-R`.
     reverse: bool = false,
-    /// `--reject`: write what applies, and the rest into `.rej` files.
+    /// `--reject`: write what applies, and the rest into `.rej` files. The
+    /// index takes nothing unless everything applies, as in git.
     reject: bool = false,
     /// `--3way`: fall back to a three-way merge from the blobs the patch
     /// names. Implies the index.
@@ -155,8 +161,9 @@ pub const Options = struct {
     whitespace: ?Whitespace = null,
     /// `--ignore-space-change`; `null` reads `apply.ignoreWhitespace`.
     ignore_space_change: ?bool = null,
-    /// `-C<n>`: at least this many lines of context must match; `null`
-    /// trims as far as needed.
+    /// `-C<n>`: at least this many lines of context must match, the rest
+    /// trimmed when a hunk finds no place; `null` trims none, so every line
+    /// of context must match, as git has it without `-C`.
     min_context: ?usize = null,
     /// `-p<n>`; `null` is one, guessed for traditional patches.
     strip: ?usize = null,
@@ -174,25 +181,25 @@ pub const Options = struct {
     no_add: bool = false,
     /// `--allow-empty`: an input with no patch is not an error.
     allow_empty: bool = false,
-    /// `--unsafe-paths`: a path outside the working tree is written. Only
-    /// honoured for `.worktree`, as in git.
-    unsafe_paths: bool = false,
     /// `-N`: a file the patch creates is added to the index as intent to
-    /// add. Only for `.worktree`, as in git.
+    /// add. Only for `.worktree`, as in git: with the index as a target, or
+    /// `three_way`, it says nothing.
     intent_to_add: bool = false,
     /// `--include` and `--exclude`.
     limits: []const Limit = &.{},
-    /// The rules files are read and written by: attributes for the
-    /// `whitespace` rule and line endings, filters. `null` asks the
-    /// repository with no attributes loaded.
-    rules: ?worktree.Rules = null,
-    /// The programs a filter runs through.
+    /// The filter drivers and relic's own LFS files are compared, read and
+    /// written through, as `Repository.loadFilters` gives them. `null`
+    /// passes every driver over and refuses a required one, before anything
+    /// is written.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the filters' programs.
     programs: ?program.Programs = null,
     /// Where a refusal is described.
     diagnostic: ?*Diagnostic = null,
     /// An index of the caller's to apply to in place of the repository's:
-    /// read and changed here, and written by the caller. `git am` applies
-    /// to such an index when it builds a three-way merge's sides.
+    /// read and changed here, unless `reject` left something out, and
+    /// written by the caller. `git am` applies to such an index when it
+    /// builds a three-way merge's sides.
     index: ?*index_mod.Index = null,
 };
 
@@ -243,6 +250,10 @@ pub const Reason = enum {
     binary_missing_data,
     /// "corrupt patch for submodule".
     corrupt_submodule_patch,
+    /// A write failed, and the old file of a rename or a deletion could not
+    /// go back to its place, as another process had put something there or
+    /// the file system refused: `Failure.path` is where it stands.
+    old_file_kept_here,
 };
 
 /// One file that did not apply.
@@ -343,7 +354,8 @@ pub const Outcome = struct {
     whitespace_errors: usize,
     /// Lines whose whitespace errors were corrected under `.fix`.
     whitespace_fixed: usize,
-    /// Whether anything was written: false under `check`.
+    /// Whether anything was written: false under `check`, and for the
+    /// index alone when `reject` left something out.
     written: bool,
 
     /// Whether everything applied with no rejected hunk and no conflict:
@@ -488,6 +500,10 @@ const State = struct {
     owned_index: ?Index = null,
     locked_index: ?Repository.LockedIndex = null,
     fn_table: std.StringHashMapUnmanaged(PathState) = .empty,
+    /// The old files moved out of the way of the writes, in order.
+    aside: std.ArrayList(Aside) = .empty,
+    /// The files written where none stood, in order.
+    created: std.ArrayList(Created) = .empty,
     removed_symlinks: std.StringHashMapUnmanaged(void) = .empty,
     kept_symlinks: std.StringHashMapUnmanaged(void) = .empty,
     notes: std.ArrayList(Note) = .empty,
@@ -548,29 +564,32 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     const wt: ?Io.Dir = repo.workDirectory();
     if (!cached and wt == null) return error.BareRepository;
 
-    // the repository's attributes unless the caller brings rules of its
-    // own, since git reads them for the whitespace rule and line endings
+    // git reads the attributes for the whitespace rule, line endings and
+    // filters.
     var own_attrs: ?attributes.Attrs = null;
     defer if (own_attrs) |*x| x.deinit();
-    var rules = options.rules orelse blk: {
-        var r = try repo.worktreeRules();
-        if (wt != null) {
-            own_attrs = try repo.loadAttrs(io);
-            r.attrs = &own_attrs.?;
-        }
-        break :blk r;
-    };
+    var rules = try repo.worktreeRules();
+    rules.required_filters = try repo.requiredFilters(a);
+    rules.filters = options.filters;
+    if (wt != null) {
+        own_attrs = try repo.loadAttrs(io);
+        rules.attrs = &own_attrs.?;
+    }
     const configured_ws = if (config.get("core.whitespace")) |v|
         whitespace.parse(v) catch return error.ConflictingWhitespaceRules
     else
         whitespace.default_rule;
+
+    // git's `check_apply_state`: the index takes every file whole.
+    var effective = options;
+    effective.intent_to_add = options.intent_to_add and !check_index;
 
     var st: State = .{
         .gpa = gpa,
         .io = io,
         .a = a,
         .repo = repo,
-        .options = options,
+        .options = effective,
         .rules = rules,
         .conv = .open(gpa, io, .{
             .wt = .of(wt orelse repo.gitDirectory()),
@@ -592,7 +611,6 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     defer if (st.owned_index) |*ix| ix.deinit();
     defer if (st.locked_index) |*locked| locked.deinit(io);
     defer if (rules.attrs) |attrs| attrs.leave();
-    _ = &rules;
 
     var parsed = try parsePatches(gpa, a, repo.objectFormat(), text, options);
     defer parsed.deinit();
@@ -607,7 +625,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     for (list.items) |entry| try checkPatchWhitespace(&st, entry);
     if (st.whitespace_error != 0 and st.ws_action == .die) st.apply = false;
 
-    st.update_index = (st.check_index or options.intent_to_add) and st.apply;
+    st.update_index = (st.check_index or st.options.intent_to_add) and st.apply;
     if (st.check_index or st.update_index) try useIndex(&st);
     const any_failed = try checkAll(&st, list.items);
 
@@ -616,29 +634,38 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
         return error.WhitespaceErrors;
     }
     if (any_failed and !options.reject) return error.PatchDoesNotApply;
-
-    var conflicted: std.ArrayList([]const u8) = .empty;
-    if (st.apply) {
-        try writeOutResults(&st, list.items, &conflicted);
-        order.bytes([]const u8, conflicted.items);
-        if (st.locked_index) |*locked| try locked.commit(io);
-        if (conflicted.items.len != 0 and !st.cached and st.index != null) {
-            _ = try rerere.afterStop(gpa, io, repo, .{ .arena = a, .autoupdate = null });
-        }
-    }
+    // What is left out leaves the index as it was, as git drops its lock of
+    // it: the files hold what applied, and nothing of it is staged.
+    if (any_failed or anyRejected(list.items)) st.update_index = false;
+    const conflicted = try writeAll(&st, list.items);
 
     const files = try resultFiles(a, list.items);
-    try ownNames(&st, conflicted.items);
+    try ownNames(&st, conflicted);
     return .{
         .gpa = gpa,
         .arena = arena_instance.state,
         .files = files,
-        .conflicted = conflicted.items,
+        .conflicted = conflicted,
         .notes = st.notes.items,
         .whitespace_errors = st.whitespace_error,
         .whitespace_fixed = st.applied_after_fixing_ws,
-        .written = st.apply,
+        .written = st.apply and (!st.cached or st.update_index),
     };
+}
+
+/// Write what applies, the index with it where it takes it. The paths left
+/// with conflicts, sorted.
+fn writeAll(st: *State, list: []const *Entry) Error![][]const u8 {
+    if (!st.apply) return &.{};
+    try verifyConversions(st, list);
+    var conflicted: std.ArrayList([]const u8) = .empty;
+    try writeOutResults(st, list, &conflicted);
+    order.bytes([]const u8, conflicted.items);
+    if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
+    if (conflicted.items.len != 0 and !st.cached and st.index != null) {
+        _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .filters = st.rules.filters, .programs = st.options.programs });
+    }
+    return conflicted.items;
 }
 
 /// Parse `text` as `options` says, the line of a malformed patch left in
@@ -700,19 +727,20 @@ fn parsePatches(gpa: Allocator, a: Allocator, object_format: hash.Kind, text: []
 }
 
 /// The index a check or an update reads: the caller's, or the
-/// repository's, opened here.
+/// repository's, opened here. A patch names files, so a sparse directory's
+/// have their entries, as git's apply expands the index to find them.
 fn useIndex(st: *State) Error!void {
     if (st.options.index) |ix| {
         st.index = ix;
-        return;
-    }
-    if (st.update_index) {
+    } else if (st.update_index) {
         st.locked_index = try st.repo.lockIndex(st.io);
         st.index = &st.locked_index.?.index;
-        return;
+    } else {
+        st.owned_index = try st.repo.openIndex(st.io);
+        st.index = &st.owned_index.?;
     }
-    st.owned_index = try st.repo.openIndex(st.io);
-    st.index = &st.owned_index.?;
+    const index = st.index.?;
+    try sparse_index.expand(index.gpa, st.io, index, st.repo.objectDatabase(), null);
 }
 
 /// Check every patch against what it applies to. Whether any failed;
@@ -726,8 +754,104 @@ fn checkAll(st: *State, list: []const *Entry) Error!bool {
     for (list) |entry| {
         if (!try checkPatch(st, entry)) any_failed = true;
     }
+    if (any_failed and !st.options.reject) return true;
+    if (!st.cached and try refuseWithoutRoom(st, list)) any_failed = true;
     return any_failed;
 }
+
+/// Refuse each file that applies and has no room in the working tree, before
+/// anything is written. Whether any was. A refused rename leaves its old
+/// file where it is, so the rest are asked again.
+fn refuseWithoutRoom(st: *State, list: []const *Entry) Error!bool {
+    var refused = false;
+    var again = true;
+    while (again) {
+        again = false;
+        const room: Room = try .of(st.a, list);
+        for (list) |entry| {
+            if (entry.rejected) continue;
+            const reason = try room.refusal(st, entry) orelse continue;
+            entry.rejected = true;
+            _ = try st.fail(entry, reason);
+            again = true;
+            refused = true;
+        }
+    }
+    return refused;
+}
+
+/// What the files that apply do to the working tree's paths: the old files
+/// out of the way before anything is written, and the directories the writes
+/// need.
+const Room = struct {
+    leaving: std.StringHashMapUnmanaged(void) = .empty,
+    directories: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn of(a: Allocator, list: []const *Entry) Allocator.Error!Room {
+        var room: Room = .{};
+        for (list) |entry| {
+            if (entry.rejected) continue;
+            if (takesOldAway(&entry.p)) try room.leaving.put(a, entry.p.old_name.?, {});
+            if (entry.p.is_delete == .yes) continue;
+            const name = entry.p.new_name.?;
+            var at: usize = 0;
+            while (std.mem.findScalarPos(u8, name, at, '/')) |slash| : (at = slash + 1) {
+                try room.directories.put(a, name[0..slash], {});
+            }
+        }
+        return room;
+    }
+
+    /// Why the file `entry` writes has no room, or `null`: something the
+    /// patch does not take away stands where the file goes, or where a
+    /// directory above it goes.
+    fn refusal(room: *const Room, st: *State, entry: *const Entry) Error!?Reason {
+        const p = &entry.p;
+        if (p.is_delete == .yes) return null;
+        const wt = st.workTree().?;
+        const name = p.new_name.?;
+        const is_link = patchparse.isGitlink(p.new_mode);
+        if (!is_link and room.directories.contains(name)) return .already_in_worktree;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, name, at, '/')) |slash| : (at = slash + 1) {
+            const above = name[0..slash];
+            if (room.leaving.contains(above)) return null;
+            const found = try fs.statAt(st.io, wt, above) orelse return null;
+            switch (found.kind) {
+                .directory => {},
+                .sym_link => return .beyond_symlink,
+                else => return .already_in_worktree,
+            }
+        }
+        const found = try fs.statAt(st.io, wt, name) orelse return null;
+        if (found.kind == .directory) {
+            if (is_link or try room.emptied(st, name, true)) return null;
+            return .already_in_worktree;
+        }
+        // What a change replaces was checked as its preimage, and what a
+        // three-way merge does as its side of the merge.
+        const creates = p.is_new == .yes or p.is_rename or p.is_copy;
+        if (!creates or entry.direct_to_threeway or room.leaving.contains(name)) return null;
+        return .already_in_worktree;
+    }
+
+    /// Whether the directory at `path` is empty once the old files are
+    /// taken away, each with the directories it leaves empty. One below the
+    /// `top` with no file in it stays, and so does what holds it.
+    fn emptied(room: *const Room, st: *State, path: []const u8, top: bool) Error!bool {
+        var dir = try st.workTree().?.openDir(st.io, path, .{ .iterate = true });
+        defer dir.close(st.io);
+        var any = false;
+        var names: fs.Names = .init(dir, st.rules.precompose_unicode);
+        while (try names.next(st.io)) |item| {
+            any = true;
+            const under = try st.a.print("{s}/{s}", .{ path, item.name });
+            const goes = if (item.kind == .directory) try room.emptied(st, under, false) else room.leaving.contains(under);
+            if (!goes) return false;
+        }
+        return any or top;
+    }
+};
 
 /// How whitespace errors are met, and after how many reports the rest go
 /// unsaid: `apply.whitespace` or the caller's, else a warning when writing.
@@ -1129,14 +1253,27 @@ fn updateImage(st: *State, img: *Image, applied_pos: usize, preimage: *const Ima
     }
 }
 
-/// Blank lines a hunk adds at the end of the file: how many, and the
-/// hunk's line of the first.
-const Blanks = struct { count: usize, first_line: usize };
+/// What reading a hunk into its images found.
+const HunkRead = struct {
+    /// Blank lines the hunk adds at the end of the file, and the hunk's
+    /// line of the first.
+    blanks: usize,
+    first_blank_line: usize,
+    /// The context lines both images begin with and end with, which are the
+    /// lines there are to trim. A hunk's own count, `Fragment.leading` and
+    /// `trailing`, takes in a line no image holds: an empty one a `\ No
+    /// newline` marker follows.
+    leading: usize,
+    trailing: usize,
+};
 
 /// Read a hunk into the lines it expects, `pre`, and the lines it leaves,
 /// `post`.
-fn hunkImages(st: *State, frag: patchparse.Fragment, inaccurate_eof: bool, ws_rule: whitespace.Rule, pre: *Image, post: *Image) Error!Blanks {
+fn hunkImages(st: *State, frag: patchparse.Fragment, inaccurate_eof: bool, ws_rule: whitespace.Rule, pre: *Image, post: *Image) Error!HunkRead {
     const gpa = st.gpa;
+    var leading: usize = 0;
+    var trailing: usize = 0;
+    var changes = false;
     var new_blank_lines_at_end: usize = 0;
     var found_new_blank_lines_at_end: usize = 0;
     var lines: hunks.HunkLines = .init(frag.text[linelen(frag.text)..], .git);
@@ -1152,6 +1289,12 @@ fn hunkImages(st: *State, frag: patchparse.Fragment, inaccurate_eof: bool, ws_ru
         const data = line.text;
         var added_blank_line = false;
         var is_blank_context = false;
+        if (kind != .context) {
+            changes = true;
+            trailing = 0;
+        } else if (!lines.bare or !line.no_newline) {
+            if (changes) trailing += 1 else leading += 1;
+        }
         switch (kind) {
             .context => {
                 if (lines.bare) {
@@ -1208,7 +1351,7 @@ fn hunkImages(st: *State, frag: patchparse.Fragment, inaccurate_eof: bool, ws_ru
     // `updateImage` splices by these lengths.
     aegis.assert.invariant(pre.tableLen() == pre.buf.items.len, "the preimage's lines are its whole buffer");
     aegis.assert.invariant(post.tableLen() == post.buf.items.len, "the postimage's lines are its whole buffer");
-    return .{ .count = new_blank_lines_at_end, .first_line = found_new_blank_lines_at_end };
+    return .{ .blanks = new_blank_lines_at_end, .first_blank_line = found_new_blank_lines_at_end, .leading = leading, .trailing = trailing };
 }
 
 /// Place one hunk in `img`. Returns whether it applied.
@@ -1218,14 +1361,14 @@ fn applyOneFragment(st: *State, img: *Image, frag: patchparse.Fragment, inaccura
     defer preimage.deinit(gpa);
     var postimage: Image = .{};
     defer postimage.deinit(gpa);
-    const blanks = try hunkImages(st, frag, inaccurate_eof, ws_rule, &preimage, &postimage);
-    var new_blank_lines_at_end = blanks.count;
-    const found_new_blank_lines_at_end = blanks.first_line;
+    const read = try hunkImages(st, frag, inaccurate_eof, ws_rule, &preimage, &postimage);
+    var new_blank_lines_at_end = read.blanks;
+    const found_new_blank_lines_at_end = read.first_blank_line;
 
-    var leading = frag.leading;
-    var trailing = frag.trailing;
+    var leading = read.leading;
+    var trailing = read.trailing;
     var match_beginning = frag.old_pos == 0 or (frag.old_pos == 1 and !st.options.unidiff_zero);
-    var match_end = !st.options.unidiff_zero and trailing == 0;
+    var match_end = !st.options.unidiff_zero and frag.trailing == 0;
     // git keeps the position in an `int`: a header past one is cut to its
     // low 32 bits there, and here, rather than overflowing.
     var pos: isize = if (frag.new_pos != 0) @as(i32, @bitCast(@as(u32, @truncate(frag.new_pos - 1)))) else 0;
@@ -1269,7 +1412,7 @@ fn applyOneFragment(st: *State, img: *Image, frag: patchparse.Fragment, inaccura
         if (st.options.reverse) offset = -offset;
         try st.note(.{ .offset = .{ .path = path, .hunk = nth, .at = at + 1, .offset = offset } });
     }
-    if (leading != frag.leading or trailing != frag.trailing) {
+    if (leading != read.leading or trailing != read.trailing) {
         try st.note(.{ .context_reduced = .{ .path = path, .leading = leading, .trailing = trailing, .at = at + 1 } });
     }
     try updateImage(st, img, at, &preimage, &postimage);
@@ -1333,6 +1476,16 @@ fn applyFragments(st: *State, img: *Image, entry: *Entry) Error!?Reason {
     return null;
 }
 
+fn anyRejected(list: []const *Entry) bool {
+    for (list) |entry| if (anyHunkRejected(entry)) return true;
+    return false;
+}
+
+fn anyHunkRejected(entry: *const Entry) bool {
+    for (entry.frag_rejected) |rejected| if (rejected) return true;
+    return false;
+}
+
 //=========================================================================
 // Reading what a patch applies to
 //=========================================================================
@@ -1362,8 +1515,9 @@ fn readBlobFor(st: *State, oid: Oid, mode: Mode, out: *std.ArrayList(u8)) Error!
 }
 
 /// Read the working tree's copy of `path` as the repository would store
-/// it: a symlink's target, or a file through the clean filters and line
-/// endings, which `crlf_in_old` keeps.
+/// it: a symlink's target, or a file through the clean filters, its
+/// encoding, `ident` and line endings, the last of which `crlf_in_old`
+/// keeps as they are, as git's `read_old_data` does.
 fn readOldData(st: *State, raw_path: []const u8, found: fs.Entry, crlf_in_old: bool, out: *std.ArrayList(u8)) Error!void {
     const wt = st.workTree().?;
     // A patch's name reaches the working tree only as a checked path.
@@ -1376,7 +1530,7 @@ fn readOldData(st: *State, raw_path: []const u8, found: fs.Entry, crlf_in_old: b
         .file => {
             const bytes = try input.file(st.io, wt, path, st.gpa, .worktree_file);
             defer st.gpa.free(bytes);
-            if (crlf_in_old or st.rules.attrs == null) {
+            if (st.rules.attrs == null) {
                 try out.appendSlice(st.gpa, bytes);
                 return;
             }
@@ -1385,7 +1539,7 @@ fn readOldData(st: *State, raw_path: []const u8, found: fs.Entry, crlf_in_old: b
             const attrs = st.rules.attrs.?;
             try attrs.enter(st.io, wt, path);
             const applied = try attrs.lookup(scratch.allocator(), path, .file);
-            const converted = try st.conv.toGit(scratch.allocator(), .{ .path = path, .bytes = bytes, .applied = applied }, .{ .storing = .hash_only });
+            const converted = try st.conv.toGit(scratch.allocator(), .{ .path = path, .bytes = bytes, .applied = applied }, .{ .storing = .hash_only, .keep_crlf = crlf_in_old });
             try out.appendSlice(st.gpa, converted.bytes);
         },
         else => return error.UnsupportedEntry,
@@ -1436,6 +1590,9 @@ fn writeBlob(st: *State, bytes: []const u8) Error!Oid {
     return st.repo.objectDatabase().write(st.io, .blob, bytes);
 }
 
+/// git's `three_way_merge`: a side that left the file alone gives way to
+/// the other, and `ll_merge` makes the rest, by the `merge` and
+/// `conflict-marker-size` attributes of `path`. Whether it conflicts.
 fn threeWayMerge(st: *State, img: *Image, path: []const u8, base: Oid, ours: Oid, theirs: Oid) Error!bool {
     const db = st.repo.objectDatabase();
     if (base.eql(ours)) {
@@ -1446,6 +1603,14 @@ fn threeWayMerge(st: *State, img: *Image, path: []const u8, base: Oid, ours: Oid
         try resolveTo(st, img, ours);
         return false;
     }
+    var applied: ?attributes.Attributes = null;
+    if (st.rules.attrs) |attrs| if (st.workTree()) |wt| {
+        try attrs.enter(st.io, wt, path);
+        applied = try attrs.lookup(st.a, path, .file);
+    };
+    const drivers: blob_merge.Drivers = try .read(st.a, st.repo.configuration());
+    const driver = try drivers.of(applied);
+    const resolve: blob_merge.Resolve = if (driver.kind == .union_) .both else st.options.resolve;
     const b = try db.read(st.io, base);
     defer db.allocator().free(b.bytes);
     const o = try db.read(st.io, ours);
@@ -1453,23 +1618,25 @@ fn threeWayMerge(st: *State, img: *Image, path: []const u8, base: Oid, ours: Oid
     const t = try db.read(st.io, theirs);
     defer db.allocator().free(t.bytes);
     const style = try blob_merge.configuredStyle(st.repo.configuration());
-    _ = path;
+    if (driver.kind == .binary) return keepSide(st, img, resolve, o.bytes, t.bytes);
     var result = blob_merge.blobs(st.gpa, st.io, .{ .ancestor = b.bytes, .ours = o.bytes, .theirs = t.bytes }, .{
         .conflict_style = style,
-        .resolve = st.options.resolve,
+        .marker_size = driver.marker_size,
+        .resolve = resolve,
     }) catch |err| switch (err) {
-        error.BinaryBlob => {
-            // ll_merge's binary driver: ours, or the favoured side, with a
-            // conflict unless a side was favoured
-            const chosen = if (st.options.resolve == .theirs) t.bytes else o.bytes;
-            try img.prepare(st.gpa, chosen, false);
-            return st.options.resolve == .markers or st.options.resolve == .both;
-        },
+        error.BinaryBlob => return keepSide(st, img, resolve, o.bytes, t.bytes),
         else => |e| return e,
     };
     defer result.deinit();
     try img.prepare(st.gpa, result.bytes, false);
     return !result.isClean();
+}
+
+/// `ll_merge`'s binary driver: ours, or the favoured side, with a conflict
+/// unless a side was favoured.
+fn keepSide(st: *State, img: *Image, resolve: blob_merge.Resolve, ours: []const u8, theirs: []const u8) Allocator.Error!bool {
+    try img.prepare(st.gpa, if (resolve == .theirs) theirs else ours, false);
+    return resolve == .markers or resolve == .both;
 }
 
 fn resolveTo(st: *State, img: *Image, oid: Oid) Error!void {
@@ -1478,16 +1645,21 @@ fn resolveTo(st: *State, img: *Image, oid: Oid) Error!void {
     try img.prepare(st.gpa, found.bytes, false);
 }
 
+/// git's `load_current`: our side of a merge with a file the patch creates,
+/// the index's, where the working tree's is the same. For the index alone a
+/// file that is not there is not brought back, and a bare repository has
+/// none to ask.
 fn loadCurrent(st: *State, img: *Image, entry: *Entry) Error!bool {
     const name = entry.p.new_name.?;
     const ix = st.index.?;
     const ce = (ix.find(name) orelse return false).*;
-    const wt = st.workTree().?;
-    var found = try fs.statAt(st.io, wt, name);
-    if (found == null) {
-        found = try checkoutTarget(st, ce);
+    var found: ?fs.Entry = null;
+    if (st.workTree()) |wt| {
+        if (!st.cached and try hasSymlinkLeadingPath(st, name)) return false;
+        found = try fs.statAt(st.io, wt, name);
+        if (found == null and !st.cached) found = try checkoutTarget(st, ce);
+        if (try worktree.differsFromIndex(st.gpa, st.io, wt, .{ .index = ix, .entry = ce, .db = st.repo.objectDatabase(), .programs = st.conv.options.programs }, st.rules)) return false;
     }
-    if (try worktree.differsFromIndex(st.gpa, st.io, wt, .{ .index = ix, .entry = ce }, st.rules)) return false;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(st.gpa);
     switch (try loadPatchTarget(st, &buf, ce, found, entry, name, entry.p.new_mode)) {
@@ -1513,13 +1685,14 @@ fn tryThreeway(st: *State, img: *Image, entry: *Entry, found: ?fs.Entry, ce: ?in
         try tmp.prepare(st.gpa, "", true);
     } else {
         pre_oid = st.repo.objectDatabase().findPrefix(st.io, p.old_oid_prefix) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return false,
+            error.ObjectNotFound, error.AmbiguousPrefix => return false,
+            else => |e| return e,
         };
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(st.gpa);
         readBlobFor(st, pre_oid, p.old_mode, &buf) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
         try tmp.prepare(st.gpa, buf.items, true);
@@ -1569,7 +1742,12 @@ fn applyData(st: *State, entry: *Entry, found: ?fs.Entry, ce: ?index_mod.Entry) 
     }
     entry.result = try st.a.dupe(u8, img.buf.items);
     try addToFnTable(st, entry);
-    if (entry.p.is_delete == .yes and entry.result.?.len != 0) return .removal_leaves_contents;
+    if (entry.p.is_delete == .yes) {
+        if (entry.result.?.len != 0) return .removal_leaves_contents;
+        // A deletion goes in whole or not at all: a hunk with no place says
+        // the file is not the one it deletes, empty or not.
+        if (anyHunkRejected(entry)) return .does_not_apply;
+    }
     if (entry.p.is_delete != .yes and entry.result.?.len == 0 and entry.p.fragments.len != 0 and
         entry.p.lines_added == 0 and entry.p.is_new != .yes)
     {
@@ -1675,12 +1853,15 @@ fn checkPreimage(st: *State, entry: *Entry) Error!PreimageCheck {
             return .{ .reason = .not_in_index };
         };
         out.ce = e.*;
+        // What stands past a symbolic link is not the index's file, whatever
+        // it holds, as git's refresh of the index has it.
+        if (!st.cached and try hasSymlinkLeadingPath(st, old_name)) return .{ .reason = .does_not_match_index };
         if (stat_missing) out.found = try checkoutTarget(st, e.*);
         if (!st.cached) {
             if (out.found) |f| {
                 if (e.mode == .gitlink) {
                     if (f.kind != .directory) return .{ .reason = .does_not_match_index };
-                } else if (try worktree.differsFromIndex(st.gpa, st.io, st.workTree().?, .{ .index = st.index.?, .entry = e.* }, st.rules)) {
+                } else if (try worktree.differsFromIndex(st.gpa, st.io, st.workTree().?, .{ .index = st.index.?, .entry = e.*, .db = st.repo.objectDatabase(), .programs = st.conv.options.programs }, st.rules)) {
                     return .{ .reason = .does_not_match_index };
                 }
             }
@@ -1726,6 +1907,18 @@ fn checkToCreate(st: *State, new_name: []const u8, ok_if_exists: bool) Error!Cre
     return .ok;
 }
 
+/// Whether a three-way merge may put a renamed or a copied file over what
+/// is at `name`. The merge is of the old file and never reads what it
+/// replaces, so only a file the index holds as it is may go, as git
+/// replaces one; a file git does not track, or one with changes of its own,
+/// is refused, where git replaces that too.
+fn mayReplace(st: *State, name: []const u8, there: CreateCheck) Error!bool {
+    if (there != .in_index) return false;
+    if (st.cached) return true;
+    const entry = st.index.?.find(name).?;
+    return !try worktree.differsFromIndex(st.gpa, st.io, st.workTree().?, .{ .index = st.index.?, .entry = entry.*, .db = st.repo.objectDatabase(), .programs = st.conv.options.programs }, st.rules);
+}
+
 fn hasSymlinkLeadingPath(st: *State, name: []const u8) Error!bool {
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, name, at, '/')) |slash| {
@@ -1769,7 +1962,7 @@ fn checkPatch(st: *State, entry: *Entry) Error!bool {
     if (new_name) |n| {
         if (p.is_new == .yes or p.is_rename or p.is_copy) {
             const err = try checkToCreate(st, n, ok_if_exists);
-            if (err != .ok and st.options.three_way) {
+            if (err != .ok and st.options.three_way and (p.is_new == .yes or try mayReplace(st, n, err))) {
                 entry.direct_to_threeway = true;
             } else switch (err) {
                 .ok => {},
@@ -1784,8 +1977,7 @@ fn checkPatch(st: *State, entry: *Entry) Error!bool {
         if (p.new_mode == 0) p.new_mode = p.old_mode;
         if (patchparse.kind(p.old_mode) != patchparse.kind(p.new_mode)) return st.fail(entry, .mode_mismatch);
     }
-    const unsafe_ok = st.options.unsafe_paths and !st.check_index;
-    if (!unsafe_ok and !checkUnsafePath(p, st.rules.protect)) return st.fail(entry, .invalid_path);
+    if (!checkUnsafePath(p, st.rules.protect)) return st.fail(entry, .invalid_path);
     if (p.is_delete != .yes) {
         if (try pathIsBeyondSymlink(st, p.new_name.?)) return st.fail(entry, .beyond_symlink);
     }
@@ -1806,9 +1998,28 @@ fn objectMode(mode: Mode) object.Mode {
     };
 }
 
-fn removeFile(st: *State, entry: *Entry, rmdir_empty: bool) Error!void {
-    // A patch's name reaches the working tree only as a checked path, under
-    // `--unsafe-paths` too, as the files apply writes are.
+/// An old file the patch takes away, out of the way of what is written and
+/// whole until all of it is: what it holds may be nowhere else, so a write
+/// that fails puts it back.
+const Aside = struct {
+    old: safe_path.Checked,
+    /// Where it stands meanwhile, or `null` for a submodule's directory,
+    /// which goes only when empty and is made again.
+    kept: ?[]const u8,
+    /// Whether the directories it leaves empty go once it does. Off where
+    /// it stands in another directory than its own: they are gone by then.
+    prune: bool,
+};
+
+/// A file the patch wrote where none stood, as it was then.
+const Created = struct { path: safe_path.Checked, stat: fs.Stat };
+
+/// Move the old file of `entry` out of the way, and its entry out of the
+/// index. `written` holds the names the patch writes, as `foldName` has them.
+fn setAside(st: *State, entry: *Entry, written: *const std.StringHashMapUnmanaged(void)) Error!void {
+    const rmdir_empty = entry.p.is_delete == .yes or entry.p.is_rename;
+    // A patch's name reaches the working tree only as a checked path, as
+    // the files apply writes are.
     const checked = safe_path.checked(entry.p.old_name.?, .{
         .use = .worktree,
         .protect = st.rules.protect,
@@ -1816,27 +2027,117 @@ fn removeFile(st: *State, entry: *Entry, rmdir_empty: bool) Error!void {
     }) catch return error.UnsafePath;
     const old = checked.bytes;
     if (st.update_index and !st.options.intent_to_add) {
-        const ix = st.index.?;
-        (try ix.cacheTree()).invalidate(old);
-        _ = ix.remove(old);
+        _ = st.index.?.remove(old);
     }
-    if (!st.cached) {
-        const wt = st.workTree().?;
-        if (patchparse.isGitlink(entry.p.old_mode)) {
-            wt.deleteDir(st.io, old) catch |err| switch (err) {
-                error.DirNotEmpty, error.FileNotFound, error.NotDir => {},
-                else => return err,
-            };
-        } else {
-            wt.deleteFile(st.io, old) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => {},
-                else => |e| return e,
-            };
+    if (st.cached) return;
+    const wt = st.workTree().?;
+    // Past a symbolic link nothing is the working tree's to remove.
+    if (!try worktree.realLeadingPath(st.io, wt, old)) return;
+    try st.aside.ensureUnusedCapacity(st.a, 1);
+    var prune_now = rmdir_empty;
+    if (patchparse.isGitlink(entry.p.old_mode)) {
+        if (wt.deleteDir(st.io, old)) |_| {
+            st.aside.appendAssumeCapacity(.{ .old = checked, .kept = null, .prune = false });
+        } else |err| switch (err) {
+            error.DirNotEmpty, error.FileNotFound, error.NotDir => {},
+            else => return err,
         }
-        if (rmdir_empty) {
-            if (checked.dirname()) |parent| try removeEmptyDirectories(st.io, wt, parent);
-        }
+    } else if (try fs.statAt(st.io, wt, old)) |found| {
+        if (found.kind == .directory) return error.IsDir;
+        const parent = std.Io.Dir.path.dirnamePosix(old);
+        const place = try asidePlace(st, old, written);
+        const beside = (place == null) == (parent == null) and (place == null or place.?.len == parent.?.len);
+        var name_buf: [64]u8 = undefined;
+        const name = fs.tempName(st.io, &name_buf, ".relic-");
+        const kept = if (place) |dir| try st.a.print("{s}/{s}", .{ dir, name }) else try st.a.dupe(u8, name);
+        try fs.rename(st.io, wt, old, kept);
+        st.aside.appendAssumeCapacity(.{ .old = checked, .kept = kept, .prune = rmdir_empty and beside });
+        if (beside) prune_now = false;
     }
+    if (prune_now) {
+        if (checked.dirname()) |parent| try removeEmptyDirectories(st.io, wt, parent);
+    }
+}
+
+/// The directory an old file waits in, `null` for the working tree's root:
+/// its own, or the one above the highest directory a file of the patch takes
+/// the place of, which has to be empty by then. Both are directories the
+/// patch changes, on the file's own file system.
+fn asidePlace(st: *State, old: []const u8, written: *const std.StringHashMapUnmanaged(void)) Allocator.Error!?[]const u8 {
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, old, at, '/')) |slash| : (at = slash + 1) {
+        if (written.contains(try foldName(st, old[0..slash]))) return std.Io.Dir.path.dirnamePosix(old[0..slash]);
+    }
+    return std.Io.Dir.path.dirnamePosix(old);
+}
+
+/// `name` as the file system tells names apart: `core.ignoreCase`.
+fn foldName(st: *State, name: []const u8) Allocator.Error![]const u8 {
+    return if (st.rules.ignore_case) try std.ascii.allocLowerString(st.a, name) else name;
+}
+
+/// Every new file is written: the old ones go, with the directories they
+/// leave empty. One that will not go is the error once the rest are gone.
+fn dropAside(st: *State) Error!void {
+    const wt = st.workTree() orelse return;
+    var failure: ?Error = null;
+    for (st.aside.items) |aside| {
+        const kept = aside.kept orelse continue;
+        fs.deleteFile(st.io, wt, kept) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| {
+                failure = failure orelse e;
+                continue;
+            },
+        };
+        if (!aside.prune) continue;
+        if (aside.old.dirname()) |parent| try removeEmptyDirectories(st.io, wt, parent);
+    }
+    if (failure) |err| return err;
+}
+
+/// A write failed: the files written where none stood go, unless another
+/// process has changed them since, and the old ones come back. A cancel does
+/// not cut it short.
+fn putBack(st: *State) void {
+    const wt = st.workTree() orelse return;
+    const protection = st.io.swapCancelProtection(.blocked);
+    defer _ = st.io.swapCancelProtection(protection);
+    while (st.created.pop()) |created| takeBack(st, wt, created) catch continue;
+    while (st.aside.pop()) |aside| restore(st, wt, aside) catch {
+        const kept = aside.kept orelse continue;
+        if (st.options.diagnostic) |d| d.add(kept, .old_file_kept_here) catch continue;
+    };
+}
+
+fn takeBack(st: *State, wt: Io.Dir, created: Created) Error!void {
+    const path = created.path.bytes;
+    if (!try worktree.realLeadingPath(st.io, wt, path)) return;
+    const found = try fs.statAt(st.io, wt, path) orelse return;
+    if (found.kind == .directory) {
+        _ = try fs.removeIfEmpty(st.io, wt, path);
+    } else {
+        if (!created.stat.matches(found.stat, .{ .trust_ctime = false, .resolution = st.rules.timestamp_resolution })) return;
+        try fs.deleteFile(st.io, wt, path);
+    }
+    if (created.path.dirname()) |parent| try removeEmptyDirectories(st.io, wt, parent);
+}
+
+fn restore(st: *State, wt: Io.Dir, aside: Aside) Error!void {
+    const old = aside.old.bytes;
+    if (aside.old.dirname()) |parent| {
+        try wt.createDirPath(st.io, parent.bytes);
+        if (!try worktree.realLeadingPath(st.io, wt, old)) return error.UnsafePath;
+    }
+    const kept = aside.kept orelse return wt.createDir(st.io, old, .default_dir);
+    // The directories a write made before it failed are in the way.
+    if (try fs.statAt(st.io, wt, old)) |found| {
+        if (found.kind != .directory or !try fs.removeEmptyTree(st.io, wt, old)) return error.PathAlreadyExists;
+    }
+    Io.Dir.renamePreserve(wt, kept, wt, old, st.io) catch |err| switch (err) {
+        error.OperationUnsupported => try fs.rename(st.io, wt, kept, old),
+        else => |e| return e,
+    };
 }
 
 fn removeEmptyDirectories(io: Io, wt: Io.Dir, path: safe_path.Checked) Io.Cancelable!void {
@@ -1863,7 +2164,6 @@ fn addIndexFile(st: *State, path: []const u8, mode: Mode, buf: []const u8, stat:
         if (!st.cached) st.rules.fillStat(&e, stat);
         e.oid = try writeBlob(st, buf);
     }
-    (try ix.cacheTree()).invalidate(path);
     _ = ix.remove(path);
     try ix.add(e);
 }
@@ -1873,7 +2173,6 @@ fn addConflictedStages(st: *State, entry: *Entry) Error!void {
     const ix = st.index.?;
     const name = entry.p.new_name.?;
     const mode = if (entry.p.new_mode != 0) entry.p.new_mode else patchparse.mode_file;
-    (try ix.cacheTree()).invalidate(name);
     _ = ix.remove(name);
     for (entry.threeway_stage, 0..) |maybe, i| {
         const oid = maybe orelse continue;
@@ -1889,8 +2188,16 @@ fn createFile(st: *State, entry: *Entry) Error!void {
     var stat: fs.Stat = .none;
     if (!st.cached) {
         if (try pathIsBeyondSymlink(st, path)) return error.UnsafePath;
-        const written = try worktree.writeBytes(st.gpa, st.io, st.workTree().?, .{ .conv = &st.conv, .path = path, .mode = objectMode(mode), .bytes = buf, .rules = st.rules });
+        const wt = st.workTree().?;
+        const checked = safe_path.checked(path, .{ .use = .worktree, .protect = st.rules.protect, .symlink = objectMode(mode) == .symlink }) catch return error.UnsafePath;
+        try st.created.ensureUnusedCapacity(st.a, 1);
+        // What gives way to the file is an empty directory; a submodule's
+        // stays the directory it is.
+        const before = try fs.statAt(st.io, wt, path);
+        const creates = before == null or (before.?.kind == .directory and objectMode(mode) != .gitlink);
+        const written = try worktree.writeBytes(st.gpa, st.io, wt, .{ .conv = &st.conv, .path = path, .mode = objectMode(mode), .bytes = buf, .rules = st.rules });
         stat = written.stat;
+        if (creates) st.created.appendAssumeCapacity(.{ .path = checked, .stat = stat });
     }
     if (entry.conflicted_threeway) return addConflictedStages(st, entry);
     if (st.check_index or (st.options.intent_to_add and entry.p.is_new == .yes)) {
@@ -1898,24 +2205,20 @@ fn createFile(st: *State, entry: *Entry) Error!void {
     }
 }
 
-fn writeOutOneResult(st: *State, entry: *Entry, phase: u1) Error!void {
-    const p = &entry.p;
-    if (p.is_delete == .yes) {
-        if (phase == 0) try removeFile(st, entry, true);
-        return;
-    }
-    if (p.is_new == .yes or p.is_copy) {
-        if (phase == 1) try createFile(st, entry);
-        return;
-    }
-    if (phase == 0) try removeFile(st, entry, p.is_rename);
-    if (phase == 1) try createFile(st, entry);
+/// Whether the patch takes the old file of `p` away: a deletion, or a
+/// change written under another name. A file changed under its own name is
+/// replaced where it stands.
+fn takesOldAway(p: *const FilePatch) bool {
+    if (p.is_delete == .yes) return true;
+    if (p.is_new == .yes or p.is_copy) return false;
+    return p.is_rename or !std.mem.eql(u8, p.old_name.?, p.new_name.?);
 }
 
 fn writeOutOneReject(st: *State, entry: *Entry) Error!void {
     var count: usize = 0;
     for (entry.frag_rejected) |r| count += @intFromBool(r);
     if (count == 0) return;
+    // A deletion with a rejected hunk does not apply, and is not written.
     const name = entry.p.new_name.?;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(st.gpa);
@@ -1933,16 +2236,50 @@ fn writeOutOneReject(st: *State, entry: *Entry) Error!void {
     try st.workTree().?.writeFile(st.io, .{ .sub_path = rej, .data = out.items, .flags = .{ .exclusive = true } });
 }
 
-fn writeOutResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
-    for ([_]u1{ 0, 1 }) |phase| {
-        for (list) |entry| {
-            if (entry.rejected) continue;
-            try writeOutOneResult(st, entry, phase);
-            if (phase == 1) {
-                if (st.options.reject and !st.cached) try writeOutOneReject(st, entry);
-                if (entry.conflicted_threeway) try conflicted.append(st.a, entry.p.new_name.?);
-            }
+/// Refuse a patch that would write a file no conversion can be made for
+/// (`convert.Session.verifyToWorktree`): a required filter that cannot run,
+/// found before anything is removed or written. A `.gitattributes` the patch
+/// itself brings is not read here.
+fn verifyConversions(st: *State, list: []const *Entry) Error!void {
+    if (st.cached) return;
+    const attrs = st.rules.attrs orelse return;
+    for (list) |entry| {
+        const p = &entry.p;
+        if (entry.rejected or p.is_delete == .yes) continue;
+        switch (objectMode(p.new_mode)) {
+            .symlink, .gitlink => continue,
+            else => {},
         }
+        const path = p.new_name.?;
+        try attrs.enter(st.io, st.workTree().?, path);
+        try st.conv.verifyToWorktree(path, try attrs.lookup(st.a, path, .file));
+    }
+}
+
+/// The old files move out of the way before any new one is written, so a
+/// file may take a directory's place, a directory a file's, and two files
+/// each other's, and go once every new one is there. A write that fails
+/// brings them back.
+fn writeOutResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
+    try moveResults(st, list, conflicted);
+    if (!st.cached) try dropAside(st);
+}
+
+fn moveResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
+    errdefer if (!st.cached) putBack(st);
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    for (list) |entry| {
+        if (entry.rejected or entry.p.is_delete == .yes) continue;
+        try written.put(st.a, try foldName(st, entry.p.new_name.?), {});
+    }
+    for (list) |entry| {
+        if (!entry.rejected and takesOldAway(&entry.p)) try setAside(st, entry, &written);
+    }
+    for (list) |entry| {
+        if (entry.rejected) continue;
+        if (entry.p.is_delete != .yes) try createFile(st, entry);
+        if (st.options.reject and !st.cached) try writeOutOneReject(st, entry);
+        if (entry.conflicted_threeway) try conflicted.append(st.a, entry.p.new_name.?);
     }
 }
 

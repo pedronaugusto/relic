@@ -398,7 +398,8 @@ pub const Sources = struct {
     config: ?*const config_mod.Config = null,
     environ: ?*const Environ.Map = null,
     /// The remote the URL is a named remote's: its `remote.<name>.proxy`
-    /// overrides `http.proxy`, an empty value included; the environment's
+    /// overrides `http.proxy`, an empty value included, and its
+    /// `proxyAuthMethod` `http.proxyAuthMethod`; the environment's
     /// `no_proxy` still applies to it.
     remote_name: ?[]const u8 = null,
     /// Where a relative path setting (`http.sslCAInfo` and the rest) is
@@ -457,6 +458,8 @@ pub fn resolve(arena: Allocator, io: Io, url: url_mod.Url, sources: Sources) Sel
             s.proxy = try arena.dupe(u8, raw);
             proxy_set = true;
         }
+        const method_key = try arena.print("remote.{s}.proxyauthmethod", .{name});
+        if (c.get(method_key)) |raw| s.proxy_auth_method = try arena.dupe(u8, raw);
     };
     s.proxy_from_config = proxy_set;
     if (environ) |env| try s.takeEnvironment(arena, env, url);
@@ -618,6 +621,29 @@ test "a remote's SOCKS proxy overrides http.proxy and remains subject to no_prox
     try env.put("no_proxy", ".example.com");
     const bypassed = try resolveWithEnvironment(arena.allocator(), testing.io, url, .{ .config = &config, .environ = &env, .remote_name = "origin" });
     try testing.expect(bypassed.proxy == null);
+}
+
+test "a remote's proxyAuthMethod stands over http.proxyAuthMethod and under the environment's, as git's" {
+    var config = try config_mod.Config.parseText(testing.allocator,
+        \\[http]
+        \\    proxyAuthMethod = digest
+        \\[remote "origin"]
+        \\    proxyAuthMethod = basic
+        \\
+    , .local);
+    defer config.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const url = try url_mod.Url.parse("https://git.example.com/repo.git");
+    const named = try resolve(arena.allocator(), testing.io, url, .{ .config = &config, .remote_name = "origin" });
+    try testing.expectEqualStrings("basic", named.proxy_auth_method);
+    const other = try resolve(arena.allocator(), testing.io, url, .{ .config = &config, .remote_name = "other" });
+    try testing.expectEqualStrings("digest", other.proxy_auth_method);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("GIT_HTTP_PROXY_AUTHMETHOD", "negotiate");
+    const over = try resolve(arena.allocator(), testing.io, url, .{ .config = &config, .environ = &env, .remote_name = "origin" });
+    try testing.expectEqualStrings("negotiate", over.proxy_auth_method);
 }
 
 test "a proxy the caller chooses stands over the configuration, the environment and no_proxy" {

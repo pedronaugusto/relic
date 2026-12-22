@@ -210,15 +210,20 @@ const Shown = struct {
         s.len = 0;
     }
 
-    /// Bytes as they are; fewer than the buffer holds.
+    /// Bytes as they are: whole where the buffer holds them, else in
+    /// pieces it does hold.
     fn put(s: *Shown, bytes: []const u8) void {
-        if (s.full) return;
-        if (s.len + bytes.len > s.buf.len) {
-            s.flush();
-            if (s.full) return;
+        var rest = bytes;
+        while (rest.len != 0 and !s.full) {
+            const part = rest[0..@min(rest.len, s.buf.len)];
+            if (part.len > s.buf.len - s.len) {
+                s.flush();
+                continue;
+            }
+            @memcpy(s.buf[s.len..][0..part.len], part);
+            s.len += part.len;
+            rest = rest[part.len..];
         }
-        @memcpy(s.buf[s.len..][0..bytes.len], bytes);
-        s.len += bytes.len;
     }
 
     /// Text with its control characters made visible.
@@ -495,6 +500,41 @@ test "data comes through, progress goes to the caller, a flush ends it" {
     const n = try demux.interface.readSliceShort(&out);
     try testing.expectEqualStrings("PACKdata", out[0..n]);
     try testing.expectEqualStrings("Counting objects: 1\r", heard.list.items);
+}
+
+test "a remote's line in colour is reported whole however long its leading blanks or its colours are" {
+    const gpa = testing.allocator;
+    const Heard = struct {
+        interface: progress_mod.Reporter = .{ .vtable = &.{ .report = report } },
+        list: std.ArrayList(u8) = .empty,
+        fn report(reporter: *progress_mod.Reporter, event: progress_mod.Event) void {
+            const heard: *@This() = @fieldParentPtr("interface", reporter);
+            heard.list.appendSlice(testing.allocator, event.remote) catch @panic("OOM");
+        }
+    };
+    const long_colour: [1500]u8 = @splat('c');
+    for ([_]usize{ 0, 1, 1023, 1024, 1025, 2000, 5000 }) |blanks| {
+        for ([_][]const u8{ "\x1b[31m", &long_colour }) |colour| {
+            const lead = try gpa.alloc(u8, blanks);
+            defer gpa.free(lead);
+            @memset(lead, ' ');
+            var wire: Io.Writer.Allocating = .init(gpa);
+            defer wire.deinit();
+            try pkt_line.print(&wire.writer, "\x02{s}error: x\n", .{lead});
+            try pkt_line.flush(&wire.writer);
+            const expected = try gpa.print("{s}{s}error\x1b[m: x\n", .{ lead, colour });
+            defer gpa.free(expected);
+            var heard: Heard = .{};
+            defer heard.list.deinit(gpa);
+            var buffer: [pkt_line.max_line]u8 = undefined;
+            var fixed: Io.Reader = .fixed(wire.written());
+            var in = fixed.limited(.unlimited, &buffer);
+            var demux: Demux = .init(&in.interface, &.{}, .{ .reporter = &heard.interface, .remote_keywords = .{ .@"error" = colour } });
+            var out: [8]u8 = undefined;
+            try expect.equal(@as(usize, 0), try demux.interface.readSliceShort(&out));
+            try testing.expectEqualStrings(expected, heard.list.items);
+        }
+    }
 }
 
 test "the server's fatal error ends the stream and is kept" {

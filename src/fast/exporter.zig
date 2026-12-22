@@ -168,6 +168,9 @@ const Exporter = struct {
     /// Commits a marks file brought, which are never written: git's
     /// `SHOWN`.
     imported: Oid.Set = .empty,
+    /// The commits this export marked. With `imported`, the commits among
+    /// `marks`, which are all a marks file holds.
+    exported: Oid.Set = .empty,
     last_mark: u32 = 0,
     sources: Oid.Map([]const u8) = .empty,
     extra_refs: std.ArrayList(Named) = .empty,
@@ -178,6 +181,7 @@ const Exporter = struct {
     fn deinit(ex: *Exporter) void {
         ex.marks.deinit(ex.gpa);
         ex.imported.deinit(ex.gpa);
+        ex.exported.deinit(ex.gpa);
         ex.sources.deinit(ex.gpa);
         ex.extra_refs.deinit(ex.gpa);
         ex.tag_refs.deinit(ex.gpa);
@@ -293,9 +297,10 @@ const Exporter = struct {
         }
     }
 
-    fn markNext(ex: *Exporter, oid: Oid) Error!u32 {
+    fn markNext(ex: *Exporter, oid: Oid, what: object.Type) Error!u32 {
         ex.last_mark += 1;
         try ex.marks.put(ex.gpa, oid, ex.last_mark);
+        if (what == .commit) try ex.exported.put(ex.gpa, oid, {});
         return ex.last_mark;
     }
 
@@ -310,7 +315,7 @@ const Exporter = struct {
         if (ex.marks.contains(oid)) return;
         const found = try ex.repo.objectDatabase().read(ex.io, oid);
         defer ex.repo.objectDatabase().allocator().free(found.bytes);
-        const mark = try ex.markNext(oid);
+        const mark = try ex.markNext(oid, .blob);
         try ex.w.print("blob\nmark :{d}\n", .{mark});
         if (ex.options.show_original_ids) try ex.w.print("original-oid {f}\n", .{oid});
         try ex.w.print("data {d}\n", .{found.bytes.len});
@@ -372,7 +377,7 @@ const Exporter = struct {
             _ = ex.extra_refs.orderedRemove(i);
             break;
         };
-        const mark = try ex.markNext(oid);
+        const mark = try ex.markNext(oid, .commit);
         var reencoded: ?[]const u8 = null;
         if (encoding) |e| switch (ex.options.reencode) {
             .abort => return error.EncodedCommit,
@@ -564,7 +569,7 @@ const Exporter = struct {
         if (tagged_type == .tag) try ex.w.print("reset {s}\nfrom {f}\n\n", .{ name_in, zero });
         const name = if (std.mem.startsWith(u8, name_in, "refs/tags/")) name_in["refs/tags/".len..] else name_in;
         try ex.w.print("tag {s}\n", .{name});
-        if (ex.options.mark_tags) try ex.w.print("mark :{d}\n", .{try ex.markNext(oid)});
+        if (ex.options.mark_tags) try ex.w.print("mark :{d}\n", .{try ex.markNext(oid, .tag)});
         if (tagged_mark != 0) try ex.w.print("from :{d}\n", .{tagged_mark}) else try ex.w.print("from {f}\n", .{tagged});
         if (ex.options.show_original_ids) try ex.w.print("original-oid {f}\n", .{oid});
         try ex.w.print("{s}{s}data {d}\n{s}\n", .{ tagger, if (tagger.len == 0) "" else "\n", body.len, body });
@@ -612,8 +617,9 @@ const Exporter = struct {
         defer out.deinit(ex.gpa);
         var it = ex.marks.iterator();
         while (it.next()) |e| {
-            if (try ex.typeOf(e.key_ptr.*) != .commit) continue;
-            try out.put(ex.gpa, e.value_ptr.*, e.key_ptr.*);
+            const oid = e.key_ptr.*;
+            if (!ex.exported.contains(oid) and !ex.imported.contains(oid)) continue;
+            try out.put(ex.gpa, e.value_ptr.*, oid);
         }
         const dir = ex.marksDir();
         if (std.Io.Dir.path.dirname(path)) |parent| try dir.createDirPath(ex.io, parent);

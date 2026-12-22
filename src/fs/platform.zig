@@ -8,15 +8,24 @@ const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
+const aegis = @import("aegis");
 const windows = std.os.windows;
+
+/// The turn to read the umask, one for the process as the umask is: a second
+/// reader between the two calls of the first would read the zero, and put
+/// that back for good.
+var umask_turn: aegis.Guarded(void) = .init({});
 
 /// The process's umask, as git reads it for `tar.umask=user`: set to zero
 /// and put back at once, the only way POSIX gives to read it, so a file
-/// another thread creates in that moment is made without it. Windows has
-/// no umask, and git there reads zero.
+/// another thread creates in that moment is made without it; one read at a
+/// time, so what is put back is what was there. Windows has no umask, and
+/// git there reads zero.
 pub fn processUmask() u32 {
+    if (builtin.target.os.tag == .windows) return 0;
+    var turn = umask_turn.acquireScheduling();
+    defer turn.deinit();
     switch (builtin.target.os.tag) {
-        .windows => return 0,
         .linux => if (!builtin.link_libc) {
             const linux = std.os.linux;
             const old = linux.syscall1(.umask, 0);

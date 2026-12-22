@@ -114,7 +114,16 @@ pub const CollectOptions = struct {
     pending: []const Oid,
     named: *const Oid.Set,
     had: *const Oid.Set,
+    /// `walk.MissingOptions.promised`.
+    promised: ?*const Oid.Set = null,
 };
+
+/// Whether `oid` is not in `db` and is one of `promised`: what a promisor
+/// remote keeps for a partial clone.
+pub fn keptElsewhere(io: Io, db: *Odb, promised: ?*const Oid.Set, oid: Oid) object_walk.Error!bool {
+    const set = promised orelse return false;
+    return set.contains(oid) and !try db.isPacked(oid) and !try db.exists(io, oid);
+}
 
 pub fn collect(gpa: Allocator, io: Io, db: *Odb, out: *std.ArrayList(odb_mod.PackEntry), options: CollectOptions) object_walk.Error!void {
     const out_arena = options.arena;
@@ -133,24 +142,26 @@ pub fn collect(gpa: Allocator, io: Io, db: *Odb, out: *std.ArrayList(odb_mod.Pac
         .state = try State.of(arena_state.allocator(), filter),
         .named = named,
         .had = had,
+        .promised = options.promised,
         .out = out,
         .out_arena = out_arena,
     };
+    defer t.path.deinit(gpa);
     defer t.seen.deinit(gpa);
     defer t.added.deinit(gpa);
     for (commits) |c| {
         const v = if (named.contains(c.oid)) Verdict.shown else try t.verdict(&t.state, .commit, c.oid, "");
-        if (v.show) try t.emit(c.oid, "");
+        if (v.show) try t.emit(c.oid);
     }
     for (pending) |oid| {
         const header = try db.readHeader(io, oid);
         switch (header.type) {
-            .tree => try t.tree(oid, "", true, 0),
-            .blob => try t.blob(oid, "", true),
+            .tree => try t.tree(oid, true, 0),
+            .blob => try t.blob(oid, true),
             else => {},
         }
     }
-    for (commits) |c| try t.tree(c.tree, "", false, 0);
+    for (commits) |c| try t.tree(c.tree, false, 0);
 }
 
 const Traversal = struct {
@@ -161,52 +172,66 @@ const Traversal = struct {
     state: State,
     named: *const Oid.Set,
     had: *const Oid.Set,
+    promised: ?*const Oid.Set,
     out: *std.ArrayList(odb_mod.PackEntry),
     out_arena: Allocator,
+    /// Where the object in hand is: git's `path` of `traverse_trees_and_blobs`,
+    /// one buffer for the whole walk, copied for what is sent.
+    path: std.ArrayList(u8) = .empty,
     /// git's SEEN flag.
     seen: Oid.Set = .empty,
     /// What is in the pack already, which a second showing does not add.
     added: Oid.Set = .empty,
 
-    fn emit(t: *Traversal, oid: Oid, path: []const u8) object_walk.Error!void {
+    fn emit(t: *Traversal, oid: Oid) object_walk.Error!void {
         if ((try t.added.getOrPut(t.gpa, oid)).found_existing) return;
-        try t.out.append(t.gpa, .{ .oid = oid, .hint = try t.out_arena.dupe(u8, path) });
+        try t.out.append(t.gpa, .{ .oid = oid, .hint = try t.out_arena.dupe(u8, t.path.items) });
     }
 
-    fn tree(t: *Traversal, oid: Oid, path: []const u8, user_given: bool, depth: u32) object_walk.Error!void {
+    /// Whether `oid` is what a promisor remote keeps, and not here: looked
+    /// for once, however many trees name it.
+    fn absent(t: *Traversal, oid: Oid) object_walk.Error!bool {
+        if (!try keptElsewhere(t.io, t.db, t.promised, oid)) return false;
+        try t.seen.put(t.gpa, oid, {});
+        return true;
+    }
+
+    fn tree(t: *Traversal, oid: Oid, user_given: bool, depth: u32) object_walk.Error!void {
         try t.io.checkCancel();
         if (depth > object.max_tree_depth) return error.TreeTooDeep;
         if (t.had.contains(oid) or t.seen.contains(oid)) return;
-        const begin = if (user_given) Verdict.shown else try t.verdict(&t.state, .begin_tree, oid, path);
+        if (try t.absent(oid)) return;
+        const begin = if (user_given) Verdict.shown else try t.verdict(&t.state, .begin_tree, oid, t.path.items);
         if (begin.seen) try t.seen.put(t.gpa, oid, {});
-        if (begin.show) try t.emit(oid, path);
+        if (begin.show) try t.emit(oid);
         if (!begin.skip) {
             const found = try t.db.read(t.io, oid);
             defer t.db.allocator().free(found.bytes);
             if (found.type != .tree) return error.UnexpectedObjectType;
             var entries = object.Tree.parse(t.db.objectFormat(), found.bytes).iterate();
+            const here = t.path.items.len;
             while (try entries.next()) |entry| {
-                const child = if (path.len == 0)
-                    try t.a.dupe(u8, entry.name)
-                else
-                    try t.a.print("{s}/{s}", .{ path, entry.name });
+                if (here != 0) try t.path.append(t.gpa, '/');
+                try t.path.appendSlice(t.gpa, entry.name);
                 switch (entry.mode) {
-                    .tree => try t.tree(entry.oid, child, false, depth + 1),
+                    .tree => try t.tree(entry.oid, false, depth + 1),
                     .gitlink => {},
-                    else => try t.blob(entry.oid, child, false),
+                    else => try t.blob(entry.oid, false),
                 }
+                t.path.shrinkRetainingCapacity(here);
             }
         }
-        const end = if (user_given) Verdict.zero else try t.verdict(&t.state, .end_tree, oid, path);
+        const end = if (user_given) Verdict.zero else try t.verdict(&t.state, .end_tree, oid, t.path.items);
         if (end.seen) try t.seen.put(t.gpa, oid, {});
-        if (end.show) try t.emit(oid, path);
+        if (end.show) try t.emit(oid);
     }
 
-    fn blob(t: *Traversal, oid: Oid, path: []const u8, user_given: bool) object_walk.Error!void {
+    fn blob(t: *Traversal, oid: Oid, user_given: bool) object_walk.Error!void {
         if (t.had.contains(oid) or t.seen.contains(oid)) return;
-        const v = if (user_given) Verdict.shown else try t.verdict(&t.state, .blob, oid, path);
+        if (try t.absent(oid)) return;
+        const v = if (user_given) Verdict.shown else try t.verdict(&t.state, .blob, oid, t.path.items);
         if (v.seen) try t.seen.put(t.gpa, oid, {});
-        if (v.show) try t.emit(oid, path);
+        if (v.show) try t.emit(oid);
     }
 
     /// One filter's answer, as `list-objects-filter.c` gives it.

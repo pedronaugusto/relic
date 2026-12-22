@@ -214,48 +214,85 @@ pub const EncodeError = Allocator.Error || error{InvalidBitmapInput};
 pub const WriteInputs = struct { checksum: Oid, types: [4][]const u64, commits: []const WriteCommit };
 
 pub fn encode(gpa: Allocator, kind: hash.Kind, inputs: WriteInputs, options: WriteOptions) EncodeError![]u8 {
-    const checksum = inputs.checksum;
-    const types = inputs.types;
-    const commits = inputs.commits;
-    if (checksum.kind != kind or commits.len > std.math.maxInt(u32)) return error.InvalidBitmapInput;
-    var out: format.Buffer = .{ .gpa = gpa };
-    defer out.deinit();
-    try out.add("BITM");
-    try out.int(u16, 1);
-    try out.int(u16, 1 | (if (options.hash_cache != null) @as(u16, 4) else 0) | (if (options.lookup_table) @as(u16, 16) else 0));
-    try out.int(u32, @intCast(commits.len));
-    try out.add(checksum.raw());
-    for (types) |words| {
-        var n = words.len;
-        while (n > 0 and words[n - 1] == 0) n -= 1;
-        const bits: u32 = if (n == 0) 0 else @intCast((n - 1) * 64 + 64 - @clz(words[n - 1]));
-        const encoded = try ewah.write(gpa, words[0..n], bits);
-        defer gpa.free(encoded);
-        try out.add(encoded);
+    var encoder: Encoder = try .init(gpa, kind, .{ .checksum = inputs.checksum, .types = inputs.types, .commit_count = inputs.commits.len }, options);
+    defer encoder.deinit();
+    for (inputs.commits) |commit| try encoder.add(commit);
+    return encoder.finish();
+}
+
+/// `encode` a commit at a time. Of the bitmaps added it keeps their encoding
+/// and the ten a later one may be a difference from, so a file of many
+/// commits takes no more memory than itself and those.
+pub const Encoder = struct {
+    pub const Error = EncodeError;
+
+    /// How many commits back git looks for a bitmap to store one against.
+    const search = 10;
+
+    /// What the file says before its commits: how many there are, besides
+    /// what `WriteInputs` has.
+    pub const Header = struct { checksum: Oid, types: [4][]const u64, commit_count: usize };
+
+    gpa: Allocator,
+    kind: hash.Kind,
+    options: WriteOptions,
+    commit_count: usize,
+    out: format.Buffer,
+    /// Each commit's place in name order, its offset in the file, and how
+    /// many commits back its base is.
+    positions: std.ArrayList(u32) = .empty,
+    offsets: std.ArrayList(u64) = .empty,
+    xors: std.ArrayList(u8) = .empty,
+    /// The last bitmaps added, the oldest first.
+    recent: [search][]u64 = undefined,
+    recent_count: usize = 0,
+
+    pub fn init(gpa: Allocator, kind: hash.Kind, header: Header, options: WriteOptions) EncodeError!Encoder {
+        if (header.checksum.kind != kind or header.commit_count > std.math.maxInt(u32)) return error.InvalidBitmapInput;
+        var out: format.Buffer = .{ .gpa = gpa };
+        errdefer out.deinit();
+        try out.add("BITM");
+        try out.int(u16, 1);
+        try out.int(u16, 1 | (if (options.hash_cache != null) @as(u16, 4) else 0) | (if (options.lookup_table) @as(u16, 16) else 0));
+        try out.int(u32, @intCast(header.commit_count));
+        try out.add(header.checksum.raw());
+        for (header.types) |words| {
+            const kept = trimmed(words);
+            const bits: u32 = if (kept.len == 0) 0 else @intCast(kept.len * 64 - @clz(kept[kept.len - 1]));
+            const encoded = try ewah.write(gpa, kept, bits);
+            defer gpa.free(encoded);
+            try out.add(encoded);
+        }
+        return .{ .gpa = gpa, .kind = kind, .options = options, .commit_count = header.commit_count, .out = out };
     }
-    const offsets = try gpa.alloc(u64, commits.len);
-    defer gpa.free(offsets);
-    const xors = try gpa.alloc(u8, commits.len);
-    defer gpa.free(xors);
-    for (commits, 0..) |commit_value, i| {
-        var n = commit_value.words.len;
-        while (n > 0 and commit_value.words[n - 1] == 0) n -= 1;
+
+    /// Release what is held; the bytes `finish` gave are the caller's.
+    pub fn deinit(e: *Encoder) void {
+        for (e.recent[0..e.recent_count]) |words| e.gpa.free(words);
+        e.positions.deinit(e.gpa);
+        e.offsets.deinit(e.gpa);
+        e.xors.deinit(e.gpa);
+        e.out.deinit();
+        e.* = undefined;
+    }
+
+    /// Add the next commit, whose words are borrowed for the call.
+    pub fn add(e: *Encoder, commit: WriteCommit) EncodeError!void {
+        const gpa = e.gpa;
+        const kept = trimmed(commit.words);
         // Git's bitmap_to_ewah emits one zero word for an empty bitmap.
-        const word_count = @max(n, 1);
-        const words = try gpa.alloc(u64, word_count);
-        defer gpa.free(words);
+        const words = try gpa.alloc(u64, @max(kept.len, 1));
+        errdefer gpa.free(words);
         @memset(words, 0);
-        @memcpy(words[0..n], commit_value.words[0..n]);
-        var best = try ewah.write(gpa, words, @intCast(word_count * 64));
+        @memcpy(words[0..kept.len], kept);
+        var best = try ewah.write(gpa, words, @intCast(words.len * 64));
         defer gpa.free(best);
         var best_offset: u8 = 0;
-        for (1..@min(i, 10) + 1) |distance| {
-            const base = commits[i - distance].words;
-            var base_count = base.len;
-            while (base_count > 0 and base[base_count - 1] == 0) base_count -= 1;
-            const xor_words = try gpa.alloc(u64, @max(word_count, @max(base_count, 1)));
+        for (1..e.recent_count + 1) |distance| {
+            const base = e.recent[e.recent_count - distance];
+            const xor_words = try gpa.alloc(u64, @max(words.len, base.len));
             defer gpa.free(xor_words);
-            for (xor_words, 0..) |*word, j| word.* = (if (j < n) commit_value.words[j] else 0) ^ (if (j < base_count) base[j] else 0);
+            for (xor_words, 0..) |*word, j| word.* = (if (j < words.len) words[j] else 0) ^ (if (j < base.len) base[j] else 0);
             const candidate = try ewah.write(gpa, xor_words, @intCast(xor_words.len * 64));
             if (candidate.len < best.len) {
                 gpa.free(best);
@@ -263,40 +300,98 @@ pub fn encode(gpa: Allocator, kind: hash.Kind, inputs: WriteInputs, options: Wri
                 best_offset = @intCast(distance);
             } else gpa.free(candidate);
         }
-        offsets[i] = out.bytes.items.len;
-        xors[i] = best_offset;
-        try out.int(u32, commit_value.position);
-        try out.int(u8, best_offset);
-        try out.int(u8, commit_value.flags);
-        try out.add(best);
-    }
-    if (options.lookup_table) {
-        const order = try gpa.alloc(u32, commits.len);
-        defer gpa.free(order);
-        const inverse = try gpa.alloc(u32, commits.len);
-        defer gpa.free(inverse);
-        for (order, 0..) |*p, i| p.* = @intCast(i);
-        const Order = struct {
-            fn less(context: []const WriteCommit, a: u32, b: u32) bool {
-                if (context[a].position != context[b].position) return context[a].position < context[b].position;
-                return a < b;
-            }
-        };
-        // Ties broken by index: a total order, so the unstable sort keeps no choice.
-        std.mem.sortUnstable(u32, order, commits, Order.less);
-        for (order, 0..) |pos, i| inverse[pos] = @intCast(i);
-        for (order) |pos| {
-            try out.int(u32, commits[pos].position);
-            try out.int(u64, offsets[pos]);
-            try out.int(u32, if (xors[pos] == 0) 0xffff_ffff else inverse[pos - xors[pos]]);
+        try e.positions.append(gpa, commit.position);
+        try e.offsets.append(gpa, e.out.bytes.items.len);
+        try e.xors.append(gpa, best_offset);
+        try e.out.int(u32, commit.position);
+        try e.out.int(u8, best_offset);
+        try e.out.int(u8, commit.flags);
+        try e.out.add(best);
+        if (e.recent_count == search) {
+            gpa.free(e.recent[0]);
+            for (e.recent[0 .. search - 1], e.recent[1..]) |*to, from| to.* = from;
+            e.recent_count -= 1;
         }
+        e.recent[e.recent_count] = words;
+        e.recent_count += 1;
     }
-    if (options.hash_cache) |cache| for (cache) |value| try out.int(u32, value);
-    var hasher = hash.Hasher.init(kind);
-    hasher.update(out.bytes.items);
-    const digest = hasher.final();
-    try out.add(digest.raw());
-    return out.finish();
+
+    /// The whole file, once every commit is added.
+    pub fn finish(e: *Encoder) EncodeError![]u8 {
+        const gpa = e.gpa;
+        const positions = e.positions.items;
+        if (positions.len != e.commit_count) return error.InvalidBitmapInput;
+        if (e.options.lookup_table) {
+            const order = try gpa.alloc(u32, positions.len);
+            defer gpa.free(order);
+            const inverse = try gpa.alloc(u32, positions.len);
+            defer gpa.free(inverse);
+            for (order, 0..) |*p, i| p.* = @intCast(i);
+            const Order = struct {
+                fn less(context: []const u32, a: u32, b: u32) bool {
+                    if (context[a] != context[b]) return context[a] < context[b];
+                    return a < b;
+                }
+            };
+            // Ties broken by index: a total order, so the unstable sort keeps no choice.
+            std.mem.sortUnstable(u32, order, @as([]const u32, positions), Order.less);
+            for (order, 0..) |pos, i| inverse[pos] = @intCast(i);
+            for (order) |pos| {
+                const back = e.xors.items[pos];
+                try e.out.int(u32, positions[pos]);
+                try e.out.int(u64, e.offsets.items[pos]);
+                try e.out.int(u32, if (back == 0) 0xffff_ffff else inverse[pos - back]);
+            }
+        }
+        if (e.options.hash_cache) |cache| for (cache) |value| try e.out.int(u32, value);
+        var hasher = hash.Hasher.init(e.kind);
+        hasher.update(e.out.bytes.items);
+        const digest = hasher.final();
+        try e.out.add(digest.raw());
+        return e.out.finish();
+    }
+};
+
+/// `words` without the zero words at its end.
+fn trimmed(words: []const u64) []const u64 {
+    var n = words.len;
+    while (n > 0 and words[n - 1] == 0) n -= 1;
+    return words[0..n];
+}
+
+test "a bitmap file of many commits is encoded in the memory of the file and a few bitmaps" {
+    const gpa = std.testing.allocator;
+    const word_count = 4096;
+    const commit_count = 100;
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    const counted = counting.allocator();
+    const words = try gpa.alloc(u64, word_count);
+    defer gpa.free(words);
+    // Every object a commit.
+    const all = try gpa.alloc(u64, word_count);
+    defer gpa.free(all);
+    @memset(all, std.math.maxInt(u64));
+    const none: []const u64 = &.{};
+    counting.resetPeak();
+    const before = counting.live_bytes;
+    var encoder: Encoder = try .init(counted, .sha1, .{ .checksum = Oid.zero(.sha1), .types = .{ all, none, none, none }, .commit_count = commit_count }, .{});
+    defer encoder.deinit();
+    // Each commit reaches what the one before it does and one word more.
+    @memset(words, 0);
+    for (0..commit_count) |n| {
+        words[n] = std.math.maxInt(u64);
+        words[word_count - 1] = n + 1;
+        try encoder.add(.{ .position = @intCast(n), .words = words });
+    }
+    const bytes = try encoder.finish();
+    defer counted.free(bytes);
+    // Sixteen of the hundred bitmaps, uncompressed.
+    try std.testing.expect(counting.peak_bytes - before < 16 * word_count * @sizeOf(u64));
+    var parsed = try Index.parse(gpa, .sha1, try gpa.dupe(u8, bytes), Oid.zero(.sha1), word_count * 64);
+    defer parsed.deinit();
+    const last = (try parsed.reach(gpa, commit_count - 1)).?;
+    defer gpa.free(last);
+    try std.testing.expectEqualSlices(u64, words, last);
 }
 
 test "fuzz: any bytes are a reachability bitmap or a named error" {

@@ -3,18 +3,22 @@
 //! git-lfs and for relic and what each asked be compared.
 //!
 //! It is started as `<helper> --root=<dir> --log=<dir> [--user=<name>]
-//! [--no-version] [--lock-cursors=<a,b,...>] <path> <operation>`. The
-//! repository is `<root>/<path>`, made bare when there is none; its objects
-//! are kept in `<root>/lfs-objects`, a `lfs.server.Directory`, and its
-//! locks where the server keeps them. Every connection is `--user`, and
-//! takes locks at 2026-09-24T10:00:00Z. Batch answers name each object's
+//! [--no-version] [--lock-cursors=<a,b,...>]
+//! [--long-answer=<args|lines|version>] <path> <operation>`. The repository
+//! is `<root>/<path>`, made bare when there is none; its objects are kept in
+//! `<root>/lfs-objects`, a `lfs.server.Directory`, and its locks where the
+//! server keeps them. Every connection is `--user`, and takes locks at
+//! 2026-09-24T10:00:00Z. Batch answers name each object's
 //! action with an `id`, a `token` and an `expires-in`, and `get-object`,
 //! `put-object` and `verify-object` are refused unless both come back.
 //!
 //! What a client must be held to and no server does is the helper's own:
-//! `--no-version` offers no `version=1`, which a client has to refuse, and
+//! `--no-version` offers no `version=1`, which a client has to refuse,
 //! `--lock-cursors` answers each page of `list-lock` with the next of the
-//! cursors given, `null` for none, whatever the locks are.
+//! cursors given, `null` for none, whatever the locks are, and
+//! `--long-answer` answers whatever is asked once the version is agreed with
+//! eighty megabytes of arguments, or of lines; or, for `version`, answers
+//! the version so.
 //!
 //! Every request is written to a file in the `--log` directory on the way
 //! out, one file per connection: the command, its arguments sorted, and its
@@ -95,6 +99,11 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const req = (try session.next(gpa)) orelse return;
         try note(gpa, &log, req);
+        if (options.long_answer) |part| if (std.mem.eql(u8, part, "version") == std.mem.startsWith(u8, req.command, "version ")) {
+            // A client that has had enough closes the pipe.
+            longAnswer(&out.interface, part) catch return;
+            continue;
+        };
         if (options.lock_cursors) |script| if (std.mem.eql(u8, req.command, "list-lock")) {
             // The page's locks as the server lists them, its cursor the
             // script's.
@@ -174,15 +183,29 @@ fn scriptedPage(gpa: Allocator, session: *Transfer.Session, req: Transfer.Reques
     try session.status(code, args.items, lines.items);
 }
 
+/// An answer of eighty megabytes: of arguments, or of lines when `part`
+/// says so.
+fn longAnswer(out: *Io.Writer, part: []const u8) !void {
+    const line: [64_000]u8 = @splat('x');
+    try pkt_line.write(out, "status 200\n");
+    const in_lines = std.mem.eql(u8, part, "lines");
+    if (in_lines) try pkt_line.delim(out);
+    for (0..(80 << 20) / line.len) |_| try pkt_line.write(out, &line);
+    if (!in_lines) try pkt_line.delim(out);
+    try pkt_line.flush(out);
+    try out.flush();
+}
+
 /// What the helper was started with: `--root=`, `--log=`, `--user=`,
-/// `--lock-cursors=` and `--no-version`, then the repository's path and
-/// the operation.
+/// `--lock-cursors=`, `--long-answer=` and `--no-version`, then the
+/// repository's path and the operation.
 const Options = struct {
     root: []const u8 = ".",
     log_dir: ?[]const u8 = null,
     user: []const u8 = "ada",
     offer_version: bool = true,
     lock_cursors: ?[]const u8 = null,
+    long_answer: ?[]const u8 = null,
     path: []const u8 = "",
     operation: []const u8 = "",
 
@@ -198,6 +221,8 @@ const Options = struct {
                 options.user = arg["--user=".len..];
             } else if (std.mem.startsWith(u8, arg, "--lock-cursors=")) {
                 options.lock_cursors = arg["--lock-cursors=".len..];
+            } else if (std.mem.startsWith(u8, arg, "--long-answer=")) {
+                options.long_answer = arg["--long-answer=".len..];
             } else if (std.mem.eql(u8, arg, "--no-version")) {
                 options.offer_version = false;
             } else try rest.append(gpa, arg);

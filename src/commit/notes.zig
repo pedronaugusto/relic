@@ -576,6 +576,9 @@ pub const Notes = struct {
     /// `for_each_note_helper`.
     fn forEach(t: *Notes, io: Io, tree: *IntNode, n: usize, fanout_in: usize, flags: EachFlags, callback: anytype) ErrorNamespace.Error!void {
         const fanout = determineFanout(tree, n, fanout_in);
+        // Some of the name is left for the file, which no more than one
+        // level a byte leaves.
+        if (fanout >= t.rawLen()) return error.MalformedNotesTree;
         var buf: [hash.max_hex_len + hash.max_raw_len + 2]u8 = undefined;
         var i: usize = 0;
         while (i < 16) {
@@ -2042,6 +2045,60 @@ test "a fanout subtree that cannot be read is a named error, and nothing read be
         defer notes.deinit();
         try expect.failure(error.ObjectNotFound, notes.get(io, try Oid.parse(.sha1, "ab" ++ @as([38]u8, @splat('c')))));
     } else |err| try expect.equal(error.ObjectNotFound, err);
+}
+
+test "a notes tree fanned out to the last byte of the name is a named error, listed, pruned or added to" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    const note = try db.write(io, .blob, "a note\n");
+    const empty = try db.write(io, .tree, "");
+    // Two notes under each first digit of the last byte.
+    var tree = bottom: {
+        var b: object.Tree.Builder = .init(gpa, .sha1);
+        defer b.deinit();
+        for (0..16) |digit| for (0..2) |last| {
+            var name: [2]u8 = undefined;
+            try b.add(.file, try std.mem.print(&name, "{x}{x}", .{ digit, last }), note);
+        };
+        const bytes = try b.build();
+        defer gpa.free(bytes);
+        break :bottom try db.write(io, .tree, bytes);
+    };
+    // Above it, a directory under each first digit of every byte before.
+    for (0..19) |_| {
+        var b: object.Tree.Builder = .init(gpa, .sha1);
+        defer b.deinit();
+        for (0..16) |digit| {
+            var name: [2]u8 = undefined;
+            try b.add(.tree, try std.mem.print(&name, "{x}0", .{digit}), if (digit == 0) tree else empty);
+        }
+        const bytes = try b.build();
+        defer gpa.free(bytes);
+        tree = try db.write(io, .tree, bytes);
+    }
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const commit = try r.line(io, &.{ "commit-tree", "-m", "deep", tree.hex(&hex) });
+    defer gpa.free(commit);
+    try r.exec(io, &.{ "update-ref", "refs/notes/commits", commit });
+
+    {
+        var notes = try Notes.open(gpa, io, &repo, "refs/notes/commits", .concatenate);
+        defer notes.deinit();
+        try expect.failure(error.MalformedNotesTree, notes.list(gpa, io));
+    }
+    var notes = try Notes.open(gpa, io, &repo, "refs/notes/commits", .concatenate);
+    defer notes.deinit();
+    // Under the same nineteen bytes, so all of it is read.
+    try notes.add(io, try Oid.parse(.sha1, "00" ++ @as([36]u8, @splat('0')) ++ "ff"), note, null);
+    try expect.failure(error.MalformedNotesTree, notes.writeTree(io));
+    const after = try r.line(io, &.{ "rev-parse", "refs/notes/commits" });
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(commit, after);
 }
 
 test "notes merge under every strategy leaves what git notes merge leaves, and a manual one finishes the same" {

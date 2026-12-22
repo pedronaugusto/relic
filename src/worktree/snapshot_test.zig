@@ -712,3 +712,107 @@ test "a large first capture goes into packs, and a small one after it stays loos
     try expectFile(dest.dir, "d0/f0", "file 0\n");
     try expectFile(dest.dir, "d5/f299", "file 299\n");
 }
+
+/// A tree of `files` blobs and one named `last` beside them, in `db`.
+fn treeOfFiles(db: *odb.Odb, files: usize, last: hash.Oid) !hash.Oid {
+    const io = testing.io;
+    var inner = object.Tree.Builder.init(testing.allocator, .sha1);
+    defer inner.deinit();
+    for (0..files) |i| {
+        var name: [32]u8 = undefined;
+        var text: [32]u8 = undefined;
+        const blob = try db.write(io, .blob, try std.mem.print(&text, "file {d}\n", .{i}));
+        try inner.add(.file, try std.mem.print(&name, "f{d}", .{i}), blob);
+    }
+    const inner_bytes = try inner.build();
+    defer testing.allocator.free(inner_bytes);
+    var root = object.Tree.Builder.init(testing.allocator, .sha1);
+    defer root.deinit();
+    try root.add(.tree, "a", try db.write(io, .tree, inner_bytes));
+    try root.add(.file, "last", last);
+    const bytes = try root.build();
+    defer testing.allocator.free(bytes);
+    return db.write(io, .tree, bytes);
+}
+
+test "a large adoption goes into one pack past the first hundred objects" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source_dir = testing.tmpDir(.{ .iterate = true });
+    defer source_dir.cleanup();
+    var source = try snapshot.Store.open(gpa, io, source_dir.dir, .{});
+    defer source.deinit(io);
+    const last = hash.Hasher.object(.sha1, "blob", "last\n");
+    const tree = try treeOfFiles(&source.db, 300, last);
+    var private = testing.tmpDir(.{ .iterate = true });
+    defer private.cleanup();
+    var store = try snapshot.Store.open(gpa, io, private.dir, .{});
+    defer store.deinit(io);
+
+    // The source lacks the last object: the pack goes, and no tree counts
+    // as taken by what was in it.
+    try expect.failure(error.ObjectNotFound, store.adoptTree(io, &source.db, tree));
+    try expect.equal(@as(usize, 0), store.db.packCount());
+    try expect.equal(@as(u64, 100), store.db.stats.loose_written);
+
+    _ = try source.db.write(io, .blob, "last\n");
+    const saved = try store.adoptTree(io, &source.db, tree);
+    try expectClosure(&store.db, saved.tree);
+    // Two trees and 301 blobs, a hundred of them loose before and a hundred
+    // now.
+    try expect.equal(@as(u64, 200), store.db.stats.loose_written);
+    try expect.equal(@as(usize, 1), store.db.packCount());
+
+    var once_dir = testing.tmpDir(.{ .iterate = true });
+    defer once_dir.cleanup();
+    var once = try snapshot.Store.open(gpa, io, once_dir.dir, .{});
+    defer once.deinit(io);
+    _ = try once.adoptTree(io, &source.db, tree);
+    try expectClosure(&once.db, tree);
+    try expect.equal(@as(u64, 100), once.db.stats.loose_written);
+    try expect.equal(@as(usize, 1), once.db.packCount());
+}
+
+test "an adoption copies a blob past core.bigFileThreshold without holding it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source_dir = testing.tmpDir(.{ .iterate = true });
+    defer source_dir.cleanup();
+    // An object longer than `max_object_bytes` is one the source never
+    // reads whole.
+    var source = try snapshot.Store.open(gpa, io, source_dir.dir, .{ .odb = .{
+        .max_object_bytes = .fromRaw(4096),
+        .packing = .{ .big_file_bytes = 1024 },
+    } });
+    defer source.deinit(io);
+    const big = try gpa.alloc(u8, 100 * 1024);
+    defer gpa.free(big);
+    var random = std.Random.DefaultPrng.init(0);
+    random.random().bytes(big);
+    const tree = try treeOfFiles(&source.db, 3, try source.db.write(io, .blob, big));
+    var private = testing.tmpDir(.{ .iterate = true });
+    defer private.cleanup();
+    var store = try snapshot.Store.open(gpa, io, private.dir, .{});
+    defer store.deinit(io);
+    const saved = try store.adoptTree(io, &source.db, tree);
+    try expectClosure(&store.db, saved.tree);
+    var dest = testing.tmpDir(.{ .iterate = true });
+    defer dest.cleanup();
+    _ = try store.restore(io, saved, dest.dir, .{});
+    try expectFile(dest.dir, "last", big);
+    try expectFile(dest.dir, "a/f2", "file 2\n");
+
+    // Nor does a store that syncs what it took, under the same limits.
+    var durable_dir = testing.tmpDir(.{ .iterate = true });
+    defer durable_dir.cleanup();
+    var durable = try snapshot.Store.open(gpa, io, durable_dir.dir, .{ .durability = .durable, .odb = .{
+        .max_object_bytes = .fromRaw(4096),
+        .packing = .{ .big_file_bytes = 1024 },
+    } });
+    defer durable.deinit(io);
+    const synced = try durable.adoptTree(io, &source.db, tree);
+    var durable_dest = testing.tmpDir(.{ .iterate = true });
+    defer durable_dest.cleanup();
+    _ = try durable.restore(io, synced, durable_dest.dir, .{});
+    try expectFile(durable_dest.dir, "last", big);
+}

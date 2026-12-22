@@ -14,6 +14,7 @@ const odb_mod = @import("../odb/odb.zig");
 const ort = @import("ort.zig");
 const testgit = @import("../testing/git.zig");
 const order = @import("../text.zig").order;
+const shakedown = @import("shakedown");
 
 const Oid = hash.Oid;
 
@@ -185,6 +186,87 @@ test "renames, exact and edited, merge with the other side's changes as git's do
 
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
     try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
+}
+
+test "of two sources alike, a rename is taken from the one git's walk of the trees meets first" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const body = try lines(gpa, "body", 20);
+    defer gpa.free(body);
+    const edited = try std.mem.concat(gpa, u8, &.{ body, "an edit\n" });
+    defer gpa.free(edited);
+    // In a tree `foo-bar` and `foo.h` come before the directory `foo`, and
+    // `foo0` after it.
+    for ([_][]const u8{ "foo-bar", "foo.h", "foo0" }) |beside| {
+        // Moved as it was, and moved with a change of its own.
+        for ([_][]const u8{ body, edited }) |moved| {
+            var repo = try testgit.Repo.init(gpa, io, &.{});
+            defer repo.deinit();
+            try repo.writeFile(io, beside, body);
+            try repo.writeFile(io, "foo/x", body);
+            try commitAll(io, &repo, "base");
+            try repo.exec(io, &.{ "branch", "topic" });
+            try repo.exec(io, &.{ "rm", "-rq", beside, "foo" });
+            try repo.writeFile(io, "new", moved);
+            try commitAll(io, &repo, "main moves one of them");
+            try repo.exec(io, &.{ "checkout", "-q", "topic" });
+            const changed = try std.mem.concat(gpa, u8, &.{ "first\n", body });
+            defer gpa.free(changed);
+            try repo.writeFile(io, beside, changed);
+            try repo.writeFile(io, "foo/z", "z\n");
+            try commitAll(io, &repo, "topic changes the file");
+
+            try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
+            try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
+        }
+    }
+}
+
+/// The most bytes held to merge `files` files of `text`, each given a first
+/// line on one side and a last line on the other.
+fn peakOfMerge(gpa: Allocator, io: Io, files: usize, text: []const u8) !usize {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const headed = try std.mem.concat(gpa, u8, &.{ "first\n", text });
+    defer gpa.free(headed);
+    const tailed = try std.mem.concat(gpa, u8, &.{ text, "last\n" });
+    defer gpa.free(tailed);
+    for ([_][]const u8{ "base", "main", "topic" }, [_][]const u8{ text, headed, tailed }) |name, bytes| {
+        if (std.mem.eql(u8, name, "topic")) try repo.exec(io, &.{ "checkout", "-q", "topic" });
+        for (0..files) |i| {
+            var path: [16]u8 = undefined;
+            try repo.writeFile(io, try std.mem.print(&path, "f{d}", .{i}), bytes);
+        }
+        try commitAll(io, &repo, name);
+        if (std.mem.eql(u8, name, "base")) try repo.exec(io, &.{ "branch", "topic" });
+    }
+    try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
+
+    const tips = try revParsePair(gpa, io, &repo, "main", "topic");
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    const counted = counting.allocator();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(counted, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    var result = try ort.commits(counted, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
+    defer result.deinit();
+    try std.testing.expect(result.isClean());
+    return counting.peak_bytes;
+}
+
+test "a merge holds one file's texts at a time, however many files both sides changed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const text = try lines(gpa, "body", 16 << 10);
+    defer gpa.free(text);
+    const few = try peakOfMerge(gpa, io, 2, text);
+    const many = try peakOfMerge(gpa, io, 8, text);
+    // Six more files, of four texts each, and there is room for one text.
+    if (many > few + text.len) {
+        std.debug.print("2 files: {d} bytes at most, 8 files: {d}\n", .{ few, many });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "a directory rename split is unclean with no path conflicted, as git's merge says" {
@@ -389,7 +471,9 @@ const Scenario = struct {
     /// symbolic link) and its bytes (a link's target).
     const Entry = struct { path: []const u8, mode: u32, bytes: []const u8 };
 
-    const dirs = [_][]const u8{ "", "src", "src/core", "docs", "lib", "lib/util", "assets" };
+    // `src-gen` and `lib.txt` come before `src` and `lib` in a tree, and
+    // after them in byte order.
+    const dirs = [_][]const u8{ "", "src", "src/core", "docs", "lib", "lib/util", "assets", "src-gen", "lib.txt" };
     const words = [_][]const u8{ "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa" };
 
     fn text(s: *Scenario, n_in: usize) ![]const u8 {

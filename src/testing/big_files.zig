@@ -303,6 +303,52 @@ test "git add streams a file past core.bigFileThreshold that nothing converts in
     try std.testing.expectEqualStrings(their_index, our_index);
 }
 
+test "a patch and its counts name a file past core.bigFileThreshold without reading it whole" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "core.bigFileThreshold", "1024");
+    const big = try gpa.alloc(u8, 3 * 1024 * 1024);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    try git.writeFile(io, "big.txt", big);
+    try git.writeFile(io, "small.txt", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    big[0] = 'b';
+    try git.writeFile(io, "big.txt", big);
+    try git.writeFile(io, "small.txt", "two\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "two" });
+
+    var counting: Counting = .init(gpa);
+    const counted = counting.allocator();
+    var repo = try repo_mod.Repository.open(counted, io, git.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    const old = try repo.commitTree(io, try oidOf(gpa, io, &git, "HEAD~1"));
+    const new = try repo.commitTree(io, try oidOf(gpa, io, &git, "HEAD"));
+    var changes = try diff.tree(counted, io, db, .{ .old = old, .new = new }, .{});
+    defer changes.deinit();
+    const drivers: driver.Drivers = .{ .config = repo.configuration() };
+    counting.resetPeak();
+    const before = counting.live_bytes;
+    const counts = try diff.numstat(counted, io, .{ .db = db, .changes = changes.items, .drivers = drivers }, .{});
+    defer counted.free(counts);
+    var mine: Io.Writer.Allocating = .init(counted);
+    defer mine.deinit();
+    try diff.unified(counted, io, &mine.writer, .{ .db = db, .changes = changes.items, .drivers = drivers }, .{});
+    std.testing.expect(counting.peak_bytes - before < big.len / 4) catch |err| {
+        std.debug.print("{d} bytes held\n", .{counting.peak_bytes - before});
+        return err;
+    };
+    try std.testing.expect(counts[0].binary and !counts[1].binary);
+    const theirs = try git.run(io, &.{ "diff", "--no-color", "HEAD~1", "HEAD" });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(theirs, mine.written());
+}
+
 test "git add holds no more of a file past core.bigFileThreshold than the pieces it reads" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -412,7 +458,7 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
             rules.attrs = &attrs;
             _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules });
         } else {
-            try @import("../commit/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard });
+            try @import("../commit/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
         }
         for (all, expected.items) |path, want| {
             const got = try git.readFile(io, path);

@@ -14,17 +14,14 @@ pub const Limit = enum {
     /// A working-tree file read whole to be stored, hashed or compared: 2 GiB. A file past
     /// `core.bigFileThreshold` is streamed instead, so this is the most a read ever holds.
     blob,
-    /// A worktree's `gitdir` file read for the path it names: a path, 4096 bytes.
+    /// A worktree's `gitdir` file: 1 MiB, so a file too long to name a path is one worktree
+    /// that is not there, rather than what stops a listing or a prune of them all.
     gitdir,
-    /// A worktree's `gitdir` file read to judge it for pruning: 1 MiB, so a file too long to
-    /// name a path is judged rather than stopping the prune.
-    gitdir_judged,
 
     fn bytes(limit: Limit) aegis.units.Bytes(u64) {
         return .fromRaw(switch (limit) {
             .blob => 1 << 31,
-            .gitdir => 4096,
-            .gitdir_judged => 1 << 20,
+            .gitdir => 1 << 20,
         });
     }
 };
@@ -71,7 +68,7 @@ test "a read past its limit fails, and a link's target is the link's" {
     const bytes = try file(io, tmp.dir, "gitdir", std.testing.allocator, .gitdir);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("/somewhere/.git\n", bytes);
-    const big = try std.testing.allocator.alloc(u8, 4097);
+    const big = try std.testing.allocator.alloc(u8, (1 << 20) + 1);
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "long", .data = big });

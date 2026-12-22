@@ -147,6 +147,9 @@ pub const OpenOptions = struct {
     object_format: hash.Kind = .sha1,
     /// Where what git warns of in the helper's answers goes.
     warnings: ?*warning.Warnings = null,
+    /// Where what the helper says of a failure is kept past its end, one
+    /// met while it starts included.
+    message: ?*connection.Message = null,
 };
 
 /// One ref to fetch, by the name the helper listed it under.
@@ -214,6 +217,10 @@ pub const Helper = struct {
     kind: hash.Kind = .sha1,
     /// The refs `list` gave last, the helper's own copy.
     listed: []const protocol.RemoteRef = &.{},
+    /// Where each name is in `listed`.
+    listed_at: Names,
+    /// How many names the look-ups by name have compared.
+    compared: usize = 0,
     /// Refs `list` marked `unchanged`, which are not fetched again.
     unchanged: std.StringHashMapUnmanaged(void) = .empty,
     /// What an import brought each ref to.
@@ -227,7 +234,7 @@ pub const Helper = struct {
     pub fn open(gpa: Allocator, io: Io, spec: Spec, options: OpenOptions) Self.Error!*Helper {
         const h = try gpa.create(Helper);
         errdefer gpa.destroy(h);
-        h.* = .{ .gpa = gpa, .io = io, .arena_state = .init(gpa), .name = "", .conn = null, .line = .init(gpa), .object_format = options.object_format, .warnings = options.warnings };
+        h.* = .{ .gpa = gpa, .io = io, .arena_state = .init(gpa), .name = "", .conn = null, .line = .init(gpa), .object_format = options.object_format, .warnings = options.warnings, .listed_at = .{ .compared = &h.compared } };
         errdefer {
             h.line.deinit();
             h.arena_state.deinit();
@@ -249,6 +256,7 @@ pub const Helper = struct {
             else => |e| return e,
         };
         errdefer h.conn.?.deinit(io);
+        h.conn.?.message_to = options.message;
         try h.capabilities();
         if (h.caps.option) {
             _ = try h.option("progress", if (options.progress) "true" else "false", .raw);
@@ -283,6 +291,7 @@ pub const Helper = struct {
         // needs it says so.
         for (h.locks.items) |path| fs.removeLeftover(io, Io.Dir.cwd(), path);
         h.locks.deinit(h.gpa);
+        h.listed_at.deinit(h.gpa);
         h.unchanged.deinit(h.gpa);
         h.fetched.deinit(h.gpa);
         h.refspecs.deinit(h.gpa);
@@ -496,22 +505,23 @@ pub const Helper = struct {
             };
             try refs.append(a, ref);
         }
-        // A symbolic ref has its target's value.
-        for (refs.items) |*ref| {
-            const target = ref.symref_target orelse continue;
-            for (refs.items) |other| if (std.mem.eql(u8, other.name, target)) {
-                ref.oid = other.oid;
-                break;
-            };
-        }
-        out.refs = try refs.toOwnedSlice(a);
-        const kept = try h.arena_state.allocator().alloc(protocol.RemoteRef, out.refs.len);
-        for (out.refs, kept) |ref, *k| {
+        const given = try refs.toOwnedSlice(a);
+        out.refs = given;
+        const kept = try h.arena_state.allocator().alloc(protocol.RemoteRef, given.len);
+        for (given, kept) |ref, *k| {
             k.* = ref;
             k.name = try h.arena_state.allocator().dupe(u8, ref.name);
             if (ref.symref_target) |t| k.symref_target = try h.arena_state.allocator().dupe(u8, t);
         }
+        h.listed_at.clear();
         h.listed = kept;
+        for (kept, 0..) |ref, i| _ = try h.listed_at.add(h.gpa, ref.name, i);
+        // A symbolic ref has its target's value.
+        for (given, kept) |*ref, *k| {
+            const target = ref.symref_target orelse continue;
+            ref.oid = given[h.listed_at.find(target) orelse continue].oid;
+            k.oid = ref.oid;
+        }
         return out;
     }
 
@@ -523,18 +533,16 @@ pub const Helper = struct {
         defer wants.deinit(h.gpa);
         var aliases: std.ArrayList([2][]const u8) = .empty;
         defer aliases.deinit(h.gpa);
+        var asked: Names = .{ .compared = &h.compared };
+        defer asked.deinit(h.gpa);
         for (wants_in) |w| {
             if (h.unchanged.contains(w.name)) continue;
             var name = w.name;
-            for (h.listed) |ref| if (std.mem.eql(u8, ref.name, w.name)) {
-                if (ref.symref_target) |target| name = target;
-                break;
+            if (h.listed_at.find(w.name)) |i| if (h.listed[i].symref_target) |target| {
+                name = target;
             };
             if (name.ptr != w.name.ptr) try aliases.append(h.gpa, .{ try h.arena_state.allocator().dupe(u8, w.name), name });
-            const seen = for (wants.items) |o| {
-                if (std.mem.eql(u8, o.name, name)) break true;
-            } else false;
-            if (!seen) try wants.append(h.gpa, .{ .name = name, .oid = w.oid });
+            if (try asked.add(h.gpa, name, wants.items.len)) try wants.append(h.gpa, .{ .name = name, .oid = w.oid });
         }
         // Room for every want the fetch records and every alias first, so
         // recording the aliases after the fetch, however it ends, cannot fail.
@@ -733,6 +741,11 @@ pub const Helper = struct {
         const a = report.arena.allocator();
         var refs: std.ArrayList(send_pack.RefReport) = .empty;
         var updates: std.ArrayList(std.ArrayList(send_pack.RefReport.Update)) = .empty;
+        var reported: Names = .{ .compared = &h.compared };
+        defer reported.deinit(h.gpa);
+        var pushed: Names = .{ .compared = &h.compared };
+        defer pushed.deinit(h.gpa);
+        for (commands, 0..) |c, i| _ = try pushed.add(h.gpa, c.dst, i);
         // The ref the last status line was about, whether its `ok` opens an
         // update for the `option` lines after it, and whether one is open:
         // git's `hint`, `new_report` and `report`.
@@ -779,15 +792,17 @@ pub const Helper = struct {
                     forced = true;
                 } else message = text;
             }
-            hint = indexOf(refs.items, name);
+            hint = reported.find(name);
             if (hint == null) {
-                if (!knownRef(h.listed, commands, name)) {
+                // git's remote refs: what was listed, and what is pushed.
+                if (h.listed_at.find(name) == null and pushed.find(name) == null) {
                     try h.warn("helper reported unexpected status of {s}", .{name});
                     continue;
                 }
                 try refs.append(a, .{ .name = try a.dupe(u8, name), .status = .no_match });
                 try updates.append(a, .empty);
                 hint = refs.items.len - 1;
+                _ = try reported.add(h.gpa, refs.items[hint.?].name, hint.?);
             } else if (status == .no_match and refs.items[hint.?].status != .no_match) {
                 // A ref already settled keeps its state over `no match`.
                 continue;
@@ -799,7 +814,7 @@ pub const Helper = struct {
             new_update = status == .ok;
         }
         // A ref pushed and never reported is git's `[no match]`.
-        for (commands) |c| if (indexOf(refs.items, c.dst) == null) {
+        for (commands) |c| if (try reported.add(h.gpa, c.dst, refs.items.len)) {
             try refs.append(a, .{ .name = try a.dupe(u8, c.dst), .status = .no_match });
             try updates.append(a, .empty);
         };
@@ -812,8 +827,11 @@ pub const Helper = struct {
     /// each update an `option` named, or by the ref itself.
     fn updatePrivate(h: *Helper, repo: *Repository, commands: []const PushCommand, report: *const send_pack.Report, who: ?object.Signature) ErrorNamespace.Error!void {
         if (h.refspecs.items.len == 0 or h.caps.no_private_update) return;
+        var reported: Names = .{ .compared = &h.compared };
+        defer reported.deinit(h.gpa);
+        for (report.refs, 0..) |r, i| _ = try reported.add(h.gpa, r.name, i);
         for (commands) |c| {
-            const said = report.find(c.dst) orelse continue;
+            const said = report.refs[reported.find(c.dst) orelse continue];
             if (said.status != .ok) continue;
             if (said.updates.len == 0) {
                 try h.movePrivate(repo, c.dst, c.new, who);
@@ -837,6 +855,46 @@ pub const Helper = struct {
     }
 };
 
+/// Where each name of a list is, the first of two alike, found without
+/// reading the list. The names are borrowed.
+const Names = struct {
+    at: std.HashMapUnmanaged([]const u8, usize, Context, std.hash_map.default_max_load_percentage) = .empty,
+    /// Counts every name a look-up compares with another.
+    compared: *usize,
+
+    const Context = struct {
+        compared: *usize,
+
+        pub fn hash(_: Context, name: []const u8) u64 {
+            return std.hash_map.hashString(name);
+        }
+
+        pub fn eql(c: Context, a: []const u8, b: []const u8) bool {
+            c.compared.* += 1;
+            return std.mem.eql(u8, a, b);
+        }
+    };
+
+    fn deinit(n: *Names, gpa: Allocator) void {
+        n.at.deinit(gpa);
+    }
+
+    fn clear(n: *Names) void {
+        n.at.clearRetainingCapacity();
+    }
+
+    /// Whether `name` is new, now at `position`.
+    fn add(n: *Names, gpa: Allocator, name: []const u8, position: usize) Allocator.Error!bool {
+        const entry = try n.at.getOrPutContext(gpa, name, .{ .compared = n.compared });
+        if (!entry.found_existing) entry.value_ptr.* = position;
+        return !entry.found_existing;
+    }
+
+    fn find(n: *const Names, name: []const u8) ?usize {
+        return n.at.getContext(name, .{ .compared = n.compared });
+    }
+};
+
 /// The state git's `push_update_ref_status` reads a reason as, or `null`
 /// for a reason that is only words.
 fn statusNamed(text: []const u8) ?send_pack.RefReport.Status {
@@ -853,21 +911,6 @@ fn statusNamed(text: []const u8) ?send_pack.RefReport.Status {
     };
     for (names) |entry| if (std.mem.eql(u8, text, entry[0])) return entry[1];
     return null;
-}
-
-/// One `option <key> <value>` after an `ok`: `refname`, `old-oid`,
-/// `new-oid` (taken only when it is an object name) or `forced-update`;
-/// any other key is passed over.
-fn indexOf(refs: []const send_pack.RefReport, name: []const u8) ?usize {
-    for (refs, 0..) |r, i| if (std.mem.eql(u8, r.name, name)) return i;
-    return null;
-}
-
-/// Whether git would have the ref among its remote refs: listed, or pushed.
-fn knownRef(listed: []const protocol.RemoteRef, commands: []const PushCommand, name: []const u8) bool {
-    for (listed) |r| if (std.mem.eql(u8, r.name, name)) return true;
-    for (commands) |c| if (std.mem.eql(u8, c.dst, name)) return true;
-    return false;
 }
 
 /// What `get_oid_hex_algop` leaves in an object name it fails to read: the

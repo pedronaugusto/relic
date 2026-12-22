@@ -1,0 +1,385 @@
+//! How a merge ends when something stops it part of the way, against git's:
+//! the same merge in two copies of one repository, the same thing in its
+//! way in both, and what each leaves for whoever finishes it.
+
+const std = @import("std");
+const expect = @import("../testing/expect.zig");
+const Io = std.Io;
+
+const hash = @import("../hash/hash.zig");
+const history = @import("../testing/history.zig");
+const suite = @import("../testing/helpers.zig");
+const testgit = @import("../testing/git.zig");
+const program = @import("../process.zig").program;
+const three_way = @import("../merge/three_way.zig");
+const rebase = @import("../rebase/rebase.zig");
+const merging = @import("merging.zig");
+const sequencer = @import("sequencer.zig");
+const stash = @import("stash.zig");
+
+const Pair = history.Pair;
+const who = history.who;
+
+const merge_state = [_][]const u8{ "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH" };
+const main_logs = [_][]const u8{ "HEAD", "refs/heads/main", "refs/stash" };
+
+/// `main` and `topic` each with a commit of its own, which merge cleanly;
+/// `b` as the base has it on both.
+fn cleanScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "b", "b\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "t", "t\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "m", "m\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main" });
+}
+
+/// git's side of a command, with the hooks on: the harness turns them off.
+/// What it exits with is not asked.
+fn gitWithHooks(pair: *Pair, io: Io, args: []const []const u8) !void {
+    const full = try std.mem.concat(pair.gpa, []const u8, &.{ &.{ "-c", "core.hooksPath=.git/hooks" }, args });
+    defer pair.gpa.free(full);
+    try history.gitMayFail(io, &pair.git, full);
+}
+
+/// The same hook in both copies.
+fn bothHook(pair: *Pair, io: Io, comptime name: []const u8, action: []const u8, data: []const u8) !void {
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try testgit.fixtureHook(pair.gpa, io, r.dir, ".git/hooks/" ++ name, action, data);
+}
+
+test "a clean merge that cannot be committed is left to be concluded or aborted, its autostash with it, as git leaves it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Stopped = enum { signing, pre_merge_commit, commit_msg, empty_message };
+    const cases = [_]struct { by: Stopped, args: []const []const u8, options: merging.Options, err: anyerror }{
+        .{ .by = .signing, .args = &.{ "--no-ff", "--signoff", "-S" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .signing = .{ .sign = .always } }, .err = error.SigningRequiresPrograms },
+        .{ .by = .pre_merge_commit, .args = &.{ "--no-ff", "--signoff" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true }, .err = error.HookRejected },
+        .{ .by = .commit_msg, .args = &.{"--signoff"}, .options = .{ .who = who, .signoff = true }, .err = error.HookRejected },
+        .{ .by = .empty_message, .args = &.{ "-m", "" }, .options = .{ .who = who, .message = "" }, .err = error.EmptyMessage },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("stopped by {t}\n", .{case.by});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, cleanScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.writeFile(io, "b", "dirty\n");
+        switch (case.by) {
+            .signing => try pair.git.setConfig(io, "gpg.program", "no-such-program"),
+            .pre_merge_commit => try bothHook(&pair, io, "pre-merge-commit", "status", "1\n"),
+            .commit_msg => try bothHook(&pair, io, "commit-msg", "status", "1\n"),
+            .empty_message => {},
+        }
+
+        const args = try std.mem.concat(gpa, []const u8, &.{ &.{ "merge", "--no-edit", "--autostash" }, case.args, &.{"topic"} });
+        defer gpa.free(args);
+        try gitWithHooks(&pair, io, args);
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
+        defer runner.deinit();
+        var options = case.options;
+        options.autostash = true;
+        if (case.by == .pre_merge_commit or case.by == .commit_msg) options.hooks = &runner;
+        const target = try merging.resolve(gpa, io, &repo, "topic");
+        try expect.failure(case.err, merging.start(gpa, io, &repo, target, options));
+        try std.testing.expect(try merging.inProgress(io, &repo));
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+
+        try pair.git.exec(io, &.{ "merge", "--abort" });
+        _ = try merging.abort(gpa, io, &repo, .{ .who = who });
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+/// `cleanScript`, with `f` changed on both sides, which conflicts.
+fn conflictScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try cleanScript(io, repo);
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+    try repo.writeFile(io, "f", "topic\n");
+    try repo.exec(io, &.{ "add", "f" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic f" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "f", "main\n");
+    try repo.exec(io, &.{ "add", "f" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main f" });
+}
+
+test "an abort that fails part of the way still names the autostashed work, and the next one brings it back" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // What each holds another git's lock on: `ORIG_HEAD`'s write, then
+    // `AUTO_MERGE`'s removal, each after the index is reset.
+    for ([_][]const u8{ ".git/ORIG_HEAD.lock", ".git/AUTO_MERGE.lock" }) |held| {
+        errdefer std.debug.print("held: {s}\n", .{held});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.writeFile(io, "b", "dirty\n");
+            try history.gitMayFail(io, r, &.{ "merge", "-q", "--autostash", "topic" });
+        }
+        const stashed = try pair.ours.line(io, &.{ "rev-parse", "--verify", "MERGE_AUTOSTASH" });
+        defer gpa.free(stashed);
+
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        try pair.ours.writeFile(io, held, "");
+        try expect.failure(error.LockHeld, merging.abort(gpa, io, &repo, .{ .who = who }));
+        try pair.ours.dir.deleteFile(io, held);
+        const named = try pair.ours.line(io, &.{ "rev-parse", "--verify", "MERGE_AUTOSTASH" });
+        defer gpa.free(named);
+        try std.testing.expectEqualStrings(stashed, named);
+
+        try pair.git.exec(io, &.{ "merge", "--abort" });
+        try expect.equal(stash.Restored.applied, (try merging.abort(gpa, io, &repo, .{ .who = who })).?);
+        try history.expectSameState(&pair, io, &merge_state, &.{"refs/stash"});
+        const b = try pair.ours.readFile(io, "b");
+        defer gpa.free(b);
+        try std.testing.expectEqualStrings("dirty\n", b);
+    }
+}
+
+test "what pre-commit stages is in the commit that concludes a merge or a pick, as it is in git commit's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "merge", "cherry-pick" }) |operation| {
+        errdefer std.debug.print("{s}\n", .{operation});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try history.gitMayFail(io, r, &.{ operation, "topic" });
+            try r.writeFile(io, "f", "resolved\n");
+            try r.exec(io, &.{ "add", "f" });
+        }
+        try bothHook(&pair, io, "pre-commit", "commit_record", "stage");
+
+        const merges = std.mem.eql(u8, operation, "merge");
+        try gitWithHooks(&pair, io, if (merges) &.{ "commit", "-q", "--no-edit" } else &.{ "cherry-pick", "--continue" });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
+        defer runner.deinit();
+        if (merges) {
+            // `--no-edit` keeps the list of conflicts, a comment.
+            _ = try merging.conclude(gpa, io, &repo, .{ .who = who, .hooks = &runner, .cleanup = .whitespace });
+        } else {
+            var outcome = try sequencer.proceed(gpa, io, &repo, .{ .who = who, .hooks = &runner });
+            defer outcome.deinit();
+            try std.testing.expect(outcome.stopped == null);
+        }
+        const generated = try pair.ours.line(io, &.{ "show", "HEAD:gen.txt" });
+        defer gpa.free(generated);
+        try std.testing.expectEqualStrings("generated", generated);
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+test "a conflict left in the index refuses the conclusion before pre-commit runs, and a pick's names the path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "merge", "cherry-pick" }) |operation| {
+        errdefer std.debug.print("{s}\n", .{operation});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try history.gitMayFail(io, r, &.{ operation, "topic" });
+        try bothHook(&pair, io, "pre-commit", "commit_record", "stage");
+
+        const merges = std.mem.eql(u8, operation, "merge");
+        try gitWithHooks(&pair, io, if (merges) &.{ "commit", "-q", "--no-edit" } else &.{ "cherry-pick", "--continue" });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
+        defer runner.deinit();
+        if (merges) {
+            try expect.failure(error.UnresolvedConflicts, merging.conclude(gpa, io, &repo, .{ .who = who, .hooks = &runner }));
+        } else {
+            var blocked: three_way.Blocked = .{};
+            try expect.failure(error.UnresolvedConflicts, sequencer.proceed(gpa, io, &repo, .{ .who = who, .hooks = &runner, .blocked = &blocked }));
+            try std.testing.expectEqualStrings("f", blocked.path());
+        }
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try std.testing.expect(try r.readOptional(io, "gen.txt") == null);
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+test "a short name a commit and a blob begin with is the commit's, for a merge and in a sheet" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, cleanScript);
+    defer pair.deinit();
+    const topic = try pair.ours.line(io, &.{ "rev-parse", "topic" });
+    defer gpa.free(topic);
+    var buffer: [32]u8 = undefined;
+    const twin = try testgit.textNamed(&buffer, "", topic[0..4]);
+
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    _ = try repo.objectDatabase().write(io, .blob, twin);
+    try expect.failure(error.AmbiguousPrefix, repo.objectDatabase().findPrefix(io, topic[0..4]));
+    const named: hash.Oid = try .parse(.sha1, topic);
+    try expect.equal(named, (try merging.resolve(gpa, io, &repo, topic[0..4])).oid);
+    var sheet: sequencer.ResolverContext = .{ .repo = &repo, .io = io };
+    try expect.equal(named, (try sheet.resolve(topic[0..4])).?.oid);
+    // Too few digits name nothing.
+    try expect.failure(error.NotACommit, merging.resolve(gpa, io, &repo, topic[0..3]));
+    try std.testing.expect(try sheet.resolve(topic[0..3]) == null);
+}
+
+test "a stop concluded with a message of nothing but sign-offs is refused, as git commit refuses it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "merge", "cherry-pick" }) |operation| {
+        errdefer std.debug.print("{s}\n", .{operation});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try history.gitMayFail(io, r, &.{ operation, "topic" });
+            try r.writeFile(io, "f", "resolved\n");
+            try r.exec(io, &.{ "add", "f" });
+            try r.writeFile(io, ".git/MERGE_MSG", "Signed-off-by: Fixture <fixture@example.com>\n");
+        }
+        const merges = std.mem.eql(u8, operation, "merge");
+        pair.git.report_failures = false;
+        try expect.failure(error.GitFailed, pair.git.exec(io, if (merges) &.{ "commit", "-q", "--no-edit" } else &.{ "cherry-pick", "--continue" }));
+        pair.git.report_failures = true;
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        if (merges) {
+            try expect.failure(error.EmptyMessage, merging.conclude(gpa, io, &repo, .{ .who = who }));
+        } else {
+            try expect.failure(error.EmptyMessage, sequencer.proceed(gpa, io, &repo, .{ .who = who }));
+        }
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+/// `topic` one commit ahead of `main`, changing and adding a file with a
+/// filter; every blob is as the filter cleans it.
+fn filteredAheadScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try repo.writeFile(io, "a.up", "HELLO\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "a.up", "TOPIC\n");
+    try repo.writeFile(io, "new.up", "NEW\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+}
+
+test "a fast-forward writes files through their required filter, in a merge, a pick and a rebase, and changes nothing where it cannot run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
+    defer gpa.free(smudge);
+    const Operation = enum { merge, pick, rebase };
+    for ([_]Operation{ .merge, .pick, .rebase }) |operation| {
+        errdefer std.debug.print("{t}\n", .{operation});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, filteredAheadScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "filter.up.clean", clean);
+            try r.setConfig(io, "filter.up.smudge", smudge);
+            try r.setConfig(io, "filter.up.required", "true");
+        }
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        const programs: program.Programs = .{ .environ = &pair.env };
+        const topic = try merging.resolve(gpa, io, &repo, "topic");
+        switch (operation) {
+            .merge => {
+                try expect.failure(error.UnsupportedAttribute, merging.start(gpa, io, &repo, topic, .{ .who = who }));
+                try expectHello(io, &pair);
+                try pair.git.exec(io, &.{ "merge", "-q", "topic" });
+                var outcome = try merging.start(gpa, io, &repo, topic, .{ .who = who, .filters = &drivers, .programs = programs });
+                defer outcome.deinit();
+                try expect.equal(merging.Outcome.Result.fast_forward, outcome.result);
+            },
+            .pick => {
+                try expect.failure(error.UnsupportedAttribute, sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true }));
+                try expectHello(io, &pair);
+                try pair.git.exec(io, &.{ "cherry-pick", "--ff", "topic" });
+                var outcome = try sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true, .filters = &drivers, .programs = programs });
+                defer outcome.deinit();
+            },
+            .rebase => {
+                try pair.git.exec(io, &.{ "rebase", "-q", "topic" });
+                var outcome = try rebase.start(gpa, io, &repo, topic.oid, .{ .who = who, .onto_name = "topic", .filters = &drivers, .programs = programs });
+                defer outcome.deinit();
+            },
+        }
+        const written = try pair.ours.readFile(io, "new.up");
+        defer gpa.free(written);
+        try std.testing.expectEqualStrings("new\n", written);
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+/// `filteredAheadScript`'s `main` as it was, nothing of `topic`'s there.
+fn expectHello(io: Io, pair: *Pair) !void {
+    const a = try pair.ours.readFile(io, "a.up");
+    defer pair.gpa.free(a);
+    try std.testing.expectEqualStrings("HELLO\n", a);
+    try std.testing.expect(try pair.ours.readOptional(io, "new.up") == null);
+}
+
+test "branch.<name>.mergeOptions decides the autostash and the signature check over merge's settings, and the caller over both" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cases = [_]struct { setting: []const u8, config: []const u8, args: []const []const u8 = &.{}, given: ?bool = null, stashes: bool }{
+        .{ .setting = "--autostash", .config = "false", .stashes = true },
+        .{ .setting = "--no-autostash", .config = "true", .stashes = false },
+        .{ .setting = "--no-autostash", .config = "false", .args = &.{"--autostash"}, .given = true, .stashes = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} over {s}\n", .{ case.setting, case.config });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "merge.autoStash", case.config);
+            try r.setConfig(io, "branch.main.mergeOptions", case.setting);
+            try r.writeFile(io, "b", "dirty\n");
+        }
+        const args = try std.mem.concat(gpa, []const u8, &.{ &.{"merge"}, case.args, &.{"topic"} });
+        defer gpa.free(args);
+        try history.gitMayFail(io, &pair.git, args);
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        const target = try merging.resolve(gpa, io, &repo, "topic");
+        var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .autostash = case.given });
+        defer outcome.deinit();
+        try expect.equal(case.stashes, outcome.autostash != null);
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, cleanScript);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "branch.main.mergeOptions", "--verify-signatures");
+    pair.git.report_failures = false;
+    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "merge", "--no-edit", "topic" }));
+    pair.git.report_failures = true;
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const target = try merging.resolve(gpa, io, &repo, "topic");
+    try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, target, .{ .who = who }));
+    const programs: program.Programs = .{ .environ = &pair.env };
+    try expect.failure(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs } }));
+    try history.expectSameState(&pair, io, &.{ "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_AUTOSTASH" }, &main_logs);
+}

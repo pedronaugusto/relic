@@ -34,6 +34,7 @@ const http_backend = core.http_backend;
 const decimal = core.text.decimal;
 const lfs = @import("../lfs.zig");
 const locks = @import("../locks.zig");
+const go_text = @import("../go_text.zig");
 const lock_store = @import("lock_store.zig");
 const server = @import("store.zig");
 
@@ -352,10 +353,11 @@ pub const Session = struct {
     }
 
     fn lock(s: *Session, arena: Allocator, req: Request, user: Who) Error!void {
-        const path = req.arg("path") orelse return s.status(400, &.{}, &.{"no path"});
+        // Kept as JSON keeps it, so the lock is found by the same path again.
+        const path = try go_text.replaced(arena, req.arg("path") orelse return s.status(400, &.{}, &.{"no path"}));
         var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get());
         defer table.deinit();
-        for (table.list) |l| if (std.mem.eql(u8, l.path, path)) {
+        for (table.list) |l| if (go_text.same(l.path, path)) {
             return s.status(409, try lockArgs(arena, l), &.{"already locked"});
         };
         var raw: [16]u8 = undefined;
@@ -374,19 +376,19 @@ pub const Session = struct {
         const all = try lock_store.read(arena, s.io, s.git_dir.get());
         var matching: std.ArrayList(locks.Lock) = .empty;
         for (all) |l| {
-            if (req.arg("path")) |p| if (!std.mem.eql(u8, l.path, p)) continue;
+            if (req.arg("path")) |p| if (!go_text.same(l.path, p)) continue;
             if (req.arg("id")) |i| if (!std.mem.eql(u8, l.id, i)) continue;
             try matching.append(arena, l);
         }
         const limit = if (req.arg("limit")) |t| (decimal.goInt(usize, t) orelse s.options.lock_page) else s.options.lock_page;
-        const page = lock_store.paged(matching.items, req.arg("cursor"), if (limit == 0) s.options.lock_page else limit);
+        const page = try lock_store.paged(arena, matching.items, req.arg("cursor"), if (limit == 0) s.options.lock_page else limit);
         var lines: std.ArrayList([]const u8) = .empty;
         for (page.locks) |l| {
             try lines.append(arena, try arena.print("lock {s}", .{l.id}));
             try lines.append(arena, try arena.print("path {s} {s}", .{ l.id, l.path }));
             try lines.append(arena, try arena.print("locked-at {s} {s}", .{ l.id, try timeText(arena, l) }));
             if (l.owner) |owner| try lines.append(arena, try arena.print("ownername {s} {s}", .{ l.id, owner }));
-            const ours = if (user.name) |me| if (l.owner) |o| std.mem.eql(u8, o, me) else false else false;
+            const ours = if (user.name) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
             try lines.append(arena, try arena.print("owner {s} {s}", .{ l.id, if (ours) "ours" else "theirs" }));
         }
         const args: []const []const u8 = if (page.next) |next_id| &.{try arena.print("next-cursor={s}", .{next_id})} else &.{};
@@ -400,7 +402,7 @@ pub const Session = struct {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return s.status(404, &.{}, &.{"no such lock"});
         const held = table.list[at];
-        const mine = if (user.name) |me| if (held.owner) |o| std.mem.eql(u8, o, me) else false else false;
+        const mine = if (user.name) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
         if (!mine) {
             const force = if (req.arg("force")) |f| std.mem.eql(u8, f, "true") else false;
             if (!force) return s.status(403, &.{}, &.{"the lock is someone else's"});

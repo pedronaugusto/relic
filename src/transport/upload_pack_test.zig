@@ -25,9 +25,11 @@ const local = @import("local.zig");
 const upload_pack_mod = @import("upload_pack.zig");
 const transport = @import("transport.zig");
 const pkt_line = @import("../codec.zig").pkt_line;
+const protocol = @import("../wire.zig").protocol;
 const program = @import("../process.zig").program;
 const testnet = @import("../testing/net.zig");
 const order = @import("../text.zig").order;
+const shakedown = @import("shakedown");
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
@@ -118,6 +120,97 @@ fn sortLines(gpa: Allocator, text: []const u8) ![]u8 {
     return std.mem.join(gpa, "\n", lines.items);
 }
 
+/// One request a server that keeps nothing between requests is asked, as
+/// git's and as relic's answer it.
+const Request = struct {
+    remote_path: []const u8,
+    version: protocol.Version,
+    text: []const u8,
+    options: upload_pack_mod.Options = .{},
+
+    /// relic's answer into `out`, the repository opened for it alone.
+    fn ours(r: Request, gpa: Allocator, io: Io, out: *Io.Writer) !void {
+        var remote = try local.Remote.open(gpa, io, r.remote_path, .{});
+        defer remote.deinit(io);
+        var options = r.options;
+        options.stateless = true;
+        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, r.version, options);
+        var fixed: Io.Reader = .fixed(r.text);
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var in = fixed.limited(.unlimited, &buffer);
+        try server.serveRequest(out, &in.interface);
+    }
+
+    /// git's answer, the caller's; `error.GitFailed` when it dies on it.
+    fn theirs(r: Request, gpa: Allocator, io: Io) ![]u8 {
+        var env = try testremote.environ(gpa);
+        defer env.deinit();
+        if (r.version == .v2) try env.put("GIT_PROTOCOL", "version=2");
+        return testremote.gitInputEnv(gpa, io, Io.Dir.cwd(), &env, &.{ "upload-pack", "--stateless-rpc", r.remote_path }, r.text, false);
+    }
+};
+
+/// A fetch of `want` in `version`, `lines` between the want and the `done`;
+/// `caps` are what a v0 client asks for.
+fn fetchRequest(w: *Io.Writer, version: protocol.Version, want: []const u8, caps: []const u8, lines: []const []const u8) !void {
+    if (version == .v2) {
+        try pkt_line.write(w, "command=fetch\n");
+        try pkt_line.delim(w);
+        try pkt_line.print(w, "want {s}\n", .{want});
+        for (lines) |line| try pkt_line.print(w, "{s}\n", .{line});
+        try pkt_line.write(w, "done\n");
+        return pkt_line.flush(w);
+    }
+    try pkt_line.print(w, "want {s}{s}\n", .{ want, caps });
+    for (lines) |line| try pkt_line.print(w, "{s}\n", .{line});
+    try pkt_line.flush(w);
+    try pkt_line.write(w, "done\n");
+}
+
+/// What `rev` names in the repository at `path`, the caller's.
+fn revParse(gpa: Allocator, io: Io, path: []const u8, rev: []const u8) ![]u8 {
+    const said = try testremote.gitInput(gpa, io, Io.Dir.cwd(), &.{ "--git-dir", path, "rev-parse", rev }, "");
+    defer gpa.free(said);
+    return gpa.dupe(u8, std.mem.trimEnd(u8, said, "\n"));
+}
+
+test "a depth is one git's upload-pack takes, a positive int, in v2 and v0, relative or not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    const tip = try revParse(gpa, io, bare, "main");
+    defer gpa.free(tip);
+    const Case = struct { depth: []const u8, taken: bool };
+    for ([_]Case{
+        .{ .depth = "deepen 4294967295", .taken = false },
+        .{ .depth = "deepen 2147483648", .taken = false },
+        .{ .depth = "deepen 0", .taken = false },
+        .{ .depth = "deepen -1", .taken = false },
+        .{ .depth = "deepen 2147483647", .taken = true },
+        .{ .depth = "deepen 2147483646", .taken = true },
+    }) |case| for ([_]protocol.Version{ .v2, .v0 }) |version| for ([_]bool{ false, true }) |relative| {
+        errdefer std.debug.print("{s}, relative {}, in {t}\n", .{ case.depth, relative, version });
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        // v2 says it in a line, v0 among the capabilities.
+        const lines: []const []const u8 = if (relative and version == .v2) &.{ case.depth, "deepen-relative" } else &.{case.depth};
+        try fetchRequest(&text.writer, version, tip, if (relative) " side-band-64k deepen-relative" else " side-band-64k", lines);
+        const request: Request = .{ .remote_path = bare, .version = version, .text = text.written() };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        if (case.taken) {
+            gpa.free(try request.theirs(gpa, io));
+            try request.ours(gpa, io, &out.writer);
+        } else {
+            try expect.failure(error.GitFailed, request.theirs(gpa, io));
+            try expect.failure(error.ProtocolError, request.ours(gpa, io, &out.writer));
+        }
+    };
+}
+
 test "git clones from relic's upload-pack what it clones from its own, in v2 and v0, whole, shallow and filtered" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -195,6 +288,294 @@ test "git clones from relic's upload-pack what it clones from its own, in v2 and
     };
 }
 
+/// A bare repository whose `main` is `commits` commits long, a day apart,
+/// and whose `apart` is one commit of a history of its own, each object
+/// loose.
+fn longHistory(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {
+    var repo = try testgit.Repo.init(gpa, io, &.{"--bare"});
+    errdefer repo.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (1..commits + 1) |mark| {
+        try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter C <c@example.com> {d} +0000\ndata 0\n", .{ mark, 1_600_000_000 + mark * 86400 });
+        if (mark > 1) try stream.print(gpa, "from :{d}\n", .{mark - 1});
+        try stream.print(gpa, "M 100644 inline file\ndata 4\n{d:0>4}\n\n", .{mark});
+    }
+    try stream.print(gpa, "commit refs/heads/apart\ncommitter C <c@example.com> {d} +0000\ndata 0\nM 100644 inline file\ndata 5\napart\n\n", .{1_600_000_000 + commits * 86400});
+    try stream.appendSlice(gpa, "done\n");
+    const out = try testremote.gitInput(gpa, io, repo.dir, &.{ "-c", "fastimport.unpackLimit=100000", "fast-import", "--quiet", "--done" }, stream.items);
+    gpa.free(out);
+    return repo;
+}
+
+test "whether the server is ready is answered as git answers it, and reads each commit once however many haves it does not have" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const commits = 60;
+    var source = try longHistory(gpa, io, commits);
+    defer source.deinit();
+    const path = try source.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const tip = try revParse(gpa, io, path, "main");
+    defer gpa.free(tip);
+    const below = try revParse(gpa, io, path, "main~1");
+    defer gpa.free(below);
+    const first = try revParse(gpa, io, path, std.fmt.comptimePrint("main~{d}", .{commits - 1}));
+    defer gpa.free(first);
+    const apart = try revParse(gpa, io, path, "apart");
+    defer gpa.free(apart);
+
+    // Two wants that reach the common commit; then one that never does,
+    // so the server is never ready.
+    for ([_][]const u8{ below, apart }) |other| {
+        var opened: [2]u64 = undefined;
+        for ([_]usize{ 1, 100 }, &opened) |unknown, *count| {
+            var text: Io.Writer.Allocating = .init(gpa);
+            defer text.deinit();
+            const w = &text.writer;
+            try pkt_line.print(w, "want {s} multi_ack_detailed side-band-64k\n", .{tip});
+            try pkt_line.print(w, "want {s}\n", .{other});
+            try pkt_line.flush(w);
+            try pkt_line.print(w, "have {s}\n", .{first});
+            for (1..unknown + 1) |i| try pkt_line.print(w, "have {x:0>40}\n", .{i});
+            try pkt_line.flush(w);
+            const request: Request = .{ .remote_path = path, .version = .v0, .text = text.written() };
+            const theirs = try request.theirs(gpa, io);
+            defer gpa.free(theirs);
+            var ours: Io.Writer.Allocating = .init(gpa);
+            defer ours.deinit();
+            const faults = try shakedown.FaultIo.init(gpa, io, .{});
+            defer faults.deinit();
+            try request.ours(gpa, faults.io(), &ours.writer);
+            count.* = faults.count(.dirOpenFile);
+            try testing.expectEqualStrings(theirs, ours.written());
+            try expect.equal(!std.mem.eql(u8, other, apart), std.mem.find(u8, theirs, " ready\n") != null);
+        }
+        // A have not here is looked for and no more. Reading the history
+        // again for each would open sixty and more.
+        try testing.expect(opened[1] <= opened[0] + 10 * 99);
+    }
+}
+
+test "a v0 want a ref has moved past since it was advertised is taken over HTTP and refused over a pipe, as git's upload-pack does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const new = try revParse(gpa, io, bare, "main");
+    defer gpa.free(new);
+    const old = try revParse(gpa, io, bare, "main~1");
+    defer gpa.free(old);
+    const old_tag = try revParse(gpa, io, bare, "v6");
+    defer gpa.free(old_tag);
+    const said = try git(gpa, io, root.dir, &env, &.{ "--git-dir", bare, "commit-tree", "-m", "of no ref", "main^{tree}" });
+    defer gpa.free(said);
+    const unnamed = std.mem.trimEnd(u8, said, "\n");
+
+    // The client reads the refs, and then they move.
+    gpa.free(try git(gpa, io, root.dir, &env, &.{ "--git-dir", bare, "update-ref", "refs/heads/main", old }));
+    {
+        var remote = try local.Remote.open(gpa, io, bare, .{});
+        defer remote.deinit(io);
+        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{ .stateless = true });
+        var advertised: Io.Writer.Allocating = .init(gpa);
+        defer advertised.deinit();
+        try server.advertise(&advertised.writer);
+        for ([_][]const u8{ old, old_tag }) |oid| try testing.expect(std.mem.find(u8, advertised.written(), oid) != null);
+    }
+    gpa.free(try git(gpa, io, root.dir, &env, &.{ "--git-dir", bare, "update-ref", "refs/heads/main", new }));
+    gpa.free(try git(gpa, io, root.dir, &env, &.{ "--git-dir", bare, "tag", "-d", "v6" }));
+
+    const Case = struct { want: []const u8, taken: bool };
+    for ([_]Case{
+        .{ .want = old, .taken = true },
+        .{ .want = old_tag, .taken = true },
+        .{ .want = unnamed, .taken = false },
+        .{ .want = "1111111111111111111111111111111111111111", .taken = false },
+    }) |case| {
+        errdefer std.debug.print("want {s}\n", .{case.want});
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try fetchRequest(&text.writer, .v0, case.want, " side-band-64k", &.{});
+        const request: Request = .{ .remote_path = bare, .version = .v0, .text = text.written() };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        if (case.taken) {
+            const theirs = try request.theirs(gpa, io);
+            defer gpa.free(theirs);
+            try request.ours(gpa, io, &out.writer);
+            for ([_][]const u8{ theirs, out.written() }) |answer| try testing.expect(std.mem.find(u8, answer, "\x01PACK") != null);
+        } else {
+            try expect.failure(error.GitFailed, request.theirs(gpa, io));
+            try expect.failure(error.NotOurRef, request.ours(gpa, io, &out.writer));
+        }
+
+        // Over a pipe the refs are those this server just sent.
+        try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "upload-pack", bare }, text.written(), false));
+        var remote = try local.Remote.open(gpa, io, bare, .{});
+        defer remote.deinit(io);
+        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{});
+        var fixed: Io.Reader = .fixed(text.written());
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var in = fixed.limited(.unlimited, &buffer);
+        out.clearRetainingCapacity();
+        try expect.failure(error.NotOurRef, server.serve(&out.writer, &in.interface));
+    }
+}
+
+test "the v0 wants the refs reach are found by one walk of the history, however many there are" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try longHistory(gpa, io, 160);
+    defer source.deinit();
+    const path = try source.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const listed = try testremote.gitInput(gpa, io, source.dir, &.{ "rev-list", "--skip=100", "--max-count=20", "main" }, "");
+    defer gpa.free(listed);
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 1, 20 }, &opened) |wants, *count| {
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        var it = std.mem.tokenizeScalar(u8, listed, '\n');
+        for (0..wants) |i| try pkt_line.print(&text.writer, "want {s}{s}\n", .{ it.next().?, if (i == 0) " side-band-64k" else "" });
+        try pkt_line.flush(&text.writer);
+        try pkt_line.write(&text.writer, "done\n");
+        const request: Request = .{ .remote_path = path, .version = .v0, .text = text.written(), .options = .{ .allow_reachable = true } };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        try request.ours(gpa, faults.io(), &out.writer);
+        try testing.expect(std.mem.find(u8, out.written(), "\x01PACK") != null);
+        count.* = faults.count(.dirOpenFile);
+    }
+    // The pack is the same one. A walk for each want would open more than a
+    // hundred commits for every one of the nineteen.
+    try testing.expect(opened[1] <= opened[0] + 5 * 19);
+}
+
+test "a v2 command with no arguments needs no delimiter before its flush, as git's upload-pack takes it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    for ([_][]const u8{ "0014command=ls-refs\n0000", "0014command=ls-refs\n00010000" }) |text| {
+        const request: Request = .{ .remote_path = bare, .version = .v2, .text = text };
+        const theirs = try request.theirs(gpa, io);
+        defer gpa.free(theirs);
+        try testing.expect(std.mem.find(u8, theirs, " refs/heads/main\n") != null);
+        var ours: Io.Writer.Allocating = .init(gpa);
+        defer ours.deinit();
+        try request.ours(gpa, io, &ours.writer);
+        try testing.expectEqualStrings(theirs, ours.written());
+    }
+}
+
+test "a v0 client that asks for no side band is sent the pack as it is, as git's upload-pack sends it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const path = try gpa.print("{s}/repo.git", .{root_path});
+    defer gpa.free(path);
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    // A pack longer than what is buffered on the way to the client.
+    const big = try gpa.alloc(u8, 5 * pkt_line.max_line);
+    defer gpa.free(big);
+    var prng: std.Random.DefaultPrng = .init(1);
+    prng.random().bytes(big);
+    try source.writeFile(io, "big.bin", big);
+    try source.exec(io, &.{ "add", "big.bin" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "big" });
+    try source.exec(io, &.{ "clone", "-q", "--bare", ".", path });
+    const tip = try revParse(gpa, io, path, "HEAD");
+    defer gpa.free(tip);
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try fetchRequest(&text.writer, .v0, tip, "", &.{});
+    const request: Request = .{ .remote_path = path, .version = .v0, .text = text.written() };
+    const theirs = try request.theirs(gpa, io);
+    defer gpa.free(theirs);
+    var ours: Io.Writer.Allocating = .init(gpa);
+    defer ours.deinit();
+    try request.ours(gpa, io, &ours.writer);
+
+    for ([_][]const u8{ theirs, ours.written() }) |answer| {
+        const nak = "0008NAK\n";
+        try testing.expect(std.mem.startsWith(u8, answer, nak));
+        var into = try testgit.Repo.init(gpa, io, &.{"--bare"});
+        defer into.deinit();
+        gpa.free(try testremote.gitInput(gpa, io, into.dir, &.{ "index-pack", "--stdin", "--strict" }, answer[nak.len..]));
+        const blob = try gpa.print("{s}:big.bin", .{tip});
+        defer gpa.free(blob);
+        const got = try testremote.gitInput(gpa, io, into.dir, &.{ "cat-file", "blob", blob }, "");
+        defer gpa.free(got);
+        try testing.expect(std.mem.eql(u8, big, got));
+    }
+}
+
+test "a date or an exclusion that leaves no commit to send is refused, as git's upload-pack refuses it, and nothing is cloned" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const shell_helper = try gpa.dupe(u8, suite.path(.upload_pack_helper));
+    defer gpa.free(shell_helper);
+    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, shell_helper, '\\', '/');
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    const url = try gpa.print("file://{s}", .{bare});
+    defer gpa.free(url);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+
+    const Case = struct { arg: []const u8, since: ?Io.Timestamp = null, exclude: []const []const u8 = &.{} };
+    const cases = [_]Case{
+        .{ .arg = "--shallow-since=4000000000", .since = .fromNanoseconds(4_000_000_000 * std.time.ns_per_s) },
+        .{ .arg = "--shallow-exclude=main", .exclude = &.{"main"} },
+    };
+    for ([_][]const u8{ "2", "0" }) |version| for (cases) |case| {
+        errdefer std.debug.print("{s} in protocol v{s}\n", .{ case.arg, version });
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const version_setting = try gpa.print("protocol.version={s}", .{version});
+        defer gpa.free(version_setting);
+        for ([_]?[]const u8{ null, shell_helper }) |upload_pack| {
+            var args: std.ArrayList([]const u8) = .empty;
+            defer args.deinit(gpa);
+            try args.appendSlice(gpa, &.{ "-c", version_setting, "clone", "-q", "--no-checkout" });
+            if (upload_pack) |p| try args.appendSlice(gpa, &.{ "--upload-pack", p });
+            try args.appendSlice(gpa, &.{ case.arg, url, "by-git" });
+            try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, tmp.dir, &env, args.items, "", false));
+        }
+
+        // relic's client is told why.
+        try tmp.dir.createDirPath(io, "by-relic");
+        var into = try tmp.dir.openDir(io, "by-relic", .{ .iterate = true });
+        defer into.close(io);
+        const setting = try gpa.print("[protocol]\nversion = {s}\n", .{version});
+        defer gpa.free(setting);
+        var config = try config_mod.Config.parseText(gpa, setting, .command);
+        defer config.deinit();
+        try expect.failure(error.RemoteError, clone_mod.clone(gpa, io, url, into, .{
+            .who = test_who,
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .config = &config,
+            .shallow_since = case.since,
+            .shallow_exclude = case.exclude,
+        }));
+    };
+}
+
 test "git deepens, unshallows and fetches again from relic's upload-pack as from its own" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -244,6 +625,55 @@ test "git deepens, unshallows and fetches again from relic's upload-pack as from
             }
             try expectSame(gpa, io, &env, a, b);
         }
+    }
+}
+
+test "a ref whose object is gone, and a tag of one, are listed as git's upload-pack lists them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    const url = try gpa.print("file://{s}", .{bare});
+    defer gpa.free(url);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var dir = try Io.Dir.cwd().openDir(io, bare, .{});
+    defer dir.close(io);
+
+    // Tags of a blob, and of a tag, that are then taken away.
+    const blob = try testremote.gitInputEnv(gpa, io, dir, &env, &.{ "hash-object", "-w", "--stdin" }, "lost\n", true);
+    defer gpa.free(blob);
+    const blob_hex = std.mem.trimEnd(u8, blob, "\r\n");
+    gpa.free(try git(gpa, io, dir, &env, &.{ "tag", "-a", "-m", "t", "of-lost", blob_hex }));
+    gpa.free(try git(gpa, io, dir, &env, &.{ "tag", "-a", "-m", "t", "inner", "main" }));
+    gpa.free(try git(gpa, io, dir, &env, &.{ "tag", "-a", "-m", "t", "of-inner", "inner" }));
+    const inner = try git(gpa, io, dir, &env, &.{ "rev-parse", "inner" });
+    defer gpa.free(inner);
+    gpa.free(try git(gpa, io, dir, &env, &.{ "tag", "-d", "inner" }));
+    for ([_][]const u8{ blob_hex, std.mem.trimEnd(u8, inner, "\r\n") }) |hex| {
+        const path = try gpa.print("objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+        defer gpa.free(path);
+        try dir.deleteFile(io, path);
+    }
+    try dir.writeFile(io, .{ .sub_path = "refs/heads/gone", .data = "1234567890123456789012345678901234567890\n" });
+
+    const theirs = try git(gpa, io, dir, &env, &.{ "ls-remote", url });
+    defer gpa.free(theirs);
+    try testing.expect(std.mem.find(u8, theirs, "refs/heads/gone") != null);
+    for ([_]bool{ true, false }) |v2| {
+        var session = try transport.Session.open(gpa, io, url, .{ .service = .upload_pack }, .{ .means = testnet.means(null), .protocol_v2 = v2 });
+        defer session.deinit(io);
+        var refs = try session.listRefs(gpa, io, &.{});
+        defer refs.deinit();
+        var ours: std.ArrayList(u8) = .empty;
+        defer ours.deinit(gpa);
+        for (refs.refs) |ref| {
+            try ours.print(gpa, "{f}\t{s}\n", .{ ref.oid, ref.name });
+            if (ref.peeled) |peeled| try ours.print(gpa, "{f}\t{s}^{{}}\n", .{ peeled, ref.name });
+        }
+        try testing.expectEqualStrings(theirs, ours.items);
     }
 }
 

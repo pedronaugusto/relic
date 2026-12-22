@@ -22,6 +22,7 @@ const Io = std.Io;
 
 const odb_mod = @import("odb.zig");
 const keep = @import("keep.zig");
+const pack = @import("pack.zig");
 const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const sorting = @import("../sorting.zig");
@@ -82,6 +83,8 @@ pub const Quarantine = struct {
         q.db = try Odb.openAt(gpa, io, dir, main.objectFormat(), main.settings());
         errdefer q.db.deinit(io);
         try q.db.borrow(io, objects);
+        // Its history ends where the repository's does.
+        q.db.shallow = try main.shallow.clone(gpa);
         // `/`-separated, as git's `tmp_objdir` names them to the hooks.
         const real = try fs.realPathAlloc(gpa, io, objects, ".");
         defer gpa.free(real);
@@ -120,17 +123,28 @@ pub const Quarantine = struct {
     /// `objects/pack` with the index last. A pack is held by a `.keep`
     /// (returned, one per pack) from before its index is published until
     /// the caller lets it go, so nothing prunes it before a ref names it.
-    /// The quarantine is gone afterwards; `main` reads what it held.
+    /// The quarantine is gone afterwards; `main` reads what it held, and
+    /// the names moved are durable where `main` syncs what it writes.
     pub fn migrate(q: *Quarantine, io: Io, main: *Odb, keeps: *std.ArrayList(keep.Token)) ErrorNamespace.Error!void {
         var dir = try q.objects.get().openDir(io, q.name(), .{ .iterate = true });
         defer dir.close(io);
-        var it = dir.iterate();
+        // A name moved is the directory's write, wherever the file was
+        // synced: durable before the caller names an object by a ref.
+        const sync_loose = switch (main.settings().fsync.sync(.loose_object)) {
+            .batch, .per_file => true,
+            .none, .ordered => false,
+        };
+        var loose_moved = false;
+        var it: fs.Names = .init(dir, false);
         while (try it.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             if (std.mem.eql(u8, entry.name, "pack") or std.mem.eql(u8, entry.name, "info")) continue;
             if (entry.name.len != 2) continue;
-            try q.moveLoose(io, dir, entry.name);
+            try q.moveLoose(io, dir, entry.name, sync_loose);
+            loose_moved = true;
         }
+        // The fan-out directories made for them are names too.
+        if (loose_moved and sync_loose) try fs.syncDir(io, q.objects.get());
         if (dir.openDir(io, "pack", .{ .iterate = true })) |pack_dir_in| {
             var pack_in = pack_dir_in;
             defer pack_in.close(io);
@@ -160,6 +174,7 @@ pub const Quarantine = struct {
                 }
                 try moveFile(io, pack_in, n, pack_out, n);
             }
+            if (names.items.len != 0) try pack.syncNames(io, pack_out, main.settings().fsync);
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => |e| return e,
@@ -168,17 +183,21 @@ pub const Quarantine = struct {
         q.discard(io);
     }
 
-    fn moveLoose(q: *Quarantine, io: Io, dir: Io.Dir, fanout: []const u8) ErrorNamespace.Error!void {
+    /// Move the loose objects in `fanout` of the quarantine, `dir`, into the
+    /// repository's own, made durable there when `sync` is set.
+    fn moveLoose(q: *Quarantine, io: Io, dir: Io.Dir, fanout: []const u8, sync: bool) ErrorNamespace.Error!void {
         var from = try dir.openDir(io, fanout, .{ .iterate = true });
         defer from.close(io);
         try fs.makeDirs(io, q.objects.get(), fanout, q.shared);
-        var to = try q.objects.get().openDir(io, fanout, .{});
+        // For reading, as a directory to be synced is opened.
+        var to = try q.objects.get().openDir(io, fanout, .{ .iterate = true });
         defer to.close(io);
         var it = from.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind == .directory) continue;
             try moveFile(io, from, entry.name, to, entry.name);
         }
+        if (sync) try fs.syncDir(io, to);
     }
 
     /// Remove the quarantine and whatever is still in it.
@@ -231,6 +250,55 @@ fn moveFile(io: Io, from: Io.Dir, from_name: []const u8, to: Io.Dir, to_name: []
 
 const shakedown = @import("shakedown");
 const testing_io = @import("../testing/io.zig");
+const expect = @import("../testing/expect.zig");
+const airlock_testing = @import("airlock.testing");
+
+test "what a quarantine held is durable under the repository's own names once it is moved" {
+    const gpa = std.testing.allocator;
+    const base = std.testing.io;
+    const Case = struct { fsync: fs.Fsync, syncs: u32 };
+    for ([_]Case{
+        .{ .fsync = .off, .syncs = 0 },
+        // The pack directory.
+        .{ .fsync = .default, .syncs = 1 },
+        // The loose object's directory, and the one that is made in.
+        .{ .fsync = .{ .components = .initOne(.loose_object) }, .syncs = 2 },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(base, "objects/pack");
+        const objects = try tmp.dir.openDir(base, "objects", .{ .iterate = true });
+        defer objects.close(base);
+        const seam = try airlock_testing.Seam.create(gpa, base, .{});
+        defer seam.destroy();
+        const io = seam.io();
+        var main = try Odb.openAt(gpa, io, objects, .sha1, .{ .fsync = case.fsync });
+        defer main.deinit(io);
+        var q = try Quarantine.begin(gpa, io, &main, .incoming);
+        defer q.deinit(io);
+        const loose = try q.db.write(io, .blob, "loose\n");
+        const packed_name = hash.Hasher.object(.sha1, "blob", "packed\n");
+        {
+            var opened = try q.db.openPackDirectory(io);
+            defer opened.deinit(io);
+            var w = try pack.Writer.open(gpa, io, opened.borrow().*, .{ .kind = .sha1, .object_count = 1 }, .{});
+            defer w.deinit(io);
+            _ = try w.add(packed_name, .blob, "packed\n");
+            _ = try w.finish(io);
+        }
+
+        var keeps: std.ArrayList(keep.Token) = .empty;
+        defer {
+            for (keeps.items) |*token| token.deinit(io);
+            keeps.deinit(gpa);
+        }
+        seam.reset();
+        try q.migrate(io, &main, &keeps);
+        try expect.equal(case.syncs, seam.count(.sync_dir));
+        try std.testing.expect(try main.exists(io, loose));
+        try std.testing.expect(try main.exists(io, packed_name));
+    }
+}
 
 test "a cancel that lands in removing a discarded quarantine is put back, not dropped" {
     const gpa = std.testing.allocator;
@@ -270,4 +338,28 @@ test "a cancel that lands in removing a discarded quarantine is put back, not dr
     };
     var hold: Hold = .{ .objects = objects };
     try testing_io.everyCancel(gpa, io, &hold);
+}
+
+test "a quarantine's loose objects are moved in where the filesystem gives no entry its kind" {
+    const gpa = std.testing.allocator;
+    const base = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(base, "objects/pack");
+    const objects = try tmp.dir.openDir(base, "objects", .{ .iterate = true });
+    defer objects.close(base);
+    var unknown: testing_io.UnknownKinds = .init(base, .{});
+    const io = unknown.io();
+    var main = try Odb.openAt(gpa, io, objects, .sha1, .{});
+    defer main.deinit(io);
+    var q = try Quarantine.begin(gpa, io, &main, .incoming);
+    defer q.deinit(io);
+    const oid = try q.db.write(io, .blob, "received\n");
+    try std.testing.expect(!try main.exists(io, oid));
+    var keeps: std.ArrayList(keep.Token) = .empty;
+    defer keeps.deinit(gpa);
+    try q.migrate(io, &main, &keeps);
+    try std.testing.expect(keeps.items.len == 0);
+    try std.testing.expect(try main.existsOwn(io, oid));
+    try std.testing.expect(unknown.state.hidden != 0);
 }

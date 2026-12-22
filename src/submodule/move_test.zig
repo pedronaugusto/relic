@@ -9,6 +9,7 @@
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
 const testgit = @import("../testing/git.zig");
+const suite = @import("../testing/helpers.zig");
 const remove_test = @import("../stage/remove_test.zig");
 const repo_mod = @import("../repo/repo.zig");
 const hash = @import("../hash/hash.zig");
@@ -67,7 +68,7 @@ pub fn fixture(nested: bool) !testgit.Repo {
 }
 
 /// What a case does to the fixture before it moves.
-const Change = enum { none, modified, modified_moved, staged, untracked, inactive };
+const Change = enum { none, modified, modified_moved, staged, untracked, ignored, inactive, filtered };
 
 fn change(repo: *testgit.Repo, what: Change) !void {
     switch (what) {
@@ -80,7 +81,24 @@ fn change(repo: *testgit.Repo, what: Change) !void {
             try repo.exec(io, &.{ "-C", "sub", "add", "t" });
         },
         .untracked => try repo.writeFile(io, "sub/u", "untracked\n"),
+        // A directory of ignored files where `two` has the file `u`.
+        .ignored => {
+            try repo.writeFile(io, ".git/modules/sub/info/exclude", "*.log\n");
+            try repo.writeFile(io, "sub/u/x.log", "ignored\n");
+        },
         .inactive => try repo.setConfig(io, "submodule.sub.active", "false"),
+        // `s` written in capitals, through a filter that has to run.
+        .filtered => {
+            try repo.writeFile(io, ".git/modules/sub/info/attributes", "s filter=up\n");
+            for ([_][2][]const u8{ .{ "clean", "lower" }, .{ "smudge", "upper" } }) |pair| {
+                const command = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), pair[1]);
+                defer gpa.free(command);
+                const name = try gpa.print("filter.up.{s}", .{pair[0]});
+                defer gpa.free(name);
+                try repo.exec(io, &.{ "-C", "sub", "config", name, command });
+            }
+            try repo.exec(io, &.{ "-C", "sub", "config", "filter.up.required", "true" });
+        },
     }
 }
 
@@ -88,13 +106,18 @@ const Command = enum { checkout, reset_hard };
 
 const Case = struct { nested: bool = false, change: Change = .none, command: Command = .checkout, from: []const u8 = "one", to: []const u8 };
 
-/// The superproject's state, and each submodule's `HEAD` and index.
+/// The superproject's state, each submodule's `HEAD` and index, and `sub/s`
+/// as it was written.
 fn state(repo: *testgit.Repo) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const top = try remove_test.state(repo);
     defer gpa.free(top);
     try out.appendSlice(gpa, top);
+    if (try repo.readOptional(io, "sub/s")) |written| {
+        defer gpa.free(written);
+        try out.print(gpa, "sub/s: {s}", .{written});
+    }
     for ([_][]const u8{ "sub", "sub/inner" }) |path| {
         const dot_git = try gpa.print("{s}/.git", .{path});
         defer gpa.free(dot_git);
@@ -161,7 +184,10 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
     var refusal: submodule.Refusal = .{};
-    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{ .refusal = &refusal } };
+    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{
+        .refusal = &refusal,
+        .programs = .{ .environ = repo.environMap() },
+    } };
     var obstructions: worktree.Obstructions = .init(gpa);
     defer obstructions.deinit();
     switch (case.command) {
@@ -187,6 +213,8 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
             .index = &locked.index,
             .tree = tree,
             .mode = .hard,
+            .filters = null,
+            .programs = null,
             .submodules = mover.submodules(),
             .obstructions = &obstructions,
         }) catch |err| switch (err) {
@@ -206,6 +234,7 @@ const cases = [_]Case{
     .{ .to = "two", .change = .staged },
     .{ .to = "two", .change = .untracked },
     .{ .to = "two", .change = .inactive },
+    .{ .to = "two", .change = .filtered },
     .{ .to = "none" },
     .{ .to = "none", .change = .modified },
     .{ .from = "none", .to = "one" },
@@ -214,6 +243,8 @@ const cases = [_]Case{
     .{ .to = "two", .command = .reset_hard, .change = .modified_moved },
     .{ .to = "two", .command = .reset_hard, .change = .staged },
     .{ .to = "one", .command = .reset_hard, .change = .modified },
+    .{ .to = "two", .command = .reset_hard, .change = .ignored },
+    .{ .to = "two", .command = .reset_hard, .change = .filtered },
     .{ .to = "none", .command = .reset_hard },
     .{ .to = "two", .nested = true },
     .{ .to = "none", .nested = true },
@@ -237,4 +268,43 @@ test "checkout --recurse-submodules moves submodules as git's does" {
 
 test "reset --hard --recurse-submodules moves submodules as git's does" {
     try compareAll(.reset_hard);
+}
+
+/// A merge reset of the whole repository to `tree`, moving submodules.
+fn mergeReset(repo: *testgit.Repo, tree: hash.Oid) !void {
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    var locked = try native.lockIndex(io);
+    defer locked.deinit(io);
+    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index };
+    try reset.toTree(gpa, io, &native, .{ .index = &locked.index, .tree = tree, .mode = .merge, .filters = null, .programs = null, .submodules = mover.submodules() });
+    try locked.commit(io);
+}
+
+test "a merge reset puts no file over a submodule's checkout" {
+    var repo = try fixture(false);
+    defer repo.deinit();
+    // A tree that has a file at `sub` and no `.gitmodules`.
+    const blob = try repo.line(io, &.{ "rev-parse", "HEAD:top" });
+    defer gpa.free(blob);
+    const entry = try gpa.print("100644 blob {s}\tsub\n", .{blob});
+    defer gpa.free(entry);
+    const made = try repo.runInput(io, &.{"mktree"}, entry);
+    defer gpa.free(made);
+    const tree = try hash.Oid.parse(.sha1, std.mem.trim(u8, made, "\r\n"));
+
+    try repo.writeFile(io, "sub/s", "edited\n");
+    const before = try state(&repo);
+    defer gpa.free(before);
+    try expect.failure(error.LocalChangesWouldBeOverwritten, mergeReset(&repo, tree));
+    const after = try state(&repo);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    // An unpopulated submodule's empty directory makes way.
+    try repo.exec(io, &.{ "submodule", "deinit", "-q", "-f", "sub" });
+    try mergeReset(&repo, tree);
+    const written = try repo.readFile(io, "sub");
+    defer gpa.free(written);
+    try std.testing.expectEqualStrings("top\n", written);
 }

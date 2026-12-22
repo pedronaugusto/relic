@@ -13,10 +13,14 @@ const Io = std.Io;
 const fs = @import("../fs/fs.zig");
 const quote = @import("../text.zig").quote;
 const shakedown = @import("shakedown");
+const io_mod = @import("../testing/io.zig");
 const hash = @import("../hash/hash.zig");
 
 /// All errors reported by this namespace.
 pub const Error = fs.AtomicWriteError || Io.Dir.CreateDirPathError || Io.Dir.DeleteFileError;
+
+/// Errors from `append`.
+pub const AppendError = Io.File.OpenError || Io.File.LengthError || Io.File.WritePositionalError;
 
 /// Replace the state file `sub_path` under `dir` with `bytes`, making the
 /// directories above it. State files are written unsynced, as git writes
@@ -29,6 +33,23 @@ pub fn write(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) Self.
         };
     }
     try fs.atomicWrite(io, dir, sub_path, bytes, .{ .prefix = ".relic-", .sync = .none });
+}
+
+/// Add `bytes` to the end of the state file `sub_path` under `dir`, made
+/// when it is missing, as git appends to its logs. What is there is not
+/// read, and an append that fails takes back what it wrote.
+pub fn append(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) AppendError!void {
+    // The lock is held from the length query to the write, so another relic
+    // adding to the same file neither overwrites these bytes nor loses its
+    // own when these are taken back. Opened for reading too because Windows
+    // does not let a write-only handle query the length.
+    const file = try dir.createFile(io, sub_path, .{ .truncate = false, .read = true, .lock = .exclusive });
+    defer file.close(io);
+    const end = try file.length(io);
+    file.writePositionalAll(io, bytes, end) catch |err| {
+        file.setLength(io, end) catch |undo_err| if (undo_err == error.Canceled) io.recancel();
+        return err;
+    };
 }
 
 /// The state file `sub_path` under `dir`, or `null`. The bytes are the
@@ -167,4 +188,30 @@ test "a one-line state file reads as read_oneliner and get_oid_hex read it" {
     try std.testing.expect(oidHex(.sha1, hex ++ " trailing") != null);
     try std.testing.expect(oidHex(.sha1, hex[0..39]) == null);
     try std.testing.expect(oidHex(.sha1, " " ++ hex) == null);
+}
+
+test "an append writes only what it adds, and a failed one adds nothing" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faults = try shakedown.FaultIo.init(gpa, std.testing.io, .{ .trace = .all });
+    defer faults.deinit();
+    const io = faults.io();
+    try append(io, tmp.dir, "LOG", "first\n");
+    const long = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try append(io, tmp.dir, "LOG", long);
+    faults.reset();
+    try append(io, tmp.dir, "LOG", "last\n");
+    try expect.equal(@as(u64, "last\n".len), io_mod.moved(faults, .fileWritePositional));
+    try expect.equal(@as(u64, 0), faults.count(.fileReadPositional));
+
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } }, .fault = .{ .fail = error.NoSpaceLeft } }};
+    try faults.setPlan(&plan);
+    try expect.failure(error.NoSpaceLeft, append(io, tmp.dir, "LOG", "lost\n"));
+    const held = (try read(gpa, std.testing.io, tmp.dir, "LOG")).?;
+    defer gpa.free(held);
+    try expect.equal("first\n".len + long.len + "last\n".len, held.len);
+    try std.testing.expect(std.mem.endsWith(u8, held, "xlast\n"));
 }

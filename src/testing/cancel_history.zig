@@ -99,7 +99,7 @@ const Run = struct {
     fn bisected(io: Io, r: *const Run) !void {
         var repo = try open(io, r);
         defer repo.deinit(io);
-        var report = try bisect.nextStep(testing.allocator, io, &repo, .{ .who = who });
+        var report = try bisect.nextStep(testing.allocator, io, &repo, .{ .who = who, .filters = null, .programs = null });
         report.deinit();
     }
 

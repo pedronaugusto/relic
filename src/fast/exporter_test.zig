@@ -10,6 +10,7 @@ const Io = std.Io;
 
 const fast_export = @import("exporter.zig");
 const fast_import = @import("importer.zig");
+const shakedown = @import("shakedown");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -307,6 +308,41 @@ test "marks carry an export on from where the last one stopped" {
     const more = [_]fast_export.Tip{.{ .name = "refs/heads/main", .oid = try Oid.parse(.sha1, main) }};
     const second = try compare(gpa, io, &git, &.{ "--reencode=no", "--import-marks=git-marks", "main" }, .{ .tips = &more, .reencode = .no, .import_marks = "relic-marks" });
     gpa.free(second);
+}
+
+test "the marks file is written without reading the objects marked again" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const files = 40;
+    for (0..files) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.mem.print(&buf, "{d}.txt", .{i});
+        try git.writeFile(io, name, name);
+    }
+    try git.exec(io, &.{ "add", "." });
+    try commitAt(io, &git, 1_700_000_000, "files");
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const tips = [_]fast_export.Tip{.{ .name = "refs/heads/main", .oid = try Oid.parse(.sha1, head) }};
+    // Every object is loose, so each read of one opens a file.
+    var opened: [2]u64 = undefined;
+    for ([_]?[]const u8{ null, "marks" }, &opened) |marks, *count| {
+        const faults = try shakedown.FaultIo.init(gpa, io, .{});
+        defer faults.deinit();
+        var repo = try Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try fast_export.write(gpa, faults.io(), &out.writer, &repo, .{ .tips = &tips, .export_marks = marks, .cwd = .of(git.dir) });
+        count.* = faults.count(.dirOpenFile);
+    }
+    try std.testing.expect(opened[0] >= files);
+    try std.testing.expect(opened[1] < opened[0] + 5);
+    const marks = try git.readFile(io, "marks");
+    defer gpa.free(marks);
+    try expect.equal(@as(usize, 1), std.mem.count(u8, marks, "\n"));
 }
 
 fn sortedLines(gpa: Allocator, text: []const u8) ![]u8 {

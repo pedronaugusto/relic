@@ -37,9 +37,14 @@ const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const rev_walk = @import("../walk/walk.zig");
+const walk_commit = @import("../walk/commit.zig");
+const walk_graph = @import("graph.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
 const glob_mod = @import("../text.zig").glob;
 const worktree = @import("../checkout/checkout.zig");
+const filter = @import("../checkout/filter.zig");
+const gitlink = @import("../discover.zig").gitlink;
+const program = @import("../process.zig").program;
 const commit_graph = @import("../odb/commit_graph.zig");
 const warning = @import("../report.zig").warning;
 const sorting = @import("../sorting.zig");
@@ -83,6 +88,18 @@ pub const Options = struct {
     /// `--broken=<mark>`: appended instead when the working tree cannot be
     /// compared at all. Only `head` reads it.
     broken: ?[]const u8 = null,
+    /// How `dirty` and `broken` look into a submodule: git's answer is
+    /// `submodule.StatusProbe`'s, with `unset` as `untracked` and
+    /// `unreadable` as `refused`. Without one a submodule is dirty when its
+    /// `HEAD` is not the commit recorded, its content is not looked at and
+    /// no ignore setting is read.
+    submodules: ?*worktree.SubmoduleProbe = null,
+    /// The filter drivers a file whose stat changed is compared through,
+    /// from `Repository.loadFilters`. Without them a file under a required
+    /// filter cannot be compared, and the others are taken as they are.
+    filters: ?*const filter.Drivers = null,
+    /// The permission to run the programs `filters` names.
+    programs: ?program.Programs = null,
     /// Where git's warnings go: a tag whose object calls itself by another
     /// name.
     warnings: ?*warning.Warnings = null,
@@ -168,6 +185,10 @@ pub const Describer = struct {
     on_commit: ?Oid.Map(*Name) = null,
     /// Every commit a search has read, for the next.
     parsed: Oid.Map(Parsed) = .empty,
+    /// The commit-graph the searches read commits through, once the first
+    /// has looked for one.
+    graph: ?commit_graph.Graph = null,
+    graph_sought: bool = false,
 
     /// Read the refs the options allow.
     pub fn init(gpa: Allocator, io: Io, repo: *Repository, options_in: Options) Self.Error!Describer {
@@ -190,10 +211,19 @@ pub const Describer = struct {
     /// Release everything.
     pub fn deinit(d: *Describer) void {
         if (d.on_commit) |*m| m.deinit(d.gpa);
+        if (d.graph) |*g| g.deinit();
         d.parsed.deinit(d.gpa);
         d.names.deinit(d.gpa);
         d.arena.deinit();
         d.* = undefined;
+    }
+
+    fn commitGraph(d: *Describer, io: Io) ErrorNamespace.Error!?*const commit_graph.Graph {
+        if (!d.graph_sought) {
+            d.graph = try walk_graph.open(io, d.repo);
+            d.graph_sought = true;
+        }
+        return if (d.graph) |*g| g else null;
     }
 
     /// `get_name`, over every ref git's `for_each_ref` would hand it.
@@ -287,8 +317,15 @@ pub const Describer = struct {
         }
         if (n.tag) |t| {
             if (!n.name_checked) {
-                const expected_name = if (d.options.all) n.path["tags/".len..] else n.path;
-                if (!std.mem.eql(u8, t.name, expected_name)) {
+                // git passes over the length of `tags/`, whatever the ref is
+                // under; a path without that much is no tag's name
+                const expected_name: ?[]const u8 = if (!d.options.all)
+                    n.path
+                else if (n.path.len >= "tags/".len)
+                    n.path["tags/".len..]
+                else
+                    null;
+                if (expected_name == null or !std.mem.eql(u8, t.name, expected_name.?)) {
                     n.misnamed = true;
                     if (d.options.warnings) |w| try w.add(.{ .tag_known_as = .{ .path = n.path, .name = t.name } });
                 }
@@ -355,7 +392,7 @@ pub const Describer = struct {
         }
         if (d.options.candidates == 0) return error.NoExactMatch;
 
-        var walk: Walk = .{ .gpa = d.gpa, .repo = d.repo, .parsed = &d.parsed, .arena = d.arena.allocator() };
+        var walk: Walk = .{ .gpa = d.gpa, .repo = d.repo, .graph = try d.commitGraph(io), .parsed = &d.parsed, .arena = d.arena.allocator() };
         defer walk.deinit();
         if (d.on_commit == null) {
             var map: Oid.Map(*Name) = .empty;
@@ -485,18 +522,13 @@ pub const Describer = struct {
 
     /// git's `name_rev` over the tip table, then `get_rev_name` for `cmit`.
     fn nameRev(d: *Describer, io: Io, cmit: Oid, out: *std.ArrayList(u8)) ErrorNamespace.Error!void {
-        var nr: NameRev = .{ .gpa = d.gpa, .arena = .init(d.gpa), .repo = d.repo };
+        var nr: NameRev = .{ .gpa = d.gpa, .arena = .init(d.gpa), .repo = d.repo, .graph = try d.commitGraph(io) };
         defer nr.deinit();
         try nr.setCutoff(io, cmit);
         try nr.loadTips(io, d.options);
         try nr.nameTips(io);
         if (nr.names.get(cmit)) |n| {
-            if (n.generation == 0) {
-                try out.appendSlice(d.gpa, n.tip_name);
-            } else {
-                try out.print(d.gpa, "{s}~{d}", .{ stripPeelSuffix(n.tip_name), n.generation });
-            }
-            return;
+            return n.label.append(d.gpa, n.generation, out);
         }
         if (d.options.always) {
             var buf: [hash.max_hex_len]u8 = undefined;
@@ -528,34 +560,98 @@ pub fn head(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     var suffix: ?[]const u8 = null;
     if (options.broken) |broken| {
         const dirty_mark = options.dirty orelse "-dirty";
-        suffix = if (isDirty(gpa, io, repo, resolved.oid)) |dirty| (if (dirty) dirty_mark else null) else |err| switch (err) {
+        suffix = if (isDirty(gpa, io, repo, resolved.oid, options)) |dirty| (if (dirty) dirty_mark else null) else |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => broken,
         };
     } else if (options.dirty) |dirty_mark| {
-        if (try isDirty(gpa, io, repo, resolved.oid)) suffix = dirty_mark;
+        if (try isDirty(gpa, io, repo, resolved.oid, options)) suffix = dirty_mark;
     }
     return d.describeWithSuffix(io, resolved.oid, suffix);
 }
 
 /// Whether the index or the working tree differs from `HEAD`'s tree,
-/// untracked files aside: `git diff-index --quiet HEAD`.
-fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid) Error!bool {
+/// untracked files aside: `git diff-index --quiet HEAD`. git stops at the
+/// first path that differs, so a submodule it cannot read is an error only
+/// when no path before it does.
+fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Options) Error!bool {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var rules = try repo.worktreeRules();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
+    const required = try repo.requiredFilters(gpa);
+    defer gpa.free(required);
+    var rules = try repo.worktreeRules();
     rules.attrs = &attrs;
+    rules.required_filters = required;
+    rules.filters = options.filters;
+    var submodules: Submodules = .init(gpa, wt, options.submodules);
+    defer submodules.deinit();
     var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try repo.commitTree(io, head_oid),
         .untracked = .no,
+        .submodules = &submodules.interface,
+        .programs = options.programs,
     });
     defer status.deinit();
-    return !status.isClean();
+    const unreadable = submodules.unreadable orelse return !status.isClean();
+    for (status.entries) |entry| {
+        if (!std.mem.lessThan(u8, entry.path, unreadable)) break;
+        if (entry.conflicted or entry.staged != .unmodified) return true;
+        switch (entry.unstaged) {
+            .unmodified, .untracked, .ignored => {},
+            else => return true,
+        }
+    }
+    return error.SubmoduleUnreadable;
 }
+
+/// What a status asks about each submodule: the caller's probe, or whether
+/// its `HEAD` moved. One that cannot be read is remembered and the status
+/// goes on.
+const Submodules = struct {
+    gpa: Allocator,
+    wt: Io.Dir,
+    asked: ?*worktree.SubmoduleProbe,
+    /// The first submodule, by path, that could not be read.
+    unreadable: ?[]u8 = null,
+    interface: worktree.SubmoduleProbe,
+
+    fn init(gpa: Allocator, wt: Io.Dir, asked: ?*worktree.SubmoduleProbe) Submodules {
+        return .{
+            .gpa = gpa,
+            .wt = wt,
+            .asked = asked,
+            .interface = .{ .vtable = &.{ .inspect = inspect }, .ignore_staged = if (asked) |probe| probe.ignore_staged else false },
+        };
+    }
+
+    fn deinit(s: *Submodules) void {
+        if (s.unreadable) |path| s.gpa.free(path);
+        s.* = undefined;
+    }
+
+    fn inspect(interface: *worktree.SubmoduleProbe, io: Io, path: []const u8, recorded: Oid) worktree.Error!worktree.SubmoduleState {
+        const s: *Submodules = @fieldParentPtr("interface", interface);
+        if (s.asked) |probe| return probe.inspect(io, path, recorded) catch |err| switch (err) {
+            error.SubmoduleUnreadable => return s.passOver(path),
+            else => |e| return e,
+        };
+        if (try gitlink.isBroken(s.gpa, io, s.wt, path)) return s.passOver(path);
+        const checked_out = (try gitlink.head(s.gpa, io, s.wt, path)) orelse return .{};
+        return .{ .new_commits = !checked_out.eql(recorded) };
+    }
+
+    fn passOver(s: *Submodules, path: []const u8) Allocator.Error!worktree.SubmoduleState {
+        if (s.unreadable) |first| if (!std.mem.lessThan(u8, path, first)) return .{};
+        const kept = try s.gpa.dupe(u8, path);
+        if (s.unreadable) |later| s.gpa.free(later);
+        s.unreadable = kept;
+        return .{};
+    }
+};
 
 /// `patterns` compiled in `a`, which holds them: every ref is asked of
 /// them. git matches them without `WM_PATHNAME`, so a `*` crosses `/`.
@@ -610,6 +706,7 @@ const Parsed = struct { parents: []const Oid, time: i64 };
 const Walk = struct {
     gpa: Allocator,
     repo: *Repository,
+    graph: ?*const commit_graph.Graph,
     /// Commits read by earlier searches, and where new ones' parents go.
     parsed: *Oid.Map(Parsed),
     arena: Allocator,
@@ -647,15 +744,9 @@ const Walk = struct {
             const known = try w.parsed.getOrPut(w.gpa, oid);
             if (!known.found_existing) {
                 errdefer _ = w.parsed.remove(oid);
-                const found = try w.repo.objectDatabase().read(io, oid);
-                defer w.repo.objectDatabase().allocator().free(found.bytes);
-                if (found.type != .commit) return error.NotACommit;
-                var commit = try object.Commit.parse(w.gpa, w.repo.objectFormat(), found.bytes);
-                defer commit.deinit();
-                known.value_ptr.* = .{
-                    .parents = try w.arena.dupe(Oid, rev_walk.parentsOf(w.repo.objectDatabase(), oid, commit.parents)),
-                    .time = commit.committer.when_secs,
-                };
+                const followed = try walk_commit.read(w.gpa, io, w.repo.objectDatabase(), oid, w.graph);
+                defer w.gpa.free(followed.parents);
+                known.value_ptr.* = .{ .parents = try w.arena.dupe(Oid, followed.parents), .time = followed.time };
             }
             n.parents = known.value_ptr.parents;
             n.time = known.value_ptr.time;
@@ -738,31 +829,64 @@ fn findInTree(d: *Describer, io: Io, tree: Oid, blob: Oid, seen: *Oid.Set, path:
     return false;
 }
 
-fn stripPeelSuffix(name: []const u8) []const u8 {
-    return if (std.mem.endsWith(u8, name, "^0")) name[0 .. name.len - 2] else name;
-}
-
 /// `git name-rev`: every commit named after the best tip that reaches it.
 const NameRev = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     repo: *Repository,
+    graph: ?*const commit_graph.Graph,
     names: Oid.Map(RevName) = .empty,
-    commits: Oid.Map(Node) = .empty,
+    commits: Oid.Map(walk_commit.Followed) = .empty,
     tips: std.ArrayList(Tip) = .empty,
-    /// The date below which commits are not named, a day before the
-    /// commit asked about; or none, when a commit-graph holds that commit
-    /// and git would cut off by generation, which never cuts a path to it.
+    /// The generation of the commit asked about, where a commit-graph gives
+    /// it: a commit of a lower one does not reach it, and is not named.
+    least_generation: ?u64 = null,
+    /// The date below which commits are not named, a day before the commit
+    /// asked about, where no commit-graph holds that commit.
     cutoff: ?i64 = null,
 
-    const merge_traversal_weight: u32 = 65535;
+    const merge_traversal_weight: u64 = 65535;
 
     const RevName = struct {
-        tip_name: []const u8,
+        label: *const Label,
         taggerdate: i64,
         generation: u32,
-        distance: u32,
+        /// Steps from the tip, a second parent `merge_traversal_weight` of
+        /// them: no history is long enough to fill it.
+        distance: u64,
         from_tag: bool,
+    };
+
+    /// The name first parents are counted from: a tip, or the later parent
+    /// of a commit named after another label. Each holds its own step and
+    /// no more, so names cost what the commits do, however many merges one
+    /// is behind.
+    const Label = union(enum) {
+        tip: struct { name: []const u8, deref: bool },
+        parent: struct { of: *const Label, generation: u32, number: usize },
+
+        /// The name of the commit `generation` first parents behind it.
+        fn append(label: *const Label, gpa: Allocator, generation: u32, out: *std.ArrayList(u8)) Allocator.Error!void {
+            var steps: std.ArrayList(*const Label) = .empty;
+            defer steps.deinit(gpa);
+            var at = label;
+            const tip = while (true) switch (at.*) {
+                .tip => |t| break t,
+                .parent => |p| {
+                    try steps.append(gpa, at);
+                    at = p.of;
+                },
+            };
+            try out.appendSlice(gpa, tip.name);
+            // git's `^0` says the tip is the tag's commit, and goes once
+            // the name says more
+            if (tip.deref and steps.items.len == 0 and generation == 0) try out.appendSlice(gpa, "^0");
+            while (steps.pop()) |step| {
+                if (step.parent.generation > 0) try out.print(gpa, "~{d}", .{step.parent.generation});
+                try out.print(gpa, "^{d}", .{step.parent.number});
+            }
+            if (generation > 0) try out.print(gpa, "~{d}", .{generation});
+        }
     };
 
     const Tip = struct {
@@ -783,39 +907,30 @@ const NameRev = struct {
         nr.* = undefined;
     }
 
-    fn commit(nr: *NameRev, io: Io, oid: Oid) Error!*Node {
+    fn commit(nr: *NameRev, io: Io, oid: Oid) Error!*const walk_commit.Followed {
         const slot = try nr.commits.getOrPut(nr.gpa, oid);
         if (!slot.found_existing) {
             errdefer _ = nr.commits.remove(oid);
-            const found = try nr.repo.objectDatabase().read(io, oid);
-            defer nr.repo.objectDatabase().allocator().free(found.bytes);
-            if (found.type != .commit) return error.NotACommit;
-            var c = try object.Commit.parse(nr.gpa, nr.repo.objectFormat(), found.bytes);
-            defer c.deinit();
-            slot.value_ptr.* = .{
-                .parents = try nr.gpa.dupe(Oid, rev_walk.parentsOf(nr.repo.objectDatabase(), oid, c.parents)),
-                .time = c.committer.when_secs,
-                .parsed = true,
-            };
+            slot.value_ptr.* = try walk_commit.read(nr.gpa, io, nr.repo.objectDatabase(), oid, nr.graph);
         }
         return slot.value_ptr;
     }
 
+    /// `set_commit_cutoff`: by generation where the graph holds the commit,
+    /// and by date where none does.
     fn setCutoff(nr: *NameRev, io: Io, cmit: Oid) Error!void {
-        if (try nr.repo.configuration().getBool("core.commitgraph", true)) {
-            if (try nr.repo.objectDatabase().commitGraph(io)) |graph_value| {
-                var graph = graph_value;
-                defer graph.deinit();
-                if ((try graph.find(cmit)) != null) return;
-            }
-        }
-        const time = (try nr.commit(io, cmit)).time;
-        nr.cutoff = time -| 86400;
+        const asked = try nr.commit(io, cmit);
+        if (!asked.in_graph) {
+            nr.cutoff = asked.time -| 86400;
+        } else if (nr.graph.?.hasGenerations()) nr.least_generation = asked.generation;
     }
 
+    /// `commit_is_before_cutoff`. A commit past the graph has no generation
+    /// yet, and is above every one that has.
     fn beforeCutoff(nr: *NameRev, io: Io, oid: Oid) Error!bool {
-        const cutoff = nr.cutoff orelse return false;
-        return (try nr.commit(io, oid)).time < cutoff;
+        const found = try nr.commit(io, oid);
+        if (nr.least_generation) |least| return (found.generation orelse return false) < least;
+        return if (nr.cutoff) |cutoff| found.time < cutoff else false;
     }
 
     /// `name_ref` over every ref, as `describe --contains` calls name-rev.
@@ -911,36 +1026,31 @@ const NameRev = struct {
         }
     }
 
-    fn effectiveDistance(distance: u32, generation: u32) u64 {
-        return @as(u64, distance) + (if (generation > 0) merge_traversal_weight else 0);
+    fn effectiveDistance(distance: u64, generation: u32) u64 {
+        return distance + (if (generation > 0) merge_traversal_weight else 0);
     }
 
-    fn isBetter(name: RevName, taggerdate: i64, generation: u32, distance: u32, from_tag: bool) bool {
-        const name_distance = effectiveDistance(name.distance, name.generation);
-        const new_distance = effectiveDistance(distance, generation);
-        if (from_tag and name.from_tag) return name_distance > new_distance;
-        if (name.from_tag != from_tag) return from_tag;
-        if (name_distance != new_distance) return name_distance > new_distance;
-        if (name.taggerdate != taggerdate) return name.taggerdate > taggerdate;
-        return false;
-    }
-
-    /// `create_or_update_name`: the slot to give a name, or `null` when
-    /// the one there is at least as good.
-    fn createOrUpdate(nr: *NameRev, oid: Oid, taggerdate: i64, generation: u32, distance: u32, from_tag: bool) Error!?*RevName {
-        const slot = try nr.names.getOrPut(nr.gpa, oid);
-        if (slot.found_existing and !isBetter(slot.value_ptr.*, taggerdate, generation, distance, from_tag)) return null;
-        const keep = if (slot.found_existing) slot.value_ptr.tip_name else "";
-        slot.value_ptr.* = .{ .tip_name = keep, .taggerdate = taggerdate, .generation = generation, .distance = distance, .from_tag = from_tag };
-        return slot.value_ptr;
+    /// git's `is_better_name` and `create_or_update_name`: whether `name` is
+    /// the one for `oid`, which has none or a worse one.
+    fn takes(nr: *const NameRev, oid: Oid, name: RevName) bool {
+        const has = nr.names.get(oid) orelse return true;
+        const has_distance = effectiveDistance(has.distance, has.generation);
+        const new_distance = effectiveDistance(name.distance, name.generation);
+        if (name.from_tag and has.from_tag) return has_distance > new_distance;
+        if (has.from_tag != name.from_tag) return name.from_tag;
+        if (has_distance != new_distance) return has_distance > new_distance;
+        return has.taggerdate > name.taggerdate;
     }
 
     /// `name_rev`: depth first from the tip, first parents first.
     fn nameRev(nr: *NameRev, io: Io, start: Oid, tip_name: []const u8, taggerdate: i64, from_tag: bool, deref: bool) Error!void {
         const a = nr.arena.allocator();
         if (try nr.beforeCutoff(io, start)) return;
-        const start_name = (try nr.createOrUpdate(start, taggerdate, 0, 0, from_tag)) orelse return;
-        start_name.tip_name = if (deref) try a.print("{s}^0", .{tip_name}) else tip_name;
+        const tip = try a.create(Label);
+        tip.* = .{ .tip = .{ .name = tip_name, .deref = deref } };
+        const start_name: RevName = .{ .label = tip, .taggerdate = taggerdate, .generation = 0, .distance = 0, .from_tag = from_tag };
+        if (!nr.takes(start, start_name)) return;
+        try nr.names.put(nr.gpa, start, start_name);
 
         var stack: std.ArrayList(Oid) = .empty;
         defer stack.deinit(nr.gpa);
@@ -954,25 +1064,21 @@ const NameRev = struct {
             const parents = (try nr.commit(io, c)).parents;
             for (parents, 1..) |parent, number| {
                 if (try nr.beforeCutoff(io, parent)) continue;
-                var generation: u32 = undefined;
-                var distance: u32 = undefined;
+                var parent_name = name;
                 if (number > 1) {
-                    generation = 0;
-                    distance = name.distance + merge_traversal_weight;
+                    parent_name.generation = 0;
+                    parent_name.distance += merge_traversal_weight;
                 } else {
-                    generation = name.generation + 1;
-                    distance = name.distance + 1;
+                    parent_name.generation += 1;
+                    parent_name.distance += 1;
                 }
-                const parent_name = (try nr.createOrUpdate(parent, taggerdate, generation, distance, from_tag)) orelse continue;
+                if (!nr.takes(parent, parent_name)) continue;
                 if (number > 1) {
-                    const base = stripPeelSuffix(name.tip_name);
-                    parent_name.tip_name = if (name.generation > 0)
-                        try a.print("{s}~{d}^{d}", .{ base, name.generation, number })
-                    else
-                        try a.print("{s}^{d}", .{ base, number });
-                } else {
-                    parent_name.tip_name = name.tip_name;
+                    const label = try a.create(Label);
+                    label.* = .{ .parent = .{ .of = name.label, .generation = name.generation, .number = number } };
+                    parent_name.label = label;
                 }
+                try nr.names.put(nr.gpa, parent, parent_name);
                 try to_queue.append(nr.gpa, parent);
             }
             // The first parent must come out of the stack first.
@@ -982,11 +1088,11 @@ const NameRev = struct {
 };
 
 /// `subpath_matches`: where in `path` -- at its start or after a `/` --
-/// `filter` matches the rest, or `null`.
-fn subpathMatches(path: []const u8, filter: *const glob_mod.Glob) ?usize {
+/// `pattern` matches the rest, or `null`.
+fn subpathMatches(path: []const u8, pattern: *const glob_mod.Glob) ?usize {
     var at: usize = 0;
     while (true) {
-        if (filter.matches(path[at..])) return at;
+        if (pattern.matches(path[at..])) return at;
         const slash = std.mem.findScalarPos(u8, path, at, '/') orelse return null;
         at = slash + 1;
     }
@@ -1028,6 +1134,7 @@ fn shortenUnambiguous(a: Allocator, io: Io, store: *refs_mod.Store, refname: []c
 }
 
 const testgit = @import("../testing/git.zig");
+const shakedown = @import("shakedown");
 
 /// A history with merges, a clock skew, annotated and lightweight tags,
 /// two annotated tags on one commit, a tag that calls itself by another
@@ -1227,6 +1334,102 @@ test "describe's --match and --exclude cross a slash, as git's wildmatch without
             return err;
         };
     }
+}
+
+test "describe --all names a commit after a tag object under any ref, as git does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "a" });
+    try r.exec(io, &.{ "checkout", "-q", "--detach" });
+    try r.exec(io, &.{ "branch", "-D", "main" });
+    try r.exec(io, &.{ "tag", "-a", "-m", "one", "v1" });
+    const tag = try r.line(io, &.{ "rev-parse", "refs/tags/v1" });
+    defer gpa.free(tag);
+    try r.exec(io, &.{ "tag", "-d", "v1" });
+    for ([_][]const u8{ "refs/x", "refs/pr/1", "refs/keep/v1", "refs/custom/v1" }) |ref| {
+        try r.exec(io, &.{ "update-ref", ref, tag });
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        const expected = try gitSays(gpa, io, &r, &.{ "describe", "--all", "HEAD" });
+        defer gpa.free(expected);
+        const got = try relicSays(gpa, io, &repo, "HEAD", .{ .all = true });
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(expected, got);
+        try r.exec(io, &.{ "update-ref", "-d", ref });
+    }
+}
+
+test "describe --contains names a commit behind any number of merges" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    // The distance to the last commit is past 32 bits: each merge has the
+    // root for its first parent and the merge before it for its second.
+    const merges = 65_600;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, "commit refs/heads/main\nmark :1\ncommitter A <a@b> 1700000000 +0000\ndata 0\n\n");
+    try stream.appendSlice(gpa, "commit refs/heads/main\nmark :2\ncommitter A <a@b> 1700000000 +0000\ndata 0\nfrom :1\n\n");
+    for (3..3 + merges) |mark| {
+        try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter A <a@b> 1700000000 +0000\ndata 0\nfrom :1\nmerge :{d}\n\n", .{ mark, mark - 1 });
+    }
+    try stream.print(gpa, "reset refs/tags/v1\nfrom :{d}\n\nreset refs/heads/last\nfrom :2\n\ndone\n", .{2 + merges});
+    gpa.free(try r.runInput(io, &.{ "fast-import", "--quiet", "--force", "--done" }, stream.items));
+
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const last = try describe(gpa, io, &repo, "last", .{ .contains = true });
+    defer gpa.free(last);
+    try expect.equal("v1".len + merges * "^2".len, last.len);
+    try std.testing.expect(std.mem.startsWith(u8, last, "v1^2^2"));
+    try std.testing.expect(std.mem.endsWith(u8, last, "^2^2"));
+    const root = try describe(gpa, io, &repo, "last~1", .{ .contains = true });
+    defer gpa.free(root);
+    try std.testing.expectEqualStrings("v1~1", root);
+}
+
+test "describe --contains reads the commits from the tags down to the one asked about, and none of them where a commit-graph holds them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    var opened: [2]u64 = undefined;
+    for ([_]usize{ 60, 240 }, &opened) |commits, *count| {
+        var r = try testgit.Repo.init(gpa, io, &.{});
+        defer r.deinit();
+        // Every commit in a file of its own, so that reading one opens one,
+        // and all of them within a day, so that no date ends the walk.
+        try r.setConfig(io, "fastimport.unpackLimit", "100000");
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(gpa);
+        for (1..commits + 1) |mark| {
+            try stream.print(gpa, "commit refs/heads/main\nmark :{d}\ncommitter A <a@b> {d} +0000\ndata 0\n", .{ mark, 1_700_000_000 + mark });
+            if (mark > 1) try stream.print(gpa, "from :{d}\n", .{mark - 1});
+            try stream.append(gpa, '\n');
+        }
+        try stream.print(gpa, "reset refs/tags/v1\nfrom :{d}\n\ndone\n", .{commits});
+        gpa.free(try r.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+        const asked = try r.line(io, &.{ "rev-parse", "main~5" });
+        defer gpa.free(asked);
+        const oid = try Oid.parse(.sha1, asked);
+        for ([_]bool{ false, true }) |with_graph| {
+            if (with_graph) try r.exec(io, &.{ "commit-graph", "write", "--reachable" });
+            var repo = try Repository.open(gpa, faults.io(), r.dir, .{});
+            defer repo.deinit(faults.io());
+            var d = try Describer.init(gpa, faults.io(), &repo, .{ .contains = true });
+            defer d.deinit();
+            faults.reset();
+            const name = try d.describe(faults.io(), oid);
+            defer gpa.free(name);
+            try std.testing.expectEqualStrings("v1~5", name);
+            count.* = faults.count(.dirOpenFile);
+        }
+    }
+    try expect.equal(opened[0], opened[1]);
+    try std.testing.expect(opened[1] < 60);
 }
 
 test "describe names a blob after the first commit that holds it, and a dirty HEAD as git does" {
