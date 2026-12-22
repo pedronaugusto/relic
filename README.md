@@ -167,6 +167,27 @@ std.debug.assert(std.mem.eql(u8, copy.written(), "pub fn main() void {\n    work
 ```
 <!-- END GENERATED -->
 
+### After a power cut
+
+**By default an index or a ref can name an object that is gone.** Loose
+objects are not synced unless `core.fsync` says so, in git as in relic. With
+`core.fsync=added` or `all` each object's bytes are synced before its name
+appears, and `Odb.syncBatch` makes the names durable. Making a commit does not
+call it before the ref moves, so there too a ref can name a commit that is gone.
+
+With `core.fsync` unset relic syncs packs, their indexes, the commit-graph, the
+index and the refs; git leaves out the last two. After a power cut a ref, `HEAD`
+and the index are each whole, the old one or the new one. Once the operation
+that wrote them has returned:
+
+| | After a power cut |
+|---|---|
+| A ref or `HEAD` in reftable | the new value |
+| A loose ref, `HEAD` as a file, an index entry | may be the old one if written last: the bytes are synced, the name is not, and git syncs no names |
+| A received pack | there; the ref that names it is as above |
+
+`core.fsync=none` promises none of this.
+
 ### Snapshots
 
 Checkout's `durability = .durable` syncs the selected file bytes, including
@@ -328,8 +349,8 @@ and tries again, because a `git gc` may have packed the object away between
 the two.
 
 **Durability is a policy with three values, and airlock does the syncing.**
-`repo.fs.Sync.none` makes neither a loose object nor the index durable before
-returning, which is what `core.fsync` defaults to. `batch` orders each file's
+`repo.fs.Sync.none` syncs nothing, which is what a loose object gets when
+`core.fsync` is unset. `batch` orders each file's
 bytes before its name appears and leaves the end of the batch to make them
 durable: `Odb.syncBatch` flushes the directories that received loose objects,
 once each, and a written pack flushes its directory. `per_file` makes each file
