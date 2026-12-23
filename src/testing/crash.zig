@@ -288,9 +288,14 @@ const Seeds = struct {
     }
 };
 
+/// Whether a reftable's tables are merged after a transaction, by git's
+/// geometric rule, or kept as they were written.
+const Tables = enum { merged, kept };
+
 /// One operation, run by `shakedown.everyCrash`.
 pub const Case = struct {
     kind: Kind,
+    tables: Tables,
     /// What the exploration allocates from: `everyCrash`'s.
     gpa: std.mem.Allocator,
     seeds: *const Seeds,
@@ -357,6 +362,11 @@ pub const Case = struct {
             .odb = .{ .probe_timestamp_resolution = false },
         });
         repo.objectDatabase().timestamp_resolution = .second;
+        if (c.tables == .kept) {
+            var options = repo.refStore().reftableOptions();
+            options.auto_compact = false;
+            repo.refStore().configureReftable(options);
+        }
         return repo;
     }
 
@@ -477,7 +487,10 @@ pub const Case = struct {
         return switch (c.kind) {
             // A reftable's list is durable, name and all, before the
             // transaction ends; a ref's own file is synced and its name is
-            // not, as git leaves it.
+            // not, as git leaves it. A merge of the tables right after a
+            // transaction syncs the same directory, and so makes up for a
+            // sync the transaction left out: the case whose tables are
+            // `kept` is the one that holds the transaction to its own.
             .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .fetch => c.format == .reftable,
             .checkout, .autostash, .autostash_ref => true,
             // The index's name is not synced, as git leaves it.
@@ -789,7 +802,7 @@ fn clear(io: Io, dir: Io.Dir) !void {
     while (try it.next(io)) |entry| try dir.deleteTree(io, entry.name);
 }
 
-fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
+fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
     // Every crash point is a simulation, and every state it can leave is
     // another, each allocating: tens of thousands of runs. They allocate
     // from an allocator that checks for leaks as `testing.allocator` does
@@ -801,7 +814,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat) !void {
     defer if (safe.deinit() != 0) std.debug.panic("the crash exploration leaked", .{});
     const gpa = safe.allocator();
     const io = testing.io;
-    var case: Case = .{ .kind = kind, .format = format, .gpa = gpa, .seeds = try seedsOf(io, format), .arena = .init(gpa) };
+    var case: Case = .{ .kind = kind, .tables = tables, .format = format, .gpa = gpa, .seeds = try seedsOf(io, format), .arena = .init(gpa) };
     defer case.deinit();
     const started = Io.Clock.awake.now(io);
     var report: shakedown.EveryFaultReport = .{};
@@ -849,9 +862,13 @@ fn seedsOf(io: Io, format: testgit.RefFormat) !*const Seeds {
 }
 
 fn inFormat(kind: Kind, format: testgit.RefFormat) !void {
+    return inFormatWith(kind, format, .merged);
+}
+
+fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
     if (os == .windows) return error.SkipZigTest;
     for (try testgit.refFormats(testing.allocator, testing.io)) |found| {
-        if (found == format) return everyCrash(kind, format);
+        if (found == format) return everyCrash(kind, format, tables);
     }
     return error.SkipZigTest;
 }
@@ -862,6 +879,10 @@ test "every crash: a ref update, files" {
 
 test "every crash: a ref update, reftable" {
     try inFormat(.ref_update, .reftable);
+}
+
+test "every crash: a ref update whose tables no merge follows, reftable" {
+    try inFormatWith(.ref_update, .reftable, .kept);
 }
 
 test "every crash: a received pack and the ref that publishes it, files" {
