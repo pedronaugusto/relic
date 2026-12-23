@@ -802,7 +802,10 @@ fn clear(io: Io, dir: Io.Dir) !void {
     while (try it.next(io)) |entry| try dir.deleteTree(io, entry.name);
 }
 
-fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
+/// `kind` stopped at the crash points of `shard`: one test covers a short
+/// operation whole, and a long one is several, each of a range of its points,
+/// so that none is a job's last minutes by itself.
+fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shakedown.EveryCrashOptions.Shard) !void {
     // Every crash point is a simulation, and every state it can leave is
     // another, each allocating: tens of thousands of runs. They allocate
     // from an allocator that checks for leaks as `testing.allocator` does
@@ -835,6 +838,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
             else => 256,
         },
         .max_steps = 1_000_000,
+        .shard = shard,
         .diagnostics = &report,
     });
     const done = result catch |err| {
@@ -844,7 +848,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
         if (states != 0) case.checkStates(gpa, io, format, states - 1) catch |by_git| std.debug.print("git refuses it too: {t}\n", .{by_git});
         return err;
     };
-    std.debug.print("crash {t} ({t} refs): {d} points, {d} recoveries, {d} distinct states, {d} bounded\n", .{ kind, format, done.steps + 1, done.runs, case.states.count(), done.bounded });
+    std.debug.print("crash {t} ({t} refs), {d} of {d}: {d} points, {d} recoveries, {d} distinct states, {d} bounded\n", .{ kind, format, shard.index + 1, shard.count, done.steps + 1, done.runs, case.states.count(), done.bounded });
     try case.checkStates(gpa, io, format, 0);
     std.debug.print("  {d} ms\n", .{@divTrunc(started.durationTo(Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms)});
 }
@@ -862,13 +866,18 @@ fn seedsOf(io: Io, format: testgit.RefFormat) !*const Seeds {
 }
 
 fn inFormat(kind: Kind, format: testgit.RefFormat) !void {
-    return inFormatWith(kind, format, .merged);
+    return inFormatWith(kind, format, .merged, .{});
 }
 
-fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables) !void {
+/// Part `part` of `count`, from 1.
+fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
+    return inFormatWith(kind, format, .merged, .{ .index = part - 1, .count = count });
+}
+
+fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shakedown.EveryCrashOptions.Shard) !void {
     if (os == .windows) return error.SkipZigTest;
     for (try testgit.refFormats(testing.allocator, testing.io)) |found| {
-        if (found == format) return everyCrash(kind, format, tables);
+        if (found == format) return everyCrash(kind, format, tables, shard);
     }
     return error.SkipZigTest;
 }
@@ -882,7 +891,7 @@ test "every crash: a ref update, reftable" {
 }
 
 test "every crash: a ref update whose tables no merge follows, reftable" {
-    try inFormatWith(.ref_update, .reftable, .kept);
+    try inFormatWith(.ref_update, .reftable, .kept, .{});
 }
 
 test "every crash: a received pack and the ref that publishes it, files" {
@@ -897,32 +906,92 @@ test "every crash: a commit and its branch, files" {
     try inFormat(.commit, .files);
 }
 
-test "every crash: a commit and its branch, reftable" {
-    try inFormat(.commit, .reftable);
+test "every crash: a commit and its branch, reftable, 1 of 2" {
+    try inParts(.commit, .reftable, 1, 2);
+}
+
+test "every crash: a commit and its branch, reftable, 2 of 2" {
+    try inParts(.commit, .reftable, 2, 2);
 }
 
 test "every crash: a merge commit and its branch, files" {
     try inFormat(.merge, .files);
 }
 
-test "every crash: a merge commit and its branch, reftable" {
-    try inFormat(.merge, .reftable);
+test "every crash: a merge commit and its branch, reftable, 1 of 3" {
+    try inParts(.merge, .reftable, 1, 3);
 }
 
-test "every crash: a rebased branch, files" {
-    try inFormat(.rebase, .files);
+test "every crash: a merge commit and its branch, reftable, 2 of 3" {
+    try inParts(.merge, .reftable, 2, 3);
 }
 
-test "every crash: a rebased branch, reftable" {
-    try inFormat(.rebase, .reftable);
+test "every crash: a merge commit and its branch, reftable, 3 of 3" {
+    try inParts(.merge, .reftable, 3, 3);
+}
+
+test "every crash: a rebased branch, files, 1 of 3" {
+    try inParts(.rebase, .files, 1, 3);
+}
+
+test "every crash: a rebased branch, files, 2 of 3" {
+    try inParts(.rebase, .files, 2, 3);
+}
+
+test "every crash: a rebased branch, files, 3 of 3" {
+    try inParts(.rebase, .files, 3, 3);
+}
+
+test "every crash: a rebased branch, reftable, 1 of 8" {
+    try inParts(.rebase, .reftable, 1, 8);
+}
+
+test "every crash: a rebased branch, reftable, 2 of 8" {
+    try inParts(.rebase, .reftable, 2, 8);
+}
+
+test "every crash: a rebased branch, reftable, 3 of 8" {
+    try inParts(.rebase, .reftable, 3, 8);
+}
+
+test "every crash: a rebased branch, reftable, 4 of 8" {
+    try inParts(.rebase, .reftable, 4, 8);
+}
+
+test "every crash: a rebased branch, reftable, 5 of 8" {
+    try inParts(.rebase, .reftable, 5, 8);
+}
+
+test "every crash: a rebased branch, reftable, 6 of 8" {
+    try inParts(.rebase, .reftable, 6, 8);
+}
+
+test "every crash: a rebased branch, reftable, 7 of 8" {
+    try inParts(.rebase, .reftable, 7, 8);
+}
+
+test "every crash: a rebased branch, reftable, 8 of 8" {
+    try inParts(.rebase, .reftable, 8, 8);
 }
 
 test "every crash: a cherry-pick and its branch, files" {
     try inFormat(.cherry_pick, .files);
 }
 
-test "every crash: a cherry-pick and its branch, reftable" {
-    try inFormat(.cherry_pick, .reftable);
+test "every crash: a cherry-pick and its branch, reftable, 1 of 4" {
+    try inParts(.cherry_pick, .reftable, 1, 4);
+}
+
+test "every crash: a cherry-pick and its branch, reftable, 2 of 4" {
+    try inParts(.cherry_pick, .reftable, 2, 4);
+}
+
+test "every crash: a cherry-pick and its branch, reftable, 3 of 4" {
+    try inParts(.cherry_pick, .reftable, 3, 4);
+}
+
+test "every crash: a cherry-pick and its branch, reftable, 4 of 4" {
+    try inParts(.cherry_pick, .reftable, 4, 4);
 }
 
 test "every crash: an annotated tag and its ref, files" {
@@ -937,8 +1006,12 @@ test "every crash: a fetch stored loose and its ref, files" {
     try inFormat(.fetch, .files);
 }
 
-test "every crash: a fetch stored loose and its ref, reftable" {
-    try inFormat(.fetch, .reftable);
+test "every crash: a fetch stored loose and its ref, reftable, 1 of 2" {
+    try inParts(.fetch, .reftable, 1, 2);
+}
+
+test "every crash: a fetch stored loose and its ref, reftable, 2 of 2" {
+    try inParts(.fetch, .reftable, 2, 2);
 }
 
 test "every crash: a patch applied to the index" {
@@ -1008,12 +1081,20 @@ test "every crash: repack -a -d, reftable" {
     try inFormat(.repack, .reftable);
 }
 
-test "every crash: repack --cruft -d, files" {
-    try inFormat(.repack_cruft, .files);
+test "every crash: repack --cruft -d, files, 1 of 2" {
+    try inParts(.repack_cruft, .files, 1, 2);
 }
 
-test "every crash: repack --cruft -d, reftable" {
-    try inFormat(.repack_cruft, .reftable);
+test "every crash: repack --cruft -d, files, 2 of 2" {
+    try inParts(.repack_cruft, .files, 2, 2);
+}
+
+test "every crash: repack --cruft -d, reftable, 1 of 2" {
+    try inParts(.repack_cruft, .reftable, 1, 2);
+}
+
+test "every crash: repack --cruft -d, reftable, 2 of 2" {
+    try inParts(.repack_cruft, .reftable, 2, 2);
 }
 
 test "every crash: repack --geometric=2 -d --write-midx, files" {
