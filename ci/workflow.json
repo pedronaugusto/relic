@@ -85,7 +85,7 @@
         "-Dtest-filter=GiB"
       ],
       "tiers": [
-        "nightly"
+        "release"
       ],
       "within": "source checks"
     }

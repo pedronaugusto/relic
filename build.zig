@@ -299,7 +299,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         "A git-lfs-transfer server program to prove the pure-ssh client against",
     ) orelse "");
     // The test of a blob past 4 GiB (designs/relic.md §10) takes minutes
-    // and gigabytes of disk: the nightly's own job runs it, nothing else.
+    // and gigabytes of disk: the release's source checks run it, nothing else.
     const large_objects = b.option(
         bool,
         "large-objects",
@@ -600,7 +600,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .vm_trees = .{ .riscv64 = lfsTree(b, target, .riscv64), .freebsd = lfsTree(b, target, .freebsd) },
         .test_timeout = if (large_objects) .{ .bound = .{
             .limit = .fromSeconds(40 * 60),
-            .reason = "the blob past 4 GiB goes through relic and git several times over: tens of minutes, within the nightly job's 45",
+            .reason = "the blob past 4 GiB goes through relic and git several times over: minutes, and tens of them on a slow disk",
         } } else .default,
         .bench = .{
             .programs = &.{ .{ .name = "relic-regressions", .source = "bench/regressions.zig" }, .{ .name = "relic-rows", .source = "bench/rows.zig" } },
