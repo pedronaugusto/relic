@@ -223,9 +223,7 @@ fn header(a: Allocator, io: Io, repo: *Repository, sub: ?*Repository, w: *Io.Wri
 /// git's `lookup_commit_reference`: `oid`, a tag peeled, as a commit the
 /// submodule holds; `null` where it holds none.
 fn commitOf(io: Io, sub: *Repository, oid: Oid) Io.Cancelable!?Oid {
-    const peeled = sub.peel(io, oid) catch |err| return orNull(Oid, err);
-    const found = sub.objectDatabase().readHeader(io, peeled) catch |err| return orNull(Oid, err);
-    return if (found.type == .commit) peeled else null;
+    return sub.objectDatabase().peelTo(io, oid, .commit) catch |err| orNull(Oid, err);
 }
 
 /// git's `show_submodule_diff_summary` after the header: each commit on

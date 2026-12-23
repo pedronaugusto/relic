@@ -260,10 +260,10 @@ pub const Describer = struct {
                 },
             };
             // A tag that does not peel names its own object, as git's does.
-            const peeled = (entry.peeled orelse peelFully(io, d.repo, oid)) catch |err| switch (err) {
+            const peeled = entry.peeled orelse (d.repo.objectDatabase().peelTo(io, oid, .any) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |e| return e,
                 else => oid,
-            };
+            }).?;
             const annotated = !peeled.eql(oid);
             const prio: u2 = if (annotated) prio_annotated else if (is_tag) prio_lightweight else prio_head;
             const path = if (d.options.all) refname["refs/".len..] else refname["refs/tags/".len..];
@@ -660,22 +660,13 @@ fn anyMatch(globs: []const glob_mod.Glob, text: []const u8) bool {
     return false;
 }
 
-fn peelFully(io: Io, repo: *Repository, oid: Oid) Error!Oid {
-    return repo.peel(io, oid) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| e,
-        else => error.TagDepthExceeded,
-    };
-}
-
 /// `lookup_commit_reference_gently`: the commit `oid` is, or peels to.
 fn peelToCommit(io: Io, repo: *Repository, oid: Oid) Error!Oid {
-    const peeled = try peelFully(io, repo, oid);
-    const header = repo.objectDatabase().readHeader(io, peeled) catch |err| switch (err) {
+    const peeled = repo.objectDatabase().peelTo(io, oid, .commit) catch |err| switch (err) {
         error.ObjectNotFound => return error.NotACommit,
         else => |e| return e,
     };
-    if (header.type != .commit) return error.NotACommit;
-    return peeled;
+    return peeled orelse error.NotACommit;
 }
 
 fn readTag(a: Allocator, io: Io, repo: *Repository, oid: Oid) Error!TagInfo {

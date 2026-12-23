@@ -76,6 +76,7 @@ test "every expression reads as git rev-parse reads it" {
         "@{-1}",               "@{-2}",         "@{u}",            "main@{upstream}", "@{push}",
         "origin/main",         "origin",        ":/number 2",      ":/^side",         ":/!-number",
         "HEAD^{/number [01]}", short,           described,         "HEAD:",           "light~1",
+        "HEAD:dir/",
     };
     for (cases) |expr| {
         const theirs = r.line(io, &.{ "rev-parse", "--verify", "--quiet", expr }) catch |err| {
@@ -94,7 +95,7 @@ test "every expression reads as git rev-parse reads it" {
         };
     }
     // What git refuses is refused.
-    for ([_][]const u8{ "nowhere", "HEAD~99", "HEAD^3", "HEAD:missing", "v1^{blob}", ":/no such message" }) |expr| {
+    for ([_][]const u8{ "nowhere", "HEAD~99", "HEAD^3", "HEAD:missing", "v1^{blob}", ":/no such message", "HEAD:f0/deep", "HEAD:/f0", "HEAD:dir//deep" }) |expr| {
         _ = try arena.alloc(u8, 1);
         const refused = if (rev_parse.resolve(gpa, io, repo.revisionSource(), expr)) |_| false else |_| true;
         try testing.expect(refused);

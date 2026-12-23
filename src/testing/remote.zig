@@ -11,6 +11,7 @@ const std = @import("std");
 const testing_io = @import("io.zig");
 const expect = @import("expect.zig");
 const warp = @import("warp");
+const shakedown = @import("shakedown");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -132,6 +133,33 @@ pub fn absolutePath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
 /// same repository, a process of git's for each step.
 pub fn historyRepo(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {
     return testgit.Repo.copyOf(gpa, io, try builtHistory(io, commits));
+}
+
+/// Fail each read of a file that `peel(io, repo, oid)` makes on its way from
+/// an annotated tag to the commit it names, one run per read and each with a
+/// repository just opened, and expect every run to give that failure back.
+pub fn everyPeelFails(gpa: Allocator, io: Io, comptime peel: anytype) !void {
+    var git = try historyRepo(gpa, io, 1);
+    defer git.deinit();
+    const text = try git.line(io, &.{ "rev-parse", "v1" });
+    defer gpa.free(text);
+    const tag = try core.hash.Oid.parse(.sha1, text);
+    var n: u32 = 1;
+    while (true) : (n += 1) {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = n } }, .fault = .{ .fail = error.InputOutput }, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        var repo = try core.repo.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const result = peel(faults.io(), &repo, tag);
+        if (faults.fired().len == 0) {
+            _ = try result;
+            break;
+        }
+        try expect.failure(error.InputOutput, result);
+    }
+    // The tag's header, its body and the commit's header at the least.
+    try std.testing.expect(n > 3);
 }
 
 /// The histories `historyRepo` built, by their count of commits, kept for

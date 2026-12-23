@@ -64,7 +64,7 @@ pub const Error = error{
     CorruptMarks,
     /// A `refspecs` entry that does not parse.
     InvalidRefspec,
-} || Allocator.Error || odb_mod.Error || rev_walk.Error || diff.Error || Io.Writer.Error ||
+} || Allocator.Error || odb_mod.PeelError || rev_walk.Error || diff.Error || Io.Writer.Error ||
     aegis.own.ReadFileError || Io.Dir.CreateDirPathError || fs.LockError || fs.CommitError || object.ParseError || config_mod.ValueError;
 
 /// What becomes of a signature: git's `--signed-tags` and
@@ -524,8 +524,7 @@ const Exporter = struct {
     /// git's `handle_tag`.
     fn tag(ex: *Exporter, name_in: []const u8, oid: Oid) Error!void {
         // Trees have no marks, so a tag that ends at one is left out.
-        var tagged_end = try ex.tagTarget(oid);
-        while (try ex.typeOf(tagged_end) == .tag) tagged_end = try ex.tagTarget(tagged_end);
+        const tagged_end = (try ex.repo.objectDatabase().peelTo(ex.io, oid, .any)).?;
         if (try ex.typeOf(tagged_end) == .tree) return;
 
         const found = try ex.repo.objectDatabase().read(ex.io, oid);
@@ -653,12 +652,7 @@ const Exporter = struct {
     }
 
     fn peelToCommit(ex: *Exporter, start: Oid) Error!?Oid {
-        var oid = start;
-        while (true) switch (try ex.typeOf(oid)) {
-            .commit => return oid,
-            .tag => oid = try ex.tagTarget(oid),
-            else => return null,
-        };
+        return ex.repo.objectDatabase().peelTo(ex.io, start, .commit);
     }
 };
 

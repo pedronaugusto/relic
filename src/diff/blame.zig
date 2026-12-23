@@ -51,7 +51,7 @@ pub const Error = diff.Error || diff.TextError || object.ParseError || textconv_
 };
 
 /// Errors from reading the commits to ignore.
-pub const IgnoreError = Error || config_mod.PathSettingError || aegis.own.ReadFileError || error{
+pub const IgnoreError = Error || odb_mod.PeelError || config_mod.PathSettingError || aegis.own.ReadFileError || error{
     /// An ignore-revs file that is not there: "could not open object name
     /// list".
     IgnoreRevsFileMissing,
@@ -135,7 +135,7 @@ pub fn file(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: O
     var s: Scoreboard = .{ .gpa = gpa, .arena = work.allocator(), .io = io, .db = db, .options = options, .differ = .init(gpa), .scratch = .init(gpa) };
     defer s.deinit();
     const start = try s.node(commit);
-    const found = (try s.entryAt(start.tree, path)) orelse return error.PathNotFound;
+    const found = (try db.treeEntry(io, start.tree, path)) orelse return error.PathNotFound;
     if (!found.mode.isBlob()) return error.PathNotFound;
     const origin = try s.origin(start, path, found.oid);
     const line_count = try lineCount(try s.textFor(origin));
@@ -236,7 +236,7 @@ pub fn ignoredRevisions(arena: Allocator, io: Io, db: *odb_mod.Odb, sources: Ign
             line = std.mem.trim(u8, line, " \t\r\n\x0b\x0c");
             if (line.len == 0) continue;
             const oid = Oid.parse(db.objectFormat(), line) catch return error.InvalidIgnoreRev;
-            const commit = try peelToCommit(arena, io, db, oid) orelse continue;
+            const commit = try peelToCommit(io, db, oid) orelse continue;
             for (set.items) |x| {
                 if (x.eql(commit)) break;
             } else try set.append(arena, commit);
@@ -251,23 +251,13 @@ fn orderText(key: []const u8, item: []const u8) std.math.Order {
 
 /// The commit `oid` is or a tag chain ends at; `null` for anything else or
 /// nothing.
-fn peelToCommit(arena: Allocator, io: Io, db: *odb_mod.Odb, start: Oid) Error!?Oid {
-    var oid = start;
-    while (true) {
-        const found = db.read(io, oid) catch |err| switch (err) {
-            error.ObjectNotFound => return null,
-            else => |e| return e,
-        };
-        defer db.allocator().free(found.bytes);
-        switch (found.type) {
-            .commit => return oid,
-            .tag => {
-                const tag = object.Tag.parse(arena, db.objectFormat(), found.bytes) catch return null;
-                oid = tag.target;
-            },
-            else => return null,
-        }
-    }
+fn peelToCommit(io: Io, db: *odb_mod.Odb, oid: Oid) odb_mod.PeelError!?Oid {
+    return db.peelTo(io, oid, .commit) catch |err| switch (err) {
+        error.ObjectNotFound => null,
+        // A tag that does not read as one names no commit.
+        error.MalformedObject, error.MissingHeader, error.InvalidObjectId, error.UnknownObjectType => null,
+        else => |e| e,
+    };
 }
 
 /// `blame.markIgnoredLines` and `blame.markUnblamableLines`: whether git
@@ -440,22 +430,6 @@ const Scoreboard = struct {
         o.suspects.clearAndFree(s.gpa);
     }
 
-    /// The entry at `path` under `tree`, or `null`.
-    fn entryAt(s: *Scoreboard, tree: Oid, path: []const u8) Error!?object.Tree.Entry {
-        var at = tree;
-        var parts = std.mem.splitScalar(u8, path, '/');
-        while (parts.next()) |part| {
-            const found = try s.db.read(s.io, at);
-            defer s.db.allocator().free(found.bytes);
-            if (found.type != .tree) return null;
-            const entry = (try object.Tree.parse(s.db.objectFormat(), found.bytes).find(part)) orelse return null;
-            if (parts.peek() == null) return entry;
-            if (!entry.mode.isTree()) return null;
-            at = entry.oid;
-        }
-        return null;
-    }
-
     /// git's `pass_blame` for one origin.
     fn pass(s: *Scoreboard, n: *Node, o: *Origin) Error!void {
         // A rename's candidates are not kept for the next pass.
@@ -506,7 +480,7 @@ const Scoreboard = struct {
     /// git's `find_origin`: the file at the same path in the parent, when
     /// it is a file of the same kind there.
     fn samePath(s: *Scoreboard, parent: *Node, o: *const Origin) Error!?*Origin {
-        const entry = (try s.entryAt(parent.tree, o.path)) orelse return null;
+        const entry = (try s.db.treeEntry(s.io, parent.tree, o.path)) orelse return null;
         if (!sameKind(entry.mode, try s.modeAt(o))) return null;
         const found = try s.origin(parent, o.path, entry.oid);
         return found;
@@ -514,7 +488,7 @@ const Scoreboard = struct {
 
     fn modeAt(s: *Scoreboard, o: *const Origin) Error!object.Mode {
         const n = s.nodes.get(o.commit.bytes).?;
-        return (try s.entryAt(n.tree, o.path)).?.mode;
+        return (try s.db.treeEntry(s.io, n.tree, o.path)).?.mode;
     }
 
     /// git's `find_rename`: the file this one was renamed from, among the
@@ -523,7 +497,7 @@ const Scoreboard = struct {
     fn renamedFrom(s: *Scoreboard, n: *Node, parent: *Node, o: *const Origin) Error!?*Origin {
         // A path the parent has as a file is no destination: that is a
         // change of kind, not an addition.
-        if (try s.entryAt(parent.tree, o.path)) |entry| {
+        if (try s.db.treeEntry(s.io, parent.tree, o.path)) |entry| {
             if (!entry.mode.isTree()) return null;
         }
         const a = s.scratch.allocator();

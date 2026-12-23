@@ -639,17 +639,13 @@ fn sparseRules(a: Allocator, io: Io, repo: *Repository, name: []const u8) Create
     return rules;
 }
 
-/// The commit `oid` is or peels to, or `null`; a cancel is returned.
-fn commitOf(io: Io, repo: *Repository, oid: Oid) Io.Cancelable!?Oid {
-    const peeled = repo.peel(io, oid) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
+/// The commit `oid` is or peels to, or `null` when it names something else
+/// or nothing this repository has.
+fn commitOf(io: Io, repo: *Repository, oid: Oid) CreateError!?Oid {
+    return repo.objectDatabase().peelTo(io, oid, .commit) catch |err| switch (err) {
+        error.ObjectNotFound => null,
+        else => |e| e,
     };
-    const header = repo.objectDatabase().readHeader(io, peeled) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    return if (header.type == .commit) peeled else null;
 }
 
 /// `sort_in_topological_order` in graph order over `list`.
@@ -782,4 +778,8 @@ test "a cancel that lands in reading whether a file is a bundle is put back, not
     };
     var look: Look = .{ .git = &git };
     try testing_io.everyCancel(gpa, io, &look);
+}
+
+test "a peel that fails to read returns the failure, at every call of a bundle" {
+    try @import("../testing/remote.zig").everyPeelFails(std.testing.allocator, std.testing.io, commitOf);
 }

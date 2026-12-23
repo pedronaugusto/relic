@@ -809,18 +809,11 @@ fn buildBitmap(gpa: Allocator, io: Io, db: *odb.Odb, checksum: Oid, names: []con
     var walk = revwalk_mod.Walk.init(gpa, db);
     defer walk.deinit();
     for (tips) |tip_oid| {
-        var oid = tip_oid;
-        var depth: usize = 0;
-        while ((try db.readHeader(io, oid)).type == .tag) {
-            if (depth >= 16) return error.InvalidBitmapInput;
-            const found = try db.read(io, oid);
-            defer db.allocator().free(found.bytes);
-            var tag = try object.Tag.parse(gpa, db.objectFormat(), found.bytes);
-            defer tag.deinit();
-            oid = tag.target;
-            depth += 1;
-        }
-        if ((try db.readHeader(io, oid)).type == .commit) try walk.push(oid);
+        const commit = db.peelTo(io, tip_oid, .commit) catch |err| switch (err) {
+            error.TagDepthExceeded => return error.InvalidBitmapInput,
+            else => |e| return e,
+        };
+        if (commit) |oid| try walk.push(oid);
     }
     while (try walk.next(io)) |commit| {
         const pos = name_positions.get(commit.oid) orelse continue;
@@ -1145,8 +1138,7 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
                 break :blk resolved.oid;
             },
         };
-        const peeled = try repo.peel(io, oid);
-        if ((try repo.objectDatabase().readHeader(io, peeled)).type == .commit) try tips.append(gpa, peeled);
+        if (try repo.objectDatabase().peelTo(io, oid, .commit)) |commit| try tips.append(gpa, commit);
     }
     return tips.toOwnedSlice(gpa);
 }

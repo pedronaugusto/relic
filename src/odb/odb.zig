@@ -46,6 +46,31 @@ pub const Options = policy_mod.Options;
 /// Errors from the object database.
 pub const Error = policy_mod.Error;
 
+/// What `Odb.peelTo` follows a chain of tags to.
+pub const PeelWant = enum {
+    /// Whatever the last tag names.
+    any,
+    commit,
+    /// A tree, or the tree of a commit.
+    tree,
+};
+
+/// Errors from `Odb.peelTo`.
+pub const PeelError = Error || object.ParseError || error{
+    /// A chain of more tags than `max_tag_depth`.
+    TagDepthExceeded,
+};
+
+/// The most tags `Odb.peelTo` follows. git has no limit, but a replace ref
+/// can make a tag name itself.
+const max_tag_depth = 2048;
+
+/// What `Odb.treeEntry` finds at a path.
+pub const TreeEntry = struct { mode: object.Mode, oid: Oid };
+
+/// Errors from `Odb.treeEntry`.
+pub const TreeEntryError = Error || object.TreeParseError;
+
 /// Paths named directly by one `objects/info/alternates` file. `paths` hold
 /// decoded names, and `text` holds the original file; release both with
 /// `deinit` when finished.
@@ -1541,6 +1566,62 @@ pub const Odb = struct {
     pub fn readHeader(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!object.Header {
         if (odb.isEmptyTree(oid)) return .{ .type = .tree, .size = 0 };
         return (try odb.readHeaderForPack(io, try odb.replacementOf(io, oid), 0)).header;
+    }
+
+    /// `oid` with its tags followed: to anything else (`.any`), a commit, or
+    /// a tree (a commit gives its own). Null when it ends at another type,
+    /// which `.any` never does; `error.ObjectNotFound` when an object on
+    /// the way is missing. The tree a commit gives is not looked for.
+    pub fn peelTo(odb: *Odb, io: Io, oid: Oid, want: PeelWant) PeelError!?Oid {
+        const gpa = odb.allocator();
+        var at = oid;
+        for (0..max_tag_depth + 1) |_| {
+            switch ((try odb.readHeader(io, at)).type) {
+                .tag => {},
+                .commit => {
+                    if (want != .tree) return at;
+                    const found = try odb.read(io, at);
+                    defer gpa.free(found.bytes);
+                    var commit = try object.Commit.parse(gpa, odb.objectFormat(), found.bytes);
+                    defer commit.deinit();
+                    return commit.tree;
+                },
+                .tree => return if (want == .commit) null else at,
+                .blob => return if (want == .any) at else null,
+            }
+            const found = try odb.read(io, at);
+            defer gpa.free(found.bytes);
+            var tag = try object.Tag.parse(gpa, odb.objectFormat(), found.bytes);
+            defer tag.deinit();
+            at = tag.target;
+        }
+        return error.TagDepthExceeded;
+    }
+
+    /// What `path` names in `tree`, `/`-separated, as git's `get_tree_entry`
+    /// finds it. Null when nothing does, or when `tree` or a part before the
+    /// last is not a tree. Empty is the tree itself, which is not read; one
+    /// trailing slash asks for a tree.
+    pub fn treeEntry(odb: *Odb, io: Io, tree: Oid, path: []const u8) TreeEntryError!?TreeEntry {
+        var at: TreeEntry = .{ .mode = .tree, .oid = tree };
+        var rest = path;
+        while (rest.len != 0) {
+            const found = try odb.read(io, at.oid);
+            defer odb.allocator().free(found.bytes);
+            if (found.type != .tree) return null;
+            var entries = object.Tree.parse(odb.objectFormat(), found.bytes).iterate();
+            // The first entry whose name is `rest`, or `rest` up to a slash:
+            // a name git let hold a slash is met as git meets it.
+            at = while (try entries.next()) |entry| {
+                if (!std.mem.startsWith(u8, rest, entry.name)) continue;
+                if (entry.name.len == rest.len) return .{ .mode = entry.mode, .oid = entry.oid };
+                if (rest[entry.name.len] != '/') continue;
+                if (!entry.mode.isTree()) return null;
+                rest = rest[entry.name.len + 1 ..];
+                break .{ .mode = entry.mode, .oid = entry.oid };
+            } else return null;
+        }
+        return at;
     }
 
     /// git's in-memory source (`odb/source-inmemory.c`): the empty tree is

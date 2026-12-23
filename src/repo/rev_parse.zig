@@ -57,10 +57,6 @@ pub const Source = struct {
     commits: *commit_cache.Cache,
     /// How the repository's index is read, for `:<path>`.
     index: index_mod.ReadOptions,
-
-    fn commitTree(s: Source, io: Io, commit: Oid) commit_cache.Error!Oid {
-        return (try s.commits.get(s.gpa, io, s.odb, commit, .{})).tree;
-    }
 };
 
 // Failures to obtain the bytes are distinct from an expression naming
@@ -581,36 +577,18 @@ const Resolver = struct {
 
     /// Peel tags, and a commit to its tree when a tree is wanted.
     fn peelTo(r: *Resolver, start: Oid, want: Want) Error!Oid {
-        var oid = start;
-        var depth: u8 = 0;
-        while (depth < 32) : (depth += 1) {
-            const t = try r.typeOf(oid);
-            switch (want) {
-                .any => if (t != .tag) return oid,
-                .tag => return if (t == .tag) oid else error.BadRevision,
-                .commit => if (t == .commit) return oid,
-                .tree => {
-                    if (t == .tree) return oid;
-                    if (t == .commit) return r.treeOf(oid);
-                },
-                .blob => if (t == .blob) return oid,
-            }
-            if (t != .tag) return error.BadRevision;
-            oid = try r.tagTarget(oid);
-        }
-        return error.BadRevision;
-    }
-
-    fn tagTarget(r: *Resolver, oid: Oid) Error!Oid {
-        const found = r.src.odb.read(r.io, oid) catch |err| return revisionError(err);
-        defer r.src.odb.allocator().free(found.bytes);
-        var tag = object.Tag.parse(r.gpa, r.src.refs.objectFormat(), found.bytes) catch |err| return revisionError(err);
-        defer tag.deinit();
-        return tag.target;
-    }
-
-    fn treeOf(r: *Resolver, commit: Oid) Error!Oid {
-        return r.src.commitTree(r.io, commit) catch |err| revisionError(err);
+        const wanted: odb_mod.PeelWant = switch (want) {
+            .commit => .commit,
+            .tree => .tree,
+            .any => .any,
+            .tag => return if (try r.typeOf(start) == .tag) start else error.BadRevision,
+            .blob => {
+                const end = try r.peelTo(start, .any);
+                return if (try r.typeOf(end) == .blob) end else error.BadRevision;
+            },
+        };
+        const end = r.src.odb.peelTo(r.io, start, wanted) catch |err| return revisionError(err);
+        return end orelse error.BadRevision;
     }
 
     /// A commit's parents, none for one at a shallow repository's boundary.
@@ -710,16 +688,8 @@ const Resolver = struct {
 
     fn inTree(r: *Resolver, tree: Oid, path: []const u8) Error!Oid {
         if (std.mem.startsWith(u8, path, "./") or std.mem.startsWith(u8, path, "../") or std.mem.eql(u8, path, ".")) return error.RelativePathUnsupported;
-        var current = tree;
-        var parts = std.mem.tokenizeScalar(u8, path, '/');
-        while (parts.next()) |part| {
-            const found = r.src.odb.read(r.io, current) catch |err| return revisionError(err);
-            defer r.src.odb.allocator().free(found.bytes);
-            if (found.type != .tree) return error.BadRevision;
-            const entry = (object.Tree.parse(r.src.refs.objectFormat(), found.bytes).find(part) catch return error.BadRevision) orelse return error.BadRevision;
-            current = entry.oid;
-        }
-        return current;
+        const entry = r.src.odb.treeEntry(r.io, tree, path) catch |err| return revisionError(err);
+        return (entry orelse return error.BadRevision).oid;
     }
 
     fn fromIndex(r: *Resolver, stage: u2, path: []const u8) Error!Oid {

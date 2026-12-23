@@ -218,13 +218,7 @@ pub const Notes = struct {
             error.BadRevision => return t,
             else => |e| return e,
         };
-        const header = try repo.objectDatabase().readHeader(io, tip);
-        const tree = switch (header.type) {
-            .commit => try repo.commitTree(io, tip),
-            .tree => tip,
-            .tag => try repo.commitTree(io, try repo.peel(io, tip)),
-            else => return t,
-        };
+        const tree = (try repo.objectDatabase().peelTo(io, tip, .tree)) orelse return t;
         var leaf: Leaf = .{ .key = @splat(0), .val = tree };
         try t.loadSubtree(io, &leaf, t.root, 0);
         return t;

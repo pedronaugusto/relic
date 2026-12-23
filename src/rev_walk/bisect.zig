@@ -254,10 +254,8 @@ const Ctx = struct {
             error.Canceled => return error.Canceled,
             else => return error.BadRevision,
         };
-        const peeled = c.repo.peel(c.io, oid) catch |err| return badRevision(err);
-        const header = c.repo.objectDatabase().readHeader(c.io, peeled) catch |err| return badRevision(err);
-        if (header.type != .commit) return error.BadRevision;
-        return peeled;
+        const peeled = c.repo.objectDatabase().peelTo(c.io, oid, .commit) catch |err| return badRevision(err);
+        return peeled orelse error.BadRevision;
     }
 
     fn readRef(c: *Ctx, name: []const u8) Error!?Oid {
@@ -424,7 +422,8 @@ fn bisectWrite(c: *Ctx, state: []const u8, rev: []const u8, t: Terms, nolog: boo
         else => return error.BadRevision,
     };
     try c.updateRef(tag, oid);
-    const commit = c.repo.peel(c.io, oid) catch |err| return badRevision(err);
+    const peeled = c.repo.objectDatabase().peelTo(c.io, oid, .commit) catch |err| return badRevision(err);
+    const commit = peeled orelse return error.BadRevision;
     var line: std.ArrayList(u8) = .empty;
     try line.print(c.a, "# {s}: [{s}] {s}\n", .{ state, try c.hex(commit), try c.subject(commit) });
     if (!nolog) try line.print(c.a, "git bisect {s} {s}\n", .{ state, rev });

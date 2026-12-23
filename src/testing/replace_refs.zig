@@ -20,6 +20,7 @@ const testgit = @import("git.zig");
 const testremote = @import("remote.zig");
 const suite = @import("helpers.zig");
 const repo_mod = @import("../repo/repo.zig");
+const odb_mod = @import("../odb/odb.zig");
 const rev_walk = @import("../walk/walk.zig");
 const repack = @import("../maintenance/repack.zig");
 const prune = @import("../maintenance/prune.zig");
@@ -324,4 +325,34 @@ test "an ancestry a replacement makes loop: git tag --contains dies on it as git
     const ours = try listContaining(gpa, io, &git, false, elsewhere);
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
+}
+
+test "a tag made to point at itself by a replace ref is TagDepthExceeded" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "inner", "inner" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "outer", "outer", "inner" });
+    const inner = try oidOf(gpa, io, &git, "inner");
+    const outer = try oidOf(gpa, io, &git, "outer");
+    const commit = try oidOf(gpa, io, &git, "HEAD");
+    const tree = try oidOf(gpa, io, &git, "HEAD^{tree}");
+    {
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const db = repo.objectDatabase();
+        try std.testing.expect((try db.peelTo(io, outer, .any)).?.eql(commit));
+        try std.testing.expect((try db.peelTo(io, outer, .commit)).?.eql(commit));
+        try std.testing.expect((try db.peelTo(io, outer, .tree)).?.eql(tree));
+        try std.testing.expect(try db.peelTo(io, tree, .commit) == null);
+    }
+    // The inner tag now reads as the outer one, which names the inner.
+    try replaceRef(gpa, io, &git, "refs/replace/", inner, outer);
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    for (std.enums.values(odb_mod.PeelWant)) |want| {
+        try expect.failure(error.TagDepthExceeded, repo.objectDatabase().peelTo(io, inner, want));
+    }
 }

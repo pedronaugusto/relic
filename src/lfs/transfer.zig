@@ -2591,7 +2591,7 @@ fn scan(pointers: *Pointers, options: FetchOptions) FetchError![]const Oid {
     var tips: std.ArrayList(Oid) = .empty;
     for (options.refs) |name| {
         const found = try resolve(arena, io, repo, name);
-        try tips.append(arena, try repo.peel(io, found.oid));
+        try tips.append(arena, (try repo.objectDatabase().peelTo(io, found.oid, .any)).?);
     }
     if (options.history) {
         var exclude: std.ArrayList(Oid) = .empty;

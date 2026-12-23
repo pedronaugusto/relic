@@ -866,11 +866,11 @@ const SubmoduleOpener = struct {
         for (listing.entries) |entry| {
             const resolved = (try opened.repo.refStore().resolve(s.gpa, s.io, entry.name)) orelse continue;
             s.gpa.free(resolved.name);
-            const peeled = opened.repo.peel(s.io, resolved.oid) catch |err| switch (err) {
+            const peeled = opened.repo.objectDatabase().peelTo(s.io, resolved.oid, .any) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => continue,
             };
-            try tips.append(s.gpa, peeled);
+            try tips.append(s.gpa, peeled.?);
         }
         opened.tips = try tips.toOwnedSlice(s.gpa);
         try s.opened.append(s.gpa, opened);
@@ -1143,29 +1143,13 @@ fn attributesAbove(arena: Allocator, io: Io, db: *odb_mod.Odb, tree: Oid, paths:
             if (!looked.contains(folder)) {
                 try looked.put(arena, folder, {});
                 const file = if (folder.len == 0) ".gitattributes" else try arena.print("{s}/.gitattributes", .{folder});
-                if (try entryAt(io, db, tree, file)) |found| try out.put(arena, file, found);
+                if (try db.treeEntry(io, tree, file)) |found| try out.put(arena, file, .{ .mode = found.mode, .oid = found.oid });
             }
             const slash = std.mem.findScalarPos(u8, path, if (end == 0) 0 else end + 1, '/') orelse break;
             end = slash;
         }
     }
     return out;
-}
-
-/// The entry at `path` under `tree`, or `null`.
-fn entryAt(io: Io, db: *odb_mod.Odb, tree: Oid, path: []const u8) Error!?TreeEntry {
-    var at = tree;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        const found = try db.read(io, at);
-        defer db.allocator().free(found.bytes);
-        if (found.type != .tree) return null;
-        const entry = (try object.Tree.parse(db.objectFormat(), found.bytes).find(part)) orelse return null;
-        if (parts.peek() == null) return .{ .mode = entry.mode, .oid = entry.oid };
-        if (!entry.mode.isTree()) return null;
-        at = entry.oid;
-    }
-    return null;
 }
 
 fn lessThanConflict(_: void, a: Conflict, b: Conflict) bool {

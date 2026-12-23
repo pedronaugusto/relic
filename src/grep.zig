@@ -1205,24 +1205,7 @@ const Collector = struct {
 };
 
 fn peelToTree(io: Io, repo: *Repository, oid: Oid) Error!Oid {
-    var current = oid;
-    var depth: usize = 0;
-    while (depth < 64) : (depth += 1) {
-        const header = try repo.objectDatabase().readHeader(io, current);
-        switch (header.type) {
-            .tree => return current,
-            .commit => return repo.commitTree(io, current),
-            .tag => {
-                const found = try repo.objectDatabase().read(io, current);
-                defer repo.objectDatabase().allocator().free(found.bytes);
-                var tag = object.Tag.parse(repo.allocator(), repo.objectFormat(), found.bytes) catch return error.NotATree;
-                defer tag.deinit();
-                current = tag.target;
-            },
-            else => return error.NotATree,
-        }
-    }
-    return error.NotATree;
+    return (try repo.objectDatabase().peelTo(io, oid, .tree)) orelse error.NotATree;
 }
 
 /// What the attributes say of each item: binary or not by `diff`, and

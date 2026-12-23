@@ -1662,18 +1662,8 @@ fn unmergedEntry(index: *const Index, path: []const u8) ?*const index_mod.Entry 
 /// The tree at the directory `dir` of `root`, or `null` where there is
 /// none.
 fn treeAt(io: Io, db: *Odb, root: Oid, dir: []const u8) Error!?Oid {
-    var current = root;
-    var parts = std.mem.splitScalar(u8, dir, '/');
-    while (parts.next()) |name| {
-        const found = try db.read(io, current);
-        defer db.allocator().free(found.bytes);
-        if (found.type != .tree) return null;
-        const tree: object.Tree = .parse(db.objectFormat(), found.bytes);
-        const entry = (try tree.find(name)) orelse return null;
-        if (entry.mode != .tree) return null;
-        current = entry.oid;
-    }
-    return current;
+    const entry = (try db.treeEntry(io, root, dir)) orelse return null;
+    return if (entry.mode.isTree()) entry.oid else null;
 }
 
 fn lessThanStatus(_: void, a: StatusEntry, b: StatusEntry) bool {

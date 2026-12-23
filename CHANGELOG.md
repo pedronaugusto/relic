@@ -16,11 +16,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `merge.ort.max_tree_depth` is gone. Migration: call `odb.Odb.maxTreeDepth`; `object.max_tree_depth` is git's default.
 - `worktree.snapshot.Error` has `TreeTooDeep` where it had `TreeDepthExceeded`. Migration: rename it.
 - `repo.Error` has `TreeTooDeep`: `repo.Repository.loadAttrs` returns it for an `attr.tree` that nests past `core.maxTreeDepth`. Migration: add it to a switch over the errors.
+- `repo.Repository.peel` is gone. Migration: `repo.objectDatabase().peelTo(io, oid, .any)`, which is never `null` for `.any`.
+- `transport.push`, `transport.fetch` and `transport.bundle` return the error of a commit or a tag that cannot be read. Migration: handle `odb.Odb.Error` and `object.ParseError` where you took such an object for no commit.
+- A tag chain longer than 2048 is `error.TagDepthExceeded` in `pretty.refs` too. Migration: handle it.
 
 ### Added
 
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
 - `rev_walk.GraphUse`.
+- `odb.Odb.peelTo` with `odb.PeelWant` and `odb.PeelError`: the object, the commit or the tree a tag chain ends at.
+- `odb.Odb.treeEntry` with `odb.TreeEntry` and `odb.TreeEntryError`: what a path below a tree names, as git finds it.
 
 ### Changed
 
@@ -34,6 +39,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A submodule's path under a file where a directory was counts as empty on Linux too.
 - `core.commitGraph=false` leaves the commit-graph unread, as git does, and a value that is no boolean refuses the repository.
 - Checkout, status, diff, merge, `describe`, filtered object walks, sparse index expansion, snapshots, LFS fetch and fast-import stop at `core.maxTreeDepth`, as grep and archive do, instead of always at 2048.
+- `repo.rev_parse` reads `<rev>:<dir>/` as the directory, and refuses a path with a slash before it or two in a row, as git does.
+- Tag chains of up to 2048 tags are followed by every operation.
 
 ## [0.31.1] - 2026-12-23
 

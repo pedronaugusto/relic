@@ -861,26 +861,10 @@ pub const Listing = struct {
 
     /// The commit `oid` peels to, or `null` when it is not commit-ish.
     fn peelToCommit(l: *Listing, oid: Oid) ErrorNamespace.Error!?Oid {
-        var current = oid;
-        var depth: usize = 0;
-        while (depth < 64) : (depth += 1) {
-            const header = l.repo.objectDatabase().readHeader(l.io, current) catch |err| switch (err) {
-                error.ObjectNotFound => return null,
-                else => |e| return e,
-            };
-            switch (header.type) {
-                .commit => return current,
-                .tag => {
-                    const found = try l.repo.objectDatabase().read(l.io, current);
-                    defer l.repo.objectDatabase().allocator().free(found.bytes);
-                    var tag = try object.Tag.parse(l.gpa, l.repo.objectFormat(), found.bytes);
-                    defer tag.deinit();
-                    current = tag.target;
-                },
-                else => return null,
-            }
-        }
-        return null;
+        return l.repo.objectDatabase().peelTo(l.io, oid, .commit) catch |err| switch (err) {
+            error.ObjectNotFound => null,
+            else => |e| e,
+        };
     }
 
     /// git's `commit_contains`: whether `commit` reaches one of

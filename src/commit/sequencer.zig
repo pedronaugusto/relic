@@ -910,16 +910,16 @@ pub const ResolverContext = struct {
             .commit => rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| if (err == error.Canceled) return error.Canceled else null,
         };
         const found = oid orelse return null;
-        const peeled = c.repo.peel(c.io, found) catch |err| switch (err) {
+        const end = c.repo.objectDatabase().peelTo(c.io, found, .commit) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
         };
+        const peeled = end orelse return null;
         const read = c.repo.objectDatabase().read(c.io, peeled) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
         };
         defer c.repo.objectDatabase().allocator().free(read.bytes);
-        if (read.type != .commit) return null;
         var commit = object.Commit.parse(gpa, c.repo.objectFormat(), read.bytes) catch return null;
         defer commit.deinit();
         return .{ .oid = peeled, .parents = rev_walk.parentsOf(c.repo.objectDatabase(), peeled, commit.parents).len };

@@ -294,12 +294,10 @@ const Keeper = struct {
         if (oid.isZero()) return null;
         const db = k.repo.objectDatabase();
         if (!try db.exists(k.io, oid)) return null;
-        const peeled = k.repo.peel(k.io, oid) catch |err| switch (err) {
-            error.ObjectNotFound => return null,
-            else => |e| return e,
+        return db.peelTo(k.io, oid, .commit) catch |err| switch (err) {
+            error.ObjectNotFound => null,
+            else => |e| e,
         };
-        if (!try db.exists(k.io, peeled)) return null;
-        return if ((try db.readHeader(k.io, peeled)).type == .commit) peeled else null;
     }
 
     /// git's `is_unreachable`: whether `oid` names a commit the tips do

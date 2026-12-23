@@ -1160,3 +1160,43 @@ test "where a pack's objects are is answered from one sorting of its entries, as
     }
     try testing.expect(deltas > 0);
 }
+
+test "a path through a file or a gitlink names nothing, as git's does" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, "file", "file\n");
+    try repo.writeFile(io, "dir/deep/leaf", "leaf\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,link" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const text = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(text);
+    const tree = try Oid.parse(.sha1, text);
+    var db = try openDatabase(&repo);
+    defer db.deinit(io);
+
+    repo.report_failures = false;
+    for ([_][]const u8{
+        "",               "file",               "dir",   "dir/",      "dir/deep",       "dir/deep/",
+        "link",           "dir/deep/leaf",      "file/", "file/leaf", "link/",          "link/leaf",
+        "/",              "/file",              "dir//", "dir//deep", "nothing",        "dir/nothing",
+        "dir/deep/leaf/", "dir/deep/leaf/more", "fil",   "files",     "dir/deep//leaf",
+    }) |path| {
+        errdefer std.debug.print("for '{s}'\n", .{path});
+        const expr = try gpa.print("{s}:{s}", .{ text, path });
+        defer gpa.free(expr);
+        const theirs: ?[]u8 = repo.line(io, &.{ "rev-parse", "--verify", "--quiet", expr }) catch |err| switch (err) {
+            error.GitFailed => null,
+            else => return err,
+        };
+        defer if (theirs) |t| gpa.free(t);
+        const ours = try db.treeEntry(io, tree, path);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        try testing.expectEqualStrings(theirs orelse "nothing", if (ours) |entry| entry.oid.hex(&hex) else "nothing");
+    }
+    try expect.equal(.file, (try db.treeEntry(io, tree, "file")).?.mode);
+    try expect.equal(.tree, (try db.treeEntry(io, tree, "dir/")).?.mode);
+    try expect.equal(.gitlink, (try db.treeEntry(io, tree, "link")).?.mode);
+    // What is no tree holds nothing.
+    try expect.equal(null, try db.treeEntry(io, blobName("file\n"), "file"));
+}

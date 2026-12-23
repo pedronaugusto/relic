@@ -219,12 +219,10 @@ const Beside = struct {
 /// `oid` peeled to a commit, or `null` when it names something else or
 /// nothing this repository has.
 fn commitOf(io: Io, repo: *Repository, oid: Oid) Self.Error!?Oid {
-    const peeled = repo.peel(io, oid) catch |err| switch (err) {
-        error.ObjectNotFound => return null,
-        else => |e| return e,
+    return repo.objectDatabase().peelTo(io, oid, .commit) catch |err| switch (err) {
+        error.ObjectNotFound => null,
+        else => |e| e,
     };
-    const header = try repo.objectDatabase().readHeader(io, peeled);
-    return if (header.type == .commit) peeled else null;
 }
 
 fn contains(list: []const Oid, oid: Oid) bool {

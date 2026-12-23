@@ -1488,8 +1488,8 @@ fn hasLocalChanges(
     options: StatusProbe.ProbeOptions,
 ) Error!bool {
     const recorded = entry.recorded orelse return true;
-    const in_head = if (head_tree) |tree| try lookupPath(io, repo, tree, entry.path) else null;
-    if (in_head == null or !in_head.?.eql(recorded)) return true;
+    const in_head = if (head_tree) |tree| try repo.objectDatabase().treeEntry(io, tree, entry.path) else null;
+    if (in_head == null or !in_head.?.oid.eql(recorded)) return true;
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var found = (try gitlink.open(gpa, io, wt, entry.path)) orelse return !try emptyOrAbsent(io, wt, entry.path);
     found.deinit(io);
@@ -1498,21 +1498,6 @@ fn hasLocalChanges(
     var failure: ?StatusProbe.Failure = null;
     const state = try inspectRepository(gpa, io, &sub, recorded, .none, options, 1, &failure);
     return !state.isClean();
-}
-
-/// The object a tree records at `path`, or `null`.
-fn lookupPath(io: Io, repo: *Repository, tree: Oid, path: []const u8) Error!?Oid {
-    var current = tree;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        const found = try repo.objectDatabase().read(io, current);
-        defer repo.allocator().free(found.bytes);
-        if (found.type != .tree) return null;
-        const parsed: object.Tree = .parse(repo.objectFormat(), found.bytes);
-        const entry = (try parsed.find(part)) orelse return null;
-        current = entry.oid;
-    }
-    return current;
 }
 
 //=========================================================================

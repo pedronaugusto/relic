@@ -39,21 +39,30 @@ test "peeling refuses an annotated tag chain beyond the limit" {
     var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer repo.deinit(io);
 
-    var target = try repo.objectDatabase().write(io, .blob, "target\n");
-    var target_type: object.Type = .blob;
-    for (0..17) |i| {
-        var name_buf: [32]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "tag-{d}", .{i});
-        target = try repo.writeTag(io, .{
-            .target = target,
-            .target_type = target_type,
-            .name = name,
-            .message = "nested\n",
-        }, .{ .diagnostic = null });
-        target_type = .tag;
+    const db = repo.objectDatabase();
+    const blob = try db.write(io, .blob, "target\n");
+    // 2048 tags, the most that are followed, and one more, in one pack.
+    var chain: [2049]Oid = undefined;
+    const filling = try db.beginPack(io, .{});
+    {
+        errdefer db.abortPack(io, filling);
+        for (&chain, 0..) |*tag, i| {
+            var name_buf: [32]u8 = undefined;
+            const bytes = try object.Tag.build(gpa, .sha1, .{
+                .target = if (i == 0) blob else chain[i - 1],
+                .target_type = if (i == 0) .blob else .tag,
+                .name = try std.mem.print(&name_buf, "tag-{d}", .{i}),
+                .message = "nested\n",
+            });
+            defer gpa.free(bytes);
+            tag.* = try db.writeInto(io, filling, .tag, bytes);
+        }
     }
+    _ = try db.finishPack(io, filling);
 
-    try expect.failure(error.TagDepthExceeded, repo.peel(io, target));
+    try std.testing.expect((try db.peelTo(io, chain[2047], .any)).?.eql(blob));
+    try expect.equal(null, try db.peelTo(io, chain[2047], .commit));
+    try expect.failure(error.TagDepthExceeded, db.peelTo(io, chain[2048], .any));
 }
 
 test "a repository this creates is one git uses" {

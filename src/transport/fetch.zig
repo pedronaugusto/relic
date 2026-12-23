@@ -2243,10 +2243,7 @@ fn rootsReached(arena: Allocator, io: Io, repo: *Repository, tip: Oid, roots: *c
     const index = fresh orelse return out.items;
     var seen: Oid.Set = .empty;
     var stack: std.ArrayList(Oid) = .empty;
-    const start = repo.peel(io, tip) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return out.items,
-    };
+    const start = (try commitOf(io, repo, tip)) orelse return out.items;
     try stack.append(arena, start);
     while (stack.pop()) |oid| {
         if ((try seen.getOrPut(arena, oid)).found_existing) continue;
@@ -2353,12 +2350,7 @@ fn checkedOutBranches(arena: Allocator, gpa: Allocator, io: Io, repo: *Repositor
 
 fn isCommitish(io: Io, repo: *Repository, oid: Oid) Error!bool {
     if (!try repo.objectDatabase().exists(io, oid)) return false;
-    const peeled = repo.peel(io, oid) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return false,
-    };
-    const header = try repo.objectDatabase().readHeader(io, peeled);
-    return header.type == .commit;
+    return try commitOf(io, repo, oid) != null;
 }
 
 const Decision = struct {
@@ -2420,17 +2412,13 @@ fn decide(
     return .{ .old = old, .result = .rejected_non_fast_forward, .message = null };
 }
 
-/// The commit `oid` is or peels to, or `null`; a cancel is returned.
-fn commitOf(io: Io, repo: *Repository, oid: Oid) Io.Cancelable!?Oid {
-    const peeled = repo.peel(io, oid) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
+/// The commit `oid` is or peels to, or `null` when it names something else
+/// or nothing this repository has.
+fn commitOf(io: Io, repo: *Repository, oid: Oid) Error!?Oid {
+    return repo.objectDatabase().peelTo(io, oid, .commit) catch |err| switch (err) {
+        error.ObjectNotFound => null,
+        else => |e| e,
     };
-    const header = repo.objectDatabase().readHeader(io, peeled) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    return if (header.type == .commit) peeled else null;
 }
 
 /// `branch 'main' of <url>`, `tag 'v1' of <url>`, or just the URL for
@@ -3345,3 +3333,8 @@ pub const Prefetcher = struct {
         };
     }
 };
+
+test "a peel that fails to read returns the failure, at every call of a fetch" {
+    try testremote.everyPeelFails(testing.allocator, testing.io, commitOf);
+    try testremote.everyPeelFails(testing.allocator, testing.io, isCommitish);
+}

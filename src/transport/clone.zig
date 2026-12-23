@@ -1248,10 +1248,11 @@ fn isShallowSource(io: Io, path: []const u8) Io.Dir.AccessError!bool {
 /// What `oid` peels to; one that does not peel is taken as it is, for the
 /// tree read after it to judge. A cancel is returned.
 fn peelOrSelf(io: Io, repo: *Repository, oid: Oid) Io.Cancelable!Oid {
-    return repo.peel(io, oid) catch |err| switch (err) {
-        error.Canceled => error.Canceled,
-        else => oid,
+    const end = repo.objectDatabase().peelTo(io, oid, .any) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return oid,
     };
+    return end.?;
 }
 
 fn lazyFailed(err: anyerror) Error {

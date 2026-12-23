@@ -957,13 +957,13 @@ pub const Server = struct {
         };
         var tips: std.ArrayList(Oid) = .empty;
         for (named.items) |oid| {
-            const peeled = repo.peel(s.io, oid) catch |err| switch (err) {
+            const peeled = repo.objectDatabase().peelTo(s.io, oid, .any) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
             };
             try tips.append(arena, oid);
-            if (!peeled.eql(oid)) try tips.append(arena, peeled);
+            if (!peeled.?.eql(oid)) try tips.append(arena, peeled.?);
         }
         return tips.items;
     }

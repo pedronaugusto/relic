@@ -1434,17 +1434,13 @@ fn judge(
     }
 }
 
-/// The commit `oid` is or peels to, or `null`; a cancel is returned.
-fn commitOf(io: Io, repo: *Repository, oid: Oid) Io.Cancelable!?Oid {
-    const peeled = repo.peel(io, oid) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
+/// The commit `oid` is or peels to, or `null` when it names something else
+/// or nothing this repository has.
+fn commitOf(io: Io, repo: *Repository, oid: Oid) Error!?Oid {
+    return repo.objectDatabase().peelTo(io, oid, .commit) catch |err| switch (err) {
+        error.ObjectNotFound => null,
+        else => |e| e,
     };
-    const header = repo.objectDatabase().readHeader(io, peeled) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    return if (header.type == .commit) peeled else null;
 }
 
 /// git's `check_if_includes_upstream` and `is_reachable_in_reflog`:
@@ -2080,7 +2076,7 @@ fn tagTarget(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !Oid {
     defer gpa.free(full);
     const resolved = (try repo.refStore().resolve(gpa, io, full)).?;
     defer gpa.free(resolved.name);
-    return repo.peel(io, resolved.oid);
+    return (try repo.objectDatabase().peelTo(io, resolved.oid, .any)).?;
 }
 
 const PrePushSeen = struct {
@@ -2655,4 +2651,8 @@ test "a remote with two push URLs is pushed to both, as git pushes to both" {
     const ours = try twins.gitOut(extra_relic, &.{ "rev-parse", "main" });
     defer gpa.free(ours);
     try testing.expectEqualStrings(theirs, ours);
+}
+
+test "a peel that fails to read returns the failure, at every call of a push" {
+    try testremote.everyPeelFails(std.testing.allocator, std.testing.io, commitOf);
 }

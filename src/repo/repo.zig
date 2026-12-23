@@ -2123,13 +2123,7 @@ pub const Repository = struct {
             error.BadRevision, error.AmbiguousRevision, error.RelativePathUnsupported, error.InvalidPattern, error.PatternTooComplex => null,
             else => |e| e,
         };
-        const peeled = try repo.peel(io, oid);
-        const header = try repo.objectDatabase().readHeader(io, peeled);
-        return switch (header.type) {
-            .tree => peeled,
-            .commit => try repo.commitTree(io, peeled),
-            else => repo.objectFormat().emptyTree(),
-        };
+        return (try repo.objectDatabase().peelTo(io, oid, .tree)) orelse repo.objectFormat().emptyTree();
     }
 
     /// The `.gitattributes` blobs under `tree`, which is at `path`, into
@@ -2301,9 +2295,12 @@ pub const Repository = struct {
             }
         }
         const tree = (try repo.headTree(io)) orelse return null;
-        const found = try repo.data().odb.read(io, tree);
-        defer repo.data().odb.allocator().free(found.bytes);
-        const entry = (object.Tree.parse(repo.objectFormat(), found.bytes).find(".lfsconfig") catch return null) orelse return null;
+        const named = repo.data().odb.treeEntry(io, tree, ".lfsconfig") catch |err| switch (err) {
+            // A tree that does not read as one names nothing.
+            error.TruncatedTree, error.InvalidMode, error.InvalidEntryName => return null,
+            else => |e| return e,
+        };
+        const entry = named orelse return null;
         if (entry.mode != .file and entry.mode != .exec) return null;
         const blob = try repo.data().odb.read(io, entry.oid);
         return blob.bytes;
@@ -2498,23 +2495,6 @@ pub const Repository = struct {
         return repo.data().commits.get(repo.data().gpa, io, &repo.data().odb, commit_oid, .{ .out = out });
     }
 
-    /// Follow a tag object until it names something that is not a tag, and
-    /// return that object's name.
-    pub fn peel(repo: *Repository, io: Io, oid: Oid) Self.Error!Oid {
-        var current = oid;
-        var depth: u8 = 0;
-        while (depth < 16) : (depth += 1) {
-            const header = try repo.data().odb.readHeader(io, current);
-            if (header.type != .tag) return current;
-            const found = try repo.data().odb.read(io, current);
-            defer repo.data().odb.allocator().free(found.bytes);
-            var tag = try object.Tag.parse(repo.data().gpa, repo.objectFormat(), found.bytes);
-            defer tag.deinit();
-            current = tag.target;
-        }
-        return error.TagDepthExceeded;
-    }
-
     /// What `commit` needs from the caller: who, when, and what to say.
     ///
     /// The time is the caller's, because nothing in this package reads a
@@ -2699,17 +2679,12 @@ pub const Repository = struct {
 
     fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {
         const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
-        var repo: Repository = .{ .state = d };
         // An object that cannot be read is recorded unpeeled.
-        const header = repo.data().odb.readHeader(io, oid) catch |err| switch (err) {
+        const end = d.odb.peelTo(io, oid, .any) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
         };
-        if (header.type != .tag) return null;
-        return repo.peel(io, oid) catch |err| switch (err) {
-            error.Canceled => error.Canceled,
-            else => null,
-        };
+        return if (end.?.eql(oid)) null else end;
     }
 
     /// Errors from `readLog`.
