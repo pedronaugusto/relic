@@ -920,6 +920,20 @@ fn inFormat(kind: Kind, format: testgit.RefFormat) !void {
     return inFormatWith(kind, format, .merged, .{});
 }
 
+/// The sweeps that between them reach each sync relic asks for: a loose
+/// ref's, a reftable's and its directory's, a loose object's, a checkout's
+/// files' and a batch's barrier and flush. A reftable's keep their tables,
+/// so no merge makes up for a sync left out.
+fn few(kind: Kind, format: testgit.RefFormat, tables: Tables) bool {
+    return switch (kind) {
+        .ref_update => format == .files or tables == .kept,
+        .retried => true,
+        .checkout => format == .files,
+        .batch => format == .reftable,
+        else => false,
+    };
+}
+
 /// Part `part` of `count`, from 1.
 fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
     return inFormatWith(kind, format, .merged, .{ .index = part - 1, .count = count });
@@ -929,6 +943,7 @@ fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: sh
     // `build.zig` says which builds leave the sweeps out. Each names its ref
     // format, so `-Dref-formats` leaves none out.
     if (os == .windows or !build_options.crash_sweeps) return error.SkipZigTest;
+    if (build_options.few_crash_sweeps and !few(kind, format, tables)) return error.SkipZigTest;
     try testgit.requireGit(testing.allocator, testing.io);
     return everyCrash(kind, format, tables, shard);
 }

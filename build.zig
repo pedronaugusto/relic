@@ -322,6 +322,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     const crash_sweeps = optimize != .fast and !b.user_input_options.contains("ci-coverage") and (!on_mac or optimize == .debug);
     build_options.addOption(bool, "crash_sweeps", crash_sweeps);
     build_options.addOption(bool, "quick_crash_sweeps", crash_sweeps and on_mac);
+    // FreeBSD runs five (`few` there): its names are Linux's, and only its syncs, a plain fsync of a file or a directory at every strength, are its own.
+    build_options.addOption(bool, "few_crash_sweeps", crash_sweeps and target.result.os.tag == .freebsd);
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
