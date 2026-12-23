@@ -16,6 +16,7 @@ const head_mod = @import("../repo/head.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const commit_mod = @import("../commit/commit.zig");
 const testgit = @import("../testing/git.zig");
+const io_mod = @import("../testing/io.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -25,6 +26,7 @@ const object = @import("../object/object.zig");
 // The input seam's own tests: reached by no public name.
 test {
     _ = @import("input.zig");
+    _ = @import("undo.zig");
 }
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
@@ -602,3 +604,102 @@ test "a rename that fails on its way puts the old ref and its log back, as git's
     try std.testing.expectEqualStrings(before.bytes, after.bytes);
     try std.testing.expect(!try store.logExists(gpa, io, "refs/heads/moved"));
 }
+
+test "a cancel at any step of a rename that fails leaves the old ref and its log as they were, and is not dropped" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const store = repo.refStore();
+    store.configureLocks(.{ .packed_refs = .fail, .loose = .fail });
+    // The new ref's lock is held, so the last step fails.
+    try r.writeFile(io, ".git/refs/heads/moved.lock", "");
+    var before = try store.readLog(gpa, io, "refs/heads/side");
+    defer before.deinit();
+    const Move = struct {
+        store: *refs.Store,
+        side: Oid,
+        log: []const u8,
+        pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
+        pub fn run(m: *@This(), task_io: Io) !void {
+            m.store.renameRef(std.testing.allocator, task_io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null }) catch |err| switch (err) {
+                error.LockHeld => return,
+                else => |e| return e,
+            };
+            return error.TestExpectedError;
+        }
+        pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(task_io, result, injected);
+            const allocator = std.testing.allocator;
+            const found = (try m.store.readOid(allocator, std.testing.io, "refs/heads/side")) orelse return error.TestExpectedEqual;
+            try std.testing.expect(found.eql(m.side));
+            var after = try m.store.readLog(allocator, std.testing.io, "refs/heads/side");
+            defer after.deinit();
+            try std.testing.expectEqualStrings(m.log, after.bytes);
+            try std.testing.expect(!try m.store.logExists(allocator, std.testing.io, "refs/heads/moved"));
+        }
+        pub fn tearDown(_: *@This()) void {}
+    };
+    var move: Move = .{ .store = store, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .log = before.bytes };
+    try io_mod.everyCancel(gpa, io, &move);
+}
+
+test "a canceled rename's undo waits no longer than git's default for a held lock, and the next rename goes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    const side = try oidOf(gpa, io, &r, "side");
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const store = repo.refStore();
+    store.configureLocks(.{ .packed_refs = .{ .wait = .max }, .loose = .{ .wait = .max } });
+    var before = try store.readLog(gpa, io, "refs/heads/side");
+    defer before.deinit();
+    // The old ref is deleted by the time its log goes to the new name:
+    // another writer takes its lock there, the rename fails, and the cancel
+    // comes as the undo waits.
+    var holder: Holder = .{ .dir = r.dir, .path = ".git/refs/heads/side.lock" };
+    const full: shakedown.IoFault = .{ .fail = error.NoSpaceLeft };
+    const plan = [_]shakedown.IoPlan.Entry{
+        .{ .at = .{ .nth = .{ .call = .dirRename, .n = 2 } }, .fault = .{ .call = .{ .hook = &holder.hook, .then = &full } }, .times = 1 },
+        .{ .at = .{ .nth = .{ .call = .sleep, .n = 1, .after = 0 } }, .fault = .cancel, .times = 1 },
+    };
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+    defer faults.deinit();
+    const canceled = faults.io();
+    const which: refs.Store.MoveNames = .{ .old = "refs/heads/side", .new = "refs/heads/moved" };
+    const options: refs.Store.MoveOptions = .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null };
+    try expect.failure(error.NoSpaceLeft, store.renameRef(gpa, canceled, which, options));
+    try expect.failure(error.Canceled, canceled.checkCancel());
+    var after = try store.readLog(gpa, io, "refs/heads/side");
+    defer after.deinit();
+    try std.testing.expectEqualStrings(before.bytes, after.bytes);
+    // The lock let go and the ref written again, the rename goes whole.
+    try r.dir.deleteFile(io, holder.path);
+    {
+        var tx = store.begin(gpa, null);
+        defer tx.deinit(io);
+        try tx.update("refs/heads/side", .{ .direct = side }, .any);
+        try tx.commit(io, null);
+    }
+    try store.renameRef(gpa, io, which, options);
+    try std.testing.expect((try oidOf(gpa, io, &r, "refs/heads/moved")).eql(side));
+    var moved = try store.readLog(gpa, io, "refs/heads/moved");
+    defer moved.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, moved.bytes, before.bytes));
+}
+
+/// Another writer that takes a lock when a planned call is reached.
+const Holder = struct {
+    hook: shakedown.Hook = .{ .run = take },
+    dir: Io.Dir,
+    path: []const u8,
+
+    fn take(hook: *shakedown.Hook, io: Io) void {
+        const holder: *Holder = @alignCast(@fieldParentPtr("hook", hook));
+        holder.dir.writeFile(io, .{ .sub_path = holder.path, .data = "" }) catch |err| std.debug.panic("{s}: {t}", .{ holder.path, err });
+    }
+};

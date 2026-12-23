@@ -420,13 +420,15 @@ pub fn prepare(io: Io, tx: anytype) refs.TransactionError!void {
         if (isLinked(store) and ref_names.isCurrentWorktree(edit.name)) needs_worktree = true;
     }
 
-    var main = try lockStack(gpa, io, store.commonDir(), store.reftableOptions());
+    var options = store.reftableOptions();
+    options.lock = tx.waits.within(options.lock, (Options{}).lock);
+    var main = try lockStack(gpa, io, store.commonDir(), options);
     errdefer {
         main.lock.deinit(io);
         gpa.free(main.buffer);
         main.dir.deinit(io);
     }
-    var worktree: ?Pending.Locked = if (needs_worktree) try lockStack(gpa, io, store.gitDir(), store.reftableOptions()) else null;
+    var worktree: ?Pending.Locked = if (needs_worktree) try lockStack(gpa, io, store.gitDir(), options) else null;
     errdefer if (worktree) |*w| {
         w.lock.deinit(io);
         gpa.free(w.buffer);
@@ -525,7 +527,9 @@ pub fn commit(io: Io, tx: anytype, log: ?refs.LogMessage) refs.TransactionError!
     const options = store.reftableOptions();
     const compact_worktree = pending.worktree != null;
     releasePending(io, tx);
-    if (!options.auto_compact) return;
+    // Compaction takes the list's lock again, as configured, and a bounded
+    // transaction leaves it to the next one.
+    if (!options.auto_compact or tx.waits == .bounded) return;
     compactIn(tx.gpa, io, store.commonDir(), .{ .kind = store.objectFormat(), .which = .auto }, options) catch |err| switch (err) {
         // Compaction is housekeeping: someone else holding a lock, or
         // compacting already, is not a failure of this transaction.

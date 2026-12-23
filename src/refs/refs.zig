@@ -39,6 +39,7 @@ const Oid = hash.Oid;
 const Kind = hash.Kind;
 const state_mod = @import("state.zig");
 const input = @import("input.zig");
+const undo = @import("undo.zig");
 /// How a store's locks behave: see `state.Locks`.
 pub const Locks = state_mod.Locks;
 const packed_cache = @import("packed.zig");
@@ -725,22 +726,23 @@ pub const Store = struct {
     /// already peeled.
     pub fn writePacked(store: *const Store, io: Io, entries: []const PackedEntry) TransactionError!void {
         var buffer: [64 * 1024]u8 = undefined;
-        var lock = try store.lockPacked(io, &buffer);
+        var lock = try store.lockPacked(io, &buffer, .configured);
         defer lock.deinit(io);
         try store.writePackedLocked(io, &lock, entries);
     }
 
-    /// Take `packed-refs.lock`, waiting as `core.packedRefsTimeout` says.
+    /// Take `packed-refs.lock`, waiting as `core.packedRefsTimeout` and
+    /// `waits` say.
     /// When references are synced, the new file's name is too: `pack`
     /// removes loose files after it, and a crash must not keep their
     /// removal and lose the name that holds them now.
-    fn lockPacked(store: *const Store, io: Io, buffer: []u8) TransactionError!fs.LockFile {
+    fn lockPacked(store: *const Store, io: Io, buffer: []u8, waits: undo.Waits) TransactionError!fs.LockFile {
         const data = store.state;
         return fs.LockFile.open(data.gpa, io, store.commonDir(), .{ .sub_path = "packed-refs", .buffer = buffer }, .{
             .shared = store.sharedPermissions(),
             .sync = store.referenceSync(),
             .sync_directory = store.referenceSync() != .none,
-            .on_contention = data.locks.packed_refs,
+            .on_contention = waits.within(data.locks.packed_refs, (Locks{}).packed_refs),
             .write_pid = data.locks.pid_file,
         });
     }
@@ -785,7 +787,7 @@ pub const Store = struct {
 
         const buffer = try gpa.alloc(u8, 64 * 1024);
         defer gpa.free(buffer);
-        var lock = try store.lockPacked(io, buffer);
+        var lock = try store.lockPacked(io, buffer, .configured);
         defer lock.deinit(io);
         // Read under the lock, as git's iteration of the loose refs is.
         var listing = try store.readPacked(gpa, io);
@@ -925,12 +927,12 @@ pub const Store = struct {
         if (removed) told.settle(io, .committed);
     }
 
-    /// `<name>.lock`, taken as the configuration says, with the directories
+    /// `<name>.lock`, taken as the configuration and `waits` say, with the directories
     /// above it made, and made again when another writer takes them away as
     /// empty before the lock is in them: git's `raceproof_create_file`. A
     /// ref that is a symbolic link is itself replaced, not the ref it names.
     /// `buffer` is the lock's until it is let go.
-    fn lockRef(store: *const Store, gpa: Allocator, io: Io, name: []const u8, buffer: []u8) TransactionError!fs.LockFile {
+    fn lockRef(store: *const Store, gpa: Allocator, io: Io, name: []const u8, buffer: []u8, waits: undo.Waits) TransactionError!fs.LockFile {
         const dir = store.dirFor(name);
         const now = store.locks();
         var tries: usize = 0;
@@ -941,7 +943,7 @@ pub const Store = struct {
                     else => |e| return e,
                 };
             }
-            return fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = buffer }, .{ .shared = store.sharedPermissions(), .sync = store.referenceSync(), .on_contention = now.loose, .write_pid = now.pid_file, .follow_links = false }) catch |err| switch (err) {
+            return fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = buffer }, .{ .shared = store.sharedPermissions(), .sync = store.referenceSync(), .on_contention = waits.within(now.loose, (Locks{}).loose), .write_pid = now.pid_file, .follow_links = false }) catch |err| switch (err) {
                 error.FileNotFound => if (tries == 3) return error.FileNotFound else continue,
                 else => |e| return e,
             };
@@ -954,7 +956,7 @@ pub const Store = struct {
         const data = store.state;
         const dir = store.dirFor(ref.bytes);
         var buffer: [max_loose_ref]u8 = undefined;
-        var lock = store.lockRef(data.gpa, io, ref.bytes, &buffer) catch |err| switch (err) {
+        var lock = store.lockRef(data.gpa, io, ref.bytes, &buffer, .configured) catch |err| switch (err) {
             // Another writer has it: the ref is its to change, as git's
             // pruning gives up on it.
             error.LockHeld => return false,
@@ -1043,7 +1045,7 @@ pub const Store = struct {
         // The directories made for the lock of a packed ref go with it.
         defer removeEmptyParents(io, dir, ref);
         var buffer: [max_loose_ref]u8 = undefined;
-        var lock = try store.lockRef(gpa, io, name, &buffer);
+        var lock = try store.lockRef(gpa, io, name, &buffer, .configured);
         defer lock.deinit(io);
         return reflog.append(gpa, io, dir, .{ .ref = name, .old = old, .new = new, .who = log.who, .message = text, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
     }
@@ -1210,7 +1212,7 @@ pub const Store = struct {
         // git's `files_reflog_expire` takes the ref's lock first, which every
         // transaction moving the ref or appending to its log also takes.
         var buffer: [max_loose_ref]u8 = undefined;
-        var lock = try store.lockRef(gpa, io, name, &buffer);
+        var lock = try store.lockRef(gpa, io, name, &buffer, .configured);
         defer lock.deinit(io);
         const newest = try reflog.expire(gpa, io, dir, keeper, .{ .ref = name, .kind = store.objectFormat(), .shared = store.sharedPermissions(), .sync = store.referenceSync(), .rewrite = options.rewrite, .pid_file = store.locks().pid_file });
         if (!options.update_ref) return;
@@ -1298,7 +1300,7 @@ pub const Store = struct {
     /// The files format moves `logs/<old>` to `logs/<new>`, deletes `old`
     /// with `log`'s line (and `HEAD`'s, when `HEAD` names it), and writes
     /// `new` with `log`'s line from the object to itself, putting
-    /// everything back when a step fails. A reftable writes one table: the
+    /// everything back when a step fails or the task is canceled. A reftable writes one table: the
     /// old ref and log deleted, the new ref with the old log's entries and
     /// two of its own, its deletion under the old name and its creation.
     /// Both names are ones every worktree shares. `HEAD` is not moved: that
@@ -1363,12 +1365,9 @@ pub const Store = struct {
 
     /// git's `files_copy_or_rename_ref`.
     fn moveLoose(store: *Store, gpa: Allocator, io: Io, moving: Moving, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
-        const old = moving.old;
-        const new = moving.new;
-        const orig = moving.oid;
         const how = moving.how;
         const logs = store.commonDir();
-        const old_log = try gpa.print("logs/{s}", .{old});
+        const old_log = try gpa.print("logs/{s}", .{moving.old});
         defer gpa.free(old_log);
         const has_log = if (logs.statFile(io, old_log, .{ .follow_symlinks = false })) |st| has: {
             if (st.kind == .sym_link) return error.LogIsSymlink;
@@ -1389,22 +1388,43 @@ pub const Store = struct {
         };
         var log_placed = false;
         store.placeLoose(gpa, io, moving, .{ .has_log = has_log, .placed = &log_placed }, log, runner) catch |err| {
-            // git's rollback: the old ref written again, its log put back.
-            // It writes the ref through its lock alone, and tells no hook.
-            var tx = store.begin(gpa, null);
-            defer tx.deinit(io);
-            putBack(io, tx.update(old, .{ .direct = orig }, .any));
-            putBack(io, tx.commit(io, null));
-            if (has_log) {
-                const new_log = gpa.print("logs/{s}", .{new}) catch return err;
-                defer gpa.free(new_log);
-                // The directories the old log was in went with it.
-                if (std.Io.Dir.path.dirnamePosix(old_log)) |parent| putBack(io, fs.makeDirs(io, logs, parent, store.sharedPermissions()));
-                putBack(io, fs.rename(io, logs, if (log_placed) new_log else renamed_log, old_log));
-            }
+            const rollback: Rollback = .{ .store = store, .gpa = gpa, .moving = moving, .old_log = if (has_log) old_log else null, .log_placed = log_placed };
+            // git tells no hook of it either.
+            // glint-ignore: Z026 -- the move's own error is the one to report
+            undo.takeBack(io, null, &rollback) catch {};
             return err;
         };
     }
+
+    /// git's rollback of a move: the old ref written again through its lock
+    /// alone, and its log put back, each as far as it goes ("unable to
+    /// restore logfile").
+    const Rollback = struct {
+        store: *Store,
+        gpa: Allocator,
+        moving: Moving,
+        /// The old ref's log, or `null` for a ref that had none.
+        old_log: ?[]const u8,
+        /// Whether that log is at the new name.
+        log_placed: bool,
+
+        pub fn run(r: *const Rollback, io: Io, pass: undo.Pass) (Allocator.Error || Io.Cancelable)!void {
+            {
+                var tx = r.store.begin(r.gpa, pass.hooks);
+                defer tx.deinit(io);
+                tx.waits = pass.waits;
+                try undo.goOn(tx.update(r.moving.old, .{ .direct = r.moving.oid }, .any));
+                try undo.goOn(tx.commit(io, null));
+            }
+            const old_log = r.old_log orelse return;
+            const logs = r.store.commonDir();
+            const new_log = try r.gpa.print("logs/{s}", .{r.moving.new});
+            defer r.gpa.free(new_log);
+            // The directories the old log was in went with it.
+            if (std.Io.Dir.path.dirnamePosix(old_log)) |parent| try undo.goOn(fs.makeDirs(io, logs, parent, r.store.sharedPermissions()));
+            try undo.goOn(fs.rename(io, logs, if (r.log_placed) new_log else renamed_log, old_log));
+        }
+    };
 
     /// Where the files format keeps a log on its way to its new name, as
     /// git's `TMP_RENAMED_LOG`.
@@ -1550,7 +1570,7 @@ pub const Store = struct {
         if (store.refFormat() == .reftable) return stack_engine.writeInitial(gpa, io, store, sorted);
 
         var buffer: [64 * 1024]u8 = undefined;
-        var lock = try store.lockPacked(io, &buffer);
+        var lock = try store.lockPacked(io, &buffer, .configured);
         defer lock.deinit(io);
         var existing = try store.readPacked(gpa, io);
         defer existing.deinit();
@@ -1985,15 +2005,6 @@ fn isRefName(name: []const u8) bool {
 }
 
 /// What a log entry a transaction writes says.
-/// One step of putting back what a failed move did, which git takes as
-/// far as it goes ("unable to restore logfile"): the failure that started
-/// it is the one reported, and a cancel stays the caller's.
-fn putBack(io: Io, result: anytype) void {
-    result catch |err| {
-        if (err == error.Canceled) io.recancel();
-    };
-}
-
 pub const LogMessage = @import("value.zig").LogMessage;
 const config_mod = @import("../config/config.zig");
 
@@ -2072,6 +2083,8 @@ pub const Transaction = struct {
     /// Refuse an edit alone for what it asks, rather than the whole
     /// transaction: git's `REF_TRANSACTION_ALLOW_FAILURE`.
     allow_failure: bool = false,
+    /// How long `prepare` waits for a lock another writer holds.
+    waits: undo.Waits = .configured,
     /// The edits `prepare` refused, in the order it refused them, when
     /// `allow_failure` is set.
     rejected: std.ArrayList(Rejected) = .empty,
@@ -2262,7 +2275,7 @@ pub const Transaction = struct {
                 }
             }
             edit.lock_buffer = try tx.gpa.alloc(u8, 4096);
-            edit.lock = try tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer);
+            edit.lock = try tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer, tx.waits);
             // A ref only logged through is held, not checked.
             if (!own) continue;
 
@@ -2359,7 +2372,7 @@ pub const Transaction = struct {
     fn lockPackedForDeletions(tx: *Transaction, io: Io) TransactionError!void {
         if (!tx.hasDeletions()) return;
         tx.packed_lock_buffer = try tx.gpa.alloc(u8, 64 * 1024);
-        tx.packed_lock = try tx.store.lockPacked(io, tx.packed_lock_buffer);
+        tx.packed_lock = try tx.store.lockPacked(io, tx.packed_lock_buffer, tx.waits);
         tx.packed_listing = try tx.store.readPacked(tx.gpa, io);
         for (tx.edits.items) |*edit| {
             if (edit.via != null or edit.new != null or edit.rejected) continue;
