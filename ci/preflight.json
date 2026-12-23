@@ -62,6 +62,11 @@
     [
       "zig",
       "build",
+      "check-source"
+    ],
+    [
+      "zig",
+      "build",
       "check-consumer"
     ]
   ],

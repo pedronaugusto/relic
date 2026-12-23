@@ -551,6 +551,18 @@ pub fn dev(b: *std.Build, tools: type) void {
         .optimize = optimize,
     }) }));
     test_step.dependOn(&iconv_record_tests.step);
+    // What the source tree must keep, read as text (ci/source.zig): compiled without relic, in
+    // seconds, so lint runs it on every commit; a head whose change seemed too small for the whole
+    // suite reached the hosted runs with a file that one of these names.
+    const source_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = p.path("ci/source.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "shakedown", .module = shakedown.module("shakedown") }},
+    }) }));
+    source_tests.addArg("--preflight-env=RELIC_CHECKOUT=.");
+    b.step("check-source", "Check what the source tree must keep, without compiling relic").dependOn(&source_tests.step);
+    test_step.dependOn(&source_tests.step);
 
     //=====================================================================
     // Benchmarks
@@ -726,7 +738,7 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: en
 
 /// The test filters of each of `count` binaries that hold the suite between them, each named test
 /// in one. A test's name is its file's path under src/ and then `test.` or `decltest.`, so a
-/// file's filters are those (`odb.pack.test.`); src/tests.zig holds every test to that form, as
+/// file's filters are those (`odb.pack.test.`); ci/source.zig holds every test to that form, as
 /// one inside a container has the container's name between and would be in no part. Zig's filters
 /// match anywhere in a name, so a file whose path ends another's (`fs.` and `lfs.`) goes in that
 /// one's part. The parts are dealt by the files' sizes, the largest first to the lightest. src/
@@ -736,8 +748,8 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: en
 /// src/arch_tests.zig (`_ = @import("transport/fetch.zig")` is `transport.fetch.test.`), so its
 /// binary holds those files' tests whole and none of a file they reach: Zig takes the tests of
 /// every file a root reaches, which put twice the named files' time under ThreadSanitizer
-/// (commit/notes.zig alone 162 s). The whole suite's tests hold the names to what no other file's
-/// tests answer (`tests.zig`).
+/// (commit/notes.zig alone 162 s). `check-source` holds the names to what no other file's
+/// tests answer (ci/source.zig).
 fn rootFilters(b: *std.Build, p: *std.Build, sub_path: []const u8) []const []const u8 {
     const io = b.graph.io;
     const a = b.allocator;

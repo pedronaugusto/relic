@@ -8,8 +8,8 @@
 //! bitmap, commit-graph, reverse-index and reftable codecs, the hashes and
 //! the delta, and the paths that count or claim work across tasks. The
 //! hashes, varints and delta are named too where they shift by hand. The
-//! whole suite holds every code file that does so to this list
-//! (`tests.zig`). The rest of the suite is the same Zig on every
+//! build's `check-source` holds every code file that does so to this list
+//! (ci/source.zig). The rest of the suite is the same Zig on every
 //! instruction set, and runs on the other machines; riscv64 under QEMU ran
 //! past its 20 minutes with the quick suite (nightly 50581010160). The
 //! build compiles this root with a filter for each file it names (build.zig,

@@ -7,8 +7,8 @@
 //! several remotes fetched at once, the daemons, keepalives beside a pack).
 //! A suite that starts a task only to play a server or a peer, or to cancel
 //! an operation, stays out: TSan would race the stand-in, not relic. The
-//! whole suite holds every code file that starts work to this list
-//! (`tests.zig`); a suite is named here by whoever makes its tests drive
+//! build's `check-source` holds every code file that starts work to this list
+//! (ci/source.zig); a suite is named here by whoever makes its tests drive
 //! such a path. The build compiles this root with a filter for each file
 //! it names (build.zig, `rootFilters`), so a file reached from these
 //! brings none of its tests: the whole of the rest ran past the hosted
