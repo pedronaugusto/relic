@@ -458,7 +458,7 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
             const rules = state.rules();
             _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules, .programs = null });
         } else {
-            try @import("../commit/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
+            try @import("../worktree/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
         }
         for (all, expected.items) |path, want| {
             const got = try git.readFile(io, path);

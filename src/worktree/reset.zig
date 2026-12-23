@@ -68,7 +68,7 @@ pub const Options = struct {
     /// The permission to run the filters' programs.
     programs: ?program.Programs,
     /// `--recurse-submodules`: what moves the submodules, as
-    /// `worktree.Rules.submodules`. `hard` moves every one to the commit
+    /// `worktree.engine.Rules.submodules`. `hard` moves every one to the commit
     /// the tree records, forced, as git's `read-tree --reset`; `merge`
     /// moves those whose gitlink changes, refused where a submodule would
     /// lose work or a file would go over its checkout. Without one a submodule's checkout is left where it is.

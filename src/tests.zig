@@ -390,7 +390,7 @@ test {
 // Keep every moved source-test family explicit for the shared reachability gate.
 test {
     _ = @import("commit/notes.zig");
-    _ = @import("commit/reset.zig");
+    _ = @import("worktree/reset.zig");
     _ = @import("commit/todo.zig");
     _ = @import("text/c_quote.zig");
     _ = @import("text/glob.zig");

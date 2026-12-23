@@ -62,8 +62,8 @@ const convert = @import("../checkout/convert.zig");
 const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 const state_file = @import("../repo/state.zig");
-const reset = @import("reset.zig");
-const losses = @import("losses.zig");
+const reset = @import("../worktree/reset.zig");
+const losses = @import("../worktree/losses.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;

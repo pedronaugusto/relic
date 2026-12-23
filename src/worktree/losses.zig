@@ -35,7 +35,7 @@ pub const Options = struct {
     blocked: ?*three_way.Blocked = null,
 };
 
-/// Refuse an update that would lose work: `worktree.verifyUpdates`, the check
+/// Refuse an update that would lose work: `worktree.engine.verifyUpdates`, the check
 /// a merge and a checkout make, over every path the update changes, the first
 /// path refused into `options.blocked`. Where a file goes and a submodule was,
 /// its checkout, or a file standing in its place, is a tracked path's change,

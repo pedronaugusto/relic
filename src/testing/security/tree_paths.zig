@@ -19,7 +19,7 @@ const hostile = @import("hostile.zig");
 const hash = @import("../../hash/hash.zig");
 const repo_mod = @import("../../repo/repo.zig");
 const worktree = @import("../../checkout/checkout.zig");
-const reset = @import("../../commit/reset.zig");
+const reset = @import("../../worktree/reset.zig");
 const three_way = @import("../../merge/three_way.zig");
 
 const Oid = hash.Oid;
