@@ -287,7 +287,8 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     defer repo.deinit(one);
     counting.resetPeak();
     const before = counting.live_bytes;
-    const report = try repo.objectDatabase().verify(one);
+    var report = try repo.objectDatabase().verify(one);
+    defer report.deinit();
     try std.testing.expect(counting.peak_bytes - before < verified_len);
     try expect.equal(@as(u32, 1), report.loose);
 
@@ -536,7 +537,8 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     const stored = try ours.line(io, &.{ "rev-parse", "HEAD:big.txt" });
     defer gpa.free(stored);
     try std.testing.expectEqualStrings(blob, stored);
-    _ = try repo.objectDatabase().verify(io);
+    var verified = try repo.objectDatabase().verify(io);
+    defer verified.deinit();
 
     // git adds and commits the same file: the same commit. Each working
     // tree's copy goes once it is stored, so the disk holds one at a time.
@@ -589,7 +591,8 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     defer gpa.free(named);
     try std.testing.expectEqualStrings(blob, named);
     gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
-    _ = try cloned.objectDatabase().verify(io);
+    var clone_verified = try cloned.objectDatabase().verify(io);
+    defer clone_verified.deinit();
     try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .programs = null });
 
     // Through all of it this process held a small part of the blob.

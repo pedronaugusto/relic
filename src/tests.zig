@@ -259,6 +259,7 @@ test {
         _ = @import("object/guarantees_test.zig");
         _ = @import("odb/guarantees_test.zig");
         _ = @import("odb/odb_test.zig");
+        _ = @import("odb/verify_test.zig");
         _ = @import("wire/guarantees_test.zig");
         _ = @import("diff/diff_test.zig");
         _ = @import("diff/blame_test.zig");

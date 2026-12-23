@@ -886,7 +886,8 @@ test "verifying a database checks its packs' entries on several tasks" {
     var single: Io.Threaded = .init_single_threaded;
     for ([_]Io{ io, single.io() }) |each_io| {
         var tasks: Tasks = .init(each_io, .{});
-        const report = try db.verify(tasks.io());
+        var report = try db.verify(tasks.io());
+        defer report.deinit();
         try std.testing.expect(report.packed_objects > 100);
         try expect.equal(@as(u32, 1), report.packs);
         try expect.equal(@as(u32, 0), report.loose);

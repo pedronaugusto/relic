@@ -12,9 +12,34 @@ const pack = @import("../pack.zig");
 const midx = @import("../midx.zig");
 const bitmap = @import("../bitmap.zig");
 const object = @import("../../object/object.zig");
+const chunks = @import("../accelerators/chunks.zig");
 const Oid = hash.Oid;
 
 pub const Error = bitmap.Error || midx.Error || pack.IndexError || Io.Dir.AccessError || Io.Dir.OpenError || Io.Dir.Iterator.Error || aegis.own.ReadFileError;
+
+/// The pack or the multi-pack index a bitmap file is checked as the bitmap
+/// of: its checksum, and how many objects it holds.
+pub const Owner = struct { checksum: Oid, count: u32 };
+
+/// Check the bitmap file `path` under `dir`, where there is one: that it
+/// ends in the checksum of its bytes, which is all `git fsck` asks of it,
+/// and then that it reads as the bitmap of `owner`, or no more than the
+/// first where that is `null`. A version or an extension this release does
+/// not read is no fault of a file that is whole.
+pub fn check(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, kind: hash.Kind, owner: ?Owner) Error!void {
+    const bytes = (try fs.readFileAlloc(gpa, io, dir, path, std.math.maxInt(usize))) orelse return;
+    if (!chunks.whole(kind, bytes)) {
+        gpa.free(bytes);
+        return error.BitmapChecksumMismatch;
+    }
+    const of = owner orelse return gpa.free(bytes);
+    // parse takes ownership on success and failure.
+    var parsed = bitmap.Index.parse(gpa, kind, bytes, of.checksum, of.count) catch |err| switch (err) {
+        error.UnsupportedBitmapVersion, error.UnsupportedBitmapOptions => return,
+        else => |e| return e,
+    };
+    parsed.deinit();
+}
 
 /// The two orders a bitmap uses: selected commits are in name order, bits in pack order.
 pub const Store = struct {

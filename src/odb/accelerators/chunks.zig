@@ -75,10 +75,18 @@ pub fn validate(kind: hash.Kind, bytes: []const u8, header_len: usize, count: u8
         }
         previous = offset;
     }
+    if (!whole(kind, bytes)) return error.CorruptAccelerator;
+}
+
+/// Whether `bytes` end in the checksum of all that comes before it, as each
+/// of git's accelerator files does.
+pub fn whole(kind: hash.Kind, bytes: []const u8) bool {
+    if (bytes.len < kind.rawLen()) return false;
+    const data_end = bytes.len - kind.rawLen();
     var hasher = hash.Hasher.init(kind);
     hasher.update(bytes[0..data_end]);
     const checksum = hasher.final();
-    if (!std.mem.eql(u8, checksum.raw(), bytes[data_end..])) return error.CorruptAccelerator;
+    return std.mem.eql(u8, checksum.raw(), bytes[data_end..]);
 }
 
 /// Find a chunk after `validate` has accepted its table.

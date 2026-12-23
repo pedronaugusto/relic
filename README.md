@@ -890,6 +890,7 @@ reread the affected refs before retrying.
 ## Scope
 
 - **No pseudo-merge bitmap extension or incremental MIDX chains.** `UnsupportedBitmapOptions` and `ChainUnsupported` name these; ordinary pack and MIDX bitmaps are read and written. An unusable optional accelerator falls back to the object walk.
+- **A damaged commit-graph or multi-pack index stops no read.** git dies on a commit-graph once a walk meets a parent row past its tables; relic passes the file over and reads the commits. git dies on a multi-pack index with another signature or version; relic passes it over and asks each pack's own index. `Odb.verify` names such a file in `Report.findings`.
 - **`working-tree-encoding` for UTF-16 and UTF-32 only.** Any other character set is refused by name.
 - **Commit, log and mail character sets: UTF-8, US-ASCII and ISO-8859-1.** A commit's `encoding`, `i18n.logOutputEncoding`, `i18n.commitEncoding` or a mail's `charset` naming another, which git converts through iconv, is refused by name.
 - **No Negotiate or NTLM** authentication, to a server or a proxy; refused by name. **No GSS-API (Kerberos) to a SOCKS5 proxy:** it is never offered, so a proxy that takes nothing else refuses every method and the fetch stops with `ProxyAuthenticationRequired`.

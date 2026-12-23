@@ -52,10 +52,7 @@ pub const Index = struct {
         if (options & 1 == 0 or options & ~@as(u16, 1 | 4 | 16) != 0) return error.UnsupportedBitmapOptions;
         if (checksum.kind != kind or !std.mem.eql(u8, checksum.raw(), bytes[12..header_len])) return error.BitmapChecksumMismatch;
         const data_end = bytes.len - kind.rawLen();
-        var hasher = hash.Hasher.init(kind);
-        hasher.update(bytes[0..data_end]);
-        const digest = hasher.final();
-        if (!std.mem.eql(u8, digest.raw(), bytes[data_end..])) return error.BitmapChecksumMismatch;
+        if (!format.whole(kind, bytes)) return error.BitmapChecksumMismatch;
         const entry_count = std.mem.readInt(u32, bytes[8..12], .big);
         if (entry_count > object_count or @as(u64, entry_count) * 26 > data_end - header_len) return error.CorruptReachabilityBitmap;
         // The name-hash cache is last and the lookup table before it; the

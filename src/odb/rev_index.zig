@@ -19,6 +19,7 @@ const hash = @import("../hash/hash.zig");
 const pack = @import("pack/entry.zig");
 const fs = @import("../fs/fs.zig");
 const config_mod = @import("../config/config.zig");
+const chunks = @import("accelerators/chunks.zig");
 
 const Oid = hash.Oid;
 
@@ -79,6 +80,45 @@ pub fn write(
     failed = false;
 }
 
+/// The hash function's id in the header.
+fn hashId(kind: hash.Kind) u32 {
+    return switch (kind) {
+        .sha1 => 1,
+        .sha256 => 2,
+    };
+}
+
+/// Errors from checking one.
+pub const CheckError = error{
+    /// The bytes are not the reverse index of the pack.
+    CorruptReverseIndex,
+};
+
+/// The pack a reverse index is checked against.
+pub const CheckInputs = struct {
+    kind: hash.Kind,
+    /// The position in the `.idx` of each object, by ascending offset.
+    positions: []const u32,
+    pack_checksum: Oid,
+};
+
+/// Check `bytes`, a whole `.rev` file, as `git fsck` does: its length, its
+/// header, each position and its own checksum. The pack's checksum in it is
+/// compared too.
+pub fn check(bytes: []const u8, of: CheckInputs) CheckError!void {
+    const raw_len = of.kind.rawLen();
+    const rows_end = 12 + of.positions.len * 4;
+    if (bytes.len != rows_end + 2 * raw_len) return error.CorruptReverseIndex;
+    if (!std.mem.eql(u8, bytes[0..4], "RIDX")) return error.CorruptReverseIndex;
+    if (std.mem.readInt(u32, bytes[4..8], .big) != 1) return error.CorruptReverseIndex;
+    if (std.mem.readInt(u32, bytes[8..12], .big) != hashId(of.kind)) return error.CorruptReverseIndex;
+    for (of.positions, 0..) |position, i| {
+        if (std.mem.readInt(u32, bytes[12 + i * 4 ..][0..4], .big) != position) return error.CorruptReverseIndex;
+    }
+    if (!std.mem.eql(u8, bytes[rows_end..][0..raw_len], of.pack_checksum.raw())) return error.CorruptReverseIndex;
+    if (!chunks.whole(of.kind, bytes)) return error.CorruptReverseIndex;
+}
+
 /// The header, each position in pack order, the pack's checksum and the
 /// file's own, through `out` and flushed.
 fn writeBody(out: *Io.Writer, kind: hash.Kind, positions: []const u32, pack_checksum: Oid) Io.Writer.Error!void {
@@ -86,10 +126,7 @@ fn writeBody(out: *Io.Writer, kind: hash.Kind, positions: []const u32, pack_chec
     var head: [12]u8 = undefined;
     @memcpy(head[0..4], "RIDX");
     std.mem.writeInt(u32, head[4..8], 1, .big);
-    std.mem.writeInt(u32, head[8..12], switch (kind) {
-        .sha1 => 1,
-        .sha256 => 2,
-    }, .big);
+    std.mem.writeInt(u32, head[8..12], hashId(kind), .big);
     hasher.update(&head);
     try out.writeAll(&head);
     for (positions) |p| {

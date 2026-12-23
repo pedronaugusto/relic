@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `engine.StatusOptions.head_tree` is required. Migration: `try repo.headTree(io)`, or `null` for an unborn branch.
 - `engine.AddOptions.prefix` is `paths`, a parsed pathspec. Migration: `var paths = try relic.repo.pathspec.parse(gpa, &.{"src"}); defer paths.deinit();` and `.paths = &paths`.
 - `worktree.snapshot.Store.restore` does not read `checkout.rules.ignore`: an ignored file in the way is refused. Migration: remove the file first where it may go.
+- `odb.Odb.verify`'s `Report` owns memory. Migration: `var report = try db.verify(io); defer report.deinit();`
 
 ### Added
 
@@ -65,12 +66,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `engine.Rules.folder`: git's defaults for a directory with no repository.
 - `engine.AddOptions.paths`: globs, exclusions and several paths, as `git add` takes them.
 - `engine.StatusOptions.changed_content` and `StatusEntry.changed`: what each changed file would be stored as, beside the name it would have.
+- `odb.Odb.verify` checks the commit-graph, the multi-pack index, the bitmaps and the reverse indexes, the alternates' too, and names each one at fault in `Report.findings` (`odb.Odb.Finding`), as `git fsck` does.
+- `odb.commit_graph.Graph.checkCommit` compares a row with its commit; `openSingle`, `readChain`, `openLayer`, `checkLayer` and `verifyLayer` read and check one file of a commit-graph.
+- `odb.rev_index.check` checks a reverse index against its pack's order.
 
 ### Changed
 
 - Every history walk, merge base and ancestry question reads commits from the commit-graph where git would believe it. As in git, a commit the graph holds is walked though its object is missing.
 - An operation with a `who` reads a revision's `@{<date>}` against that time and zone.
 - `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
+- `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
 
 ### Fixed
 

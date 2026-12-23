@@ -23,6 +23,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
+const object = @import("../object/object.zig");
 
 const Oid = hash.Oid;
 const format = @import("accelerators/chunks.zig");
@@ -79,6 +80,19 @@ pub const Status = union(enum) {
     };
 };
 
+/// Where the single file is in the objects directory.
+pub const single_path = "info/commit-graph";
+/// Where a split graph's list of layers is in the objects directory.
+pub const chain_path = "info/commit-graphs/commit-graph-chain";
+/// Room for what `layerPath` gives.
+pub const LayerPath = ["info/commit-graphs/graph-.graph".len + hash.max_hex_len]u8;
+
+/// Where a split graph's layer is in the objects directory.
+pub fn layerPath(buf: *LayerPath, layer: Oid) []const u8 {
+    var hex: [hash.max_hex_len]u8 = undefined;
+    return std.mem.print(buf, "info/commit-graphs/graph-{s}.graph", .{layer.hex(&hex)}) catch aegis.assert.never("the buffer holds the longest name");
+}
+
 /// One commit, as the graph stores it.
 pub const Commit = struct {
     oid: Oid,
@@ -101,6 +115,8 @@ pub const Graph = struct {
     // latter is the mask an edge index is taken under.
     const no_parent: u32 = 0x7000_0000;
     const extra_bit: u32 = 0x8000_0000;
+    /// The greatest topological level a row holds.
+    const max_level: u64 = 0x3fff_ffff;
 
     pub const Error = ErrorNamespace.Error;
     pub const PositionError = ErrorNamespace.PositionError;
@@ -200,24 +216,30 @@ pub const Graph = struct {
     }
 
     /// The single file, or `null` when there is none.
-    fn openSingle(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) ErrorNamespace.Error!?Graph {
-        const bytes = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graph", std.math.maxInt(usize))) orelse
+    pub fn openSingle(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) Self.Error!?Graph {
+        const bytes = (try fs.readFileAlloc(gpa, io, objects_dir, single_path, std.math.maxInt(usize))) orelse
             return null;
         // parse takes ownership on success and failure.
         const value = try parse(gpa, kind, bytes);
         return value;
     }
 
+    /// The split graph's list of layers, the lowest first and a name a
+    /// line, or `null` when there is none. The bytes are the caller's.
+    pub fn readChain(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) Self.Error!?[]const u8 {
+        // Keep discovery failures distinct from an absent optional accelerator.
+        objects_dir.access(io, chain_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        return try fs.readFileAlloc(gpa, io, objects_dir, chain_path, 255 * (kind.hexLen() + 1));
+    }
+
     /// The split graph, or `null` when there is none. With `fault`, a layer
     /// that does not open ends it, told there, and the layers below it are
     /// the graph.
     fn openChain(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind, fault: ?*?Status.Fault) ErrorNamespace.Error!?Graph {
-        // Keep discovery failures distinct from an absent optional accelerator.
-        objects_dir.access(io, "info/commit-graphs/commit-graph-chain", .{}) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        const chain = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graphs/commit-graph-chain", 255 * (kind.hexLen() + 1))) orelse return null;
+        const chain = (try readChain(gpa, io, objects_dir, kind)) orelse return null;
         defer gpa.free(chain);
         var base: ?*Graph = null;
         errdefer if (base) |g| {
@@ -228,7 +250,7 @@ pub const Graph = struct {
         var depth: usize = 0;
         while (names.next()) |name| : (depth += 1) {
             const layer: ?Oid = Oid.parse(kind, name) catch null;
-            base = openLayer(gpa, io, objects_dir, layer, base, depth) catch |err| {
+            base = openLayer(gpa, io, objects_dir, .{ .layer = layer, .base = base, .depth = depth }) catch |err| {
                 const told = fault orelse return err;
                 told.* = try passedOver(err, layer);
                 break;
@@ -244,25 +266,48 @@ pub const Graph = struct {
         return result;
     }
 
-    /// The layer the chain names at `depth`, `null` for a line that names
-    /// none, on `base`, which it owns once it is returned and not before.
-    fn openLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: ?Oid, base: ?*Graph, depth: usize) ErrorNamespace.Error!*Graph {
-        const named = layer orelse return error.CorruptCommitGraph;
-        var hex: [hash.max_hex_len]u8 = undefined;
-        const path = try gpa.print("info/commit-graphs/graph-{s}.graph", .{named.hex(&hex)});
-        defer gpa.free(path);
-        const content = (try fs.readFileAlloc(gpa, io, objects_dir, path, std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
+    /// A layer as the list of layers places it.
+    pub const Placed = struct {
+        /// `null` for a line that names none, which is an error.
+        layer: ?Oid,
+        /// The graph of the layers below it.
+        base: ?*Graph,
+        /// How many those are.
+        depth: usize,
+    };
+
+    /// The layer `placed` names, allocated with `gpa`, on its base, which it
+    /// owns once it is returned and not before.
+    pub fn openLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, placed: Placed) Self.Error!*Graph {
+        const named = placed.layer orelse return error.CorruptCommitGraph;
+        const content = try readLayer(gpa, io, objects_dir, named);
         const next = gpa.create(Graph) catch |err| {
             gpa.free(content);
             return err;
         };
         errdefer gpa.destroy(next);
-        next.* = try parseBase(gpa, named.kind, content, base);
-        if (content[7] != depth or !std.mem.eql(u8, next.checksum().raw(), named.raw())) {
+        next.* = try parseBase(gpa, named.kind, content, placed.base);
+        if (content[7] != placed.depth or !std.mem.eql(u8, next.checksum().raw(), named.raw())) {
             gpa.free(content);
             return error.CorruptCommitGraph;
         }
         return next;
+    }
+
+    /// The file of the layer `layer`, the caller's; one that is not there
+    /// is `error.CorruptCommitGraph`, since the list names it.
+    fn readLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: Oid) ErrorNamespace.Error![]const u8 {
+        var path: LayerPath = undefined;
+        return (try fs.readFileAlloc(gpa, io, objects_dir, layerPath(&path, layer), std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
+    }
+
+    /// Check the layer `layer` by itself, for a layer above one that does
+    /// not open: that its file holds the bytes it is named by.
+    pub fn checkLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: Oid) Self.Error!void {
+        const bytes = try readLayer(gpa, io, objects_dir, layer);
+        defer gpa.free(bytes);
+        if (!format.whole(layer.kind, bytes)) return error.CorruptCommitGraph;
+        if (!std.mem.eql(u8, bytes[bytes.len - layer.kind.rawLen() ..], layer.raw())) return error.CorruptCommitGraph;
     }
 
     /// Read a commit-graph from bytes this takes ownership of.
@@ -404,20 +449,64 @@ pub const Graph = struct {
         } };
     }
 
-    /// Verify parents, generation offsets and changed-path indexes.
+    /// Verify parents, generation numbers and changed-path indexes, in
+    /// every layer. The commits themselves are not read: `checkCommit`
+    /// compares one, and `Odb.verify` each.
     pub fn verify(graph: *const Graph) Self.Error!void {
-        if (graph.base) |base| try base.verify();
-        for (0..graph.data.count()) |local| {
-            const i = std.math.add(u32, graph.base_count, std.math.cast(u32, local) orelse return error.CorruptCommitGraph) catch return error.CorruptCommitGraph;
-            const commit_value = try graph.commitAt(i);
-            const parents = try graph.parentsOf(graph.gpa, i);
+        const corrected = graph.hasGenerations();
+        var next: ?*const Graph = graph;
+        while (next) |layer| : (next = layer.base) try layer.verifyLayer(corrected);
+    }
+
+    /// `verify` of this file alone. As in git, a commit's generation number
+    /// is above each parent's, and either every number in a file is zero or
+    /// none is. The number is the corrected commit date with `corrected`,
+    /// given where every layer of the whole graph has those, and the
+    /// topological level without.
+    pub fn verifyLayer(graph: *const Graph, corrected: bool) Self.Error!void {
+        var zero = false;
+        var numbered = false;
+        for (0..graph.local_count) |local| {
+            const position = graph.base_count + @as(u32, @intCast(local));
+            const parents = try graph.parentsOf(graph.gpa, position);
             defer graph.gpa.free(parents);
+            var greatest: u64 = 0;
             for (parents) |oid| {
-                const parent = (try graph.commit(oid)).?;
-                if (commit_value.generation) |generation| if (parent.generation) |p| if (generation <= p) return error.CorruptCommitGraph;
+                const at = (try graph.find(oid)) orelse return error.CorruptCommitGraph;
+                greatest = @max(greatest, try graph.numberAt(at, corrected));
             }
-            _ = try graph.changedPaths(i);
+            // A child of the greatest level there is has that level too.
+            if (!corrected and greatest == max_level) greatest -= 1;
+            const number = try graph.numberAt(position, corrected);
+            if (number == 0) {
+                zero = true;
+            } else {
+                numbered = true;
+                if (number <= greatest) return error.CorruptCommitGraph;
+            }
+            _ = try graph.changedPaths(position);
         }
+        if (zero and numbered) return error.CorruptCommitGraph;
+    }
+
+    /// The generation number of the commit at `position`: its corrected
+    /// commit date, or its topological level.
+    fn numberAt(graph: *const Graph, position: u32, corrected: bool) ErrorNamespace.PositionError!u64 {
+        if (!corrected) return try graph.levelAt(position);
+        return (try graph.commitAt(position)).generation orelse error.CorruptCommitGraph;
+    }
+
+    /// Whether the row at `position` says what `stated`, the commit its
+    /// object holds, says: the tree, each parent in order, and the date. A
+    /// date the row's 34 bits cannot hold is another one, as `git
+    /// commit-graph verify` has it.
+    pub fn checkCommit(graph: *const Graph, position: u32, stated: *const object.Commit) Self.Error!void {
+        const row = try graph.commitAt(position);
+        if (!row.tree.eql(stated.tree) or row.time != stated.committer.when_secs) return error.CorruptCommitGraph;
+        const parents = try graph.parentsOf(graph.gpa, position);
+        defer graph.gpa.free(parents);
+        if (parents.len != stated.parents.len) return error.CorruptCommitGraph;
+        for (parents, stated.parents) |ours, theirs| if (!ours.eql(theirs)) return error.CorruptCommitGraph;
     }
 
     /// Release the graph, or this reader's hold of a lent one.

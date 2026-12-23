@@ -34,6 +34,7 @@ const warp = @import("warp");
 
 const hash = @import("../hash/hash.zig");
 const commit_graph_mod = @import("commit_graph.zig");
+const rev_index_mod = @import("rev_index.zig");
 const object = @import("../object/object.zig");
 
 const Oid = hash.Oid;
@@ -2258,8 +2259,8 @@ pub const Odb = struct {
 
     /// Whether `commitGraph` gives a graph now, and why not where it does
     /// not. A file of it that cannot be read or is damaged is told here and
-    /// is no error of any walk; `commit_graph.Graph.open` and `verify` check
-    /// one. For the task that owns the database, as its other reads are.
+    /// is no error of any walk; `Odb.verify` checks them all. For the task
+    /// that owns the database, as its other reads are.
     pub fn commitGraphStatus(db: *Odb, io: Io) ErrorNamespace.Error!commit_graph_mod.Status {
         const data = db.backendData();
         // git's `commit_graph_compatible`: the graph records the parents
@@ -2272,8 +2273,8 @@ pub const Odb = struct {
         // Taken before the read: a graph put in place since is another one
         // to the next call.
         var found: [3]storage.Seen = .{
-            try storage.Seen.look(io, dir, "info/commit-graph"),
-            try storage.Seen.look(io, dir, "info/commit-graphs/commit-graph-chain"),
+            try storage.Seen.look(io, dir, commit_graph_mod.single_path),
+            try storage.Seen.look(io, dir, commit_graph_mod.chain_path),
             try lookAtLayer(io, dir, data.commit_graph_status),
         };
         if (!std.meta.eql(found, data.commit_graph_seen)) {
@@ -2301,10 +2302,8 @@ pub const Odb = struct {
             .unreadable, .damaged => |fault| fault.layer orelse return .absent,
             .used, .absent, .turned_off, .shallow, .replaced => return .absent,
         };
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var path_buf: ["info/commit-graphs/graph-.graph".len + hash.max_hex_len]u8 = undefined;
-        const path = std.mem.print(&path_buf, "info/commit-graphs/graph-{s}.graph", .{layer.hex(&hex)}) catch unreachable; // unreachable: the buffer holds the longest name
-        return storage.Seen.look(io, dir, path);
+        var path: commit_graph_mod.LayerPath = undefined;
+        return storage.Seen.look(io, dir, commit_graph_mod.layerPath(&path, layer));
     }
 
     /// Let the commit-graph go, which the next `commitGraph` then reads.
@@ -2477,12 +2476,44 @@ pub const Odb = struct {
         };
     }
 
-    /// What `verify` found.
+    /// What `verify` found. Release it with `deinit`.
     pub const Report = struct {
+        pub const Error = ErrorNamespace.Error;
+
         loose: u32 = 0,
         packed_objects: u32 = 0,
         packs: u32 = 0,
         bytes: u64 = 0,
+        /// The files at fault that only make reads faster, each once, in the
+        /// order they were checked. No object is lost by one.
+        findings: []const Finding = &.{},
+        /// Private: what holds the findings.
+        arena: std.heap.ArenaAllocator,
+
+        pub fn deinit(report: *Report) void {
+            report.arena.deinit();
+            report.* = undefined;
+        }
+    };
+
+    /// A file that only makes reads faster and cannot be read, is damaged,
+    /// or says something other than the objects do. Reads that can tell pass
+    /// it over; it may be removed or written again.
+    pub const Finding = struct {
+        pub const Error = commit_graph_mod.Error || midx.Error || reachability.Error || rev_index_mod.CheckError || ErrorNamespace.Error;
+
+        /// What a file is for.
+        pub const File = enum { commit_graph, multi_pack_index, bitmap, reverse_index };
+
+        file: File,
+        /// Where the file is, its objects directory with every link
+        /// resolved; from the objects directory on where the platform
+        /// cannot say.
+        path: []const u8,
+        /// The layer, where the file is one of a split commit-graph.
+        layer: ?Oid = null,
+        /// The first thing wrong with it.
+        err: Finding.Error,
     };
 
     /// Rehash every object the database holds against its own name.
@@ -2492,8 +2523,20 @@ pub const Odb = struct {
     /// carries, and every object against the name the index gives it. With
     /// `Options.detect_sha1_collisions` an object that carries the signature
     /// of a collision is `error.CollisionAttack`, loose or packed.
+    ///
+    /// Then the files that only make reads faster, of this database and of
+    /// its alternates, as `git fsck` checks them: each pack's reverse index
+    /// and bitmap, the multi-pack index against the packs it names, its
+    /// bitmap, and the commit-graph, single and split, against the commits.
+    /// One at fault is in `Report.findings` and is no error; only an object
+    /// or a pack at fault is. The multi-pack index is left out where it is
+    /// turned off (`Packing.multi_pack_index`), and so is the commit-graph
+    /// (`Options.use_commit_graph`). Each file is read once, but a layer in
+    /// an alternate once for each commit-graph that lists it, and one commit
+    /// for each commit a commit-graph holds; no promisor is asked for any.
     pub fn verify(odb: *Odb, io: Io) ErrorNamespace.Error!Report {
-        var report: Report = .{};
+        var report: Report = .{ .arena = .init(odb.backendData().gpa) };
+        errdefer report.deinit();
         for (odb.backendData().sources.items) |source| {
             var top = source.directory().iterate();
             while (try top.next(io)) |entry| {
@@ -2552,7 +2595,228 @@ pub const Odb = struct {
                 report.bytes +|= pack_report.bytes;
             }
         }
+        var found: Findings = .{ .arena = report.arena.allocator() };
+        for (odb.backendData().sources.items) |source| try odb.verifyPackCompanions(io, source, &found);
+        if (odb.backendData().options.use_commit_graph) {
+            // A graph holds the commits as stored, and what a row lacks its
+            // object for is told, not fetched.
+            const followed = odb.pauseReplacements();
+            defer odb.resumeReplacements(followed);
+            const lazy = odb.lazy;
+            odb.lazy = null;
+            defer odb.lazy = lazy;
+            for (odb.backendData().sources.items) |source| try odb.verifyCommitGraphs(io, source, &found);
+        }
+        report.findings = found.list.items;
         return report;
+    }
+
+    /// What `verify` gathers `Report.findings` in.
+    const Findings = struct {
+        arena: Allocator,
+        list: std.ArrayList(Finding) = .empty,
+
+        /// A file as it was checked: what it is, and where in its objects
+        /// directory.
+        const Place = struct {
+            file: Finding.File,
+            path: []const u8,
+            layer: ?Oid = null,
+        };
+
+        /// Keep what a check of the file at `place` in `source` ended with,
+        /// the first of each file. What says nothing about it is returned.
+        fn take(found: *Findings, source: *const Source, place: Place, checked: Finding.Error!void) (Allocator.Error || Io.Cancelable)!void {
+            const err = if (checked) |_| return else |err| err;
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => {},
+            }
+            const path = try found.arena.print("{s}{s}{s}", .{ source.real_path, if (source.real_path.len == 0) "" else "/", place.path });
+            for (found.list.items) |before| if (std.mem.eql(u8, before.path, path)) return;
+            try found.list.append(found.arena, .{ .file = place.file, .path = path, .layer = place.layer, .err = err });
+        }
+    };
+
+    /// Check what is beside `source`'s packs: the reverse index and the
+    /// bitmap of each, the multi-pack index and its bitmap.
+    fn verifyPackCompanions(odb: *Odb, io: Io, source: *Source, found: *Findings) ErrorNamespace.Error!void {
+        const gpa = odb.backendData().gpa;
+        const kind = odb.backendData().kind;
+        const dir = source.directory();
+        for (source.packs.items) |named| {
+            const rev_path = try gpa.print("pack/{s}.rev", .{named.name});
+            defer gpa.free(rev_path);
+            try found.take(source, .{ .file = .reverse_index, .path = rev_path }, odb.checkReverseIndex(io, dir, rev_path, &named.pack));
+            const bitmap_path = try gpa.print("pack/{s}.bitmap", .{named.name});
+            defer gpa.free(bitmap_path);
+            const owner: reachability.Owner = .{ .checksum = named.pack.index.pack_checksum, .count = named.pack.index.count };
+            try found.take(source, .{ .file = .bitmap, .path = bitmap_path }, reachability.check(gpa, io, dir, bitmap_path, kind, owner));
+        }
+        if (!odb.backendData().options.packing.multi_pack_index) return;
+        const pack_dir = source.packDirectory() orelse return;
+        const place: Findings.Place = .{ .file = .multi_pack_index, .path = "pack/multi-pack-index" };
+        const opened = midx.Index.open(gpa, io, pack_dir, kind) catch |err| {
+            try found.take(source, place, err);
+            // Which bitmap is its own it cannot say: each there is checked
+            // by itself.
+            var it = pack_dir.iterate();
+            while (try it.next(io)) |entry| {
+                if (!std.mem.startsWith(u8, entry.name, "multi-pack-index-") or !std.mem.endsWith(u8, entry.name, ".bitmap")) continue;
+                const path = try gpa.print("pack/{s}", .{entry.name});
+                defer gpa.free(path);
+                try found.take(source, .{ .file = .bitmap, .path = path }, reachability.check(gpa, io, dir, path, kind, null));
+            }
+            return;
+        };
+        var index = opened orelse return;
+        defer index.deinit();
+        try found.take(source, place, odb.checkMidxPacks(io, source, pack_dir, &index));
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const path = try gpa.print("pack/multi-pack-index-{s}.bitmap", .{index.checksum().hex(&hex)});
+        defer gpa.free(path);
+        try found.take(source, .{ .file = .bitmap, .path = path }, reachability.check(gpa, io, dir, path, kind, .{ .checksum = index.checksum(), .count = index.count }));
+    }
+
+    /// Check the reverse index `path` of the pack `p`, where there is one,
+    /// against the order `p`'s own index gives.
+    fn checkReverseIndex(odb: *Odb, io: Io, dir: Io.Dir, path: []const u8, p: *const pack.Pack) Finding.Error!void {
+        const gpa = odb.backendData().gpa;
+        const bytes = (try fs.readFileAlloc(gpa, io, dir, path, std.math.maxInt(usize))) orelse return;
+        defer gpa.free(bytes);
+        var order: storage.EntryOrder = try .init(gpa, p);
+        defer order.deinit(gpa);
+        try rev_index_mod.check(bytes, .{ .kind = p.kind, .positions = order.positions, .pack_checksum = p.index.pack_checksum });
+    }
+
+    /// Check a multi-pack index that reads against its packs, as `git
+    /// multi-pack-index verify` does: it names an object, each pack it names
+    /// is there, and each object is where that pack's own index has it.
+    fn checkMidxPacks(odb: *Odb, io: Io, source: *Source, pack_dir: Io.Dir, index: *const midx.Index) Finding.Error!void {
+        const gpa = odb.backendData().gpa;
+        if (index.count == 0) return error.CorruptMultiPackIndex;
+        // A pack that came since the last scan is opened for the check.
+        const opened = try gpa.alloc(?pack.Pack, index.pack_count);
+        @memset(opened, null);
+        defer {
+            for (opened) |*slot| if (slot.*) |*p| p.deinit(io);
+            gpa.free(opened);
+        }
+        const indexes = try gpa.alloc(*const pack.Index, index.pack_count);
+        defer gpa.free(indexes);
+        var names = index.packNames();
+        for (indexes, opened) |*held, *slot| {
+            const name = names.next() orelse return error.CorruptMultiPackIndex;
+            held.* = for (source.packs.items) |named| {
+                if (std.mem.eql(u8, named.name, name)) break &named.pack.index;
+            } else there: {
+                slot.* = (try odb.openPack(io, pack_dir, name)) orelse return error.CorruptMultiPackIndex;
+                break :there &slot.*.?.index;
+            };
+        }
+        for (0..index.count) |i| {
+            if (i % 4096 == 0) try io.checkCancel();
+            const located = try index.locate(@intCast(i));
+            const held = (try indexes[located.pack].find(try index.nameAt(@intCast(i)))) orelse return error.CorruptMultiPackIndex;
+            if (held.offset != located.offset) return error.CorruptMultiPackIndex;
+        }
+    }
+
+    /// Check `source`'s commit-graph: the single file, then the split one,
+    /// each layer that opens against the commits and one above a layer that
+    /// does not by itself.
+    fn verifyCommitGraphs(odb: *Odb, io: Io, source: *Source, found: *Findings) ErrorNamespace.Error!void {
+        const Graph = commit_graph_mod.Graph;
+        const gpa = odb.backendData().gpa;
+        const kind = odb.backendData().kind;
+        const single: Findings.Place = .{ .file = .commit_graph, .path = commit_graph_mod.single_path };
+        if (Graph.openSingle(gpa, io, source.directory(), kind)) |opened| {
+            if (opened) |read_now| {
+                var graph = read_now;
+                defer graph.deinit();
+                try found.take(source, single, odb.checkGraph(io, &graph, graph.hasGenerations()));
+            }
+        } else |err| try found.take(source, single, err);
+
+        const list_place: Findings.Place = .{ .file = .commit_graph, .path = commit_graph_mod.chain_path };
+        const list = (Graph.readChain(gpa, io, source.directory(), kind) catch |err| return found.take(source, list_place, err)) orelse return;
+        defer gpa.free(list);
+        var top: ?*Graph = null;
+        defer if (top) |graph| {
+            graph.deinit();
+            gpa.destroy(graph);
+        };
+        // Where each layer of `top` was found.
+        var holders: std.ArrayList(*Source) = .empty;
+        defer holders.deinit(gpa);
+        var lines = std.mem.tokenizeScalar(u8, list, '\n');
+        if (lines.peek() == null) try found.take(source, list_place, error.CorruptCommitGraph);
+        var depth: usize = 0;
+        while (lines.next()) |line| : (depth += 1) {
+            const layer = Oid.parse(kind, line) catch {
+                try found.take(source, list_place, error.CorruptCommitGraph);
+                continue;
+            };
+            var path: commit_graph_mod.LayerPath = undefined;
+            const place: Findings.Place = .{ .file = .commit_graph, .path = commit_graph_mod.layerPath(&path, layer), .layer = layer };
+            const holder = try odb.layerSource(io, source, place.path);
+            // Fewer than `depth` layers below it opened: it has no base.
+            if (holders.items.len != depth) {
+                try found.take(holder, place, Graph.checkLayer(gpa, io, holder.directory(), layer));
+                continue;
+            }
+            try holders.ensureUnusedCapacity(gpa, 1);
+            top = Graph.openLayer(gpa, io, holder.directory(), .{ .layer = layer, .base = top, .depth = depth }) catch |err| {
+                try found.take(holder, place, err);
+                continue;
+            };
+            holders.appendAssumeCapacity(holder);
+        }
+        const corrected = if (top) |graph| graph.hasGenerations() else return;
+        var next = top;
+        while (next) |graph| : (next = graph.base) {
+            const holder = holders.pop().?;
+            // One in another objects directory is checked with that one's.
+            if (holder != source) continue;
+            const layer = graph.checksum();
+            var path: commit_graph_mod.LayerPath = undefined;
+            try found.take(source, .{ .file = .commit_graph, .path = commit_graph_mod.layerPath(&path, layer), .layer = layer }, odb.checkGraph(io, graph, corrected));
+        }
+    }
+
+    /// The source a layer `source`'s split commit-graph lists is in, its
+    /// file at `path`: `source`, or another of the chain, since git leaves
+    /// the layers an alternate holds there. `source` where none has it.
+    fn layerSource(odb: *Odb, io: Io, source: *Source, path: []const u8) Io.Cancelable!*Source {
+        for ([_][]const *Source{ &.{source}, odb.backendData().sources.items }) |sources| for (sources) |candidate| {
+            candidate.directory().access(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.Canceled => return error.Canceled,
+                // Why it cannot be read is the read's to say.
+                else => {},
+            };
+            return candidate;
+        };
+        return source;
+    }
+
+    /// Check one file of a commit-graph: its own numbers, and then each row
+    /// against the commit it is of. `corrected` is `Graph.verifyLayer`'s.
+    fn checkGraph(odb: *Odb, io: Io, graph: *const commit_graph_mod.Graph, corrected: bool) Finding.Error!void {
+        const gpa = odb.backendData().gpa;
+        try graph.verifyLayer(corrected);
+        var buffer: std.ArrayList(u8) = .empty;
+        defer buffer.deinit(gpa);
+        for (0..graph.local_count) |i| {
+            try io.checkCancel();
+            const position = graph.base_count + @as(u32, @intCast(i));
+            const stored = try odb.readInto(io, try graph.nameAt(position), &buffer);
+            if (stored.type != .commit) return error.UnexpectedObjectType;
+            var commit = try object.Commit.parse(gpa, odb.backendData().kind, stored.bytes);
+            defer commit.deinit();
+            try graph.checkCommit(position, &commit);
+        }
     }
 
     /// What `verifyPack` holds at once besides one object: half of it the
@@ -6275,7 +6539,8 @@ test "a loose object written is a loose object read" {
     const again = try odb.write(io, .blob, "hello\n");
     try std.testing.expect(again.eql(oid));
 
-    const report = try odb.verify(io);
+    var report = try odb.verify(io);
+    defer report.deinit();
     try expect.equal(@as(u32, 1), report.loose);
 
     try expect.failure(
@@ -6626,7 +6891,8 @@ test "a pack with a version 1 index reads and verifies, as git's does" {
     const found = try db.read(io, try Oid.parse(.sha1, blob));
     defer db.allocator().free(found.bytes);
     try std.testing.expectEqualStrings("file 3\n", found.bytes);
-    const report = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
     try expect.equal(@as(u32, 12), report.packed_objects);
     const commit = try db.read(io, try Oid.parse(.sha1, head));
     defer gpa.free(commit.bytes);
@@ -7046,7 +7312,8 @@ test "loose objects are listed, packed and verified where the filesystem gives n
     var collected = try db.collectLoose(io, .{});
     defer collected.deinit();
     try expect.equal(@as(usize, 1), collected.entries.len);
-    const report = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
     try expect.equal(@as(u32, 1), report.loose);
     try std.testing.expect(unknown.state.hidden != 0);
 }
@@ -7077,7 +7344,8 @@ test "object source discovery keeps alternate and pack read refusals" {
     var without_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{});
     defer without_pack.deinit(base);
     try expect.equal(@as(usize, 0), without_pack.packCount());
-    _ = try without_pack.verify(base);
+    var verified = try without_pack.verify(base);
+    defer verified.deinit();
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.pack", .data = "PACK" });
     var beside_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{});
     defer beside_pack.deinit(base);

@@ -72,7 +72,8 @@ test "every object of a packed repository reads back, both delta kinds" {
     try std.testing.expect(count > 40);
 
     // And the pack itself verifies: trailer, every CRC, every name.
-    const report = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
     try std.testing.expect(report.packs >= 1);
     try std.testing.expect(report.packed_objects > 0);
 }
@@ -112,7 +113,8 @@ test "a pack holds both ofs-delta and ref-delta entries and both resolve" {
         }
     }
     try std.testing.expect(saw_ref_delta);
-    const report = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
     try std.testing.expect(report.packed_objects > 0);
 
     // Now repack with offsets, which is git's default, and check the other
@@ -132,7 +134,8 @@ test "a pack holds both ofs-delta and ref-delta entries and both resolve" {
         }
     }
     try std.testing.expect(saw_ofs_delta);
-    _ = try db2.verify(io);
+    var again = try db2.verify(io);
+    defer again.deinit();
 }
 
 test "a sha256 repository reads end to end" {
@@ -169,7 +172,8 @@ test "a sha256 repository reads end to end" {
         seen += 1;
     }
     try std.testing.expect(seen >= 3);
-    _ = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
 }
 
 test "a loose object this writes is one git reads" {
@@ -1101,7 +1105,8 @@ test "with the collision check on, nothing git wrote is flagged" {
 
     // Writing every one of them back through the checked database is a
     // no-op rather than a refusal.
-    const report = try db.verify(io);
+    var report = try db.verify(io);
+    defer report.deinit();
     try std.testing.expect(report.packs >= 1);
 }
 
