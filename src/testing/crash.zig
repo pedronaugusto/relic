@@ -7,7 +7,8 @@
 //! writes loose objects and then moves a ref to them (a commit, a merge, a
 //! rebase, a cherry-pick, a tag, a fetch below `fetch.unpackLimit`),
 //! a patch applied to the index, an autostash, an object another handle had
-//! written and a push to the repository itself, each stopped before
+//! written, a push to the repository itself and a commit's objects under
+//! `core.fsyncMethod=batch`, each stopped before
 //! every `Io` call it makes and every state the disk could come back in
 //! after that tried. airlock's syncs and renames reach the simulated disk
 //! through its seam, at the strength each one has.
@@ -23,7 +24,8 @@
 //! in the working tree. A ref in a file of its own and the index are synced
 //! and their names are not, as git leaves them, so either value is right
 //! there after the return too. The
-//! repository asks for every sync git has (`core.fsync=all`), and the
+//! repository asks for every sync git has (`core.fsync=all`), by
+//! `core.fsyncMethod=fsync` in every case but the one of `batch`, and the
 //! checkout syncs what it writes, so what git promises under that
 //! configuration is what is held.
 //!
@@ -73,7 +75,7 @@ const granularity: Io.Duration = .fromSeconds(1);
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
-const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried, found, push_here };
+const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried, found, push_here, batch };
 
 /// A directory tree held in memory: what is put on the simulated disk
 /// before a run, and what a crash state holds.
@@ -343,7 +345,17 @@ pub const Case = struct {
         const fs = sim.fs();
         const image = c.seed();
         for (image.dirs.items) |d| try fs.mkdir(d);
-        for (image.files.items) |f| try fs.write(f.path, f.bytes);
+        for (image.files.items) |f| {
+            if (c.kind != .batch or !std.mem.eql(u8, f.path, ".git/config")) {
+                try fs.write(f.path, f.bytes);
+                continue;
+            }
+            const method = "fsyncMethod = fsync";
+            try testing.expectEqual(1, std.mem.count(u8, f.bytes, method));
+            const config = try std.mem.replaceOwned(u8, c.gpa, f.bytes, method, "fsyncMethod = batch");
+            defer c.gpa.free(config);
+            try fs.write(f.path, config);
+        }
         if (c.kind == .autostash or c.kind == .autostash_ref) try fs.write("a", uncommitted);
         if (c.kind == .index_write or c.kind == .commit) {
             try fs.write("a", "thr\n");
@@ -482,6 +494,17 @@ pub const Case = struct {
                 const outcome = try push_mod.push(gpa, io, &repo, "./.git", .{ .refspecs = &.{try gpa.print("{f}:refs/tags/v1", .{tag})}, .hooks = null, .who = who, .means = .none });
                 if (!outcome.unpack_ok or outcome.anyRejected()) return error.NotPushed;
             },
+            .batch => {
+                // Two blobs, their tree and a commit: each object's bytes ordered
+                // before its name, and the names made durable before the ref.
+                const db = repo.objectDatabase();
+                if (db.settings().fsync.sync(.loose_object) != .batch) return error.NotBatched;
+                var tree: object.Tree.Builder = .init(gpa, .sha1);
+                try tree.add(.file, "a", try db.write(io, .blob, "thr\n"));
+                try tree.add(.file, "d", try db.write(io, .blob, "dee\n"));
+                const commit = try repo.writeCommit(io, .{ .tree = try db.write(io, .tree, try tree.build()), .parents = &.{try Oid.parse(.sha1, &c.seeds.first)}, .author = who, .committer = who, .message = moved }, .{});
+                try c.moveRef(io, &repo, "refs/heads/main", .{ .direct = commit });
+            },
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"}, .hooks = null }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
             .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
@@ -517,7 +540,7 @@ pub const Case = struct {
             // transaction syncs the same directory, and so makes up for a
             // sync the transaction left out: the case whose tables are
             // `kept` is the one that holds the transaction to its own.
-            .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .found, .push_here, .fetch => c.format == .reftable,
+            .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .found, .push_here, .fetch, .batch => c.format == .reftable,
             .checkout, .autostash, .autostash_ref => true,
             // The index's name is not synced, as git leaves it.
             .index_write, .apply_index => false,
@@ -651,7 +674,7 @@ pub const Case = struct {
             },
             // The ref where it was, or at an object git reads and that is
             // the run's. A rebase and a pick keep the message they replay.
-            .commit => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
+            .commit, .batch => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
             .merge => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
             .rebase => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "third" }, .{ .name = "refs/heads/next", .old = second } }),
             .cherry_pick => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "second" }, .{ .name = "refs/heads/next", .old = second } }),
@@ -1070,6 +1093,15 @@ test "every crash: an object another handle had written, and its ref" {
 
 test "every crash: a push to the repository itself" {
     try inFormat(.push_here, .files);
+}
+
+test "every crash: a commit's objects written in a batch, and its ref, files" {
+    try inFormat(.batch, .files);
+}
+
+test "every crash: a commit's objects written in a batch, and its ref, reftable" {
+    // The return promises the new value here: the tables are kept, so no merge of them makes up for a sync left out.
+    try inFormatWith(.batch, .reftable, .kept, .{});
 }
 
 test "every crash: an index write, racily clean files included" {

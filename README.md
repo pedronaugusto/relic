@@ -191,7 +191,8 @@ that wrote them has returned:
 
 Where a finished update must outlast a power cut, keep the refs in reftable.
 
-`core.fsync=none` promises none of this.
+This holds under `core.fsyncMethod=fsync`, the default here, and `batch`.
+`core.fsync=none` and `core.fsyncMethod=writeout-only` promise none of it.
 
 ### Snapshots
 
