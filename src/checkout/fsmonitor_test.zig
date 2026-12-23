@@ -306,7 +306,7 @@ test "an index git wrote with FSMN is written back byte for byte" {
 test "a version 1 hook, and a version 2 question falling back to version 1, as git asks them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    for ([_]?[]const u8{ "1", null }) |version| {
+    for ([_]?[]const u8{ "1", "3", null }) |version| {
         var pair: Pair = undefined;
         try Pair.init(gpa, io, &pair, version);
         defer pair.deinit();

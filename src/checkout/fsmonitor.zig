@@ -45,7 +45,8 @@ const input = @import("input.zig");
 const Index = index_mod.Index;
 
 pub const Error = error{
-    /// `core.fsmonitorHookVersion` is neither 1 nor 2.
+    /// `core.fsmonitorHookVersion` is no integer. One other than 1 and 2 is
+    /// passed over, as git passes over it.
     InvalidFsmonitorHookVersion,
 } || config_mod.PathSettingError || config_mod.ValueError || Io.Cancelable;
 
@@ -132,7 +133,8 @@ pub fn configured(arena: Allocator, io: Io, config: *const config_mod.Config, di
     const version: ?u2 = if (config.get("core.fsmonitorhookversion")) |text| switch (config_mod.parseInteger(c_int, text) catch return error.InvalidFsmonitorHookVersion) {
         1 => 1,
         2 => 2,
-        else => return error.InvalidFsmonitorHookVersion,
+        // git warns of it and asks as if none were set.
+        else => null,
     } else null;
     return .{ .hook = .{ .command = command, .version = version, .programs = programs } };
 }
