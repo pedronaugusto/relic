@@ -128,6 +128,17 @@ const Line = struct {
 
     const Kind = enum { section, variable, other };
 
+    /// The line breaks git's reader took the end of the file for, which go
+    /// before anything written after this line; none for most lines.
+    fn missingBreaks(line: Line) []const u8 {
+        const missing = switch (line.kind) {
+            .variable => (variableEnd(line.text, 0) catch
+                aegis.assert.never("a variable's line was read, or written so that it reads back")).missing,
+            .section, .other => @intFromBool(!std.mem.endsWith(u8, line.text, "\n")),
+        };
+        return "\n\n"[0..missing];
+    }
+
     /// Whether this header is `[section.sub]`, git's older spelling, whose
     /// subsection git lower-cases on reading and matches without case when
     /// it looks for the section to add a value to.
@@ -1459,8 +1470,9 @@ pub const Config = struct {
         const at = insert_at orelse file.lines.items.len;
         // git ends the line before with a newline when it has none, which a
         // header followed by a comment, or a file's last line, may lack.
-        if (at > 0 and !std.mem.endsWith(u8, file.lines.items[at - 1].text, "\n")) {
-            file.lines.insertAssumeCapacity(at, .{ .kind = .other, .text = "\n" });
+        const missing = if (at > 0) file.lines.items[at - 1].missingBreaks() else "";
+        if (missing.len != 0) {
+            file.lines.insertAssumeCapacity(at, .{ .kind = .other, .text = missing });
             return config.insertNew(file, at + 1, split, insert_at != null, new_line);
         }
         return config.insertNew(file, at, split, insert_at != null, new_line);
@@ -1710,7 +1722,13 @@ pub const Config = struct {
             if (!is_section and copied.written().len != 0) copied.writer.writeAll(line) catch return error.OutOfMemory;
             out.writer.writeAll(line) catch return error.OutOfMemory;
         }
-        out.writer.writeAll(copied.written()) catch return error.OutOfMemory;
+        if (copied.written().len != 0) {
+            // git writes the copy straight after a last line without its
+            // newline, whose value then takes the copy's header.
+            const lines = config.files.items[file_index.raw()].lines.items;
+            out.writer.writeAll(lines[lines.len - 1].missingBreaks()) catch return error.OutOfMemory;
+            out.writer.writeAll(copied.written()) catch return error.OutOfMemory;
+        }
         if (found != 0) try config.reread(file_index, try out.toOwnedSlice());
         return found;
     }
@@ -2196,7 +2214,7 @@ fn parseLines(gpa: Allocator, names: Allocator, text: []const u8, out: *std.Arra
         }
         // A variable before any header is read, as git reads it: it has
         // no section, so no full name reaches it, but `entries` lists it.
-        offset = try variableEnd(text, offset);
+        offset = (try variableEnd(text, offset)).at;
         const raw = text[start..offset];
         const variable = try parseVariableLine(raw);
         try out.append(gpa, .{
@@ -2216,16 +2234,25 @@ fn parseLines(gpa: Allocator, names: Allocator, text: []const u8, out: *std.Arra
     if (start < text.len) try out.append(gpa, .{ .kind = .other, .text = text[start..] });
 }
 
+const VariableEnd = struct {
+    at: usize,
+    /// The line breaks the text ends without, which git's reader takes the
+    /// end of a file for: one, or two after a last backslash, which takes
+    /// the first with it.
+    missing: u2,
+};
+
 /// Where the variable beginning at `start` ends: just past the line break
 /// that is not escaped, inside quotes, or inside a trailing comment's line.
-fn variableEnd(text: []const u8, start: usize) ParseError!usize {
+fn variableEnd(text: []const u8, start: usize) ParseError!VariableEnd {
     var in_quotes = false;
+    var missing: u2 = 1;
     var i = start;
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (c == '\n') {
             if (in_quotes) return error.MalformedValue;
-            return i + 1;
+            return .{ .at = i + 1, .missing = 0 };
         }
         if (c == '\\') {
             // A backslash takes the next byte with it, a line break
@@ -2234,6 +2261,8 @@ fn variableEnd(text: []const u8, start: usize) ParseError!usize {
                 i += 2;
             } else if (i + 1 < text.len) {
                 i += 1;
+            } else {
+                missing = 2;
             }
             continue;
         }
@@ -2242,10 +2271,11 @@ fn variableEnd(text: []const u8, start: usize) ParseError!usize {
             continue;
         }
         if (!in_quotes and (c == '#' or c == ';')) {
-            return if (std.mem.findScalarPos(u8, text, i, '\n')) |nl| nl + 1 else text.len;
+            const nl = std.mem.findScalarPos(u8, text, i, '\n') orelse break;
+            return .{ .at = nl + 1, .missing = 0 };
         }
     }
-    return text.len;
+    return .{ .at = text.len, .missing = missing };
 }
 
 const SectionHeader = struct {
@@ -2398,6 +2428,10 @@ fn parseVariableLine(raw: []const u8) ParseError!VariableLine {
             } else if (end + 1 < raw.len) {
                 end += 1;
                 last_significant = end + 1;
+            } else {
+                // The end of the file is that line break: the spaces before
+                // the backslash are the value's.
+                last_significant = end;
             }
             continue;
         }
@@ -3135,14 +3169,15 @@ test "a section is renamed and copied as git renames and copies it" {
     }
 
     // git copies a section only for `git branch -c`, which copies the
-    // branch's.
+    // branch's. The last line is a whole one: after one that is not, git
+    // writes the copy's header into its value.
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
     try git.exec(io, &.{ "branch", "topic" });
     const local = try git.readFile(io, ".git/config");
     defer gpa.free(local);
-    const before = try std.mem.concat(gpa, u8, &.{ local, text });
+    const before = try std.mem.concat(gpa, u8, &.{ local, text, "\n" });
     defer gpa.free(before);
     try git.writeFile(io, ".git/config", before);
     try git.exec(io, &.{ "branch", "-c", "topic", "copied" });
@@ -3155,7 +3190,7 @@ test "a section is renamed and copied as git renames and copies it" {
     const ours = try config.renderWritable();
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
-    try std.testing.expectEqualStrings("origin", config.get("branch.copied.remote").?);
+    try std.testing.expectEqualStrings("again", config.get("branch.copied.remote").?);
 
     try expect.failure(error.InvalidSectionName, config.renameSectionIn(.local, "branch.copied", "bad name.x"));
     try expect.failure(error.InvalidSectionName, config.copySectionIn(.local, "branch.copied", ""));
@@ -3529,7 +3564,78 @@ test "a variable before any section is read as git reads it, under no name a loo
 }
 
 test "fuzz: any bytes are a configuration or a named error" {
-    try shakedown.check(std.testing.allocator, {}, fuzzConfig, .{});
+    try shakedown.check(std.testing.allocator, {}, fuzzConfig, .{
+        .regressions = &.{
+            // `\tA=`, twelve zero bytes and a last backslash.
+            "10:9:41:3d:0:0:0:0:0:0:0:0:0:0:0:0:5c",
+        },
+    });
+}
+
+/// What git reads `text` as, its `config --list -z`. Caller-owned.
+fn gitReads(git: *testgit.Repo, io: std.Io, text: []const u8) ![]u8 {
+    try git.writeFile(io, "probe.config", text);
+    return git.run(io, &.{ "config", "-f", "probe.config", "--list", "-z" });
+}
+
+test "a setting written after a file's unfinished last line leaves that line's value as it was" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const Text = struct { text: []const u8, value: []const u8 };
+    // A backslash at the end of a file, or before its last line break, leaves
+    // the value open: git 2.56 itself writes the next header into it.
+    const texts = [_]Text{
+        .{ .text = "[a]\n\tb = x\\", .value = "x" },
+        .{ .text = "[a]\n\tb = x \\", .value = "x " },
+        .{ .text = "[a]\n\tb = x\\\n", .value = "x" },
+        .{ .text = "[a]\n\tb = x\\\r\n", .value = "x" },
+        .{ .text = "[a]\n\tb = x\\\n\\", .value = "x" },
+        .{ .text = "[a] b=\\", .value = "" },
+        .{ .text = "[a]\n\tb = x", .value = "x" },
+        .{ .text = "[a]\n\tb = x # c\\", .value = "x" },
+        .{ .text = "[a]\n\tb = x\\\\", .value = "x\\" },
+    };
+    const Write = enum { new_section, same_section, in_place, copy };
+    for (texts) |case| for (std.enums.values(Write)) |write| {
+        // git copies nothing of a header's own line.
+        if (write == .copy and std.mem.startsWith(u8, case.text, "[a] ")) continue;
+        errdefer std.debug.print("{t} after {f}\n", .{ write, std.zig.fmtString(case.text) });
+        const before = try gitReads(&git, io, case.text);
+        defer gpa.free(before);
+        const kept = try gpa.print("a.b\n{s}\x00", .{case.value});
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(kept, before);
+
+        var config = try Config.parseText(gpa, case.text, .local);
+        defer config.deinit();
+        try std.testing.expectEqualStrings(case.value, config.get("a.b").?);
+        config.files.items[0].writable = true;
+        switch (write) {
+            .new_section => try config.set("c.d", "v"),
+            .same_section => try config.set("a.z", "v"),
+            .in_place => try config.set("a.b", "v"),
+            .copy => try std.testing.expect(try config.copySectionIn(.local, "a", "c") == 1),
+        }
+        // A second write finds the first one's file whole.
+        try config.set("e.f", "w");
+        const written = try config.renderWritable();
+        defer gpa.free(written);
+        const after = try gitReads(&git, io, written);
+        defer gpa.free(after);
+        const wanted = switch (write) {
+            .new_section => try gpa.print("{s}c.d\nv\x00e.f\nw\x00", .{kept}),
+            .same_section => try gpa.print("{s}a.z\nv\x00e.f\nw\x00", .{kept}),
+            .in_place => try gpa.dupe(u8, "a.b\nv\x00e.f\nw\x00"),
+            .copy => try gpa.print("{s}c.b\n{s}\x00e.f\nw\x00", .{ kept, case.value }),
+        };
+        defer gpa.free(wanted);
+        try std.testing.expectEqualStrings(wanted, after);
+        var again = try Config.parseText(gpa, written, .local);
+        defer again.deinit();
+        try std.testing.expectEqualStrings("w", again.get("e.f").?);
+    };
 }
 
 fn fuzzConfig(_: void, case: *shakedown.Case) anyerror!void {

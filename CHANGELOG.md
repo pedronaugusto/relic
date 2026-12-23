@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A clone of a path on this machine syncs and shares its pack as its own configuration says. It followed the source's, so its refs could name a pack that was never synced.
 - The credential cache client sends nothing past the end of its request, so a daemon has nothing left unread as it closes, which on Windows could take its answer away.
+- A setting written, or a section copied, after a configuration file's unfinished last line leaves that line's value alone. A last backslash, or for a copy a missing newline, drew the new header into the value, as in git: the value changed and the setting was not found.
+- `b = x \` at the end of a configuration file keeps the space before the backslash, as git reads it.
 
 The rest hold where `core.fsync` covers both loose objects and references: `committed`, `added` or `all`. With `core.fsync` unset neither git nor relic syncs loose objects, and a power cut can still leave a ref, an index or an autostash naming an object that is gone.
 
