@@ -9,6 +9,7 @@ pub const ident = @import("repo/ident.zig");
 pub const state = @import("repo/state.zig");
 pub const rev_parse = @import("repo/rev_parse.zig");
 pub const date = date_facade;
+pub const pathspec = @import("patterns.zig").pathspec;
 pub const Filters = @import("repo/grants.zig").Filters;
 pub const Error = @import("repo/repo.zig").Error;
 pub const WriteError = @import("repo/repo.zig").WriteError;

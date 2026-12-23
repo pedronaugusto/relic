@@ -15,6 +15,7 @@
 //! | `repo.state` | The state files an operation keeps in the git directory: written, read and removed in one place. |
 //! | `repo.rev_parse` | `resolve`, git's revision grammar, `@{<date>}` with git's approximate dates included, read against the clock the caller gives; `range`, `git rev-list`'s arguments (`v1..main`, `a...b`, `^a`, `a^@`, `a^!`, `a^-`), for `rev_walk.Walk.add`. |
 //! | `repo.date` | `Context`, `Expiry`, `parseExpiry`, `approximate`, `Mode`, `Clock`, `LocalZone`, `show` — the time and zone a date is read against, git's approximate dates and expiries, and git's `--date=` modes. |
+//! | `repo.pathspec` | `parse`, `Pathspec` with `matches` and `how`, `Flags`, `How` — which paths a command is about, as git reads a pathspec: prefixes, globs and git's magic (`:(top)`, `:(exclude)`, `:(icase)`, `:(literal)`, `:(glob)`), for `worktree.engine.AddOptions.paths`, `diff.TreeOptions.paths` and `rev_walk.Walk`. |
 //! | `hash` | `Kind` (`sha1`, `sha256`), `Oid`, `Hasher` with `Options` and `nameObject`. The hash is a parameter from the first line, not a width bolted on later. |
 //! | `hash.sha1` | SHA-1 over the processor's own instructions, with the eighty rounds as the fallback and the choice made at run time. |
 //! | `hash.sha1dc` | SHA-1 that checks each block for the signature of a collision. A database asks for it unless `Odb.Options.detect_sha1_collisions` is false; a bare `Hasher` does not. |

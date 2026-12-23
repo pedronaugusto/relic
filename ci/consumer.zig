@@ -21,6 +21,9 @@ pub fn main() void {
     if (@hasDecl(relic.transport.smart_http, "connect")) @compileError("relic.transport.smart_http publishes its engine");
     if (@hasDecl(relic.transport, "http_backend")) @compileError("git's http-backend is relic_net's");
     _ = &relic_net.http_backend.Backend;
+    // Which paths a command is about is made with the module that reads them.
+    _ = &relic.repo.pathspec.parse;
+    if (@FieldType(relic.worktree.engine.AddOptions, "paths") != ?*const relic.repo.pathspec.Pathspec) @compileError("relic.worktree.engine takes a pathspec that relic.repo.pathspec does not make");
     lfs();
 }
 

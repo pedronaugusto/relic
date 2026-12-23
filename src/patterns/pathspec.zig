@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const glob_mod = @import("../text.zig").glob;
 const decimal = @import("../text.zig").decimal;
 const byte_order = @import("../text.zig").order;
+const top_path = @import("top_path.zig");
 
 /// Errors from reading a pathspec.
 pub const Error = error{
@@ -305,34 +306,8 @@ fn matchItem(item: Item, name: []const u8, is_dir: bool) bool {
     return item.nowildcard_len < m.len and fnmatchItem(item, name);
 }
 
-/// The path with `.` and empty components gone and `..` taken back, a
-/// trailing `/` kept: git's `normalize_path_copy`, so `.` names the whole
-/// tree and `./src/` names `src/`. An absolute path is outside the
-/// repository, as git's `prefix_path` refuses it.
-pub fn normalize(a: Allocator, path: []const u8) Error![]u8 {
-    if (std.Io.Dir.path.isAbsolute(path)) return error.PathspecOutsideRepository;
-    var out: std.ArrayList(u8) = .empty;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            if (out.items.len == 0) return error.PathspecOutsideRepository;
-            const cut = std.mem.findScalarLast(u8, out.items[0 .. out.items.len - 1], '/');
-            out.shrinkRetainingCapacity(if (cut) |c| c + 1 else 0);
-            continue;
-        }
-        try out.appendSlice(a, part);
-        try out.append(a, '/');
-    }
-    // the slash after the last component stays only if the path had one
-    const had_slash = (path.len > 0 and path[path.len - 1] == '/') or
-        std.mem.endsWith(u8, path, "/.") or std.mem.endsWith(u8, path, "/..");
-    if (out.items.len > 0 and !had_slash) out.shrinkRetainingCapacity(out.items.len - 1);
-    return out.toOwnedSlice(a);
-}
-
 /// Read `specs`, each as git reads a pathspec argument at the top of the
-/// working tree.
+/// working tree. The caller's until `deinit`.
 pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
@@ -394,7 +369,7 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
         if (exclude) has_exclude = true else all_exclude = false;
         // What follows `:(top)` git takes as written: `:/.`, `:(top)../a` and
         // `:(top)/a` name nothing, for no path in a tree is spelled so.
-        const match = if (top) try a.dupe(u8, rest) else try normalize(a, rest);
+        const match = if (top) try a.dupe(u8, rest) else try top_path.normalize(a, rest);
         const nowildcard_len = if (literal) match.len else glob_mod.literalPrefix(match);
         var onestar = false;
         if (!glob and nowildcard_len < match.len and match[nowildcard_len] == '*') {

@@ -18,6 +18,7 @@ const fs = @import("../fs/fs.zig");
 const platstat = @import("../fs/stat.zig");
 const patterns = @import("../patterns.zig");
 const pathspec_mod = patterns.pathspec;
+const top_path = @import("../patterns/top_path.zig");
 const sparse = patterns.sparse;
 const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 const submodule = @import("../submodule/submodule.zig");
@@ -286,16 +287,16 @@ const Mover = struct {
         const trimmed = try arena.alloc([]const u8, m.options.sources.len);
         for (m.options.sources, trimmed) |source, *t| {
             t.* = std.mem.trimEnd(u8, source, "/");
-            try m.items.append(arena, .{ .source = try pathspec_mod.normalize(arena, t.*), .destination = "" });
+            try m.items.append(arena, .{ .source = try top_path.normalize(arena, t.*), .destination = "" });
         }
         m.trimmed = trimmed;
         const one_dir = m.options.sources.len == 1 and try isDirectory(m.io, m.wt.get(), m.items.items[0].source) and
-            !try isDirectory(m.io, m.wt.get(), try pathspec_mod.normalize(arena, m.options.destination));
-        const destination = try pathspec_mod.normalize(arena, if (one_dir) std.mem.trimEnd(u8, m.options.destination, "/") else m.options.destination);
+            !try isDirectory(m.io, m.wt.get(), try top_path.normalize(arena, m.options.destination));
+        const destination = try top_path.normalize(arena, if (one_dir) std.mem.trimEnd(u8, m.options.destination, "/") else m.options.destination);
         const dst_w_slash = try addSlash(arena, destination);
 
         if (destination.len == 0) {
-            for (m.items.items, trimmed) |*item, t| item.destination = try pathspec_mod.normalize(arena, std.Io.Dir.path.basenamePosix(t));
+            for (m.items.items, trimmed) |*item, t| item.destination = try top_path.normalize(arena, std.Io.Dir.path.basenamePosix(t));
         } else if (if (try lstat(m.io, m.wt.get(), std.mem.trimEnd(u8, destination, "/"))) |found| found.kind == .directory else false) {
             try m.into(dst_w_slash);
         } else if (!m.cone.includes(dst_w_slash, false) and emptyDirHasSparseContents(m.index, dst_w_slash)) {

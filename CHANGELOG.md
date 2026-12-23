@@ -69,6 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Odb.verify` checks the commit-graph, the multi-pack index, the bitmaps and the reverse indexes, the alternates' too, and names each one at fault in `Report.findings` (`odb.Odb.Finding`), as `git fsck` does.
 - `odb.commit_graph.Graph.checkCommit` compares a row with its commit; `openSingle`, `readChain`, `openLayer`, `checkLayer` and `verifyLayer` read and check one file of a commit-graph.
 - `odb.rev_index.check` checks a reverse index against its pack's order.
+- `repo.pathspec`: `parse` and `Pathspec`, for `worktree.engine.AddOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk` and the other options that take a parsed pathspec.
 
 ### Changed
 
