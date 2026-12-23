@@ -2877,7 +2877,7 @@ test "update-refs moves the other branches with the commits they point at, and n
                 defer repo.deinit(io);
                 const sheet = try rebase.plan(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .update_refs = true, .grants = .none });
                 defer gpa.free(sheet);
-                try std.testing.expect(std.mem.find(u8, sheet, "update-ref refs/heads/zpart\nupdate-ref refs/heads/part\n") != null);
+                try std.testing.expect(std.mem.find(u8, sheet, "update-ref refs/heads/zpart\n\nupdate-ref refs/heads/part\n\n") != null);
                 try std.testing.expect(std.mem.find(u8, sheet, "# Ref refs/heads/held checked out at '") != null);
                 var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .update_refs = true, .grants = .none });
                 defer outcome.deinit();
@@ -4479,7 +4479,7 @@ const recorded_hooks = [_][]const u8{
 
 /// Put the recorder in place for every hook a history command may run, in
 /// both copies, and start both logs empty.
-fn installRecorders(pair: *Pair, io: Io) !void {
+pub fn installRecorders(pair: *Pair, io: Io) !void {
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
         for (recorded_hooks) |name| {
             const path = try pair.gpa.print(".git/hooks/{s}", .{name});
@@ -4493,7 +4493,7 @@ fn installRecorders(pair: *Pair, io: Io) !void {
 }
 
 /// The two hook logs are the same; both are emptied for what comes next.
-fn expectSameHooks(pair: *Pair, io: Io) !void {
+pub fn expectSameHooks(pair: *Pair, io: Io) !void {
     const a = try readOrMissing(pair.gpa, io, &pair.git, ".git/hook.log");
     defer pair.gpa.free(a);
     const b = try readOrMissing(pair.gpa, io, &pair.ours, ".git/hook.log");
@@ -4506,7 +4506,7 @@ fn expectSameHooks(pair: *Pair, io: Io) !void {
 }
 
 /// git's side of a command, with the hooks on: the harness turns them off.
-fn gitWithHooks(pair: *Pair, io: Io, args: []const []const u8) !void {
+pub fn gitWithHooks(pair: *Pair, io: Io, args: []const []const u8) !void {
     const full = try std.mem.concat(pair.gpa, []const u8, &.{ &.{ "-c", "core.hooksPath=.git/hooks" }, args });
     defer pair.gpa.free(full);
     try gitMayFail(io, &pair.git, full);

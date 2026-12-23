@@ -128,6 +128,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A changed-path filter or stored bitmap that does not read is computed again by the writers.
 - A rebase asked over a file under a required filter that may not run is `error.UnsupportedAttribute`, as git stops where such a filter fails.
 - `archive` writes no file into the repository it reads.
+- The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 

@@ -101,6 +101,9 @@ pub const Item = struct {
     /// that names none: a subject, a label, a ref, a command line. For a
     /// comment, the whole line. Borrowed from the list.
     arg: []const u8 = "",
+    /// Written with an empty line after it, as git writes each line
+    /// `--update-refs` adds. `parse` reads that line as a comment of its own.
+    blank_after: bool = false,
 };
 
 /// A parsed sheet. Every slice in it is the list's.
@@ -337,10 +340,14 @@ pub const FullNames = struct {
 
 /// Write `items` as git's `todo_list_to_strbuf` writes them.
 pub fn format(w: *std.Io.Writer, items: []const Item, options: FormatOptions, names: anytype) std.Io.Writer.Error!void {
-    for (items) |item| try formatItem(w, item, options, names);
+    for (items) |item| {
+        try formatItem(w, item, options, names);
+        if (item.blank_after) try w.writeByte('\n');
+    }
 }
 
-/// Write one instruction and its newline.
+/// Write one instruction and its newline, without the line `blank_after`
+/// asks for.
 pub fn formatItem(w: *std.Io.Writer, item: Item, options: FormatOptions, names: anytype) std.Io.Writer.Error!void {
     // What `parse` reads back: one instruction to a line, and a commit for
     // every instruction that applies one.

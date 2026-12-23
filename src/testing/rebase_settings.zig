@@ -13,6 +13,8 @@ const Io = std.Io;
 const testgit = @import("git.zig");
 const history = @import("history.zig");
 const rebase = @import("../rebase/rebase.zig");
+const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -142,6 +144,55 @@ fn expectSameSettings(pair: *Pair, io: Io) !void {
         defer pair.gpa.free(right);
         try std.testing.expectEqualStrings(left, right);
     }
+}
+
+test "a rebase that updates refs keeps git's sheet, an empty line after each update-ref, at a stop and to its end, and tells the hooks what git tells them" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, settingsScript);
+            defer pair.deinit();
+            // A second branch on a commit that has one, and one at the tip.
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                try r.exec(io, &.{ "branch", "zpart", "part" });
+                try r.exec(io, &.{ "branch", "tip" });
+            }
+            try history.installRecorders(&pair, io);
+            for ([_]bool{ true, false }) |stops| {
+                errdefer std.debug.print("stops: {}\n", .{stops});
+                try history.gitWithHooks(&pair, io, if (stops) &.{ "rebase", "--update-refs", "--exec", "false", "main" } else &.{ "rebase", "--update-refs", "main" });
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                const programs: program.Programs = .{ .environ = &pair.env };
+                var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+                defer runner.deinit();
+                const grants: Grants = .{ .programs = programs, .hooks = &runner, .filters = .none };
+                {
+                    var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{
+                        .who = who,
+                        .upstream_name = "main",
+                        .onto_name = "main",
+                        .update_refs = true,
+                        .exec = if (stops) &.{"false"} else &.{},
+                        .exec_output = .ignore,
+                        .grants = grants,
+                    });
+                    defer outcome.deinit();
+                    try expect.equal(if (stops) rebase.Outcome.Result.stopped else .done, outcome.result);
+                }
+                try history.expectSameHooks(&pair, io);
+                try expectSameSettings(&pair, io);
+                if (!stops) break;
+                try pair.git.dir.access(io, ".git/rebase-merge/git-rebase-todo", .{});
+                try history.gitWithHooks(&pair, io, &.{ "rebase", "--abort" });
+                _ = try rebase.abort(gpa, io, &repo, .{ .who = who, .grants = grants });
+                try history.expectSameHooks(&pair, io);
+                try expectSameSettings(&pair, io);
+            }
+        }
+    }.inFormat);
 }
 
 test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decide what is not given, autoSquash only for an interactive rebase" {

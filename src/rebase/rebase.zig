@@ -2729,6 +2729,8 @@ const UpdateRefLines = struct {
 /// `update-ref` for every other local branch that points at it -- in the
 /// order git's decorations list them, the last name first -- or a comment
 /// in its place when a worktree has that branch checked out or rebases it.
+/// git follows each with an empty line, which its loop then counts as an
+/// instruction that does nothing.
 fn addUpdateRefCommands(r: *Run, items: []todo.Item, options: UpdateRefLines) Error![]todo.Item {
     var listing = try r.repo.refStore().list(r.gpa, r.io, "refs/heads/");
     defer listing.deinit();
@@ -2765,11 +2767,11 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, options: UpdateRefLines) Er
             }
             if (busy.get(entry.name)) |where| {
                 const line = try r.arena.print("{s} Ref {s} checked out at '{s}'", .{ r.comment, entry.name, where });
-                try out.append(r.arena, .{ .command = .comment, .arg = line });
+                try out.append(r.arena, .{ .command = .comment, .arg = line, .blank_after = true });
                 continue;
             }
             const name = try r.arena.dupe(u8, entry.name);
-            try out.append(r.arena, .{ .command = .update_ref, .arg = name });
+            try out.append(r.arena, .{ .command = .update_ref, .arg = name, .blank_after = true });
             for (records.items) |rec| {
                 if (std.mem.eql(u8, rec.ref, name)) break;
             } else try records.append(r.arena, try freshUpdateRef(r, name));
