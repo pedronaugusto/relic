@@ -1123,10 +1123,9 @@ pub const Server = struct {
         // Deletions first, so a ref deleted and one created in its place
         // as a directory do not meet.
         for ([_]bool{ true, false }) |deletions| {
-            var tx = s.remote.repo.beginRefs();
+            var tx = s.remote.repo.beginRefs(if (s.runner) |*r| r else null);
             defer tx.deinit(s.io);
             tx.allow_failure = true;
-            if (s.runner) |*r| tx.hooks = r;
             var any = false;
             for (commands) |*cmd| {
                 if (!cmd.processed() or cmd.proc_receive or cmd.new.isZero() != deletions) continue;
@@ -1155,9 +1154,8 @@ pub const Server = struct {
     /// git's `execute_commands_atomic`: every ref in one transaction, and
     /// the first refusal refuses them all.
     fn executeAtomic(s: *Server, arena: Allocator, commands: []Command, head_ref: ?[]const u8) Self.Error!void {
-        var tx = s.remote.repo.beginRefs();
+        var tx = s.remote.repo.beginRefs(if (s.runner) |*r| r else null);
         defer tx.deinit(s.io);
-        if (s.runner) |*r| tx.hooks = r;
         var reported: []const u8 = "atomic push failure";
         const failed = for (commands) |*cmd| {
             if (!cmd.processed() or cmd.proc_receive) continue;

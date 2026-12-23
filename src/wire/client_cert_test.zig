@@ -179,7 +179,7 @@ fn expectSameFetch(gpa: Allocator, io: Io, by_git: *testgit.Repo, by_relic: *tes
 fn relicFetch(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map) !void {
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
     outcome.deinit();
 }
 

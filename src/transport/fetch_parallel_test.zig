@@ -65,7 +65,7 @@ test "several remotes are fetched as git fetches them: fetch.all and skipFetchAl
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const names = try fetch_mod.remotesToFetch(arena.allocator(), repo.configuration(), case.selection);
-            var many = try fetch_mod.fetchMany(gpa, io, &repo, names, .{ .fetch = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } } });
+            var many = try fetch_mod.fetchMany(gpa, io, &repo, names, .{ .fetch = .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } } });
             defer many.deinit();
             try testing.expect(!many.anyFailed());
         }
@@ -113,7 +113,7 @@ test "a depth fetch after several at once goes on from the shallow boundary they
 
     var repo = try repo_mod.Repository.open(gpa, io, here.dir, .{});
     defer repo.deinit(io);
-    var options: fetch_mod.Options = .{ .who = test_who, .depth = 1, .refspecs = &.{"main"}, .tags = .none, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } };
+    var options: fetch_mod.Options = .{ .hooks = null, .who = test_who, .depth = 1, .refspecs = &.{"main"}, .tags = .none, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } };
     var many = try fetch_mod.fetchMany(gpa, io, &repo, &.{ "a", "b" }, .{ .fetch = options, .jobs = 2 });
     defer many.deinit();
     try testing.expect(many.results[0] == .fetched);

@@ -1341,7 +1341,7 @@ fn tidyAfterPackWent(tidying: Tidying) !void {
         },
         .prune_packed_dry => try expect.equal(@as(u32, 0), try db.prunePacked(io, true)),
         .loose_objects => {
-            const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.loose_objects}, .programs = null, .hooks = null });
+            const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.loose_objects}, .hooks = null, .programs = null });
             try std.testing.expect(report.succeeded());
         },
     }
@@ -1584,7 +1584,7 @@ test "a partial clone is repacked, pruned and collected without what its promiso
                 .repack_all => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }),
                 .repack_filtered => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none, .programs = null }),
                 .prune => _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null }),
-                .gc => _ = try collect.collect(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .programs = .{ .environ = &repo.isolated.? }, .hooks = null }),
+                .gc => _ = try collect.collect(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .hooks = null, .programs = .{ .environ = &repo.isolated.? } }),
             }
             try expect.equal(@as(u32, 0), asked.count);
             // Reads of the database ask again.

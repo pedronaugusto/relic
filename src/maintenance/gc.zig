@@ -10,6 +10,7 @@ const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
 const odb_mod = @import("../odb/odb.zig");
 const walk_commit = @import("../walk/commit.zig");
+const hooks_mod = @import("../hooks.zig");
 const refs_mod = @import("../refs/refs.zig");
 const fs = @import("../fs/fs.zig");
 const ref_names = @import("../names.zig").ref;
@@ -37,6 +38,9 @@ pub const PackRefsOptions = struct {
     prune: bool = true,
     /// `--auto`: only when git's heuristics say the refs need it.
     auto: bool = false,
+    /// Told by `reference-transaction` of the refs packed and of the loose
+    /// files that go, as `refs.Store.pack` tells it; `null` for no hook.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// git's `pack-refs` over the repository's refs, in either format:
@@ -49,6 +53,7 @@ pub fn packRefs(io: Io, repo: *Repository, options: PackRefsOptions) Self.Error!
         .prune = options.prune,
         .auto = options.auto,
         .objects = repo.refObjects(),
+        .hooks = options.hooks,
     });
 }
 

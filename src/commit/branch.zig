@@ -28,6 +28,7 @@ const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
 const head_mod = @import("../repo/head.zig");
 const fs = @import("../fs/fs.zig");
+const hooks = @import("../hooks.zig");
 const refs_mod = @import("../refs/refs.zig");
 const config_mod = @import("../config/config.zig");
 const ref_names = @import("../names.zig").ref;
@@ -118,6 +119,8 @@ pub const Options = struct {
     /// `--dry-run`: everything checked as it would be, and nothing
     /// written.
     dry_run: bool = false,
+    /// Told of the branch by `reference-transaction`, or `null` for no hook.
+    hooks: ?*hooks.Runner,
 };
 
 /// The upstream a branch was set to track.
@@ -182,7 +185,7 @@ pub fn create(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
     });
     if (options.dry_run) return .{ .arena = arena_state.state, .gpa = gpa, .oid = at.oid, .upstream = null };
 
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
     try tx.update(ref, .{ .direct = at.oid }, if (exists) .any else .must_not_exist);
     const message = try a.print("branch: {s} {s}", .{ if (exists) "Reset to" else "Created from", start });
@@ -456,6 +459,9 @@ pub const MergedInputs = struct {
 pub const MergedOptions = struct {
     /// `--dry-run`: find what would go and touch nothing.
     dry_run: bool = false,
+    /// Told by `reference-transaction` of the one transaction the branches
+    /// go in, or `null` for no hook.
+    hooks: ?*hooks.Runner,
 };
 
 /// A branch `deleteMerged` took.
@@ -572,7 +578,7 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     }
     const doomed = try a.alloc([]const u8, deletable.count());
     for (deletable.keys(), doomed) |name, *ref| ref.* = try a.print("refs/heads/{s}", .{name});
-    try repo.refStore().deleteRefs(gpa, io, doomed, null);
+    try repo.refStore().deleteRefs(gpa, io, doomed, .{ .hooks = options.hooks });
     _ = try repo.writeConfig(io, .local, edits.items, .{});
     return outcome;
 }
@@ -628,6 +634,9 @@ pub const DeleteOptions = struct {
     /// `-D`, `--force`: a branch goes whether its work has landed or not,
     /// and whatever it points at.
     force: bool = false,
+    /// Told by `reference-transaction` of the one transaction the branches
+    /// go in, or `null` for no hook.
+    hooks: ?*hooks.Runner,
 };
 
 /// A branch `delete` left, and why: git's error for it.
@@ -751,7 +760,7 @@ pub fn delete(gpa: Allocator, io: Io, repo: *Repository, inputs: DeleteInputs, o
     outcome.warnings = try warnings.toOwnedSlice(a);
     if (doomed.items.len == 0) return outcome;
 
-    try store.deleteRefs(gpa, io, doomed_refs.items, null);
+    try store.deleteRefs(gpa, io, doomed_refs.items, .{ .hooks = options.hooks });
     var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
     for (doomed.items) |gone| try edits.append(a, .{ .remove_section = .{ .section = "branch", .subsection = gone.name } });
     _ = try repo.writeConfig(io, .local, edits.items, .{});
@@ -816,6 +825,11 @@ pub const RenameOptions = struct {
     /// `-M`, `-C`: a branch at the new name is replaced, unless a
     /// worktree has it checked out.
     force: bool = false,
+    /// Told by `reference-transaction` what git tells it: of a rename what
+    /// `refs.Store.renameRef` tells it, then of each `HEAD` made to name the
+    /// new branch, and of a copy nothing. `null` for no hook. A hook that
+    /// refuses a `HEAD` leaves it, which is `HeadNotUpdated`.
+    hooks: ?*hooks.Runner,
 };
 
 /// What `rename` or `copy` did beside moving the branch.
@@ -935,10 +949,10 @@ fn copyOrRename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs,
     const log: refs_mod.LogMessage = .{ .who = options.who, .message = message, .policy = repo.reflogPolicy() };
     const unborn = if (holder) |tree| tree.unborn else false;
     switch (how) {
-        .rename => if (!unborn) try store.renameRef(gpa, io, .{ .old = old_ref, .new = new_ref }, log),
-        .copy => try store.copyRef(gpa, io, .{ .old = old_ref, .new = new_ref }, log),
+        .rename => if (!unborn) try store.renameRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks }),
+        .copy => try store.copyRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks }),
     }
-    if (how == .rename and holder != null) try pointHeads(gpa, io, repo, trees, .{ .old = old_ref, .new = new_ref }, log);
+    if (how == .rename and holder != null) try pointHeads(gpa, io, repo, trees, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks });
 
     const old_section = try a.print("branch.{s}", .{old_ref["refs/heads/".len..]});
     const new_section = try a.print("branch.{s}", .{new_ref["refs/heads/".len..]});
@@ -950,11 +964,14 @@ fn copyOrRename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs,
     return moved;
 }
 
+/// What `pointHeads` writes in each `HEAD`'s log, and tells.
+const HeadChange = struct { log: refs_mod.LogMessage, hooks: ?*hooks.Runner };
+
 /// git's `replace_each_worktree_head_symref`: every worktree's `HEAD` that
-/// names `refs.old` made to name `refs.new`, with `log`'s line, through
+/// names `refs.old` made to name `refs.new`, with the log's line, through
 /// that worktree's own store. One that cannot be written leaves the rest
 /// to be, and is `HeadNotUpdated` at the end.
-fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree, refs: RenameInputs, log: refs_mod.LogMessage) Self.Error!void {
+fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree, refs: RenameInputs, changing: HeadChange) Self.Error!void {
     var failed = false;
     for (trees) |tree| {
         if (!std.mem.eql(u8, tree.head_ref orelse continue, refs.old)) continue;
@@ -962,7 +979,7 @@ fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree
         defer if (admin) |*dir| dir.deinit(io);
         var store = try repo.refStore().sibling(if (admin) |*dir| dir.borrow().* else repo.commonDirectory());
         defer store.deinit();
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, changing.hooks);
         defer tx.deinit(io);
         tx.change("HEAD", .{ .symbolic = refs.new }, .any, .{ .no_deref = true }) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
@@ -971,7 +988,7 @@ fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree
                 continue;
             },
         };
-        tx.commit(io, log) catch |err| switch (err) {
+        tx.commit(io, changing.log) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => failed = true,
         };

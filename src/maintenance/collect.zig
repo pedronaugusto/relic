@@ -81,7 +81,8 @@ pub const Options = struct {
     detach: ?bool = null,
     /// `--skip-foreground-tasks`: no `pack-refs` and no `reflog expire`.
     skip_foreground_tasks: bool = false,
-    /// The `pre-auto-gc` hook's runner; `null` runs none.
+    /// Runs `pre-auto-gc`, and `reference-transaction` for the refs packed;
+    /// `null` runs none.
     hooks: ?*hooks_mod.Runner,
     /// What runs `gc.recentObjectsHook`.
     programs: ?program.Programs,
@@ -239,7 +240,7 @@ pub fn collect(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     defer fs.removeLeftover(io, repo.commonDirectory(), "gc.pid");
 
     var report: Report = .{ .outcome = .ran };
-    if (!options.skip_foreground_tasks) try foreground(gpa, io, repo, options.clock, options.auto);
+    if (!options.skip_foreground_tasks) try foreground(gpa, io, repo, .{ .clock = options.clock, .auto = options.auto, .hooks = options.hooks });
     background(gpa, io, repo, options, &s, plan, &report) catch |err| {
         // A canceled gc did not fail: no `gc.log`, which would hold the
         // next `gc --auto` back as a failure.
@@ -278,13 +279,16 @@ pub fn worktreeExpiry(repo: *Repository, clock: date.Context) Self.Error!date.Ex
     return (try Settings.read(repo, clock)).worktree_expire;
 }
 
+/// `Options`' own, for the foreground tasks alone.
+pub const ForegroundOptions = struct { clock: date.Context, auto: bool, hooks: ?*hooks_mod.Runner };
+
 /// The foreground tasks `gc` runs before it would detach, as `maintenance`
 /// runs them for its gc task: `pack-refs` and `reflog expire`, as the
 /// settings say.
-pub fn foreground(gpa: Allocator, io: Io, repo: *Repository, clock: date.Context, auto: bool) Self.Error!void {
-    const s = try Settings.read(repo, clock);
-    if (s.pack_refs) try gc.packRefs(io, repo, .{ .include = &.{"*"}, .prune = true, .auto = auto });
-    if (s.prune_reflogs) try gc.expireReflogs(gpa, io, repo, .{ .clock = clock });
+pub fn foreground(gpa: Allocator, io: Io, repo: *Repository, options: ForegroundOptions) Self.Error!void {
+    const s = try Settings.read(repo, options.clock);
+    if (s.pack_refs) try gc.packRefs(io, repo, .{ .include = &.{"*"}, .prune = true, .auto = options.auto, .hooks = options.hooks });
+    if (s.prune_reflogs) try gc.expireReflogs(gpa, io, repo, .{ .clock = options.clock });
 }
 
 /// The repack `gc` planned, with the filter one of every pack takes:

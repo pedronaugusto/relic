@@ -186,7 +186,7 @@ test "git://: a clone, a fetch and ls-remote under protocol v0 and v2 are what g
         {
             var dir = try s.out.dir.openDir(io, ours_name, .{ .iterate = true });
             defer dir.close(io);
-            var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &config, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
+            var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .hooks = null, .who = who, .config = &config, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
             repo.deinit(io);
         }
         try expectSameClone(s, io, theirs, ours);
@@ -202,7 +202,7 @@ test "git://: a clone, a fetch and ls-remote under protocol v0 and v2 are what g
             defer dir.close(io);
             var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
             defer repo.deinit(io);
-            var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+            var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
             fetched.deinit();
         }
         try expectSameClone(s, io, theirs, ours);
@@ -223,14 +223,14 @@ test "git://: a push goes where the daemon takes receive-pack, and where it does
         try s.out.dir.createDirPath(io, "ours");
         var dir = try s.out.dir.openDir(io, "ours", .{ .iterate = true });
         defer dir.close(io);
-        var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
+        var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
         defer repo.deinit(io);
         const ours = try std.Io.Dir.path.join(s.arena(), &.{ s.out_path, "ours" });
         try dir.writeFile(io, .{ .sub_path = "pushed.txt", .data = "pushed\n" });
         _ = try s.git(io, &.{ "-C", ours, "add", "pushed.txt" });
         _ = try s.git(io, &.{ "-C", ours, "commit", "-q", "-m", "pushed" });
         const before = try s.logLength();
-        var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .refspecs = &.{"main"} });
+        var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .refspecs = &.{"main"} });
         pushed.deinit();
         try testing.expectEqualStrings(try s.git(io, &.{ "-C", ours, "rev-parse", "main" }), try s.git(io, &.{ "-C", served, "rev-parse", "main" }));
         // git keeps protocol v0 for a push.

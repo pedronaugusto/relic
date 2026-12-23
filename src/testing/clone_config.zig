@@ -43,10 +43,10 @@ test "a clone given no settings of its own reaches the remote with the person's,
     var d = try root.dir.openDir(io, "by-relic", .{ .iterate = true });
     defer d.close(io);
     var repo = try clone_mod.clone(gpa, io, url, d, .{
+        .hooks = null,
         .who = test_who,
         .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
         .user_config = .{ .global = .{ .dir = .of(root.dir), .sub_path = "gitconfig" } },
-        .hooks = null,
     });
     defer repo.deinit(io);
     const theirs = try source.line(io, &.{ "rev-parse", "HEAD" });
@@ -100,10 +100,10 @@ test "a clone goes where url.<base>.insteadOf sends it and records the URL as gi
     var d = try root.dir.openDir(io, "by-relic", .{ .iterate = true });
     defer d.close(io);
     var repo = try clone_mod.clone(gpa, io, "here:repo.git", d, .{
+        .hooks = null,
         .who = test_who,
         .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
         .user_config = .{ .global = .{ .dir = .of(root.dir), .sub_path = ".gitconfig" } },
-        .hooks = null,
     });
     defer repo.deinit(io);
     var git_dir = try root.dir.openDir(io, "by-git", .{});

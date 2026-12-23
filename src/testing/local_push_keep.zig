@@ -121,7 +121,7 @@ test "local push retains its pack through collection failure and cancellation" {
                         try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
                     } else {
                         try testing.expect(received == null);
-                        var retry = reopened.beginRefs();
+                        var retry = reopened.beginRefs(null);
                         defer retry.deinit(io);
                         try retry.create("refs/heads/retry", .{ .direct = oid });
                         try retry.commit(io, null);

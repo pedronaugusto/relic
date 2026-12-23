@@ -22,7 +22,7 @@ test "one transaction logs each ref in its own words when its edits say so, as g
         defer repo.deinit(io);
         const oid = try hash.Oid.parse(repo.objectFormat(), head_text);
         {
-            var tx = repo.beginRefs();
+            var tx = repo.beginRefs(null);
             defer tx.deinit(io);
             try tx.change("refs/remotes/origin/a", .{ .direct = oid }, .must_not_exist, .{ .message = "fetch: storing head" });
             try tx.change("refs/remotes/origin/b", .{ .direct = oid }, .must_not_exist, .{ .message = "  fetch:\tsecond  one " });
@@ -82,7 +82,7 @@ test "a deleted ref's log goes with it when the transaction logs nothing, in fil
         var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
         defer repo.deinit(io);
         {
-            var tx = repo.beginRefs();
+            var tx = repo.beginRefs(null);
             defer tx.deinit(io);
             try tx.delete("refs/heads/topic", .any);
             try tx.commit(io, null);
@@ -108,7 +108,7 @@ test "HEAD's log gains a detach where it exists already and core.logAllRefUpdate
         var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
         defer repo.deinit(io);
         const tip = try hash.Oid.parse(repo.objectFormat(), tip_text);
-        try head.detach(io, &repo, tip, tip, .{ .who = fixture_who, .message = "checkout: moving from main to HEAD" });
+        try head.detach(io, &repo, tip, tip, .{ .who = fixture_who, .message = "checkout: moving from main to HEAD", .hooks = null });
         const said = try r.run(io, &.{ "reflog", "show", "--format=%gs", "HEAD" });
         defer gpa.free(said);
         try std.testing.expectEqualStrings("checkout: moving from main to HEAD\ncommit (initial): one\n", said);

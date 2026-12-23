@@ -430,7 +430,8 @@ pub fn add(
     var own = try refs.sibling(admin.borrow().*);
     defer own.deinit();
     {
-        var tx = own.begin(gpa);
+        // Adding a worktree takes no hooks, and tells none.
+        var tx = own.begin(gpa, null);
         defer tx.deinit(io);
         if (options.detach_at) |oid| {
             try tx.change("HEAD", .{ .direct = oid }, .any, .{ .no_deref = true });

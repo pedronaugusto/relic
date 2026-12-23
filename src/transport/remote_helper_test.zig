@@ -169,7 +169,7 @@ test "clone, fetch and push through a helper's import and export as git does, it
     try scratch.dir.createDirPath(io, "mine");
     const mine_dir = try scratch.dir.openDir(io, "mine", .{ .iterate = true });
     defer mine_dir.close(io);
-    var repo = try clone_mod.clone(gpa, io, mine_url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .hooks = null });
+    var repo = try clone_mod.clone(gpa, io, mine_url, mine_dir, .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network } });
     defer repo.deinit(io);
     try expectSameRefs(gpa, io, &scratch, "theirs", "mine");
     const marks_a = try scratch.readFile(io, "theirs/.git/testgit/origin/git.marks");
@@ -189,7 +189,7 @@ test "clone, fetch and push through a helper's import and export as git does, it
         try r.exec(io, &.{ "commit", "-q", "-m", "three" });
     }
     try scratch.exec(io, &.{ "-C", "theirs", "fetch", "-q", "origin" });
-    var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network } });
+    var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network } });
     fetched.deinit();
     try expectSameRefs(gpa, io, &scratch, "theirs", "mine");
 
@@ -199,7 +199,7 @@ test "clone, fetch and push through a helper's import and export as git does, it
         try commitIn(gpa, io, &scratch, side, testgit.fixture_date + 200, "pushed.txt");
     }
     try scratch.exec(io, &.{ "-C", "theirs", "push", "-q", "origin", "main" });
-    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/main"} });
+    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/main"} });
     defer pushed.deinit();
     try std.testing.expect(!pushed.anyRejected());
     const remote_a = try theirs_remote.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
@@ -216,7 +216,7 @@ test "clone, fetch and push through a helper's import and export as git does, it
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
     const canceled = faults.io();
-    if (push_mod.push(gpa, canceled, &repo, "origin", .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/main"} })) |stood| {
+    if (push_mod.push(gpa, canceled, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/main"} })) |stood| {
         var again = stood;
         again.deinit();
         try expect.failure(error.Canceled, canceled.sleep(.fromMilliseconds(1), .awake));
@@ -261,7 +261,7 @@ test "clone and push through a helper's fetch and push, and a connect helper's c
         try scratch.dir.createDirPath(io, mine);
         const mine_dir = try scratch.dir.openDir(io, mine, .{ .iterate = true });
         defer mine_dir.close(io);
-        var repo = try clone_mod.clone(gpa, io, url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .config = &config, .hooks = null });
+        var repo = try clone_mod.clone(gpa, io, url, mine_dir, .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .config = &config });
         defer repo.deinit(io);
         try expectSameRefs(gpa, io, &scratch, theirs, mine);
     }
@@ -273,7 +273,7 @@ test "clone and push through a helper's fetch and push, and a connect helper's c
     defer mine_dir.close(io);
     var repo = try Repository.open(gpa, io, mine_dir, .{});
     defer repo.deinit(io);
-    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/pushed"} });
+    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .refspecs = &.{"refs/heads/main:refs/heads/pushed"} });
     defer pushed.deinit();
     try std.testing.expect(!pushed.anyRejected());
     const there = try remote.line(io, &.{ "rev-parse", "refs/heads/pushed" });
@@ -485,7 +485,7 @@ test "a helper's push answers are read as git reads them: the states its reasons
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
         const ours: ?[]const u8 = blk: {
-            var outcome = push_mod.push(gpa, io, &repo, "testscript::x", .{ .who = who, .means = .{ .programs = s.helpers.programs(), .network = &testnet.network }, .refspecs = refspecs, .warnings = &warnings }) catch break :blk null;
+            var outcome = push_mod.push(gpa, io, &repo, "testscript::x", .{ .hooks = null, .who = who, .means = .{ .programs = s.helpers.programs(), .network = &testnet.network }, .refspecs = refspecs, .warnings = &warnings }) catch break :blk null;
             defer outcome.deinit();
             var out: std.ArrayList(u8) = .empty;
             // git prints nothing for a ref the helper had no match for.
@@ -548,8 +548,8 @@ test "a helper's refs are found by name, however many are fetched and pushed" {
         try wants.append(arena, .{ .name = ref.name, .oid = ref.oid });
         if (ref.symref_target == null) try commands.append(arena, .{ .src = null, .dst = ref.name, .old = oid, .new = oid });
     }
-    try h.fetch(wants.items, .{ .repo = &repo });
-    var report = try h.push(gpa, commands.items, .{ .repo = &repo });
+    try h.fetch(wants.items, .{ .repo = &repo, .hooks = null });
+    var report = try h.push(gpa, commands.items, .{ .repo = &repo, .hooks = null });
     defer report.deinit();
     try expect.equal(@as(usize, count), report.refs.len);
     for (report.refs) |ref| try std.testing.expect(ref.ok());

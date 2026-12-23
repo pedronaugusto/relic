@@ -277,19 +277,14 @@ const Ctx = struct {
     }
 
     fn updateRef(c: *Ctx, name: []const u8, oid: Oid) Error!void {
-        var tx = c.repo.beginRefs();
+        var tx = c.repo.beginRefs(c.options.grants.hooks);
         defer tx.deinit(c.io);
-        tx.hooks = c.options.grants.hooks;
         try tx.update(name, .{ .direct = oid }, .any);
         try tx.commit(c.io, null);
     }
 
-    /// The root refs, written and removed with the caller's hooks told,
-    /// as each of git's ref updates tells `reference-transaction`.
     fn roots(c: *Ctx) refs_mod.RootRefs {
-        var r = c.repo.refStore().root();
-        r.hooks = c.options.grants.hooks;
-        return r;
+        return c.repo.refStore().root();
     }
 };
 
@@ -407,15 +402,11 @@ fn cleanState(c: *Ctx) Error!void {
     const store = c.repo.refStore();
     var listing = try store.list(c.gpa, c.io, "refs/bisect/");
     defer listing.deinit();
-    if (listing.entries.len != 0) {
-        var tx = c.repo.beginRefs();
-        defer tx.deinit(c.io);
-        tx.hooks = c.options.grants.hooks;
-        for (listing.entries) |e| try tx.change(e.name, null, .any, .{ .no_deref = true });
-        try tx.commit(c.io, null);
-    }
-    try c.roots().delete(c.gpa, c.io, .bisect_head);
-    try c.roots().delete(c.gpa, c.io, .bisect_expected_rev);
+    // One transaction, as git's `refs_delete_refs` makes it.
+    var removed: std.ArrayList([]const u8) = .empty;
+    for (listing.entries) |e| try removed.append(c.a, e.name);
+    for ([_]ref_names.Root{ .bisect_head, .bisect_expected_rev }) |root| try removed.append(c.a, root.name());
+    try store.deleteRefs(c.gpa, c.io, removed.items, .{ .hooks = c.options.grants.hooks });
     for ([_][]const u8{ "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_RESET_WHEN_FOUND", "BISECT_START" }) |name| {
         try c.removeState(name);
     }
@@ -959,10 +950,10 @@ fn badMergeBase(c: *Ctx, t: Terms, revs: *const Revs) Error {
 /// `bisect_checkout`: `BISECT_EXPECTED_REV`, then the commit checked out
 /// (or `BISECT_HEAD` moved), and its line printed.
 fn checkout(c: *Ctx, rev: Oid, no_checkout: bool) Error!void {
-    try c.roots().write(c.gpa, c.io, .bisect_expected_rev, rev);
+    try c.roots().write(c.gpa, c.io, .bisect_expected_rev, .{ .oid = rev, .hooks = c.options.grants.hooks });
     const hex = try c.hex(rev);
     if (no_checkout) {
-        try c.roots().write(c.gpa, c.io, .bisect_head, rev);
+        try c.roots().write(c.gpa, c.io, .bisect_head, .{ .oid = rev, .hooks = c.options.grants.hooks });
     } else {
         try switchTo(c, rev, null, hex);
     }
@@ -993,14 +984,24 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
     outcome.deinit();
     try locked_index.commit(c.io);
     const msg = try c.a.print("checkout: moving from {s} to {s}", .{ old_desc, given });
-    const line: head_mod.Log = .{ .who = c.options.who, .message = msg };
+    const line: head_mod.Log = .{ .who = c.options.who, .message = msg, .hooks = c.options.grants.hooks };
     if (branch) |b| {
         try head_mod.attach(c.io, c.repo, b, h.oid, line);
     } else if (h.branch != null or h.oid == null or !h.oid.?.eql(target)) {
         // A detached `HEAD` that stays where it is changes no ref, and git
         // logs no move.
         try head_mod.detach(c.io, c.repo, h.oid, target, line);
+    } else if (c.options.grants.hooks) |runner| {
+        // Its hook is told of it all the same.
+        var tx = c.repo.beginRefs(runner);
+        defer tx.deinit(c.io);
+        try tx.change("HEAD", .{ .direct = target }, .any, .{ .no_deref = true });
+        try tx.commit(c.io, null);
     }
+    // git's `remove_branch_state`, which removes `AUTO_MERGE` with the
+    // picks' refs and again with a merge's state.
+    try head_mod.dropAutoMerge(c.io, c.repo, c.options.grants.hooks);
+    try head_mod.dropAutoMerge(c.io, c.repo, c.options.grants.hooks);
     if (c.options.grants.hooks) |runner| _ = try runner.postCheckout(c.io, h.oid orelse Oid.zero(c.repo.objectFormat()), target, .branch);
 }
 
@@ -1123,7 +1124,7 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
             error.Canceled => return error.Canceled,
             else => return error.BadHead,
         };
-        try c.roots().write(c.gpa, c.io, .bisect_head, oid);
+        try c.roots().write(c.gpa, c.io, .bisect_head, .{ .oid = oid, .hooks = c.options.grants.hooks });
     }
     names.writer.writeByte('\n') catch return error.OutOfMemory;
     try c.writeState("BISECT_NAMES", names.written());
@@ -1200,7 +1201,7 @@ fn applyState(c: *Ctx, t: *Terms, state: []const u8, revs: []const []const u8) E
         try bisectWrite(c, state, try c.hex(oid), t.*, false);
         if (verify_expected and !oid.eql(expected.?)) {
             try c.removeState("BISECT_ANCESTORS_OK");
-            try c.roots().delete(c.gpa, c.io, .bisect_expected_rev);
+            try c.roots().delete(c.gpa, c.io, .bisect_expected_rev, c.options.grants.hooks);
             verify_expected = false;
         }
     }

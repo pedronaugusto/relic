@@ -97,7 +97,7 @@ const Clones = struct {
             .fast_forward = given.fast_forward,
             .autostash = given.autostash,
             .reflog_action = given.action,
-            .fetch = .{ .means = .none, .who = who, .refspecs = given.refspecs },
+            .fetch = .{ .means = .none, .hooks = null, .who = who, .refspecs = given.refspecs },
             .merge = .{ .who = who, .grants = .none },
             .rebasing = .{ .who = who, .grants = .none },
         });

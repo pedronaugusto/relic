@@ -145,6 +145,10 @@ pub const PackOptions = struct {
     auto: bool = false,
     /// Peels what a packed tag points at, and says which objects exist.
     objects: *Peeler,
+    /// Told by `reference-transaction` what git tells it of a packing in
+    /// the files format, or `null` for no hook: one transaction for what
+    /// `packed-refs` gains, then one for each loose file that goes.
+    hooks: ?*hooks.Runner,
 };
 
 /// What a ref points at.
@@ -267,9 +271,14 @@ pub const Edit = struct {
     /// whether or not it is loose too: what decides whether the packed
     /// file has to be rewritten.
     was_packed: bool = false,
+    /// Set by the files format's `prepare` on a deletion that stands: git's
+    /// `packed-refs` step, which the hook is told of, has a line for it.
+    in_packed_step: bool = false,
     /// Whether to go through the ref to the one it names, when it is
     /// symbolic.
     deref: bool = true,
+    /// `EditOptions.untold_old`.
+    untold_old: bool = false,
     /// Set by `prepare` on a symbolic ref an update went through, and on
     /// `HEAD` when the branch it names moves: the ref is locked and its
     /// log gains the line, and its own value is left alone. The line's

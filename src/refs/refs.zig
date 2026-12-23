@@ -804,10 +804,55 @@ pub const Store = struct {
             merged.appendAssumeCapacity(.{ .name = ref.name, .oid = oid, .peeled = try options.objects.peel(io, oid) });
         }
         merged.appendSliceAssumeCapacity(listing.entries[at..]);
-        try store.writePackedLocked(io, &lock, merged.items);
+        try store.packLocked(arena, io, &lock, .{ .entries = merged.items, .gained = loose }, options.hooks);
         if (!options.prune) return;
-        for (loose) |ref| try store.pruneLoose(io, ref.name, ref.target.direct);
+        // The last first, as git's list of them runs.
+        for (0..loose.len) |i| {
+            const ref = loose[loose.len - 1 - i];
+            try store.pruneLoose(io, ref.name, ref.target.direct, options.hooks);
+        }
     }
+
+    /// What `packed-refs` is to hold, and which of its entries it gains.
+    const Packing = struct { entries: []const PackedEntry, gained: []const Named };
+
+    /// Write `packed-refs` through its lock as git's transaction over it
+    /// does, which tells the hook: a line for each ref packed, whatever
+    /// value the file had for it.
+    fn packLocked(store: *Store, arena: Allocator, io: Io, lock: *fs.LockFile, packing: Packing, runner: ?*hooks.Runner) TransactionError!void {
+        const lines = try arena.alloc(hooks.Runner.RefUpdate, if (runner == null) 0 else packing.gained.len);
+        for (lines, packing.gained[0..lines.len]) |*line, ref| line.* = .{ .old = null, .new = .{ .oid = ref.target.direct }, .name = ref.name };
+        const told: Told = .{ .runner = runner, .kind = store.objectFormat(), .lines = lines };
+        try told.ask(io, .preparing);
+        try told.ask(io, .prepared);
+        try store.writePackedLocked(io, lock, packing.entries);
+        told.settle(io, .committed);
+    }
+
+    /// A change git makes in a ref transaction and this store by hand: what
+    /// the hook is told of it.
+    const Told = struct {
+        runner: ?*hooks.Runner,
+        kind: hash.Kind,
+        lines: []const hooks.Runner.RefUpdate,
+
+        /// Ask the hook at `state`; one that refuses is told `aborted`.
+        fn ask(told: Told, io: Io, state: hooks.Runner.TransactionState) hooks.Error!void {
+            const runner = told.runner orelse return;
+            errdefer told.settle(io, .aborted);
+            _ = try runner.referenceTransaction(io, told.kind, state, told.lines);
+        }
+
+        /// Tell the hook how it ended, which its failure does not change; a
+        /// cancel that lands there is put back for the task.
+        fn settle(told: Told, io: Io, state: hooks.Runner.TransactionState) void {
+            const runner = told.runner orelse return;
+            _ = runner.referenceTransaction(io, told.kind, state, told.lines) catch |err| switch (err) {
+                error.Canceled => io.recancel(),
+                else => {},
+            };
+        }
+    };
 
     /// The loose refs `pack` packs, sorted by name: git's `should_pack_ref`.
     fn packable(store: *const Store, arena: Allocator, io: Io, options: PackOptions) TransactionError![]Named {
@@ -862,11 +907,22 @@ pub const Store = struct {
 
     /// git's pruning transaction for one packed ref: under the loose
     /// file's lock, the file goes if it still holds `oid`, and so do the
-    /// directories that leaves empty; the packed entry and the log stay.
-    fn pruneLoose(store: *const Store, io: Io, name: []const u8, oid: Oid) TransactionError!void {
+    /// directories that leaves empty; the packed entry and the log stay. A
+    /// hook that refuses leaves the file, packed as it is, and is no error,
+    /// as git goes on to the next.
+    fn pruneLoose(store: *const Store, io: Io, name: []const u8, oid: Oid, runner: ?*hooks.Runner) TransactionError!void {
         const ref = names.checked(name, .ref) catch return error.InvalidRefName;
-        try store.removeLooseHolding(io, ref, oid);
+        const told: Told = .{ .runner = runner, .kind = store.objectFormat(), .lines = &.{.{ .old = .{ .oid = oid }, .new = null, .name = name }} };
+        told.ask(io, .preparing) catch |err| switch (err) {
+            error.HookRejected => return,
+            else => |e| return e,
+        };
+        const removed = store.removeLooseHolding(io, ref, oid, told) catch |err| switch (err) {
+            error.HookRejected => return,
+            else => |e| return e,
+        };
         removeEmptyParents(io, store.dirFor(name), ref);
+        if (removed) told.settle(io, .committed);
     }
 
     /// `<name>.lock`, taken as the configuration says, with the directories
@@ -892,30 +948,33 @@ pub const Store = struct {
         }
     }
 
-    /// Remove `name`'s loose file under its lock when it holds `oid`.
-    fn removeLooseHolding(store: *const Store, io: Io, ref: names.Checked, oid: Oid) TransactionError!void {
+    /// Remove `name`'s loose file under its lock when it holds `oid`, and
+    /// say whether it did.
+    fn removeLooseHolding(store: *const Store, io: Io, ref: names.Checked, oid: Oid, told: Told) TransactionError!bool {
         const data = store.state;
         const dir = store.dirFor(ref.bytes);
         var buffer: [max_loose_ref]u8 = undefined;
         var lock = store.lockRef(data.gpa, io, ref.bytes, &buffer) catch |err| switch (err) {
             // Another writer has it: the ref is its to change, as git's
             // pruning gives up on it.
-            error.LockHeld => return,
+            error.LockHeld => return false,
             else => |e| return e,
         };
         defer lock.deinit(io);
-        const own = (try store.readLoose(data.gpa, io, ref)) orelse return;
+        const own = (try store.readLoose(data.gpa, io, ref)) orelse return false;
         switch (own) {
             .symbolic => |target| {
                 data.gpa.free(target);
-                return;
+                return false;
             },
-            .direct => |have| if (!have.eql(oid)) return,
+            .direct => |have| if (!have.eql(oid)) return false,
         }
+        try told.ask(io, .prepared);
         dir.deleteFile(io, ref.bytes) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => return true,
             else => |e| return e,
         };
+        return true;
     }
 
     /// The objects this store's refs name (`Options.objects`).
@@ -923,9 +982,11 @@ pub const Store = struct {
         return store.state.objects;
     }
 
-    /// Begin a transaction over this store.
-    pub fn begin(store: *Store, gpa: Allocator) Transaction {
-        return .{ .store = store, .gpa = gpa, .edits = .empty, .peeler = store.objects() };
+    /// Begin a transaction over this store, which tells `runner`'s
+    /// `reference-transaction` hook what git tells it, or no hook when it
+    /// is `null`.
+    pub fn begin(store: *Store, gpa: Allocator, runner: ?*hooks.Runner) Transaction {
+        return .{ .store = store, .gpa = gpa, .edits = .empty, .peeler = store.objects(), .hooks = runner };
     }
 
     /// Whether `name` has a log, in whichever format the refs are kept.
@@ -1203,12 +1264,21 @@ pub const Store = struct {
     /// that is not refuses the whole transaction before anything moves.
     /// Each ref goes itself, not a ref it names. A ref that is not there
     /// is no error.
-    pub fn deleteRefs(store: *Store, gpa: Allocator, io: Io, refs: []const []const u8, log: ?LogMessage) TransactionError!void {
-        var tx = store.begin(gpa);
+    pub fn deleteRefs(store: *Store, gpa: Allocator, io: Io, refs: []const []const u8, options: DeleteOptions) TransactionError!void {
+        var tx = store.begin(gpa, options.hooks);
         defer tx.deinit(io);
         for (refs) |name| try tx.change(name, null, .any, .{ .no_deref = true });
-        try tx.commit(io, log);
+        try tx.commit(io, options.log);
     }
+
+    /// How `deleteRefs` deletes.
+    pub const DeleteOptions = struct {
+        /// The line `HEAD`'s log gets for a branch it names.
+        log: ?LogMessage = null,
+        /// Whose `reference-transaction` hook is told of the one
+        /// transaction.
+        hooks: ?*hooks.Runner,
+    };
 
     /// Errors from `renameRef` and `copyRef`.
     pub const MoveError = TransactionError || fs.AtomicWriteError || aegis.own.ReadFileError || error{
@@ -1233,23 +1303,40 @@ pub const Store = struct {
     /// two of its own, its deletion under the old name and its creation.
     /// Both names are ones every worktree shares. `HEAD` is not moved: that
     /// is the caller's, as it is git's `branch -m`.
-    pub fn renameRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, log: LogMessage) MoveError!void {
-        return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .rename }, log);
+    ///
+    /// The `reference-transaction` hook is told what git tells it: in the
+    /// files format of `old`'s deletion, then of the deletion of a ref
+    /// already at `new`, and not of `new` being written; of a reftable,
+    /// nothing. A hook that refuses either deletion is `HookRejected`, with
+    /// `old` and its log put back.
+    pub fn renameRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, options: MoveOptions) MoveError!void {
+        return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .rename }, options);
     }
 
     /// git's `refs_copy_existing_ref`: `renameRef`, `old` and its log left
-    /// as they are.
-    pub fn copyRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, log: LogMessage) MoveError!void {
-        return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .copy }, log);
+    /// as they are. git tells `reference-transaction` nothing of a copy in
+    /// either format, so `hooks` starts nothing here.
+    pub fn copyRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, options: MoveOptions) MoveError!void {
+        return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .copy }, options);
     }
 
     /// The ref `renameRef` or `copyRef` moves, and where to.
     pub const MoveNames = struct { old: []const u8, new: []const u8 };
 
+    /// How `renameRef` and `copyRef` move it.
+    pub const MoveOptions = struct {
+        /// The line the logs get.
+        log: LogMessage,
+        /// Whose `reference-transaction` hook is told.
+        hooks: ?*hooks.Runner,
+    };
+
     const Move = enum { rename, copy };
     const Asked = struct { old: []const u8, new: []const u8, how: Move };
 
-    fn moveRef(store: *Store, gpa: Allocator, io: Io, asked: Asked, log: LogMessage) MoveError!void {
+    fn moveRef(store: *Store, gpa: Allocator, io: Io, asked: Asked, options: MoveOptions) MoveError!void {
+        const log = options.log;
+        const runner = options.hooks;
         const old = asked.old;
         const new = asked.new;
         const how = asked.how;
@@ -1268,12 +1355,14 @@ pub const Store = struct {
         if (store.refFormat() == .reftable and std.mem.eql(u8, old, new)) return;
         // A copy leaves the old ref where it stands, in the way too.
         if (try store.nameTaken(gpa, io, new, if (how == .rename) old else null)) return error.RefNameConflict;
+        // git writes the table of a rename or a copy outside any ref
+        // transaction, so no hook hears of it.
         if (store.refFormat() == .reftable) return stack_engine.copyRef(gpa, io, store, .{ .old = old, .new = new, .delete_old = how == .rename }, log);
-        return store.moveLoose(gpa, io, .{ .old = old, .new = new, .oid = orig, .how = how }, log);
+        return store.moveLoose(gpa, io, .{ .old = old, .new = new, .oid = orig, .how = how }, log, runner);
     }
 
     /// git's `files_copy_or_rename_ref`.
-    fn moveLoose(store: *Store, gpa: Allocator, io: Io, moving: Moving, log: LogMessage) MoveError!void {
+    fn moveLoose(store: *Store, gpa: Allocator, io: Io, moving: Moving, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
         const old = moving.old;
         const new = moving.new;
         const orig = moving.oid;
@@ -1299,9 +1388,10 @@ pub const Store = struct {
             },
         };
         var log_placed = false;
-        store.placeLoose(gpa, io, moving, has_log, log, &log_placed) catch |err| {
+        store.placeLoose(gpa, io, moving, .{ .has_log = has_log, .placed = &log_placed }, log, runner) catch |err| {
             // git's rollback: the old ref written again, its log put back.
-            var tx = store.begin(gpa);
+            // It writes the ref through its lock alone, and tells no hook.
+            var tx = store.begin(gpa, null);
             defer tx.deinit(io);
             putBack(io, tx.update(old, .{ .direct = orig }, .any));
             putBack(io, tx.commit(io, null));
@@ -1323,19 +1413,28 @@ pub const Store = struct {
     /// A ref on its way: from `old` to `new`, the object it points at.
     const Moving = struct { old: []const u8, new: []const u8, oid: Oid, how: Move };
 
+    /// The log of a ref on its way: whether it has one, and whether it is
+    /// in its new place yet.
+    const MovingLog = struct { has_log: bool, placed: *bool };
+
     /// The steps of `moveLoose` past the log set aside: the old ref gone
     /// for a rename, any ref at the new name gone, the log in its new
     /// place, and the new ref written with its line.
-    fn placeLoose(store: *Store, gpa: Allocator, io: Io, p: Moving, has_log: bool, log: LogMessage, log_placed: *bool) MoveError!void {
+    fn placeLoose(store: *Store, gpa: Allocator, io: Io, p: Moving, moving_log: MovingLog, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
         const logs = store.commonDir();
         if (p.how == .rename) {
-            var tx = store.begin(gpa);
-            defer tx.deinit(io);
-            try tx.change(p.old, null, .{ .matches = p.oid }, .{ .no_deref = true });
-            try tx.commit(io, log);
-            try store.deleteRefs(gpa, io, &.{p.new}, null);
+            {
+                var tx = store.begin(gpa, runner);
+                defer tx.deinit(io);
+                try tx.change(p.old, null, .{ .matches = p.oid }, .{ .no_deref = true });
+                try tx.commit(io, log);
+            }
+            // git deletes a ref at the new name only where it reads one, so
+            // the hook is told of no deletion where there is none.
+            const replaced = runner != null and try store.readOid(gpa, io, p.new) != null;
+            try store.deleteRefs(gpa, io, &.{p.new}, .{ .hooks = if (replaced) runner else null });
         }
-        if (has_log) {
+        if (moving_log.has_log) {
             const new_log = try gpa.print("logs/{s}", .{p.new});
             defer gpa.free(new_log);
             if (std.Io.Dir.path.dirnamePosix(new_log)) |parent| {
@@ -1346,7 +1445,7 @@ pub const Store = struct {
             }
             if (!try fs.removeEmptyTree(io, logs, new_log)) return error.RefNameConflict;
             try fs.rename(io, logs, renamed_log, new_log);
-            log_placed.* = true;
+            moving_log.placed.* = true;
         }
         // git locks the new ref with the old one's object as its old
         // value, so its line goes from the object to itself, and `HEAD`'s
@@ -1362,7 +1461,9 @@ pub const Store = struct {
             break :head std.mem.eql(u8, target, p.new) and try store.readOid(gpa, io, p.new) != null;
         };
         {
-            var tx = store.begin(gpa);
+            // git writes the new ref through its lock alone, outside any
+            // transaction, so no hook hears of it.
+            var tx = store.begin(gpa, null);
             defer tx.deinit(io);
             try tx.change(p.new, .{ .direct = p.oid }, .any, .{ .no_deref = true });
             try tx.commit(io, null);
@@ -1416,7 +1517,13 @@ pub const Store = struct {
     /// loose or packed or in a table, is `RefAlreadyExists`, and a name
     /// twice `DuplicateEdit`; either way nothing is written. Every name is
     /// one the worktrees share.
-    pub fn writeInitial(store: *Store, gpa: Allocator, io: Io, refs: []const Initial) TransactionError!void {
+    ///
+    /// `runner`'s `reference-transaction` is told `preparing` and
+    /// `prepared`, and in the files format both again for the transaction
+    /// git makes over `packed-refs`; never `committed`, which git does not
+    /// tell it of an initial transaction. One that refuses leaves the store
+    /// as it was.
+    pub fn writeInitial(store: *Store, gpa: Allocator, io: Io, refs: []const Initial, runner: ?*hooks.Runner) TransactionError!void {
         if (refs.len == 0) return;
         for (refs) |ref| {
             if (!names.checkFormat(ref.name, .{}) or names.parseWorktreeRef(ref.name).owner != .shared) return error.InvalidRefName;
@@ -1426,6 +1533,17 @@ pub const Store = struct {
         try sorting.stable(Initial, gpa, sorted, {}, lessThanInitial);
         for (1..sorted.len) |i| {
             if (std.mem.eql(u8, sorted[i - 1].name, sorted[i].name)) return error.DuplicateEdit;
+        }
+        if (runner != null) {
+            const lines = try gpa.alloc(hooks.Runner.RefUpdate, refs.len);
+            defer gpa.free(lines);
+            for (lines, refs) |*line, ref| line.* = .{ .old = null, .new = .{ .oid = ref.oid }, .name = ref.name };
+            const told: Told = .{ .runner = runner, .kind = store.objectFormat(), .lines = lines };
+            const transactions: usize = if (store.refFormat() == .files) 2 else 1;
+            for (0..transactions) |_| {
+                try told.ask(io, .preparing);
+                try told.ask(io, .prepared);
+            }
         }
         // As a transaction does: no ref names an object a crash can take.
         if (store.objects()) |written| try written.sync(io);
@@ -1536,9 +1654,6 @@ pub const Store = struct {
 /// so a reftable repository keeps them in its tables.
 pub const RootRefs = struct {
     store: *Store,
-    /// The hooks to tell of each change, as a transaction's `hooks`, or
-    /// `null` to tell none.
-    hooks: ?*hooks.Runner = null,
 
     /// The object `ref` points at, or `null` when it is not there.
     pub fn read(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root) ReadError!?Oid {
@@ -1554,21 +1669,48 @@ pub const RootRefs = struct {
         }) != null;
     }
 
-    /// Point `ref` at `oid`, whatever it was.
-    pub fn write(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root, oid: Oid) TransactionError!void {
-        var tx = r.store.begin(gpa);
-        defer tx.deinit(io);
-        tx.hooks = r.hooks;
-        try tx.change(ref.name(), .{ .direct = oid }, .any, .{ .no_deref = true });
-        try tx.commit(io, null);
+    /// Point `ref` at `oid`, whatever it was: a transaction of its own,
+    /// which tells the `reference-transaction` hook.
+    pub fn write(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root, value: Value) TransactionError!void {
+        try r.set(gpa, io, .{ .ref = ref, .new = value.oid, .expected = .any }, value.hooks);
     }
 
-    /// Remove `ref`, which need not be there.
-    pub fn delete(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root) TransactionError!void {
-        var tx = r.store.begin(gpa);
+    /// What `write` and `replace` point a ref at, and whose hook is told.
+    pub const Value = struct { oid: Oid, hooks: ?*hooks.Runner };
+
+    /// `write` as git's `reset` and `rebase` write `ORIG_HEAD`: they read
+    /// the value it has and expect it, which the hook's line then shows.
+    pub fn replace(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root, value: Value) TransactionError!void {
+        // Only the hook can tell the two apart.
+        const current: ?Oid = if (value.hooks == null) null else r.read(gpa, io, ref) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            // git's `repo_get_oid` failing: no value to expect.
+            else => null,
+        };
+        try r.set(gpa, io, .{ .ref = ref, .new = value.oid, .expected = if (current) |held| .{ .matches = held } else .any }, value.hooks);
+    }
+
+    /// Remove `ref`, which need not be there: a transaction of its own,
+    /// which tells `runner`'s `reference-transaction` hook whether or not
+    /// it is, as git's `refs_delete_ref` does.
+    pub fn delete(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root, runner: ?*hooks.Runner) TransactionError!void {
+        try r.set(gpa, io, .{ .ref = ref, .new = null, .expected = .any }, runner);
+    }
+
+    /// `delete` where git first asks whether the ref is there: a hook is
+    /// told only when it is.
+    pub fn deleteExisting(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root, runner: ?*hooks.Runner) TransactionError!void {
+        const there = runner != null and try r.exists(gpa, io, ref);
+        try r.delete(gpa, io, ref, if (there) runner else null);
+    }
+
+    /// One root ref's change.
+    const Change = struct { ref: names.Root, new: ?Oid, expected: Expected };
+
+    fn set(r: RootRefs, gpa: Allocator, io: Io, wanted: Change, runner: ?*hooks.Runner) TransactionError!void {
+        var tx = r.store.begin(gpa, runner);
         defer tx.deinit(io);
-        tx.hooks = r.hooks;
-        try tx.change(ref.name(), null, .any, .{ .no_deref = true });
+        try tx.change(wanted.ref.name(), if (wanted.new) |oid| .{ .direct = oid } else null, wanted.expected, .{ .no_deref = true });
         try tx.commit(io, null);
     }
 
@@ -1869,11 +2011,14 @@ const config_mod = @import("../config/config.zig");
 /// changes the named ref itself, which is how `HEAD` is detached. A symbolic
 /// new value always changes the named ref, as `git symbolic-ref` does.
 ///
-/// With `hooks` set, `reference-transaction` is told about the transaction
-/// the way git tells it about every one: `preparing` before any lock is
-/// taken, `prepared` once every lock is held and checked, then `committed`
-/// or `aborted`. A hook that fails in either of the first two refuses the
-/// transaction, which then rolls back as it would for a held lock.
+/// Begun with a runner, it tells `reference-transaction` what git tells it:
+/// `preparing` before any lock is taken, `prepared` once every lock is held
+/// and checked, then `committed`. A hook that fails in either of the first
+/// two refuses the transaction, which rolls back as it would for a held
+/// lock, tells the hook `aborted` and is `HookRejected`. `abort` tells
+/// `aborted` too, and so does a prepared transaction released before its
+/// commit. A transaction that fails on its own account, a lock held or an
+/// expected value not met, tells the hook no more.
 ///
 /// With `allow_failure`, git's `REF_TRANSACTION_ALLOW_FAILURE`, an edit
 /// refused for what it asks -- its expected value not met, its name in
@@ -1897,13 +2042,13 @@ pub const Transaction = struct {
     compared: usize = 0,
     prepared: bool = false,
     finished: bool = false,
-    /// The hooks to run, or `null` to run none.
-    hooks: ?*hooks.Runner = null,
-    /// Whether `preparing` has been announced, which is what makes giving
-    /// up announce `aborted`.
+    /// The hooks to run, or `null` to run none: `Store.begin`'s.
+    hooks: ?*hooks.Runner,
+    /// Whether giving up now tells the hook `aborted`: while it is asked,
+    /// and once the transaction is prepared.
     announced: bool = false,
-    /// Whether the deletions' `packed-refs` step has been announced as
-    /// prepared and is owed its end.
+    /// Whether the deletions' `packed-refs` step has a deletion and is owed
+    /// its end.
     packed_announced: bool = false,
     /// The store's `objects`: peels a new value that is an annotated tag,
     /// for a reftable to record beside it, and makes what was written
@@ -1942,11 +2087,15 @@ pub const Transaction = struct {
         /// transaction logs each ref in its own words, as git's atomic
         /// fetch does. Collapsed as `commit`'s is.
         message: ?[]const u8 = null,
+        /// Leave the expected value off the line `reference-transaction` is
+        /// told, for an update git makes without expecting one: the edit is
+        /// checked, and the hook reads what it reads from git.
+        untold_old: bool = false,
     };
 
     /// Release the transaction, rolling back anything `prepare` took.
     pub fn deinit(tx: *Transaction, io: Io) void {
-        tx.abort(io);
+        tx.rollBack(io);
         for (tx.edits.items) |edit| {
             tx.gpa.free(edit.name);
             if (edit.message) |m| tx.gpa.free(m);
@@ -1984,6 +2133,7 @@ pub const Transaction = struct {
         try tx.add(name, new, expected);
         const added = &tx.edits.items[tx.edits.items.len - 1];
         added.deref = !options.no_deref;
+        added.untold_old = options.untold_old;
         if (options.message) |m| added.message = try tx.gpa.dupe(u8, m);
     }
 
@@ -2051,11 +2201,15 @@ pub const Transaction = struct {
     /// repository is exactly as it was.
     pub fn prepare(tx: *Transaction, io: Io) TransactionError!void {
         aegis.assert.invariant(!tx.prepared, "a transaction is prepared once");
-        errdefer tx.abort(io);
+        errdefer tx.rollBack(io);
 
         if (tx.hooks != null) {
             tx.announced = true;
             try tx.announce(io, .preparing);
+            // A failure from here to `prepared` is the transaction's own,
+            // of which git's `ref_transaction_prepare` tells the hook
+            // nothing.
+            tx.announced = false;
         }
 
         try tx.splitSymbolic(io);
@@ -2071,12 +2225,15 @@ pub const Transaction = struct {
     /// or another edit's directory, as each lock is taken, and `packed-refs`
     /// and the other edits once all are held.
     fn lockAndCheck(tx: *Transaction, io: Io) TransactionError!void {
-        errdefer tx.abort(io);
+        errdefer tx.rollBack(io);
         if (tx.store.refFormat() == .reftable) {
             // One table under one lock: no `packed-refs` step to announce.
             try stack_engine.prepare(io, tx);
             try tx.checkSplitUnchanged(io);
-            if (tx.hooks != null) try tx.announce(io, .prepared);
+            if (tx.hooks != null) {
+                tx.announced = true;
+                try tx.announce(io, .prepared);
+            }
             tx.prepared = true;
             return;
         }
@@ -2130,6 +2287,10 @@ pub const Transaction = struct {
             edit.unchanged = value_mod.isUnchanged(current, edit.new);
             if (!try value_mod.checkExpected(tx, i, current != null, current_oid)) continue;
             if (edit.new != null and current == null) try to_check.append(tx.gpa, i);
+            if (edit.new == null) {
+                edit.in_packed_step = true;
+                tx.packed_announced = tx.hooks != null;
+            }
         }
         for (to_check.items) |i| {
             const detail = try tx.conflict(io, i, .packed_only) orelse continue;
@@ -2143,19 +2304,18 @@ pub const Transaction = struct {
             // git's files backend removes deleted refs from `packed-refs` in
             // a transaction of its own, which the hook hears about too: it
             // is prepared, and later committed, when a deleted ref is
-            // packed, and given up at once when none is.
-            if (tx.hasDeletions()) {
-                const needed = for (tx.edits.items) |e| {
-                    if (e.via == null and e.new == null and e.was_packed) break true;
-                } else false;
-                if (needed) {
+            // packed, and given up at once when none is. A hook that refuses
+            // it is told of that one's end alone.
+            if (tx.packed_announced) {
+                if (tx.packed_rewrite) {
                     try tx.announceAs(io, .preparing, true);
-                    tx.packed_announced = true;
                     try tx.announceAs(io, .prepared, true);
                 } else {
+                    tx.packed_announced = false;
                     tx.announceSettled(io, .aborted, true);
                 }
             }
+            tx.announced = true;
             try tx.announce(io, .prepared);
         }
         tx.prepared = true;
@@ -2324,6 +2484,7 @@ pub const Transaction = struct {
                 .ref = final_name.ref,
                 .new = e.new,
                 .expected = e.expected,
+                .untold_old = e.untold_old,
                 .origin = i,
             });
             tx.edits.items[i].via = target_at;
@@ -2365,7 +2526,7 @@ pub const Transaction = struct {
 
     /// Tell `reference-transaction` where the transaction is. The old value
     /// on each line is the one the edit expected, or zero when it expected
-    /// none or any, which is what git writes.
+    /// none or any or asked to leave it off, which is what git writes.
     fn announce(tx: *Transaction, io: Io, state: hooks.Runner.TransactionState) hooks.Error!void {
         return tx.announceAs(io, state, false);
     }
@@ -2393,12 +2554,12 @@ pub const Transaction = struct {
             // leaves it off the hook's lines.
             if (edit.via != null) continue;
             if (packed_step) {
-                if (edit.new == null and !edit.rejected) try lines.append(tx.gpa, .{ .old = null, .new = null, .name = edit.name });
+                if (edit.in_packed_step) try lines.append(tx.gpa, .{ .old = null, .new = null, .name = edit.name });
                 continue;
             }
             try lines.append(tx.gpa, .{
                 .old = switch (edit.expected) {
-                    .matches => |oid| .{ .oid = oid },
+                    .matches => |oid| if (edit.untold_old) null else .{ .oid = oid },
                     else => null,
                 },
                 .new = if (edit.new) |new| switch (new) {
@@ -2429,12 +2590,15 @@ pub const Transaction = struct {
         if (!tx.prepared) try tx.prepare(io);
         aegis.assert.invariant(!tx.finished, "a finished transaction is not committed again");
         try tx.syncObjects(io);
+        // Of a commit that fails once it is under way git tells the hook
+        // nothing, neither end being true of it.
+        tx.announced = false;
 
         if (tx.store.refFormat() == .reftable) {
             try stack_engine.commit(io, tx, log);
             tx.finished = true;
             tx.releaseLocks(io);
-            if (tx.announced) tx.announceSettled(io, .committed, false);
+            if (tx.hooks != null) tx.announceSettled(io, .committed, false);
             return;
         }
 
@@ -2472,7 +2636,7 @@ pub const Transaction = struct {
         }
         // The refs have moved; a hook failing now changes nothing, and its
         // status is not an error of the transaction's.
-        if (tx.announced) tx.announceSettled(io, .committed, false);
+        if (tx.hooks != null) tx.announceSettled(io, .committed, false);
     }
 
     /// The objects written before this transaction, durable before the first
@@ -2608,9 +2772,17 @@ pub const Transaction = struct {
         return std.mem.order(u8, name, item);
     }
 
-    /// Give up, leaving the repository exactly as it was. A transaction
-    /// that announced itself to `reference-transaction` announces this too.
+    /// Give up, leaving the repository exactly as it was, and tell
+    /// `reference-transaction` `aborted`, of a transaction not yet prepared
+    /// as of one that is: git's `ref_transaction_abort`. `deinit` gives up
+    /// one not yet prepared without a word, as git frees one.
     pub fn abort(tx: *Transaction, io: Io) void {
+        if (tx.hooks != null and !tx.finished) tx.announced = true;
+        tx.rollBack(io);
+    }
+
+    /// Give up what is held, and tell the hook of the end it is owed.
+    fn rollBack(tx: *Transaction, io: Io) void {
         // Each lock is an optional owner that its release clears, so what is
         // still held is given up here whether or not the transaction
         // finished: nothing rests on `finished` meaning the locks are gone.
@@ -2705,7 +2877,7 @@ test "a loose ref is written, read and resolved" {
     defer store.deinit();
     const oid = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
 
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.create("refs/heads/main", .{ .direct = oid });
     try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
@@ -2746,7 +2918,7 @@ test "loose refs, root refs and logs are listed where the filesystem gives no en
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
     const oid = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
     try tx.create("refs/heads/main", .{ .direct = oid });
@@ -2800,7 +2972,7 @@ test "preparing an existing symbolic ref releases every parsed target" {
         defer held_store.deinit(io);
         var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
         defer store.deinit();
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.update("HEAD", .{ .symbolic = "refs/heads/next" }, .any);
         try tx.prepare(io);
@@ -2830,7 +3002,7 @@ fn prepareOne(gpa: Allocator, dir: Io.Dir, name: []const u8, oid: Oid) !void {
     const io = std.testing.io;
     var store: Store = try .init(gpa, .sha1, dir, dir, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.update(name, .{ .direct = oid }, .any);
     try tx.prepare(io);
@@ -2851,13 +3023,13 @@ test "an expected value that does not hold changes nothing" {
     const three = try Oid.parse(.sha1, &@as([40]u8, @splat('3')));
 
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.create("refs/heads/main", .{ .direct = one });
         try tx.commit(io, null);
     }
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.update("refs/heads/main", .{ .direct = three }, .{ .matches = two });
         try expect.failure(error.ExpectedValueMismatch, tx.commit(io, null));
@@ -2867,7 +3039,7 @@ test "an expected value that does not hold changes nothing" {
     try std.testing.expect(!try fs.lockHeld(io, tmp.dir, "refs/heads/main"));
 
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.create("refs/heads/main", .{ .direct = three });
         try expect.failure(error.RefAlreadyExists, tx.commit(io, null));
@@ -2891,7 +3063,7 @@ test "a whole transaction rolls back when one lock is held" {
     const blocker = try tmp.dir.createFile(io, "refs/heads/b.lock", .{ .exclusive = true });
     blocker.close(io);
 
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.create("refs/heads/a", .{ .direct = one });
     try tx.create("refs/heads/b", .{ .direct = one });
@@ -2933,7 +3105,7 @@ test "packed refs read, shadow and write" {
     // A loose ref of the same name wins.
     const three = try Oid.parse(.sha1, &@as([40]u8, @splat('4')));
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.update("refs/heads/main", .{ .direct = three }, .any);
         try tx.commit(io, null);
@@ -3038,7 +3210,7 @@ test "deleting a packed ref removes it from the packed file" {
         .{ .name = "refs/heads/gone", .oid = two, .peeled = null },
     });
 
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/gone", .must_exist);
     try tx.commit(io, null);
@@ -3062,7 +3234,7 @@ test "deleting a ref that is loose and packed at once removes both, as git does"
     defer git_dir.deinit(io);
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/x", .must_exist);
     try tx.commit(io, null);
@@ -3086,7 +3258,7 @@ test "a deletion holds packed-refs.lock from prepare, so git cannot pack a ref i
     defer git_dir.deinit(io);
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{ .locks = .{ .packed_refs = .fail } });
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/a", .must_exist);
     try tx.prepare(io);
@@ -3104,7 +3276,7 @@ test "a deletion holds packed-refs.lock from prepare, so git cannot pack a ref i
     // A lock another writer holds is waited for as long as the store says,
     // then refused with nothing changed.
     try git_dir.borrow().*.writeFile(io, .{ .sub_path = "packed-refs.lock", .data = "" });
-    var held = store.begin(gpa);
+    var held = store.begin(gpa, null);
     defer held.deinit(io);
     try held.delete("refs/heads/b", .must_exist);
     try expect.failure(error.LockHeld, held.commit(io, null));
@@ -3132,7 +3304,7 @@ test "a name that shares a path with an existing ref is refused, loose or packed
     repo.report_failures = false;
     for ([_][]const u8{ "refs/heads/a/b", "refs/heads/c", "refs/heads/e" }) |name| {
         try expect.failure(error.GitFailed, repo.run(io, &.{ "update-ref", name, "HEAD" }));
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         // The first edit is not installed when the second is refused.
         try tx.create("refs/heads/first", .{ .direct = head });
@@ -3141,7 +3313,7 @@ test "a name that shares a path with an existing ref is refused, loose or packed
         try std.testing.expect((try store.read(gpa, io, "refs/heads/first")) == null);
     }
     // A ref beside them, sharing only a prefix of its name, is no conflict.
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.create("refs/heads/ab", .{ .direct = head });
     try tx.create("refs/heads/c-d", .{ .direct = head });
@@ -3167,7 +3339,7 @@ test "an empty directory at a ref's name is no conflict, and a refused ref leave
     var store: Store = try .init(gpa, .sha1, dir, dir, .{});
     defer store.deinit();
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.create("refs/heads/a/b/c", .{ .direct = head });
         try expect.failure(error.RefNameConflict, tx.commit(io, log));
@@ -3181,7 +3353,7 @@ test "an empty directory at a ref's name is no conflict, and a refused ref leave
     defer none.deinit();
     try expect.equal(@as(usize, 0), none.entries.len);
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         try tx.update("refs/heads/a", .{ .symbolic = "refs/heads/main" }, .must_exist);
         try tx.create("refs/heads/new", .{ .direct = head });
@@ -3201,7 +3373,7 @@ test "an empty directory at a ref's name is no conflict, and a refused ref leave
     try repo.exec(io, &.{ "pack-refs", "--all" });
     try dir.deleteFile(io, "logs/refs/heads/new");
     for ([_][]const u8{ "refs/heads/new/x", "logs/refs/heads/new/x" }) |left| try dir.createDirPath(io, left);
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/new", .must_exist);
     try tx.commit(io, log);
@@ -3251,7 +3423,7 @@ test "a symbolic ref's target is checked as git checks it" {
     defer held_store.deinit(io);
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try expect.failure(error.InvalidRefName, tx.update("HEAD", .{ .symbolic = "../x\nfoo" }, .any));
     try expect.failure(error.InvalidRefName, tx.update("refs/heads/s", .{ .symbolic = "refs/heads/a..b" }, .any));
@@ -3273,7 +3445,7 @@ test "an update through HEAD is refused when HEAD moves between the split and th
     defer held_store.deinit(io);
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .direct = try Oid.parse(.sha1, &@as([40]u8, @splat('2'))) }, .any);
     try tx.splitSymbolic(io);
@@ -3293,7 +3465,7 @@ test "a ref name ending in .lock is refused" {
     defer held_store.deinit(io);
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try expect.failure(
         error.InvalidRefName,
@@ -3313,7 +3485,7 @@ test "checking the names of a transaction grows with it, not with its square" {
         try create(io, tmp.dir, .reftable, .{});
         var store: Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{ .format = .reftable });
         defer store.deinit();
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(io);
         var name: [32]u8 = undefined;
         for (0..count) |i| try tx.create(try std.mem.print(&name, "refs/tags/v{d}", .{i}), .{ .direct = oid });
@@ -3334,7 +3506,7 @@ test "nesting names in one transaction is refused" {
     defer held_store.deinit(io);
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
     try tx.create("refs/heads/a", .{ .direct = one });
@@ -3439,23 +3611,20 @@ test "reference-transaction hears from a transaction what git's hears" {
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
     defer store.deinit();
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.update("refs/heads/topic", .{ .direct = first }, .any);
         try tx.commit(io, null);
     }
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.update("refs/heads/topic", .{ .direct = second }, .{ .matches = first });
         try tx.commit(io, null);
     }
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.update("HEAD", .{ .symbolic = "refs/heads/topic" }, .any);
         try tx.commit(io, null);
     }
@@ -3521,7 +3690,7 @@ test "a cancel that lands in removing a deleted ref's emptied directories is put
         const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
         defer faults.deinit();
         const canceled = faults.io();
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(canceled);
         try tx.delete("refs/heads/a/b/c", .any);
         try tx.commit(canceled, null);
@@ -3556,9 +3725,8 @@ test "a cancel that lands in the hook a committed transaction runs is put back f
     defer store.deinit();
     const Commit = struct {
         fn run(task_io: Io, s: *Store, r: *hooks.Runner, oid: Oid) !void {
-            var tx = s.begin(std.testing.allocator);
+            var tx = s.begin(std.testing.allocator, r);
             defer tx.deinit(task_io);
-            tx.hooks = r;
             try tx.update("refs/heads/topic", .{ .direct = oid }, .any);
             try tx.commit(task_io, null);
             // The refs moved; a cancel that landed in the hook is still the task's.
@@ -3630,9 +3798,8 @@ test "an update goes through HEAD to its branch, and both logs record it, as git
         .{ .name = "HEAD", .new = null, .expected = .any, .message = "deleted through HEAD" },
     };
     for (steps) |step| {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.change(step.name, step.new, step.expected, .{ .no_deref = step.no_deref });
         try tx.commit(io, if (step.message) |m| .{ .who = who, .message = m } else null);
     }
@@ -3668,7 +3835,7 @@ test "a log line is written while its ref is locked, by a transaction and by its
     var watch: LogWatch = .init(io, .{ .store = &store });
     const watched = watch.io();
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(watched);
         // `HEAD` first, whose line says what `main` is about to hold.
         try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
@@ -3677,7 +3844,7 @@ test "a log line is written while its ref is locked, by a transaction and by its
     }
     try expect.equal(@as(usize, 2), watch.state.refused);
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, null);
         defer tx.deinit(watched);
         try tx.update("HEAD", .{ .direct = two }, .{ .matches = one });
         try tx.commit(watched, log);
@@ -3732,7 +3899,7 @@ test "a log message is collapsed in the transaction as git collapses it" {
     defer git_dir.deinit(io);
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.update("refs/heads/topic", .{ .direct = try Oid.parse(.sha1, head_text) }, .any);
     try tx.commit(io, .{
@@ -3759,7 +3926,7 @@ test "an edit named twice, once through HEAD, is refused before anything moves" 
     defer held_store.deinit(io);
     var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .direct = try Oid.parse(.sha1, &@as([40]u8, @splat('2'))) }, .any);
     try tx.update("refs/heads/main", .{ .direct = try Oid.parse(.sha1, &@as([40]u8, @splat('3'))) }, .any);
@@ -3802,9 +3969,8 @@ test "a reference-transaction hook refusing a transaction leaves every ref as it
         var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
         defer store.deinit();
         {
-            var tx = store.begin(gpa);
+            var tx = store.begin(gpa, &runner);
             defer tx.deinit(io);
-            tx.hooks = &runner;
             try tx.update("refs/heads/topic", .{ .direct = head }, .any);
             try expect.failure(error.HookRejected, tx.commit(io, null));
         }
@@ -3851,23 +4017,20 @@ test "a deletion is announced as git announces it, packed or loose" {
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
     defer store.deinit();
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.delete("refs/heads/loose", .{ .matches = head });
         try tx.commit(io, null);
     }
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.create("refs/heads/loose", .{ .direct = head });
         try tx.commit(io, null);
     }
     {
-        var tx = store.begin(gpa);
+        var tx = store.begin(gpa, &runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         // `git branch -D` expects no value.
         try tx.delete("refs/heads/packed", .any);
         try tx.delete("refs/heads/loose", .any);
@@ -3905,7 +4068,7 @@ test "deleting a ref takes its log and its empty directories with it, as git doe
     defer git_dir.deinit(io);
     var store: Store = try .init(gpa, .sha1, git_dir.borrow().*, git_dir.borrow().*, .{});
     defer store.deinit();
-    var tx = store.begin(gpa);
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/a/b/c", .must_exist);
     try tx.delete("refs/heads/d", .must_exist);

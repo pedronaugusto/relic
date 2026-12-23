@@ -61,10 +61,10 @@ test "a clone checks out through the filters the person's ~/.gitconfig names, as
         var d = try fx.dir("by-relic");
         defer d.close(io);
         var repo = try clone_mod.clone(gpa, io, url, d, .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = fx.programs(), .network = &testlfs.network },
             .user_config = locations.sources(),
-            .hooks = null,
         });
         defer repo.deinit(io);
         const ours = try d.readFileAlloc(io, "a.bin", gpa, .limited(1 << 20));
@@ -85,7 +85,7 @@ test "a clone checks out through the filters the person's ~/.gitconfig names, as
     {
         var d = try fx.dir("without");
         defer d.close(io);
-        var repo = try clone_mod.clone(gpa, io, url, d, .{ .who = test_who, .means = .{ .programs = fx.programs(), .network = &testlfs.network }, .hooks = null });
+        var repo = try clone_mod.clone(gpa, io, url, d, .{ .hooks = null, .who = test_who, .means = .{ .programs = fx.programs(), .network = &testlfs.network } });
         defer repo.deinit(io);
         const ours = try d.readFileAlloc(io, "a.bin", gpa, .limited(1 << 20));
         defer gpa.free(ours);

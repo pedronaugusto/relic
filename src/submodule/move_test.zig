@@ -185,6 +185,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
     defer locked.deinit(io);
     var refusal: submodule.Refusal = .{};
     var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{
+        .hooks = null,
         .refusal = &refusal,
         .programs = .{ .environ = repo.environMap() },
     } };
@@ -271,7 +272,7 @@ fn mergeReset(repo: *testgit.Repo, tree: hash.Oid) !void {
     defer native.deinit(io);
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
-    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{ .programs = null } };
+    var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{ .hooks = null, .programs = null } };
     try reset.toTree(gpa, io, &native, .{ .index = &locked.index, .tree = tree, .mode = .merge, .grants = .none, .submodules = mover.submodules() });
     try locked.commit(io);
 }

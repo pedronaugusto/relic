@@ -233,7 +233,7 @@ pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, give
         // Each submodule's own filters where the pull's are the
         // configuration's.
         .rebasing = given.rebasing,
-        .hooks = null,
+        .hooks = if (options.merge.grants.hooks) |runner| runner.options else null,
         .reflog_action = plan.reflog_action,
         .warnings = options.fetch.warnings,
     });
@@ -534,6 +534,6 @@ fn moveWorkTree(io: Io, repo: *Repository, old: ?Oid, new: Oid, options: merging
 fn intoUnborn(gpa: Allocator, io: Io, repo: *Repository, current: head_mod.Head, head: merging.Target, options: merging.Options) Self.Error!Oid {
     try merging.verify(gpa, io, repo, &.{head}, options);
     try moveWorkTree(io, repo, null, try repo.commitTree(io, head.oid), options);
-    try head_mod.advance(io, repo, current, head.oid, .{ .who = options.who, .message = "initial pull" });
+    try head_mod.advance(io, repo, current, head.oid, .{ .who = options.who, .message = "initial pull", .hooks = options.grants.hooks });
     return head.oid;
 }

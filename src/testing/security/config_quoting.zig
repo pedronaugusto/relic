@@ -80,12 +80,12 @@ test "CVE-2025-48384, t7450-bad-git-dotfiles 'submodule must not checkout into d
     var target = try owner.dir.openDir(io, "bad-clone", .{ .iterate = true });
     defer target.close(io);
     const who: object.Signature = .{ .name = "S", .email = "s@example.com", .when_secs = 1, .offset_minutes = 0 };
-    var clone = try clone_mod.clone(gpa, io, repo_path, target, .{ .means = .none, .who = who, .hooks = null });
+    var clone = try clone_mod.clone(gpa, io, repo_path, target, .{ .means = .none, .hooks = null, .who = who });
     defer clone.deinit(io);
     var cloned = owner;
     cloned.dir = target;
     var t: hostile.GitClone = .{ .git = &cloned };
-    _ = submodule.update(gpa, io, &clone, .{ .init = true, .transport = t.seam(), .who = who, .programs = null, .hooks = null }) catch |err| switch (err) {
+    _ = submodule.update(gpa, io, &clone, .{ .hooks = null, .init = true, .transport = t.seam(), .who = who, .programs = null }) catch |err| switch (err) {
         error.UnsafePath, error.SymlinkInPath => {},
         else => return err,
     };

@@ -31,6 +31,7 @@ const rev_walk = @import("../walk/walk.zig");
 const three_way = @import("../merge/three_way.zig");
 const refspec = @import("../wire.zig").refspec;
 const signing_mod = @import("../object/signing.zig");
+const hooks_mod = @import("../hooks.zig");
 const commit_hooks = @import("commit_hooks.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const Granted = @import("../repo/granted.zig").Granted;
@@ -340,7 +341,8 @@ pub const Options = struct {
     /// The filters the merged files go through, as
     /// `three_way.Options.grants` has them, and the hooks `git merge` runs:
     /// `pre-merge-commit`, `prepare-commit-msg`, `commit-msg` and
-    /// `post-merge`.
+    /// `post-merge`, and `reference-transaction`, told of every ref the
+    /// merge moves.
     grants: Grants,
     /// `false` skips `pre-merge-commit` and `commit-msg`: `--no-verify`.
     /// `null` asks `branch.<name>.mergeOptions`, and runs them.
@@ -759,15 +761,13 @@ pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Ta
         return out;
     }
 
-    try repo.refStore().root().write(repo.allocator(), io, .orig_head, ours);
-    if (reduced.heads.len == 0) return .{ .gpa = gpa, .arena = arena_instance.state, .result = .up_to_date };
+    try repo.refStore().root().write(repo.allocator(), io, .orig_head, .{ .oid = ours, .hooks = options.grants.hooks });
+    if (reduced.heads.len == 0) return upToDate(gpa, io, repo, &arena_instance, options);
     const target = reduced.heads[0];
     const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = ours, .b = target.oid }, .{});
     defer gpa.free(bases);
 
-    if (bases.len == 1 and bases[0].eql(target.oid)) {
-        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .up_to_date };
-    }
+    if (bases.len == 1 and bases[0].eql(target.oid)) return upToDate(gpa, io, repo, &arena_instance, options);
     // A target `HEAD` has is no target, as git's `reduce_parents` leaves
     // it, and its signature is not asked about.
     const signatures = try verifySignatures(gpa, arena, io, repo, reduced.heads, options);
@@ -792,6 +792,12 @@ pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Ta
     out.autostash = stashed;
     out.signatures = signatures;
     return out;
+}
+
+/// A merge with nothing to do: git's `finish_up_to_date`.
+fn upToDate(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap.ArenaAllocator, options: Options) Error!Outcome {
+    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+    return .{ .gpa = gpa, .arena = arena_instance.state, .result = .up_to_date };
 }
 
 /// `verifySignatures` for a caller that merges by other means, as `git
@@ -891,10 +897,10 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
         defer outcome.deinit();
         try locked_index.commit(io);
         const log_message = try arena.print("{s}: Fast-forward", .{one.reflog_action});
-        try head_mod.advance(io, repo, head, target.oid, .{ .who = options.who, .message = log_message });
+        try head_mod.advance(io, repo, head, target.oid, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
-        try removeMergeState(io, repo, options.who);
+        try removeMergeState(io, repo, options.who, options.grants.hooks);
         return .{ .gpa = gpa, .arena = arena_instance.state, .result = .fast_forward, .commit = target.oid, .restored = restored };
     }
 
@@ -925,7 +931,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
         .strategy = "ort",
         .messages = try ort.dupeMessages(arena, outcome.messages),
     };
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = options.grants.hooks });
     try putIndex(io, &locked_index);
     return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
 }
@@ -1011,14 +1017,14 @@ fn octopus(
     const ours = head.oid.?;
     const heads = try arena.alloc(Oid, reduced.heads.len);
     for (reduced.heads, heads) |target, *oid| oid.* = target.oid;
-    try repo.refStore().root().write(repo.allocator(), io, .orig_head, ours);
+    try repo.refStore().root().write(repo.allocator(), io, .orig_head, .{ .oid = ours, .hooks = options.grants.hooks });
     if (!(options.allow_unrelated_histories orelse false) and !try shareHistory(gpa, arena, io, repo, ours, heads)) return error.UnrelatedHistories;
     // Up to date when `HEAD` reaches every head.
     for (heads) |one| {
         const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = ours, .b = one }, .{});
         defer gpa.free(bases);
         if (bases.len == 0 or !bases[0].eql(one)) break;
-    } else return .{ .gpa = gpa, .arena = arena_instance.state, .result = .up_to_date };
+    } else return upToDate(gpa, io, repo, arena_instance, options);
     if (fast_forward == .only) return error.NotFastForward;
 
     const stashed = try putAside(io, repo, options);
@@ -1193,11 +1199,11 @@ fn commitOrStop(
             .signing = options.signing,
         }, .{ .diagnostics = options.diagnostics });
         const log_message = try arena.print("{s}: Merge made by the '{s}' strategy.", .{ made.reflog_action, made.strategy });
-        try head_mod.advance(io, repo, made.head, commit, .{ .who = options.who, .message = log_message });
+        try head_mod.advance(io, repo, made.head, commit, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
         // `post-merge` runs before the merge's files go, as in git.
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
-        try removeMergeState(io, repo, options.who);
+        try removeMergeState(io, repo, options.who, options.grants.hooks);
         return .{ .gpa = gpa, .arena = arena_instance.state, .result = .merged, .commit = commit, .messages = made.messages, .restored = restored };
     }
 
@@ -1340,8 +1346,8 @@ pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOpti
         .signing = options.signing,
     }, .{ .diagnostics = options.diagnostics });
     const log_message = try arena.print("commit (merge): {s}", .{message.subjectLine(cleaned)});
-    try head_mod.advance(io, repo, head, commit, .{ .who = options.who, .message = log_message });
-    try rerere.afterCommit(gpa, io, repo);
+    try head_mod.advance(io, repo, head, commit, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
+    try rerere.afterCommit(gpa, io, repo, options.grants.hooks);
     try h.postCommit(arena, io, author);
     const restored = try stash.restoreAutostash(io, repo, autostash_place, .{
         .who = options.who,
@@ -1365,10 +1371,10 @@ pub const AbortOptions = struct {
     who: object.Signature,
     /// Where a refusal writes the path that caused it.
     blocked: ?*three_way.Blocked = null,
-    /// The `reference-transaction` hook, told about the update to
-    /// `refs/stash`, and the filters for the files put back and for
-    /// bringing back `MERGE_AUTOSTASH`, as `three_way.Options.grants` has
-    /// them.
+    /// The `reference-transaction` hook, told of `ORIG_HEAD`, `HEAD`, the
+    /// root refs removed and `refs/stash`, and the filters for the files put
+    /// back and for bringing back `MERGE_AUTOSTASH`, as
+    /// `three_way.Options.grants` has them.
     grants: Grants,
 };
 
@@ -1398,11 +1404,14 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
     try locked_index.commit(io);
     // `git reset` records where it moved from and logs the move, even to
     // where it already was.
-    try repo.refStore().root().write(repo.allocator(), io, .orig_head, current);
-    try head_mod.advance(io, repo, head, current, .{ .who = who, .message = "reset: moving to HEAD" });
+    try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = current, .hooks = options.grants.hooks });
+    try head_mod.advance(io, repo, head, current, .{ .who = who, .message = "reset: moving to HEAD", .hooks = options.grants.hooks });
     // Applied, not put on the list as `git reset --merge` would put it: git's
     // `--abort` takes it out of that reset's way first.
-    try removeMergeFiles(io, repo);
+    // git removes `AUTO_MERGE` with a pick's refs and again with the merge's
+    // state.
+    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+    try removeMergeFiles(io, repo, options.grants.hooks);
     return stash.restoreAutostash(io, repo, autostash_place, .{
         .who = who,
         .grants = held.grants(),
@@ -1412,19 +1421,20 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
 /// Remove what a merge in progress leaves: `MERGE_HEAD`, `MERGE_MSG`,
 /// `MERGE_MODE`, `MERGE_RR` and `AUTO_MERGE`, and put `MERGE_AUTOSTASH`
 /// on the stash list without applying it, by `who`, as git's
-/// `remove_merge_branch_state` saves it.
-pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature) Self.Error!void {
-    try removeMergeFiles(io, repo);
-    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false, .grants = .none });
+/// `remove_merge_branch_state` saves it. `runner`'s `reference-transaction`
+/// hook is told of each ref.
+pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
+    try removeMergeFiles(io, repo, runner);
+    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
 }
 
 /// `removeMergeState` but for the autostash. `MERGE_HEAD` goes last: while
 /// any of it is left, the merge is still one to abort.
-fn removeMergeFiles(io: Io, repo: *Repository) Error!void {
+fn removeMergeFiles(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Error!void {
     for ([_][]const u8{ "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
         try state_file.remove(io, repo.gitDirectory(), name);
     }
-    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
+    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, runner);
     try repo.refStore().special().delete(io, .merge_head);
 }
 

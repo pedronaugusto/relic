@@ -245,7 +245,7 @@ fn bothWays(format: signing.Format, init_args: []const []const u8) !void {
             .tagger = who,
             .message = "tagged here\n",
         }, .{ .signing = .{ .programs = k.programs() }, .diagnostics = null });
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/tags/v-relic", .{ .direct = tag });
         try tx.commit(io, null);

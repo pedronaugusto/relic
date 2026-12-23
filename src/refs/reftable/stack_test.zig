@@ -147,14 +147,14 @@ test "what this writes into a reftable repository git reads, logs and all" {
     // One transaction per commit, each moving main and HEAD's log with it,
     // and the geometric rule compacting as they pile up.
     for (commits, 0..) |c, i| {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.update("refs/heads/main", .{ .direct = c }, if (i == 0) .must_not_exist else .{ .matches = commits[i - 1] });
         try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
         try tx.commit(io, .{ .who = fixtureWho(1_700_000_000 + @as(i64, @intCast(i))), .message = "commit: a commit" });
     }
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/tags/v1", .{ .direct = tag });
         try tx.create("refs/heads/topic", .{ .direct = commits[5] });
@@ -163,7 +163,7 @@ test "what this writes into a reftable repository git reads, logs and all" {
         try tx.commit(io, .{ .who = fixtureWho(1_700_000_200), .message = "branch: made" });
     }
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.delete("refs/heads/doomed", .must_exist);
         try tx.commit(io, .{ .who = fixtureWho(1_700_000_300), .message = "branch: deleted" });
@@ -268,7 +268,7 @@ test "a table written for a transaction is the table git writes for it" {
     {
         const blob_oid = try hash_mod.Oid.parse(.sha1, blob_text);
         const tag_oid = try hash_mod.Oid.parse(.sha1, tag_text);
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         var names: [120][16]u8 = undefined;
         for (0..120) |i| {
@@ -316,7 +316,7 @@ test "a held tables.list.lock refuses the transaction and changes nothing" {
     const blocker = try tmp.dir.createFile(io, ".git/reftable/tables.list.lock", .{ .exclusive = true });
     blocker.close(io);
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/heads/main", .{ .direct = hash_mod.Oid.zero(.sha1) });
         try expect.failure(error.LockHeld, tx.commit(io, null));
@@ -337,20 +337,20 @@ test "a name and a directory of names conflict with what is already there" {
     defer repo.deinit(io);
     const one = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1')));
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/heads/a", .{ .direct = one });
         try tx.commit(io, null);
     }
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/heads/a/b", .{ .direct = one });
         try expect.failure(error.RefNameConflict, tx.commit(io, null));
     }
     {
         // Deleting the one in the way in the same transaction is allowed.
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.delete("refs/heads/a", .must_exist);
         try tx.create("refs/heads/a-b", .{ .direct = one });
@@ -376,7 +376,7 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
     var line_buf: [64]u8 = undefined;
     const want_line = try std.mem.print(&line_buf, "{s}\n", .{tip_text});
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         // git's "refusing to update pseudoref": fetch and merge write these
         // files themselves.
@@ -411,7 +411,7 @@ test "FETCH_HEAD and MERGE_HEAD are files no transaction writes, and the other p
     try expect.equal(@as(usize, 0), fetch_log.entries.len);
 
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try expect.failure(error.InvalidRefName, tx.delete("MERGE_HEAD", .{ .matches = tip }));
         try tx.delete("CHERRY_PICK_HEAD", .must_exist);
@@ -438,7 +438,7 @@ test "git waits on the lock a prepared transaction holds, and reads the result" 
 
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(null);
     defer tx.deinit(io);
     try tx.create("refs/heads/ours", .{ .direct = tip });
     try tx.prepare(io);
@@ -538,7 +538,7 @@ test "whether a ref has a log is told by one entry of it, however long the log" 
         for (names) |name| try std.testing.expect(try store.logExists(counted, io, name));
         // One ref every policy logs, and one logged for its log alone.
         for (names) |name| {
-            var tx = store.begin(counted);
+            var tx = store.begin(counted, null);
             defer tx.deinit(io);
             try tx.update(name, .{ .direct = moved }, .any);
             try tx.commit(io, .{ .who = fixtureWho(1_700_000_000), .message = "moved" });
@@ -578,7 +578,7 @@ test "the directories refs share are looked up once for a transaction that creat
         defer faults.deinit();
         var repo = try threeTables(gpa, io, tmp.dir);
         defer repo.deinit(io);
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(faults.io());
         for (0..200) |i| {
             var name: [64]u8 = undefined;
@@ -622,7 +622,7 @@ fn addLogTable(gpa: Allocator, io: Io, dir: Io.Dir, options: reftablestack_mod.O
 }
 
 fn createMain(io: Io, repo: *repo_mod.Repository) refs.TransactionError!void {
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(null);
     defer tx.deinit(io);
     try tx.create("refs/heads/main", .{ .direct = hash_mod.Oid.zero(.sha1) });
     try tx.commit(io, null);
@@ -755,9 +755,8 @@ test "an update goes through HEAD, a deletion takes its log, and the hook hears 
     };
     const fixed: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
     for (steps) |step| {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(&runner);
         defer tx.deinit(io);
-        tx.hooks = &runner;
         try tx.change(step.name, step.new, step.expected, .{ .no_deref = step.no_deref });
         try tx.commit(io, if (step.message) |m| .{ .who = fixed, .message = m } else null);
     }
@@ -829,7 +828,7 @@ test "a linked worktree keeps its own HEAD in its own stack, both ways" {
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/heads/ours", .{ .direct = tip });
         try tx.commit(io, .{ .who = fixtureWho(1_700_000_000), .message = "branch: Created from main" });
@@ -861,7 +860,7 @@ test "a linked worktree keeps its own HEAD in its own stack, both ways" {
     try std.testing.expectEqualStrings("refs/heads/ours", head.name);
     try std.testing.expect(head.oid.eql(tip));
     {
-        var tx = linked.beginRefs();
+        var tx = linked.beginRefs(null);
         defer tx.deinit(io);
         try tx.create("refs/bisect/good", .{ .direct = tip });
         try tx.change("HEAD", .{ .direct = tip }, .any, .{ .no_deref = true });
@@ -897,7 +896,7 @@ fn threeTables(gpa: Allocator, io: Io, dir: Io.Dir) !repo_mod.Repository {
     options.auto_compact = false;
     repo.refStore().configureReftable(options);
     for ([_][]const u8{ "refs/heads/main", "refs/heads/topic" }) |name| {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.create(name, .{ .direct = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1'))) });
         try tx.commit(io, null);
@@ -970,7 +969,7 @@ test "a table whose list was never put in place is not left behind" {
     var repo = try threeTables(gpa, io, tmp.dir);
     defer repo.deinit(io);
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(h.io());
         try tx.create("refs/heads/more", .{ .direct = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2'))) });
         try expect.failure(error.InputOutput, tx.commit(h.io(), null));

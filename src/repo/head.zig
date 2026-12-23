@@ -23,6 +23,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
 const config_mod = @import("../config/config.zig");
+const hooks = @import("../hooks.zig");
 const repo_mod = @import("repo.zig");
 const fs = @import("../fs/fs.zig");
 const state_file = @import("state.zig");
@@ -74,10 +75,12 @@ pub fn read(gpa: Allocator, io: Io, repo: *Repository) refs_mod.ReadError!Head {
     }
 }
 
-/// What a moved ref's log line says.
+/// What a moved ref's log line says, and the hooks told of the move.
 pub const Log = struct {
     who: object.Signature,
     message: []const u8,
+    /// Told of the move by `reference-transaction`, or `null` for no hook.
+    hooks: ?*hooks.Runner,
 };
 
 /// Move `HEAD` from where `from` says it is to `new`: the branch it names,
@@ -90,16 +93,17 @@ pub fn advance(io: Io, repo: *Repository, from: Head, new: Oid, log: Log) Self.E
     // A move to where it already is changes no ref. git still writes the
     // line to `HEAD`'s log when `HEAD` names a branch, because its update of
     // `HEAD` through the branch is logged on its own; a detached `HEAD` that
-    // stays put logs nothing.
+    // stays put logs nothing. git tells the hook of it as of any move, so
+    // with one the transaction is made, which logs the same.
     if (from.oid) |old| {
-        if (old.eql(new)) {
+        if (log.hooks == null and old.eql(new)) {
             if (from.branch != null) try appendHeadLog(io, repo, old, new, log);
             return;
         }
     }
     const policy = repo.reflogPolicy();
     const expected: refs_mod.Expected = if (from.oid) |oid| .{ .matches = oid } else .must_not_exist;
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
     // The branch `HEAD` names is moved through `HEAD`, and the transaction
     // writes the line to both logs.
@@ -109,18 +113,40 @@ pub fn advance(io: Io, repo: *Repository, from: Head, new: Oid, log: Log) Self.E
 
 /// Point `HEAD` straight at `new`, detaching it, with a line in its log.
 pub fn detach(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Error!void {
-    var tx = repo.beginRefs();
+    return detachExpecting(io, repo, old, .{ .expected = .any, .new = new }, log);
+}
+
+/// `detach` as git's `reset_working_tree` makes it for a rebase: it expects
+/// `HEAD` to be at `old`, which the line `reference-transaction` is told
+/// then shows.
+pub fn detachFrom(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Error!void {
+    const expected: refs_mod.Expected = if (log.hooks == null) .any else if (old) |oid| .{ .matches = oid } else .any;
+    return detachExpecting(io, repo, old, .{ .expected = expected, .new = new }, log);
+}
+
+fn detachExpecting(io: Io, repo: *Repository, old: ?Oid, inputs: MoveInputs, log: Log) Self.Error!void {
+    const new = inputs.new;
+    var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
-    try tx.change("HEAD", .{ .direct = new }, .any, .{ .no_deref = true });
+    try tx.change("HEAD", .{ .direct = new }, inputs.expected, .{ .no_deref = true });
     try tx.commit(io, null);
     try appendHeadLog(io, repo, old, new, log);
+}
+
+/// Remove `AUTO_MERGE` where git's `remove_branch_state` and
+/// `remove_merge_branch_state` do and this library, asked to run no hook,
+/// leaves it: nothing without a runner. git removes it whether or not it is
+/// there, and tells `reference-transaction` each time.
+pub fn dropAutoMerge(io: Io, repo: *Repository, runner: ?*hooks.Runner) refs_mod.TransactionError!void {
+    if (runner == null) return;
+    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, runner);
 }
 
 /// Make `HEAD` name `branch` again, with a line in its log from `old` to
 /// what the branch holds; none for a branch not born yet, as git's
 /// `symbolic-ref` writes none.
 pub fn attach(io: Io, repo: *Repository, branch: []const u8, old: ?Oid, log: Log) Self.Error!void {
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .symbolic = branch }, .any);
     try tx.commit(io, null);
@@ -130,16 +156,17 @@ pub fn attach(io: Io, repo: *Repository, branch: []const u8, old: ?Oid, log: Log
     try appendHeadLog(io, repo, old, target.oid, log);
 }
 
-/// The expected current value and replacement object.
-pub const MoveInputs = struct { expected: refs_mod.Expected, new: Oid };
+/// The expected current value and replacement object, and whether a hook is
+/// not told the value expected: `EditOptions.untold_old`.
+pub const MoveInputs = struct { expected: refs_mod.Expected, new: Oid, untold_old: bool = false };
 
 /// Move a branch that `HEAD` does not name, with a line in its log.
 pub fn moveBranch(io: Io, repo: *Repository, branch: []const u8, inputs: MoveInputs, log: Log) Self.Error!void {
     const expected = inputs.expected;
     const new = inputs.new;
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
-    try tx.update(branch, .{ .direct = new }, expected);
+    try tx.change(branch, .{ .direct = new }, expected, .{ .untold_old = inputs.untold_old });
     try tx.commit(io, .{ .who = log.who, .message = log.message, .policy = repo.reflogPolicy() });
 }
 

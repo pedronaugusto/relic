@@ -69,6 +69,7 @@ const config_mod = @import("../config/config.zig");
 const warning = @import("../report.zig").warning;
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
+const hooks = @import("../hooks.zig");
 const submodule = @import("../submodule/submodule.zig");
 
 const Oid = hash.Oid;
@@ -160,6 +161,9 @@ pub const Options = struct {
     /// Who the refs a remote helper's import writes are logged as, and the
     /// refs a push to a repository on this machine writes there.
     who: ?object.Signature = null,
+    /// `repository`'s hooks, told of the refs a remote helper's import and
+    /// push write there: `reference-transaction`.
+    hooks: ?*hooks.Runner = null,
     /// `receive_pack.Options.filters`, for a push to a repository on this
     /// machine. Its default is that repository's own drivers.
     receive_filters: submodule.FilterSource = .configured,
@@ -270,6 +274,7 @@ pub const Session = struct {
             h: *remote_helper.Helper,
             repository: ?*repo_mod.Repository,
             who: ?object.Signature,
+            hooks: ?*hooks.Runner,
             cloning: bool,
         },
     },
@@ -582,6 +587,7 @@ pub const Session = struct {
             .h = h,
             .repository = options.repository,
             .who = options.who,
+            .hooks = options.hooks,
             .cloning = options.cloning,
         } } };
     }
@@ -789,6 +795,7 @@ pub const Session = struct {
                 return helper.h.push(gpa, commands, .{
                     .repo = helper.repository,
                     .who = request.who,
+                    .hooks = helper.hooks,
                     .atomic = request.atomic,
                     .push_options = request.push_options,
                     .push_cert = request.push_cert,
@@ -907,6 +914,7 @@ pub const Session = struct {
                 try helper.h.fetch(wants.items, .{
                     .repo = helper.repository,
                     .who = helper.who,
+                    .hooks = helper.hooks,
                     .cloning = helper.cloning,
                     .follow_tags = request.include_tag,
                     .deepen = request.deepen,

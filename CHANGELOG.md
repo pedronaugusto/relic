@@ -54,8 +54,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.clone.Options.native_filters` is `filters`, a `transport.clone.FilterSource`. Migration: `.filters = .{ .loader = &loader }`; drop the field where it was null.
 - `filters` in the options of `submodule.StatusProbe`, `deinit`, `update` and `Mover`, `transport.receive_pack` and `http_backend`, and `receive_filters` of `transport.Options` and `transport.push`, are a `submodule.FilterSource`. Migration: null is `.configured`, the default; `&loader` is `.{ .loader = &loader }`.
 - `submodule.loadFilters` takes a `submodule.FilterSource` and returns null for `.none`. Migration: pass `.configured` for null, and unwrap the result.
-- `hooks` has no default in `transport.clone.Options`, `submodule.UpdateOptions`, `commit.stash.StoreOptions` and `DropOptions`, `commit.replay.UpdateOptions`, `maintenance.GcOptions` and `maintenance.RunOptions`. Migration: write `.hooks = null` to run none.
 - `rev_walk.bisect.RunOptions.programs` was not optional; `grants.programs` is, and `rev_walk.bisect.Error` gains `ProgramsNotGranted`. Migration: give `grants.programs`, and name the error in a switch.
+- `repo.Repository.beginRefs` and `refs.Store.begin` take a `?*repo.hooks.Runner` last, and `refs.Transaction.hooks` and `refs.RootRefs.hooks` are set only through it. Migration: pass the runner you assigned to `hooks`, or `null`.
+- `refs.Store.deleteRefs`, `renameRef` and `copyRef` take `log` and `hooks` in one struct, and `refs.RootRefs.write` takes `oid` and `hooks` in one. `refs.Store.writeInitial` and `refs.RootRefs.delete` take a `?*repo.hooks.Runner` last. Migration: name the fields, and give the runner, or `null` to run no hook.
+- `hooks` has no default in `commit.head.Log`, `refs.PackOptions`, and the options of `commit.branch`, `commit.notes`, `commit.replay.updateRefs`, `commit.stash.store`, `drop` and `clear`, `maintenance.gc`, `run` and `packRefs`. Migration: write `.hooks = null`, or the runner.
+- `hooks` has no default in the options of `transport.fetch`, `push`, `clone` and `bundle_uri`, `fast.importer`, and `transport.remote_helper.FetchOptions` and `PushOptions`. Migration: write `.hooks = null`, or the runner.
+- `hooks` has no default in `submodule.UpdateOptions`, `MoverOptions`, `BranchOptions`, `CloneRequest` and `FetchRequest`. Migration: write `.hooks = null`; a `submodule.Transport` of your own passes the request's `hooks` on.
+- `commit.notes.Notes.commit`, `mergeCommit`, `mergeAbort` and `TextconvCaches.init`, `commit.sequencer.quit` and `commit.merging.removeMergeState` take a `?*repo.hooks.Runner` last. Migration: pass the runner, or `null`.
+- `transport.fetch.Error` and `transport.push.Error` hold `repo.hooks.InitError`. Migration: add its names to a switch without an `else`.
 
 ### Added
 
@@ -80,8 +86,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Grants`: what an operation may run, `.none` for nothing.
 - `.configured` for an operation's filters: the drivers the repository's configuration names, loaded for the call.
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
-
-(`repo.Filters` is already under Added with `loadWorktree`.)
+- An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
+- `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 
 ### Changed
 
@@ -89,6 +95,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation with a `who` reads a revision's `@{<date>}` against that time and zone.
 - `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
 - `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
+- `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
+- `transport.pull` updates submodules with the hooks its merge is given.
 
 ### Fixed
 
@@ -114,6 +122,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A changed-path filter or stored bitmap that does not read is computed again by the writers.
 - A rebase asked over a file under a required filter that may not run is `error.UnsupportedAttribute`, as git stops where such a filter fails.
 - `archive` writes no file into the repository it reads.
+- `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
+- A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 
 ## [0.31.1] - 2026-12-23
 

@@ -36,6 +36,8 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const hash = @import("../../hash/hash.zig");
+const hooks = @import("../../hooks.zig");
 const bundle = @import("../bundle.zig");
 const transport = @import("../transport.zig");
 const repo_mod = @import("../../repo/repo.zig");
@@ -48,6 +50,7 @@ const decimal = @import("../../text.zig").decimal;
 const warning = @import("../../report.zig").warning;
 const sorting = @import("../../sorting.zig");
 
+const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 
 /// Errors that stop a bundle URI's fetch; anything else that goes wrong
@@ -179,6 +182,9 @@ pub const Options = struct {
     transport: transport.Options,
     /// Who `fetch.bundleCreationToken`'s and the refs' updates are written as.
     who: object.Signature,
+    /// Told by `reference-transaction` of each ref under `refs/bundles/`, or
+    /// `null` for no hook.
+    hooks: ?*hooks.Runner,
 };
 
 /// git's `fetch_bundle_uri`: every bundle `uri` leads to, unbundled into
@@ -487,9 +493,16 @@ const Run = struct {
             };
             if (!here) continue;
             const name = try std.mem.concat(run.arena, u8, &.{ "refs/bundles/", ref.name["refs/".len..] });
-            var tx = repo.refStore().begin(run.gpa);
+            // git reads what the ref holds and expects it, which the hook's
+            // line then shows.
+            const old: ?Oid = if (run.options.hooks == null) null else repo.refStore().readOid(run.arena, io, name) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            var tx = repo.refStore().begin(run.gpa, run.options.hooks);
             defer tx.deinit(io);
-            tx.update(name, .{ .direct = ref.oid }, .any) catch |err| switch (err) {
+            tx.update(name, .{ .direct = ref.oid }, if (old) |oid| .{ .matches = oid } else .any) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };

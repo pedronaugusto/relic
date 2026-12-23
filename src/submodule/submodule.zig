@@ -64,7 +64,9 @@ const three_way = @import("../merge/three_way.zig");
 const branch_mod = @import("../commit/branch.zig");
 const merging = @import("../commit/merging.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
+const lent_runner = @import("lent_runner.zig");
 const hooks_mod = @import("../hooks.zig");
+const head_mod = @import("../repo/head.zig");
 const warning = @import("../report.zig").warning;
 const gitdate = @import("../text.zig").date;
 
@@ -1848,6 +1850,9 @@ pub const CloneRequest = struct {
     /// clones it then keeps safe, and a clone runs without progress or a
     /// prompt, which answer on the caller's task.
     beside: bool = false,
+    /// `UpdateOptions.hooks`, for the hooks of the repository the clone
+    /// makes.
+    hooks: ?hooks_mod.Options,
 
     pub const Within = struct { name: []const u8, superproject: *Repository };
 };
@@ -1857,6 +1862,8 @@ pub const FetchRequest = struct {
     repo: *Repository,
     remote: []const u8,
     want: ?Oid = null,
+    /// `repo`'s hooks, or `null` for none.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// Errors a `Transport` may give. Its own detail is its to keep.
@@ -1932,7 +1939,8 @@ pub const UpdateOptions = struct {
     reflog_action: ?[]const u8 = null,
     /// Each submodule's own hooks, run as a `hooks.Runner` made for its
     /// repository with `programs` and these options runs them, as git's
-    /// `checkout`, `merge` and `rebase` run them inside the submodule: a
+    /// `clone`, `fetch`, `checkout`, `merge` and `rebase` run them inside
+    /// the submodule: `reference-transaction` is told of each ref moved, a
     /// checkout update runs `post-checkout` with the `HEAD` before it, the
     /// commit and `1`, and a merge or rebase update hands the runner to
     /// the merge or the rebase in its `grants`. A failed `post-checkout`
@@ -2141,13 +2149,13 @@ fn updateOne(
         null
     else
         (try headOf(gpa, io, &sub)) orelse return refuse(options.refusal, display, "HEAD", error.NoCurrentRevision);
-    const target = if (options.remote) try remoteTip(arena, gpa, io, repo, &sub, item, options) else item.recorded;
+    const target = if (options.remote) try remoteTip(arena, gpa, io, repo, &sub, item, hooks, options) else item.recorded;
 
     if (current == null or !current.?.eql(target) or options.force) {
         var filters = try loadFilters(arena, gpa, io, &sub, options.filters);
         defer if (filters) |*f| f.deinit(io);
         const using: Using = .{ .hooks = hooks, .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none };
-        try ensureCommit(arena, gpa, io, repo, &sub, item.module, target, display, options);
+        try ensureCommit(arena, gpa, io, repo, &sub, item.module, target, display, hooks, options);
         switch (strategy) {
             .checkout => {
                 var refusal: Refusal = .{};
@@ -2369,7 +2377,7 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
         errdefer if (was_empty) fs.removeLeftoverTree(io, where.base.get(), target);
         const dir = try where.base.get().openDir(io, target, .{ .iterate = true });
         errdefer dir.close(io);
-        transport.clone(gpa, io, .{ .url = url, .git_dir = .of(dir), .within = .{ .name = item.module.name, .superproject = repo }, .beside = beside }) catch |err| switch (err) {
+        transport.clone(gpa, io, .{ .url = url, .git_dir = .of(dir), .within = .{ .name = item.module.name, .superproject = repo }, .beside = beside, .hooks = options.hooks }) catch |err| switch (err) {
             error.TransportFailed => return refuse(options.refusal, display, url, error.TransportFailed),
             else => |e| return e,
         };
@@ -2389,14 +2397,14 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
 /// git's `update_submodule` under `--remote`: what the submodule's
 /// remote-tracking branch names, once `fetch` has fetched from its
 /// default remote as git's plain `fetch` there does.
-fn remoteTip(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sub: *Repository, item: *const Pending, options: UpdateOptions) Error!Oid {
+fn remoteTip(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sub: *Repository, item: *const Pending, runner: ?*hooks_mod.Runner, options: UpdateOptions) Error!Oid {
     const remote = try moduleRemote(arena, io, repo, sub, item.module);
     const branch = try remoteBranch(arena, io, repo, item.module, item.display, options.refusal);
     const ref = try arena.print("refs/remotes/{s}/{s}", .{ remote, branch });
     if (options.fetch) {
         const transport = options.transport orelse return refuse(options.refusal, item.display, ref, error.NotFetched);
         const from = try defaultRemote(arena, io, sub);
-        transport.fetch(gpa, io, .{ .repo = sub, .remote = from }) catch |err| switch (err) {
+        transport.fetch(gpa, io, .{ .repo = sub, .remote = from, .hooks = runner }) catch |err| switch (err) {
             error.TransportFailed => return refuse(options.refusal, item.display, from, error.TransportFailed),
             else => |e| return e,
         };
@@ -2472,12 +2480,12 @@ fn correctCoreWorktree(arena: Allocator, gpa: Allocator, io: Io, repo: *const Re
 
 /// Make sure the submodule's repository has `commit`, fetching it through
 /// the transport when there is one and `fetch` is on.
-fn ensureCommit(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sub: *Repository, module: *const gitmodules.Submodule, commit: Oid, display: []const u8, options: UpdateOptions) Error!void {
+fn ensureCommit(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sub: *Repository, module: *const gitmodules.Submodule, commit: Oid, display: []const u8, runner: ?*hooks_mod.Runner, options: UpdateOptions) Error!void {
     if (try sub.objectDatabase().exists(io, commit)) return;
     var hex: [hash.max_hex_len]u8 = undefined;
     const transport = (if (options.fetch) options.transport else null) orelse return refuse(options.refusal, display, commit.hex(&hex), error.CommitMissing);
     const remote = try moduleRemote(arena, io, repo, sub, module);
-    transport.fetch(gpa, io, .{ .repo = sub, .remote = remote, .want = commit }) catch |err| switch (err) {
+    transport.fetch(gpa, io, .{ .repo = sub, .remote = remote, .want = commit, .hooks = runner }) catch |err| switch (err) {
         error.TransportFailed => return refuse(options.refusal, display, remote, error.TransportFailed),
         else => |e| return e,
     };
@@ -2551,7 +2559,7 @@ fn checkoutCommit(
         try arena.dupe(u8, old.hex(&from_hex))
     else
         "HEAD";
-    var tx = sub.beginRefs();
+    var tx = sub.beginRefs(using.hooks);
     defer tx.deinit(io);
     // A submodule is left on a detached `HEAD`, as `git submodule update`
     // leaves it, not with its branch moved.
@@ -2564,6 +2572,8 @@ fn checkoutCommit(
     try tx.commit(io, log);
 
     const runner = using.hooks orelse return;
+    // git's `remove_branch_state` drops it twice.
+    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, runner);
     const ran = try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch);
     if (ran.failure) |failure| {
         if (options.hook_failure) |out| out.* = failure;
@@ -2658,6 +2668,10 @@ pub const MoverOptions = struct {
     /// The permission to run the filters a submodule's files are written
     /// through. `null` passes over those that are not required.
     programs: ?program.Programs,
+    /// The superproject's runner: each submodule moved runs its own hooks
+    /// with the same permission and options, `reference-transaction` told of
+    /// its `HEAD`. `null` runs none.
+    hooks: ?*hooks_mod.Runner,
     /// Each submodule's filters: by default the drivers its own
     /// configuration names.
     filters: FilterSource = .configured,
@@ -2880,11 +2894,14 @@ pub const Mover = struct {
 
     /// `update-ref --no-deref HEAD <commit>` in the submodule.
     fn detach(m: *Mover, io: Io, sub: *Repository, to: Oid) MoveError!void {
-        var tx = sub.beginRefs();
+        var runner = try lent_runner.ownRunner(io, sub, m.options.hooks);
+        defer if (runner) |*r| r.deinit();
+        var tx = sub.beginRefs(if (runner) |*r| r else null);
         defer tx.deinit(io);
         try tx.change("HEAD", .{ .direct = to }, .any, .{ .no_deref = true });
         const log: ?refs_mod.LogMessage = if (m.options.who) |who| .{ .who = who, .message = "", .policy = sub.reflogPolicy() } else null;
         try tx.commit(io, log);
+        try lent_runner.takeOutput(&runner, m.options.hooks);
     }
 
     /// The submodule's `.git` file, its directory once empty, and its
@@ -2954,6 +2971,10 @@ pub fn branchesRecurse(config: *const config_mod.Config, explicit: bool) Self.Er
 pub const BranchOptions = struct {
     /// Who each reflog line is by.
     who: object.Signature,
+    /// The superproject's runner, told by `reference-transaction` of its
+    /// branch; each submodule runs its own hooks of its, with the same
+    /// permission and options. `null` runs none.
+    hooks: ?*hooks_mod.Runner,
     /// `-f`.
     force: bool = false,
     /// As `commit.branch.Options.track`; `null` takes
@@ -3033,6 +3054,7 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
     }
     var created = try branch_mod.create(gpa, io, repo, .{ .name = at.name, .start = at.start }, .{
         .who = options.who,
+        .hooks = options.hooks,
         .force = options.force,
         .track = .never,
         .dry_run = dry_run,
@@ -3049,7 +3071,12 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
             .prefix = try arena.print("{s}{s}/", .{ at.prefix, s.path }),
             .depth = at.depth + 1,
         };
-        try branchesIn(gpa, io, &s.repo.?, inner, options, false);
+        var own = options;
+        var runner = try lent_runner.ownRunner(io, &s.repo.?, options.hooks);
+        defer if (runner) |*r| r.deinit();
+        own.hooks = if (runner) |*r| r else null;
+        try branchesIn(gpa, io, &s.repo.?, inner, own, false);
+        try lent_runner.takeOutput(&runner, options.hooks);
     }
 }
 

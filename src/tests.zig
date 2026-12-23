@@ -302,6 +302,7 @@ test {
         _ = @import("testing/rebase_settings.zig");
         _ = @import("testing/rebase_apply.zig");
         _ = @import("testing/branch.zig");
+        _ = @import("testing/ref_transactions.zig");
         _ = @import("testing/follow.zig");
         _ = @import("testing/textconv.zig");
         _ = @import("testing/hunk_headers.zig");

@@ -656,8 +656,9 @@ pub const Notes = struct {
 
     /// `commit_notes`: when anything changed, a commit of the tree on top
     /// of the ref, and the ref moved to it with `notes: <msg>` in its log.
-    /// `null` when nothing changed.
-    pub fn commit(t: *Notes, io: Io, msg: []const u8, who: object.Signature) Self.Error!?Oid {
+    /// `null` when nothing changed. `runner`'s `reference-transaction` hook
+    /// is told of the move.
+    pub fn commit(t: *Notes, io: Io, msg: []const u8, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!?Oid {
         if (!t.dirty) return null;
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(t.gpa);
@@ -668,7 +669,7 @@ pub const Notes = struct {
         const result = try t.commitWith(io, parents, text.items, who);
         const log = try std.mem.concat(t.gpa, u8, &.{ "notes: ", text.items });
         defer t.gpa.free(log);
-        try updateRef(io, t.repo, t.ref, result, .any, log, who);
+        try updateRef(io, t.repo, t.ref, .{ .new = result, .expected = .any }, .{ .who = who, .message = log, .hooks = runner });
         return result;
     }
 
@@ -850,11 +851,11 @@ const Stack = struct {
     }
 };
 
-fn updateRef(io: Io, repo: *Repository, name: []const u8, new: Oid, expected: refs_mod.Expected, log: []const u8, who: object.Signature) Error!void {
-    var tx = repo.beginRefs();
+fn updateRef(io: Io, repo: *Repository, name: []const u8, moving: head_mod.MoveInputs, log: head_mod.Log) Error!void {
+    var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
-    try tx.update(name, .{ .direct = new }, expected);
-    try tx.commit(io, .{ .who = who, .message = log, .policy = repo.reflogPolicy() });
+    try tx.update(name, .{ .direct = moving.new }, moving.expected);
+    try tx.commit(io, .{ .who = log.who, .message = log.message, .policy = repo.reflogPolicy() });
 }
 
 // ---------------------------------------------------------------------------
@@ -875,13 +876,16 @@ pub const TextconvCaches = struct {
     gpa: Allocator,
     repo: *Repository,
     who: object.Signature,
+    /// Told of each cache's ref by `reference-transaction`, or `null` for no
+    /// hook.
+    hooks: ?*hooks_mod.Runner,
     caches: std.StringHashMapUnmanaged(*Entry) = .empty,
     interface: textconv_mod.Cache = .{ .vtable = &.{ .get = getText, .put = putText } },
 
     const Entry = struct { notes: Notes, validity: []const u8 };
 
-    pub fn init(gpa: Allocator, repo: *Repository, who: object.Signature) TextconvCaches {
-        return .{ .gpa = gpa, .repo = repo, .who = who };
+    pub fn init(gpa: Allocator, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) TextconvCaches {
+        return .{ .gpa = gpa, .repo = repo, .who = who, .hooks = runner };
     }
 
     pub fn deinit(c: *TextconvCaches) void {
@@ -960,7 +964,7 @@ pub const TextconvCaches = struct {
         const note = try c.repo.objectDatabase().write(io, .blob, text);
         try entry.notes.add(io, key.blob, note, .overwrite);
         const commit = try entry.notes.commitWith(io, &.{}, entry.validity, c.who);
-        try updateRef(io, c.repo, entry.notes.ref, commit, .any, "update notes cache", c.who);
+        try updateRef(io, c.repo, entry.notes.ref, .{ .new = commit, .expected = .any }, .{ .who = c.who, .message = "update notes cache", .hooks = c.hooks });
         entry.notes.dirty = false;
     }
 
@@ -1004,6 +1008,9 @@ pub const WriteOptions = struct {
     allow_empty: bool = false,
     /// `-f`: `add` over a note that is there.
     force: bool = false,
+    /// Told of the notes ref by `reference-transaction`, or `null` for no
+    /// hook.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// What `add` or `append` did.
@@ -1069,11 +1076,11 @@ fn writeNote(comptime verb: []const u8, io: Io, t: *Notes, obj: Oid, text: []con
     if (text.len != 0 or options.allow_empty) {
         const blob = try t.repo.objectDatabase().write(io, .blob, text);
         try t.add(io, obj, blob, .overwrite);
-        _ = try t.commit(io, "Notes added by 'git notes " ++ verb ++ "'", options.who);
+        _ = try t.commit(io, "Notes added by 'git notes " ++ verb ++ "'", options.who, options.hooks);
         return .added;
     }
     _ = try t.remove(io, obj);
-    _ = try t.commit(io, "Notes removed by 'git notes " ++ verb ++ "'", options.who);
+    _ = try t.commit(io, "Notes removed by 'git notes " ++ verb ++ "'", options.who, options.hooks);
     return .removed;
 }
 
@@ -1106,6 +1113,8 @@ pub const RefOptions = struct {
     force: bool = false,
     /// `remove --ignore-missing`.
     ignore_missing: bool = false,
+    /// As `WriteOptions.hooks`.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// What a rewrite copies notes with: who commits the notes refs it changes,
@@ -1118,6 +1127,8 @@ pub const RewriteOptions = struct {
     /// The notes commit's message, in place of the command's own: `git am
     /// --rebasing` writes `Notes added by 'git rebase'`.
     message: ?[]const u8 = null,
+    /// As `WriteOptions.hooks`: each ref that changes is told of alone.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// git's `copy_note_for_rewrite` after `options.command` rewrote commits: each old
@@ -1176,7 +1187,7 @@ pub fn copyForRewrite(
             error.CombineFailed => {},
             else => |other| return other,
         };
-        _ = try t.commit(io, msg, options.who);
+        _ = try t.commit(io, msg, options.who, options.hooks);
     }
 }
 
@@ -1200,7 +1211,7 @@ fn addRefsByGlob(arena: Allocator, io: Io, repo: *Repository, refs: *std.ArrayLi
 }
 
 /// `git notes copy`: `from`'s note onto `to`.
-pub const CopyRefOptions = struct { from: Oid, to: Oid, ref: ?[]const u8 = null, who: object.Signature, force: bool = false };
+pub const CopyRefOptions = struct { from: Oid, to: Oid, ref: ?[]const u8 = null, who: object.Signature, force: bool = false, hooks: ?*hooks_mod.Runner };
 pub fn copy(gpa: Allocator, io: Io, repo: *Repository, options: CopyRefOptions) Self.Error!void {
     const from = options.from;
     const to = options.to;
@@ -1211,7 +1222,7 @@ pub fn copy(gpa: Allocator, io: Io, repo: *Repository, options: CopyRefOptions) 
     if (try t.get(io, to) != null and !options.force) return error.NoteExists;
     const note = (try t.get(io, from)) orelse return error.NoteNotFound;
     try t.add(io, to, note, .overwrite);
-    _ = try t.commit(io, "Notes added by 'git notes copy'", options.who);
+    _ = try t.commit(io, "Notes added by 'git notes copy'", options.who, options.hooks);
 }
 
 /// `git notes remove`: the notes on `objects`. Without `ignore_missing`,
@@ -1228,13 +1239,13 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, objects: []const Oid, o
         if (try t.remove(io, o)) removed += 1 else missing = true;
     }
     if (missing and !options.ignore_missing) return error.NoteNotFound;
-    _ = try t.commit(io, "Notes removed by 'git notes remove'", options.who);
+    _ = try t.commit(io, "Notes removed by 'git notes remove'", options.who, options.hooks);
     return removed;
 }
 
 /// `git notes prune`: drop the notes on objects the repository does not
 /// have. The objects are returned, the caller's.
-pub const PruneOptions = struct { ref: ?[]const u8 = null, who: object.Signature, dry_run: bool = false };
+pub const PruneOptions = struct { ref: ?[]const u8 = null, who: object.Signature, dry_run: bool = false, hooks: ?*hooks_mod.Runner };
 pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) Self.Error![]Oid {
     const dry_run = options.dry_run;
     const ref = try refFor(gpa, repo, options.ref);
@@ -1243,7 +1254,7 @@ pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) S
     defer t.deinit();
     const gone = try t.prune(gpa, io, .{ .dry_run = dry_run });
     errdefer gpa.free(gone);
-    if (!dry_run) _ = try t.commit(io, "Notes removed by 'git notes prune'", options.who);
+    if (!dry_run) _ = try t.commit(io, "Notes removed by 'git notes prune'", options.who, options.hooks);
     return gone;
 }
 
@@ -1411,6 +1422,9 @@ pub const MergeOptions = struct {
     /// `-s`; `null` reads `notes.<name>.mergeStrategy`, then
     /// `notes.mergeStrategy`, then `manual`.
     strategy: ?Strategy = null,
+    /// As `WriteOptions.hooks`, and of `NOTES_MERGE_PARTIAL` and
+    /// `NOTES_MERGE_REF` where the merge stops.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// What a merge did.
@@ -1542,11 +1556,13 @@ pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, o
             result = try t.commitWith(io, &.{ local.?, remote.? }, commit_msg.items, options.who);
         }
     }
+    const moving: head_mod.MoveInputs = .{ .new = result, .expected = .any };
+    const line: head_mod.Log = .{ .who = options.who, .message = log, .hooks = options.hooks };
     if (conflicts.items.len == 0) {
-        try updateRef(io, repo, local_ref, result, .any, log, options.who);
+        try updateRef(io, repo, local_ref, moving, line);
     } else {
-        try updateRef(io, repo, ref_names.Root.notes_merge_partial.name(), result, .any, log, options.who);
-        var tx = repo.beginRefs();
+        try updateRef(io, repo, ref_names.Root.notes_merge_partial.name(), moving, line);
+        var tx = repo.beginRefs(options.hooks);
         defer tx.deinit(io);
         try tx.change(ref_names.Root.notes_merge_ref.name(), .{ .symbolic = local_ref }, .any, .{ .no_deref = true });
         try tx.commit(io, null);
@@ -1710,8 +1726,9 @@ fn writeConflict(gpa: Allocator, io: Io, repo: *Repository, p: Pair, local_ref: 
 /// `git notes merge --commit`: the notes resolved in
 /// `NOTES_MERGE_WORKTREE` added to the partial merge, committed with its
 /// message and parents, and the local ref moved to it; then the merge's
-/// state removed. Returns the commit.
-pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature) Self.Error!Oid {
+/// state removed. Returns the commit. `runner`'s `reference-transaction`
+/// hook is told of the local ref, then of what `mergeAbort` removes.
+pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!Oid {
     const kind = repo.objectFormat();
     const partial = (try repo.refStore().root().read(gpa, io, .notes_merge_partial)) orelse return error.NoMergeInProgress;
     const found = try repo.objectDatabase().read(io, partial);
@@ -1755,17 +1772,18 @@ pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signat
     defer gpa.free(subject);
     const log = try std.mem.concat(gpa, u8, &.{ "notes: ", std.mem.trim(u8, subject, " \t\n\r") });
     defer gpa.free(log);
-    try updateRef(io, repo, local_ref, result, if (parent) |p| .{ .matches = p } else .any, log, who);
-    try mergeAbort(io, repo);
+    try updateRef(io, repo, local_ref, .{ .new = result, .expected = if (parent) |p| .{ .matches = p } else .any }, .{ .who = who, .message = log, .hooks = runner });
+    try mergeAbort(io, repo, runner);
     return result;
 }
 
 /// `git notes merge --abort`: `NOTES_MERGE_PARTIAL` and `NOTES_MERGE_REF`
 /// removed, and the files in `NOTES_MERGE_WORKTREE`; the directory itself
-/// stays, as git leaves it.
-pub fn mergeAbort(io: Io, repo: *Repository) Self.Error!void {
-    try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_partial);
-    try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_ref);
+/// stays, as git leaves it. `runner`'s `reference-transaction` hook is told
+/// of each ref's removal.
+pub fn mergeAbort(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Error!void {
+    try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_partial, runner);
+    try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_ref, runner);
     var dir = repo.gitDirectory().openDir(io, merge_worktree, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => |e| return e,
@@ -1905,31 +1923,31 @@ test "notes added, appended, copied and removed are git's commits, trees and log
                 const msg = try gpa.print("  note {d}  \n\n\n", .{i});
                 defer gpa.free(msg);
                 try t.git.exec(io, &.{ "notes", "add", "-m", msg, hexOf(o, &hex) });
-                _ = try add(gpa, io, &repo, o, .{ .who = fixture_who, .contents = &.{.{ .text = msg }} });
+                _ = try add(gpa, io, &repo, o, .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = msg }} });
             }
             try t.expectSameState(io, &.{"refs/notes/commits"});
 
             // Append, with each separator and with -C.
             try t.git.exec(io, &.{ "notes", "append", "-m", "more", hexOf(objects[3], &hex) });
-            _ = try append(gpa, io, &repo, objects[3], .{ .who = fixture_who, .contents = &.{.{ .text = "more" }} });
+            _ = try append(gpa, io, &repo, objects[3], .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = "more" }} });
             try t.git.exec(io, &.{ "notes", "append", "--separator=--", "-m", "x", "-m", "y", hexOf(objects[4], &hex) });
-            _ = try append(gpa, io, &repo, objects[4], .{ .who = fixture_who, .separator = "--", .contents = &.{ .{ .text = "x" }, .{ .text = "y" } } });
+            _ = try append(gpa, io, &repo, objects[4], .{ .hooks = null, .who = fixture_who, .separator = "--", .contents = &.{ .{ .text = "x" }, .{ .text = "y" } } });
             try t.git.exec(io, &.{ "notes", "append", "--no-separator", "-C", hexOf(objects[9], &hex2), hexOf(objects[5], &hex) });
-            _ = try append(gpa, io, &repo, objects[5], .{ .who = fixture_who, .separator = null, .contents = &.{.{ .blob = objects[9] }} });
+            _ = try append(gpa, io, &repo, objects[5], .{ .hooks = null, .who = fixture_who, .separator = null, .contents = &.{.{ .blob = objects[9] }} });
             try t.git.exec(io, &.{ "notes", "add", "-f", "--allow-empty", "-m", "", hexOf(objects[6], &hex) });
-            _ = try add(gpa, io, &repo, objects[6], .{ .who = fixture_who, .force = true, .allow_empty = true, .contents = &.{.{ .text = "" }} });
+            _ = try add(gpa, io, &repo, objects[6], .{ .hooks = null, .who = fixture_who, .force = true, .allow_empty = true, .contents = &.{.{ .text = "" }} });
             try t.git.exec(io, &.{ "notes", "add", "-f", "-m", "  ", hexOf(objects[7], &hex) });
-            _ = try add(gpa, io, &repo, objects[7], .{ .who = fixture_who, .force = true, .contents = &.{.{ .text = "  " }} });
+            _ = try add(gpa, io, &repo, objects[7], .{ .hooks = null, .who = fixture_who, .force = true, .contents = &.{.{ .text = "  " }} });
             try t.expectSameState(io, &.{"refs/notes/commits"});
-            try expect.failure(error.NoteExists, add(gpa, io, &repo, objects[8], .{ .who = fixture_who, .contents = &.{.{ .text = "z" }} }));
+            try expect.failure(error.NoteExists, add(gpa, io, &repo, objects[8], .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = "z" }} }));
 
             // Copy, onto a note and not.
             try t.git.exec(io, &.{ "notes", "copy", "-f", hexOf(objects[1], &hex2), hexOf(objects[2], &hex) });
-            try copy(gpa, io, &repo, .{ .from = objects[1], .to = objects[2], .who = fixture_who, .force = true });
+            try copy(gpa, io, &repo, .{ .from = objects[1], .to = objects[2], .hooks = null, .who = fixture_who, .force = true });
             const commit_hex = try t.git.line(io, &.{ "rev-parse", "HEAD" });
             defer gpa.free(commit_hex);
             try t.git.exec(io, &.{ "notes", "copy", hexOf(objects[1], &hex), "HEAD" });
-            try copy(gpa, io, &repo, .{ .from = objects[1], .to = try Oid.parse(.sha1, commit_hex), .who = fixture_who });
+            try copy(gpa, io, &repo, .{ .from = objects[1], .to = try Oid.parse(.sha1, commit_hex), .hooks = null, .who = fixture_who });
             try t.expectSameState(io, &.{"refs/notes/commits"});
 
             // Remove most of them again, a missing one ignored, so the fanout
@@ -1947,13 +1965,13 @@ test "notes added, appended, copied and removed are git's commits, trees and log
                 try removing.append(gpa, o);
             }
             try t.git.exec(io, args.items);
-            _ = try remove(gpa, io, &repo, removing.items, .{ .who = fixture_who, .ignore_missing = true });
+            _ = try remove(gpa, io, &repo, removing.items, .{ .hooks = null, .who = fixture_who, .ignore_missing = true });
             try t.expectSameState(io, &.{"refs/notes/commits"});
-            try expect.failure(error.NoteNotFound, remove(gpa, io, &repo, &.{objects[0]}, .{ .who = fixture_who }));
+            try expect.failure(error.NoteNotFound, remove(gpa, io, &repo, &.{objects[0]}, .{ .hooks = null, .who = fixture_who }));
 
             // Under another ref, and shown as git log shows it.
             try t.git.exec(io, &.{ "notes", "--ref=other", "add", "-m", "line one\nline two", "HEAD" });
-            _ = try add(gpa, io, &repo, try Oid.parse(.sha1, commit_hex), .{ .who = fixture_who, .ref = "other", .contents = &.{.{ .text = "line one\nline two" }} });
+            _ = try add(gpa, io, &repo, try Oid.parse(.sha1, commit_hex), .{ .hooks = null, .who = fixture_who, .ref = "other", .contents = &.{.{ .text = "line one\nline two" }} });
             try t.expectSameState(io, &.{ "refs/notes/commits", "refs/notes/other" });
             const shown = try t.git.run(io, &.{ "log", "-1", "--notes", "--notes=other", "--format=medium" });
             defer gpa.free(shown);
@@ -2009,10 +2027,10 @@ test "a notes tree's other entries and unread fanout survive an edit as git keep
                 const msg = try gpa.print("n{d}", .{i});
                 defer gpa.free(msg);
                 try t.git.exec(io, &.{ "notes", "add", "-m", msg, hexOf(o, &hex) });
-                _ = try add(gpa, io, &repo, o, .{ .who = fixture_who, .contents = &.{.{ .text = msg }} });
+                _ = try add(gpa, io, &repo, o, .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = msg }} });
             }
             try t.git.exec(io, &.{ "notes", "remove", hexOf(objects[0], &hex) });
-            _ = try remove(gpa, io, &repo, &.{objects[0]}, .{ .who = fixture_who });
+            _ = try remove(gpa, io, &repo, &.{objects[0]}, .{ .hooks = null, .who = fixture_who });
             try t.expectSameState(io, &.{"refs/notes/commits"});
         }
     }.inFormat);
@@ -2138,7 +2156,7 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
                 if (strategy) |s| try args.appendSlice(gpa, &.{ "-s", @tagName(s) });
                 try args.append(gpa, "other");
                 gpa.free(try gitOrFailed(io, &t.git, args.items));
-                var outcome = try merge(gpa, io, &repo, "other", .{ .who = fixture_who, .strategy = strategy });
+                var outcome = try merge(gpa, io, &repo, "other", .{ .hooks = null, .who = fixture_who, .strategy = strategy });
                 defer outcome.deinit();
                 try t.expectSameState(io, &.{ "refs/notes/commits", "refs/notes/other" });
                 try t.expectSame(io, &.{ "rev-parse", "--verify", "-q", ref_names.Root.notes_merge_partial.name() });
@@ -2156,7 +2174,7 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
                 }
                 if (outcome.conflicts.len != 0) {
                     try t.git.exec(io, &.{ "notes", "merge", "--commit" });
-                    _ = try mergeCommit(gpa, io, &repo, fixture_who);
+                    _ = try mergeCommit(gpa, io, &repo, fixture_who, null);
                     try t.expectSameState(io, &.{ "refs/notes/commits", "refs/notes/other" });
                     try t.expectSame(io, &.{ "rev-parse", "--verify", "-q", ref_names.Root.notes_merge_partial.name() });
                 }

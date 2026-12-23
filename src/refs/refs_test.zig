@@ -76,7 +76,7 @@ test "a root ref is written, read and removed as itself, never through what it n
 
             try std.testing.expect(!(try roots.exists(gpa, io, .orig_head)));
             try expect.equal(null, try roots.read(gpa, io, .orig_head));
-            try roots.write(gpa, io, .orig_head, tip);
+            try roots.write(gpa, io, .orig_head, .{ .oid = tip, .hooks = null });
             try std.testing.expect((try roots.exists(gpa, io, .orig_head)));
             try std.testing.expect((try roots.read(gpa, io, .orig_head)).?.eql(tip));
             try std.testing.expect((try oidOf(gpa, io, &r, orig)).eql(tip));
@@ -84,24 +84,24 @@ test "a root ref is written, read and removed as itself, never through what it n
             // One that names a branch is replaced, and the branch stays
             // where it was: git's `REF_NO_DEREF`.
             try r.exec(io, &.{ "symbolic-ref", orig, "refs/heads/side" });
-            try roots.write(gpa, io, .orig_head, tip);
+            try roots.write(gpa, io, .orig_head, .{ .oid = tip, .hooks = null });
             try std.testing.expect((try oidOf(gpa, io, &r, "side")).eql(side));
             try std.testing.expect((try oidOf(gpa, io, &r, orig)).eql(tip));
             r.report_failures = false;
             try expect.failure(error.GitFailed, r.exec(io, &.{ "symbolic-ref", "-q", orig }));
             r.report_failures = true;
             try r.exec(io, &.{ "symbolic-ref", orig, "refs/heads/side" });
-            try roots.delete(gpa, io, .orig_head);
+            try roots.delete(gpa, io, .orig_head, null);
             try std.testing.expect((try oidOf(gpa, io, &r, "side")).eql(side));
             try std.testing.expect(!try gitHas(io, &r, orig));
 
-            try roots.delete(gpa, io, .orig_head);
+            try roots.delete(gpa, io, .orig_head, null);
             try std.testing.expect(!(try roots.exists(gpa, io, .orig_head)));
 
             // `HEAD` and the root refs, as git's `--include-root-refs`
             // lists them.
-            try roots.write(gpa, io, .auto_merge, side);
-            try roots.write(gpa, io, .cherry_pick_head, tip);
+            try roots.write(gpa, io, .auto_merge, .{ .oid = side, .hooks = null });
+            try roots.write(gpa, io, .cherry_pick_head, .{ .oid = tip, .hooks = null });
             var listing = try roots.list(gpa, io);
             defer listing.deinit();
             var seen: std.ArrayList(u8) = .empty;
@@ -150,7 +150,7 @@ test "the special refs are files the store reads and replaces whole, and no tran
             try std.testing.expect((try oidOf(gpa, io, &r, names.Special.merge_head.name())).eql(side));
 
             {
-                var tx = repo.beginRefs();
+                var tx = repo.beginRefs(null);
                 defer tx.deinit(io);
                 inline for (comptime std.enums.values(names.Special)) |special| {
                     try expect.failure(error.InvalidRefName, tx.update(special.name(), .{ .direct = tip }, .any));
@@ -195,11 +195,11 @@ test "a ref with a bad name is deleted by that name, as git deletes it, and an u
     try expect.failure(error.InvalidRefName, store.read(gpa, io, "refs/heads/a..b"));
 
     // A name that leaves `refs/` refuses the whole deletion.
-    try expect.failure(error.InvalidRefName, store.deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/../config" }, null));
+    try expect.failure(error.InvalidRefName, store.deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/../config" }, .{ .hooks = null }));
     try r.dir.access(io, ".git/refs/heads/a..b", .{});
     try r.dir.access(io, ".git/config", .{});
 
-    try store.deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/heads/x.lock/y", "refs/heads/never" }, null);
+    try store.deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/heads/x.lock/y", "refs/heads/never" }, .{ .hooks = null });
     try expect.failure(error.FileNotFound, r.dir.access(io, ".git/refs/heads/a..b", .{}));
     try expect.failure(error.FileNotFound, r.dir.access(io, ".git/refs/heads/x.lock/y", .{}));
     // git finds nothing wrong left behind.
@@ -259,7 +259,7 @@ test "another worktree's HEAD and logs are read as git reads them, and a transac
             try expect.equal(null, try main_repo.refStore().read(gpa, io, "worktrees/gone/HEAD"));
             try std.testing.expect(!try main_repo.refStore().logExists(gpa, io, "worktrees/gone/HEAD"));
 
-            var tx = main_repo.beginRefs();
+            var tx = main_repo.beginRefs(null);
             defer tx.deinit(io);
             const tip = try oidOf(gpa, io, &r, "main");
             try expect.failure(error.OtherWorktreeRef, tx.update("main-worktree/HEAD", .{ .direct = tip }, .any));
@@ -346,18 +346,18 @@ test "naming an unborn branch adds no line to HEAD's log, as git's symbolic-ref 
             defer before.deinit();
             try r.exec(io, &.{ "symbolic-ref", "-m", "git's", "HEAD", "refs/heads/unborn" });
             {
-                var tx = repo.beginRefs();
+                var tx = repo.beginRefs(null);
                 defer tx.deinit(io);
                 try tx.update("HEAD", .{ .symbolic = "refs/heads/elsewhere" }, .any);
                 try tx.commit(io, .{ .who = who, .message = "the transaction's" });
             }
-            try head_mod.attach(io, &repo, "refs/heads/unborn", null, .{ .who = who, .message = "the attach's" });
+            try head_mod.attach(io, &repo, "refs/heads/unborn", null, .{ .who = who, .message = "the attach's", .hooks = null });
             var after = try repo.refStore().readLog(gpa, io, "HEAD");
             defer after.deinit();
             try expect.equal(before.entries.len, after.entries.len);
             // A branch that is there gets its line from each.
             const side = try oidOf(gpa, io, &r, "side");
-            try head_mod.attach(io, &repo, "refs/heads/side", null, .{ .who = who, .message = "to side" });
+            try head_mod.attach(io, &repo, "refs/heads/side", null, .{ .who = who, .message = "to side", .hooks = null });
             var moved = try repo.refStore().readLog(gpa, io, "HEAD");
             defer moved.deinit();
             try expect.equal(before.entries.len + 1, moved.entries.len);
@@ -448,8 +448,8 @@ test "a listing keeps what is no ref apart, as git's marks it broken, and shadow
     // One whose file holds no ref is refused, as git refuses it ("reference
     // broken"); each of the others is deleted by its name, a packed one
     // with its line.
-    try expect.failure(error.MalformedRef, repo.refStore().deleteRefs(gpa, io, &.{"refs/heads/garbage"}, null));
-    try repo.refStore().deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/heads/p..q", "refs/heads/zero" }, null);
+    try expect.failure(error.MalformedRef, repo.refStore().deleteRefs(gpa, io, &.{"refs/heads/garbage"}, .{ .hooks = null }));
+    try repo.refStore().deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/heads/p..q", "refs/heads/zero" }, .{ .hooks = null });
     var after = try r.capture(io, &.{ "for-each-ref", "--format=%(refname)" });
     defer after.deinit(gpa);
     try std.testing.expectEqualStrings("refs/heads/main\nrefs/heads/packed\nrefs/heads/side\n", after.stdout);
@@ -466,7 +466,7 @@ test "an edit to a symbolic value releases its target when the transaction canno
             defer held_store.deinit(std.testing.io);
             var store: refs.Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
             defer store.deinit();
-            var tx = store.begin(gpa);
+            var tx = store.begin(gpa, null);
             defer tx.deinit(std.testing.io);
             try tx.update("HEAD", .{ .symbolic = "refs/heads/main" }, .any);
         }
@@ -489,7 +489,7 @@ test "a transaction that allows failure refuses an edit alone, in git's words, a
             var repo = try Repository.open(gpa, io, r.dir, .{});
             defer repo.deinit(io);
 
-            var tx = repo.beginRefs();
+            var tx = repo.beginRefs(null);
             defer tx.deinit(io);
             tx.allow_failure = true;
             try tx.create("refs/heads/side", .{ .direct = tip });
@@ -546,16 +546,16 @@ test "a ref is renamed and copied with its log as git's rename_ref and copy_exis
                 var repo = try Repository.open(gpa, io, ours.dir, .{});
                 defer repo.deinit(io);
                 const store = repo.refStore();
-                try store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .who = who, .message = "Branch: renamed refs/heads/side to refs/heads/moved" });
-                try store.renameRef(gpa, io, .{ .old = "refs/heads/moved", .new = "refs/heads/moved/deeper" }, .{ .who = who, .message = "Branch: renamed refs/heads/moved to refs/heads/moved/deeper" });
-                try store.copyRef(gpa, io, .{ .old = "refs/heads/main", .new = "refs/heads/copied" }, .{ .who = who, .message = "Branch: copied refs/heads/main to refs/heads/copied" });
+                try store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed refs/heads/side to refs/heads/moved" }, .hooks = null });
+                try store.renameRef(gpa, io, .{ .old = "refs/heads/moved", .new = "refs/heads/moved/deeper" }, .{ .log = .{ .who = who, .message = "Branch: renamed refs/heads/moved to refs/heads/moved/deeper" }, .hooks = null });
+                try store.copyRef(gpa, io, .{ .old = "refs/heads/main", .new = "refs/heads/copied" }, .{ .log = .{ .who = who, .message = "Branch: copied refs/heads/main to refs/heads/copied" }, .hooks = null });
 
                 // What stands in the way, or is not there to move, moves nothing.
-                try expect.failure(error.RefNameConflict, store.renameRef(gpa, io, .{ .old = "refs/heads/copied", .new = "refs/heads/main/below" }, .{ .who = who }));
-                try expect.failure(error.RefNameConflict, store.copyRef(gpa, io, .{ .old = "refs/heads/main", .new = "refs/heads/moved" }, .{ .who = who }));
-                try expect.failure(error.NoSuchRef, store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/other" }, .{ .who = who }));
-                try expect.failure(error.SymbolicRef, store.renameRef(gpa, io, .{ .old = "refs/heads/named", .new = "refs/heads/other" }, .{ .who = who }));
-                try expect.failure(error.InvalidRefName, store.renameRef(gpa, io, .{ .old = "HEAD", .new = "refs/heads/other" }, .{ .who = who }));
+                try expect.failure(error.RefNameConflict, store.renameRef(gpa, io, .{ .old = "refs/heads/copied", .new = "refs/heads/main/below" }, .{ .log = .{ .who = who }, .hooks = null }));
+                try expect.failure(error.RefNameConflict, store.copyRef(gpa, io, .{ .old = "refs/heads/main", .new = "refs/heads/moved" }, .{ .log = .{ .who = who }, .hooks = null }));
+                try expect.failure(error.NoSuchRef, store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/other" }, .{ .log = .{ .who = who }, .hooks = null }));
+                try expect.failure(error.SymbolicRef, store.renameRef(gpa, io, .{ .old = "refs/heads/named", .new = "refs/heads/other" }, .{ .log = .{ .who = who }, .hooks = null }));
+                try expect.failure(error.InvalidRefName, store.renameRef(gpa, io, .{ .old = "HEAD", .new = "refs/heads/other" }, .{ .log = .{ .who = who }, .hooks = null }));
                 try std.testing.expect(try gitHas(io, &ours, "refs/heads/copied"));
             }
             var mine = try Repository.open(gpa, io, ours.dir, .{});
@@ -594,7 +594,7 @@ test "a rename that fails on its way puts the old ref and its log back, as git's
     // The new ref's lock is held, so the last step fails, with the old
     // ref deleted and its log at the new name by then.
     try r.writeFile(io, ".git/refs/heads/moved.lock", "");
-    try expect.failure(error.LockHeld, store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .who = who, .message = "Branch: renamed" }));
+    try expect.failure(error.LockHeld, store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null }));
     try std.testing.expect((try oidOf(gpa, io, &r, "refs/heads/side")).eql(side));
     try std.testing.expect(!try gitHas(io, &r, "refs/heads/moved"));
     var after = try store.readLog(gpa, io, "refs/heads/side");

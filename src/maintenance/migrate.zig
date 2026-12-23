@@ -69,7 +69,7 @@ pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         try copyRefs(gpa, io, repo, &store);
         if (options.reflogs) try copyLogs(gpa, io, old, &store);
         // git's one transaction makes one table.
-        if (options.format == .reftable) try store.pack(gpa, io, .{ .include = &.{"*"}, .objects = repo.refObjects() });
+        if (options.format == .reftable) try store.pack(gpa, io, .{ .include = &.{"*"}, .objects = repo.refObjects(), .hooks = null });
     }
     if (options.dry_run) return .{ .dry_run_dir = try gpa.dupe(u8, dir_name) };
 
@@ -151,7 +151,8 @@ fn copyRefs(gpa: Allocator, io: Io, repo: *Repository, store: *refs_mod.Store) S
     defer roots.deinit();
     var initial: std.ArrayList(refs_mod.Store.Initial) = .empty;
     defer initial.deinit(gpa);
-    var tx = store.begin(gpa);
+    // A migration takes no hooks, and tells none.
+    var tx = store.begin(gpa, null);
     defer tx.deinit(io);
     for ([_][]const refs_mod.Named{ listed.entries, roots.entries }, 0..) |entries, list_index| for (entries) |entry| switch (entry.target) {
         .direct => |oid| if (list_index == 0 and ref_names.parseWorktreeRef(entry.name).owner == .shared) {
@@ -162,7 +163,7 @@ fn copyRefs(gpa: Allocator, io: Io, repo: *Repository, store: *refs_mod.Store) S
         } else try tx.create(entry.name, .{ .direct = oid }),
         .symbolic => |target| try tx.create(entry.name, .{ .symbolic = target }),
     };
-    try store.writeInitial(gpa, io, initial.items);
+    try store.writeInitial(gpa, io, initial.items, null);
     try tx.commit(io, null);
 }
 

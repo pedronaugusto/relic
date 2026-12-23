@@ -168,7 +168,7 @@ test "a partial clone is the one git makes, filtered by blob:none, blob:limit, t
         defer gpa.free(filter_arg);
         const out = try testremote.gitInputEnv(gpa, io, twins.tmp.dir, &env, &.{ "clone", "-q", filter_arg, url, twins.git_path }, "", true);
         gpa.free(out);
-        var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{ .who = test_who, .filter = spec, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .hooks = null });
+        var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{ .hooks = null, .who = test_who, .filter = spec, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         repo.deinit(io);
         // Which trees a tree:0 checkout fetches, and in how many packs, is
         // the lazy fetch's own business; what is there after is compared
@@ -191,7 +191,7 @@ test "a partial clone is the one git makes, filtered by blob:none, blob:limit, t
     gpa.free(cloned);
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var plain = try clone_mod.clone(gpa, io, path, local.by_relic, .{ .means = testnet.means(null), .who = test_who, .filter = "blob:none", .warnings = &warnings, .hooks = null });
+    var plain = try clone_mod.clone(gpa, io, path, local.by_relic, .{ .means = testnet.means(null), .hooks = null, .who = test_who, .filter = "blob:none", .warnings = &warnings });
     plain.deinit(io);
     try expectSame(gpa, io, local.by_git, local.by_relic, true);
     try testing.expectEqualStrings("--filter", warnings.items.items[0].ignored_for_local);
@@ -292,7 +292,7 @@ test "a fetch into a partial clone is filtered, and its pack is a promisor's, as
     gpa.free(out);
     var repo = try repo_mod.Repository.open(gpa, io, twins.by_relic, .{});
     defer repo.deinit(io);
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
     outcome.deinit();
     try expectSame(gpa, io, twins.by_git, twins.by_relic, true);
     const theirs = try twins.by_git.readFileAlloc(io, ".git/FETCH_HEAD", gpa, .unlimited);
@@ -335,12 +335,12 @@ test "a filter the server does not know is left off with a warning and everythin
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
         var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{
+            .hooks = null,
             .who = test_who,
             .filter = "blob:none",
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .config = &settings,
             .warnings = &warnings,
-            .hooks = null,
         });
         repo.deinit(io);
         // Marked partial and its pack a promisor's, with nothing left out.

@@ -50,6 +50,7 @@ const attributes = @import("../patterns.zig").attributes;
 const blob_merge = @import("blob_merge.zig");
 const fs = @import("../fs/fs.zig");
 const head_mod = @import("../repo/head.zig");
+const hooks = @import("../hooks.zig");
 const diff_mod = @import("../diff/diff.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const config_mod = @import("../config/config.zig");
@@ -730,14 +731,16 @@ pub fn clear(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
 /// What `git commit` does to a stop's files once the commit that ends it
 /// is made: `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `SQUASH_MSG` and
 /// `AUTO_MERGE` go, and rerere records how each conflict it took down was
-/// resolved. It only reads the index, and takes no lock on it.
-pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
+/// resolved. It only reads the index, and takes no lock on it. `runner`'s
+/// `reference-transaction` hook is told of `AUTO_MERGE` whether or not it
+/// was there, as git tells it.
+pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Runner) Self.Error!void {
     try repo.refStore().special().delete(io, .merge_head);
     for ([_][]const u8{ "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
         try state_file.remove(io, repo.gitDirectory(), name);
     }
     const root = repo.refStore().root();
-    if (try root.exists(repo.allocator(), io, .auto_merge)) try root.delete(repo.allocator(), io, .auto_merge);
+    if (runner != null or try root.exists(repo.allocator(), io, .auto_merge)) try root.delete(repo.allocator(), io, .auto_merge, runner);
     if (!try enabled(io, repo)) return;
     var index = try repo.openIndex(io);
     defer index.deinit();

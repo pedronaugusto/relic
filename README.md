@@ -116,8 +116,9 @@ const commit = try repo.writeCommit(io, .{
     .message = "first commit\n",
 }, .{});
 
-// Move the branch under its lock, then append the reflog.
-var tx = repo.beginRefs();
+// Move the branch under its lock, then append the reflog. A runner of
+// `repo.hookRunner` would be told of the move; `null` runs no hook.
+var tx = repo.beginRefs(null);
 defer tx.deinit(io);
 try tx.update("refs/heads/main", .{ .direct = commit }, .must_not_exist);
 try tx.commit(io, .{ .who = who, .message = "commit (initial): first commit" });

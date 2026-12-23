@@ -40,6 +40,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
+const hooks = @import("../hooks.zig");
 const rev_walk = @import("../walk/walk.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const c_quote = @import("../text.zig").c_quote;
@@ -182,6 +183,9 @@ pub const Now = struct {
 pub const Options = struct {
     /// Who the ref logs say updated the refs.
     who: object.Signature,
+    /// Told by `reference-transaction` of each branch in a transaction of
+    /// its own and of the tags in one, or `null` for no hook.
+    hooks: ?*hooks.Runner,
     /// `--force`: update a branch even where the new tip does not contain
     /// the old.
     force: bool = false,
@@ -1838,7 +1842,15 @@ const Importer = struct {
     /// Update every branch: git's `dump_branches` and `update_branch`.
     fn dumpBranches(imp: *Importer) Error!void {
         const db = imp.repo.objectDatabase();
-        for (imp.branches.values()) |b| {
+        const branches = try imp.gpa.dupe(*Branch, imp.branches.values());
+        defer imp.gpa.free(branches);
+        if (imp.options.hooks != null) {
+            // The order git's table of branches is read in, which is the
+            // order its hook is told of them: by slot, the latest first.
+            std.mem.reverse(*Branch, branches);
+            try sorting.stable(*Branch, imp.gpa, branches, {}, slotLessThan);
+        }
+        for (branches) |b| {
             const store_refs = imp.repo.refStore();
             if (afterPrefix(b.name, "refs/replace/")) |rest| if (b.oid) |oid| {
                 var hex_buf: [hash.max_hex_len]u8 = undefined;
@@ -1868,7 +1880,7 @@ const Importer = struct {
                     continue;
                 }
             };
-            var tx = imp.repo.beginRefs();
+            var tx = imp.repo.beginRefs(imp.options.hooks);
             defer tx.deinit(imp.io);
             try tx.update(b.name, .{ .direct = new }, if (old) |o| .{ .matches = o } else .must_not_exist);
             try tx.commit(imp.io, imp.logMessage());
@@ -1876,17 +1888,17 @@ const Importer = struct {
     }
 
     fn dumpTags(imp: *Importer) Error!void {
-        if (imp.tags.items.len == 0) return;
-        var tx = imp.repo.beginRefs();
+        // git commits its transaction of tags with none in it too, and its
+        // hook is told.
+        if (imp.tags.items.len == 0 and imp.options.hooks == null) return;
+        var tx = imp.repo.beginRefs(imp.options.hooks);
         defer tx.deinit(imp.io);
         // A tag made twice is the later one.
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(imp.gpa);
-        var i = imp.tags.items.len;
-        while (i > 0) {
-            i -= 1;
-            const t = imp.tags.items[i];
-            if ((try seen.getOrPut(imp.gpa, t.name)).found_existing) continue;
+        var last: std.StringHashMapUnmanaged(usize) = .empty;
+        defer last.deinit(imp.gpa);
+        for (imp.tags.items, 0..) |t, i| try last.put(imp.gpa, t.name, i);
+        for (imp.tags.items, 0..) |t, i| {
+            if (last.get(t.name).? != i) continue;
             const name = try imp.gpa.print("refs/tags/{s}", .{t.name});
             defer imp.gpa.free(name);
             try tx.update(name, .{ .direct = t.oid }, .any);
@@ -1895,12 +1907,11 @@ const Importer = struct {
     }
 
     fn deleteRef(imp: *Importer, name: []const u8) Error!void {
-        const found = try imp.repo.refStore().read(imp.gpa, imp.io, name) orelse return;
-        switch (found) {
+        if (try imp.repo.refStore().read(imp.gpa, imp.io, name)) |found| switch (found) {
             .symbolic => |target| imp.gpa.free(target),
             .direct => {},
-        }
-        var tx = imp.repo.beginRefs();
+        } else if (imp.options.hooks == null) return;
+        var tx = imp.repo.beginRefs(imp.options.hooks);
         defer tx.deinit(imp.io);
         try tx.delete(name, .any);
         try tx.commit(imp.io, imp.logMessage());
@@ -1910,6 +1921,18 @@ const Importer = struct {
         return .{ .who = imp.options.who, .message = "fast-import", .policy = imp.repo.reflogPolicy() };
     }
 };
+
+/// The slot of git's table of branches that `name` is in: `hc_str`, over its
+/// 1039 slots.
+fn branchSlot(name: []const u8) u32 {
+    var code: u32 = 0;
+    for (name) |c| code = code *% 31 +% @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(c)))));
+    return code % 1039;
+}
+
+fn slotLessThan(_: void, a: *Branch, b: *Branch) bool {
+    return branchSlot(a.name) < branchSlot(b.name);
+}
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     return baseNameCompare(a.name, a.mode, b.name, b.mode) == .lt;
@@ -2073,7 +2096,7 @@ test "an import writes one pack however many bytes its objects take, and reads b
         var input: Io.Reader = .fixed(stream.items);
         var answers: Io.Writer.Allocating = .init(gpa);
         defer answers.deinit();
-        var imp: Importer = try .init(gpa, io, &repo, &input, .{ .who = .{ .name = "A", .email = "a", .when_secs = 1, .offset_minutes = 0 }, .output = &answers.writer });
+        var imp: Importer = try .init(gpa, io, &repo, &input, .{ .who = .{ .name = "A", .email = "a", .when_secs = 1, .offset_minutes = 0 }, .output = &answers.writer, .hooks = null });
         defer imp.deinit();
         imp.pending_limit = 3000;
         try imp.run();

@@ -283,7 +283,7 @@ fn relicClone(gpa: std.mem.Allocator, io: Io, path: []const u8, into: *testgit.R
     try into.dir.createDirPath(io, "c");
     var target = try into.dir.openDir(io, "c", .{ .iterate = true });
     defer target.close(io);
-    return clone_mod.clone(gpa, io, path, target, .{ .means = testnet.means(null), .who = who, .hooks = null }) catch |err| switch (err) {
+    return clone_mod.clone(gpa, io, path, target, .{ .means = testnet.means(null), .hooks = null, .who = who }) catch |err| switch (err) {
         error.OutOfMemory => err,
         else => null,
     };
@@ -443,7 +443,7 @@ test "CVE-2024-32002, t7423-submodule-symlinks 'git submodule update must not cr
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &super };
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null, .hooks = null }));
+    try expect.failure(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .hooks = null, .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null }));
     try expect.failure(error.FileNotFound, super.dir.access(io, "b/sm", .{}));
 
     // t7406: a link `a` to `.git` beside a submodule at `A/modules/x`,

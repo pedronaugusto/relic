@@ -445,7 +445,7 @@ pub const Case = struct {
                 try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = tag });
             },
             .fetch => {
-                const outcome = try fetch_mod.fetch(gpa, io, &repo, "./.git/source.git", .{ .refspecs = &.{"refs/heads/next:refs/heads/next"}, .tags = .none, .who = who, .means = .none });
+                const outcome = try fetch_mod.fetch(gpa, io, &repo, "./.git/source.git", .{ .refspecs = &.{"refs/heads/next:refs/heads/next"}, .tags = .none, .hooks = null, .who = who, .means = .none });
                 // Below `fetch.unpackLimit`: stored loose.
                 if (outcome.pack != null or outcome.objects == 0) return error.NotLoose;
             },
@@ -476,10 +476,10 @@ pub const Case = struct {
             },
             .push_here => {
                 const tag = try repo.writeTag(io, .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved }, .{});
-                const outcome = try push_mod.push(gpa, io, &repo, "./.git", .{ .refspecs = &.{try gpa.print("{f}:refs/tags/v1", .{tag})}, .who = who, .means = .none });
+                const outcome = try push_mod.push(gpa, io, &repo, "./.git", .{ .refspecs = &.{try gpa.print("{f}:refs/tags/v1", .{tag})}, .hooks = null, .who = who, .means = .none });
                 if (!outcome.unpack_ok or outcome.anyRejected()) return error.NotPushed;
             },
-            .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
+            .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"}, .hooks = null }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
             .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
@@ -526,7 +526,7 @@ pub const Case = struct {
 
     fn moveRef(c: *Case, io: Io, repo: *repo_mod.Repository, name: []const u8, new: refs.Ref) !void {
         _ = c;
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.change(name, new, .any, .{ .no_deref = true });
         try tx.prepare(io);

@@ -74,29 +74,29 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             const cases = [_]Case{
-                .{ .args = &.{ "branch", "b1", "origin/topic" }, .name = "b1", .start = "origin/topic", .options = .{ .who = who } },
-                .{ .args = &.{ "branch", "b2", "main" }, .name = "b2", .start = "main", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupMerge", "always" }, .args = &.{ "branch", "b3", "main" }, .name = "b3", .start = "main", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupMerge", "simple" }, .args = &.{ "branch", "topic2", "origin/topic" }, .name = "topic2", .start = "origin/topic", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupMerge", "simple" }, .args = &.{ "branch", "-f", "topic", "origin/topic" }, .name = "topic", .start = "origin/topic", .options = .{ .who = who, .force = true } },
-                .{ .config = &.{ "branch.autoSetupMerge", "inherit" }, .args = &.{ "branch", "b5", "b1" }, .name = "b5", .start = "b1", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupMerge", "false" }, .args = &.{ "branch", "b6", "origin/main" }, .name = "b6", .start = "origin/main", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupRebase", "always" }, .args = &.{ "branch", "b7", "origin/main" }, .name = "b7", .start = "origin/main", .options = .{ .who = who } },
-                .{ .config = &.{ "branch.autoSetupRebase", "local" }, .args = &.{ "branch", "--track", "b8", "main" }, .name = "b8", .start = "main", .options = .{ .who = who, .track = .explicit } },
-                .{ .config = &.{ "branch.autoSetupRebase", "remote" }, .args = &.{ "branch", "--track", "b9", "main" }, .name = "b9", .start = "main", .options = .{ .who = who, .track = .explicit } },
-                .{ .args = &.{ "branch", "--no-track", "b10", "origin/main" }, .name = "b10", .start = "origin/main", .options = .{ .who = who, .track = .never } },
-                .{ .args = &.{ "branch", "--track=inherit", "b11", "b1" }, .name = "b11", .start = "b1", .options = .{ .who = who, .track = .inherit } },
-                .{ .args = &.{ "branch", "b12", "v1" }, .name = "b12", .start = "v1", .options = .{ .who = who } },
-                .{ .args = &.{ "branch", "found", ":/one" }, .name = "found", .start = ":/one", .options = .{ .who = who } },
-                .{ .args = &.{ "branch", "unfound", ":/three" }, .name = "unfound", .start = ":/three", .options = .{ .who = who }, .err = error.NotAValidObjectName },
-                .{ .args = &.{ "branch", "-f", "b2", "v1" }, .name = "b2", .start = "v1", .options = .{ .who = who, .force = true } },
-                .{ .args = &.{ "branch", "--track", "b13", "v1" }, .name = "b13", .start = "v1", .options = .{ .who = who, .track = .explicit }, .err = error.UpstreamNotBranch },
-                .{ .args = &.{ "branch", "b2", "main" }, .name = "b2", .start = "main", .options = .{ .who = who }, .err = error.BranchExists },
-                .{ .args = &.{ "branch", "-f", "main", "v1" }, .name = "main", .start = "v1", .options = .{ .who = who, .force = true }, .err = error.BranchCheckedOut },
-                .{ .args = &.{ "branch", "a..b", "main" }, .name = "a..b", .start = "main", .options = .{ .who = who }, .err = error.InvalidBranchName },
-                .{ .args = &.{ "branch", "b14", "nothing" }, .name = "b14", .start = "nothing", .options = .{ .who = who }, .err = error.NotAValidObjectName },
-                .{ .args = &.{ "branch", "b15", "main^{tree}" }, .name = "b15", .start = "main^{tree}", .options = .{ .who = who }, .err = error.NotAValidBranchPoint },
-                .{ .config = &.{ "remote.dup.fetch", "+refs/heads/*:refs/remotes/origin/*" }, .args = &.{ "branch", "b16", "origin/main" }, .name = "b16", .start = "origin/main", .options = .{ .who = who }, .err = error.AmbiguousUpstream },
+                .{ .args = &.{ "branch", "b1", "origin/topic" }, .name = "b1", .start = "origin/topic", .options = .{ .hooks = null, .who = who } },
+                .{ .args = &.{ "branch", "b2", "main" }, .name = "b2", .start = "main", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupMerge", "always" }, .args = &.{ "branch", "b3", "main" }, .name = "b3", .start = "main", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupMerge", "simple" }, .args = &.{ "branch", "topic2", "origin/topic" }, .name = "topic2", .start = "origin/topic", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupMerge", "simple" }, .args = &.{ "branch", "-f", "topic", "origin/topic" }, .name = "topic", .start = "origin/topic", .options = .{ .hooks = null, .who = who, .force = true } },
+                .{ .config = &.{ "branch.autoSetupMerge", "inherit" }, .args = &.{ "branch", "b5", "b1" }, .name = "b5", .start = "b1", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupMerge", "false" }, .args = &.{ "branch", "b6", "origin/main" }, .name = "b6", .start = "origin/main", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupRebase", "always" }, .args = &.{ "branch", "b7", "origin/main" }, .name = "b7", .start = "origin/main", .options = .{ .hooks = null, .who = who } },
+                .{ .config = &.{ "branch.autoSetupRebase", "local" }, .args = &.{ "branch", "--track", "b8", "main" }, .name = "b8", .start = "main", .options = .{ .hooks = null, .who = who, .track = .explicit } },
+                .{ .config = &.{ "branch.autoSetupRebase", "remote" }, .args = &.{ "branch", "--track", "b9", "main" }, .name = "b9", .start = "main", .options = .{ .hooks = null, .who = who, .track = .explicit } },
+                .{ .args = &.{ "branch", "--no-track", "b10", "origin/main" }, .name = "b10", .start = "origin/main", .options = .{ .hooks = null, .who = who, .track = .never } },
+                .{ .args = &.{ "branch", "--track=inherit", "b11", "b1" }, .name = "b11", .start = "b1", .options = .{ .hooks = null, .who = who, .track = .inherit } },
+                .{ .args = &.{ "branch", "b12", "v1" }, .name = "b12", .start = "v1", .options = .{ .hooks = null, .who = who } },
+                .{ .args = &.{ "branch", "found", ":/one" }, .name = "found", .start = ":/one", .options = .{ .hooks = null, .who = who } },
+                .{ .args = &.{ "branch", "unfound", ":/three" }, .name = "unfound", .start = ":/three", .options = .{ .hooks = null, .who = who }, .err = error.NotAValidObjectName },
+                .{ .args = &.{ "branch", "-f", "b2", "v1" }, .name = "b2", .start = "v1", .options = .{ .hooks = null, .who = who, .force = true } },
+                .{ .args = &.{ "branch", "--track", "b13", "v1" }, .name = "b13", .start = "v1", .options = .{ .hooks = null, .who = who, .track = .explicit }, .err = error.UpstreamNotBranch },
+                .{ .args = &.{ "branch", "b2", "main" }, .name = "b2", .start = "main", .options = .{ .hooks = null, .who = who }, .err = error.BranchExists },
+                .{ .args = &.{ "branch", "-f", "main", "v1" }, .name = "main", .start = "v1", .options = .{ .hooks = null, .who = who, .force = true }, .err = error.BranchCheckedOut },
+                .{ .args = &.{ "branch", "a..b", "main" }, .name = "a..b", .start = "main", .options = .{ .hooks = null, .who = who }, .err = error.InvalidBranchName },
+                .{ .args = &.{ "branch", "b14", "nothing" }, .name = "b14", .start = "nothing", .options = .{ .hooks = null, .who = who }, .err = error.NotAValidObjectName },
+                .{ .args = &.{ "branch", "b15", "main^{tree}" }, .name = "b15", .start = "main^{tree}", .options = .{ .hooks = null, .who = who }, .err = error.NotAValidBranchPoint },
+                .{ .config = &.{ "remote.dup.fetch", "+refs/heads/*:refs/remotes/origin/*" }, .args = &.{ "branch", "b16", "origin/main" }, .name = "b16", .start = "origin/main", .options = .{ .hooks = null, .who = who }, .err = error.AmbiguousUpstream },
             };
             var pair: Pair = undefined;
             try Pair.init(gpa, io, &pair, format, script);
@@ -419,7 +419,7 @@ fn expectDeletedMerged(comptime cases: []const MergedCase) !void {
 
                     var repo = try pair.open(io);
                     defer repo.deinit(io);
-                    var outcome = try branch.deleteMerged(gpa, io, &repo, .{ .upstreams = run.upstreams, .branches = run.branches }, .{ .dry_run = run.dry_run });
+                    var outcome = try branch.deleteMerged(gpa, io, &repo, .{ .upstreams = run.upstreams, .branches = run.branches }, .{ .hooks = null, .dry_run = run.dry_run });
                     defer outcome.deinit();
                     const ours = try mergedLines(gpa, io, &pair.ours, &outcome, run.dry_run);
                     defer gpa.free(ours);
@@ -546,7 +546,7 @@ test "delete-merged refuses a pattern that names no branch, as git 2.56's does" 
     try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "--delete-merged", "nope" }));
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    try expect.failure(error.NotABranchOrPattern, branch.deleteMerged(gpa, io, &repo, .{ .upstreams = &.{"nope"} }, .{}));
+    try expect.failure(error.NotABranchOrPattern, branch.deleteMerged(gpa, io, &repo, .{ .upstreams = &.{"nope"} }, .{ .hooks = null }));
 }
 
 fn expectSameHead(pair: *Pair, io: Io) !void {
@@ -624,7 +624,7 @@ test "a branch is renamed and copied as git 2.56's branch -m and -c move it, its
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 const inputs: branch.RenameInputs = .{ .old = step.old, .new = step.new };
-                const options: branch.RenameOptions = .{ .who = who, .force = step.force };
+                const options: branch.RenameOptions = .{ .hooks = null, .who = who, .force = step.force };
                 const ours = if (step.copy) branch.copy(gpa, io, &repo, inputs, options) else branch.rename(gpa, io, &repo, inputs, options);
                 if (step.err) |want| {
                     pair.git.report_failures = false;
@@ -687,11 +687,11 @@ test "a branch another worktree holds is renamed there too, from either worktree
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 try pair.git.exec(io, &.{ "branch", "-m", "topic", "t2" });
-                _ = try branch.rename(gpa, io, &repo, .{ .old = "topic", .new = "t2" }, .{ .who = who });
+                _ = try branch.rename(gpa, io, &repo, .{ .old = "topic", .new = "t2" }, .{ .hooks = null, .who = who });
                 pair.git.report_failures = false;
                 try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "-M", "o", "t2" }));
                 pair.git.report_failures = true;
-                try expect.failure(error.BranchCheckedOut, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "t2" }, .{ .who = who, .force = true }));
+                try expect.failure(error.BranchCheckedOut, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "t2" }, .{ .hooks = null, .who = who, .force = true }));
             }
             try expectSame(&pair, io);
             for (wt_state) |args| try expectSameIn(&pair, io, args);
@@ -702,7 +702,7 @@ test "a branch another worktree holds is renamed there too, from either worktree
                 var repo = try @import("../repo/repo.zig").Repository.open(gpa, io, at, .{});
                 defer repo.deinit(io);
                 try pair.git.exec(io, &.{ "-C", "wt", "branch", "-m", "t2", "t3" });
-                _ = try branch.rename(gpa, io, &repo, .{ .old = "t2", .new = "t3" }, .{ .who = who });
+                _ = try branch.rename(gpa, io, &repo, .{ .old = "t2", .new = "t3" }, .{ .hooks = null, .who = who });
                 const current = (try repo.refStore().currentBranch(gpa, io)).?;
                 defer gpa.free(current);
                 try std.testing.expectEqualStrings("t3", current);
@@ -721,7 +721,7 @@ test "a branch another worktree holds is renamed there too, from either worktree
                 pair.git.report_failures = false;
                 try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "-m", "o", "o2" }));
                 pair.git.report_failures = true;
-                try expect.failure(want, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "o2" }, .{ .who = who }));
+                try expect.failure(want, branch.rename(gpa, io, &repo, .{ .old = "o", .new = "o2" }, .{ .hooks = null, .who = who }));
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
                     try r.dir.deleteFile(io, path);
                     try r.dir.deleteFile(io, ".git/worktrees/busy/BISECT_LOG");
@@ -796,7 +796,7 @@ test "branches are deleted as git 2.56's branch -d deletes them, with their conf
                 const git_failed = if (pair.git.exec(io, step.args)) |_| false else |err| if (err == error.GitFailed) true else return err;
                 pair.git.report_failures = true;
                 try expect.equal(step.fails, git_failed);
-                var outcome = try branch.delete(gpa, io, &repo, .{ .names = step.names, .remote = step.remote }, .{ .force = step.force });
+                var outcome = try branch.delete(gpa, io, &repo, .{ .names = step.names, .remote = step.remote }, .{ .hooks = null, .force = step.force });
                 defer outcome.deinit();
                 try expect.equal(step.deleted.len, outcome.deleted.len);
                 for (step.deleted, outcome.deleted) |want, got| try std.testing.expectEqualStrings(want, got.name);

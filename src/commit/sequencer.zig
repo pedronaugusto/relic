@@ -32,6 +32,7 @@ const three_way = @import("../merge/three_way.zig");
 const rev_walk = @import("../walk/walk.zig");
 const diff = @import("../diff/diff.zig");
 const signing_mod = @import("../object/signing.zig");
+const hooks_mod = @import("../hooks.zig");
 const commit_hooks_mod = @import("commit_hooks.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const Granted = @import("../repo/granted.zig").Granted;
@@ -541,7 +542,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
             defer outcome.deinit();
             try locked_index.commit(io);
             const log = try arena.print("{s}: fast-forward", .{r.action.name()});
-            try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log });
+            try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
             try updateAbortSafety(gpa, io, repo);
             try r.made.append(arena, oid);
             return .committed;
@@ -594,7 +595,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     });
     defer outcome.deinit();
     try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
 
     if (!outcome.isClean()) try noteConflicts(r, &msg, outcome.conflicts);
     try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", msg.items);
@@ -602,8 +603,8 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     // The pseudo-ref a continuation reads the commit back from.
     const clean = outcome.isClean();
     switch (r.action) {
-        .pick => if (!r.options.no_commit) try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, oid),
-        .revert => if ((r.options.no_commit and clean) or !clean) try repo.refStore().root().write(repo.allocator(), io, .revert_head, oid),
+        .pick => if (!r.options.no_commit) try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
+        .revert => if ((r.options.no_commit and clean) or !clean) try repo.refStore().root().write(repo.allocator(), io, .revert_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
     }
     if (!clean) {
         try updateAbortSafety(gpa, io, repo);
@@ -662,9 +663,9 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         } else switch (r.options.empty) {
             .keep => allow_empty_commit = true,
             .drop => {
-                try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+                try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
                 try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
-                try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
+                try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, r.options.grants.hooks);
                 try updateAbortSafety(gpa, io, repo);
                 return .dropped;
             },
@@ -704,9 +705,10 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ r.action.name(), firstLine(cleaned) });
-    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log });
+    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     try commit_hooks.postCommit(arena, io, null);
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+    // git removes it after a revert too, where it never was.
+    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
     try updateAbortSafety(gpa, io, repo);
     try r.made.append(arena, made);
@@ -975,11 +977,11 @@ fn commitStaged(r: *Replay) Error!Oid {
         try arena.print("commit (cherry-pick): {s}", .{firstLine(cleaned)})
     else
         try arena.print("commit: {s}", .{firstLine(cleaned)});
-    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log });
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
-    try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
+    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, r.options.grants.hooks);
     // The commit is `git commit`'s, which records resolutions as it ends.
-    try rerere.afterCommit(gpa, io, repo);
+    try rerere.afterCommit(gpa, io, repo, r.options.grants.hooks);
     try commit_hooks.postCommit(arena, io, author);
     try r.made.append(arena, made);
     return made;
@@ -1097,11 +1099,12 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: ResetOptions) S
 }
 
 /// Forget the sequence and leave everything else as it is: `--quit`. A
-/// merge's autostash goes on the stash list, by `who`.
-pub fn quit(io: Io, repo: *Repository, who: object.Signature) Self.Error!void {
+/// merge's autostash goes on the stash list, by `who`. `runner`'s
+/// `reference-transaction` hook is told of the root refs removed.
+pub fn quit(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
     try initConfig(repo);
     try removeSequencerState(io, repo);
-    try removeBranchState(io, repo, who);
+    try removeBranchState(io, repo, who, runner);
 }
 
 /// Where `HEAD` is; git names it by its object name when it resets to it.
@@ -1130,7 +1133,8 @@ pub const ResetOptions = struct {
     who: object.Signature,
     blocked: ?*three_way.Blocked = null,
     /// The filters the files put back go through, as `reset.Options.grants`
-    /// has them. No hook runs here.
+    /// has them, and the `reference-transaction` hook, told of `ORIG_HEAD`,
+    /// `HEAD` and the root refs removed.
     grants: Grants,
 };
 
@@ -1156,23 +1160,25 @@ pub fn resetMerge(
     const index = &locked_index.index;
     try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked, .grants = options.grants });
     try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .orig_head, current);
+    try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = current, .hooks = options.grants.hooks });
     var buf: ["reset: moving to ".len + hash.max_hex_len]u8 = undefined;
     var hex: [hash.max_hex_len]u8 = undefined;
     const log = if (target) |oid|
         std.mem.print(&buf, "reset: moving to {s}", .{oid.hex(&hex)}) catch aegis.assert.never("the buffer is the words and the longest hex name")
     else
         "reset: moving to HEAD";
-    try head_mod.advance(io, repo, head, to, .{ .who = who, .message = log });
-    try removeBranchState(io, repo, who);
+    try head_mod.advance(io, repo, head, to, .{ .who = who, .message = log, .hooks = options.grants.hooks });
+    try removeBranchState(io, repo, who, options.grants.hooks);
 }
 
 /// `remove_branch_state`: the pseudo-refs and files a command in progress
-/// leaves, all of them.
-fn removeBranchState(io: Io, repo: *Repository, who: object.Signature) Error!void {
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
-    try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
-    try merging.removeMergeState(io, repo, who);
+/// leaves, all of them. git removes `AUTO_MERGE` with the picks' refs and
+/// again with a merge's state.
+fn removeBranchState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Error!void {
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, runner);
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, runner);
+    try head_mod.dropAutoMerge(io, repo, runner);
+    try merging.removeMergeState(io, repo, who, runner);
 }
 
 test "fuzz: any bytes are an opts file or a named error" {

@@ -217,7 +217,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     {
         var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
         defer repo.deinit(io);
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         outcome.deinit();
     }
     try testing.expect(served.h2.load(.monotonic) > by_git_h2);
@@ -310,7 +310,7 @@ test "a push whose pre-push hook outlasts the TLS server's idle connection sends
         {
             var repo = try repo_mod.Repository.open(gpa, io, source.dir, .{});
             defer repo.deinit(io);
-            var outcome = try push_mod.push(gpa, io, &repo, url, .{ .who = test_who, .refspecs = &.{spec}, .pre_push = &hook.interface, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+            var outcome = try push_mod.push(gpa, io, &repo, url, .{ .hooks = null, .who = test_who, .refspecs = &.{spec}, .pre_push = &hook.interface, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
             defer outcome.deinit();
             try expect.equal(push_mod.RefResult.Status.ok, outcome.refs[0].status);
         }

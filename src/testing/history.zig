@@ -1669,10 +1669,10 @@ test "a pick's pseudo-refs are found and removed in a reftable repository, as gi
 
     const head = try r.run(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
-    try repo.refStore().root().write(repo.allocator(), io, .rebase_head, try Oid.parse(.sha1, head[0..40]));
+    try repo.refStore().root().write(repo.allocator(), io, .rebase_head, .{ .oid = try Oid.parse(.sha1, head[0..40]), .hooks = null });
     gpa.free(try r.run(io, &.{ "rev-parse", "--verify", "-q", "REBASE_HEAD" }));
-    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
-    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
+    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, null);
+    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, null);
     try expect.failure(error.GitFailed, r.exec(io, &.{ "rev-parse", "--verify", "-q", "REBASE_HEAD" }));
 }
 
@@ -4251,7 +4251,7 @@ test "an aborted, skipped or quit pick, merge or rebase leaves rerere's records 
                     } else if (std.mem.eql(u8, op, "--skip")) {
                         var outcome = try sequencer.skip(gpa, io, &repo, .{ .who = who, .grants = .none });
                         outcome.deinit();
-                    } else try sequencer.quit(io, &repo, who);
+                    } else try sequencer.quit(io, &repo, who, null);
                 }
                 try expectSameRerere(&pair, io);
                 for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -4486,6 +4486,8 @@ fn installRecorders(pair: *Pair, io: Io) !void {
             defer pair.gpa.free(path);
             try testgit.fixtureHook(pair.gpa, io, r.dir, path, "history_record", "");
         }
+        // Every ref a command moves, in its place among the other hooks.
+        try testgit.fixtureHook(pair.gpa, io, r.dir, ".git/hooks/reference-transaction", "log_run", ".git/hook.log\n");
         try r.writeFile(io, ".git/hook.log", "");
     }
 }

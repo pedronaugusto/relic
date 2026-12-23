@@ -100,10 +100,10 @@ fn refsState(repo: *testgit.Repo, format: testgit.RefFormat) ![]u8 {
 const PackCase = struct { args: []const []const u8, options: gc.PackRefsOptions };
 
 const pack_cases = [_]PackCase{
-    .{ .args = &.{}, .options = .{} },
-    .{ .args = &.{"--all"}, .options = .{ .include = &.{"*"} } },
-    .{ .args = &.{ "--include", "refs/heads/feature/*", "--exclude", "refs/heads/feature/b/*" }, .options = .{ .include = &.{"refs/heads/feature/*"}, .exclude = &.{"refs/heads/feature/b/*"} } },
-    .{ .args = &.{ "--all", "--no-prune" }, .options = .{ .include = &.{"*"}, .prune = false } },
+    .{ .args = &.{}, .options = .{ .hooks = null } },
+    .{ .args = &.{"--all"}, .options = .{ .include = &.{"*"}, .hooks = null } },
+    .{ .args = &.{ "--include", "refs/heads/feature/*", "--exclude", "refs/heads/feature/b/*" }, .options = .{ .include = &.{"refs/heads/feature/*"}, .exclude = &.{"refs/heads/feature/b/*"}, .hooks = null } },
+    .{ .args = &.{ "--all", "--no-prune" }, .options = .{ .include = &.{"*"}, .prune = false, .hooks = null } },
 };
 
 fn packInFormat(format: testgit.RefFormat) !void {
@@ -174,7 +174,7 @@ test "pack-refs --auto waits for as many loose refs as git's measure of packed-r
         try pair[0].exec(io, &.{ "pack-refs", "--auto" });
         var native = try repo_mod.Repository.open(gpa, io, pair[1].dir, .{});
         defer native.deinit(io);
-        try gc.packRefs(io, &native, .{ .auto = true });
+        try gc.packRefs(io, &native, .{ .auto = true, .hooks = null });
         const expected = try refsState(&pair[0], .files);
         defer gpa.free(expected);
         const actual = try refsState(&pair[1], .files);
@@ -190,7 +190,7 @@ test "a deletion holds packed-refs.lock to its end even when the ref is only loo
     try repo.exec(io, &.{ "branch", "gone" });
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    var tx = native.beginRefs();
+    var tx = native.beginRefs(null);
     defer tx.deinit(io);
     try tx.delete("refs/heads/gone", .any);
     try tx.prepare(io);

@@ -39,10 +39,10 @@ test "native LFS clone fetches content and skip-smudge leaves pointers" {
         defer env.deinit();
         if (skip) try env.put("GIT_LFS_SKIP_SMUDGE", "1");
         var repository = try clone(gpa, io, url, target, .{
+            .hooks = null,
             .who = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 },
             .means = .{ .programs = .{ .environ = &env }, .network = &testlfs.network },
             .user_config = .{ .command = &.{ "filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.smudge=git-lfs smudge -- %f", "filter.lfs.process=git-lfs filter-process" } },
-            .hooks = null,
         });
         defer repository.deinit(io);
         const bytes = try target.readFileAlloc(io, "one.bin", gpa, .limited(4096));

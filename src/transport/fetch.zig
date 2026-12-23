@@ -41,6 +41,7 @@ const pack = @import("../odb/pack.zig");
 const rev_walk = @import("../walk/walk.zig");
 const submodule = @import("../submodule/submodule.zig");
 const sub_changes = @import("../submodule/changes.zig");
+const lent_runner = @import("../submodule/lent_runner.zig");
 const fetch_pack = @import("../wire.zig").fetch_pack;
 const glob = @import("../text.zig").glob;
 const rev_parse = @import("../repo/rev_parse.zig");
@@ -70,6 +71,7 @@ const maintenance_mod = @import("../maintenance/run.zig");
 const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
 const Apart = @import("apart.zig").Apart;
+const hooks_mod = @import("../hooks.zig");
 
 const Oid = hash.Oid;
 const Refspec = refspec_mod.Refspec;
@@ -117,7 +119,7 @@ pub const Error = error{
     /// repository, which a fetch going into the submodules cannot reach:
     /// git's "Could not access submodule". Kept in `Outcome.submodules`.
     SubmoduleNotAccessible,
-} || sub_changes.Error || alternate_refs.Error || partial.FilterError || transport.Error || remote_mod.Error || refs_mod.TransactionError || object_walk.Error || fsck.LoadError || config_mod.Config.SetError ||
+} || sub_changes.Error || alternate_refs.Error || partial.FilterError || transport.Error || remote_mod.Error || refs_mod.TransactionError || hooks_mod.InitError || object_walk.Error || fsck.LoadError || config_mod.Config.SetError ||
     rev_walk.Error || fs.AtomicWriteError || Io.Dir.OpenError || shallow_mod.Error;
 
 /// How a fetch runs.
@@ -155,6 +157,12 @@ pub const Options = struct {
     /// Who the reflog entries are written as, and when. relic reads no
     /// clock and no identity.
     who: object.Signature,
+    /// The hooks to run, or `null` for none: `reference-transaction`, told of
+    /// the refs pruned in one transaction, of those written in another, or
+    /// of both in one when `atomic`, and of `refs/remotes/<name>/HEAD`, as
+    /// `git fetch` tells it. A submodule gone into runs its own, with the
+    /// same permission and options.
+    hooks: ?*hooks_mod.Runner,
     /// The text before `: <what happened>` in each reflog entry. `null`
     /// writes `fetch <remote>` followed by the refspecs, which is what
     /// `git fetch <remote> <refspecs>` writes.
@@ -467,7 +475,7 @@ pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8,
     // under a pruned one can be created. An atomic fetch prunes with its
     // updates.
     const stale: []const Stale = if (prune) try staleRefs(arena, gpa, local_refs.entries, map.items, asked.specs) else &.{};
-    if (!options.atomic) try pruneStale(io, repo, stale);
+    if (!options.atomic) try pruneStale(io, repo, stale, options.hooks);
 
     var boundary_change: BoundaryChange = .{ .old = repo.objectDatabase().shallow };
     defer boundary_change.release(gpa);
@@ -513,7 +521,7 @@ pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8,
 /// fetches after, and warns when they fail.
 fn takeBundleUri(gpa: Allocator, io: Io, repo: *Repository, options: Options) Error!void {
     const uri = repo.configuration().get("fetch.bundleuri") orelse return;
-    const got = try bundle_uri.fetch(gpa, io, repo, uri, .{ .who = options.who, .transport = .{
+    const got = try bundle_uri.fetch(gpa, io, repo, uri, .{ .who = options.who, .hooks = options.hooks, .transport = .{
         .means = options.means,
         .config = repo.configuration(),
         .proxy = options.proxy,
@@ -523,6 +531,7 @@ fn takeBundleUri(gpa: Allocator, io: Io, repo: *Repository, options: Options) Er
         .now = gitdate.timestamp(options.who.when_secs),
         .repository = repo,
         .who = options.who,
+        .hooks = options.hooks,
         .from_user = options.from_user,
     } });
     if (!got.ok) try warning.note(options.warnings, .{ .bundle_uri_fetch_failed = uri });
@@ -571,11 +580,14 @@ fn recursion(config: *const config_mod.Config, explicit: ?sub_changes.Recurse) E
 const SubmoduleRun = struct {
     task: sub_changes.FetchTask,
     repo: ?Repository,
+    /// The submodule's own hooks, where the fetch runs any.
+    runner: ?hooks_mod.Runner = null,
     apart: Apart = .{},
     outcomes: [2]?Outcome = .{ null, null },
     failed: ?Error = null,
 
     fn deinit(run: *SubmoduleRun, io: Io) void {
+        if (run.runner) |*r| r.deinit();
         if (run.repo) |*r| r.deinit(io);
         for (&run.outcomes) |*o| if (o.*) |*outcome| outcome.deinit();
         run.apart.deinit();
@@ -617,8 +629,13 @@ fn fetchSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, 
     // Each opened here, on this task: the superproject's handle is read by
     // one task at a time.
     for (runs) |*run| run.repo = try submodule.openRepository(gpa, io, repo, .{ .path = run.task.path, .name = run.task.name }, null);
+    for (runs) |*run| if (run.repo) |*sub| {
+        run.runner = try lent_runner.ownRunner(io, sub, options.hooks);
+    };
     const child: Options = .{
         .who = options.who,
+        // `fetchSubmodule` gives each its own.
+        .hooks = null,
         .prune = options.prune,
         .prune_tags = options.prune_tags,
         .force = options.force,
@@ -639,6 +656,7 @@ fn fetchSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, 
     try runSubmoduleFetches(gpa, io, runs, plan.jobs, child, 0);
     try runSubmoduleFetches(gpa, io, runs, plan.jobs, child, 1);
     for (runs) |*run| {
+        try lent_runner.takeOutput(&run.runner, options.hooks);
         try out.append(arena, .{ .path = try arena.dupe(u8, run.task.path), .name = try arena.dupe(u8, run.task.name), .failed = run.failed });
         for (run.outcomes) |maybe| if (maybe) |o| for (o.submodules) |nested| try out.append(arena, .{
             .path = try arena.print("{s}/{s}", .{ run.task.path, nested.path }),
@@ -685,6 +703,7 @@ fn fetchSubmodule(gpa: Allocator, io: Io, run: *SubmoduleRun, options: Options, 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var each = options;
+    each.hooks = if (run.runner) |*runner| runner else null;
     each.recurse_submodules_default = if (pass == 0) run.task.default else .on_demand;
     if (pass == 1) {
         sub.objectDatabase().refresh(io) catch |err| return run.fail(err);
@@ -1032,14 +1051,23 @@ pub fn fetchMany(gpa: Allocator, io: Io, repo: *Repository, names: []const []con
         defer gpa.free(apart);
         for (apart) |*a| a.* = .{};
         defer for (apart) |*a| a.deinit();
+        const runners = try gpa.alloc(?hooks_mod.Runner, names.len);
+        defer gpa.free(runners);
+        for (runners) |*r| r.* = null;
+        defer for (runners) |*r| if (r.*) |*runner| runner.deinit();
+        for (runners) |*r| r.* = try lent_runner.ownRunner(io, repo, options.hooks);
         var group: Io.Group = .init;
         defer group.cancel(io);
         var next: usize = 0;
         while (next < names.len) {
             const batch_end = @min(names.len, next + limit);
-            for (next..batch_end) |i| group.concurrent(io, fetchOneAgain, .{ gpa, io, repo, names[i], try apart[i].options(gpa, each), &results[i] }) catch {
-                fetchOne(gpa, io, repo, names[i], each, &results[i]);
-            };
+            for (next..batch_end) |i| {
+                var own = try apart[i].options(gpa, each);
+                own.hooks = if (runners[i]) |*runner| runner else null;
+                group.concurrent(io, fetchOneAgain, .{ gpa, io, repo, names[i], own, &results[i] }) catch {
+                    fetchOne(gpa, io, repo, names[i], each, &results[i]);
+                };
+            }
             try group.await(io);
             // A remote fetched on this task, as the Io ran no task beside
             // it, met the caller's cancel: the rest are not fetched.
@@ -1047,6 +1075,7 @@ pub fn fetchMany(gpa: Allocator, io: Io, repo: *Repository, names: []const []con
             next = batch_end;
         }
         for (apart) |*a| try a.merge(each);
+        for (runners) |*r| try lent_runner.takeOutput(r, options.hooks);
         // Each wrote the boundary it was given through a handle of its own.
         try repo.rereadShallow(io);
     } else for (names, results) |name, *result| {
@@ -1320,6 +1349,7 @@ fn openSession(gpa: Allocator, io: Io, repo: *Repository, remote: *const remote_
         .now = gitdate.timestamp(options.who.when_secs),
         .repository = repo,
         .who = options.who,
+        .hooks = options.hooks,
         .from_user = options.from_user,
         .server_options = options.server_options,
     });
@@ -1480,13 +1510,16 @@ fn staleRefs(
 const prune_batch = 100;
 
 /// Delete the stale refs, with their logs: git's `prune_refs`. A ref that
-/// has moved since it was listed is kept, and the prune refused.
-fn pruneStale(io: Io, repo: *Repository, stale: []const Stale) Error!void {
+/// has moved since it was listed is kept, and the prune refused. git prunes
+/// in one transaction, and so does this when a hook is told of it, short of
+/// refs that cannot share one.
+fn pruneStale(io: Io, repo: *Repository, stale: []const Stale, runner: ?*hooks_mod.Runner) Error!void {
+    const batch = if (runner == null) prune_batch else stale.len;
     var next: usize = 0;
     while (next < stale.len) {
         var end = next + 1;
-        while (end < stale.len and end - next < prune_batch and !sharesLock(stale[next..end], stale[end].name)) end += 1;
-        var tx = repo.beginRefs();
+        while (end < stale.len and end - next < batch and !sharesLock(stale[next..end], stale[end].name)) end += 1;
+        var tx = repo.beginRefs(runner);
         defer tx.deinit(io);
         try deleteStale(&tx, stale[next..end]);
         // Deleting the ref deletes its log, in either format.
@@ -1506,7 +1539,8 @@ fn sharesLock(batch: []const Stale, name: []const u8) bool {
 }
 
 fn deleteStale(tx: *refs_mod.Transaction, stale: []const Stale) Error!void {
-    for (stale) |ref| try tx.delete(ref.name, .{ .matches = ref.oid });
+    // git expects no value.
+    for (stale) |ref| try tx.change(ref.name, null, .{ .matches = ref.oid }, .{ .untold_old = true });
 }
 
 fn staleNames(arena: Allocator, stale: []const Stale) Allocator.Error![]const []const u8 {
@@ -1922,6 +1956,8 @@ fn planUpdates(
                     .name = dst,
                     .old = decision.old,
                     .new = entry.oid,
+                    // `s_update_ref`'s `check_old`.
+                    .expects_old = decision.result == .fast_forward or decision.result == .forced,
                     .message = try arena.print("{s}: {s}", .{ rla, message }),
                 });
             }
@@ -1935,34 +1971,51 @@ const Pending = struct {
     name: []const u8,
     old: ?Oid,
     new: Oid,
+    /// Whether git expects `old` of the ref, and its hook reads it.
+    expects_old: bool,
     message: []const u8,
 };
 
-/// Write the updates: each under its own lock, as git's fetch does, or all
-/// under one when `atomic` asks, with the stale refs deleted in it — in
-/// which case a refused update anywhere leaves every ref as it was, as
-/// git's `--atomic` does. Whether the refs were written.
+/// Write the updates: each under its own lock, or all under one when
+/// `atomic` asks, with the stale refs deleted in it — in which case a
+/// refused update anywhere leaves every ref as it was, as git's `--atomic`
+/// does. When a hook is told of them they are one transaction either way,
+/// as git makes one, where without `atomic` a ref refused for its own sake
+/// leaves the others to be written. Whether the refs were written.
 fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Options, updates: []const Update, stale: []const Stale) Error!bool {
-    if (!options.atomic) {
+    if (!options.atomic and options.hooks == null) {
         for (pending) |p| {
-            var tx = repo.beginRefs();
+            var tx = repo.beginRefs(null);
             defer tx.deinit(io);
             try tx.update(p.name, .{ .direct = p.new }, expectation(p.old));
             try tx.commit(io, .{ .who = options.who, .message = p.message, .policy = repo.reflogPolicy() });
         }
         return true;
     }
-    for (updates) |u| {
-        if (u.rejected()) return false;
+    const refused = options.atomic and for (updates) |u| {
+        if (u.rejected()) break true;
+    } else false;
+    if (options.hooks == null) {
+        if (refused) return false;
+        if (pending.len == 0 and stale.len == 0) return true;
     }
-    if (pending.len == 0 and stale.len == 0) return true;
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
-    try deleteStale(&tx, stale);
+    tx.allow_failure = !options.atomic;
+    if (options.atomic) try deleteStale(&tx, stale);
     // One transaction, each ref's log line in its own words.
-    for (pending) |p| try tx.change(p.name, .{ .direct = p.new }, expectation(p.old), .{ .message = p.message });
+    for (pending) |p| try tx.change(p.name, .{ .direct = p.new }, expectation(p.old), .{ .message = p.message, .untold_old = !p.expects_old });
+    if (refused) {
+        // git has the others queued by then and gives them up, which its
+        // hook is told.
+        tx.abort(io);
+        return false;
+    }
+    // git commits it with nothing in it too, and its hook is told.
     try tx.commit(io, .{ .who = options.who, .policy = repo.reflogPolicy() });
-    return true;
+    if (tx.rejected.items.len == 0) return true;
+    const first = tx.rejected.items[0];
+    return first.reason.err(tx.edits.items[tx.by_name.get(first.name).?].expected);
 }
 
 fn expectation(old: ?Oid) refs_mod.Expected {
@@ -2509,10 +2562,25 @@ fn setRemoteHead(
         .direct => {},
     };
     if (!create_only or before == null) {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(options.hooks);
         defer tx.deinit(io);
         try tx.change(local_head, .{ .symbolic = target }, .any, .{ .no_deref = true });
-        try tx.commit(io, .{ .who = options.who, .message = "fetch", .policy = repo.reflogPolicy() });
+        tx.commit(io, .{ .who = options.who, .message = "fetch", .policy = repo.reflogPolicy() }) catch |err| switch (err) {
+            // git's fetch goes on when this ref cannot be made.
+            error.HookRejected => return,
+            else => |e| return e,
+        };
+    } else if (options.hooks) |runner| {
+        // git finds that it is there by preparing to create it, which its
+        // hook is told as `preparing` and nothing after.
+        var tx = repo.beginRefs(runner);
+        defer tx.deinit(io);
+        try tx.change(local_head, .{ .symbolic = target }, .must_not_exist, .{ .no_deref = true });
+        if (tx.prepare(io)) |_| {} else |err| switch (err) {
+            error.RefAlreadyExists => {},
+            error.HookRejected => return,
+            else => |e| return e,
+        }
     }
 
     const no_warn = switch (follow) {
@@ -2778,7 +2846,7 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
     var twins = try Twins.init(gpa, io, 4);
     defer twins.deinit(gpa);
 
-    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer first.deinit();
     try testing.expect(first.objects > 0);
 
@@ -2789,7 +2857,7 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
     try twins.source.exec(io, &.{ "checkout", "-q", "side" });
     try twins.source.exec(io, &.{ "commit", "-q", "--amend", "-m", "rewritten" });
     try twins.source.exec(io, &.{ "checkout", "-q", "main" });
-    var second = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var second = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer second.deinit();
     var saw_forced = false;
     var saw_fast_forward = false;
@@ -2800,7 +2868,7 @@ test "a fetch from a local repository leaves what git fetch leaves: refs, logs a
     try testing.expect(saw_forced and saw_fast_forward);
 
     // Nothing new: nothing fetched, and FETCH_HEAD still written.
-    var third = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var third = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer third.deinit();
     try expect.equal(@as(u32, 0), third.objects);
 }
@@ -2835,7 +2903,7 @@ test "git 2.56, followRemoteHEAD and fetch.followRemoteHEAD do with refs/remotes
         errdefer std.debug.print("case: {s}, before {?s}\n", .{ case.config[0], case.before });
         var twins = try Twins.init(gpa, io, 3);
         defer twins.deinit(gpa);
-        var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+        var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
         first.deinit();
         for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
             if (case.before) |before| {
@@ -2862,7 +2930,7 @@ test "git 2.56, followRemoteHEAD and fetch.followRemoteHEAD do with refs/remotes
         {
             var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
             defer repo.deinit(io);
-            var outcome = try fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .warnings = &said });
+            var outcome = try fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .warnings = &said });
             outcome.deinit();
         }
         try expectSameRefs(gpa, io, &twins.by_git, &twins.by_relic);
@@ -2893,6 +2961,7 @@ test "named refspecs, pruning and every tag are what git makes of them" {
 
     var named = try twins.fetchBoth(gpa, io, &.{ "origin", "main:refs/heads/copy", "side", "refs/tags/old" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .refspecs = &.{ "main:refs/heads/copy", "side", "refs/tags/old" },
         .reflog_action = "fetch origin main:refs/heads/copy side refs/tags/old",
@@ -2900,12 +2969,13 @@ test "named refspecs, pruning and every tag are what git makes of them" {
     defer named.deinit();
 
     try twins.source.exec(io, &.{ "branch", "gone" });
-    var with_gone = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var with_gone = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer with_gone.deinit();
     try twins.source.exec(io, &.{ "branch", "-D", "gone" });
     try twins.source.exec(io, &.{ "tag", "extra", "HEAD~2" });
     var pruned = try twins.fetchBoth(gpa, io, &.{ "--prune", "--tags", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .prune = true,
         .tags = .all,
@@ -2920,6 +2990,7 @@ test "named refspecs, pruning and every tag are what git makes of them" {
     try twins.source.exec(io, &.{ "branch", "-f", "side", "HEAD" });
     var atomic = try twins.fetchBoth(gpa, io, &.{ "--atomic", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .atomic = true,
         .reflog_action = "fetch --atomic origin",
@@ -2936,7 +3007,7 @@ test "a fetch from a URL prunes as fetch.prune and fetch.pruneTags say, as git's
     const every_branch = "+refs/heads/*:refs/remotes/there/*";
     for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.setConfig(io, "fetch.prune", "true");
     try twins.source.exec(io, &.{ "branch", "gone" });
-    var with_gone = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .who = test_who, .refspecs = &.{every_branch} });
+    var with_gone = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{every_branch} });
     with_gone.deinit();
     try twins.source.exec(io, &.{ "branch", "-D", "gone" });
     // Tags are pruned where no refspec is named, and kept where one is.
@@ -2944,11 +3015,11 @@ test "a fetch from a URL prunes as fetch.prune and fetch.pruneTags say, as git's
         try twin.setConfig(io, "fetch.pruneTags", "true");
         try twin.exec(io, &.{ "tag", "only-here", "refs/remotes/there/main" });
     }
-    var pruned = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .who = test_who, .refspecs = &.{every_branch} });
+    var pruned = try twins.fetchBothFrom(gpa, io, url, &.{ url, every_branch }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{every_branch} });
     defer pruned.deinit();
     try expect.equal(@as(usize, 1), pruned.pruned.len);
     try testing.expectEqualStrings("refs/remotes/there/gone", pruned.pruned[0]);
-    var tags = try twins.fetchBothFrom(gpa, io, url, &.{url}, .{ .means = .none, .who = test_who });
+    var tags = try twins.fetchBothFrom(gpa, io, url, &.{url}, .{ .means = .none, .hooks = null, .who = test_who });
     defer tags.deinit();
     try expect.equal(@as(usize, 1), tags.pruned.len);
     try testing.expectEqualStrings("refs/tags/only-here", tags.pruned[0]);
@@ -2964,7 +3035,7 @@ test "a fetch from a URL prunes as fetch.prune and fetch.pruneTags say, as git's
         try twin.exec(io, &.{ "update-ref", "refs/remotes/kept/gone", "refs/remotes/there/main" });
         try twin.exec(io, &.{ "tag", "only-here", "refs/remotes/there/main" });
     }
-    var beside = try twins.fetchBothFrom(gpa, io, kept, &.{kept}, .{ .means = .none, .who = test_who });
+    var beside = try twins.fetchBothFrom(gpa, io, kept, &.{kept}, .{ .means = .none, .hooks = null, .who = test_who });
     defer beside.deinit();
     try expect.equal(@as(usize, 2), beside.pruned.len);
 }
@@ -2978,7 +3049,7 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
     for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
         try twin.setConfig(io, "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*");
     }
-    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer first.deinit();
 
     try twins.source.exec(io, &.{ "checkout", "-q", "side" });
@@ -2987,6 +3058,7 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
     try twins.source.exec(io, &.{ "tag", "-f", "-a", "v1", "-m", "moved", "HEAD~1" });
     var refused = try twins.fetchBoth(gpa, io, &.{ "--tags", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .tags = .all,
         .reflog_action = "fetch --tags origin",
@@ -3002,6 +3074,7 @@ test "a non-fast-forward and a moved tag are refused as git refuses them, and fo
 
     var forced = try twins.fetchBoth(gpa, io, &.{ "--tags", "--force", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .tags = .all,
         .force = true,
@@ -3020,7 +3093,7 @@ test "an atomic fetch with a refused update writes no ref and prunes none, as gi
         try twin.setConfig(io, "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*");
     }
     try twins.source.exec(io, &.{ "branch", "gone" });
-    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .who = test_who });
+    var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
     defer first.deinit();
 
     // One branch moves on, one is rewritten and one is gone.
@@ -3031,13 +3104,14 @@ test "an atomic fetch with a refused update writes no ref and prunes none, as gi
     try twins.source.exec(io, &.{ "checkout", "-q", "main" });
     var appended = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "--append", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .atomic = true,
         .prune = true,
         .append = true,
     });
     defer appended.deinit();
-    var refused = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "origin" }, .{ .means = .none, .who = test_who, .atomic = true, .prune = true });
+    var refused = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "origin" }, .{ .means = .none, .hooks = null, .who = test_who, .atomic = true, .prune = true });
     defer refused.deinit();
     for ([_]*const Outcome{ &appended, &refused }) |outcome| {
         try testing.expect(outcome.anyRejected());
@@ -3050,6 +3124,7 @@ test "an atomic fetch with a refused update writes no ref and prunes none, as gi
     // Nothing refused, the refs are written and the stale one pruned.
     var forced = try twins.fetchBoth(gpa, io, &.{ "--atomic", "--prune", "--force", "origin" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .atomic = true,
         .prune = true,
@@ -3097,6 +3172,7 @@ test "a tip that is here without everything below it is asked for again, as git 
         // `fetchBoth` has git check that nothing is missing.
         var outcome = try twins.fetchBoth(gpa, io, &.{ "--no-tags", "origin", "main:refs/remotes/origin/main" }, .{
             .means = .none,
+            .hooks = null,
             .who = test_who,
             .tags = .none,
             .refspecs = &.{"main:refs/remotes/origin/main"},
@@ -3121,7 +3197,7 @@ test "a fetch of a tip here without everything below it writes no ref when the r
 
     var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
     defer repo.deinit(io);
-    if (fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .tags = .none })) |fetched| {
+    if (fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .tags = .none })) |fetched| {
         var outcome = fetched;
         outcome.deinit();
         return error.TestUnexpectedResult;
@@ -3147,7 +3223,7 @@ test "stale refs whose names differ by case alone are pruned together, on a file
     try pruneStale(io, &repo, &.{
         .{ .name = "refs/remotes/origin/Topic", .oid = oid },
         .{ .name = "refs/remotes/origin/topic", .oid = oid },
-    });
+    }, null);
     var left = try repo.refStore().list(gpa, io, "refs/remotes/");
     defer left.deinit();
     try expect.equal(@as(usize, 0), left.entries.len);
@@ -3165,6 +3241,7 @@ test "the branch a working tree has checked out is not fetched into" {
     defer repo.deinit(io);
     try expect.failure(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .refspecs = &.{"+main:main"},
     }));
@@ -3186,6 +3263,7 @@ test "a checked-out branch with no commit yet is not fetched into" {
         defer repo.deinit(io);
         try expect.failure(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", .{
             .means = .none,
+            .hooks = null,
             .who = test_who,
             .refspecs = &.{"main:main"},
         }));
@@ -3195,6 +3273,7 @@ test "a checked-out branch with no commit yet is not fetched into" {
     // Asked for, as `git pull` asks, it is made.
     var made = try twins.fetchBoth(gpa, io, &.{ "--update-head-ok", "origin", "main:main" }, .{
         .means = .none,
+        .hooks = null,
         .who = test_who,
         .refspecs = &.{"main:main"},
         .update_head_ok = true,
@@ -3223,7 +3302,7 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     {
         var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
         defer repo.deinit(io);
-        try expect.failure(error.MalformedBlob, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who }));
+        try expect.failure(error.MalformedBlob, fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who }));
     }
 
     // Lowered to a warning, it comes in for both, and is said.
@@ -3236,7 +3315,7 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
     {
         var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
         defer repo.deinit(io);
-        var outcome = try fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .warnings = &warnings });
+        var outcome = try fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .warnings = &warnings });
         outcome.deinit();
     }
     try expectSameRefs(gpa, io, &twins.by_git, &twins.by_relic);
@@ -3255,8 +3334,8 @@ test "unshallowing a whole repository and a filtered fetch are refused by name" 
     defer tmp.cleanup();
     var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
     defer repo.deinit(io);
-    try expect.failure(error.NotShallow, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .unshallow = true }));
-    try expect.failure(error.NotAPromisorRemote, fetch(gpa, io, &repo, "origin", .{ .means = .none, .who = test_who, .filter = "blob:none" }));
+    try expect.failure(error.NotShallow, fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .unshallow = true }));
+    try expect.failure(error.NotAPromisorRemote, fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .filter = "blob:none" }));
 }
 
 test "a linked reftable fetch sees the main worktree branch through its backend" {

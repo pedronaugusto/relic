@@ -75,6 +75,7 @@ fn compare(n: usize, case: Case, built: *const testgit.Repo) !void {
     var refusal: submodule.Refusal = .{};
     const refused = blk: {
         submodule.createBranches(gpa, io, &native, .{ .name = "topic", .start = case.start }, .{
+            .hooks = null,
             .who = who,
             .force = case.force,
             .track = case.track,

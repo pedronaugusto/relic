@@ -1444,7 +1444,8 @@ pub const Repository = struct {
                 .shared = shared,
             });
             defer store.deinit();
-            var tx = store.begin(gpa);
+            // Making a repository takes no hooks, and tells none.
+            var tx = store.begin(gpa, null);
             defer tx.deinit(io);
             try tx.update("HEAD", .{ .symbolic = target }, .any);
             try tx.commit(io, null);
@@ -2747,9 +2748,11 @@ pub const Repository = struct {
     /// repository's objects, which a reftable records beside the tag as git
     /// does, and makes the objects written before it durable, as far as
     /// `core.fsync` asks, before a ref names one. The repository must
-    /// outlive the transaction.
-    pub fn beginRefs(repo: *Repository) refs_mod.Transaction {
-        return repo.refStore().begin(repo.data().gpa);
+    /// outlive the transaction, and so must `runner`, whose
+    /// `reference-transaction` hook is told of it: `hookRunner` makes one,
+    /// and `null` runs no hook.
+    pub fn beginRefs(repo: *Repository, runner: ?*hooks.Runner) refs_mod.Transaction {
+        return repo.refStore().begin(repo.data().gpa, runner);
     }
 
     /// What the ref store asks of this repository's objects: what an

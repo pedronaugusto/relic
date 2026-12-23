@@ -122,7 +122,7 @@ test "a whole commit cycle, and git agrees with every part of it" {
         .message = "first commit\n",
     }, .{});
 
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(null);
     defer tx.deinit(io);
     try tx.update("refs/heads/main", .{ .direct = commit }, .must_not_exist);
     try tx.commit(io, .{
@@ -199,7 +199,7 @@ test "a sha256 repository this creates is one git uses" {
         .committer = fixture_who,
         .message = "sha256\n",
     }, .{});
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(null);
     defer tx.deinit(io);
     try tx.update("refs/heads/main", .{ .direct = commit }, .any);
     try tx.commit(io, null);
@@ -2120,7 +2120,7 @@ test "a config, packed-refs and index that are symbolic links are written where 
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         _ = try repo.writeConfig(io, .local, &.{.{ .set = .{ .name = "linked.here", .value = "yes" } }}, .{});
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.delete("refs/heads/gone", .must_exist);
         try tx.commit(io, null);
@@ -2445,7 +2445,7 @@ test "core.filesRefLockTimeout: how long a loose ref's lock is waited for, as gi
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
         const oid = try Oid.parse(.sha1, head);
-        var tx = native.beginRefs();
+        var tx = native.beginRefs(null);
         defer tx.deinit(io);
         try tx.update("refs/heads/held", .{ .direct = oid }, .any);
         const started = std.Io.Clock.awake.now(io);
@@ -2545,7 +2545,7 @@ test "core.preferSymlinkRefs: a symbolic ref written as a link, and one git link
         } else {
             var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
             defer native.deinit(io);
-            var tx = native.beginRefs();
+            var tx = native.beginRefs(null);
             defer tx.deinit(io);
             try tx.update("HEAD", .{ .symbolic = "refs/heads/other" }, .any);
             try tx.commit(io, null);

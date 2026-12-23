@@ -214,7 +214,7 @@ test "a stream of every command imports to the objects and refs git makes, and a
     defer pair.deinit();
     try pair.mine.setConfig(io, "core.ignorecase", "false");
     try pair.theirs.setConfig(io, "core.ignorecase", "false");
-    var report = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .who = who, .export_marks = "marks" });
+    var report = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .hooks = null, .who = who, .export_marks = "marks" });
     defer report.deinit();
     try expect.equal(@as(usize, 0), report.rejected.len);
     const a = try pair.theirs.readFile(io, "marks");
@@ -243,7 +243,7 @@ test "an object only a mark names is durable before the marks are written, where
         defer repo.deinit(seam_io);
         var input: Io.Reader = .fixed("blob\nmark :1\ndata 4\nabc\n");
         const before = seam.count(.sync_dir);
-        var report = try fast_import.import(gpa, seam_io, &repo, &input, .{ .who = who, .export_marks = "marks", .cwd = .of(git.dir) });
+        var report = try fast_import.import(gpa, seam_io, &repo, &input, .{ .hooks = null, .who = who, .export_marks = "marks", .cwd = .of(git.dir) });
         defer report.deinit();
         try expect.equal(case.syncs, seam.count(.sync_dir) - before);
         const marks = try git.readFile(io, "marks");
@@ -261,7 +261,7 @@ test "quoted tab filenames import as git imports them where NTFS protection perm
     defer pair.deinit();
     const stream = try std.mem.replaceOwned(u8, gpa, stream_one, "quoted name.txt", "quoted\\tname.txt");
     defer gpa.free(stream);
-    var report = try pair.import(gpa, io, stream, &.{}, .{ .who = who });
+    var report = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
     defer report.deinit();
     try expect.equal(@as(usize, 0), report.rejected.len);
 }
@@ -271,7 +271,7 @@ test "an incremental import reads the marks, continues a branch from itself, and
     const io = std.testing.io;
     var pair: Pair = try .init(gpa, io);
     defer pair.deinit();
-    var first = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .who = who, .export_marks = "marks" });
+    var first = try pair.import(gpa, io, stream_one, &.{"--export-marks=marks"}, .{ .hooks = null, .who = who, .export_marks = "marks" });
     first.deinit();
     const stream_two =
         \\commit refs/heads/main
@@ -296,14 +296,14 @@ test "an incremental import reads the marks, continues a branch from itself, and
         \\M 100644 :1 merged.txt
         \\
     ;
-    var second = try pair.import(gpa, io, stream_two, &.{"--import-marks=marks"}, .{ .who = who, .import_marks = "marks" });
+    var second = try pair.import(gpa, io, stream_two, &.{"--import-marks=marks"}, .{ .hooks = null, .who = who, .import_marks = "marks" });
     defer second.deinit();
     try expect.equal(@as(usize, 1), second.rejected.len);
     try std.testing.expectEqualStrings("refs/heads/side", second.rejected[0].name);
     try expect.equal(fast_import.Rejected.Reason.not_fast_forward, second.rejected[0].reason);
 
     // With force, as git's --force, the branch moves.
-    var forced = try pair.import(gpa, io, stream_two, &.{ "--import-marks=marks", "--force" }, .{ .who = who, .import_marks = "marks", .force = true });
+    var forced = try pair.import(gpa, io, stream_two, &.{ "--import-marks=marks", "--force" }, .{ .hooks = null, .who = who, .import_marks = "marks", .force = true });
     defer forced.deinit();
     try expect.equal(@as(usize, 0), forced.rejected.len);
 }
@@ -325,7 +325,7 @@ test "a notes ref changes its fanout as git's does, both ways" {
     try stream.appendSlice(gpa, "\ncommit refs/notes/commits\ncommitter N <n@example.com> 1700009100 +0000\ndata 5\ndown\n");
     for (0..count - 10) |i| try stream.print(gpa, "N 0000000000000000000000000000000000000000 :{d}\n", .{i + 1});
     try stream.appendSlice(gpa, "\n");
-    var report = try pair.import(gpa, io, stream.items, &.{}, .{ .who = who });
+    var report = try pair.import(gpa, io, stream.items, &.{}, .{ .hooks = null, .who = who });
     defer report.deinit();
     const notes = try pair.mine.run(io, &.{ "ls-tree", "-r", "--name-only", "refs/notes/commits~1" });
     defer gpa.free(notes);
@@ -367,13 +367,14 @@ test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode say
     {
         var pair: Pair = try .init(gpa, io);
         defer pair.deinit();
-        var r = try pair.import(gpa, io, stream, &.{}, .{ .who = who });
+        var r = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
         r.deinit();
     }
     {
         var pair: Pair = try .init(gpa, io);
         defer pair.deinit();
         var r = try pair.import(gpa, io, stream, &.{ "--signed-commits=strip", "--signed-tags=strip" }, .{
+            .hooks = null,
             .who = who,
             .signed_commits = .strip,
             .signed_tags = .strip,
@@ -385,7 +386,7 @@ test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode say
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     var input: Io.Reader = .fixed(stream);
-    try expect.failure(error.SignedObject, fast_import.import(gpa, io, &repo, &input, .{ .who = who, .signed_commits = .abort }));
+    try expect.failure(error.SignedObject, fast_import.import(gpa, io, &repo, &input, .{ .hooks = null, .who = who, .signed_commits = .abort }));
 }
 
 test "what git's fast-import refuses is refused by name" {
@@ -395,7 +396,7 @@ test "what git's fast-import refuses is refused by name" {
     defer git.deinit();
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    const cases = [_]struct { stream: []const u8, err: anyerror, options: fast_import.Options = .{ .who = who } }{
+    const cases = [_]struct { stream: []const u8, err: anyerror, options: fast_import.Options = .{ .hooks = null, .who = who } }{
         .{ .stream = "frobnicate\n", .err = error.UnsupportedCommand },
         .{ .stream = "commit refs/heads/x\ndata 0\n", .err = error.MissingCommitter },
         .{ .stream = "commit refs/heads/x\ncommitter A <a> 1 +0000\ndata 0\nM 100644 :9 f\n", .err = error.UnknownMark },
@@ -460,7 +461,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
         defer pair.deinit();
         const at_limit = try deepStream(gpa, object.max_tree_depth - 1);
         defer gpa.free(at_limit);
-        var report = try pair.import(gpa, io, at_limit, &.{}, .{ .who = who });
+        var report = try pair.import(gpa, io, at_limit, &.{}, .{ .hooks = null, .who = who });
         report.deinit();
     }
     var git = try testgit.Repo.init(gpa, io, &.{});
@@ -472,7 +473,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     const deep = try deepStream(gpa, 10000);
     defer gpa.free(deep);
     var input: Io.Reader = .fixed(deep);
-    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &input, .{ .who = who }));
+    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &input, .{ .hooks = null, .who = who }));
 
     // Each path within the limit, and `b` twenty levels deep: copying it
     // to the bottom of a path two thousand deep makes a tree past it.
@@ -484,7 +485,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     for (0..object.max_tree_depth - 10) |_| try both.appendSlice(gpa, "a/");
     try both.appendSlice(gpa, "b\n");
     var copy_input: Io.Reader = .fixed(both.items);
-    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .who = who }));
+    try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .hooks = null, .who = who }));
 }
 
 /// How many loose objects and packs `git count-objects -v` finds.
@@ -516,7 +517,7 @@ test "a pack of no more objects than fastimport.unpackLimit, else transfer.unpac
         defer pair.deinit();
         var at: usize = 0;
         while (at < settings.len) : (at += 2) for ([_]*testgit.Repo{ &pair.theirs, &pair.mine }) |repo| try repo.setConfig(io, settings[at], settings[at + 1]);
-        var report = try pair.import(gpa, io, stream, &.{}, .{ .who = who });
+        var report = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
         defer report.deinit();
         const want = try objectCounts(gpa, io, &pair.theirs);
         defer gpa.free(want);
@@ -553,7 +554,7 @@ fn peakOfJumps(jumps: usize) !usize {
     }
     var counting: shakedown.alloc.Counting = .init(gpa);
     var input: Io.Reader = .fixed(stream.items);
-    var report = try fast_import.import(counting.allocator(), io, &repo, &input, .{ .who = who });
+    var report = try fast_import.import(counting.allocator(), io, &repo, &input, .{ .hooks = null, .who = who });
     defer report.deinit();
     try expect.equal(@as(usize, 0), report.rejected.len);
     return counting.peak_bytes;

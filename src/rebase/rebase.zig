@@ -206,7 +206,8 @@ pub const Options = struct {
     /// The upstream as it was given, which `pre-rebase` is told. The full
     /// object name when `null`.
     upstream_name: ?[]const u8 = null,
-    /// The hooks git runs, `pre-rebase`, `post-checkout` when `onto` is
+    /// The hooks git runs, `reference-transaction`, told of every ref the
+    /// rebase moves, `pre-rebase`, `post-checkout` when `onto` is
     /// checked out, `prepare-commit-msg` and `post-commit` around each
     /// commit, and `post-rewrite` at the end; the filters the merged files
     /// go through, as `three_way.Options.grants` has them; and the
@@ -1346,8 +1347,8 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: 
     if (begun == .missing_commits) return finishOutcome(&r, .stopped, .missing_commits, null);
     if (begun == .up_to_date) {
         // `finish_rebase`, with nothing to finish.
-        try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
-        try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
+        try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, options.grants.hooks);
+        try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, options.grants.hooks);
         r.restored = try restoreAutostash(&r, true);
         try removeState(&r);
         return finishOutcome(&r, .up_to_date, null, null);
@@ -1666,9 +1667,9 @@ fn checkoutOnto(r: *Run, base: Oid, orig_head: Oid, onto_name: []const u8) Error
     outcome.deinit();
     r.moved = true;
     try locked_index.commit(r.io);
-    try r.repo.refStore().root().write(r.repo.allocator(), r.io, .orig_head, orig_head);
+    try r.repo.refStore().root().replace(r.repo.allocator(), r.io, .orig_head, .{ .oid = orig_head, .hooks = r.options.grants.hooks });
     const log = try r.reflogMessage("start", try r.arena.print("checkout {s}", .{onto_name}));
-    try head_mod.detach(r.io, r.repo, h.oid, base, .{ .who = r.options.who, .message = log });
+    try head_mod.detachFrom(r.io, r.repo, h.oid, base, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     if (r.options.grants.hooks) |runner| _ = try runner.postCheckout(r.io, h.oid orelse Oid.zero(r.repo.objectFormat()), base, .branch);
 }
 
@@ -1686,14 +1687,19 @@ fn checkoutTip(r: *Run, tip: Tip, name: []const u8) Error!void {
     outcome.deinit();
     try locked_index.commit(r.io);
     const log = try r.arena.print("{s}: checkout {s}", .{ r.action(), name });
+    const line: head_mod.Log = .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks };
     if (tip.head_name) |branch| {
-        try head_mod.attach(r.io, r.repo, branch, h.oid, .{ .who = r.options.who, .message = log });
+        // git writes the branch where it already is before `HEAD` names it.
+        if (r.options.grants.hooks != null) try head_mod.moveBranch(r.io, r.repo, branch, .{ .expected = .any, .new = tip.orig_head }, line);
+        try head_mod.attach(r.io, r.repo, branch, h.oid, line);
     } else {
-        try head_mod.detach(r.io, r.repo, h.oid, tip.orig_head, .{ .who = r.options.who, .message = log });
+        try head_mod.detachFrom(r.io, r.repo, h.oid, tip.orig_head, line);
     }
+    if (r.options.grants.hooks) |runner| _ = try runner.postCheckout(r.io, h.oid.?, tip.orig_head, .branch);
 }
 
 fn removeState(r: *Run) Error!void {
+    var failed: ?Error = null;
     // The labels a rebase made go with it.
     if (try r.readState("refs-to-delete")) |text| {
         var labels: std.ArrayList([]const u8) = .empty;
@@ -1705,9 +1711,21 @@ fn removeState(r: *Run) Error!void {
             if (!std.mem.startsWith(u8, name, "refs/rewritten/") or !ref_names.isSafe(name)) continue;
             try labels.append(r.arena, name);
         }
-        try r.repo.refStore().deleteRefs(r.repo.allocator(), r.io, labels.items, null);
+        if (r.options.grants.hooks) |runner| {
+            // git deletes each in a transaction of its own, and the state
+            // goes whether or not they all did.
+            for (labels.items) |name| {
+                r.repo.refStore().deleteRefs(r.repo.allocator(), r.io, &.{name}, .{ .hooks = runner }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    else => |e| if (failed == null) {
+                        failed = e;
+                    },
+                };
+            }
+        } else try r.repo.refStore().deleteRefs(r.repo.allocator(), r.io, labels.items, .{ .hooks = null });
     }
     try r.repo.gitDirectory().deleteTree(r.io, r.backend.dir());
+    if (failed) |err| return err;
 }
 
 //=========================================================================
@@ -1780,8 +1798,8 @@ fn runLoop(r: *Run) Error!Outcome {
         }
         try r.removeState("author-script");
         try r.repo.refStore().special().delete(r.io, .merge_head);
-        try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge);
-        try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .rebase_head);
+        try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge, r.options.grants.hooks);
+        try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .rebase_head, r.options.grants.hooks);
         r.msg.clearRetainingCapacity();
         r.have_message = false;
 
@@ -1825,7 +1843,7 @@ fn runLoop(r: *Run) Error!Outcome {
 /// git, and `REBASE_HEAD` names its commit.
 fn reschedule(r: *Run, item: todo.Item, err: Error) Error {
     try saveTodo(r, 0);
-    if (item.commit) |commit| try r.repo.refStore().root().write(r.repo.allocator(), r.io, .rebase_head, commit);
+    if (item.commit) |commit| try r.repo.refStore().root().write(r.repo.allocator(), r.io, .rebase_head, .{ .oid = commit, .hooks = r.options.grants.hooks });
     return err;
 }
 
@@ -1920,7 +1938,7 @@ fn pickOne(r: *Run) Error!?Outcome {
 fn errorWithPatch(r: *Run, commit: Oid, to_amend: bool) Error!void {
     if (r.have_message and !(try r.hasState("message"))) try r.state("message", r.msg.items);
     try r.state("stopped-sha", try r.arena.print("{s}\n", .{try r.hex(commit)}));
-    try r.repo.refStore().root().write(r.repo.allocator(), r.io, .rebase_head, commit);
+    try r.repo.refStore().root().write(r.repo.allocator(), r.io, .rebase_head, .{ .oid = commit, .hooks = r.options.grants.hooks });
     try writePatch(r, commit);
     if (!(try r.hasState("message"))) {
         const parsed = (try readSource(r, commit)).commit;
@@ -2044,7 +2062,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = commit.tree }, r.moving());
         outcome.deinit();
         try locked_index.commit(io);
-        try head_mod.advance(io, repo, head, source.oid, .{ .who = r.options.who, .message = "rebase: fast-forward" });
+        try head_mod.advance(io, repo, head, source.oid, .{ .who = r.options.who, .message = "rebase: fast-forward", .hooks = r.options.grants.hooks });
         if (command == .reword) try reword(r, reflog_action);
         return .ok;
     }
@@ -2079,17 +2097,23 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
     });
     defer outcome.deinit();
     try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) try noteConflicts(r, outcome.conflicts);
     try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", r.msg.items);
     // A rebase takes care of the commit itself, so a conflict leaves no
     // `CHERRY_PICK_HEAD`, as git's leaves none. rerere runs on the stop.
     if (!outcome.isClean()) {
+        if (r.options.grants.hooks) |runner| {
+            // git writes it for a pick all the same and takes it away again,
+            // and its hook is told of both.
+            if (!is_fixup) try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, .{ .oid = source.oid, .hooks = runner });
+            try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, runner);
+        }
         _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .grants = r.options.grants });
         return .conflict;
     }
     if (command == .pick or command == .reword or command == .edit) {
-        try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, source.oid);
+        try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, .{ .oid = source.oid, .hooks = r.options.grants.hooks });
     }
 
     // Empty now, or empty from the start.
@@ -2101,9 +2125,9 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         } else switch (r.empty) {
             .keep => allow_empty = true,
             .drop => {
-                try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+                try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
                 try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
-                try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
+                try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, r.options.grants.hooks);
                 return .dropped;
             },
             .stop => {},
@@ -2150,7 +2174,12 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
     const amending = command.isFixup();
     const parents: []const Oid = if (amending) try parentsOf(r, head_oid) else &.{head_oid};
     const first_parent_tree = if (parents.len != 0) try repo.commitTree(io, parents[0]) else try repo.objectDatabase().write(io, .tree, "");
-    if (!applied.allow_empty and applied.tree.eql(first_parent_tree)) return .empty;
+    if (!applied.allow_empty and applied.tree.eql(first_parent_tree)) {
+        // git points `REBASE_HEAD` at it before `git commit` refuses it, and
+        // again as it stops.
+        if (r.options.grants.hooks) |runner| try repo.refStore().root().write(repo.allocator(), io, .rebase_head, .{ .oid = item.commit.?, .hooks = runner });
+        return .empty;
+    }
     const author = if (amending) (try readSource(r, head_oid)).commit.author else applied.author;
 
     // `try_to_commit` cleans nothing but whitespace, and that only with a
@@ -2171,7 +2200,7 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
             try state_file.write(io, repo.gitDirectory(), "SQUASH_MSG", proposed);
             // git points `REBASE_HEAD` at the commit before it runs `git
             // commit` for the message.
-            try repo.refStore().root().write(repo.allocator(), io, .rebase_head, item.commit.?);
+            try repo.refStore().root().write(repo.allocator(), io, .rebase_head, .{ .oid = item.commit.?, .hooks = r.options.grants.hooks });
             var shown = proposed;
             if (commit_hooks.runner) |runner| {
                 try state_file.write(io, repo.gitDirectory(), "COMMIT_EDITMSG", proposed);
@@ -2209,11 +2238,13 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ reflog_action, firstLine(final_text) });
-    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log });
+    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     if (msg_source == .squash_edit) {
-        // `git commit` takes the message's files away before its last hooks.
-        try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+        // `git commit` takes the message's files and `AUTO_MERGE` away
+        // before its last hooks.
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
         try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
+        try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, r.options.grants.hooks);
     }
     if (commit_hooks.runner) |runner| {
         if (msg_source == .squash_edit) {
@@ -2223,14 +2254,13 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
     // An amend in place is `commit --amend`'s, with its author when it is
     // `git commit`'s.
     if (amending) try postRewriteAmend(r, commit_hooks.runner, .{ .old = head_oid, .new = made }, if (msg_source == .squash_edit) author else null);
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+    // After `git commit` git does not remove it again.
+    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, if (msg_source == .squash_edit) null else r.options.grants.hooks);
     try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
     if (msg_source == .squash_edit) {
-        // An edited message is committed with `git commit`, which takes
-        // `AUTO_MERGE` away as it finishes; git points `REBASE_HEAD` at the
-        // commit first, and it stays there until the next instruction.
+        // `REBASE_HEAD`, which git points at the commit before it runs `git
+        // commit`, stays there until the next instruction.
         try state_file.remove(io, repo.gitDirectory(), "SQUASH_MSG");
-        try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
     }
     if (command == .reword) try reword(r, reflog_action);
     if (final_fixup) try clearFixupChain(r);
@@ -2301,7 +2331,7 @@ fn editedCleanup(r: *Run) Error!message.Cleanup {
 /// `notes.rewrite.amend` says, then `post-rewrite amend` is told, with
 /// `author` exported where `git commit` exports it.
 fn postRewriteAmend(r: *Run, runner: ?*hooks_mod.Runner, rewrite: hooks_mod.Runner.Rewrite, author: ?object.Signature) Error!void {
-    try notes.copyForRewrite(r.gpa, r.io, r.repo, &.{rewrite}, .{ .command = .amend, .who = r.options.who });
+    try notes.copyForRewrite(r.gpa, r.io, r.repo, &.{rewrite}, .{ .command = .amend, .who = r.options.who, .hooks = runner });
     if (runner) |h| _ = try h.postRewriteBy(r.io, .amend, &.{rewrite}, author);
 }
 
@@ -2348,9 +2378,9 @@ fn reword(r: *Run, reflog_action: []const u8) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.arena.print("{s}: {s}", .{ reflog_action, firstLine(text) });
-    try head_mod.advance(r.io, r.repo, head, made, .{ .who = r.options.who, .message = log });
+    try head_mod.advance(r.io, r.repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     // The amend is `git commit --amend`, which takes `AUTO_MERGE` away.
-    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge);
+    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge, r.options.grants.hooks);
     if (commit_hooks.runner) |runner| _ = try runner.postCommit(r.io, e);
     try postRewriteAmend(r, commit_hooks.runner, .{ .old = head.oid.?, .new = made }, current.commit.author);
 }
@@ -2580,7 +2610,7 @@ fn doExec(r: *Run, command_line: []const u8) Error!?Outcome {
 fn doLabel(r: *Run, name: []const u8) Error!void {
     if (std.mem.eql(u8, name, "#")) return error.UnknownLabel;
     const ref = try r.arena.print("refs/rewritten/{s}", .{name});
-    var tx = r.repo.beginRefs();
+    var tx = r.repo.beginRefs(r.options.grants.hooks);
     defer tx.deinit(r.io);
     try tx.update(ref, .{ .direct = try r.headOid() }, .any);
     try tx.commit(r.io, .{ .who = r.options.who, .message = try r.arena.print("rebase (label) '{s}'", .{name}), .policy = r.repo.reflogPolicy() });
@@ -2616,7 +2646,14 @@ fn doReset(r: *Run, arg: []const u8) Error!void {
     var h = try r.head();
     defer h.deinit(r.gpa);
     const log = try r.reflogMessage("reset", try r.arena.print("'{s}'", .{name}));
-    try head_mod.advance(r.io, r.repo, h, target, .{ .who = r.options.who, .message = log });
+    const line: head_mod.Log = .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks };
+    if (r.options.grants.hooks == null) return head_mod.advance(r.io, r.repo, h, target, line);
+    // git moves `HEAD` here whatever it holds, and its hook is told no value.
+    try head_mod.moveBranch(r.io, r.repo, "HEAD", .{
+        .expected = if (h.oid) |oid| .{ .matches = oid } else .must_not_exist,
+        .new = target,
+        .untold_old = true,
+    }, line);
 }
 
 /// `update-ref`: remember where `HEAD` is for a ref to be moved when the
@@ -2870,7 +2907,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
     };
     defer outcome.deinit();
     try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);
         for (copied) |*c| c.path = try r.arena.dupe(u8, c.path);
@@ -2892,10 +2929,10 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("merge", firstLine(text));
-    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
+    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     // git makes this commit with `git commit`, whose clean-up takes
     // `AUTO_MERGE` with the merge's other files and runs rerere.
-    try rerere.afterCommit(gpa, io, repo);
+    try rerere.afterCommit(gpa, io, repo, r.options.grants.hooks);
     if (item.commit) |original| try recordInRewritten(r, original, peekCommand(r, 1));
     return null;
 }
@@ -2917,7 +2954,7 @@ fn reuseMerge(r: *Run, h: head_mod.Head, original: Oid, merge_heads: []const Oid
     var outcome = try three_way.fastForward(r.gpa, io, repo, .{ .index = index, .old = head_tree, .new = source.commit.tree }, r.moving());
     outcome.deinit();
     try locked_index.commit(io);
-    try head_mod.advance(io, repo, h, original, .{ .who = r.options.who, .message = "rebase: fast-forward" });
+    try head_mod.advance(io, repo, h, original, .{ .who = r.options.who, .message = "rebase: fast-forward", .hooks = r.options.grants.hooks });
     try recordInRewritten(r, original, peekCommand(r, 1));
     return true;
 }
@@ -2938,7 +2975,7 @@ fn mergeAsGitMerge(r: *Run, item: todo.Item, merge_heads: []const Oid, author: o
     const gpa = r.gpa;
     const io = r.io;
     const repo = r.repo;
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     const targets = try r.arena.alloc(merging.Target, merge_heads.len);
     for (merge_heads, targets) |oid, *target| target.* = .{ .oid = oid, .name = try r.hex(oid), .kind = .commit };
     var outcome = try merging.startHeads(gpa, io, repo, targets, .{
@@ -3007,7 +3044,7 @@ fn returnToBranch(r: *Run, tip: Tip, onto: Oid, head_oid: Oid) Error!void {
         if (namesBranch(h, branch)) return;
     }
     const head_log = try r.reflogMessage("finish", try r.arena.print("returning to {s}", .{branch}));
-    try head_mod.attach(r.io, r.repo, branch, head_oid, .{ .who = r.options.who, .message = head_log });
+    try head_mod.attach(r.io, r.repo, branch, head_oid, .{ .who = r.options.who, .message = head_log, .hooks = r.options.grants.hooks });
 }
 
 /// Move a ref from where the rebase found it to where it goes, refused
@@ -3023,7 +3060,9 @@ fn moveRef(r: *Run, move: UpdateRef, log: []const u8) Error!bool {
     try head_mod.moveBranch(r.io, r.repo, move.ref, .{
         .expected = if (move.before.isZero()) .must_not_exist else .{ .matches = move.before },
         .new = move.after,
-    }, .{ .who = r.options.who, .message = log });
+        // git's apply backend moves the branch whatever it holds.
+        .untold_old = r.backend == .apply,
+    }, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     return true;
 }
 
@@ -3097,7 +3136,7 @@ fn tellRewritten(r: *Run, rewritten: []const Rewritten) Error!void {
     if (rewritten.len != 0) {
         const pairs = try r.arena.alloc(hooks_mod.Runner.Rewrite, rewritten.len);
         for (pairs, rewritten) |*pair, one| pair.* = .{ .old = one.old, .new = one.new };
-        notes.copyForRewrite(r.gpa, io, repo, pairs, .{ .command = .rebase, .who = r.options.who }) catch |err| switch (err) {
+        notes.copyForRewrite(r.gpa, io, repo, pairs, .{ .command = .rebase, .who = r.options.who, .hooks = r.options.grants.hooks }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => {},
@@ -3238,8 +3277,8 @@ fn finishApply(r: *Run, tip: Tip, onto: Oid) Error!Outcome {
 }
 
 fn finishApplyState(r: *Run) Error!void {
-    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .rebase_head);
-    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge);
+    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .rebase_head, r.options.grants.hooks);
+    try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .auto_merge, r.options.grants.hooks);
     r.restored = try restoreAutostash(r, true);
     try removeState(r);
 }
@@ -3407,11 +3446,12 @@ fn commitStagedChanges(r: *Run) Error!void {
         final_fixup = try skippedFixup(r, is_clean, head_oid, to_amend);
     }
     if (is_clean) {
-        try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
-        try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
-        // `git commit --amend`, which takes the index's lock itself.
+        // A hook told of the ref may use the index, and `git commit --amend`
+        // takes its lock itself.
         locked_index.deinit(io);
         locked = false;
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
+        try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
         if (final_fixup) |final| try amendFinalFixup(r, h, final);
         return;
     }
@@ -3462,15 +3502,17 @@ fn commitStagedChanges(r: *Run) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(text));
-    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
+    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
     try r.removeState("amend");
     // The commit is `git commit`'s, which records resolutions as it ends.
-    try rerere.afterCommit(r.gpa, io, repo);
+    try rerere.afterCommit(r.gpa, io, repo, r.options.grants.hooks);
     if (hook_env) |e| _ = try commit_hooks.runner.?.postCommit(io, e);
     // An amend is `git commit --amend`'s.
     if (amend) try postRewriteAmend(r, commit_hooks.runner, .{ .old = head_oid, .new = made }, author);
+    // git removes `AUTO_MERGE` again once `git commit` is done.
+    try head_mod.dropAutoMerge(io, repo, r.options.grants.hooks);
     // The message is the chain's, cleaned or not: the chain is over.
     if (r.fixup_count > 0) try clearFixupChain(r);
 }
@@ -3555,13 +3597,13 @@ fn amendFinalFixup(r: *Run, h: head_mod.Head, final: FinalFixup) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(cleaned));
-    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
+    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     try r.removeState("amend");
     try repo.refStore().special().delete(io, .merge_head);
-    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge);
-    try rerere.afterCommit(r.gpa, io, repo);
+    try rerere.afterCommit(r.gpa, io, repo, r.options.grants.hooks);
     if (hook_env) |e| _ = try commit_hooks.runner.?.postCommit(io, e);
     try postRewriteAmend(r, commit_hooks.runner, .{ .old = head_oid, .new = made }, author);
+    try head_mod.dropAutoMerge(io, repo, r.options.grants.hooks);
     try clearFixupChain(r);
 }
 
@@ -3585,7 +3627,8 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
         defer locked_index.deinit(io);
         try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
-        try merging.removeMergeState(io, repo, options.who);
+        try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+        try merging.removeMergeState(io, repo, options.who, options.grants.hooks);
         return skipApply(&r);
     }
     try sequencer.initConfig(repo);
@@ -3599,9 +3642,10 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
         const index = &locked_index.index;
         try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
-        try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
-        try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
-        try merging.removeMergeState(io, repo, options.who);
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, options.grants.hooks);
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, options.grants.hooks);
+        try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+        try merging.removeMergeState(io, repo, options.who, options.grants.hooks);
     }
     return proceed(gpa, io, repo, options);
 }
@@ -3631,14 +3675,18 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Err
     const log = try r.reflogMessage("abort", try r.arena.print("returning to {s}", .{target}));
     if (tip.head_name) |branch| {
         const from = if (try resetBranch(&r, branch, tip.orig_head, log) and namesBranch(h, branch)) tip.orig_head else h.oid;
-        try head_mod.attach(io, repo, branch, from, .{ .who = who, .message = log });
+        try head_mod.attach(io, repo, branch, from, .{ .who = who, .message = log, .hooks = options.grants.hooks });
     } else {
-        try head_mod.advance(io, repo, h, tip.orig_head, .{ .who = who, .message = log });
+        try head_mod.advance(io, repo, h, tip.orig_head, .{ .who = who, .message = log, .hooks = options.grants.hooks });
     }
-    try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
-    try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
-    try merging.removeMergeState(io, repo, who);
-    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, options.grants.hooks);
+    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, options.grants.hooks);
+    // git removes `AUTO_MERGE` with the picks' refs, with a merge's state
+    // and as the rebase ends.
+    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+    try merging.removeMergeState(io, repo, who, options.grants.hooks);
+    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, options.grants.hooks);
+    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
     const restored = try restoreAutostash(&r, true);
     try removeState(&r);
     return restored;
@@ -3652,12 +3700,14 @@ fn namesBranch(h: head_mod.Head, branch: []const u8) bool {
 /// `branch` put back at `orig_head` where something moved or deleted it
 /// while the rebase waited, with `log` in its log. Whether it was.
 fn resetBranch(r: *Run, branch: []const u8, orig_head: Oid, log: []const u8) Error!bool {
+    var moved = true;
     if (try r.repo.refStore().resolve(r.gpa, r.io, branch)) |found| {
         defer r.gpa.free(found.name);
-        if (found.oid.eql(orig_head)) return false;
+        moved = !found.oid.eql(orig_head);
     }
-    try head_mod.moveBranch(r.io, r.repo, branch, .{ .expected = .any, .new = orig_head }, .{ .who = r.options.who, .message = log });
-    return true;
+    // git writes the branch either way, and its hook is told of it.
+    if (moved or r.options.grants.hooks != null) try head_mod.moveBranch(r.io, r.repo, branch, .{ .expected = .any, .new = orig_head }, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    return moved;
 }
 
 /// Forget the rebase and leave `HEAD`, the index and the working tree as

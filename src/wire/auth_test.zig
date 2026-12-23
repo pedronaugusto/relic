@@ -286,6 +286,7 @@ test "with only the person's environment, relic asks the helpers git asks: gh's 
         var failure: auth.Failure = .{};
         defer failure.deinit();
         const result = fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .auth_failure = &failure,
@@ -357,7 +358,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
         var repo = try person.open(io, by_relic.dir, &locations);
         defer repo.deinit(io);
         defer locations.deinit();
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
         outcome.deinit();
         const ours = try person.log(io, "manager");
         defer gpa.free(ours);
@@ -390,7 +391,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
                 var repo = try person.open(io, r.dir, &locations);
                 defer repo.deinit(io);
                 defer locations.deinit();
-                if (fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } })) |fetched| {
+                if (fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } })) |fetched| {
                     var outcome = fetched;
                     outcome.deinit();
                     try testing.expectEqualStrings("secret", password);
@@ -439,6 +440,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
         };
         var asker: credential.Asker = .{ .vtable = &.{ .ask = Asker.ask } };
         var first = try fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .prompt = .{ .asker = &asker },
@@ -449,7 +451,7 @@ test "named helpers run as git runs them: Git Credential Manager, and git's own 
         const filled = try testremote.gitInputEnv(gpa, io, r.dir, &person.env, &.{ "credential", "fill" }, question, true);
         defer gpa.free(filled);
         try testing.expect(std.mem.find(u8, filled, "password=secret\n") != null);
-        var second = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
+        var second = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
         second.deinit();
     }
 }
@@ -496,6 +498,7 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
         var failure: auth.Failure = .{};
         defer failure.deinit();
         try expect.failure(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .auth_failure = &failure,
@@ -531,7 +534,7 @@ test "a refusal says what git says: the server's words, the helpers asked, the p
     defer locations.deinit();
     var failure: auth.Failure = .{};
     defer failure.deinit();
-    try expect.failure(error.ProgramsNotGranted, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .auth_failure = &failure }));
+    try expect.failure(error.ProgramsNotGranted, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .hooks = null, .who = test_who, .auth_failure = &failure }));
     try expect.equal(auth.Failure.Reason.programs_not_granted, failure.reason);
     try expect.equal(auth.Failure.Answer.failed, failure.helpers[0].answer);
 }
@@ -584,7 +587,7 @@ test "a helper's bearer token is sent as git sends it, and handed back with its 
     var repo = try person.open(io, by_relic.dir, &locations);
     defer repo.deinit(io);
     defer locations.deinit();
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
     outcome.deinit();
     const ours = try person.log(io, "helper");
     defer gpa.free(ours);
@@ -638,7 +641,7 @@ test "a helper that says continue=1 is asked again with its state and the server
     var repo = try person.open(io, by_relic.dir, &locations);
     defer repo.deinit(io);
     defer locations.deinit();
-    try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } }));
+    try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } }));
     const ours = try person.log(io, "helper");
     defer gpa.free(ours);
     try testing.expectEqualStrings(theirs, ours);
@@ -695,7 +698,7 @@ test "a helper's password past its password_expiry_utc is passed over for the ne
     // The caller's clock says when it is.
     var who = test_who;
     who.when_secs = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
     outcome.deinit();
     for (names, theirs) |name, t| {
         const ours = try person.log(io, name);
@@ -738,7 +741,7 @@ test "what ssh says on a conversation that succeeds is handed back as a warning,
     defer locations.deinit();
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network }, .warnings = &warnings });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network }, .warnings = &warnings });
     outcome.deinit();
     var ours: std.ArrayList(u8) = .empty;
     defer ours.deinit(gpa);
@@ -815,6 +818,7 @@ test "ssh's refusal is named once ssh has ended, while something it started stil
     var failure: auth.Failure = .{};
     defer failure.deinit();
     try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+        .hooks = null,
         .who = test_who,
         .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
         .auth_failure = &failure,
@@ -897,7 +901,7 @@ test "ssh gets the person's host alias, agent and command line untouched, as git
         var repo = try person.open(io, by_relic.dir, &locations);
         defer repo.deinit(io);
         defer locations.deinit();
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network } });
         outcome.deinit();
         const ours = try person.tools.dir.readFileAlloc(io, "ssh.log", gpa, .unlimited);
         defer gpa.free(ours);
@@ -939,6 +943,7 @@ test "ssh's refusal of a key or a host is named, with what ssh said" {
         var failure: auth.Failure = .{};
         defer failure.deinit();
         try expect.failure(case.err, fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &person.env }, .network = &testnet.network },
             .auth_failure = &failure,

@@ -555,7 +555,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     // relic pushes it to git's receive-pack; git checks it, clones it and
     // checks it out, and archives it as relic does.
     gpa.free(try testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "init", "-q", "--bare", "-b", "main", target }, "", true));
-    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .refspecs = &.{"main"} });
+    var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .refspecs = &.{"main"} });
     pushed.deinit();
     var target_dir = try Io.Dir.cwd().openDir(io, target, .{});
     defer target_dir.close(io);
@@ -585,7 +585,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try root.dir.createDirPath(io, "by-relic");
     var by_relic = try root.dir.openDir(io, "by-relic", .{});
     defer by_relic.close(io);
-    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options, .hooks = null });
+    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options });
     defer cloned.deinit(io);
     const named = try gitNames(gpa, io, &env, by_relic, "big.txt");
     defer gpa.free(named);

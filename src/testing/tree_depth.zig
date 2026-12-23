@@ -202,7 +202,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
         },
         .fast_import => {
             var input: Io.Reader = .fixed("commit refs/heads/imported\ncommitter A <a@a> 1 +0000\ndata 0\nM 100644 inline " ++ deep ++ "\ndata 2\nx\n");
-            var report = try fast_import.import(gpa, io, repo, &input, .{ .force = true, .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 } });
+            var report = try fast_import.import(gpa, io, repo, &input, .{ .hooks = null, .force = true, .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 } });
             report.deinit();
         },
         .attributes => {

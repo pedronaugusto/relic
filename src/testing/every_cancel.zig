@@ -173,7 +173,7 @@ const Sweep = struct {
             },
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
             .repack_cruft => _ = try repack.repack(gpa, io, &repo, .{ .mode = .cruft, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
-            .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
+            .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"}, .hooks = null }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
             .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
         }

@@ -106,13 +106,13 @@ fn byRelic(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
     try locked_index.commit(io);
     const commit = try repo.writeCommit(io, .{ .tree = tree, .author = who, .committer = who, .message = "first\n" }, .{});
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.update("refs/heads/main", .{ .direct = commit }, .any);
         try tx.commit(io, .{ .who = who, .message = "commit (initial): first" });
     }
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.update("refs/heads/topic/one", .{ .direct = commit }, .must_not_exist);
         try tx.commit(io, .{ .who = who, .message = "branch" });
@@ -125,7 +125,7 @@ fn byRelic(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
     try repo.gitDirectory().deleteFile(io, "refs/heads/main");
     try repo.gitDirectory().deleteFile(io, "refs/heads/topic/one");
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(null);
         defer tx.deinit(io);
         try tx.update("refs/heads/loose", .{ .direct = commit }, .must_not_exist);
         try tx.commit(io, .{ .who = who, .message = "loose" });

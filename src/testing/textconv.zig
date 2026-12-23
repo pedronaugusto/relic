@@ -138,7 +138,7 @@ test "cachetextconv writes git's refs/notes/textconv/<driver>, and a text kept t
             var attrs = try attributes.Attrs.init(gpa, .{});
             defer attrs.deinit();
             const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.ours.dir), .config = repo.configuration() };
-            var caches: notes.TextconvCaches = .init(gpa, &repo, history.who);
+            var caches: notes.TextconvCaches = .init(gpa, &repo, history.who, null);
             defer caches.deinit();
             const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env }, .cache = caches.cache() };
             try expectSamePatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc });
@@ -152,7 +152,7 @@ test "cachetextconv writes git's refs/notes/textconv/<driver>, and a text kept t
             // A text kept for the root's case.txt, under the command it
             // was made by, is what both diff from then on.
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try keepText(gpa, io, r);
-            var fresh: notes.TextconvCaches = .init(gpa, &repo, history.who);
+            var fresh: notes.TextconvCaches = .init(gpa, &repo, history.who, null);
             defer fresh.deinit();
             var kept = tc;
             kept.cache = fresh.cache();

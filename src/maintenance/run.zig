@@ -230,7 +230,8 @@ pub const RunOptions = struct {
     /// `--task=<task>`, each once.
     tasks: []const Task = &.{},
     prefetch: ?*Prefetch = null,
-    /// The `pre-auto-gc` hook's runner, for the gc task; `null` runs none.
+    /// Runs `pre-auto-gc` for the gc task, and `reference-transaction` for
+    /// the refs a task packs; `null` runs none.
     hooks: ?*hooks_mod.Runner,
     /// What runs `gc.recentObjectsHook`.
     programs: ?program.Programs,
@@ -400,7 +401,7 @@ fn condition(gpa: Allocator, io: Io, repo: *Repository, task: Task, options: Run
             if (limit <= 0) return limit < 0;
             return try notInGraph(gpa, io, repo, @intCast(limit)) >= limit;
         },
-        .pack_refs => return repo.refStore().packRequired(gpa, io, .{ .include = &.{"*"}, .auto = true, .objects = repo.refObjects() }),
+        .pack_refs => return repo.refStore().packRequired(gpa, io, .{ .include = &.{"*"}, .auto = true, .objects = repo.refObjects(), .hooks = null }),
         .reflog_expire => {
             const limit = try taskInt(repo, task, "auto", 100);
             if (limit <= 0) return limit < 0;
@@ -475,10 +476,10 @@ fn runTask(gpa: Allocator, io: Io, repo: *Repository, task: Task, phase: Phase, 
             try prefetch.fetch(io, repo);
         },
         .gc => switch (phase) {
-            .foreground => try collect.foreground(gpa, io, repo, options.clock, options.auto),
+            .foreground => try collect.foreground(gpa, io, repo, .{ .clock = options.clock, .auto = options.auto, .hooks = options.hooks }),
             .background => _ = try collect.collect(gpa, io, repo, gcOptions(options)),
         },
-        .pack_refs => try gc.packRefs(io, repo, .{ .include = &.{"*"}, .prune = true, .auto = options.auto }),
+        .pack_refs => try gc.packRefs(io, repo, .{ .include = &.{"*"}, .prune = true, .auto = options.auto, .hooks = options.hooks }),
         .reflog_expire => try gc.expireReflogs(gpa, io, repo, .{ .clock = options.clock }),
         .loose_objects => try packLoose(io, repo, options),
         .incremental_repack => {

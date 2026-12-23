@@ -126,6 +126,7 @@ test "a fetch over smart HTTP leaves what git fetch leaves, in v2 and in v0" {
         };
         var heard: Heard = .{};
         var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .progress = .{ .reporter = &heard.interface },
@@ -426,12 +427,12 @@ test "credentials come from a helper as git asks for them, are stored when they 
         defer repo.deinit(io);
         if (ok) {
             try git_result;
-            var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+            var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
             outcome.deinit();
             try expectSameFetch(gpa, io, &by_git, &by_relic);
         } else {
             try expect.failure(error.GitFailed, git_result);
-            try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+            try expect.failure(error.AuthenticationFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
         }
 
         // The helpers were asked the same things in the same order: `get`,
@@ -719,6 +720,7 @@ test "a fetch over ssh leaves what git fetch leaves, in v2 and in v0" {
         var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
         defer repo.deinit(io);
         var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 },
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
         });
@@ -761,7 +763,7 @@ fn gitFailure(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Envir
 fn relicFetch(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map) !void {
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
     outcome.deinit();
 }
 
@@ -951,7 +953,7 @@ test "a fetch that cannot begin leaves why in the caller's message: the server's
     defer repo.deinit(io);
     server.failFirst("repo.git", 1);
     var message: connection.Message = .{};
-    const options: fetch_mod.Options = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .message = &message };
+    const options: fetch_mod.Options = .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .message = &message };
     try expect.failure(error.HttpStatus, fetch_mod.fetch(gpa, io, &repo, "origin", options));
     try testing.expectEqualStrings("HTTP 500", message.text());
     message = .{};
@@ -1088,7 +1090,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     defer repo.deinit(io);
     // none: the configured proxy is passed over
     {
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .none });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .none });
         outcome.deinit();
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
@@ -1096,7 +1098,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     }
     // left to the configuration, it is gone through
     {
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         outcome.deinit();
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
@@ -1109,7 +1111,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     var again = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer again.deinit(io);
     {
-        var outcome = try fetch_mod.fetch(gpa, io, &again, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url } });
+        var outcome = try fetch_mod.fetch(gpa, io, &again, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url } });
         outcome.deinit();
         const seen = try proxy.take(gpa);
         defer gpa.free(seen);
@@ -1117,7 +1119,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     }
     var target = testing.tmpDir(.{ .iterate = true });
     defer target.cleanup();
-    var cloned = try clone_mod.clone(gpa, io, plain, target.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url }, .hooks = null });
+    var cloned = try clone_mod.clone(gpa, io, plain, target.dir, .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url } });
     defer cloned.deinit(io);
     const seen = try proxy.take(gpa);
     defer gpa.free(seen);
@@ -1322,7 +1324,7 @@ test "an https server is fetched from unchecked when http.sslVerify says so, and
         defer repo.deinit(io);
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
-        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
+        var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
         outcome.deinit();
         try expectSameFetch(gpa, io, &by_git, &by_relic);
         try expect.equal(@as(usize, 1), warnings.items.items.len);
@@ -1381,7 +1383,7 @@ test "http.cookieFile's cookies are sent, its Set-Cookie lines among them, and h
     defer repo.deinit(io);
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
     outcome.deinit();
     try expectSameFetch(gpa, io, &by_git, &by_relic);
     // The jar was written back: the warning kept for a failed write is given up.
@@ -1427,7 +1429,7 @@ test "http.saveCookies to a file that cannot be written leaves it as curl leaves
     defer repo.deinit(io);
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .warnings = &warnings });
     outcome.deinit();
     var not_saved: usize = 0;
     for (warnings.items.items) |w| switch (w) {
@@ -1543,7 +1545,7 @@ test "a transfer slower than http.lowSpeedLimit for http.lowSpeedTime is given u
     try testing.expect(std.ascii.findIgnoreCase(outcome.stderr, "too slow") != null);
     var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
     defer repo.deinit(io);
-    try expect.failure(error.ConnectionFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
+    try expect.failure(error.ConnectionFailed, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } }));
 }
 
 test "http.version and http.sslVersion as git reads them: an unknown value warned of, SSL 2 and 3 refused, a pinned key nothing can match refused before a connection" {
@@ -1759,7 +1761,7 @@ fn relicFetchV(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Envi
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
     try repo.editConfig(io, &.{.{ .name = "protocol.version", .value = if (v2) "2" else "0" }}, .{});
-    var outcome = try fetch_mod.fetch(gpa, io, &repo, remote, .{ .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
+    var outcome = try fetch_mod.fetch(gpa, io, &repo, remote, .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = env }, .network = &testnet.network } });
     outcome.deinit();
 }
 
@@ -1910,6 +1912,7 @@ test "a fetch cancelled while its ssh never answers stops and reaps the ssh" {
 
         fn fetch(allocator: Allocator, task_io: Io, repo: *repo_mod.Repository, env: *const std.process.Environ.Map, state: *Self) void {
             var outcome = fetch_mod.fetch(allocator, task_io, repo, "origin", .{
+                .hooks = null,
                 .who = test_who,
                 .means = .{ .programs = .{ .environ = env, .spawn = &state.hook }, .network = &testnet.network },
             }) catch |err| {
@@ -2051,7 +2054,7 @@ test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetc
             defer gpa.free(theirs);
             var ours = testing.tmpDir(.{ .iterate = true });
             defer ours.cleanup();
-            var repo = try clone_mod.clone(gpa, io, url, ours.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null });
+            var repo = try clone_mod.clone(gpa, io, url, ours.dir, .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config });
             defer repo.deinit(io);
             const our_log = try proxy.take(gpa);
             defer gpa.free(our_log);
@@ -2062,7 +2065,7 @@ test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetc
             var by_git = try git_work.dir.openDir(io, "clone", .{});
             defer by_git.close(io);
             try repo.editConfig(io, &.{ .{ .name = "http.proxy", .value = "http://127.0.0.1:9" }, .{ .name = "remote.origin.proxy", .value = proxy_url } }, .{});
-            var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+            var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
             defer fetched.deinit();
             const fetched_git = try testremote.gitInputEnv(gpa, io, by_git, &env, &.{ "-c", setting, "fetch", "-q", "origin" }, "", true);
             gpa.free(fetched_git);
@@ -2086,7 +2089,7 @@ test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetc
             defer gpa.free(relic_spec);
             const pushed_git = try testremote.gitInputEnv(gpa, io, by_git, &env, &.{ "-c", setting, "push", "-q", "origin", git_spec }, "", true);
             gpa.free(pushed_git);
-            var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .refspecs = &.{relic_spec} });
+            var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .refspecs = &.{relic_spec} });
             defer pushed.deinit();
             const git_refs = try testremote.gitInput(gpa, io, bare, &.{ "rev-parse", git_ref, relic_ref }, "");
             defer gpa.free(git_refs);
@@ -2161,12 +2164,12 @@ test "a fetch that prunes and a push that deletes leave no log of the gone remot
 
         var repo = try repo_mod.Repository.open(gpa, io, work.dir, .{});
         defer repo.deinit(io);
-        var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .prune = true });
+        var fetched = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .hooks = null, .who = test_who, .prune = true });
         defer fetched.deinit();
         try expect.equal(@as(usize, 1), fetched.pruned.len);
         try testing.expect(!try gitHasLog(io, &work, "refs/remotes/origin/gone"));
 
-        var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .who = test_who, .refspecs = &.{":refs/heads/feature"} });
+        var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .hooks = null, .who = test_who, .refspecs = &.{":refs/heads/feature"} });
         defer pushed.deinit();
         try expect.equal(push_mod.RefResult.Status.ok, pushed.refs[0].status);
         try testing.expect(!try gitHasLog(io, &work, "refs/remotes/origin/feature"));
@@ -2263,6 +2266,7 @@ test "a remote's keywords come in colour as git push shows them, under color.rem
         const relic_ref = try gpa.print("HEAD:refs/heads/relic-{d}", .{i});
         defer gpa.free(relic_ref);
         var pushed = try push_mod.push(gpa, io, &repo, "origin", .{
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .refspecs = &.{relic_ref},
@@ -2308,7 +2312,7 @@ test "a fetch stores fewer objects than fetch.unpackLimit loose and the rest in 
         {
             var repo = try repo_mod.Repository.open(gpa, io, by_relic.dir, .{});
             defer repo.deinit(io);
-            var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .keep = case.keep });
+            var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .keep = case.keep });
             defer outcome.deinit();
         }
         var stored: [2][]u8 = undefined;
@@ -2399,7 +2403,7 @@ test "server options go with each v2 request as git sends them, from the remote'
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, twin.dir, .{});
                 defer repo.deinit(io);
-                var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = case.given });
+                var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = case.given });
                 defer outcome.deinit();
             }
             heard[i] = try serverHeard(gpa, io, trace);
@@ -2422,7 +2426,7 @@ test "server options go with each v2 request as git sends them, from the remote'
     try testing.expect(std.mem.find(u8, said, "server options require protocol version 2 or later") != null);
     var repo = try repo_mod.Repository.open(gpa, io, twin.dir, .{});
     defer repo.deinit(io);
-    try expect.failure(error.ServerOptionsNeedV2, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = &.{"any"} }));
+    try expect.failure(error.ServerOptionsNeedV2, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .server_options = &.{"any"} }));
 }
 
 /// The haves git's upload-pack heard, and where each round ended, as its
@@ -2517,7 +2521,7 @@ fn expectHavesOffered(cases: []const Negotiation) !void {
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, twin.dir, .{});
                 defer repo.deinit(io);
-                var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .refspecs = &.{"main"} });
+                var outcome = try fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .refspecs = &.{"main"} });
                 defer outcome.deinit();
             }
             heard[i] = try havesHeard(gpa, io, trace);
@@ -2845,28 +2849,28 @@ fn expectSubmoduleFetches(cases: []const SubmoduleFetch) !void {
 
 test "a fetch goes into the submodules as git's fetch_submodules does: on demand, never, and always" {
     try expectSubmoduleFetches(&.{
-        .{ .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
-        .{ .git_args = &.{"--no-recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .off }, .went = &.{} },
-        .{ .record = false, .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{} },
-        .{ .record = false, .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .on }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .git_args = &.{"--no-recurse-submodules"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .off }, .went = &.{} },
+        .{ .record = false, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{} },
+        .{ .record = false, .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .on }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
     });
 }
 
 test "a fetch goes into the submodules as git's fetch_submodules does: by fetch.recurseSubmodules, submodule.recurse and a submodule's own setting" {
     try expectSubmoduleFetches(&.{
-        .{ .config = &.{.{ "fetch.recurseSubmodules", "false" }}, .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{} },
+        .{ .config = &.{.{ "fetch.recurseSubmodules", "false" }}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{} },
         // The clone wrote `[submodule] active`, so `submodule.recurse` goes
         // there, before `[fetch]`, and the fetch's setting is the later.
-        .{ .config = &.{ .{ "submodule.recurse", "false" }, .{ "fetch.recurseSubmodules", "true" } }, .record = false, .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
-        .{ .config = &.{.{ "submodule.recurse", "true" }}, .record = false, .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
-        .{ .config = &.{.{ "submodule.lib.fetchRecurseSubmodules", "true" }}, .record = false, .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{ "lib", "lib/inner" } },
+        .{ .config = &.{ .{ "submodule.recurse", "false" }, .{ "fetch.recurseSubmodules", "true" } }, .record = false, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .config = &.{.{ "submodule.recurse", "true" }}, .record = false, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .config = &.{.{ "submodule.lib.fetchRecurseSubmodules", "true" }}, .record = false, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{ "lib", "lib/inner" } },
     });
 }
 
 test "a fetch goes into the submodules as git's fetch_submodules does: for a commit by name, and several at once" {
     try expectSubmoduleFetches(&.{
-        .{ .ref = "refs/keep/aside", .options = .{ .means = testnet.means(null), .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
-        .{ .git_args = &.{ "-j", "2" }, .options = .{ .means = testnet.means(null), .who = test_who, .submodule_jobs = 2 }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .ref = "refs/keep/aside", .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
+        .{ .git_args = &.{ "-j", "2" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .submodule_jobs = 2 }, .went = &.{ "lib", "lib/inner", "vendor/inner" } },
     });
 }
 
@@ -2981,26 +2985,26 @@ const lender_ref = [_]clone_mod.Reference{.{ .path = "LENDER" }};
 
 test "a clone with --recurse-submodules is git's: every submodule, the pathspecs active, and shallow submodules" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .hooks = null } },
-        .{ .git_args = &.{"--recurse-submodules=lib"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{"lib"}, .hooks = null } },
-        .{ .git_args = &.{ "--recurse-submodules", "--shallow-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .shallow_submodules = true, .hooks = null } },
+        .{ .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{} } },
+        .{ .git_args = &.{"--recurse-submodules=lib"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{"lib"} } },
+        .{ .git_args = &.{ "--recurse-submodules", "--shallow-submodules" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .shallow_submodules = true } },
     });
 }
 
 test "a clone with --recurse-submodules is git's: filtered submodules, by the option and by clone.filterSubmodules, refused alone, and the lenders' own lending to them" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{ "--recurse-submodules", "--filter=blob:none", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .filter_submodules = true, .hooks = null } },
-        .{ .git_args = &.{ "-c", "clone.filterSubmodules=true", "--recurse-submodules", "--filter=blob:none" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .hooks = null }, .config = &.{.{ .name = "clone.filterSubmodules", .value = "true" }} },
-        .{ .git_args = &.{ "--recurse-submodules", "--reference", "LENDER" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .reference = &lender_ref, .hooks = null }, .lender = true },
-        .{ .git_args = &.{ "--recurse-submodules", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter_submodules = true, .hooks = null }, .refused = error.FilterSubmodulesAlone },
+        .{ .git_args = &.{ "--recurse-submodules", "--filter=blob:none", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .filter_submodules = true } },
+        .{ .git_args = &.{ "-c", "clone.filterSubmodules=true", "--recurse-submodules", "--filter=blob:none" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none" }, .config = &.{.{ .name = "clone.filterSubmodules", .value = "true" }} },
+        .{ .git_args = &.{ "--recurse-submodules", "--reference", "LENDER" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .reference = &lender_ref }, .lender = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .filter_submodules = true }, .refused = error.FilterSubmodulesAlone },
     });
 }
 
 test "a clone with --recurse-submodules is git's: submodules at their remote-tracking branches, with and without recursing, and cloned two at a time" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{ "--recurse-submodules", "--remote-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .remote_submodules = true, .hooks = null }, .advanced = true },
-        .{ .git_args = &.{"--remote-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .remote_submodules = true, .hooks = null }, .advanced = true },
-        .{ .git_args = &.{ "--recurse-submodules", "--jobs", "2" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .submodule_jobs = 2, .hooks = null }, .advanced = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--remote-submodules" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .remote_submodules = true }, .advanced = true },
+        .{ .git_args = &.{"--remote-submodules"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .remote_submodules = true }, .advanced = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--jobs", "2" }, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = &.{}, .submodule_jobs = 2 }, .advanced = true },
     });
 }
 
@@ -3060,12 +3064,12 @@ test "a clone with --recurse-submodules writes the submodules' files through the
         var loads: u32 = 0;
         const filters: CountingFilters = .{ .loads = &loads };
         var repo = try clone_mod.clone(gpa, io, super_url, dir, .{
+            .hooks = null,
             .who = test_who,
             .recurse_submodules = &.{},
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .user_config = .{ .pairs = &pairs },
             .filters = .{ .loader = &filters.interface },
-            .hooks = null,
         });
         repo.deinit(io);
         // The superproject, `lib`, and `inner` in both.
@@ -3314,6 +3318,7 @@ fn expectRemoteUpdates(cases: []const RemoteUpdate) !void {
         defer t.deinit();
         var refusal: submodule.Refusal = .{};
         const updated = submodule.update(gpa, io, &repo, .{
+            .hooks = null,
             .remote = true,
             .fetch = case.fetch,
             .recursive = case.recursive,
@@ -3321,7 +3326,6 @@ fn expectRemoteUpdates(cases: []const RemoteUpdate) !void {
             .transport = t.transport(),
             .refusal = &refusal,
             .programs = null,
-            .hooks = null,
         });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, by_git);
@@ -3389,7 +3393,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     {
         var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
-        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .programs = null, .hooks = null }));
+        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .hooks = null, .transport = t.transport(), .programs = null }));
     }
     try world.git(gpa, io, "by-relic", &.{ "config", "--unset", "submodule.fetchJobs" });
 
@@ -3397,7 +3401,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal, .programs = null, .hooks = null }));
+    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .hooks = null, .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("vendor/inner", refusal.path());
     try testing.expectEqualStrings(missing, refusal.setting());
     var kept = t.take(io);
@@ -3445,7 +3449,7 @@ test "a submodule whose clone fails is cloned again after the others, as git's u
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
         var refusal: submodule.Refusal = .{};
-        const updated = submodule.update(gpa, io, &repo, .{ .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal, .programs = null, .hooks = null });
+        const updated = submodule.update(gpa, io, &repo, .{ .hooks = null, .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal, .programs = null });
         {
             var kept = t.take(io);
             kept.auth_failure.deinit();
@@ -3522,7 +3526,7 @@ test "an update goes on past submodules whose checkout git refuses and fails at 
     var failed: submodule.Failed = .init(gpa);
     defer failed.deinit();
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal, .programs = null, .hooks = null }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .hooks = null, .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal, .programs = null }));
     try testing.expectEqualStrings("lib/inner", refusal.path());
     try expect.equal(named.items.len, failed.items.items.len);
     for (named.items, failed.items.items) |path, failure| {
@@ -3591,7 +3595,7 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
         const pulled = pull_mod.pull(gpa, io, &repo, null, .{
             .mode = case.mode,
             .reflog_action = reflog_action,
-            .fetch = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .recurse_submodules = case.recurse },
+            .fetch = .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .recurse_submodules = case.recurse },
             .merge = .{ .who = test_who, .grants = .none },
             .rebasing = .{ .who = test_who, .grants = .none },
             .submodule_transport = t.transport(),
@@ -3734,22 +3738,22 @@ fn expectSubmodulePushes(cases: []const SubmodulePush) !void {
 
 test "a push goes into the submodules as git's transport_push does: check refuses, on-demand pushes them first" {
     try expectSubmodulePushes(&.{
-        .{ .git_args = &.{"--recurse-submodules=check"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .check }, .refused = error.UnpushedSubmodules },
-        .{ .git_args = &.{"--recurse-submodules=on-demand"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .on_demand } },
+        .{ .git_args = &.{"--recurse-submodules=check"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .check }, .refused = error.UnpushedSubmodules },
+        .{ .git_args = &.{"--recurse-submodules=on-demand"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .on_demand } },
     });
 }
 
 test "a push goes into the submodules as git's transport_push does: only pushes them alone, and a submodule's only is on-demand" {
     try expectSubmodulePushes(&.{
-        .{ .git_args = &.{"--recurse-submodules=only"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .only } },
-        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .who = test_who }, .config = &.{.{ "push.recurseSubmodules", "on-demand" }}, .lib_config = &.{.{ "push.recurseSubmodules", "only" }} },
+        .{ .git_args = &.{"--recurse-submodules=only"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .only } },
+        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .config = &.{.{ "push.recurseSubmodules", "on-demand" }}, .lib_config = &.{.{ "push.recurseSubmodules", "only" }} },
     });
 }
 
 test "a push goes into the submodules as git's transport_push does: by submodule.recurse, and not with --no-recurse-submodules over push.recurseSubmodules" {
     try expectSubmodulePushes(&.{
-        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .who = test_who }, .config = &.{.{ "submodule.recurse", "true" }} },
-        .{ .git_args = &.{"--no-recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = .no }, .config = &.{.{ "push.recurseSubmodules", "check" }} },
+        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who }, .config = &.{.{ "submodule.recurse", "true" }} },
+        .{ .git_args = &.{"--no-recurse-submodules"}, .options = .{ .means = testnet.means(null), .hooks = null, .who = test_who, .recurse_submodules = .no }, .config = &.{.{ "push.recurseSubmodules", "check" }} },
     });
 }
 
@@ -3796,10 +3800,10 @@ test "a push to a remote group pushes each of its remotes in turn, as git 2.55's
     defer arena_state.deinit();
     const names = try push_mod.remotesToPush(arena_state.allocator(), repo.configuration(), "both");
     try expect.equal(@as(usize, 3), names.len);
-    var many = try push_mod.pushMany(gpa, io, &repo, names, .{ .who = test_who, .refspecs = &.{"main"}, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    var many = try push_mod.pushMany(gpa, io, &repo, names, .{ .hooks = null, .who = test_who, .refspecs = &.{"main"}, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
     defer many.deinit();
     try testing.expect(!many.anyFailed());
-    try expect.failure(error.AtomicAcrossRemotes, push_mod.pushMany(gpa, io, &repo, names, .{ .means = testnet.means(null), .who = test_who, .refspecs = &.{"main"}, .atomic = true }));
+    try expect.failure(error.AtomicAcrossRemotes, push_mod.pushMany(gpa, io, &repo, names, .{ .means = testnet.means(null), .hooks = null, .who = test_who, .refspecs = &.{"main"}, .atomic = true }));
     for ([_][]const u8{ "a", "b" }) |name| {
         var listed: [2][]u8 = undefined;
         for ([_][]const u8{ "git", "relic" }, &listed) |who, *l| {
@@ -3844,7 +3848,7 @@ test "a cancel that lands in one of several remotes' fetches is returned, and th
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
     const names = [_][]const u8{ "a", "b" };
-    if (fetch_mod.fetchMany(gpa, faults.io(), &repo, &names, .{ .jobs = 1, .fetch = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } } })) |done| {
+    if (fetch_mod.fetchMany(gpa, faults.io(), &repo, &names, .{ .jobs = 1, .fetch = .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } } })) |done| {
         var many = done;
         defer many.deinit();
         try testing.expect(faults.fired().len != 0);
@@ -3880,7 +3884,7 @@ test "pruning many refs reads packed-refs no more often than pruning a few" {
         defer faults.deinit();
         var repo = try repo_mod.Repository.open(gpa, faults.io(), target.dir, .{});
         defer repo.deinit(faults.io());
-        var outcome = try fetch_mod.fetch(gpa, faults.io(), &repo, "origin", .{ .means = .none, .who = test_who, .prune = true });
+        var outcome = try fetch_mod.fetch(gpa, faults.io(), &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .prune = true });
         defer outcome.deinit();
         try expect.equal(stale, outcome.pruned.len);
         count.* = testing_io.opens(faults, "packed-refs");

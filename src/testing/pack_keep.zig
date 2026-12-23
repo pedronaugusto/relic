@@ -57,13 +57,13 @@ test "received pack survives prune before references are published" {
             try dir.access(io, marker, .{});
             const oid = try Oid.parse(repo.objectFormat(), head);
             {
-                var failed = repo.refStore().begin(gpa);
+                var failed = repo.refStore().begin(gpa, null);
                 defer failed.deinit(io);
                 try failed.update("refs/heads/failed", .{ .direct = oid }, .{ .matches = oid });
                 try expect.failure(error.ExpectedValueMismatch, failed.commit(io, null));
                 try dir.access(io, marker, .{});
             }
-            var tx = repo.refStore().begin(gpa);
+            var tx = repo.refStore().begin(gpa, null);
             defer tx.deinit(io);
             try tx.create("refs/heads/main", .{ .direct = oid });
             try tx.prepare(io);
@@ -119,7 +119,7 @@ test "received pack retention and rollback survive a ref commit fault" {
         const marker = try gpa.print("objects/pack/pack-{s}.keep", .{received.name.?.hex(&hex)});
         defer gpa.free(marker);
         {
-            var tx = repo.refStore().begin(gpa);
+            var tx = repo.refStore().begin(gpa, null);
             defer tx.deinit(fault_io);
             try tx.create("refs/heads/faulted", .{ .direct = try Oid.parse(.sha1, head) });
             try tx.prepare(fault_io);
@@ -151,7 +151,7 @@ const WaitingPublication = struct {
         defer received.deinit(io);
         const name = received.name.?.hex(&state.pack_hex);
         state.pack_hex_len = name.len;
-        var tx = repo.refStore().begin(testing.allocator);
+        var tx = repo.refStore().begin(testing.allocator, null);
         defer tx.deinit(io);
         try tx.create("refs/heads/canceled", .{ .direct = try Oid.parse(.sha1, head) });
         try tx.prepare(io);
@@ -195,7 +195,7 @@ test "canceled publication releases ref locks before its received pack keep" {
         var repo = try repo_mod.Repository.open(gpa, io, target.dir, .{});
         defer repo.deinit(io);
         try testing.expect((try repo.refStore().readOid(gpa, io, "refs/heads/canceled")) == null);
-        var retry = repo.refStore().begin(gpa);
+        var retry = repo.refStore().begin(gpa, null);
         defer retry.deinit(io);
         try retry.create("refs/heads/recovered", .{ .direct = try Oid.parse(.sha1, head) });
         try retry.commit(io, null);
@@ -238,7 +238,7 @@ test "local receive owns a keep token with default receive options" {
             const marker = try gpa.print("pack-{s}.keep", .{fetched.pack.?.hex(&hex)});
             defer gpa.free(marker);
             try pack_dir.access(io, marker, .{});
-            var tx = repository.refStore().begin(gpa);
+            var tx = repository.refStore().begin(gpa, null);
             defer tx.deinit(io);
             try tx.create("refs/heads/main", .{ .direct = oid });
             try tx.prepare(io);

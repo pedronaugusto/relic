@@ -107,17 +107,38 @@ test "what an operation on a repository may run is one field, said and never lef
     inline for (.{ "programs", "hooks", "filters" }) |name| try std.testing.expect(comptime isRequired(relic.repo.Grants, name));
 }
 
-test "the hooks of an operation no filter takes part in, and of a repository not made yet, are said and never left out" {
+test "the hooks a ref move runs have no default" {
     @setEvalBranchQuota(10_000);
-    inline for (.{
-        relic.commit.stash.StoreOptions,
-        relic.commit.stash.DropOptions,
+    const structs = .{
+        relic.commit.branch.DeleteOptions,
+        relic.commit.branch.MergedOptions,
+        relic.commit.branch.Options,
+        relic.commit.branch.RenameOptions,
+        relic.commit.head.Log,
+        relic.commit.notes.MergeOptions,
+        relic.commit.notes.RefOptions,
+        relic.commit.notes.RewriteOptions,
+        relic.commit.notes.WriteOptions,
         relic.commit.replay.UpdateOptions,
+        relic.commit.stash.DropOptions,
+        relic.commit.stash.StoreOptions,
+        relic.fast.importer.Options,
         relic.maintenance.GcOptions,
+        relic.maintenance.PackRefsOptions,
         relic.maintenance.RunOptions,
+        relic.submodule.BranchOptions,
+        relic.submodule.CloneRequest,
+        relic.submodule.FetchRequest,
+        relic.submodule.MoverOptions,
         relic.submodule.UpdateOptions,
+        relic.transport.bundle_uri.Options,
         relic.transport.clone.Options,
-    }) |Options| try std.testing.expect(comptime isRequired(Options, "hooks"));
+        relic.transport.fetch.Options,
+        relic.transport.push.Options,
+        relic.transport.remote_helper.FetchOptions,
+        relic.transport.remote_helper.PushOptions,
+    };
+    inline for (structs) |Options| try std.testing.expect(comptime isRequired(Options, "hooks"));
 }
 
 test "an index file is written with the lock its caller says" {

@@ -77,7 +77,7 @@ test "CVE-2015-7545, t5815-submodule-protos: a .gitmodules URL is not the person
         var t = clone_mod.SubmoduleTransport.init(.{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
         defer t.deinit();
         const seam = t.transport();
-        try expect.failure(error.TransportFailed, seam.clone(gpa, io, .{ .url = url, .git_dir = .of(tmp.dir) }));
+        try expect.failure(error.TransportFailed, seam.clone(gpa, io, .{ .url = url, .git_dir = .of(tmp.dir), .hooks = null }));
         var kept = t.take(io);
         defer kept.auth_failure.deinit();
         try expect.equal(error.TransportNotAllowed, kept.failure.?);

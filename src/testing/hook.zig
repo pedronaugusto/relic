@@ -82,6 +82,7 @@ const actions: std.StaticStringMap(Action) = .initComptime(.{
     .{ "arg", arg },
     .{ "args_stdin", argsStdin },
     .{ "record_stdin", recordStdin },
+    .{ "log_run", logRun },
     .{ "commit_record", commitRecord },
     .{ "rewrite_log", rewriteLog },
     .{ "signing_wrapper", signingWrapper },
@@ -191,6 +192,23 @@ fn recordStdin(h: *const Hook) !u8 {
     try stdin.interface.appendRemainingUnlimited(h.arena, &entry);
     try appendFile(h.io, path, entry.items);
     return if (reject_state.len != 0 and std.mem.eql(u8, state, reject_state)) 1 else 0;
+}
+
+/// Append this hook's name, its arguments and its input to the file the
+/// data names, so one file shows the order several hooks ran in; fail when
+/// the first argument is the state on the data's second line.
+fn logRun(h: *const Hook) !u8 {
+    var lines = std.mem.splitScalar(u8, h.data, '\n');
+    const path = std.mem.trimEnd(u8, lines.first(), "\r");
+    const reject_state = std.mem.trimEnd(u8, lines.next() orelse "", "\r");
+    var entry: std.ArrayList(u8) = .empty;
+    try entry.appendSlice(h.arena, h.name());
+    for (h.args[1..]) |argument| try entry.print(h.arena, " {s}", .{argument});
+    try entry.append(h.arena, '\n');
+    const input = try h.readStdin();
+    try entry.appendSlice(h.arena, input.items);
+    try appendFile(h.io, path, entry.items);
+    return if (reject_state.len != 0 and h.args.len > 1 and std.mem.eql(u8, h.args[1], reject_state)) 1 else 0;
 }
 
 /// Run as the state on the data's first line names: write the file on its

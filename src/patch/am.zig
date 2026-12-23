@@ -151,7 +151,8 @@ pub const Options = struct {
     quiet: bool = false,
     /// What is passed to `apply`.
     apply: ApplyOptions = .{},
-    /// The hooks, and the filters the mails' files are read and written
+    /// The hooks, `reference-transaction` told of every ref the session
+    /// moves among them, and the filters the mails' files are read and written
     /// through. With none a required one is refused and any other passed
     /// over.
     grants: Grants,
@@ -432,7 +433,7 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     const format: Format = if (options.mboxrd) .mboxrd else if (mailboxes.len == 0) .mbox else try detectFormat(mailboxes[0]);
 
     try repo.gitDirectory().createDirPath(io, state_dir);
-    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head);
+    try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, options.grants.hooks);
 
     // the mails, cut as `git mailsplit -d4 -b` cuts them
     const keep_cr = options.keep_cr orelse (try config.getBool("am.keepcr", false));
@@ -492,10 +493,10 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     if (head.oid) |oid| {
         var hex: [hash.max_hex_len]u8 = undefined;
         try s.writeText("abort-safety", oid.hex(&hex));
-        if (!s.rebasing) try repo.refStore().root().write(repo.allocator(), io, .orig_head, oid);
+        if (!s.rebasing) try repo.refStore().root().write(repo.allocator(), io, .orig_head, .{ .oid = oid, .hooks = options.grants.hooks });
     } else {
         try s.writeText("abort-safety", "");
-        if (!s.rebasing) try repo.refStore().root().delete(repo.allocator(), io, .orig_head);
+        if (!s.rebasing) try repo.refStore().root().delete(repo.allocator(), io, .orig_head, options.grants.hooks);
     }
     try s.writeText("next", try a.print("{d}", .{s.cur}));
     try s.writeText("last", try a.print("{d}", .{s.last}));
@@ -675,7 +676,7 @@ fn parseMailRebase(s: *Session, name: []const u8) Error!bool {
     s.orig_commit = oid;
     var hex: [hash.max_hex_len]u8 = undefined;
     try s.writeText("original-commit", oid.hex(&hex));
-    try s.repo.refStore().root().write(s.repo.allocator(), s.io, .rebase_head, oid);
+    try s.repo.refStore().root().write(s.repo.allocator(), s.io, .rebase_head, .{ .oid = oid, .hooks = s.options.grants.hooks });
     return true;
 }
 
@@ -909,7 +910,7 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
     if (!outcome.isClean()) {
         // merge-ort's `merge_switch_to_result` records the conflicted
         // result; `am` never removes it.
-        try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
+        try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = s.options.grants.hooks });
         _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null, .grants = s.options.grants });
         var paths: std.ArrayList([]const u8) = .empty;
         for (outcome.conflicts) |c| try paths.append(s.kept, try s.kept.dupe(u8, c.path));
@@ -960,7 +961,7 @@ fn doCommit(s: *Session) Error!void {
         .signing = s.options.signing,
     }, .{});
     const log_message = try s.a.print("{s}: {s}", .{ s.options.reflog_action orelse "am", subjectOf(s.msg.?) });
-    try head_mod.advance(io, repo, head, commit, .{ .who = committer, .message = log_message });
+    try head_mod.advance(io, repo, head, commit, .{ .who = committer, .message = log_message, .hooks = s.options.grants.hooks });
     try s.commits.append(s.kept, commit);
     if (s.rebasing) try recordRewritten(s, commit);
     _ = try runHook(s, "post-applypatch", &.{});
@@ -975,7 +976,7 @@ fn next(s: *Session) Error!void {
     try s.remove("author-script");
     try s.remove("final-commit");
     try s.remove("original-commit");
-    try s.repo.refStore().root().delete(s.repo.allocator(), s.io, .rebase_head);
+    try s.repo.refStore().root().delete(s.repo.allocator(), s.io, .rebase_head, s.options.grants.hooks);
     var head = try head_mod.read(s.gpa, s.io, s.repo);
     defer head.deinit(s.gpa);
     if (head.oid) |oid| {
@@ -1104,7 +1105,7 @@ fn rewriteDone(s: *Session) Error!void {
         });
     }
     // Whether the notes could be copied, git does not mind.
-    notes.copyForRewrite(s.gpa, s.io, s.repo, pairs.items, .{ .command = .rebase, .who = s.options.committer, .message = "Notes added by 'git rebase'" }) catch |err| switch (err) {
+    notes.copyForRewrite(s.gpa, s.io, s.repo, pairs.items, .{ .command = .rebase, .who = s.options.committer, .message = "Notes added by 'git rebase'", .hooks = s.options.grants.hooks }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => {},
@@ -1158,11 +1159,19 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     const index = &locked_index.index;
     try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .grants = s.options.grants });
     try locked_index.commit(io);
+    try dropAutoMergeTwice(io, repo, options.grants.hooks);
     // A skipped commit is rewritten as the commit it was skipped on.
     if (s.rebasing) try recordRewritten(&s, head.oid orelse return error.MalformedState);
     try next(&s);
     try reload(&s);
     return run(&s, &arena_instance, false);
+}
+
+/// git's `clean_index` ends with `remove_branch_state`, which removes
+/// `AUTO_MERGE` with the picks' refs and again with a merge's state.
+fn dropAutoMergeTwice(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Error!void {
+    try head_mod.dropAutoMerge(io, repo, runner);
+    try head_mod.dropAutoMerge(io, repo, runner);
 }
 
 /// `git am --abort`: put `HEAD`, the index and the working tree back where
@@ -1198,10 +1207,11 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         else => |e| return e,
     };
     try locked_index.commit(io);
+    try dropAutoMergeTwice(io, repo, options.grants.hooks);
     if (orig) |o| {
-        try head_mod.advance(io, repo, head, o, .{ .who = options.committer, .message = "am --abort" });
+        try head_mod.advance(io, repo, head, o, .{ .who = options.committer, .message = "am --abort", .hooks = options.grants.hooks });
     } else if (head.branch) |branch| {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(options.grants.hooks);
         defer tx.deinit(io);
         try tx.delete(branch, .any);
         try tx.commit(io, null);

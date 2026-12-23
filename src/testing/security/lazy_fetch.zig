@@ -55,7 +55,7 @@ test "CVE-2024-32465, t0411-clone-from-partial 'local clone must not fetch from 
         defer target.close(io);
         // The blobs are missing and nothing brings them: the clone fails,
         // or leaves them missing; it never runs the promisor's program.
-        if (clone_mod.clone(gpa, io, url, target, .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .hooks = null })) |opened| {
+        if (clone_mod.clone(gpa, io, url, target, .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } })) |opened| {
             var repo = opened;
             repo.deinit(io);
         } else |_| {}

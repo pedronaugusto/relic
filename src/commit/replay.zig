@@ -204,7 +204,8 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
 pub const UpdateOptions = struct {
     who: object.Signature,
     message: []const u8,
-    /// The `reference-transaction` hook, or `null` for none.
+    /// Told of the one transaction by `reference-transaction`, or `null` for
+    /// no hook.
     hooks: ?*hooks_mod.Runner,
 };
 
@@ -212,9 +213,8 @@ pub const UpdateOptions = struct {
 /// replayed: a ref moved since is refused, and nothing moves.
 pub fn updateRefs(io: Io, repo: *Repository, updates: []const Update, options: UpdateOptions) Self.Error!void {
     if (updates.len == 0) return;
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
-    tx.hooks = options.hooks;
     for (updates) |u| {
         try tx.update(u.ref, .{ .direct = u.new }, if (u.old.isZero()) .must_not_exist else .{ .matches = u.old });
     }

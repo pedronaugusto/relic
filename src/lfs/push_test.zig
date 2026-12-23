@@ -32,6 +32,7 @@ fn relicPush(fx: *Fixture, d: Io.Dir, report: *lfspush.Report) !push_mod.Outcome
     return lfspush.push(fx.gpa, fx.io, &repo, "origin", .{
         .transport = .{
             .refspecs = &.{"refs/heads/main:refs/heads/main"},
+            .hooks = null,
             .who = test_who,
             .means = .{ .programs = fx.programs(), .network = &testlfs.network },
         },

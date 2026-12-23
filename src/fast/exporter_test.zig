@@ -196,7 +196,7 @@ test "every ref exports as git exports it, and imports back to the same objects"
     var repo = try Repository.open(gpa, io, back.dir, .{});
     defer repo.deinit(io);
     var input: Io.Reader = .fixed(stream);
-    var report = try fast_import.import(gpa, io, &repo, &input, .{ .who = who });
+    var report = try fast_import.import(gpa, io, &repo, &input, .{ .hooks = null, .who = who });
     defer report.deinit();
     try expect.equal(@as(usize, 0), report.rejected.len);
     const a = try back_git.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });

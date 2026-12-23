@@ -224,16 +224,15 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
     const log_message = try arena.print("{s}: {s}", .{ action, cleaned[0..subject_end] });
     const policy = repo.reflogPolicy();
     {
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(options.grants.hooks);
         defer tx.deinit(io);
-        tx.hooks = options.grants.hooks;
         // Through `HEAD`, as git moves it: the branch `HEAD` names moves,
         // or `HEAD` itself when it is detached, and both logs say so.
         try tx.update("HEAD", .{ .direct = new }, if (current) |c| .{ .matches = c } else .must_not_exist);
         try tx.commit(io, .{ .who = request.committer, .message = log_message, .policy = policy });
     }
 
-    try rerere.afterCommit(gpa, io, repo);
+    try rerere.afterCommit(gpa, io, repo, options.grants.hooks);
 
     var outcome: Outcome = .{ .commit = new, .tree = tree, .previous = current };
     if (options.grants.hooks) |runner| outcome.post_commit = try runner.postCommit(io, env);
@@ -288,7 +287,7 @@ fn placeOf(arena: Allocator, io: Io, repo: *Repository, current: ?Oid, amend: bo
 /// git's `commit_post_rewrite` after an amend: the amended commit's notes
 /// follow it as `notes.rewrite.amend` says, then `post-rewrite` is told.
 fn postRewrite(io: Io, repo: *Repository, runner: ?*hooks.Runner, rewrite: hooks.Runner.Rewrite, who: object.Signature) Error!void {
-    try notes.copyForRewrite(repo.allocator(), io, repo, &.{rewrite}, .{ .command = .amend, .who = who });
+    try notes.copyForRewrite(repo.allocator(), io, repo, &.{rewrite}, .{ .command = .amend, .who = who, .hooks = runner });
     if (runner) |h| _ = try h.postRewrite(io, .amend, &.{rewrite});
 }
 

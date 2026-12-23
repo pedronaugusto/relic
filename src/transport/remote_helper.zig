@@ -37,6 +37,7 @@ const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
+const hooks_mod = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const c_quote = @import("../text.zig").c_quote;
 const percent = @import("../text.zig").percent;
@@ -163,6 +164,8 @@ pub const FetchOptions = struct {
     repo: ?*Repository = null,
     /// Who the import's ref logs name.
     who: ?object.Signature = null,
+    /// `fast.importer.Options.hooks`, for an import.
+    hooks: ?*hooks_mod.Runner,
     /// `option cloning`: the repository is new.
     cloning: bool = false,
     /// `option followtags`.
@@ -190,6 +193,9 @@ pub const PushCommand = struct {
 pub const PushOptions = struct {
     repo: ?*Repository = null,
     who: ?object.Signature = null,
+    /// Told by `reference-transaction` of each private ref moved, in a
+    /// transaction of its own, or `null` for no hook.
+    hooks: ?*hooks_mod.Runner,
     atomic: bool = false,
     push_options: []const []const u8 = &.{},
     /// Whether the helper signs the push: `option pushcert`.
@@ -562,7 +568,7 @@ pub const Helper = struct {
         }
         const repo = options.repo orelse return error.RepositoryNeeded;
         if (h.caps.fetch) return h.fetchWithFetch(repo, wants.items);
-        return h.fetchWithImport(repo, wants.items, options.who orelse return error.RepositoryNeeded);
+        return h.fetchWithImport(repo, wants.items, options.who orelse return error.RepositoryNeeded, options.hooks);
     }
 
     fn fetchWithFetch(h: *Helper, repo: *Repository, wants: []const Want) ErrorNamespace.Error!void {
@@ -583,7 +589,7 @@ pub const Helper = struct {
         try repo.objectDatabase().refresh(h.io);
     }
 
-    fn fetchWithImport(h: *Helper, repo: *Repository, wants: []const Want, who: object.Signature) ErrorNamespace.Error!void {
+    fn fetchWithImport(h: *Helper, repo: *Repository, wants: []const Want, who: object.Signature, runner: ?*hooks_mod.Runner) ErrorNamespace.Error!void {
         const conn = h.conn.?;
         var buf: Io.Writer.Allocating = .init(h.gpa);
         defer buf.deinit();
@@ -592,6 +598,7 @@ pub const Helper = struct {
         try h.send(buf.written());
         var report = fast_import.import(h.gpa, h.io, repo, try conn.advertisement(), .{
             .who = who,
+            .hooks = runner,
             .allow_unsafe_features = true,
             .responses = if (h.caps.bidi_import) try conn.request() else null,
         }) catch |err| switch (err) {
@@ -633,7 +640,7 @@ pub const Helper = struct {
         else
             try h.pushWithExport(gpa, repo, commands, options);
         errdefer report.deinit();
-        try h.updatePrivate(repo, commands, &report, options.who);
+        try h.updatePrivate(repo, commands, &report, options);
         return report;
     }
 
@@ -825,7 +832,7 @@ pub const Helper = struct {
 
     /// What the helper took moves its private ref, as git moves it: by
     /// each update an `option` named, or by the ref itself.
-    fn updatePrivate(h: *Helper, repo: *Repository, commands: []const PushCommand, report: *const send_pack.Report, who: ?object.Signature) ErrorNamespace.Error!void {
+    fn updatePrivate(h: *Helper, repo: *Repository, commands: []const PushCommand, report: *const send_pack.Report, options: PushOptions) ErrorNamespace.Error!void {
         if (h.refspecs.items.len == 0 or h.caps.no_private_update) return;
         var reported: Names = .{ .compared = &h.compared };
         defer reported.deinit(h.gpa);
@@ -834,24 +841,24 @@ pub const Helper = struct {
             const said = report.refs[reported.find(c.dst) orelse continue];
             if (said.status != .ok) continue;
             if (said.updates.len == 0) {
-                try h.movePrivate(repo, c.dst, c.new, who);
+                try h.movePrivate(repo, c.dst, c.new, options);
             } else for (said.updates) |u| {
-                try h.movePrivate(repo, u.refname orelse c.dst, u.new orelse c.new, who);
+                try h.movePrivate(repo, u.refname orelse c.dst, u.new orelse c.new, options);
             }
         }
     }
 
-    fn movePrivate(h: *Helper, repo: *Repository, name: []const u8, new: Oid, who: ?object.Signature) ErrorNamespace.Error!void {
+    fn movePrivate(h: *Helper, repo: *Repository, name: []const u8, new: Oid, options: PushOptions) ErrorNamespace.Error!void {
         const private = try h.privateName(name) orelse return;
         defer h.gpa.free(private);
-        var tx = repo.beginRefs();
+        var tx = repo.beginRefs(options.hooks);
         defer tx.deinit(h.io);
         if (new.isZero()) {
             const there = try repo.refStore().resolve(h.gpa, h.io, private) orelse return;
             h.gpa.free(there.name);
             try tx.delete(private, .any);
         } else try tx.update(private, .{ .direct = new }, .any);
-        try tx.commit(h.io, if (who) |sig| .{ .who = sig, .message = "update by helper", .policy = repo.reflogPolicy() } else null);
+        try tx.commit(h.io, if (options.who) |sig| .{ .who = sig, .message = "update by helper", .policy = repo.reflogPolicy() } else null);
     }
 };
 

@@ -69,7 +69,7 @@ test "a received pack, its indexes and a ref update are synced as core.fsync say
         expectSyncs(case.pack_dir, dir_syncs, case) catch |err| return err;
 
         const before_ref = h.syncs();
-        var tx = repo.refStore().begin(gpa);
+        var tx = repo.refStore().begin(gpa, null);
         defer tx.deinit(fault_io);
         try tx.create("refs/heads/synced", .{ .direct = try Oid.parse(.sha1, head) });
         try tx.prepare(fault_io);
@@ -238,8 +238,8 @@ test "a clone of a repository here syncs and shares its pack as its own configur
         var repo = try clone_mod.clone(gpa, seam_io, from, tmp.dir, .{
             .bare = true,
             .means = .none,
-            .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 },
             .hooks = null,
+            .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 },
         });
         defer repo.deinit(seam_io);
         got.* = .{ .files = h.count(.sync_full) + h.count(.sync_data) + h.count(.sync_plain) + h.count(.sync_barrier) + h.count(.sync_writeout), .directories = h.count(.sync_dir) };
@@ -338,8 +338,8 @@ const Route = enum { transaction, root, sibling, initial, special };
 fn point(gpa: std.mem.Allocator, io: Io, repo: *repo_mod.Repository, route: Route, oid: Oid) !void {
     const store = repo.refStore();
     switch (route) {
-        .root => try store.root().write(gpa, io, .orig_head, oid),
-        .initial => try store.writeInitial(gpa, io, &.{.{ .name = "refs/tags/initial", .oid = oid }}),
+        .root => try store.root().write(gpa, io, .orig_head, .{ .oid = oid, .hooks = null }),
+        .initial => try store.writeInitial(gpa, io, &.{.{ .name = "refs/tags/initial", .oid = oid }}, null),
         .special => {
             const line = try gpa.print("{f}\n", .{oid});
             defer gpa.free(line);
@@ -348,7 +348,7 @@ fn point(gpa: std.mem.Allocator, io: Io, repo: *repo_mod.Repository, route: Rout
         .transaction, .sibling => {
             var other = try store.sibling(repo.commonDirectory());
             defer other.deinit();
-            var tx = (if (route == .sibling) &other else store).begin(gpa);
+            var tx = (if (route == .sibling) &other else store).begin(gpa, null);
             defer tx.deinit(io);
             try tx.create(if (route == .sibling) "refs/tags/sibling" else "refs/tags/transaction", .{ .direct = oid });
             try tx.commit(io, null);
@@ -379,7 +379,7 @@ test "whatever writes a ref, the names of the objects written before it are sync
 
             // Names no object, so it owes them nothing.
             var start = h.count(.sync_dir);
-            try repo.refStore().root().delete(gpa, seam_io, .orig_head);
+            try repo.refStore().root().delete(gpa, seam_io, .orig_head, null);
             try expect.equal(start, h.count(.sync_dir));
             // The object's directory, and the one that was made in. The files
             // format syncs a new `packed-refs`' own directory besides.
@@ -388,7 +388,7 @@ test "whatever writes a ref, the names of the objects written before it are sync
             try point(gpa, seam_io, &repo, route, oid);
             try expect.equal(@as(u32, if (case.synced) 2 else 0) + own, h.count(.sync_dir) - start);
             start = h.count(.sync_dir);
-            try repo.refStore().root().write(gpa, seam_io, .orig_head, oid);
+            try repo.refStore().root().write(gpa, seam_io, .orig_head, .{ .oid = oid, .hooks = null });
             try expect.equal(start, h.count(.sync_dir));
         }
     }

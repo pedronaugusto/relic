@@ -165,7 +165,8 @@ pub const ApplyOptions = struct {
     /// tree. `null` asks `stash.index`, which is off unless set.
     index: ?bool = null,
     refusal: ?*Refusal = null,
-    /// As for `push`, its hook told about any update to `refs/stash`.
+    /// As for `push`, its hook told of `AUTO_MERGE`, and of `refs/stash` when
+    /// it goes.
     grants: Grants,
 };
 
@@ -306,6 +307,8 @@ const Ctx = struct {
     /// `state`'s.
     rules: worktree.Rules,
     locked: Repository.LockedIndex,
+    /// Whether `locked` is held: not while a hook is told of `refs/stash`.
+    holds_index: bool = false,
     /// What the operation was granted, its filters `state`'s: those of a
     /// merge made while this lasts.
     grants: Grants,
@@ -342,13 +345,7 @@ const Ctx = struct {
         errdefer ctx.state.deinit(io);
         ctx.rules = ctx.state.rules();
         ctx.grants.filters = granted.lent(ctx.rules.filters);
-        ctx.locked = try repo.lockIndex(io);
-        errdefer ctx.locked.deinit(io);
-        // The index as git reads one: full, with no path marked
-        // `skip-worktree` in a sparse checkout whose file is there after all.
-        const db = repo.objectDatabase();
-        if (try repo.configuration().getBool("core.sparsecheckout", false)) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, io, wt, &ctx.locked.index, db);
-        try sparse_index.expand(ctx.gpa, io, &ctx.locked.index, db, null);
+        try ctx.takeIndex();
         ctx.conv = .open(repo.allocator(), io, .{
             .wt = .of(wt),
             .kind = repo.objectFormat(),
@@ -356,8 +353,27 @@ const Ctx = struct {
             .filters = ctx.rules.filters,
             .programs = grants.programs,
             .index = &ctx.locked.index,
-            .db = db,
+            .db = repo.objectDatabase(),
         });
+    }
+
+    /// Lock the index and read it as git reads one: full, with no path
+    /// marked `skip-worktree` in a sparse checkout whose file is there after
+    /// all.
+    fn takeIndex(ctx: *Ctx) Error!void {
+        const repo = ctx.repo;
+        ctx.locked = try repo.lockIndex(ctx.io);
+        errdefer ctx.locked.deinit(ctx.io);
+        const db = repo.objectDatabase();
+        if (try repo.configuration().getBool("core.sparsecheckout", false)) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, ctx.io, ctx.wt.get(), &ctx.locked.index, db);
+        try sparse_index.expand(ctx.gpa, ctx.io, &ctx.locked.index, db, null);
+        ctx.holds_index = true;
+    }
+
+    /// Give the index's lock up with nothing written.
+    fn leaveIndex(ctx: *Ctx) void {
+        ctx.holds_index = false;
+        ctx.locked.deinit(ctx.io);
     }
 
     /// How the working tree is written: as a checkout writes it.
@@ -379,7 +395,7 @@ const Ctx = struct {
     fn deinit(ctx: *Ctx) void {
         if (ctx.streamed) |open| ctx.repo.objectDatabase().abortPack(ctx.io, open);
         ctx.conv.deinit(ctx.io);
-        ctx.locked.deinit(ctx.io);
+        if (ctx.holds_index) ctx.locked.deinit(ctx.io);
         ctx.state.deinit(ctx.io);
         ctx.* = undefined;
     }
@@ -534,7 +550,8 @@ pub const StoreOptions = struct {
     /// The line's message: `-m`. git's `Created via "git stash store".`
     /// when `null`.
     message: ?[]const u8 = null,
-    /// Told about the update to `refs/stash`, or `null`.
+    /// Told about the update to `refs/stash` by `reference-transaction`, or
+    /// `null` for no hook.
     hooks: ?*hooks.Runner,
 };
 
@@ -552,9 +569,8 @@ pub fn store(io: Io, repo: *Repository, commit: Oid, options: StoreOptions) Self
 /// `refs/stash` moves to `commit`, and its log, which is the list, gains
 /// the line, made if it was not there: git's `do_store_stash`.
 fn storeRef(io: Io, repo: *Repository, commit: Oid, options: StoreOptions) Error!void {
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
-    tx.hooks = options.hooks;
     try tx.update(ref_name, .{ .direct = commit }, .any);
     try tx.commit(io, .{
         .who = options.who,
@@ -607,12 +623,6 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     if (!found.changed and untracked_files.items.len == 0) return null;
     if (saving != .create) try refuseUnstashed(&ctx, found.displaced.keys(), untracked_files.items, options.refusal);
 
-    // A log that is gone with its ref still there is cleared first, as git
-    // does, so the new stash starts a list rather than joining a broken one.
-    if (saving == .push and !try repo.refStore().logExists(gpa, io, ref_name)) {
-        if (try repo.refStore().read(arena, io, ref_name)) |_| try clear(io, repo, .{ .hooks = options.grants.hooks });
-    }
-
     // `<branch>: <abbrev> <subject>`, which every message builds on.
     const branch = (try repo.refStore().currentBranch(arena, io)) orelse "(no branch)";
     var abbrev_buf: [hash.max_hex_len]u8 = undefined;
@@ -647,7 +657,16 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     const stash_commit = try writeCommit(io, repo, work_tree, parents.items, options.who, stash_message);
     if (saving != .push) return stash_commit;
 
+    // git holds no lock on the index while `refs/stash` moves, so its hook
+    // may use the index.
+    if (options.grants.hooks != null) ctx.leaveIndex();
+    // A log that is gone with its ref still there is cleared first, as git
+    // does, so the new stash starts a list rather than joining a broken one.
+    if (!try repo.refStore().logExists(gpa, io, ref_name)) try clear(io, repo, .{ .hooks = options.grants.hooks });
     try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
+    if (options.grants.hooks != null) try ctx.takeIndex();
+    // git runs `git reset --hard` here, which moves `ORIG_HEAD` and `HEAD`
+    // to where `HEAD` is. This moves neither ref, and tells of neither.
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
     return stash_commit;
@@ -1022,7 +1041,7 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     // which remembers no resolutions, and `AUTO_MERGE` names the tree the
     // merge wrote, conflicts and all.
     ctx.locked.index.dropResolveUndo();
-    try repo.refStore().root().write(gpa, io, .auto_merge, try merge.conflictedTree(gpa, io, db, &result));
+    try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = try merge.conflictedTree(gpa, io, db, &result), .hooks = options.grants.hooks });
 
     const result_alloc = result_arena.allocator();
     var conflicts: std.ArrayList([]const u8) = .empty;
@@ -1319,8 +1338,8 @@ fn unstageUnlessNew(ctx: *Ctx, before: *std.StringHashMapUnmanaged(TreeEntry)) E
 
 /// What `drop` and `clear` need.
 pub const DropOptions = struct {
-    /// Told about the removal of `refs/stash`, when the last stash goes.
-    /// `null` runs none.
+    /// Told about the removal of `refs/stash` by `reference-transaction`,
+    /// when the last stash goes, or `null` for no hook.
     hooks: ?*hooks.Runner,
 };
 
@@ -1407,9 +1426,8 @@ pub fn clear(io: Io, repo: *Repository, options: DropOptions) Self.Error!void {
 /// Remove `refs/stash` while it is `current`, and with it its log, which is
 /// the list.
 fn deleteRef(io: Io, repo: *Repository, current: refs_mod.Ref, options: DropOptions) Error!void {
-    var tx = repo.beginRefs();
+    var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
-    tx.hooks = options.hooks;
     switch (current) {
         .direct => |oid| try tx.delete(ref_name, .{ .matches = oid }),
         .symbolic => try tx.delete(ref_name, .any),
@@ -1430,7 +1448,8 @@ pub const Autostash = union(enum) {
 pub const AutostashOptions = struct {
     /// As for `push`.
     who: object.Signature,
-    /// The filters, as for `push`. No hook runs here.
+    /// The filters, as for `push`, and the `reference-transaction` hook, told
+    /// of the root ref the name is kept at.
     grants: Grants,
 };
 
@@ -1461,7 +1480,7 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: Autos
             try state_file.writeSynced(io, repo.gitDirectory(), sub_path, buf[0 .. hex.len + 1], repo.refStore().referenceSync());
         },
         .ref => |root| {
-            var tx = repo.beginRefs();
+            var tx = repo.beginRefs(options.grants.hooks);
             defer tx.deinit(io);
             try tx.change(root.name(), .{ .direct = made }, .must_not_exist, .{ .no_deref = true });
             try tx.commit(io, null);
@@ -1494,7 +1513,8 @@ fn resetToHead(io: Io, repo: *Repository, options: AutostashOptions) Error!void 
 /// Leave nothing at `place` after a reset that failed, whose error is the
 /// one to report. A stash made now that is the one made before says nothing
 /// was reset, and the name is forgotten; otherwise the stash goes on the
-/// list first. Where that fails too the name stays, so the work always has
+/// list first. git, whose reset failing ends it there, does neither, so no
+/// hook is told of them. Where that fails too the name stays, so the work always has
 /// one.
 fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, options: AutostashOptions) void {
     // The cancel that stopped the reset does not stop this.
@@ -1506,7 +1526,7 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
         store(io, repo, made, .{ .who = options.who, .message = "autostash", .hooks = null }) catch return;
     }
     // glint-ignore: Z026 -- the reset's error is the one reported; a name left behind holds the same work
-    forgetAutostash(io, repo, place) catch return;
+    forgetAutostash(io, repo, place, .{ .made = made, .hooks = null }) catch return;
     // The directory made for the name, unless it holds anything else.
     switch (place) {
         .file => |sub_path| if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| {
@@ -1517,11 +1537,19 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
     }
 }
 
+/// The stash whose name `forgetAutostash` removes, and the hooks told.
+const Forgotten = struct { made: Oid, hooks: ?*hooks.Runner };
+
 /// Remove the name kept at `place`.
-fn forgetAutostash(io: Io, repo: *Repository, place: Autostash) Error!void {
+fn forgetAutostash(io: Io, repo: *Repository, place: Autostash, forgotten: Forgotten) Error!void {
     switch (place) {
         .file => |sub_path| try state_file.remove(io, repo.gitDirectory(), sub_path),
-        .ref => |root| try repo.refStore().root().delete(repo.allocator(), io, root),
+        .ref => |root| {
+            var tx = repo.beginRefs(forgotten.hooks);
+            defer tx.deinit(io);
+            try tx.change(root.name(), null, if (forgotten.hooks == null) .any else .{ .matches = forgotten.made }, .{ .no_deref = true });
+            try tx.commit(io, null);
+        },
     }
 }
 
@@ -1549,7 +1577,8 @@ pub const RestoreOptions = struct {
     /// left as it stands.
     apply: bool = true,
     /// The filters it is applied through, as for `push`, and the
-    /// `reference-transaction` hook, told about the update to `refs/stash`.
+    /// `reference-transaction` hook, told of `AUTO_MERGE`, `refs/stash` and
+    /// the root ref the name was kept at.
     grants: Grants,
 };
 
@@ -1573,7 +1602,7 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
         .ref => |root| (try repo.refStore().root().read(gpa, io, root)) orelse return null,
     };
     const restored = try restoreStash(io, repo, commit, options);
-    try forgetAutostash(io, repo, place);
+    try forgetAutostash(io, repo, place, .{ .made = commit, .hooks = options.grants.hooks });
     return restored;
 }
 
