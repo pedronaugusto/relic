@@ -1302,9 +1302,7 @@ pub const Client = struct {
             else => {
                 // Not there, or not speaking it: git-lfs-authenticate and
                 // HTTP, as git-lfs falls back.
-                // A control directory left behind holds only a dead socket,
-                // in the system's temporary space; a cancel is returned.
-                if (control_dir) |d| Io.Dir.cwd().deleteTree(io, d) catch |e2| if (e2 == error.Canceled) return error.Canceled;
+                if (control_dir) |d| fs.removeLeftoverTree(io, Io.Dir.cwd(), d);
                 return null;
             },
         };

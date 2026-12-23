@@ -37,6 +37,7 @@ const repo_mod = @import("../repo/repo.zig");
 const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
+const fs = @import("../fs/fs.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const Granted = @import("../repo/granted.zig").Granted;
 const head_mod = @import("../repo/head.zig");
@@ -443,13 +444,10 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     for (mailboxes) |box| {
         var cutter: mailinfo.Cutter = .init(box, .{ .keep_cr = keep_cr, .mboxrd = format == .mboxrd, .allow_bare = true });
         while (cutter.next(gpa, &text) catch |err| {
-            // The split's error is the one to report; a state directory left
-            // behind is what `am --abort` removes. A rebase's directory is
-            // the rebase's to remove. A cancel is put back.
-            if (!options.rebasing) destroy(io, repo) catch |e| switch (e) {
-                error.Canceled => io.recancel(),
-                else => {},
-            };
+            // The split's error is the one to report; a state directory the
+            // system will not let go is what `am --abort` removes. A
+            // rebase's directory is the rebase's to remove.
+            if (!options.rebasing) fs.removeLeftoverTree(io, repo.gitDirectory(), state_dir);
             return err;
         }) |cut| {
             count += 1;

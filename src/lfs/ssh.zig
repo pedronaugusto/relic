@@ -32,6 +32,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const core = @import("relic_core");
 const decimal = core.text.decimal;
+const fs = core.fs.engine;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -462,10 +463,7 @@ pub const Transfer = struct {
 
     fn removeControlDir(t: *Transfer, io: Io) void {
         const dir = t.control_dir orelse return;
-        // A control directory left behind holds only a dead socket, in the
-        // system's temporary space; a cancel stays for the caller's next
-        // cancelation point.
-        Io.Dir.cwd().deleteTree(io, dir) catch |err| if (err == error.Canceled) io.recancel();
+        fs.removeLeftoverTree(io, Io.Dir.cwd(), dir);
         t.control_dir = null;
     }
 };

@@ -7707,7 +7707,7 @@ fn looseName(oid: Oid, buf: *[hash.max_hex_len + 2]u8) []const u8 {
 fn renameUnlessThere(io: Io, dir: Io.Dir, temp: []const u8, final: []const u8) Error!bool {
     if (try fs.statAt(io, dir, final) != null) return false;
     fs.rename(io, dir, temp, final) catch |err| {
-        dir.deleteFile(io, temp) catch |e| std.log.warn("unable to unlink '{s}': {t}", .{ temp, e });
+        unlinkTemp(io, dir, temp);
         return err;
     };
     return true;
@@ -7768,14 +7768,13 @@ fn sameContent(io: Io, a: Io.File, b: Io.File) Error!bool {
     return true;
 }
 
-/// Remove `temp` once its object is in place: a failure is git's warning
-/// ("unable to unlink"), the temporary file left for `gc`; a cancel is
-/// returned, the object in place.
-fn unlinkPlaced(io: Io, dir: Io.Dir, temp: []const u8) Io.Cancelable!void {
-    dir.deleteFile(io, temp) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => std.log.warn("unable to unlink '{s}': {t}", .{ temp, err }),
-    };
+/// Remove `temp`, a loose object's temporary file, whether or not the task
+/// is canceled: a cancel waits for its next cancelation point. A failure is
+/// git's warning ("unable to unlink"), and the file is left for `gc`.
+fn unlinkTemp(io: Io, dir: Io.Dir, temp: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    dir.deleteFile(io, temp) catch |err| std.log.warn("unable to unlink '{s}': {t}", .{ temp, err });
 }
 
 /// git's `finalize_object_file`: `temp` given the name `final` as
@@ -7788,7 +7787,7 @@ fn finalizeLoose(io: Io, dir: Io.Dir, temp: []const u8, final: []const u8, mode:
     while (true) : (retries += 1) {
         const placed = switch (mode) {
             .link => if (fs.hardLink(io, dir, temp, final)) |_| blk: {
-                try unlinkPlaced(io, dir, temp);
+                unlinkTemp(io, dir, temp);
                 break :blk true;
             } else |err| switch (err) {
                 error.PathAlreadyExists => false,
@@ -7800,7 +7799,7 @@ fn finalizeLoose(io: Io, dir: Io.Dir, temp: []const u8, final: []const u8, mode:
         };
         if (placed) return;
         switch (try sameObjectFile(io, dir, temp, final)) {
-            .same => return unlinkPlaced(io, dir, temp),
+            .same => return unlinkTemp(io, dir, temp),
             .vanished => if (retries >= 5) return error.LooseObjectVanishing,
             .differs => return error.LooseObjectDiffers,
         }
@@ -7829,4 +7828,29 @@ test "a loose object takes its name as core.createObject says, and one already t
         try tmp.dir.deleteFile(io, "tmp");
         try tmp.dir.deleteFile(io, "obj");
     }
+}
+
+test "a loose object linked into place leaves no temporary file though the task is canceled" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Place = struct {
+        dir: Io.Dir,
+        pub fn setUp(p: *@This(), _: *shakedown.FaultIo) !void {
+            try p.dir.writeFile(std.testing.io, .{ .sub_path = "tmp", .data = "bytes" });
+        }
+        pub fn run(p: *@This(), run_io: Io) !void {
+            try finalizeLoose(run_io, p.dir, "tmp", "obj", .link);
+        }
+        pub fn check(p: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(check_io, result, injected);
+            p.dir.access(std.testing.io, "obj", .{}) catch return;
+            try expect.failure(error.FileNotFound, p.dir.access(std.testing.io, "tmp", .{}));
+        }
+        pub fn tearDown(p: *@This()) void {
+            for ([_][]const u8{ "tmp", "obj" }) |name| fs.removeLeftover(std.testing.io, p.dir, name);
+        }
+    };
+    var place: Place = .{ .dir = tmp.dir };
+    try io_mod.everyCancel(std.testing.allocator, io, &place);
 }

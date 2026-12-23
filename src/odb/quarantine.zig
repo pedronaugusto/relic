@@ -74,10 +74,8 @@ pub const Quarantine = struct {
         const dir_name = fs.tempName(io, &q.name_buf, purpose.prefix());
         q.name_len = dir_name.len;
         try objects.createDir(io, dir_name, .default_dir);
-        // A quarantine never opened is removed on a best-effort basis:
-        // nothing in it was accepted. A cancel that lands in the removal is
-        // put back for the caller's next cancelation point.
-        errdefer objects.deleteTree(io, dir_name) catch |err| if (err == error.Canceled) io.recancel();
+        // Nothing in a quarantine never opened was accepted.
+        errdefer fs.removeLeftoverTree(io, objects, dir_name);
         var dir = try objects.openDir(io, dir_name, .{ .iterate = true });
         defer dir.close(io);
         q.db = try Odb.openAt(gpa, io, dir, main.objectFormat(), main.settings());
@@ -205,10 +203,8 @@ pub const Quarantine = struct {
         if (!q.open) return;
         q.open = false;
         q.db.deinit(io);
-        // What is left of a refused push is removed on a best-effort basis,
-        // as git's tmp_objdir_destroy removes it; a cancel that lands in it
-        // is put back for the caller's next cancelation point.
-        q.objects.get().deleteTree(io, q.name()) catch |err| if (err == error.Canceled) io.recancel();
+        // As git's tmp_objdir_destroy removes what is left of a refused push.
+        fs.removeLeftoverTree(io, q.objects.get(), q.name());
     }
 
     /// Release everything; a quarantine not migrated is discarded.
@@ -301,7 +297,7 @@ test "what a quarantine held is durable under the repository's own names once it
     }
 }
 
-test "a cancel that lands in removing a discarded quarantine is put back, not dropped" {
+test "a cancel at any step of a discarded quarantine leaves nothing of it, and is not dropped" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -319,23 +315,12 @@ test "a cancel that lands in removing a discarded quarantine is put back, not dr
             defer q.deinit(task_io);
             _ = try q.db.write(task_io, .blob, "held\n");
         }
-        pub fn check(_: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        pub fn check(h: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(task_io, result, injected);
-        }
-        /// What a canceled removal left goes, so each run begins alike.
-        pub fn tearDown(h: *@This()) void {
-            var names: [8][64]u8 = undefined;
-            var lens: [8]usize = undefined;
-            var n: usize = 0;
             var it = h.objects.iterate();
-            while (it.next(std.testing.io) catch null) |entry| {
-                if (std.mem.eql(u8, entry.name, "pack") or n == names.len) continue;
-                @memcpy(names[n][0..entry.name.len], entry.name);
-                lens[n] = entry.name.len;
-                n += 1;
-            }
-            for (names[0..n], lens[0..n]) |*name, len| h.objects.deleteTree(std.testing.io, name[0..len]) catch {};
+            while (try it.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("pack", entry.name);
         }
+        pub fn tearDown(_: *@This()) void {}
     };
     var hold: Hold = .{ .objects = objects };
     try testing_io.everyCancel(gpa, io, &hold);

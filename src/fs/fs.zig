@@ -349,7 +349,8 @@ pub fn probeTimestampResolution(io: Io, dir: Io.Dir) Io.Cancelable!Resolution {
     };
     defer {
         file.close(io);
-        // The probe's file is removed best effort; the granularity is already measured.
+        // Best effort, the granularity being measured. One the system will
+        // not let go stays: nothing else removes it, and nothing reads it.
         removeLeftover(io, dir, name);
     }
 
@@ -1066,24 +1067,31 @@ fn baseStart(path: []const u8) usize {
 }
 
 /// Removes `name` from `dir` when a cleanup leaves it behind: a lock let
-/// go, a temporary, a table a compaction replaced. As git's `unlink` there,
-/// a file that will not go stays for the next clean, and its error is not
-/// the caller's; a cancel that lands here is put back for the task's next
-/// cancelation point rather than lost.
+/// go, a temporary, a table a compaction replaced. It goes whether or not
+/// the task is canceled: a cancel waits for the task's next cancelation
+/// point. As with git's `unlink` there, a file the system will not let go
+/// stays, and its error is not the caller's.
 pub fn removeLeftover(io: Io, dir: Io.Dir, name: []const u8) void {
-    dir.deleteFile(io, name) catch |err| switch (err) {
-        error.Canceled => io.recancel(),
-        else => {},
-    };
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    // glint-ignore: Z026 -- what the system will not let go stays, as git leaves it
+    dir.deleteFile(io, name) catch return;
+}
+
+/// `removeLeftover` for a directory, which goes when it is empty.
+fn removeLeftoverDir(io: Io, dir: Io.Dir, name: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    // glint-ignore: Z026 -- what the system will not let go stays, as in `removeLeftover`
+    dir.deleteDir(io, name) catch return;
 }
 
 /// `removeLeftover` for what an operation that is ending without it made at
-/// `name`, a file or a directory and all that is in it: a cancel does not
-/// cut it short.
+/// `name`, a file or a directory and all that is in it.
 pub fn removeLeftoverTree(io: Io, dir: Io.Dir, name: []const u8) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- what will not go stays for the next clean, as in `removeLeftover`
+    // glint-ignore: Z026 -- what the system will not let go stays, as in `removeLeftover`
     dir.deleteTree(io, name) catch return;
 }
 
@@ -1775,28 +1783,24 @@ pub const TempFile = struct {
             holder = try std.Io.Dir.path.join(arena, &.{ dir_abs, random });
             try Io.Dir.createDirAbsolute(io, holder.?, dir_permissions);
         }
-        // The write's error is the one to report; a scratch directory left
-        // behind is in the temporary directory. A cancel is put back.
-        errdefer if (holder) |h| Io.Dir.deleteDirAbsolute(io, h) catch |err| if (err == error.Canceled) io.recancel();
+        errdefer if (holder) |h| removeLeftoverDir(io, Io.Dir.cwd(), h);
         const path = if (holder) |h|
             try std.Io.Dir.path.join(arena, &.{ h, name.suffix })
         else
             try std.Io.Dir.path.join(arena, &.{ dir_abs, try std.mem.concat(arena, u8, &.{ random, name.suffix }) });
         const file = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = file_permissions });
         defer file.close(io);
-        // The write's error is the one to report; a scratch file left behind
-        // is in the temporary directory. A cancel is put back.
-        errdefer Io.Dir.deleteFileAbsolute(io, path) catch |err| if (err == error.Canceled) io.recancel();
+        errdefer removeLeftover(io, Io.Dir.cwd(), path);
         try file.writePositionalAll(io, bytes, 0);
         return .{ .path = path, .dir = holder };
     }
 
     /// Remove the file, as git's `delete_tempfile`: one left behind holds
     /// only what a program was given to read, and the directory it made
-    /// goes too. A cancel that lands here is put back.
+    /// goes too, when it is empty. A cancel keeps neither.
     pub fn remove(f: *TempFile, io: Io) void {
-        Io.Dir.deleteFileAbsolute(io, f.path) catch |err| if (err == error.Canceled) io.recancel();
-        if (f.dir) |d| Io.Dir.deleteDirAbsolute(io, d) catch |err| if (err == error.Canceled) io.recancel();
+        removeLeftover(io, Io.Dir.cwd(), f.path);
+        if (f.dir) |d| removeLeftoverDir(io, Io.Dir.cwd(), d);
     }
 };
 
@@ -2593,7 +2597,7 @@ test "an entry past 4 GiB gives its length in full, the index's stat modulo 2^32
     }
 }
 
-test "a cancel that lands in removing a leftover is put back for the task, not lost" {
+test "a leftover goes though the task is canceled, and the cancel reaches the task after it" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2620,8 +2624,27 @@ test "a cancel that lands in removing a leftover is put back for the task, not l
     const outcome = task.cancel(io);
     try opener.await(io);
     try expect.failure(error.Canceled, outcome);
-    // The cancel landed at the removal, which left the file.
-    try tmp.dir.access(io, "left.lock", .{});
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "left.lock", .{}));
+}
+
+test "a cancel at any step of the timestamp probe leaves no file of its" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const Probe = struct {
+        dir: Io.Dir,
+        pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
+        pub fn run(p: *@This(), run_io: Io) !void {
+            _ = try probeTimestampResolution(run_io, p.dir);
+        }
+        pub fn check(p: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try testing_io.cancelKept(check_io, result, injected);
+            var it = p.dir.iterate();
+            try std.testing.expect(try it.next(std.testing.io) == null);
+        }
+        pub fn tearDown(_: *@This()) void {}
+    };
+    var probe: Probe = .{ .dir = tmp.dir };
+    try testing_io.everyCancel(std.testing.allocator, std.testing.io, &probe);
 }
 
 test "a temporary file and the directory made for one are their owner's alone, as git's are" {
@@ -2647,7 +2670,7 @@ test "a temporary file and the directory made for one are their owner's alone, a
     }
 }
 
-test "a cancel that lands in removing a temporary file is put back, not dropped" {
+test "a cancel at any step of making and removing a temporary file leaves nothing of it, and is not dropped" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2667,16 +2690,12 @@ test "a cancel that lands in removing a temporary file is put back, not dropped"
             var temp = try TempFile.create(arena.allocator(), run_io, r.environ, .{ .prefix = "t-", .directory = true, .suffix = "f" }, "x");
             temp.remove(run_io);
         }
-        pub fn check(_: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        pub fn check(r: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(check_io, result, injected);
-        }
-        // What a canceled run left goes, so the next one makes the same
-        // name: the faulted Io's random bytes are the same every run.
-        pub fn tearDown(r: *@This()) void {
-            const real = std.testing.io;
             var it = r.dir.iterate();
-            while (it.next(real) catch return) |entry| r.dir.deleteTree(real, entry.name) catch return;
+            try std.testing.expect(try it.next(std.testing.io) == null);
         }
+        pub fn tearDown(_: *@This()) void {}
     };
     var remove: Remove = .{ .environ = &environ, .dir = tmp.dir };
     try testing_io.everyCancel(gpa, io, &remove);

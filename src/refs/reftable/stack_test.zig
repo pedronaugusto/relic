@@ -958,6 +958,48 @@ test "a compaction that fails or is canceled at a directory sync leaves every ta
     };
 }
 
+/// The base, where a cancel of the task lands just as the first lock of a
+/// table is removed: the call waits for it, whatever protection the task
+/// has, and puts it back before it goes on.
+const CanceledAtUnlock = shakedown.Layer(struct { reached: bool = false, unlocking: Io.Event = .unset }, .{ .dirDeleteFile = deleteOnceCanceled });
+
+fn deleteOnceCanceled(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8) Io.Dir.DeleteFileError!void {
+    const l = CanceledAtUnlock.of(userdata);
+    if (!l.state.reached and std.mem.endsWith(u8, name, ".ref.lock")) {
+        l.state.reached = true;
+        const protection = l.base.swapCancelProtection(.unblocked);
+        defer _ = l.base.swapCancelProtection(protection);
+        l.state.unlocking.set(l.base);
+        // The bound of a test whose cancel never comes.
+        l.base.sleep(.fromSeconds(30), .awake) catch l.base.recancel();
+    }
+    return l.base.vtable.dirDeleteFile(l.base.userdata, dir, name);
+}
+
+test "a compaction canceled as it lets a table's lock go leaves no lock, and the cancel reaches the task after it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    const Compact = struct {
+        fn run(l: *CanceledAtUnlock, r: *repo_mod.Repository) !void {
+            // A compaction that removes no lock ends the test's wait too.
+            defer l.state.unlocking.set(l.base);
+            const task_io = l.io();
+            const store = r.refStore();
+            try reftablestack_mod.compactIn(std.testing.allocator, task_io, store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
+            try task_io.checkCancel();
+        }
+    };
+    var canceled: CanceledAtUnlock = .init(io, .{});
+    var task = io.concurrent(Compact.run, .{ &canceled, &repo }) catch return error.SkipZigTest;
+    canceled.state.unlocking.waitUncancelable(io);
+    try expect.failure(error.Canceled, task.cancel(io));
+    try expectWholeStack(gpa, io, tmp.dir, 1, false);
+}
+
 test "a table whose list was never put in place is not left behind" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
