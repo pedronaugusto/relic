@@ -2210,7 +2210,11 @@ pub const Odb = struct {
 
         // Before the call that a cancel may end with the object in place.
         odb.noteLooseName(oid);
-        try finalizeLoose(io, source.directory(), temp, final, odb.backendData().options.create_object);
+        finalizeLoose(io, source.directory(), temp, final, odb.backendData().options.create_object) catch |err| {
+            // git leaves the file of one that failed for `gc`; a cancel is no failure.
+            if (err == error.Canceled) fs.removeLeftover(io, source.directory(), temp);
+            return err;
+        };
         odb.listLooseObject(oid);
         odb.stats.loose_written += 1;
     }
@@ -7124,6 +7128,40 @@ test "a stream whose installation fails remains abortable" {
     while (try it.next(io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "tmp_obj_"));
     }
+}
+
+test "a cancel at any step of a loose object's write leaves no temporary file" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Its fan-out directory, by the name git gives `blob 5\0hello`.
+    try tmp.dir.createDirPath(io, "objects/b6");
+    const objects = try tmp.dir.openDir(io, "objects", .{});
+    defer objects.close(io);
+    const fan_out = try objects.openDir(io, "b6", .{ .iterate = true });
+    defer fan_out.close(io);
+    const Write = struct {
+        objects: Io.Dir,
+        fan_out: Io.Dir,
+        pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
+        pub fn run(w: *@This(), task_io: Io) !void {
+            var odb = try Odb.openAt(std.testing.allocator, std.testing.io, w.objects, .sha1, .{});
+            defer odb.deinit(std.testing.io);
+            _ = try odb.write(task_io, .blob, "hello");
+        }
+        pub fn check(w: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(task_io, result, injected);
+            var it = w.fan_out.iterate();
+            while (try it.next(std.testing.io)) |entry| try std.testing.expectEqualStrings(object_name, entry.name);
+        }
+        pub fn tearDown(w: *@This()) void {
+            fs.removeLeftover(std.testing.io, w.fan_out, object_name);
+        }
+        const object_name = "fc4c620b67d95f953a5c1c1230aaab5db5a1b0";
+    };
+    var write: Write = .{ .objects = objects, .fan_out = fan_out };
+    try io_mod.everyCancel(gpa, io, &write);
 }
 
 test "a cancel that lands in a streamed object's file writes is returned, not taken for a failed write" {

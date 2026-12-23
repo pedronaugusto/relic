@@ -196,6 +196,27 @@ test "a one-line state file reads as read_oneliner and get_oid_hex read it" {
     try std.testing.expect(oidHex(.sha1, " " ++ hex) == null);
 }
 
+test "an append that fails takes back what it wrote though the task is canceled" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "LOG", .data = "first\n" });
+    // The disk takes three bytes and then no more, and the cancel comes as
+    // they are taken back.
+    const plan = [_]shakedown.IoPlan.Entry{
+        .{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } }, .fault = .{ .short = 3 }, .times = 1 },
+        .{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 2 } }, .fault = .{ .fail = error.NoSpaceLeft }, .times = 1 },
+        .{ .at = .{ .nth = .{ .call = .fileSetLength, .n = 1 } }, .fault = .cancel, .times = 1 },
+    };
+    const faults = try shakedown.FaultIo.init(gpa, std.testing.io, .{ .plan = &plan });
+    defer faults.deinit();
+    try expect.failure(error.NoSpaceLeft, append(faults.io(), tmp.dir, "LOG", "second\n"));
+    try expect.equal(@as(u64, 1), faults.count(.fileSetLength));
+    const held = (try read(gpa, std.testing.io, tmp.dir, "LOG")).?;
+    defer gpa.free(held);
+    try std.testing.expectEqualStrings("first\n", held);
+}
+
 test "an append writes only what it adds, and a failed one adds nothing" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

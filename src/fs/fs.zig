@@ -1673,7 +1673,11 @@ pub fn appendLines(io: Io, file: Io.File, lines: []const u8) AppendLinesError!vo
     while (written < newline.len + lines.len) {
         const rest = [_][]const u8{ newline[@min(written, newline.len)..], lines[written -| newline.len..] };
         written += file.writePositional(io, &rest, end + written) catch |err| {
-            file.setLength(io, end) catch |undo_err| if (undo_err == error.Canceled) io.recancel();
+            // A cancel here would leave half a line: it waits.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            // glint-ignore: Z026 -- the write's error is the one to report
+            file.setLength(io, end) catch {};
             return err;
         };
     }
