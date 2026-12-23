@@ -3088,7 +3088,7 @@ pub const Odb = struct {
     /// With nothing written under either it does nothing, so a caller may
     /// always call it.
     pub fn syncBatch(odb: *Odb, io: Io) ErrorNamespace.Error!void {
-        return unsynced.sync(odb, io);
+        return unsynced.sync(odb.backendData(), odb.objectsDirectory(), io);
     }
 
     /// Note that a loose object was renamed into its fan-out directory, for

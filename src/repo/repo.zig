@@ -2685,7 +2685,7 @@ pub const Repository = struct {
 
     fn syncForRefs(peeler: *refs_mod.Peeler, io: Io) refs_mod.TransactionError!void {
         const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
-        return odb_unsynced.sync(&d.odb, io);
+        return odb_unsynced.sync(d.odb.state, d.odb.objectsDirectory(), io);
     }
 
     fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {
