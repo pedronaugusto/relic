@@ -39,7 +39,6 @@ const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const rev_walk = @import("../walk/walk.zig");
 const walk_commit = @import("../walk/commit.zig");
-const walk_graph = @import("graph.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
 const glob_mod = @import("../text.zig").glob;
 const worktree = @import("../checkout/checkout.zig");
@@ -221,7 +220,7 @@ pub const Describer = struct {
 
     fn commitGraph(d: *Describer, io: Io) ErrorNamespace.Error!?*const commit_graph.Graph {
         if (!d.graph_sought) {
-            d.graph = try walk_graph.open(io, d.repo);
+            d.graph = try d.repo.objectDatabase().commitGraph(io);
             d.graph_sought = true;
         }
         return if (d.graph) |*g| g else null;

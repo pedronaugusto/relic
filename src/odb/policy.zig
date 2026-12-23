@@ -13,11 +13,19 @@ pub const Options = struct {
     /// `pack_read_cache_bytes`'s default.
     pub const default_pack_read_cache_bytes = pack.default_read_cache_bytes;
 
+    /// Consult reachability bitmaps for object sets and counts.
+    use_bitmaps: bool = true,
+    /// `core.commitGraph`: read commits from the commit-graph where it may
+    /// be believed (`Odb.commitGraph`). `Repository.open` puts the
+    /// configuration's here.
+    use_commit_graph: bool = true,
+    /// `core.maxTreeDepth`: how deep trees may nest before what walks them
+    /// is `error.TreeTooDeep`. `Repository.open` puts the configuration's
+    /// here.
+    max_tree_depth: u32 = object.max_tree_depth,
     /// How many bytes of resolved delta bases to keep. Zero disables the
     /// cache, which makes a walk over a packed repository quadratic in its
     /// chain length and is almost never what you want.
-    /// Consult reachability bitmaps for object sets and counts.
-    use_bitmaps: bool = true,
     delta_cache_bytes: Bytes = .literal("16MiB"),
     /// Whether packs are reached through a memory map where the platform has
     /// one. Off by default: a map is faster on a cold cache, and it turns an

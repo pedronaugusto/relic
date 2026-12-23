@@ -6,11 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `odb.Odb.commitGraph` is null in a shallow repository and with `core.commitGraph=false`, where only replace refs made it null. Migration: open the file with `odb.commit_graph.Graph.open` to read a graph that must not be believed.
+- `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
+
+### Added
+
+- `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
+
+### Changed
+
+- Reflog expiry reports a commit-graph file it may not read, as every other reader of one does.
+
 ### Fixed
 
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
 - `stage.move.move` takes a name too long for the disk for one that is not there, as `git mv` does. On Linux a safe build panicked.
 - A submodule's path under a file where a directory was counts as empty on Linux too.
+- `core.commitGraph=false` leaves the commit-graph unread, as git does, and a value that is no boolean refuses the repository.
 
 ## [0.31.1] - 2026-12-23
 

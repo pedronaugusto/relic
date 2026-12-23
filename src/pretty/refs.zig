@@ -43,7 +43,6 @@ const config_mod = @import("../config/config.zig");
 const color = @import("../config/color.zig");
 const rev_walk = @import("../walk/walk.zig");
 const walk_commit = @import("../walk/commit.zig");
-const walk_graph = @import("../rev_walk/graph.zig");
 const commit_graph = @import("../odb/commit_graph.zig");
 const describe_mod = @import("../rev_walk/describe.zig");
 const mailmap_mod = @import("../rev_walk/mailmap.zig");
@@ -1368,7 +1367,7 @@ pub const Listing = struct {
 
     fn commitGraph(l: *Listing) ErrorNamespace.Error!?*const commit_graph.Graph {
         if (!l.graph_sought) {
-            l.graph = try walk_graph.open(l.io, l.repo);
+            l.graph = try l.repo.objectDatabase().commitGraph(l.io);
             l.graph_sought = true;
         }
         return if (l.graph) |*g| g else null;

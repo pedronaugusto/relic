@@ -22,7 +22,7 @@ const glob = text.glob;
 const Repository = repo_mod.Repository;
 
 /// Failures of the ref housekeeping.
-pub const Error = repo_mod.Error || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || error{
+pub const Error = repo_mod.Error || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || commit_graph.Error || error{
     /// A `gc.*reflogExpire*` value, or an expiry the caller gave, that is
     /// no date git reads: git dies on it.
     InvalidExpiryDate,
@@ -378,15 +378,10 @@ const History = struct {
         return .{ .when = .fromRaw(found.time), .parents = try arena.dupe(Oid, found.parents) };
     }
 
-    /// The commit-graph, or `null` in a shallow repository, whose commits it
-    /// does not cut off, and where there is none that opens: a graph is a
-    /// shortcut, and every commit is an object too.
+    /// The database's commit-graph, looked for once.
     fn graphOf(h: *History, io: Io) Self.Error!?*const commit_graph.Graph {
         if (!h.opened) {
-            if (h.db.shallow.count() == 0) h.graph = h.db.commitGraph(io) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
-                else => null,
-            };
+            h.graph = try h.db.commitGraph(io);
             h.opened = true;
         }
         return if (h.graph) |*graph| graph else null;

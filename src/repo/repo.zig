@@ -414,6 +414,9 @@ pub const Settings = struct {
     /// git for Windows' `core.hideDotFiles`: what is made hidden. Read on
     /// Windows alone, as git reads it; elsewhere nothing is hidden.
     hide_dot_files: fs.HideDotFiles,
+    /// `core.commitGraph`: commits are read from the commit-graph where it
+    /// may be believed (git's default: true).
+    use_commit_graph: bool,
     /// `core.maxTreeDepth`: how deep a tree may nest (git's default 2048).
     max_tree_depth: u32,
     /// `core.protectNTFS` (on everywhere) and `core.protectHFS` (on macOS):
@@ -459,6 +462,7 @@ pub const Settings = struct {
             .hide_dot_files = try hideDotFilesOf(config),
             .prefer_symlink_refs = try config.getBool("core.prefersymlinkrefs", false),
             .create_object = try createObjectOf(config),
+            .use_commit_graph = try config.getBool("core.commitgraph", true),
             .max_tree_depth = @intCast(depth),
             .protect = .{
                 .ntfs = try config.getBool("core.protectntfs", true),
@@ -1041,6 +1045,8 @@ pub const Repository = struct {
         odb_options.fsync = repo.data().fsync;
         odb_options.pid_file = repo.data().settings.lockfile_pid;
         odb_options.create_object = repo.data().settings.create_object;
+        odb_options.use_commit_graph = repo.data().settings.use_commit_graph;
+        odb_options.max_tree_depth = repo.data().settings.max_tree_depth;
         odb_options.packing = try packingOf(repo.configuration());
         repo.data().odb = try odb_mod.Odb.open(gpa, io, repo.commonDirectory(), format.kind, odb_options);
         errdefer repo.data().odb.deinit(io);
@@ -1928,6 +1934,7 @@ pub const Repository = struct {
         repo.data().odb.configureWrites(policy.shared, policy.fsync);
         repo.data().odb.configureLockPid(policy.settings.lockfile_pid);
         repo.data().odb.configureCreateObject(policy.settings.create_object);
+        repo.data().odb.configureReads(.{ .use_commit_graph = policy.settings.use_commit_graph, .max_tree_depth = policy.settings.max_tree_depth });
         repo.data().odb.configurePacking(policy.packing);
         repo.data().shared = policy.shared;
         repo.data().fsync = policy.fsync;

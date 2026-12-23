@@ -29,7 +29,6 @@ const pathspec = @import("../patterns.zig").pathspec;
 const commit_graph = @import("../odb/commit_graph.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const walk_commit = @import("../walk/commit.zig");
-const walk_graph = @import("graph.zig");
 const repo_mod = @import("../repo/repo.zig");
 
 const Oid = hash.Oid;
@@ -95,7 +94,7 @@ pub fn lastModified(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, o
     var walk_state: std.heap.ArenaAllocator = .init(gpa);
     defer walk_state.deinit();
     const a = walk_state.allocator();
-    var graph = try walk_graph.open(io, repo);
+    var graph = try repo.objectDatabase().commitGraph(io);
     defer if (graph) |*g| g.deinit();
     var lm: LastModified = .{ .gpa = gpa, .kept = arena_state.allocator(), .a = a, .io = io, .repo = repo, .options = options, .graph = if (graph) |*g| g else null };
     defer lm.deinit();

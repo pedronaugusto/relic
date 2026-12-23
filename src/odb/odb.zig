@@ -396,6 +396,20 @@ pub const Odb = struct {
         db.backendData().options.create_object = mode;
     }
 
+    /// Take a refreshed configuration's `core.commitGraph` and
+    /// `core.maxTreeDepth` for every read from here on. No I/O, and it
+    /// cannot fail.
+    pub fn configureReads(db: *Odb, reads: struct { use_commit_graph: bool, max_tree_depth: u32 }) void {
+        db.backendData().options.use_commit_graph = reads.use_commit_graph;
+        db.backendData().options.max_tree_depth = reads.max_tree_depth;
+    }
+
+    /// How deep trees may nest before a walk of them is
+    /// `error.TreeTooDeep`: `core.maxTreeDepth`.
+    pub fn maxTreeDepth(db: *const Odb) u32 {
+        return db.backendData().options.max_tree_depth;
+    }
+
     /// `core.lockfilePid`, as `configureLockPid` last said.
     pub fn lockfilePid(db: *const Odb) bool {
         return db.backendData().options.pid_file;
@@ -2147,16 +2161,22 @@ pub const Odb = struct {
         return indexpack_mod.receive(db.allocator(), io, db, .{ .pack_dir = .of(dir), .in = input }, receiving);
     }
 
-    /// The commit-graph of this database's objects, when there is one it
-    /// can read: one that does not read as a graph is no graph, as git's
-    /// readers take it. The database reads it once and holds it, and reads
-    /// it again when its files are others. The caller deinits what it gets,
-    /// which stays readable until then whatever the database does.
+    /// The commit-graph of this database's objects, or null where it must
+    /// not be believed, as git's `prepare_commit_graph` decides it:
+    /// `Options.use_commit_graph` is off, the repository is shallow, or
+    /// replace refs are in force. Also null where there is none it can read:
+    /// one that does not read as a graph is no graph, as git's readers take
+    /// it. The database reads it once and holds it, and reads it again when
+    /// its files are others. The caller deinits what it gets, which stays
+    /// readable until then whatever the database does. For the task that
+    /// owns the database, as its other reads are.
     pub fn commitGraph(db: *Odb, io: Io) (commit_graph_mod.Graph.Error || ErrorNamespace.Error)!?commit_graph_mod.Graph {
-        // git's `commit_graph_compatible`: the graph records the parents
-        // the commits carry, which replacements may not.
-        if (try db.replacing(io)) return null;
         const data = db.backendData();
+        // git's `commit_graph_compatible`: the graph records the parents
+        // the commits carry, which a shallow repository does not have and
+        // replacements may not.
+        if (!data.options.use_commit_graph or db.shallow.count() != 0) return null;
+        if (try db.replacing(io)) return null;
         const dir = db.objectsDirectory();
         // Taken before the read: a graph put in place since is another one
         // to the next call.

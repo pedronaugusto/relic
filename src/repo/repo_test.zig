@@ -2660,3 +2660,67 @@ test "a cancel that lands in finding the branches the worktrees hold is returned
     var find: Find = .{ .repo = &repo };
     try testing_io.everyCancel(gpa, io, &find);
 }
+
+test "a commit-graph is given only where git would read one: shallow, replaced and core.commitGraph=false give none" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |message| try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", message });
+    const first = try git.line(io, &.{ "rev-parse", "HEAD~2" });
+    defer gpa.free(first);
+    const second = try git.line(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(second);
+    const other = try git.line(io, &.{ "commit-tree", "-m", "other", "HEAD^{tree}" });
+    defer gpa.free(other);
+    try git.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    // With its object gone the second commit is in the graph alone, so git
+    // lists the history exactly where it reads the graph.
+    var path_buf: [64]u8 = undefined;
+    try git.dir.deleteFile(io, try std.mem.print(&path_buf, ".git/objects/{s}/{s}", .{ second[0..2], second[2..] }));
+
+    const Case = struct { setting: ?struct { []const u8, []const u8 } = null, shallow: bool = false, replaced: bool = false, given: bool };
+    const cases = [_]Case{
+        .{ .given = true },
+        .{ .setting = .{ "core.commitGraph", "true" }, .given = true },
+        .{ .setting = .{ "core.commitGraph", "false" }, .given = false },
+        .{ .shallow = true, .given = false },
+        .{ .replaced = true, .given = false },
+        .{ .replaced = true, .setting = .{ "core.useReplaceRefs", "false" }, .given = true },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.log.err("case {d}", .{i});
+        if (case.setting) |setting| try git.exec(io, &.{ "config", setting[0], setting[1] });
+        if (case.shallow) {
+            const line = try gpa.print("{s}\n", .{first});
+            defer gpa.free(line);
+            try git.dir.writeFile(io, .{ .sub_path = ".git/shallow", .data = line });
+        }
+        if (case.replaced) try git.exec(io, &.{ "replace", first, other });
+
+        var theirs = try git.capture(io, &.{ "rev-list", "HEAD" });
+        defer theirs.deinit(gpa);
+        try expect.equal(case.given, theirs.code == 0);
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var graph = try repo.objectDatabase().commitGraph(io);
+        defer if (graph) |*g| g.deinit();
+        try expect.equal(case.given, graph != null);
+
+        if (case.setting) |setting| try git.exec(io, &.{ "config", "--unset", setting[0] });
+        if (case.shallow) try git.dir.deleteFile(io, ".git/shallow");
+        if (case.replaced) try git.exec(io, &.{ "replace", "-d", first });
+    }
+
+    // A handle takes another process's setting at its next refresh.
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try git.exec(io, &.{ "config", "core.commitGraph", "false" });
+    var before = (try repo.objectDatabase().commitGraph(io)).?;
+    before.deinit();
+    try std.testing.expect(try repo.refreshConfig(io, .{}));
+    try std.testing.expect(try repo.objectDatabase().commitGraph(io) == null);
+    // A value git dies on refuses the repository.
+    try git.exec(io, &.{ "config", "core.commitGraph", "perhaps" });
+    try expect.failure(error.NotABoolean, repo_mod.Repository.open(gpa, io, git.dir, .{}));
+}
