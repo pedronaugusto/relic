@@ -254,25 +254,42 @@ fn namedTree(arena: Allocator, io: Io, admin: Io.Dir) Self.Error!?Named {
     return .{ .gitfile = dot_git, .work = work };
 }
 
+/// What `validate` finds of a working tree.
+const Standing = enum {
+    /// Nothing is at its path, which a file above it makes so too.
+    gone,
+    /// Its `.git` file points back at the administrative directory.
+    ours,
+    /// Something else is there.
+    other,
+};
+
 /// git's `validate_worktree`: whether the working tree's `.git` file points
 /// back at `admin`. A working tree that is gone is valid, there being
 /// nothing of it to touch.
-fn pointsBack(arena: Allocator, io: Io, admin: Io.Dir, named: Named) Self.Error!bool {
-    var work = Io.Dir.openDirAbsolute(io, named.work, .{}) catch |err| switch (err) {
-        error.FileNotFound => return true,
+fn validate(arena: Allocator, io: Io, admin: Io.Dir, named: Named) Self.Error!Standing {
+    // Not followed, as git's `file_exists` does not: a link that leads
+    // nowhere is there.
+    const found = fs.statAt(io, .cwd(), named.work) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return false,
+        else => return .other,
+    };
+    if (found == null) return .gone;
+    var work = Io.Dir.openDirAbsolute(io, named.work, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .other,
     };
     defer work.close(io);
-    const target = (try gitfile.read(arena, io, work, ".git")) orelse return false;
+    const target = (try gitfile.read(arena, io, work, ".git")) orelse return .other;
     var target_dir = gitfile.open(io, work, target, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return false,
+        else => return .other,
     };
     defer target_dir.deinit(io);
     var target_buf: [4096]u8 = undefined;
     var admin_buf: [4096]u8 = undefined;
-    return std.mem.eql(u8, try fs.realPath(io, target_dir.borrow().*, &target_buf), try fs.realPath(io, admin, &admin_buf));
+    const same = std.mem.eql(u8, try fs.realPath(io, target_dir.borrow().*, &target_buf), try fs.realPath(io, admin, &admin_buf));
+    return if (same) .ours else .other;
 }
 
 /// git's `validate_no_submodules`, for a working tree that is there: the
@@ -511,10 +528,12 @@ pub fn remove(
         defer arena_instance.deinit();
         const arena = arena_instance.allocator();
         if (try namedTree(arena, io, admin)) |named| {
-            if (options.delete_files and !try pointsBack(arena, io, admin, named)) return error.CorruptWorktree;
+            const standing: Standing = if (options.delete_files) try validate(arena, io, admin, named) else .gone;
+            if (standing == .other) return error.CorruptWorktree;
             if (!options.force and try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
             const cwd: Io.Dir = .cwd();
-            if (options.delete_files) cwd.deleteTree(io, named.work) catch |err| switch (err) {
+            // One that is gone has no files to delete.
+            if (standing == .ours) cwd.deleteTree(io, named.work) catch |err| switch (err) {
                 // Stopped: the worktree stays registered, for a removal
                 // asked again to finish.
                 error.Canceled => return error.Canceled,
@@ -803,7 +822,7 @@ pub fn move(
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const named = try namedTree(arena, io, admin) orelse return error.CorruptWorktree;
-    if (!try pointsBack(arena, io, admin, named)) return error.CorruptWorktree;
+    if (try validate(arena, io, admin, named) == .other) return error.CorruptWorktree;
     // The submodules' `.git` files and `core.worktree` name each other by
     // paths this does not rewrite.
     if (try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;

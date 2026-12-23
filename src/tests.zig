@@ -264,6 +264,7 @@ test {
         _ = @import("diff/diff_test.zig");
         _ = @import("diff/blame_test.zig");
         _ = @import("diff/blame/ignore.zig");
+        _ = @import("submodule/submodule.zig");
         _ = @import("submodule/submodule_test.zig");
         _ = @import("rev_walk/describe_test.zig");
         _ = @import("submodule/move_test.zig");

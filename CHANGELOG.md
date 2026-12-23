@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
+- `stage.move.move` takes a name too long for the disk for one that is not there, as `git mv` does. On Linux a safe build panicked.
+- A submodule's path under a file where a directory was counts as empty on Linux too.
+
 ## [0.31.1] - 2026-12-23
 
 ### Fixed

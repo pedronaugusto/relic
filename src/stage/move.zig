@@ -15,6 +15,7 @@ const checkout = @import("../checkout/checkout.zig");
 const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
+const platstat = @import("../fs/stat.zig");
 const patterns = @import("../patterns.zig");
 const pathspec_mod = patterns.pathspec;
 const sparse = patterns.sparse;
@@ -769,11 +770,13 @@ fn addSlash(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
 /// What `stat` says, following a symbolic link: git's `is_directory`.
 fn isDirectory(io: Io, wt: Io.Dir, path: []const u8) Io.Cancelable!bool {
     if (path.len == 0) return true;
-    const stat = wt.statFile(io, path, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return false,
+    // Not std's stat, which on Linux takes a name too long for the disk for
+    // a bug of its own.
+    return switch (platstat.followed(io, wt, path)) {
+        .found => |found| found.kind == .directory,
+        .absent => false,
+        .failed => |err| if (err == error.Canceled) error.Canceled else false,
     };
-    return stat.kind == .directory;
 }
 
 /// git's `needs_worktree_rename`: whether a move renames on the disk, not
@@ -793,11 +796,12 @@ fn symlinkLeads(io: Io, wt: Io.Dir, path: []const u8) fs.StatError!bool {
     return false;
 }
 
-/// What `lstat` says of `path`, or `null` when there is nothing there.
+/// What `lstat` says of `path`, or `null` when there is nothing there, as
+/// there is not under a name too long for the disk.
 fn lstat(io: Io, wt: Io.Dir, path: []const u8) fs.StatError!?fs.Entry {
     if (path.len == 0) return null;
     return fs.statAt(io, wt, path) catch |err| switch (err) {
-        error.NotDir => null,
+        error.NotDir, error.NameTooLong => null,
         else => |e| return e,
     };
 }

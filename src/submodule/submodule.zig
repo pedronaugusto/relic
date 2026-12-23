@@ -2430,12 +2430,10 @@ fn jobs(repo: *Repository, modules: *const Gitmodules, explicit: ?u32, fallback:
     return std.math.cast(u32, count) orelse error.InvalidFetchJobs;
 }
 
-/// Whether `path` is not there, or is a directory with nothing in it.
+/// Whether `path` is not there, a file above it included, or is a directory
+/// with nothing in it.
 fn emptyOrAbsent(io: Io, wt: Io.Dir, path: []const u8) Error!bool {
-    const st = wt.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return true,
-        else => |e| return e,
-    };
+    const st = (try fs.statAt(io, wt, path)) orelse return true;
     if (st.kind != .directory) return false;
     var dir = try wt.openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
@@ -3253,4 +3251,20 @@ pub fn walk(gpa: Allocator, io: Io, repo: *Repository, options: WalkOptions) Sel
         return err;
     };
     return w;
+}
+
+test "a path is empty or absent under a file where a directory was too, and not where a file or a link is" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.createDirPath(io, "full/inner");
+    for ([_][]const u8{ "missing", "missing/sub", "file/sub", "file/sub/deeper", "empty" }) |path|
+        try std.testing.expect(try emptyOrAbsent(io, tmp.dir, path));
+    for ([_][]const u8{ "file", "full" }) |path|
+        try std.testing.expect(!try emptyOrAbsent(io, tmp.dir, path));
+    if (@import("builtin").target.os.tag == .windows) return;
+    try tmp.dir.symLink(io, "nowhere", "link", .{});
+    try std.testing.expect(!try emptyOrAbsent(io, tmp.dir, "link"));
 }

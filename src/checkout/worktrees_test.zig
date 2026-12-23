@@ -104,6 +104,61 @@ test "a worktree with submodules is moved never and removed only by force, as gi
     }
 }
 
+test "a worktree whose working tree is gone is removed, with a file where a directory above it was too, and a link that leads nowhere is not, as git's is" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = enum { gone, file_above, file_there, dangling };
+    for ([_]Case{ .gone, .file_above, .file_there, .dangling }) |case| {
+        if (case == .dangling and builtin.target.os.tag == .windows) continue;
+        var theirs = try testgit.Repo.init(gpa, io, &.{});
+        defer theirs.deinit();
+        var ours = try testgit.Repo.init(gpa, io, &.{});
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |git| {
+            try git.writeFile(io, "a", "a\n");
+            try git.exec(io, &.{ "add", "a" });
+            try git.exec(io, &.{ "commit", "-qm", "one" });
+            try git.exec(io, &.{ "worktree", "add", "-q", "--detach", "above/linked" });
+            switch (case) {
+                .gone => try git.dir.deleteTree(io, "above/linked"),
+                .file_above => {
+                    try git.dir.deleteTree(io, "above");
+                    try git.writeFile(io, "above", "a file\n");
+                },
+                .file_there => {
+                    try git.dir.deleteTree(io, "above/linked");
+                    try git.writeFile(io, "above/linked", "a file\n");
+                },
+                .dangling => {
+                    try git.dir.deleteTree(io, "above/linked");
+                    try git.dir.symLink(io, "nowhere", "above/linked", .{});
+                },
+            }
+        }
+        const goes = case == .gone or case == .file_above;
+        theirs.report_failures = false;
+        var ran = try theirs.capture(io, &.{ "worktree", "remove", "above/linked" });
+        defer ran.deinit(gpa);
+        try expect.equal(goes, ran.code == 0);
+        var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer repo.deinit(io);
+        const removed = worktrees.remove(gpa, io, repo.commonDirectory(), "linked", .{});
+        if (goes) try removed else try expect.failure(error.CorruptWorktree, removed);
+        for ([_]*testgit.Repo{ &theirs, &ours }) |git| {
+            const admin = git.dir.access(io, ".git/worktrees/linked", .{});
+            if (goes) try expect.failure(error.FileNotFound, admin) else try admin;
+        }
+        // The file that took a directory's place is no part of the worktree.
+        if (case == .file_above) try expectFile(io, ours.dir, "above");
+        if (case == .file_there) try expectFile(io, ours.dir, "above/linked");
+    }
+}
+
+fn expectFile(io: Io, dir: Io.Dir, path: []const u8) !void {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a file\n", try dir.readFile(io, path, &buf));
+}
+
 test "a worktree that cannot be reached and a long lock reason leave the listing whole, as git's does" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;

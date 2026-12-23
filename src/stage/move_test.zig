@@ -120,6 +120,41 @@ test "mv renames, moves into directories and refuses what git's does" {
     }
 }
 
+test "mv takes a name too long for the disk for one that is not there, as git's does" {
+    // git for Windows says what is wrong with such a name in other words.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const name: [300]u8 = @splat('n');
+    const long: []const u8 = &name;
+    const inside: []const u8 = &(name ++ "/z.txt".*);
+    const cases = [_]Case{
+        .{ .args = &.{ long, "z.txt" }, .options = .{ .sources = &.{long}, .destination = "z.txt", .filters = null, .programs = null } },
+        .{ .args = &.{ "a.txt", inside }, .options = .{ .sources = &.{"a.txt"}, .destination = inside, .filters = null, .programs = null } },
+        .{ .args = &.{ "-k", long, "a.txt", "dir" }, .options = .{ .sources = &.{ long, "a.txt" }, .destination = "dir", .skip_errors = true, .filters = null, .programs = null } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try fixture();
+        defer theirs.deinit();
+        var ours = try fixture();
+        defer ours.deinit();
+        try compare(&theirs, &ours, n, case);
+    }
+    // Nothing refuses the name before the rename does.
+    var repo = try fixture();
+    defer repo.deinit();
+    const before = try remove_test.state(&repo);
+    defer gpa.free(before);
+    repo.report_failures = false;
+    try expect.failure(error.GitFailed, repo.exec(io, &.{ "mv", "a.txt", long }));
+    {
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        try expect.failure(error.NameTooLong, move_mod.move(gpa, io, &native, .{ .sources = &.{"a.txt"}, .destination = long, .filters = null, .programs = null }));
+    }
+    const after = try remove_test.state(&repo);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
 test "mv refuses a destination beyond a symbolic link, as git 2.56's does" {
     if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const cases = [_]Case{
