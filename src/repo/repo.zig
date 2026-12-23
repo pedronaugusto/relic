@@ -28,6 +28,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const odb_policy = @import("../odb/policy.zig");
+const odb_unsynced = @import("../odb/unsynced.zig");
 const pack_mod = @import("../odb/pack.zig");
 const index_mod = @import("../index/index.zig");
 const untracked_mod = @import("../index/untracked.zig");
@@ -2684,7 +2685,7 @@ pub const Repository = struct {
 
     fn syncForRefs(peeler: *refs_mod.Peeler, io: Io) refs_mod.TransactionError!void {
         const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
-        return odb_mod.syncNames(&d.odb, io);
+        return odb_unsynced.sync(&d.odb, io);
     }
 
     fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {

@@ -145,6 +145,7 @@ fn appendAlternatePath(gpa: Allocator, out: *std.ArrayList(u8), path: []const u8
 }
 
 const storage = @import("state.zig");
+const unsynced = @import("unsynced.zig");
 const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
 const Source = storage.Source;
 const DeflateState = storage.DeflateState;
@@ -162,35 +163,6 @@ const testgit = @import("../testing/git.zig");
 const io_mod = @import("../testing/io.zig");
 const byte_order = @import("../text.zig").order;
 const sorting = @import("../sorting.zig");
-
-/// Errors from `syncNames`.
-pub const SyncNamesError = Io.Dir.OpenError || fs.SyncError;
-
-/// `Odb.syncBatch`, with only the errors it can meet: a ref transaction
-/// makes the objects durable, and its own errors hold these.
-pub fn syncNames(odb: *Odb, io: Io) SyncNamesError!void {
-    const data = odb.backendData();
-    // What a batch wrote is noted below, so nothing noted is nothing to do,
-    // whatever the policy is now.
-    const source = odb.writableSource();
-    var fanouts = data.unsynced_fanouts.iterator(.{});
-    while (fanouts.next()) |byte| {
-        const name = std.fmt.hex(aegis.int.narrow(u8, byte) orelse aegis.assert.never("the set holds the 256 fan-outs, each named by a byte"));
-        // One gone took no object with it: git's `prune-packed`, and
-        // this database's, remove a directory once a pack holds all it
-        // had.
-        var sub = try opening.openDirectory(io, source.directory(), &name);
-        if (sub) |*opened| {
-            defer opened.deinit(io);
-            try fs.syncDir(io, opened.borrow().*);
-        }
-        data.unsynced_fanouts.unset(byte);
-    }
-    if (data.unsynced_objects_dir) {
-        try fs.syncDir(io, source.directory());
-        data.unsynced_objects_dir = false;
-    }
-}
 
 /// The object database.
 pub const Odb = struct {
@@ -3116,7 +3088,7 @@ pub const Odb = struct {
     /// With nothing written under either it does nothing, so a caller may
     /// always call it.
     pub fn syncBatch(odb: *Odb, io: Io) ErrorNamespace.Error!void {
-        return syncNames(odb, io);
+        return unsynced.sync(odb, io);
     }
 
     /// Note that a loose object was renamed into its fan-out directory, for
