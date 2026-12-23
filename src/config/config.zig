@@ -309,6 +309,11 @@ pub const Sources = struct {
     /// `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_KEY_<n>` may. Borrowed for
     /// the call.
     pairs: []const Pair = &.{},
+    /// The person's home directory, for a path or an `includeIf` condition
+    /// beginning `~/`. This package reads no environment, so without it
+    /// such a path is refused and such a condition does not hold.
+    /// `Locations.sources` fills it.
+    home: ?[]const u8 = null,
 
     /// A name in full and its value; `null` is a bare name, which reads as
     /// true.
@@ -352,8 +357,15 @@ pub const Context = struct {
     work_tree: ?[]const u8 = null,
     /// The branch `HEAD` points at, without `refs/heads/`, for `onbranch:`.
     branch: ?[]const u8 = null,
-    /// The user's home directory, for a condition or an include path
-    /// beginning `~/`.
+};
+
+/// How `Config.openFile` reads its file.
+pub const FileOptions = struct {
+    /// Whose file it is, which every value of it says.
+    level: Level,
+    /// What its `includeIf` conditions are decided by.
+    context: Context = .{},
+    /// The person's home directory, as `Sources.home` is.
     home: ?[]const u8 = null,
 };
 
@@ -376,9 +388,10 @@ pub const Config = struct {
     files: std.ArrayList(SourceFile) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     context: Context = .{},
-    /// The bytes `context` points into, when `open` or `openFile` copied it.
+    /// The bytes `context` and `sources.home` point into, when `open` or
+    /// `openFile` copied them.
     context_storage: []u8 = &.{},
-    /// `context.home` with every symbolic link resolved, which is what git
+    /// `sources.home` with every symbolic link resolved, which is what git
     /// matches a condition's `~/` with; `null` when it cannot be, or when
     /// nothing was opened, and the home as given stands. Owned.
     real_home: ?[]u8 = null,
@@ -439,7 +452,7 @@ pub const Config = struct {
     pub fn open(gpa: Allocator, io: Io, sources: Sources, context: Context) Self.ParseError!Config {
         var config: Config = .{ .gpa = gpa };
         errdefer config.deinit();
-        try config.keepContext(context);
+        try config.keepContext(context, sources.home);
         try config.resolveHome(io);
         try config.keepSources(sources);
         try config.readPlan(io, .{ .sources = sources });
@@ -478,12 +491,12 @@ pub const Config = struct {
 
     /// Read one file as the whole configuration. What a tool inspecting a
     /// single file wants.
-    pub fn openFile(gpa: Allocator, io: Io, path: Sources.Path, level: Level, context: Context) Self.ParseError!Config {
+    pub fn openFile(gpa: Allocator, io: Io, path: Sources.Path, options: FileOptions) Self.ParseError!Config {
         var config: Config = .{ .gpa = gpa };
         errdefer config.deinit();
-        try config.keepContext(context);
+        try config.keepContext(options.context, options.home);
         try config.resolveHome(io);
-        try config.readPlan(io, .{ .file = .{ .path = path, .level = level } });
+        try config.readPlan(io, .{ .file = .{ .path = path, .level = options.level } });
         return config;
     }
 
@@ -569,8 +582,9 @@ pub const Config = struct {
         config.* = undefined;
     }
 
-    fn keepContext(config: *Config, context: Context) Allocator.Error!void {
-        const parts = [_]?[]const u8{ context.git_dir, context.work_tree, context.branch, context.home, context.git_dir_given };
+    /// Copy `context` and `home` into `context_storage`.
+    fn keepContext(config: *Config, context: Context, home: ?[]const u8) Allocator.Error!void {
+        const parts = [_]?[]const u8{ context.git_dir, context.work_tree, context.branch, home, context.git_dir_given };
         var total: usize = 0;
         for (parts) |part| total += if (part) |p| p.len else 0;
         const storage = try config.gpa.alloc(u8, total);
@@ -586,12 +600,13 @@ pub const Config = struct {
             at += p.len;
         }
         config.context_storage = storage;
-        config.context = .{ .git_dir = kept[0], .work_tree = kept[1], .branch = kept[2], .home = kept[3], .git_dir_given = kept[4] };
+        config.context = .{ .git_dir = kept[0], .work_tree = kept[1], .branch = kept[2], .git_dir_given = kept[4] };
+        config.sources.home = kept[3];
     }
 
     /// Find `real_home`. A home that is not there is left as given.
     fn resolveHome(config: *Config, io: Io) (Allocator.Error || Io.Cancelable)!void {
-        const home = config.context.home orelse return;
+        const home = config.sources.home orelse return;
         var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const real = fs.realPathFile(io, Io.Dir.cwd(), home, &buffer) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
@@ -600,6 +615,7 @@ pub const Config = struct {
         config.real_home = try config.gpa.dupe(u8, real);
     }
 
+    /// Copy the files and values of `sources`; its home is `keepContext`'s.
     fn keepSources(config: *Config, sources: Sources) Allocator.Error!void {
         const gpa = config.gpa;
         const fields = [_][]const u8{ "system", "xdg", "global", "local", "worktree" };
@@ -656,7 +672,7 @@ pub const Config = struct {
         const gpa = config.gpa;
         var out: Config = .{ .gpa = gpa };
         errdefer out.deinit();
-        try out.keepContext(config.context);
+        try out.keepContext(config.context, config.sources.home);
         if (config.real_home) |home| out.real_home = try gpa.dupe(u8, home);
         var sources = config.sources;
         sources.command = command;
@@ -919,7 +935,7 @@ pub const Config = struct {
         // beside the including file unless absolute, and read when it is
         // there. A missing file is skipped; one that cannot be expanded,
         // read or parsed is an error, as git's is.
-        const path = try interpolatePath(config.gpa, value, config.context.home);
+        const path = try interpolatePath(config.gpa, value, config.sources.home);
         defer config.gpa.free(path);
         if (!std.Io.Dir.path.isAbsolute(path) and level == .command) return error.RelativeIncludeOutsideFile;
         const resolved = try resolveIncludePath(config.gpa, path, config.files.items[entry.file_index.raw()].path);
@@ -1079,9 +1095,10 @@ pub const Config = struct {
     }
 
     fn gatherRemoteUrls(config: *const Config, io: Io, plan: Plan) ParseError![][]u8 {
-        var gathering: Config = .{ .gpa = config.gpa, .context = config.context, .real_home = config.real_home, .gathering_urls = true };
+        var gathering: Config = .{ .gpa = config.gpa, .context = config.context, .sources = .{ .home = config.sources.home }, .real_home = config.real_home, .gathering_urls = true };
         defer {
             gathering.context = .{};
+            gathering.sources.home = null;
             gathering.real_home = null;
             gathering.deinit();
         }
@@ -1111,7 +1128,7 @@ pub const Config = struct {
         // `interpolate_path` with the home's real path, kept as it is where
         // that gives up.
         const expanded: ?[]u8 = if (pattern_raw.len != 0 and pattern_raw[0] == '~')
-            interpolatePath(config.gpa, pattern_raw, config.real_home orelse config.context.home) catch |err| switch (err) {
+            interpolatePath(config.gpa, pattern_raw, config.real_home orelse config.sources.home) catch |err| switch (err) {
                 error.UnexpandablePath => null,
                 error.OutOfMemory => return error.OutOfMemory,
             }
@@ -1278,7 +1295,7 @@ pub const Config = struct {
 
     /// The value of `full_name` as a path, as git's config callback reads
     /// a path setting: every value in order through `pathSetting` against
-    /// `Context.home` and `base`, a bad one refused wherever it stands, the
+    /// `Sources.home` and `base`, a bad one refused wherever it stands, the
     /// last deciding (`null` when it is an `:(optional)` file that is not
     /// there). `base` is where a relative path is found from: git's working
     /// directory, the working tree's top, else the git directory. The
@@ -1288,7 +1305,7 @@ pub const Config = struct {
         errdefer if (found) |path| gpa.free(path);
         var it = config.iterate(&.{full_name});
         while (it.next()) |entry| {
-            const path = try pathSetting(gpa, io, base, config.context.home, entry.value);
+            const path = try pathSetting(gpa, io, base, config.sources.home, entry.value);
             if (found) |old| gpa.free(old);
             found = path;
         }
@@ -2675,7 +2692,7 @@ test "path settings read as git config --type=path reads them" {
         defer theirs.deinit(gpa);
         var config = try Config.parseText(gpa, text, .local);
         defer config.deinit();
-        config.context.home = home;
+        config.sources.home = home;
         const ours = config.getPath(gpa, io, git.dir, "p.v");
         defer if (ours) |path| {
             if (path) |p| gpa.free(p);
@@ -2747,7 +2764,7 @@ test "typed getters unquote values before parsing them" {
         "\tsize = \"5k\"\n" ++
         "\tpath = \"~/a b\"\n", .local);
     defer config.deinit();
-    config.context.home = "/home/ada";
+    config.sources.home = "/home/ada";
 
     try std.testing.expect(try config.getBool("typed.flag", false));
     try expect.equal(@as(i64, 5 * 1024), try config.getInt(i64, "typed.size", 0));
@@ -2782,7 +2799,7 @@ test "path settings read as git_config_pathname: :(optional), bare names, a stat
     for (cases) |case| {
         var config = try Config.parseText(gpa, case[0], .local);
         defer config.deinit();
-        config.context.home = "/home/ada";
+        config.sources.home = "/home/ada";
         const got = config.getPath(gpa, io, tmp.dir, "p.v");
         defer if (got) |path| {
             if (path) |p| gpa.free(p);
@@ -2822,7 +2839,7 @@ test "relative includes start beside the including file" {
     try tmp.dir.writeFile(io, .{ .sub_path = "cfg/main", .data = "[include]\n\tpath = child\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "cfg/child", .data = "[fixture]\n\tvalue = nested\n" });
 
-    var config = try Config.openFile(gpa, io, .{ .dir = .of(tmp.dir), .sub_path = "cfg/main" }, .local, .{});
+    var config = try Config.openFile(gpa, io, .{ .dir = .of(tmp.dir), .sub_path = "cfg/main" }, .{ .level = .local });
     defer config.deinit();
     try std.testing.expectEqualStrings("nested", config.get("fixture.value").?);
     try std.testing.expectEqualStrings("cfg/child", config.origin("fixture.value").?.path);
@@ -2846,7 +2863,7 @@ test "an include is read as git's handle_path_include reads it: a missing file s
         try tmp.dir.writeFile(io, .{ .sub_path = "cfg/main", .data = case.main });
         const home = try tmp.dir.realPathFileAlloc(io, "cfg", gpa);
         defer gpa.free(home);
-        var config = Config.openFile(gpa, io, .{ .dir = .of(tmp.dir), .sub_path = "cfg/main" }, .local, .{ .home = home }) catch |err| {
+        var config = Config.openFile(gpa, io, .{ .dir = .of(tmp.dir), .sub_path = "cfg/main" }, .{ .level = .local, .home = home }) catch |err| {
             try expect.equal(case.err.?, err);
             continue;
         };
@@ -2875,7 +2892,7 @@ test "an included file is read where its include stands, and a value written aft
         try git.writeFile(io, "main", text);
         const theirs = try git.run(io, &.{ "config", "--includes", "-f", "main", "--get-all", "probe.v" });
         defer gpa.free(theirs);
-        var config = try Config.openFile(gpa, io, .{ .dir = .of(git.dir), .sub_path = "main" }, .local, .{});
+        var config = try Config.openFile(gpa, io, .{ .dir = .of(git.dir), .sub_path = "main" }, .{ .level = .local });
         defer config.deinit();
         try expectAll(&config, "probe.v", theirs);
         // The last value git reads is the one that decides.
@@ -3776,7 +3793,7 @@ test "long includeIf patterns expand without a fixed buffer" {
     defer gpa.free(directory);
     var config = Config.initEmpty(gpa);
     defer config.deinit();
-    try config.keepContext(.{ .git_dir = directory, .home = "/home", .branch = directory });
+    try config.keepContext(.{ .git_dir = directory, .branch = directory }, "/home");
     const home_pattern = try gpa.print("gitdir:~/{s}/", .{name});
     defer gpa.free(home_pattern);
     try std.testing.expect(try config.conditionHolds(home_pattern));

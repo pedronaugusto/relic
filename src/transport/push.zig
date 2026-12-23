@@ -674,14 +674,14 @@ fn pushSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, n
         const head = try headName(gpa, io, repo);
         defer gpa.free(head);
         for (needs) |u| {
-            var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = u.path, .name = u.name }, .{})) orelse continue;
+            var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = u.path, .name = u.name }, null)) orelse continue;
             defer sub.deinit(io);
             try pushCheck(gpa, io, &sub, .{ .head = head, .remote = p.remote, .specs = p.specs });
         }
     }
     var failed = false;
     for (needs) |u| {
-        var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = u.path, .name = u.name }, .{})) orelse continue;
+        var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = u.path, .name = u.name }, null)) orelse continue;
         defer sub.deinit(io);
         var tracking = try sub.refStore().list(gpa, io, "refs/remotes/");
         const has_remote = tracking.entries.len != 0;

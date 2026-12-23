@@ -247,7 +247,7 @@ pub const Mailmap = struct {
 
         // Read as git's configset reads it: the last value alone.
         const file = if (config.find("mailmap.file")) |entry|
-            try config_mod.pathSetting(gpa, io, repo.topDirectory(), config.context.home, entry.value)
+            try config_mod.pathSetting(gpa, io, repo.topDirectory(), config.sources.home, entry.value)
         else
             null;
         if (file) |path| {

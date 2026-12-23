@@ -64,7 +64,6 @@ test "a clone checks out through the filters the person's ~/.gitconfig names, as
             .who = test_who,
             .means = .{ .programs = fx.programs(), .network = &testlfs.network },
             .user_config = locations.sources(),
-            .home = locations.home,
         });
         defer repo.deinit(io);
         const ours = try d.readFileAlloc(io, "a.bin", gpa, .limited(1 << 20));

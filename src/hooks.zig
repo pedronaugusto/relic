@@ -344,7 +344,7 @@ pub const Runner = struct {
 
         // Read as git's configset reads it: the last value alone.
         const hooks_path = if (place.config.find("core.hookspath")) |entry|
-            try config_mod.pathSetting(arena, io, top, place.config.context.home, entry.value)
+            try config_mod.pathSetting(arena, io, top, place.config.sources.home, entry.value)
         else
             null;
         const dir: []const u8 = if (hooks_path) |configured|

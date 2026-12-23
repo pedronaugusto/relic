@@ -660,7 +660,7 @@ pub const Lfs = struct {
 
         // git-lfs's own setting, expanded as git-lfs expands it: no
         // `:(optional)`.
-        const root = if (config.get("lfs.storage")) |raw| try config_mod.interpolatePath(a, raw, config.context.home) else "lfs";
+        const root = if (config.get("lfs.storage")) |raw| try config_mod.interpolatePath(a, raw, config.sources.home) else "lfs";
         // filepathfilter reads it through git-lfs's gitEnv.Bool.
         const case_fold = settings_mod.configBool(settings_mod.configValue(config, "core.ignorecase") orelse "", false);
 

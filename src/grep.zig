@@ -1187,7 +1187,7 @@ const Collector = struct {
         const r = c.repo(at);
         const module = modules.byPath(link.path) orelse return;
         if (!try submodule_mod.isActive(c.a, r, module.name, link.path)) return;
-        const opened = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, .{})) orelse return;
+        const opened = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, null)) orelse return;
         const sub = try c.a.create(Repository);
         sub.* = opened;
         try c.repos.list.append(c.a, sub);

@@ -410,7 +410,7 @@ fn stillWanted(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, modu
             try kept.append(arena, c);
             continue;
         }
-        var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = path, .name = c.name }, .{})) orelse {
+        var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = path, .name = c.name }, null)) orelse {
             try kept.append(arena, c);
             continue;
         };
@@ -421,7 +421,7 @@ fn stillWanted(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, modu
 }
 
 fn hasRepository(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, name: []const u8) Self.Error!bool {
-    var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = path, .name = name }, .{})) orelse return false;
+    var sub = (try submodule.openRepository(gpa, io, repo, .{ .path = path, .name = name }, null)) orelse return false;
     sub.deinit(io);
     return true;
 }
@@ -493,7 +493,7 @@ pub fn unpushedSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repos
 /// without every commit, is taken not to need it, as git takes it.
 fn needsPushing(gpa: Allocator, io: Io, repo: *Repository, module: submodule.PathName, commits: []const Oid) Self.Error!bool {
     if (try populatedPath(gpa, io, repo, module.path) == null) return false;
-    var sub = (try submodule.openRepository(gpa, io, repo, module, .{})) orelse return false;
+    var sub = (try submodule.openRepository(gpa, io, repo, module, null)) orelse return false;
     defer sub.deinit(io);
     if (!try hasCommits(gpa, io, &sub, commits)) return false;
     var remotes = try sub.refStore().list(gpa, io, "refs/remotes/");

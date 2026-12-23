@@ -183,13 +183,8 @@ const Person = struct {
     /// their git would read: what `user_config.locate` finds.
     fn open(p: *Person, io: Io, dir: Io.Dir, locations: *user_config.Locations) !repo_mod.Repository {
         locations.* = try user_config.locate(p.gpa, io, &p.env, .{ .environ = &p.env });
-        const sources = locations.sources();
         return repo_mod.Repository.open(p.gpa, io, dir, .{
-            .system_config = sources.system,
-            .xdg_config = sources.xdg,
-            .global_config = sources.global,
-            .home = locations.home,
-            .config_pairs = locations.pairs,
+            .user_config = locations.sources(),
         });
     }
 };

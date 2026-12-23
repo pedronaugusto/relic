@@ -144,7 +144,7 @@ pub fn templateDir(gpa: Allocator, io: Io, base: Io.Dir, config: *const config_m
     errdefer if (found) |path| gpa.free(path);
     var it = config.iterate(&.{"init.templatedir"});
     while (it.next()) |entry| {
-        const path: ?[]u8 = if (entry.value) |value| (config_mod.pathSetting(gpa, io, base, config.context.home, value) catch |err| return switch (err) {
+        const path: ?[]u8 = if (entry.value) |value| (config_mod.pathSetting(gpa, io, base, config.sources.home, value) catch |err| return switch (err) {
             error.MissingPath => aegis.assert.never("a value is passed, so its path is never missing"),
             else => |e| e,
         }) orelse try gpa.dupe(u8, value) else null;
@@ -556,15 +556,10 @@ pub const Repository = struct {
         /// from the levels below, else a reftable under `feature.experimental`,
         /// else files.
         ref_format: ?refs_mod.Format = null,
-        /// The configuration levels git's `init` reads its defaults from, as
-        /// `OpenOptions` names them: the repository being made has none yet.
-        system_config: ?config_mod.Sources.Path = null,
-        xdg_config: ?config_mod.Sources.Path = null,
-        global_config: ?config_mod.Sources.Path = null,
-        config_overrides: []const []const u8 = &.{},
-        config_pairs: []const config_mod.Sources.Pair = &.{},
-        /// The user's home directory, for an include path beginning `~/`.
-        home: ?[]const u8 = null,
+        /// The person's configuration, which git's `init` reads its defaults
+        /// from, as `OpenOptions.user_config` gives it. The repository
+        /// returned holds its own configuration alone; `open` reads both.
+        user_config: config_mod.Sources = .{},
         /// The template directory git copies into a new repository: what
         /// `--template`, `GIT_TEMPLATE_DIR`, `init.templateDir`
         /// (`templateDir` reads it) or git's own installed one names, opened by
@@ -666,12 +661,7 @@ pub const Repository = struct {
             .path = if (given) |path| if (repo.workDirectory() != null) std.mem.cutSuffix(u8, path, "/.git") else path else null,
             .ownership = .trust,
             .odb = repo.objectDatabase().settings(),
-            .system_config = config.sources.system,
-            .xdg_config = config.sources.xdg,
-            .global_config = config.sources.global,
-            .home = config.context.home,
-            .config_overrides = config.sources.command,
-            .config_pairs = config.sources.pairs,
+            .user_config = config.sources,
             .replace_objects = repo.data().replace_objects,
             .replace_ref_base = repo.data().replace_ref_base,
         });
@@ -697,33 +687,25 @@ pub const Repository = struct {
         diagnostics: ?*Diagnostic = null,
         /// Whether to walk upwards looking for a `.git`.
         discover: bool = true,
-        /// The absolute path the directory was reached by, `/`-separated and
-        /// its symbolic links as they are, as git reads `PWD`. An
-        /// `includeIf "gitdir:"` that names a repository through a link
-        /// holds by it; without it only the resolved path is matched.
+        /// The absolute path the directory was reached by, its symbolic
+        /// links as they are, as git reads `PWD`; on Windows with either
+        /// separator. An `includeIf "gitdir:"` that names a repository
+        /// through a link holds by it; without it only the resolved path is
+        /// matched.
         path: ?[]const u8 = null,
         /// What the object database is told.
         odb: odb_mod.Options = .{},
-        /// A system-wide configuration file, if the caller wants one read.
-        /// `refreshConfig` reads it again through the same directory, which
-        /// therefore stays open while the repository does.
-        system_config: ?config_mod.Sources.Path = null,
-        /// A per-user configuration file, if the caller wants one read. Its
-        /// directory stays open while the repository does, as the system
-        /// one's does.
-        global_config: ?config_mod.Sources.Path = null,
-        /// The XDG one, `~/.config/git/config`, read before
-        /// `global_config`, as git reads both.
-        xdg_config: ?config_mod.Sources.Path = null,
-        /// The home directory, for `~/` in a config value or an
-        /// `includeIf` condition. This package reads no environment, so the
-        /// caller supplies it. The configuration keeps its own copy.
-        home: ?[]const u8 = null,
-        /// Values that beat every file, as `name=value`.
-        config_overrides: []const []const u8 = &.{},
-        /// Values that beat every file, after `config_overrides`, with the
-        /// name and value apart: what `user_config.Locations.pairs` holds.
-        config_pairs: []const config_mod.Sources.Pair = &.{},
+        /// The person's configuration: the system, XDG and global files, the
+        /// values that beat every file, and the home directory.
+        /// `config.user.locate` finds them and `Locations.sources` gives them
+        /// whole. This package reads no environment, so the default is none,
+        /// and the repository then has no `user.name`, credential helpers,
+        /// `insteadOf` rewrites or `core.excludesFile` but its own, nor the
+        /// filters of `~/.gitconfig`. `local` and `worktree` are not read
+        /// here: those files are the repository's. The names and values are
+        /// copied. Each file's directory stays open while the repository
+        /// does, because `refreshConfig` reads through it again.
+        user_config: config_mod.Sources = .{},
         /// What is checked of who owns the repository found: git's own
         /// check unless asked otherwise. `safe.directory` is read from the
         /// system, global and command-line settings for a repository that is
@@ -902,13 +884,16 @@ pub const Repository = struct {
     /// The settings a repository cannot write itself: the system, global
     /// and command-line ones, which git's `git_protected_config` reads.
     fn protectedConfig(gpa: Allocator, io: Io, options: OpenOptions) ErrorNamespace.Error!config_mod.Config {
-        return config_mod.Config.open(gpa, io, .{
-            .system = options.system_config,
-            .xdg = options.xdg_config,
-            .global = options.global_config,
-            .command = options.config_overrides,
-            .pairs = options.config_pairs,
-        }, .{ .home = options.home });
+        return config_mod.Config.open(gpa, io, withLocal(options.user_config, null), .{});
+    }
+
+    /// The person's configuration with `local` as the repository's own file,
+    /// and no worktree file: neither is the person's to name.
+    fn withLocal(user: config_mod.Sources, local: ?config_mod.Sources.Path) config_mod.Sources {
+        var sources = user;
+        sources.local = local;
+        sources.worktree = null;
+        return sources;
     }
 
     /// git's `ensure_valid_ownership` for a repository found by discovery:
@@ -918,9 +903,9 @@ pub const Repository = struct {
     fn checkOwnership(gpa: Allocator, io: Io, options: OpenOptions, gitfile_in: ?Io.Dir, work: ?Io.Dir, git_dir: Io.Dir) ErrorNamespace.Error!void {
         if (options.explicit or options.ownership == .trust) return;
         if (options.ownership == .check) {
-            const owned = (if (gitfile_in) |d| try fs.ownedByCurrentUser(io, d, ".git", options.home) else true) and
-                (if (work) |w| try fs.ownedByCurrentUser(io, w, ".", options.home) else true) and
-                try fs.ownedByCurrentUser(io, git_dir, ".", options.home);
+            const owned = (if (gitfile_in) |d| try fs.ownedByCurrentUser(io, d, ".git", options.user_config.home) else true) and
+                (if (work) |w| try fs.ownedByCurrentUser(io, w, ".", options.user_config.home) else true) and
+                try fs.ownedByCurrentUser(io, git_dir, ".", options.user_config.home);
             if (owned) return;
         }
         const path = fs.realPathAlloc(gpa, io, work orelse git_dir, ".") catch |err| switch (err) {
@@ -931,7 +916,7 @@ pub const Repository = struct {
         defer gpa.free(path);
         var protected = try protectedConfig(gpa, io, options);
         defer protected.deinit();
-        if (!try safe.directoryIsSafe(gpa, io, &protected, path, options.home)) {
+        if (!try safe.directoryIsSafe(gpa, io, &protected, path, options.user_config.home)) {
             try refuseSetting(options.diagnostics, "safe.directory");
             return error.DubiousOwnership;
         }
@@ -1009,7 +994,8 @@ pub const Repository = struct {
         const git_dir_path = try fs.realPath(io, repo.gitDirectory(), &path_buffer);
         var work_buffer: [4096]u8 = undefined;
         const work_tree_path = if (repo.workDirectory()) |work| try fs.realPath(io, work, &work_buffer) else null;
-        const start_path: ?[]const u8 = if (options.path) |path| std.mem.trimEnd(u8, path, "/") else null;
+        const windows = builtin.target.os.tag == .windows;
+        const start_path: ?[]const u8 = if (options.path) |path| std.mem.trimEnd(u8, path, if (windows) "/\\" else "/") else null;
         const given: ?[]u8 = switch (discovered.git_dir_is) {
             .start => if (start_path) |path| try gpa.dupe(u8, path) else null,
             .in_start => try gpa.print("{s}/.git", .{start_path orelse work_tree_path.?}),
@@ -1017,6 +1003,8 @@ pub const Repository = struct {
             .elsewhere => null,
         };
         defer if (given) |path| gpa.free(path);
+        // git's `PWD` is `/`-separated on Windows too, as its patterns are.
+        if (windows) if (given) |path| std.mem.replaceScalar(u8, path, '\\', '/');
         // The format is the repository's own file's to say, read alone, as
         // git's `read_repository_format` reads it: no include, no other
         // file and no `-c` decides which hash a repository's objects are
@@ -1024,14 +1012,8 @@ pub const Repository = struct {
         const format = try repository_format.read(gpa, io, repo.commonDirectory(), options.diagnostics);
         const branch = try currentBranch(gpa, io, repo.gitDirectory(), repo.commonDirectory(), format);
         defer if (branch) |b| gpa.free(b);
-        const config = try repo.readConfig(io, .{
-            .system = options.system_config,
-            .xdg = options.xdg_config,
-            .global = options.global_config,
-            .local = .{ .dir = .of(repo.commonDirectory()), .sub_path = "config" },
-            .command = options.config_overrides,
-            .pairs = options.config_pairs,
-        }, .{ .git_dir = git_dir_path, .git_dir_given = given, .work_tree = work_tree_path, .branch = branch, .home = options.home }, format, null);
+        const sources = withLocal(options.user_config, .{ .dir = .of(repo.commonDirectory()), .sub_path = "config" });
+        const config = try repo.readConfig(io, sources, .{ .git_dir = git_dir_path, .git_dir_given = given, .work_tree = work_tree_path, .branch = branch }, format, null);
         repo.data().config_state = try config_owner.create(config);
         errdefer config_owner.destroy(repo.data().config_state);
         repo.data().shared = try sharedOf(repo.configuration());
@@ -1399,13 +1381,7 @@ pub const Repository = struct {
     fn layOut(gpa: Allocator, io: Io, dir: Io.Dir, options: CreateOptions) ErrorNamespace.Error!fs.OwnedDir {
         // git's `repository_format_configure` reads the levels above the
         // repository; `repo_default_branch_name` reads the template's too.
-        var user = try config_mod.Config.open(gpa, io, .{
-            .system = options.system_config,
-            .xdg = options.xdg_config,
-            .global = options.global_config,
-            .command = options.config_overrides,
-            .pairs = options.config_pairs,
-        }, .{ .home = options.home });
+        var user = try config_mod.Config.open(gpa, io, withLocal(options.user_config, null), .{});
         defer user.deinit();
 
         const git_path = if (options.bare) "." else ".git";
@@ -1509,14 +1485,7 @@ pub const Repository = struct {
     /// name" -- and `init.defaultSubmodulePathConfig`. The branch is the
     /// caller's.
     fn initChoices(gpa: Allocator, io: Io, git_dir: Io.Dir, options: CreateOptions) ErrorNamespace.Error!struct { branch: []u8, submodule_path_config: bool } {
-        var config = try config_mod.Config.open(gpa, io, .{
-            .system = options.system_config,
-            .xdg = options.xdg_config,
-            .global = options.global_config,
-            .local = .{ .dir = .of(git_dir), .sub_path = "config" },
-            .command = options.config_overrides,
-            .pairs = options.config_pairs,
-        }, .{ .home = options.home });
+        var config = try config_mod.Config.open(gpa, io, withLocal(options.user_config, .{ .dir = .of(git_dir), .sub_path = "config" }), .{});
         defer config.deinit();
         const submodule_path_config = try config.getBool("init.defaultsubmodulepathconfig", false);
         const name = if (options.default_branch) |given| try gpa.dupe(u8, given) else blk: {

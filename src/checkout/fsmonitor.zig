@@ -127,7 +127,7 @@ pub fn configured(arena: Allocator, io: Io, config: *const config_mod.Config, di
     // A value that is no boolean names a hook program, as git reads core.fsmonitor.
     const boolean: ?bool = config_mod.parseBool(value) catch null;
     if (boolean) |on| return if (on) daemonConfigured(arena, io, config, dirs) else null;
-    const command = (try config_mod.pathSetting(arena, io, dirs.work_tree.get(), config.context.home, value)) orelse return null;
+    const command = (try config_mod.pathSetting(arena, io, dirs.work_tree.get(), config.sources.home, value)) orelse return null;
     if (!try compatible(io, config, dirs)) return null;
     const version: ?u2 = if (config.get("core.fsmonitorhookversion")) |text| switch (config_mod.parseInteger(c_int, text) catch return error.InvalidFsmonitorHookVersion) {
         1 => 1,
@@ -219,7 +219,7 @@ fn movedSocket(arena: Allocator, io: Io, config: *const config_mod.Config, dirs:
     // A bare `fsmonitor.socketDir` is git's "missing value".
     const dir: []const u8 = if (config.find("fsmonitor.socketdir")) |e| e.value orelse return error.MissingPath else "";
     const written = try arena.print("{s}/.git-fsmonitor-{s}", .{ if (dir.len != 0) dir else "~", digest.hex(&hex) });
-    const path = try config_mod.interpolatePath(arena, written, config.context.home);
+    const path = try config_mod.interpolatePath(arena, written, config.sources.home);
     if (std.Io.Dir.path.isAbsolute(path)) return path;
     return try std.Io.Dir.path.join(arena, &.{ top, path });
 }
@@ -633,7 +633,7 @@ test "a git directory on another machine's volume has its socket in fsmonitor.so
     for (cases) |case| {
         var config = try config_mod.Config.parseText(gpa, case.text, .local);
         defer config.deinit();
-        config.context.home = "/home/me";
+        config.sources.home = "/home/me";
         try std.testing.expectEqualStrings(case.want, (try movedSocket(arena, io, &config, dirs)).?);
     }
     var bare = try config_mod.Config.parseText(gpa, "[fsmonitor]\n\tsocketDir\n", .local);

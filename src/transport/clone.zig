@@ -259,17 +259,15 @@ pub const Options = struct {
     /// reads before the repository exists. When it is `null`, the clone
     /// reads `user_config` for them.
     config: ?*const config_mod.Config = null,
-    /// The caller's configuration beyond the new repository's: the
-    /// system, XDG and global files and the environment's values, as
-    /// `user_config.Locations.sources` gives them; `local` and `worktree`
-    /// are not read. git reads them all during a clone, so the fetch's
+    /// The person's configuration beyond the new repository's: the
+    /// system, XDG and global files, the environment's values and the home
+    /// directory, as `config.user.Locations.sources` gives them; `local` and
+    /// `worktree` are not read. git reads them all during a clone, so the fetch's
     /// settings — a credential helper, `core.sshCommand` — come from them when
     /// `config` is `null`, the checkout's filters do — `filter.lfs.*` from
-    /// `~/.gitconfig` — and the repository returned is opened with them.
+    /// `~/.gitconfig` — and the repository returned is opened with them. The
+    /// default is none, as `Repository.OpenOptions.user_config` says.
     user_config: config_mod.Sources = .{},
-    /// The home directory, for `~/` in `user_config` and its
-    /// `includeIf` conditions.
-    home: ?[]const u8 = null,
     /// The proxy for an HTTP remote, over the one the configuration and
     /// the environment choose.
     proxy: httpsettings_mod.Proxy = .auto,
@@ -305,7 +303,7 @@ pub const Options = struct {
 
 fn hasUserConfig(options: Options) bool {
     const user = options.user_config;
-    return user.system != null or user.xdg != null or user.global != null or user.command.len != 0 or user.pairs.len != 0;
+    return user.system != null or user.xdg != null or user.global != null or user.command.len != 0 or user.pairs.len != 0 or user.home != null;
 }
 
 fn rewriteUrl(arena: Allocator, settings: ?*const config_mod.Config, url: []const u8) Error!?[]const u8 {
@@ -396,17 +394,6 @@ fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const
         .hooks = options.hooks,
         .hook_failure = options.hook_failure,
         .warnings = options.warnings,
-        // Each submodule is read with the caller's levels too, as git's
-        // `submodule update` reads every level in it: its filters, its
-        // `core.hooksPath`.
-        .open = .{
-            .system_config = options.user_config.system,
-            .xdg_config = options.user_config.xdg,
-            .global_config = options.user_config.global,
-            .home = options.home,
-            .config_overrides = options.user_config.command,
-            .config_pairs = options.user_config.pairs,
-        },
     }) catch |err| switch (err) {
         error.TransportFailed => {
             var kept = t.take(io);
@@ -443,14 +430,10 @@ fn userConfiguration(gpa: Allocator, io: Io, options: Options) Error!?config_mod
         null;
     const has_config = local != null or user.system != null or user.xdg != null or user.global != null or user.command.len != 0 or user.pairs.len != 0;
     if (!has_config) return null;
-    return try config_mod.Config.open(gpa, io, .{
-        .system = user.system,
-        .xdg = user.xdg,
-        .global = user.global,
-        .local = local,
-        .command = user.command,
-        .pairs = user.pairs,
-    }, .{ .home = options.home });
+    var sources = user;
+    sources.local = local;
+    sources.worktree = null;
+    return try config_mod.Config.open(gpa, io, sources, .{});
 }
 
 /// Whether `dir` holds nothing. It is opened again to be read, so any handle
@@ -605,7 +588,7 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     if (options.dissociate) try reference.dissociate(gpa, io, &repo);
     // The caller's configuration joins the repository's, as git reads
     // every level: the checkout's filters come from there.
-    if (hasUserConfig(options) or options.home != null) {
+    if (hasUserConfig(options)) {
         const reopened = try reopenWithUserConfig(gpa, io, dir, options);
         repo.deinit(io);
         repo = reopened;
@@ -1185,12 +1168,7 @@ fn reopenWithUserConfig(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) E
     const reopened = try Repository.open(gpa, io, dir, .{
         .discover = false,
         .odb = options.odb,
-        .system_config = options.user_config.system,
-        .xdg_config = options.user_config.xdg,
-        .global_config = options.user_config.global,
-        .home = options.home,
-        .config_overrides = options.user_config.command,
-        .config_pairs = options.user_config.pairs,
+        .user_config = options.user_config,
     });
     return reopened;
 }
@@ -1275,7 +1253,6 @@ fn containsOid(list: []const Oid, oid: Oid) bool {
 fn initRepository(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, object_format: ?hash.Kind, initial: ?[]const u8) Error!Repository {
     // What is not given is the caller's levels' to say, as git's
     // `init_db` reads them for a clone.
-    const user = options.user_config;
     var repo = try Repository.create(gpa, io, dir, .{
         .object_format = object_format,
         .ref_format = options.ref_format,
@@ -1283,12 +1260,7 @@ fn initRepository(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, object_
         .template = options.template,
         .bare = options.bare or options.separate_git_dir,
         .odb = options.odb,
-        .system_config = user.system,
-        .xdg_config = user.xdg,
-        .global_config = user.global,
-        .config_overrides = user.command,
-        .config_pairs = user.pairs,
-        .home = options.home,
+        .user_config = options.user_config,
     });
     errdefer repo.deinit(io);
     // A git directory with its working tree elsewhere is not bare, and

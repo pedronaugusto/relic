@@ -1163,6 +1163,53 @@ test "update and a status run a submodule's own filters, required and not, as gi
     }
 }
 
+test "a submodule is read with the person's excludes and filters" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    // The blob is what the filter stores.
+    try f.lib.writeFile(io, ".gitattributes", "*.up filter=up\n");
+    try f.lib.writeFile(io, "a.up", "HELLO\n");
+    try f.lib.exec(io, &.{ "add", "-A" });
+    try f.lib.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+    try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
+    try f.super.exec(io, &.{ "commit", "-q", "-am", "lib filtered" });
+
+    // Both are in the person's own file alone. The harness's settings have
+    // a `core.excludesFile`, which would win over it.
+    f.super.defaults = &.{};
+    const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(clean);
+    try f.super.exec(io, &.{ "config", "--global", "filter.up.clean", clean });
+    try f.super.exec(io, &.{ "config", "--global", "core.excludesFile", "~/ignored" });
+    const home = f.super.home.?.dir;
+    try home.writeFile(io, .{ .sub_path = "ignored", .data = "*.skip\n" });
+    try f.super.writeFile(io, "vendor/lib/a.up", "hello\n");
+    try f.super.writeFile(io, "vendor/lib/x.skip", "x\n");
+    try f.super.writeFile(io, "vendor/lib/deep/inner/y.skip", "y\n");
+
+    const home_path = try absolute(gpa, io, home);
+    defer gpa.free(home_path);
+    var repo = try Repository.open(gpa, io, f.super.dir, .{
+        .discover = false,
+        .user_config = .{ .global = .{ .dir = .of(home), .sub_path = ".gitconfig" }, .home = home_path },
+    });
+    defer repo.deinit(io);
+    const programs: program.Programs = .{ .environ = f.super.environMap() };
+    // Opened with nothing of the person's, the submodule has both changes.
+    // Read before git's status, which may write the index.
+    const without = try relicPorcelainV2(gpa, io, &repo, .{ .programs = programs, .open = .{} });
+    defer gpa.free(without);
+    try testing.expectEqualStrings(".M S.MU vendor/lib\n", without);
+    const ours = try relicPorcelainV2(gpa, io, &repo, .{ .programs = programs });
+    defer gpa.free(ours);
+    const theirs = try gitPorcelainV2(gpa, io, &f.super);
+    defer gpa.free(theirs);
+    try testing.expectEqualStrings("", theirs);
+    try testing.expectEqualStrings(theirs, ours);
+}
+
 test "a !command update runs only with the permission to run programs" {
     const gpa = testing.allocator;
     const io = testing.io;

@@ -224,7 +224,7 @@ fn removeFiles(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, index: *
 /// one inside it, whose `.git` is a directory has it moved into the
 /// superproject first. One behind a symbolic link is
 /// `error.SymlinkInPath`, as git refuses it.
-fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picked: []const Picked, open: Repository.OpenOptions) Self.Error!void {
+fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picked: []const Picked, open: ?Repository.OpenOptions) Self.Error!void {
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(gpa);
     for (picked) |p| {

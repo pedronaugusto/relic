@@ -217,7 +217,7 @@ pub fn ignoredRevisions(arena: Allocator, io: Io, db: *odb_mod.Odb, sources: Ign
     var names: std.ArrayList([]const u8) = .empty;
     var it = config.iterate(&.{"blame.ignorerevsfile"});
     while (it.next()) |entry| {
-        const path = (try config_mod.pathSetting(arena, io, base, config.context.home, entry.value)) orelse continue;
+        const path = (try config_mod.pathSetting(arena, io, base, config.sources.home, entry.value)) orelse continue;
         const at = std.sort.lowerBound([]const u8, names.items, path, orderText);
         if (at < names.items.len and std.mem.eql(u8, names.items[at], path)) continue;
         try names.insert(arena, at, path);

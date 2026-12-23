@@ -407,7 +407,7 @@ pub const Rules = struct {
                 // A path setting: an `:(optional)` list that is not there
                 // is passed over, as git passes it over.
                 const base = if (options.base) |b| b.get() else Io.Dir.cwd();
-                const read = config_mod.pathSetting(gpa, io, base, config.context.home, value) catch |err| return switch (err) {
+                const read = config_mod.pathSetting(gpa, io, base, config.sources.home, value) catch |err| return switch (err) {
                     error.UnexpandablePath, error.UnstatablePath, error.MissingPath => error.SkipListUnreadable,
                     error.OutOfMemory => error.OutOfMemory,
                     error.Canceled => error.Canceled,

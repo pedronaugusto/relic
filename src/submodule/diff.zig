@@ -150,14 +150,14 @@ pub const DiffWriter = struct {
 fn open(gpa: Allocator, io: Io, repo: *Repository, path: []const u8) Io.Cancelable!?Repository {
     const wt = repo.workDirectory() orelse return null;
     if (gitlink.isRepository(gpa, io, wt, path) catch |err| return orNull(Repository, err)) {
-        return submodule.openRepository(gpa, io, repo, .{ .path = path, .name = path }, .{}) catch |err| orNull(Repository, err);
+        return submodule.openRepository(gpa, io, repo, .{ .path = path, .name = path }, null) catch |err| orNull(Repository, err);
     }
     var index = repo.openIndex(io) catch |err| return orNull(Repository, err);
     defer index.deinit();
     var modules = submodule.loadGitmodules(gpa, io, repo, &index) catch |err| return orNull(Repository, err);
     defer modules.deinit();
     const module = modules.byPath(path) orelse return null;
-    return submodule.openRepository(gpa, io, repo, .{ .path = path, .name = module.name }, .{}) catch |err| orNull(Repository, err);
+    return submodule.openRepository(gpa, io, repo, .{ .path = path, .name = module.name }, null) catch |err| orNull(Repository, err);
 }
 
 /// `null` for a failure that means no submodule or no commit to show, as

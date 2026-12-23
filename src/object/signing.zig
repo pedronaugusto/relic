@@ -314,7 +314,7 @@ pub const Signer = struct {
             "gpg.program",               "gpg.openpgp.program",        "gpg.x509.program",
             "gpg.ssh.program",
         });
-        const home = config.context.home;
+        const home = config.sources.home;
         while (it.next()) |entry| {
             const value = entry.value orelse return error.MissingSigningValue;
             if (std.mem.eql(u8, entry.section, "user")) {
@@ -1015,7 +1015,7 @@ test "a signer outlives the configuration it was made from" {
             "[user]\n\tsigningKey = ~/.ssh/id\n" ++
             "[gpg \"ssh\"]\n\tdefaultKeyCommand = ssh-add -L\n", .local);
         defer config.deinit();
-        config.context.home = home;
+        config.sources.home = home;
         break :made try Signer.init(gpa, std.testing.io, &config, Io.Dir.cwd(), .{ .environ = &environ });
     };
     defer signer.deinit();

@@ -616,7 +616,7 @@ fn fetchSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, 
     defer for (runs) |*run| run.deinit(io);
     // Each opened here, on this task: the superproject's handle is read by
     // one task at a time.
-    for (runs) |*run| run.repo = try submodule.openRepository(gpa, io, repo, .{ .path = run.task.path, .name = run.task.name }, .{});
+    for (runs) |*run| run.repo = try submodule.openRepository(gpa, io, repo, .{ .path = run.task.path, .name = run.task.name }, null);
     const child: Options = .{
         .who = options.who,
         .prune = options.prune,

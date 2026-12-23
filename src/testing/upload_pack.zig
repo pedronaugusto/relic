@@ -43,13 +43,8 @@ pub fn main(init: std.process.Init) !void {
     const programs: @import("relic").repo.program.Programs = .{ .environ = init.environ_map };
     var locations = try user_config.locate(gpa, io, init.environ_map, programs);
     defer locations.deinit();
-    const sources = locations.sources();
     var remote = try local.Remote.open(gpa, io, path orelse return error.NoRepository, .{
-        .system_config = sources.system,
-        .xdg_config = sources.xdg,
-        .global_config = sources.global,
-        .config_pairs = sources.pairs,
-        .home = locations.home,
+        .user_config = locations.sources(),
     });
     defer remote.deinit(io);
     var server: upload_pack.Server = try .init(gpa, io, &remote, version, .{ .stateless = stateless, .programs = programs });

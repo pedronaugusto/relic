@@ -617,21 +617,29 @@ fn validateGitDir(arena: Allocator, io: Io, git_dir: Io.Dir, name: []const u8, d
     }
 }
 
+/// What a submodule of `repo` is opened with where its directory is known:
+/// `given`, or the person's configuration `repo` was opened with, which
+/// every git command run in a submodule reads again.
+fn openOptions(repo: *const Repository, given: ?Repository.OpenOptions) Repository.OpenOptions {
+    var options = given orelse Repository.OpenOptions{ .user_config = repo.configuration().sources };
+    options.discover = false;
+    return options;
+}
+
 /// Open the repository whose working tree is `path` in `repo`'s.
-fn openSubmodule(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, options: Repository.OpenOptions) Error!Repository {
+fn openSubmodule(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, given: ?Repository.OpenOptions) Error!Repository {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var dir = try wt.openDir(io, path, .{});
     defer dir.close(io);
-    var o = options;
-    o.discover = false;
-    return Repository.open(gpa, io, dir, o);
+    return Repository.open(gpa, io, dir, openOptions(repo, given));
 }
 
 /// The repository of the submodule `name` at `path`, as git's
 /// `repo_submodule_init` finds it: the one its working tree's `.git`
 /// opens, else its repository in `modules`, which has no working tree;
-/// `null` when neither is there.
-pub fn openRepository(gpa: Allocator, io: Io, repo: *Repository, module: PathName, options: Repository.OpenOptions) Self.Error!?Repository {
+/// `null` when neither is there. With `options` null it is opened with the
+/// superproject's own `user_config`.
+pub fn openRepository(gpa: Allocator, io: Io, repo: *Repository, module: PathName, options: ?Repository.OpenOptions) Self.Error!?Repository {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     if (try gitlink.isRepository(gpa, io, wt, module.path)) return try openSubmodule(gpa, io, repo, module.path, options);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -646,9 +654,7 @@ pub fn openRepository(gpa: Allocator, io: Io, repo: *Repository, module: PathNam
     };
     defer dir.close(io);
     if (!try discover.directory.isGitDirectory(io, dir)) return null;
-    var o = options;
-    o.discover = false;
-    return try Repository.open(gpa, io, dir, o);
+    return try Repository.open(gpa, io, dir, openOptions(repo, options));
 }
 
 /// A submodule's path and its name in `.gitmodules`.
@@ -731,8 +737,9 @@ pub const StatusOptions = struct {
     recursive: bool = false,
     /// `--cached`: the recorded commit even where `HEAD` differs.
     cached: bool = false,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
 };
 
@@ -861,8 +868,9 @@ pub const StatusProbe = struct {
         unset: ?gitmodules.Ignore = null,
         /// What a submodule is whose `.git` is there and is no repository.
         unreadable: Unreadable = .unchanged,
-        /// What each submodule's repository is opened with.
-        open: Repository.OpenOptions = .{},
+        /// What each submodule's repository is opened with; `null` is the
+        /// superproject's own `user_config`.
+        open: ?Repository.OpenOptions = null,
     };
 
     /// What to make of a submodule whose `.git` is there and is no
@@ -1122,8 +1130,9 @@ pub const SyncOptions = struct {
     paths: ?[]const []const u8 = null,
     /// `--recursive`.
     recursive: bool = false,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
 };
 
@@ -1208,8 +1217,8 @@ pub const DeinitOptions = struct {
     /// `--force`: remove a working tree with local changes.
     force: bool = false,
     /// What each submodule's repository is opened with, to look for local
-    /// changes.
-    open: Repository.OpenOptions = .{},
+    /// changes; `null` is the superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     /// The filters local changes are looked for through, and the permission
     /// to run their programs, as `StatusProbe.ProbeOptions` takes them: no
     /// `filters` is the drivers each submodule's configuration names.
@@ -1509,8 +1518,9 @@ fn hasLocalChanges(
 pub const AbsorbOptions = struct {
     /// Which submodules; see `list`.
     paths: ?[]const []const u8 = null,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
 };
 
@@ -1937,8 +1947,9 @@ pub const UpdateOptions = struct {
     /// Where what git would print as a warning goes, as values: a
     /// submodule whose clone is tried again.
     warnings: ?*warning.Warnings = null,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
     /// Every submodule the update went on past, appended: see `update`.
     failed: ?*Failed = null,
@@ -2434,7 +2445,7 @@ fn emptyOrAbsent(io: Io, wt: Io.Dir, path: []const u8) Error!bool {
 fn correctCoreWorktree(arena: Allocator, gpa: Allocator, io: Io, repo: *const Repository, wt: Io.Dir, path: []const u8) Error!void {
     var found = (try gitlink.open(gpa, io, wt, path)) orelse return;
     defer found.deinit(io);
-    var config = try config_mod.Config.openFile(gpa, io, .{ .dir = .of(found.commonDirectory()), .sub_path = "config" }, .local, .{});
+    var config = try config_mod.Config.openFile(gpa, io, .{ .dir = .of(found.commonDirectory()), .sub_path = "config" }, .{ .level = .local });
     defer config.deinit();
     if (config.get("core.worktree") == null) return;
     var work = try wt.openDir(io, path, .{});
@@ -2636,8 +2647,9 @@ pub const MoverOptions = struct {
     /// is written without one, because this package reads no clock and no
     /// identity.
     who: ?object.Signature = null,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     /// The permission to run the filters a submodule's files are written
     /// through. `null` passes over those that are not required.
     programs: ?program.Programs,
@@ -2777,7 +2789,7 @@ pub const Mover = struct {
         defer module_dir.close(io);
         if (!try discover.directory.isGitDirectory(io, module_dir)) return refuse(m.options.refusal, target.display, target.where.path, error.NotCloned);
         if (request.dry_run) {
-            var sub = try Repository.open(m.gpa, io, module_dir, .{ .discover = false });
+            var sub = try Repository.open(m.gpa, io, module_dir, openOptions(m.repo, m.options.open));
             defer sub.deinit(io);
             const to = request.to orelse return;
             var hex: [hash.max_hex_len]u8 = undefined;
@@ -2948,8 +2960,9 @@ pub const BranchOptions = struct {
     /// As `commit.branch.Options.track`; `null` takes
     /// `branch.autoSetupMerge`, in each submodule its own.
     track: ?branch_mod.Track = null,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
 };
 
@@ -3052,7 +3065,7 @@ fn submodulesOfTree(
     repo: *Repository,
     modules: *const Gitmodules,
     tree: struct { oid: Oid, prefix: []const u8 = "" },
-    open: Repository.OpenOptions,
+    open: ?Repository.OpenOptions,
     out: *std.ArrayList(TreeSubmodule),
 ) Error!void {
     const db = repo.objectDatabase();
@@ -3103,8 +3116,9 @@ pub const WalkOptions = struct {
     paths: ?[]const []const u8 = null,
     /// `--recursive`: each submodule's own populated submodules follow it.
     recursive: bool = false,
-    /// What each submodule's repository is opened with.
-    open: Repository.OpenOptions = .{},
+    /// What each submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
     refusal: ?*Refusal = null,
 };
 

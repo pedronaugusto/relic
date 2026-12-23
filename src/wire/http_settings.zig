@@ -425,7 +425,7 @@ pub fn resolve(arena: Allocator, io: Io, url: url_mod.Url, sources: Sources) Sel
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        const home = if (environ) |env| env.get("HOME") else null;
+        const home = c.sources.home orelse if (environ) |env| env.get("HOME") else null;
         var best: std.StringHashMapUnmanaged(urlmatch.Match) = .empty;
         for (c.entries.items) |entry| {
             if (!std.ascii.eqlIgnoreCase(entry.section, "http")) continue;
@@ -506,6 +506,29 @@ test "the closest http.<url> section wins, and a looser one after it does not" {
     const wild = try resolve(arena, testing.io, try url_mod.Url.parse("https://ci.example.com/repo.git"), .{ .config = &config });
     try testing.expectEqualStrings("http://wild:3128", wild.proxy.?);
     try expect.equal(@as(usize, 1), wild.extra_headers.len);
+}
+
+test "a path setting's ~ is the configuration's home, and HOME where it names none" {
+    var config = try config_mod.Config.parseText(testing.allocator,
+        \\[http]
+        \\    sslCAInfo = ~/ca.pem
+        \\
+    , .local);
+    defer config.deinit();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/environment");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const url: url_mod.Url = try .parse("https://git.example.com/repo.git");
+
+    try expect.failure(error.InvalidHttpSetting, resolve(arena, testing.io, url, .{ .config = &config }));
+    const from_environment = try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env });
+    try testing.expectEqualStrings("/home/environment/ca.pem", from_environment.ca_info.?);
+    config.sources.home = "/home/someone";
+    const from_config = try resolve(arena, testing.io, url, .{ .config = &config, .environ = &env });
+    try testing.expectEqualStrings("/home/someone/ca.pem", from_config.ca_info.?);
 }
 
 test "http.followRedirects is read as git reads it: initial, a boolean, scoped by URL" {

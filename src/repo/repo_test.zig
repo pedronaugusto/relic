@@ -636,7 +636,7 @@ test "the repository's format is its own config file's alone, as git reads it" {
     // A `-c` naming another version: git goes on, and so does this.
     try git.exec(io, &.{ "-c", "core.repositoryformatversion=7", "status", "--porcelain" });
     {
-        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .config_overrides = &.{"core.repositoryformatversion=7"} });
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .user_config = .{ .command = &.{"core.repositoryformatversion=7"} } });
         repo.deinit(io);
     }
     // An include naming a version and an extension git does not know.
@@ -652,7 +652,7 @@ test "the repository's format is its own config file's alone, as git reads it" {
     // A global file naming another hash names nothing about this one.
     try git.writeFile(io, "global.config", "[extensions]\n\tobjectFormat = sha256\n");
     {
-        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .global_config = .{ .dir = .of(git.dir), .sub_path = "global.config" } });
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .user_config = .{ .global = .{ .dir = .of(git.dir), .sub_path = "global.config" } } });
         defer repo.deinit(io);
         try expect.equal(hash.Kind.sha1, repo.objectFormat());
     }
@@ -747,9 +747,7 @@ test "an includeIf gitdir:./ starts from the including file's directory, and -c 
     try std.testing.expectEqualStrings("probe.v yes\nprobe.w fromcmd\n", said.stdout);
 
     var repo = try repo_mod.Repository.open(gpa, io, work, .{
-        .global_config = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
-        .home = home_path,
-        .config_overrides = &.{cmd_inc},
+        .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" }, .home = home_path, .command = &.{cmd_inc} },
         .ownership = .trust,
     });
     defer repo.deinit(io);
@@ -808,8 +806,7 @@ test "includeIf gitdir: and onbranch: globs hold where git's wildmatch says they
     defer gpa.free(said.stderr);
 
     var repo = try repo_mod.Repository.open(gpa, io, work, .{
-        .global_config = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
-        .home = home_path,
+        .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" }, .home = home_path },
         .ownership = .trust,
     });
     defer repo.deinit(io);
@@ -1379,7 +1376,7 @@ test "a configuration edit in memory leaves the repository's format as its file 
         defer tmp.cleanup();
         var r = try repo_mod.Repository.create(gpa, io, tmp.dir, .{
             .default_branch = "main",
-            .config_pairs = &.{.{ .name = "init.defaultSubmodulePathConfig", .value = if (on) "true" else "false" }},
+            .user_config = .{ .pairs = &.{.{ .name = "init.defaultSubmodulePathConfig", .value = if (on) "true" else "false" }} },
         });
         defer r.deinit(io);
         _ = try r.writeConfig(io, .local, &.{
@@ -1669,7 +1666,7 @@ test "a create that fails or is canceled leaves nothing in the way of the next, 
     }) |case| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        try expect.failure(error.InvalidBranchName, repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = case.branch, .config_pairs = case.pairs, .bare = case.bare }));
+        try expect.failure(error.InvalidBranchName, repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = case.branch, .user_config = .{ .pairs = case.pairs }, .bare = case.bare }));
         if (!case.bare) try expect.failure(error.FileNotFound, tmp.dir.access(io, ".git", .{}));
         var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = case.bare });
         defer repo.deinit(io);
@@ -1706,7 +1703,7 @@ test "init.templateDir names the template git init copies" {
     const gpa = std.testing.allocator;
     var config = try config_mod.Config.parseText(gpa, "[init]\n\ttemplateDir = ~/templates\n", .global);
     defer config.deinit();
-    config.context.home = "/home/someone";
+    config.sources.home = "/home/someone";
     const path = (try repo_mod.templateDir(gpa, std.testing.io, std.Io.Dir.cwd(), &config)).?;
     defer gpa.free(path);
     try std.testing.expectEqualStrings("/home/someone/templates", path);
@@ -1820,7 +1817,7 @@ test "with attr.tree, an index write reads the trees above its racily clean entr
         try r.exec(io, &.{ "add", "-A" });
         try r.exec(io, &.{ "commit", "-q", "-m", "one" });
         try r.exec(io, &.{ "repack", "-adq" });
-        const options: repo_mod.Repository.OpenOptions = .{ .config_overrides = &.{"attr.tree=HEAD"} };
+        const options: repo_mod.Repository.OpenOptions = .{ .user_config = .{ .command = &.{"attr.tree=HEAD"} } };
         {
             // No node of the arena measured below grows in place, so what it
             // keeps does not follow from what lies beside a node.
@@ -2364,9 +2361,7 @@ test "init takes its branch, object format and ref format from the user's config
         var dir = try root.dir.openDir(io, "by-relic", .{ .iterate = true });
         defer dir.close(io);
         const made = repo_mod.Repository.create(gpa, io, dir, .{
-            .global_config = .{ .dir = .of(root.dir), .sub_path = ".gitconfig" },
-            .config_overrides = case.overrides,
-            .home = home,
+            .user_config = .{ .global = .{ .dir = .of(root.dir), .sub_path = ".gitconfig" }, .home = home, .command = case.overrides },
         });
         if (made) |repo_const| {
             var repo = repo_const;
@@ -2511,7 +2506,7 @@ test "core.hideDotFiles and core.unsetenvvars, read on Windows as git for Window
         defer overrides.deinit(gpa);
         var buf: [64]u8 = undefined;
         if (case.setting) |s| try overrides.append(gpa, try std.mem.print(&buf, "core.hideDotFiles={s}", .{s}));
-        var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .config_overrides = overrides.items });
+        var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .user_config = .{ .command = overrides.items } });
         defer repo.deinit(io);
         const found = (try fs_mod.permissionsAt(io, tmp.dir, ".git")).?;
         try expect.equal(case.hidden, @as(u32, @backingInt(found.permissions)) & 0x2 != 0);

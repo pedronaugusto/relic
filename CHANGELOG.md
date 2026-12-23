@@ -28,6 +28,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.credential.Settings.store_lock_timeout` and the credential store's `Files.lock_timeout` are a `std.Io.Duration`, where they were milliseconds. Migration: drop `_ms` from the name and write `.fromMilliseconds(n)`.
 - `transport.credential.Session.readAnswer` takes `[]const u8`. Migration: pass the bytes, without `.init(...)`.
 - `repo.Repository.programsWith` is `programs`, and `odb.pack.Pack.inflateWith` is `inflate`. Migration: rename the call.
+- `open` in the options of `submodule.status`, `sync`, `deinit`, `absorbGitDirs`, `update`, `createBranches`, `walk`, `StatusProbe` and `Mover` is null by default, and a submodule is then opened with the person's configuration the superproject was opened with; `.{}` still opens it with none. Migration: write `.open = .{}` to read a submodule without the person's configuration, and drop an `open` that repeated the superproject's.
+- `submodule.openRepository` takes `?OpenOptions`. Migration: pass null for the superproject's `user_config`, or the options as before.
+- `repo.Repository.OpenOptions` and `CreateOptions` have one field `user_config: config.Sources` for `system_config`, `xdg_config`, `global_config`, `config_overrides`, `config_pairs` and `home`. Migration: `.user_config = locations.sources()`, or `.user_config = .{ .system, .xdg, .global, .command, .pairs, .home }`.
+- `transport.clone.Options.home` is `user_config.home`. Migration: `Locations.sources` sets it; drop the field.
+- `config.Context.home` is `config.Sources.home`, and `config.Config.openFile` takes `config.FileOptions`. Migration: move `home` into the sources, and write `openFile(gpa, io, path, .{ .level = level, .context = context, .home = home })`.
 
 ### Added
 
@@ -38,6 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.rev_parse.range` with `repo.rev_parse.RangeError`, `rev_walk.Range` and `rev_walk.Walk.add`: `v1..main`, `a...b`, `^a`, `a^@`, `a^!` and `a^-<n>`, walked in `git rev-list`'s order.
 - `repo.date`: the clock and zone a date is read against, expiries, and how a date is shown.
 - `clock` in `rev_walk.describe.Options`, `rev_walk.last_modified.Options`, `rev_walk.path_walk.Options`, `transport.backfill.Options` and `transport.bundle.CreateRequest`.
+- `config.Sources.home`, filled by `config.user.Locations.sources`.
 
 ### Changed
 
@@ -56,6 +62,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Tag chains of up to 2048 tags are followed by every operation.
 - `rev_walk.bisect.mark` skips `<a>...<b>`, a range with an empty side, and what a search with `..` in it finds, as `git bisect skip` does.
 - `pretty.refs` returns `error.OutOfMemory` from a revision an atom names.
+- grep, diff, fetch and push open a submodule with the person's configuration, as git does.
+- `~/` in `http.sslCAInfo` and the other `http.*` paths is found from the configuration's home directory when no environment is given.
+- On Windows a path with `\` in `OpenOptions.path` matches an `includeIf "gitdir:"` by the link it came through.
 
 ## [0.31.1] - 2026-12-23
 

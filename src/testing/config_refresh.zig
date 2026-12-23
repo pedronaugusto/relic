@@ -99,7 +99,7 @@ test "a global file the caller named is read again, whether or not it was there 
 
     var repo = try Repository.open(gpa, io, git.dir, .{
         .discover = false,
-        .global_config = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
+        .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" } },
     });
     defer repo.deinit(io);
     try expectValue(&repo, "user.email", null);
@@ -180,8 +180,7 @@ test "includeIf hasconfig:remote.*.url: holds for the URLs of every file, as it 
 
     var repo = try Repository.open(gpa, io, proj, .{
         .discover = false,
-        .global_config = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" },
-        .home = home,
+        .user_config = .{ .global = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" }, .home = home },
     });
     defer repo.deinit(io);
     try expectValue(&repo, "test.work", "yes");
@@ -231,8 +230,7 @@ test "an includeIf's ~/ is the home directory with its links resolved, as it is 
     defer home_dir.close(io);
     var repo = try Repository.open(gpa, io, proj, .{
         .discover = false,
-        .global_config = .{ .dir = .of(home_dir), .sub_path = ".gitconfig" },
-        .home = home,
+        .user_config = .{ .global = .{ .dir = .of(home_dir), .sub_path = ".gitconfig" }, .home = home },
     });
     defer repo.deinit(io);
     try expectValue(&repo, "test.work", "yes");
@@ -255,7 +253,7 @@ test "an includeIf's gitdir: names a repository by the link it was reached throu
     };
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(home);
-    // The pattern is `/`-separated, and the path given is matched as given.
+    // The pattern is `/`-separated.
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, home, '\\', '/');
     try tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[includeIf \"gitdir:~/link/\"]\n\tpath = work\n" ++
         "[includeIf \"gitdir/i:LINK/\"]\n\tpath = icase\n" ++
@@ -277,12 +275,17 @@ test "an includeIf's gitdir: names a repository by the link it was reached throu
     defer gpa.free(path);
     const git_dir = try gpa.print("--git-dir={s}/.git", .{path});
     defer gpa.free(git_dir);
-    // By its resolved path alone, and by the path it was reached by.
-    for ([_]?[]const u8{ null, path }) |given| {
+    const windows = builtin.target.os.tag == .windows;
+    const native = try gpa.dupe(u8, path);
+    defer gpa.free(native);
+    if (windows) std.mem.replaceScalar(u8, native, '/', '\\');
+    // By its resolved path alone, and by the path it was reached by, with
+    // either separator on Windows.
+    const givens: []const ?[]const u8 = if (windows) &.{ null, path, native } else &.{ null, path };
+    for (givens) |given| {
         var repo = try Repository.open(gpa, io, proj, .{
             .path = given,
-            .global_config = .{ .dir = .of(tmp.dir), .sub_path = ".gitconfig" },
-            .home = home,
+            .user_config = .{ .global = .{ .dir = .of(tmp.dir), .sub_path = ".gitconfig" }, .home = home },
         });
         defer repo.deinit(io);
         var again = try repo.openAgain(io);
@@ -381,8 +384,7 @@ test "includeIf gitdir:, gitdir/i: and onbranch: in ~/.gitconfig hold for a repo
 
     var repo = try Repository.open(gpa, io, proj, .{
         .discover = false,
-        .global_config = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" },
-        .home = home,
+        .user_config = .{ .global = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" }, .home = home },
     });
     defer repo.deinit(io);
     try expectValue(&repo, "test.work", "yes");
@@ -460,8 +462,7 @@ test "includeIf worktree: and worktree/i: hold for the work tree as they hold fo
     for (cases) |case| {
         var repo = try Repository.open(gpa, io, case.dir, .{
             .discover = false,
-            .global_config = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" },
-            .home = home,
+            .user_config = .{ .global = .{ .dir = .of(home_tmp.dir), .sub_path = ".gitconfig" }, .home = home },
         });
         defer repo.deinit(io);
         for (names) |name| {

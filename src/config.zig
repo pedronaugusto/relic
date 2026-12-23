@@ -12,6 +12,7 @@ pub const FileId = @import("config/config.zig").FileId;
 pub const Entry = @import("config/config.zig").Entry;
 pub const Sources = @import("config/config.zig").Sources;
 pub const Context = @import("config/config.zig").Context;
+pub const FileOptions = @import("config/config.zig").FileOptions;
 pub const max_include_depth = @import("config/config.zig").max_include_depth;
 pub const max_file_bytes = @import("config/config.zig").max_file_bytes;
 pub const Config = @import("config/config.zig").Config;

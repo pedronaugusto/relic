@@ -64,8 +64,7 @@ pub const Locations = struct {
     /// The home directory, for `~/` in a value and an `includeIf`.
     home: ?[]const u8 = null,
     /// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, then what
-    /// `GIT_CONFIG_PARAMETERS` holds, for `Sources.pairs` and
-    /// `Repository.OpenOptions.config_pairs`.
+    /// `GIT_CONFIG_PARAMETERS` holds, for `Sources.pairs`.
     pairs: []const config_mod.Sources.Pair = &.{},
 
     /// Release everything.
@@ -75,8 +74,7 @@ pub const Locations = struct {
     }
 
     /// The global file that is not the XDG one — `~/.gitconfig`, or
-    /// `GIT_CONFIG_GLOBAL` — for the `global` slot of `config.Sources` and
-    /// `Repository.OpenOptions`.
+    /// `GIT_CONFIG_GLOBAL` — for the `global` slot of `config.Sources`.
     pub fn globalFile(l: *const Locations) ?[]const u8 {
         if (l.global.len == 0) return null;
         const last = l.global[l.global.len - 1];
@@ -84,8 +82,10 @@ pub const Locations = struct {
         return last;
     }
 
-    /// `config.Sources` for these files and values, without a repository's
-    /// own; the paths are absolute and borrowed from `l`.
+    /// `config.Sources` for these files, values and home, without a
+    /// repository's own: the `user_config` of `Repository.OpenOptions`,
+    /// `Repository.CreateOptions` and `transport.clone.Options`. The paths
+    /// are absolute and borrowed from `l`.
     pub fn sources(l: *const Locations) config_mod.Sources {
         const cwd = Io.Dir.cwd();
         return .{
@@ -93,6 +93,7 @@ pub const Locations = struct {
             .xdg = if (l.xdg) |p| .{ .dir = .of(cwd), .sub_path = p } else null,
             .global = if (l.globalFile()) |p| .{ .dir = .of(cwd), .sub_path = p } else null,
             .pairs = l.pairs,
+            .home = l.home,
         };
     }
 };
@@ -299,6 +300,7 @@ test "the files are the ones git names, found from the person's environment" {
     try testing.expectEqualStrings("ssh -F none", l.pairs[0].value.?);
     try testing.expectEqualStrings(l.global[0], l.xdg.?);
     try testing.expectEqualStrings(l.global[1], l.globalFile().?);
+    try testing.expectEqualStrings(home_path, l.sources().home.?);
 
     // git itself names the same files, in the same order.
     var outcome = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = &.{ "git", "var", "GIT_CONFIG_GLOBAL" }, .cwd = .{ .dir = .of(home.dir) } }, .{});
@@ -493,7 +495,7 @@ test "the XDG file and ~/.gitconfig are both read, the second winning, as git re
 
     var l = try locate(gpa, io, &env, null);
     defer l.deinit();
-    var config = try config_mod.Config.open(gpa, io, l.sources(), .{ .home = l.home });
+    var config = try config_mod.Config.open(gpa, io, l.sources(), .{});
     defer config.deinit();
     for ([_][]const u8{ "x.a", "x.b" }) |name| {
         var outcome = try program.run(gpa, io, .{ .environ = &env }, .{
@@ -515,7 +517,7 @@ test "the XDG file and ~/.gitconfig are both read, the second winning, as git re
     try env.put("XDG_CONFIG_HOME", "");
     var emptied = try locate(gpa, io, &env, null);
     defer emptied.deinit();
-    var again = try config_mod.Config.open(gpa, io, emptied.sources(), .{ .home = emptied.home });
+    var again = try config_mod.Config.open(gpa, io, emptied.sources(), .{});
     defer again.deinit();
     var outcome = try program.run(gpa, io, .{ .environ = &env }, .{
         .argv = &.{ "git", "config", "--get-all", "x.b" },
