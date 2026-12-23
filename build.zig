@@ -314,6 +314,11 @@ pub fn dev(b: *std.Build, tools: type) void {
         "The ref formats the comparisons with git run in: files, reftable or both (the default)",
     ) orelse .both;
     build_options.addOption(RefFormats, "ref_formats", ref_formats);
+    // The crash sweeps (`src/testing/crash.zig`) run where they can find
+    // something: ReleaseFast is ReleaseSafe's code with fewer checks, and
+    // the coverage build only counts lines, so those two leave them out.
+    const crash_sweeps = optimize != .fast and !b.user_input_options.contains("ci-coverage");
+    build_options.addOption(bool, "crash_sweeps", crash_sweeps);
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has

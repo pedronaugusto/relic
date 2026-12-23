@@ -31,6 +31,7 @@
 //! state reached from many crash points costs one `git fsck`.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const testing = std.testing;
 const Io = std.Io;
 const shakedown = @import("shakedown");
@@ -900,7 +901,8 @@ fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
 }
 
 fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shakedown.EveryCrashOptions.Shard) !void {
-    if (os == .windows) return error.SkipZigTest;
+    // ReleaseFast and the coverage build leave the sweeps out (`build.zig`).
+    if (os == .windows or !build_options.crash_sweeps) return error.SkipZigTest;
     for (try testgit.refFormats(testing.allocator, testing.io)) |found| {
         if (found == format) return everyCrash(kind, format, tables, shard);
     }
