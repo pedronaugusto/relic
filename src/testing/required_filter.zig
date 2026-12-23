@@ -356,6 +356,9 @@ test "status, add and a file brought back are what git says, in a repository of 
     try ours.dir.deleteFile(io, "gone");
     var theirs = try testgit.Repo.copyOfUnrefreshed(gpa, io, &ours);
     defer theirs.deinit();
+    // The harness's own `core.autocrlf` and `core.excludesFile` would stand
+    // before the repository's.
+    theirs.defaults = &.{ "-c", "core.safecrlf=false" };
 
     var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer repo.deinit(io);
