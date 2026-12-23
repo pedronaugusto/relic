@@ -637,18 +637,56 @@ test "the commit-graph is read once, and again when another is written" {
         try expect.equal(@as(u32, 1), again.count);
     }
 
-    // Another one is read, and the one lent before it stays as it was.
+    // Another one that cannot be read is no graph, and is not tried again
+    // while it is the same file, readable since or not.
     try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "two" });
     try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
-    try expect.failure(error.AccessDenied, db.commitGraph(read_io));
+    try testing.expect(try db.commitGraph(read_io) == null);
+    const opened = faults.count(.dirOpenFile);
+    for (0..3) |_| {
+        try testing.expect(try db.commitGraph(read_io) == null);
+        try expect.equal(@as(anyerror, error.AccessDenied), @as(anyerror, (try db.commitGraphStatus(read_io)).unreadable.err));
+    }
     try faults.setPlan(&.{});
+    try testing.expect(try db.commitGraph(read_io) == null);
+    try expect.equal(opened, faults.count(.dirOpenFile));
+
+    // Another one is read, and the one lent before it stays as it was.
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "three" });
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
     var second = (try db.commitGraph(read_io)).?;
     defer second.deinit();
-    try expect.equal(@as(u32, 2), second.count);
+    try expect.equal(@as(u32, 3), second.count);
     try testing.expect(try first.find(try first.nameAt(0)) != null);
     // One removed is no graph.
     try repo.dir.deleteFile(io, ".git/objects/info/commit-graph");
     try testing.expect(try db.commitGraph(read_io) == null);
+    try testing.expect(try db.commitGraphStatus(read_io) == .absent);
+}
+
+test "a commit-graph that cannot be looked at is not read again until it can" {
+    // A mode that refuses a directory is POSIX's, and refuses no one as root.
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    var db = try openDatabase(&repo);
+    defer db.deinit(io);
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
+    defer faults.deinit();
+    const read_io = faults.io();
+    const searchable: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755)));
+    try repo.dir.setFilePermissions(io, ".git/objects/info", @fromBackingInt(@intCast(@as(std.posix.mode_t, 0))), .{});
+    defer repo.dir.setFilePermissions(io, ".git/objects/info", searchable, .{}) catch {};
+    try testing.expect(try db.commitGraph(read_io) == null);
+    const opened = faults.count(.dirOpenFile);
+    for (0..3) |_| try testing.expect(try db.commitGraphStatus(read_io) == .unreadable);
+    try expect.equal(opened, faults.count(.dirOpenFile));
+    try repo.dir.setFilePermissions(io, ".git/objects/info", searchable, .{});
+    var graph = (try db.commitGraph(read_io)).?;
+    defer graph.deinit();
+    try testing.expect(try db.commitGraphStatus(read_io) == .used);
 }
 
 test "a pack goes only after the loose objects that replace it are durable" {
@@ -820,6 +858,26 @@ test "a multi-pack index is read again only when it is another one" {
         try testing.expect(db.stats.midx_hits > hits);
     }
 
+    // One that cannot be read is none, and is not tried again while it is
+    // the same file; the packs answer.
+    try commitFile(&repo, "c", "third pack\n");
+    try repo.exec(io, &.{ "repack", "-d", "-q" });
+    try repo.exec(io, &.{ "multi-pack-index", "write" });
+    try faults.setPlan(&unread);
+    try db.refresh(watched);
+    try expect.equal(@as(usize, 0), db.multiPackIndexCount());
+    try faults.setPlan(&.{});
+    try db.refresh(watched);
+    try expect.equal(@as(usize, 0), db.multiPackIndexCount());
+    const third = try db.read(watched, blobName("third pack\n"));
+    defer gpa.free(third.bytes);
+    try testing.expectEqualStrings("third pack\n", third.bytes);
+    try commitFile(&repo, "d", "fourth pack\n");
+    try repo.exec(io, &.{ "repack", "-d", "-q" });
+    try repo.exec(io, &.{ "multi-pack-index", "write" });
+    try db.refresh(watched);
+    try expect.equal(@as(usize, 1), db.multiPackIndexCount());
+
     // And one removed is gone here too.
     try repo.dir.deleteFile(io, ".git/objects/pack/multi-pack-index");
     try db.refresh(watched);
@@ -884,6 +942,30 @@ test "a bitmap is opened beside the indexes the database holds, which are read o
         try expect.equal(@as(usize, 9), store.names.len);
         const reached = (try store.reach(gpa, try revision(&repo, "HEAD"))) orelse return error.TestUnexpectedResult;
         gpa.free(reached);
+    }
+}
+
+test "a bitmap that cannot be read is none, and one refused for a cancel is not" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for ([_][]const u8{ "a", "b", "c" }) |path| try commitFile(&repo, path, path);
+    try repo.exec(io, &.{ "repack", "-a", "-d", "-b", "-q" });
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    for ([_]bool{ false, true }) |many| {
+        if (many) try repo.exec(io, &.{ "multi-pack-index", "write", "--bitmap" });
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
+        defer faults.deinit();
+        const watched = faults.io();
+        var db = try Odb.open(gpa, watched, git_dir, .sha1, .{});
+        defer db.deinit(watched);
+        for ([_]Io.File.OpenError{ error.Canceled, error.AccessDenied }) |err| {
+            const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .suffix = ".bitmap" } } }, .fault = .{ .fail = err }, .times = 0 }};
+            try faults.setPlan(&plan);
+            if (err == error.Canceled) {
+                try expect.failure(error.Canceled, db.reachabilityBitmap(watched));
+            } else try testing.expect(try db.reachabilityBitmap(watched) == null);
+        }
     }
 }
 

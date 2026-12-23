@@ -26,7 +26,6 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const diff = @import("../diff/diff.zig");
 const pathspec = @import("../patterns.zig").pathspec;
-const commit_graph = @import("../odb/commit_graph.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const gitdate = @import("../text.zig").date;
 const walk_commit = @import("../walk/commit.zig");
@@ -41,7 +40,7 @@ pub const Error = error{
     /// A depth with a wildcard in `paths`: "max-depth cannot be used with
     /// wildcard pathspecs".
     MaxDepthWithWildcard,
-} || diff.Error || rev_parse.Error || commit_graph.Graph.Error || object.ParseError;
+} || diff.Error || rev_parse.Error || object.ParseError;
 
 /// Where the walk starts and stops.
 pub const Inputs = struct {

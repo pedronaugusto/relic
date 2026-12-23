@@ -28,7 +28,6 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
-const commit_graph = @import("../odb/commit_graph.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const simplify = @import("simplify.zig");
 const commit_mod = @import("commit.zig");
@@ -45,7 +44,7 @@ pub const Error = error{
     /// A tree a path limit is checked in nests deeper than
     /// `core.maxTreeDepth`.
     TreeTooDeep,
-} || Allocator.Error || odb_mod.Error || commit_graph.Graph.Error || object.ParseError || object.TreeParseError;
+} || Allocator.Error || odb_mod.Error || object.ParseError || object.TreeParseError;
 
 /// Where a walk, or a question about ancestry, takes its commits from.
 pub const GraphUse = commit_mod.GraphUse;

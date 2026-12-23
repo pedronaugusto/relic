@@ -9,7 +9,6 @@ const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
 const odb_mod = @import("../odb/odb.zig");
-const commit_graph = @import("../odb/commit_graph.zig");
 const walk_commit = @import("../walk/commit.zig");
 const refs_mod = @import("../refs/refs.zig");
 const fs = @import("../fs/fs.zig");
@@ -22,7 +21,7 @@ const glob = text.glob;
 const Repository = repo_mod.Repository;
 
 /// Failures of the ref housekeeping.
-pub const Error = repo_mod.Error || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || commit_graph.Error || error{
+pub const Error = repo_mod.Error || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || error{
     /// A `gc.*reflogExpire*` value, or an expiry the caller gave, that is
     /// no date git reads: git dies on it.
     InvalidExpiryDate,

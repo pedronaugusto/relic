@@ -45,9 +45,28 @@ pub const Data = struct {
     loose_list: LooseList = .{},
     /// The commit-graph read last, held until its files are others.
     commit_graph: ?commit_graph.Held = null,
-    /// `info/commit-graph` and the chain's list when they were read, one
-    /// that did not read as a graph too; `null` for each that was not there.
-    commit_graph_stat: [2]?fs.Stat = .{ null, null },
+    /// What reading its files came to.
+    commit_graph_status: commit_graph.Status = .absent,
+    /// `info/commit-graph`, the chain's list and the layer at fault, if
+    /// one was, when they were read.
+    commit_graph_seen: [3]Seen = @splat(.absent),
+};
+
+/// An optional file as it was looked at last, one that could not be looked
+/// at too: as long as a look gives the same, a file that could not be read
+/// is not read again.
+pub const Seen = union(enum) {
+    absent,
+    there: fs.Stat,
+    unseen: fs.StatError,
+
+    pub fn look(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!Seen {
+        const found = fs.validityAt(io, dir, path) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            else => |e| .{ .unseen = e },
+        };
+        return if (found) |stat| .{ .there = stat } else .absent;
+    }
 };
 
 /// The loose objects in each fan-out directory that was listed, in every
@@ -215,9 +234,9 @@ pub const Source = struct {
     midx_packs: std.ArrayList(?u32),
     /// Whether `midx_packs` holds the positions the packs have now.
     midx_matched: bool = false,
-    /// The multi-pack index's file when it was last read, one that did not
-    /// parse too; `null` when there was none.
-    midx_stat: ?fs.Stat = null,
+    /// The multi-pack index's file when it was last read, one that could
+    /// not be read or did not parse too.
+    midx_seen: Seen = .absent,
     /// Counts each time `packs` or `midx` became others.
     changes: u32 = 0,
 
@@ -233,7 +252,7 @@ pub const Source = struct {
     pub fn dropMidx(source: *Source) void {
         if (source.midx) |*index| index.deinit();
         source.midx = null;
-        source.midx_stat = null;
+        source.midx_seen = .absent;
         source.packsChanged();
     }
 

@@ -1,5 +1,6 @@
 //! Accelerator files are held to git's writer and git's verifier.
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const testgit = @import("../testing/git.zig");
@@ -986,6 +987,325 @@ test "a commit graph or MIDX that does not read is replaced by the writers, and 
     _ = try ops.writeMidx(gpa, io, native.objectDatabase(), .{});
     try repo.exec(io, &.{ "commit-graph", "verify" });
     try repo.exec(io, &.{ "multi-pack-index", "verify" });
+}
+
+const rev_walk = @import("../walk/walk.zig");
+const graph_path = ".git/objects/info/commit-graph";
+const chain_path = ".git/objects/info/commit-graphs/commit-graph-chain";
+
+/// Take every permission of `path` away. Skips where that refuses no one:
+/// Windows, and root.
+fn refuseReading(repo: *testgit.Repo, path: []const u8) !void {
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    try repo.dir.setFilePermissions(io, path, @fromBackingInt(@intCast(@as(std.posix.mode_t, 0))), .{});
+}
+
+/// Put `bytes` in place of the file `path`, which git leaves read-only.
+fn replaceFile(repo: *testgit.Repo, path: []const u8, bytes: []const u8) !void {
+    try repo.dir.deleteFile(io, path);
+    try repo.writeFile(io, path, bytes);
+}
+
+/// `HEAD`'s history as `db` walks it is the one git lists.
+fn sameHistory(repo: *testgit.Repo, db: *odb.Odb) !void {
+    const theirs = try repo.run(io, &.{ "rev-list", "HEAD" });
+    defer gpa.free(theirs);
+    var ours: std.ArrayList(u8) = .empty;
+    defer ours.deinit(gpa);
+    var walk: rev_walk.Walk = .init(gpa, db);
+    defer walk.deinit();
+    try walk.push(try tip(repo, .sha1));
+    var hex: [hash.max_hex_len]u8 = undefined;
+    while (try walk.next(io)) |found| try ours.print(gpa, "{s}\n", .{found.oid.hex(&hex)});
+    try std.testing.expectEqualStrings(theirs, ours.items);
+}
+
+/// git's `commit-graph verify` finds fault with the file there is.
+fn gitRefusesGraph(repo: *testgit.Repo) !void {
+    var verified = try repo.capture(io, &.{ "commit-graph", "verify" });
+    defer verified.deinit(gpa);
+    try std.testing.expect(verified.code != 0);
+}
+
+/// Where the chunk `id` of a commit-graph begins.
+fn graphChunkAt(bytes: []const u8, id: *const [4]u8) usize {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const row = bytes[8 + i * 12 ..][0..12];
+        if (std.mem.eql(u8, row[0..4], id)) return @intCast(std.mem.readInt(u64, row[4..12], .big));
+    }
+}
+
+test "history is walked past a commit-graph that cannot be read, as git walks it, and the reason is told" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..4) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+    defer db.deinit(io);
+    try sameHistory(&repo, &db);
+    try std.testing.expect(try db.commitGraphStatus(io) == .used);
+    try refuseReading(&repo, graph_path);
+    try sameHistory(&repo, &db);
+    try std.testing.expect(try db.commitGraph(io) == null);
+    const fault = (try db.commitGraphStatus(io)).unreadable;
+    try std.testing.expect(fault.layer == null);
+    try gitRefusesGraph(&repo);
+    try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+
+    // The writers put another in its place, whole or as a layer.
+    const head = try tip(&repo, .sha1);
+    _ = try ops.writeCommitGraph(gpa, io, &db, &.{head}, .{});
+    try repo.exec(io, &.{ "commit-graph", "verify" });
+    try std.testing.expect(try db.commitGraphStatus(io) == .used);
+    try refuseReading(&repo, graph_path);
+    _ = try ops.writeCommitGraph(gpa, io, &db, &.{head}, .{ .split = .merge });
+    try expect.failure(error.FileNotFound, repo.dir.access(io, graph_path, .{}));
+    try repo.exec(io, &.{ "commit-graph", "verify" });
+    try std.testing.expect(try db.commitGraphStatus(io) == .used);
+    try sameHistory(&repo, &db);
+}
+
+test "history is walked past a commit-graph that is cut short, as git walks it, and the reason is told" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..4) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const bytes = try repo.readFile(io, graph_path);
+    defer gpa.free(bytes);
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+    defer db.deinit(io);
+    for ([_]usize{ 0, 7, 100, bytes.len - 1 }) |len| {
+        try replaceFile(&repo, graph_path, bytes[0..len]);
+        try sameHistory(&repo, &db);
+        try std.testing.expect(try db.commitGraph(io) == null);
+        const fault = (try db.commitGraphStatus(io)).damaged;
+        try gitRefusesGraph(&repo);
+        try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+    }
+}
+
+test "a commit-graph with a row past its own tables is passed over whole, so ancestry is answered as without it" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..6) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const bytes = try repo.readFile(io, graph_path);
+    defer gpa.free(bytes);
+    const head = try tip(&repo, .sha1);
+    const text = try repo.line(io, &.{ "rev-parse", "HEAD~3" });
+    defer gpa.free(text);
+    const older = try Oid.parse(.sha1, text);
+    const at = at: {
+        var parsed = try graph.Graph.parse(gpa, .sha1, try gpa.dupe(u8, bytes));
+        defer parsed.deinit();
+        break :at (try parsed.find(older)).?;
+    };
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+    defer db.deinit(io);
+    // Its first parent; its second as a list there is no table of; and its
+    // generation as a wide one there is no table of.
+    const row = graphChunkAt(bytes, "CDAT") + at * 36;
+    for ([_]struct { usize, u32 }{
+        .{ row + 20, 77 },
+        .{ row + 24, 0x8000_0000 },
+        .{ graphChunkAt(bytes, "GDA2") + at * 4, 0x8000_0000 },
+    }) |change| {
+        const damaged = try gpa.dupe(u8, bytes);
+        defer gpa.free(damaged);
+        std.mem.writeInt(u32, damaged[change[0]..][0..4], change[1], .big);
+        var hasher: hash.Hasher = .init(.sha1);
+        hasher.update(damaged[0 .. damaged.len - 20]);
+        @memcpy(damaged[damaged.len - 20 ..], hasher.final().raw());
+        try replaceFile(&repo, graph_path, damaged);
+        try std.testing.expect(try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = older, .descendant = head }, .{}));
+        try std.testing.expect(!try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = head, .descendant = older }, .{}));
+        const status = try db.commitGraphStatus(io);
+        try expect.equal(@as(anyerror, error.CorruptCommitGraph), @as(anyerror, status.damaged.err));
+        try expect.failure(error.CorruptCommitGraph, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+    }
+}
+
+test "the layers below one that cannot be read are used, as git uses them, and it is read once it can be" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..3) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--split=no-merge" });
+    try linearCommit(&repo, 3);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--split=no-merge" });
+    const chain = try repo.readFile(io, chain_path);
+    defer gpa.free(chain);
+    var names = std.mem.tokenizeScalar(u8, chain, '\n');
+    _ = names.next().?;
+    const top = names.next().?;
+    const top_path = try gpa.print(".git/objects/info/commit-graphs/graph-{s}.graph", .{top});
+    defer gpa.free(top_path);
+    // With its object gone the first commit is in the lower layer alone.
+    const first = try repo.line(io, &.{ "rev-parse", "HEAD~3" });
+    defer gpa.free(first);
+    var path_buf: [64]u8 = undefined;
+    try repo.dir.deleteFile(io, try std.mem.print(&path_buf, ".git/objects/{s}/{s}", .{ first[0..2], first[2..] }));
+
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+    defer db.deinit(io);
+    try refuseReading(&repo, top_path);
+    try sameHistory(&repo, &db);
+    {
+        var lower = (try db.commitGraph(io)).?;
+        defer lower.deinit();
+        try expect.equal(@as(u32, 3), lower.count);
+    }
+    const fault = (try db.commitGraphStatus(io)).unreadable;
+    try std.testing.expect(fault.layer.?.eql(try Oid.parse(.sha1, top)));
+    try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+
+    try repo.dir.setFilePermissions(io, top_path, @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o444))), .{});
+    var whole = (try db.commitGraph(io)).?;
+    defer whole.deinit();
+    try expect.equal(@as(u32, 4), whole.count);
+    try std.testing.expect(try db.commitGraphStatus(io) == .used);
+}
+
+test "of a single and a split commit-graph the one that reads is used, as git uses it" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..3) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const single = try repo.readFile(io, graph_path);
+    defer gpa.free(single);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--split=replace" });
+    // git takes the single file away when it writes a split one.
+    repo.dir.deleteFile(io, graph_path) catch |err| if (err != error.FileNotFound) return err;
+    // With its object gone the first commit is in a graph alone.
+    const first = try repo.line(io, &.{ "rev-parse", "HEAD~2" });
+    defer gpa.free(first);
+    var path_buf: [64]u8 = undefined;
+    try repo.dir.deleteFile(io, try std.mem.print(&path_buf, ".git/objects/{s}/{s}", .{ first[0..2], first[2..] }));
+
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+    defer db.deinit(io);
+    try repo.writeFile(io, graph_path, "no graph");
+    try sameHistory(&repo, &db);
+    try replaceFile(&repo, graph_path, single);
+    try replaceFile(&repo, chain_path, "no name of a layer\n");
+    try sameHistory(&repo, &db);
+    try std.testing.expect((try db.commitGraphStatus(io)).damaged.layer == null);
+}
+
+test "the database says why it gives no commit-graph" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..2) |n| try linearCommit(&repo, n);
+    const first = try repo.line(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(first);
+    const other = try repo.line(io, &.{ "commit-tree", "-m", "other", "HEAD^{tree}" });
+    defer gpa.free(other);
+    const Why = std.meta.Tag(graph.Status);
+    for ([_]Why{ .absent, .used, .turned_off, .shallow, .replaced, .damaged }) |why| {
+        errdefer std.log.err("{s}", .{@tagName(why)});
+        switch (why) {
+            .absent => {},
+            .used => try repo.exec(io, &.{ "commit-graph", "write", "--reachable" }),
+            .turned_off => try repo.exec(io, &.{ "config", "core.commitGraph", "false" }),
+            .shallow => {
+                const line = try gpa.print("{s}\n", .{first});
+                defer gpa.free(line);
+                try repo.writeFile(io, ".git/shallow", line);
+            },
+            .replaced => try repo.exec(io, &.{ "replace", first, other }),
+            .damaged => try replaceFile(&repo, graph_path, "no graph"),
+            .unreadable => unreachable,
+        }
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        const db = native.objectDatabase();
+        try expect.equal(why, std.meta.activeTag(try db.commitGraphStatus(io)));
+        var given = try db.commitGraph(io);
+        defer if (given) |*g| g.deinit();
+        try expect.equal(why == .used, given != null);
+        switch (why) {
+            .turned_off => try repo.exec(io, &.{ "config", "--unset", "core.commitGraph" }),
+            .shallow => try repo.dir.deleteFile(io, ".git/shallow"),
+            .replaced => try repo.exec(io, &.{ "replace", "-d", first }),
+            else => {},
+        }
+    }
+}
+
+test "a changed-path filter that does not read is computed again" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..4) |n| try linearCommit(&repo, n);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--changed-paths" });
+    const expected = try repo.readFile(io, graph_path);
+    defer gpa.free(expected);
+    const damaged = try gpa.dupe(u8, expected);
+    defer gpa.free(damaged);
+    // Where the last commit's filter ends, past the filters.
+    std.mem.writeInt(u32, damaged[graphChunkAt(damaged, "BIDX") + 3 * 4 ..][0..4], 0x7fff_ffff, .big);
+    var hasher: hash.Hasher = .init(.sha1);
+    hasher.update(damaged[0 .. damaged.len - 20]);
+    @memcpy(damaged[damaged.len - 20 ..], hasher.final().raw());
+    try replaceFile(&repo, graph_path, damaged);
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
+    try sameFile(&repo, graph_path, expected);
+}
+
+test "a multi-pack index and bitmaps that cannot be read stop no walk and no writer, as they stop none of git's" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..6) |n| {
+        try linearCommit(&repo, n);
+        if (n == 2) try repo.exec(io, &.{ "repack", "-q", "-d" });
+    }
+    try repo.exec(io, &.{ "repack", "-q", "-d" });
+    try repo.exec(io, &.{ "-c", "pack.writeBitmapLookupTable=false", "multi-pack-index", "write", "--bitmap" });
+    const dir = try repo.gitDir(io);
+    defer dir.close(io);
+    const midx_path = ".git/objects/pack/multi-pack-index";
+    const bitmap_path = try bitmapPath(&repo, "multi-pack-index-");
+    defer gpa.free(bitmap_path);
+    const expected_bitmap = try repo.readFile(io, bitmap_path);
+    defer gpa.free(expected_bitmap);
+    const head = try tip(&repo, .sha1);
+
+    try refuseReading(&repo, bitmap_path);
+    {
+        try repo.exec(io, &.{ "rev-list", "--count", "--objects", "--use-bitmap-index", "HEAD" });
+        var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+        defer db.deinit(io);
+        try expect.equal(@as(usize, 1), db.multiPackIndexCount());
+        try std.testing.expect(try db.reachabilityBitmap(io) == null);
+        _ = try ops.writeMidxBitmap(gpa, io, &db, .{ .tips = &.{head}, .midx_options = .{} }, .{});
+        try sameFile(&repo, bitmap_path, expected_bitmap);
+    }
+    try refuseReading(&repo, midx_path);
+    {
+        var db = try odb.Odb.open(gpa, io, dir, .sha1, .{});
+        defer db.deinit(io);
+        try expect.equal(@as(usize, 0), db.multiPackIndexCount());
+        try sameHistory(&repo, &db);
+        // With no index to go by, neither has anything to do.
+        try repo.exec(io, &.{ "multi-pack-index", "expire" });
+        try expect.equal(@as(u32, 0), try ops.expireMidx(gpa, io, &db, null));
+        try repo.exec(io, &.{ "multi-pack-index", "repack" });
+        try std.testing.expect(try ops.repackMidx(gpa, io, &db, .{}) == null);
+        try std.testing.expect(try ops.writeMidx(gpa, io, &db, .{}) != null);
+        try repo.exec(io, &.{ "multi-pack-index", "verify" });
+        try expect.equal(@as(usize, 1), db.multiPackIndexCount());
+    }
 }
 
 // The layer's input seam, whose tests nothing else reaches.

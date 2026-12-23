@@ -50,6 +50,35 @@ pub const Error = error{
 /// past one of its own tables.
 pub const PositionError = error{CorruptCommitGraph};
 
+/// What a repository's commit-graph files came to, as git's readers take
+/// them: used, or passed over and why.
+pub const Status = union(enum) {
+    /// It is used, whole.
+    used,
+    /// There is none.
+    absent,
+    /// `core.commitGraph` is false (`Odb.Options.use_commit_graph`).
+    turned_off,
+    /// The repository is shallow, and the graph records parents it lacks.
+    shallow,
+    /// Replace refs are in force, and the graph records what they replace.
+    replaced,
+    /// A file of it could not be read.
+    unreadable: Fault,
+    /// A file of it is no graph this release reads, or a layer it names is
+    /// not there.
+    damaged: Fault,
+
+    /// The first file at fault. What does read may still be used: the
+    /// layers of a split graph below it, or the single file beside it.
+    pub const Fault = struct {
+        err: ErrorNamespace.Error,
+        /// The layer of the split graph at fault; `null` for the list of
+        /// layers and for the single file.
+        layer: ?Oid = null,
+    };
+};
+
 /// One commit, as the graph stores it.
 pub const Commit = struct {
     oid: Oid,
@@ -68,6 +97,11 @@ pub const Commit = struct {
 
 /// A commit-graph file, held in memory.
 pub const Graph = struct {
+    // `0x70000000` is the format's "no parent", not `0x7fffffff`; the
+    // latter is the mask an edge index is taken under.
+    const no_parent: u32 = 0x7000_0000;
+    const extra_bit: u32 = 0x8000_0000;
+
     pub const Error = ErrorNamespace.Error;
     pub const PositionError = ErrorNamespace.PositionError;
 
@@ -103,13 +137,43 @@ pub const Graph = struct {
     /// this one's are.
     held: ?Held = null,
 
-    /// `open`, with a graph that does not read as one -- corrupt, split
-    /// from its base, or of a version or hash this release does not read
-    /// -- taken as no graph, as git's readers take it: the answers are the
-    /// same without it, and a writer replaces it. A refusal to read the
-    /// file is still an error.
-    pub fn openUsable(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) Self.Error!?Graph {
-        return open(gpa, io, objects_dir, kind) catch |err| if (refuses(err)) null else err;
+    /// The graph a reader or a writer goes on with, or `null` for none: a
+    /// file that cannot be read, or that does not read as a graph, is
+    /// passed over as git passes over it, since the answers are the same
+    /// without it. Of a split graph the layers below the one at fault are
+    /// used; the single file is used where the split one is at fault. What
+    /// was passed over is told in `status`: `used`, `absent`, `unreadable`
+    /// or `damaged`. A check of the files is `open` and `verify`.
+    pub fn openUsable(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind, status: ?*Status) (Allocator.Error || Io.Cancelable)!?Graph {
+        var fault: ?Status.Fault = null;
+        var chain = openChain(gpa, io, objects_dir, kind, &fault) catch |err| none: {
+            fault = try passedOver(err, null);
+            break :none null;
+        };
+        errdefer if (chain) |*graph| graph.deinit();
+        if (chain == null or fault != null) {
+            if (openSingle(gpa, io, objects_dir, kind)) |single| {
+                if (single) |whole| {
+                    if (chain) |*graph| graph.deinit();
+                    chain = whole;
+                }
+            } else |err| {
+                const single_fault = try passedOver(err, null);
+                if (fault == null) fault = single_fault;
+            }
+        }
+        if (status) |told| told.* = if (fault) |at| (if (refuses(at.err)) .{ .damaged = at } else .{ .unreadable = at }) else if (chain != null) .used else .absent;
+        return chain;
+    }
+
+    /// `err` as the fault of a file passed over, unless it says nothing
+    /// about the file.
+    fn passedOver(err: ErrorNamespace.Error, layer: ?Oid) (Allocator.Error || Io.Cancelable)!Status.Fault {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            else => .{ .err = err, .layer = layer },
+        };
     }
 
     /// Whether `err` says the bytes are no graph this release reads, rather
@@ -126,54 +190,79 @@ pub const Graph = struct {
         };
     }
 
-    /// Read `objects/info/commit-graph`, or `null` when there is none.
+    /// Read the split graph under `objects/info/commit-graphs`, or
+    /// `objects/info/commit-graph` where there is none, or `null` when there
+    /// is neither. For a check: any file of it that cannot be read or does
+    /// not read as a graph is an error. A reader that can go on without one
+    /// asks `openUsable`.
     pub fn open(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) Self.Error!?Graph {
-        // Keep discovery failures distinct from an absent optional accelerator.
-        objects_dir.access(io, "info/commit-graphs/commit-graph-chain", .{}) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        if (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graphs/commit-graph-chain", 255 * (kind.hexLen() + 1))) |chain| {
-            defer gpa.free(chain);
-            var base: ?*Graph = null;
-            errdefer if (base) |g| {
-                g.deinit();
-                gpa.destroy(g);
-            };
-            var names = std.mem.tokenizeScalar(u8, chain, '\n');
-            var depth: usize = 0;
-            while (names.next()) |name| {
-                const chain_checksum = Oid.parse(kind, name) catch return error.CorruptCommitGraph;
-                const path = try gpa.print("info/commit-graphs/graph-{s}.graph", .{name});
-                defer gpa.free(path);
-                const content = (try fs.readFileAlloc(gpa, io, objects_dir, path, std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
-                const next = gpa.create(Graph) catch |err| {
-                    gpa.free(content);
-                    return err;
-                };
-                next.* = parseBase(gpa, kind, content, base) catch |err| {
-                    gpa.destroy(next);
-                    return err;
-                };
-                if (content[7] != depth or !std.mem.eql(u8, next.checksum().raw(), chain_checksum.raw())) {
-                    // Ownership of the old chain has passed to next.
-                    base = next;
-                    return error.CorruptCommitGraph;
-                }
-                base = next;
-                depth += 1;
-            }
-            const top = base orelse return error.CorruptCommitGraph;
-            const result = top.*;
-            gpa.destroy(top);
-            base = null;
-            return result;
-        }
+        return (try openChain(gpa, io, objects_dir, kind, null)) orelse try openSingle(gpa, io, objects_dir, kind);
+    }
+
+    /// The single file, or `null` when there is none.
+    fn openSingle(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) ErrorNamespace.Error!?Graph {
         const bytes = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graph", std.math.maxInt(usize))) orelse
             return null;
         // parse takes ownership on success and failure.
         const value = try parse(gpa, kind, bytes);
         return value;
+    }
+
+    /// The split graph, or `null` when there is none. With `fault`, a layer
+    /// that does not open ends it, told there, and the layers below it are
+    /// the graph.
+    fn openChain(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind, fault: ?*?Status.Fault) ErrorNamespace.Error!?Graph {
+        // Keep discovery failures distinct from an absent optional accelerator.
+        objects_dir.access(io, "info/commit-graphs/commit-graph-chain", .{}) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        const chain = (try fs.readFileAlloc(gpa, io, objects_dir, "info/commit-graphs/commit-graph-chain", 255 * (kind.hexLen() + 1))) orelse return null;
+        defer gpa.free(chain);
+        var base: ?*Graph = null;
+        errdefer if (base) |g| {
+            g.deinit();
+            gpa.destroy(g);
+        };
+        var names = std.mem.tokenizeScalar(u8, chain, '\n');
+        var depth: usize = 0;
+        while (names.next()) |name| : (depth += 1) {
+            const layer: ?Oid = Oid.parse(kind, name) catch null;
+            base = openLayer(gpa, io, objects_dir, layer, base, depth) catch |err| {
+                const told = fault orelse return err;
+                told.* = try passedOver(err, layer);
+                break;
+            };
+        }
+        const top = base orelse {
+            if (fault) |told| if (told.* != null) return null;
+            return error.CorruptCommitGraph;
+        };
+        const result = top.*;
+        gpa.destroy(top);
+        base = null;
+        return result;
+    }
+
+    /// The layer the chain names at `depth`, `null` for a line that names
+    /// none, on `base`, which it owns once it is returned and not before.
+    fn openLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: ?Oid, base: ?*Graph, depth: usize) ErrorNamespace.Error!*Graph {
+        const named = layer orelse return error.CorruptCommitGraph;
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const path = try gpa.print("info/commit-graphs/graph-{s}.graph", .{named.hex(&hex)});
+        defer gpa.free(path);
+        const content = (try fs.readFileAlloc(gpa, io, objects_dir, path, std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
+        const next = gpa.create(Graph) catch |err| {
+            gpa.free(content);
+            return err;
+        };
+        errdefer gpa.destroy(next);
+        next.* = try parseBase(gpa, named.kind, content, base);
+        if (content[7] != depth or !std.mem.eql(u8, next.checksum().raw(), named.raw())) {
+            gpa.free(content);
+            return error.CorruptCommitGraph;
+        }
+        return next;
     }
 
     /// Read a commit-graph from bytes this takes ownership of.
@@ -237,7 +326,7 @@ pub const Graph = struct {
             }
             if (i_base != 0) return error.CorruptCommitGraph;
         }
-        return .{
+        const graph: Graph = .{
             .gpa = gpa,
             .kind = kind,
             .bytes = bytes,
@@ -254,6 +343,38 @@ pub const Graph = struct {
             .generation = generation,
             .generation_overflow = if (format.get(bytes, 8, chunk_count, "GDO2")) |chunk| .whole(chunk, 8) else .empty,
         };
+        try graph.checkRows();
+        return graph;
+    }
+
+    /// Whether every row of this file names rows its tables have: its
+    /// parents, the lists of an octopus merge's further ones, and its wide
+    /// generation offsets. Checked once here, so that a graph is passed over
+    /// whole and not a commit at a time: a commit without its generation
+    /// among others that have theirs would end a walk early.
+    fn checkRows(graph: *const Graph) ErrorNamespace.PositionError!void {
+        const raw_len = graph.kind.rawLen();
+        const edge_count = graph.edges.count();
+        for (0..edge_count) |i| {
+            const row = graph.edges.at(i) orelse return error.CorruptCommitGraph;
+            const value = std.mem.readInt(u32, row[0..4], .big);
+            if (value & ~extra_bit >= graph.count) return error.CorruptCommitGraph;
+            // The last list ends in the table.
+            if (i == edge_count - 1 and value & extra_bit == 0) return error.CorruptCommitGraph;
+        }
+        for (0..graph.local_count) |i| {
+            const row = graph.data.at(i) orelse return error.CorruptCommitGraph;
+            const first = std.mem.readInt(u32, row[raw_len..][0..4], .big);
+            const second = std.mem.readInt(u32, row[raw_len + 4 ..][0..4], .big);
+            if (first != no_parent and first >= graph.count) return error.CorruptCommitGraph;
+            if (second & extra_bit != 0) {
+                if (second & ~extra_bit >= edge_count) return error.CorruptCommitGraph;
+            } else if (second != no_parent and second >= graph.count) return error.CorruptCommitGraph;
+            if (graph.generation) |table| {
+                const offset = std.mem.readInt(u32, (table.at(i) orelse return error.CorruptCommitGraph)[0..4], .big);
+                if (offset & extra_bit != 0 and graph.generation_overflow.at(offset & ~extra_bit) == null) return error.CorruptCommitGraph;
+            }
+        }
     }
 
     /// The trailing digest, checked when the graph is parsed.
@@ -379,10 +500,6 @@ pub const Graph = struct {
         const time_bits: u34 = @truncate(packed_time);
         const time: i64 = time_bits;
 
-        // `0x70000000` is the format's "no parent", not `0x7fffffff`; the
-        // latter is the mask an edge index is taken under.
-        const no_parent: u32 = 0x7000_0000;
-        const extra_bit: u32 = 0x8000_0000;
         var parents: [2]?u32 = .{ null, null };
         var has_extra = false;
         if (first != no_parent) {

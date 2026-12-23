@@ -474,7 +474,8 @@ pub const Odb = struct {
     /// The optional reachability bitmap, opened on first use and kept while
     /// the packs and the multi-pack index it was found beside are the ones
     /// there.
-    /// Malformed or unsupported optional data falls back to object traversal.
+    /// One that cannot be read, or is malformed or unsupported, is none:
+    /// objects are traversed instead.
     pub fn reachabilityBitmap(db: *Odb, io: Io) ErrorNamespace.Error!?*const reachability.Store {
         const data = db.backendData();
         if (!data.options.use_bitmaps or db.shallow.count() != 0) return null;
@@ -512,12 +513,13 @@ pub const Odb = struct {
         return null;
     }
 
-    /// `opened`, a bitmap that does not read as one taken as none. A refusal
-    /// to read its file is still an error.
-    fn usableBitmap(opened: reachability.Error!?reachability.Store) ErrorNamespace.Error!?reachability.Store {
-        return opened catch |err| {
-            if (opening.readRefusal(err)) return @errorCast(err);
-            return null;
+    /// `opened`, a bitmap that cannot be read or does not read as one taken
+    /// as none, as git warns of it and goes on.
+    fn usableBitmap(opened: reachability.Error!?reachability.Store) (Allocator.Error || Io.Cancelable)!?reachability.Store {
+        return opened catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            else => null,
         };
     }
 
@@ -961,21 +963,18 @@ pub const Odb = struct {
     ///
     /// Looked at on every scan, because a `gc` replaces it along with the
     /// packs it names, and read again only when it is another file. An index
-    /// that does not parse is left out: it is an accelerator, and a
-    /// repository reads the same without one.
+    /// that cannot be read or does not parse is left out: it is an
+    /// accelerator, and a repository reads the same without one.
     fn loadMidx(odb: *Odb, io: Io, source_index: usize) ErrorNamespace.Error!void {
         const source = odb.backendData().sources.items[source_index];
         const pack_dir = source.packDirectory() orelse return;
         // Taken before the read: an index put in place since is another one
         // to the next scan.
-        const found = try fs.validityAt(io, pack_dir, "multi-pack-index");
-        if (!std.meta.eql(found, source.midx_stat)) {
+        const found = try storage.Seen.look(io, pack_dir, "multi-pack-index");
+        if (!std.meta.eql(found, source.midx_seen)) {
             source.dropMidx();
-            source.midx = midx.Index.open(odb.backendData().gpa, io, pack_dir, odb.backendData().kind) catch |err| switch (err) {
-                error.NotAMultiPackIndex, error.UnsupportedMidxVersion, error.ObjectFormatMismatch, error.CorruptMultiPackIndex, error.ChainUnsupported => null,
-                else => |failure| return failure,
-            };
-            source.midx_stat = found;
+            source.midx = try midx.Index.openUsable(odb.backendData().gpa, io, pack_dir, odb.backendData().kind);
+            source.midx_seen = found;
         }
         if (source.midx_matched) return;
         // A scan that failed part way left some of them.
@@ -2242,36 +2241,70 @@ pub const Odb = struct {
     /// The commit-graph of this database's objects, or null where it must
     /// not be believed, as git's `prepare_commit_graph` decides it:
     /// `Options.use_commit_graph` is off, the repository is shallow, or
-    /// replace refs are in force. Also null where there is none it can read:
-    /// one that does not read as a graph is no graph, as git's readers take
-    /// it. The database reads it once and holds it, and reads it again when
-    /// its files are others. The caller deinits what it gets, which stays
-    /// readable until then whatever the database does. For the task that
-    /// owns the database, as its other reads are.
-    pub fn commitGraph(db: *Odb, io: Io) (commit_graph_mod.Graph.Error || ErrorNamespace.Error)!?commit_graph_mod.Graph {
+    /// replace refs are in force. Also null where there is none it can use:
+    /// one that cannot be read or does not read as a graph is passed over,
+    /// as git's readers pass over it (`Graph.openUsable`), and
+    /// `commitGraphStatus` says why. The database reads it once and holds
+    /// it, and reads it again when its files are others. The caller deinits
+    /// what it gets, which stays readable until then whatever the database
+    /// does. For the task that owns the database, as its other reads are.
+    pub fn commitGraph(db: *Odb, io: Io) ErrorNamespace.Error!?commit_graph_mod.Graph {
+        switch (try db.commitGraphStatus(io)) {
+            .turned_off, .shallow, .replaced => return null,
+            .used, .absent, .unreadable, .damaged => {},
+        }
+        return if (db.backendData().commit_graph) |*held| commit_graph_mod.Graph.lend(held) else null;
+    }
+
+    /// Whether `commitGraph` gives a graph now, and why not where it does
+    /// not. A file of it that cannot be read or is damaged is told here and
+    /// is no error of any walk; `commit_graph.Graph.open` and `verify` check
+    /// one. For the task that owns the database, as its other reads are.
+    pub fn commitGraphStatus(db: *Odb, io: Io) ErrorNamespace.Error!commit_graph_mod.Status {
         const data = db.backendData();
         // git's `commit_graph_compatible`: the graph records the parents
         // the commits carry, which a shallow repository does not have and
         // replacements may not.
-        if (!data.options.use_commit_graph or db.shallow.count() != 0) return null;
-        if (try db.replacing(io)) return null;
+        if (!data.options.use_commit_graph) return .turned_off;
+        if (db.shallow.count() != 0) return .shallow;
+        if (try db.replacing(io)) return .replaced;
         const dir = db.objectsDirectory();
         // Taken before the read: a graph put in place since is another one
         // to the next call.
-        const found: [2]?fs.Stat = .{
-            try fs.validityAt(io, dir, "info/commit-graph"),
-            try fs.validityAt(io, dir, "info/commit-graphs/commit-graph-chain"),
+        var found: [3]storage.Seen = .{
+            try storage.Seen.look(io, dir, "info/commit-graph"),
+            try storage.Seen.look(io, dir, "info/commit-graphs/commit-graph-chain"),
+            try lookAtLayer(io, dir, data.commit_graph_status),
         };
-        if (!std.meta.eql(found, data.commit_graph_stat)) {
+        if (!std.meta.eql(found, data.commit_graph_seen)) {
             db.dropCommitGraph();
-            if (try commit_graph_mod.Graph.openUsable(data.gpa, io, dir, data.kind)) |read_now| {
+            var status: commit_graph_mod.Status = .absent;
+            if (try commit_graph_mod.Graph.openUsable(data.gpa, io, dir, data.kind, &status)) |read_now| {
                 var graph = read_now;
                 errdefer graph.deinit();
                 data.commit_graph = try commit_graph_mod.Held.create(data.gpa, graph);
             }
-            data.commit_graph_stat = found;
+            errdefer db.dropCommitGraph();
+            // The list names its layers by what is in them, so one made
+            // readable again changes neither file above.
+            found[2] = try lookAtLayer(io, dir, status);
+            data.commit_graph_status = status;
+            data.commit_graph_seen = found;
         }
-        return if (data.commit_graph) |*held| commit_graph_mod.Graph.lend(held) else null;
+        return data.commit_graph_status;
+    }
+
+    /// The layer of the split graph that `status` says is at fault, as it
+    /// is now.
+    fn lookAtLayer(io: Io, dir: Io.Dir, status: commit_graph_mod.Status) Io.Cancelable!storage.Seen {
+        const layer = switch (status) {
+            .unreadable, .damaged => |fault| fault.layer orelse return .absent,
+            .used, .absent, .turned_off, .shallow, .replaced => return .absent,
+        };
+        var hex: [hash.max_hex_len]u8 = undefined;
+        var path_buf: ["info/commit-graphs/graph-.graph".len + hash.max_hex_len]u8 = undefined;
+        const path = std.mem.print(&path_buf, "info/commit-graphs/graph-{s}.graph", .{layer.hex(&hex)}) catch unreachable; // unreachable: the buffer holds the longest name
+        return storage.Seen.look(io, dir, path);
     }
 
     /// Let the commit-graph go, which the next `commitGraph` then reads.
@@ -2279,7 +2312,8 @@ pub const Odb = struct {
         const data = db.backendData();
         if (data.commit_graph) |*held| held.release();
         data.commit_graph = null;
-        data.commit_graph_stat = .{ null, null };
+        data.commit_graph_status = .absent;
+        data.commit_graph_seen = @splat(.absent);
     }
 
     /// The writable pack directory, made with the shared mode when it is
@@ -7051,7 +7085,7 @@ test "object source discovery keeps alternate and pack read refusals" {
     try expect.failure(error.TruncatedIndex, beside_pack.verify(base));
 }
 
-test "object discovery preserves optional index and hint read resources" {
+test "running out of system resources passes over a multi-pack index, and not a loose object" {
     const Probe = struct {
         fn open(io: Io, dir: Io.Dir) !void {
             var db = try Odb.openAt(std.testing.allocator, io, dir, .sha1, .{});
@@ -7073,7 +7107,9 @@ test "object discovery preserves optional index and hint read resources" {
     const io = faults.io();
     const no_index = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .exact = "multi-pack-index" } } }, .fault = .{ .fail = error.SystemResources }, .times = 0 }};
     try faults.setPlan(&no_index);
-    try expect.failure(error.SystemResources, Probe.open(io, tmp.dir));
+    // An accelerator, which git passes over whatever keeps it from opening.
+    try Probe.open(io, tmp.dir);
+    try std.testing.expect(faults.fired().len != 0);
     var db = try Odb.openAt(std.testing.allocator, base, tmp.dir, .sha1, .{});
     defer db.deinit(base);
     const tree = try db.write(base, .tree, "");

@@ -15,7 +15,6 @@ const graph_mod = @import("../odb/commit_graph.zig");
 const diff = @import("../diff/diff.zig");
 const Oid = hash.Oid;
 const revwalk_mod = @import("../walk/walk.zig");
-const odb_open = @import("../odb/open.zig");
 const sorting = @import("../sorting.zig");
 
 /// Failures leave the old accelerator published and release this writer's locks.
@@ -54,11 +53,11 @@ pub const CommitGraphOptions = struct {
 };
 
 /// A filter `old` holds for `oid` with `settings`, which git keeps rather
-/// than computes again.
-fn heldFilter(old: ?*const graph_mod.Graph, oid: Oid, settings: graph_mod.bloom.Settings) graph_mod.Graph.Error!?[]const u8 {
+/// than computes again. One that does not read is computed again.
+fn heldFilter(old: ?*const graph_mod.Graph, oid: Oid, settings: graph_mod.bloom.Settings) ?[]const u8 {
     const graph = old orelse return null;
-    const position = (try graph.find(oid)) orelse return null;
-    const held = (try graph.changedPaths(position)) orelse return null;
+    const position = (graph.find(oid) catch return null) orelse return null;
+    const held = (graph.changedPaths(position) catch return null) orelse return null;
     if (held.settings.version != settings.version or held.settings.hashes != settings.hashes or held.settings.bits_per_entry != settings.bits_per_entry) return null;
     return held.bytes;
 }
@@ -83,7 +82,7 @@ fn newFilters(arena: Allocator, old: ?*const graph_mod.Graph, selected: []const 
     var computed: u32 = 0;
     for (order) |node| {
         if (computed >= limit) break;
-        if ((try heldFilter(old, node.oid, settings)) != null) continue;
+        if (heldFilter(old, node.oid, settings) != null) continue;
         try chosen.put(arena, node.oid, {});
         computed += 1;
     }
@@ -262,7 +261,7 @@ pub fn writeCommitGraph(gpa: Allocator, io: Io, db: *odb.Odb, tips: []const Oid,
     defer db.resumeReplacements(followed);
     if (db.shallow.count() != 0) return error.ShallowCommitGraph;
     const dir = db.objectsDirectory();
-    var opened = try graph_mod.Graph.openUsable(gpa, io, dir, db.objectFormat());
+    var opened = try graph_mod.Graph.openUsable(gpa, io, dir, db.objectFormat(), null);
     defer if (opened) |*g| g.deinit();
     var old: ?*const graph_mod.Graph = if (opened) |*g| g else null;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -288,7 +287,7 @@ pub fn writeCommitGraph(gpa: Allocator, io: Io, db: *odb.Odb, tips: []const Oid,
         for (node.parents, parents) |parent, *position| position.* = positions.get(parent) orelse (if (retained) |g| try g.find(parent) else null) orelse return error.InvalidGraphInput;
         var changed: []const u8 = &.{};
         if (options.changed_paths) |settings| {
-            if (try heldFilter(old, node.oid, settings)) |held| {
+            if (heldFilter(old, node.oid, settings)) |held| {
                 changed = try arena.dupe(u8, held);
             } else if (anew == null or anew.?.contains(node.oid)) {
                 const parent_tree: ?Oid = if (node.parents.len == 0) null else try gathered.treeOf(node.parents[0]);
@@ -693,10 +692,13 @@ pub const BitmapOptions = struct {
 };
 pub const BitmapError = Error || MidxError || revwalk_mod.Error || object_walk.Error || bitmap_mod.Error || bitmap_store.Error || error{ InvalidBitmapInput, BitmapNotClosed };
 
-fn storedBitmap(gpa: Allocator, io: Io, db: *odb.Odb) BitmapError!?bitmap_store.Store {
-    return bitmap_store.Store.open(gpa, io, db.objectsDirectory(), db.objectFormat()) catch |err| {
-        if (odb_open.readRefusal(err)) return err;
-        return null;
+/// The bitmap there is, whose commits are not walked again; one that cannot
+/// be read or does not read as one is none, as git goes on without it.
+fn storedBitmap(gpa: Allocator, io: Io, db: *odb.Odb) (Allocator.Error || Io.Cancelable)!?bitmap_store.Store {
+    return bitmap_store.Store.open(gpa, io, db.objectsDirectory(), db.objectFormat()) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => null,
     };
 }
 
@@ -830,7 +832,12 @@ fn buildBitmap(gpa: Allocator, io: Io, db: *odb.Odb, checksum: Oid, names: []con
     for (selected) |candidate| {
         @memset(words, 0);
         var reused = false;
-        if (previous_bitmap) |previous| if (try previous.reach(gpa, candidate.oid)) |old_words| {
+        const earlier: ?[]u64 = if (previous_bitmap) |previous| previous.reach(gpa, candidate.oid) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            // Its commits are walked as those of no bitmap are.
+            else => null,
+        } else null;
+        if (earlier) |old_words| {
             defer gpa.free(old_words);
             for (old_words, 0..) |word, i| {
                 var remaining = word;
@@ -843,7 +850,7 @@ fn buildBitmap(gpa: Allocator, io: Io, db: *odb.Odb, checksum: Oid, names: []con
                 }
             }
             reused = true;
-        };
+        }
         if (!reused) try pending.append(arena, candidate.oid);
         try reachFrom(gpa, arena, io, db, .{ .positions = &positions, .cache = &cache, .blobs = types[2] }, &pending, words);
         const encoded = try ewah.write(gpa, words, @intCast(word_count * 64));
@@ -1175,11 +1182,18 @@ pub fn writeConfiguredCommitGraph(gpa: Allocator, io: Io, repo: *repo_mod.Reposi
     var settings: ?graph_mod.bloom.Settings = null;
     // Version 0 reads no filters, so none is carried into the new graph.
     if (version != 0) {
-        var old = try graph_mod.Graph.openUsable(gpa, io, repo.objectDatabase().objectsDirectory(), repo.objectFormat());
+        var old = try graph_mod.Graph.openUsable(gpa, io, repo.objectDatabase().objectsDirectory(), repo.objectFormat(), null);
         defer if (old) |*g| g.deinit();
-        if (old) |*g| if (g.count > 0) if (try g.changedPaths(g.count - 1)) |filter| {
-            settings = filter.settings;
-        };
+        // The settings are the newest file's own: any of its filters that
+        // reads has them.
+        if (old) |*g| {
+            var at = g.count;
+            settings = while (at > g.base_count) {
+                at -= 1;
+                const filter = g.changedPaths(at) catch continue; // one that does not read is computed again
+                break if (filter) |f| f.settings else null;
+            } else null;
+        }
     }
     // `commit-graph write`, which the maintenance task runs, reads
     // `commitGraph.changedPaths` and `commitGraph.maxNewFilters`; gc's and

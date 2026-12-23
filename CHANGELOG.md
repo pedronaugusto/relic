@@ -11,7 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Odb.commitGraph` is null in a shallow repository and with `core.commitGraph=false`, where only replace refs made it null. Migration: open the file with `odb.commit_graph.Graph.open` to read a graph that must not be believed.
 - `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
 - `rev_walk.Walk.graph` and `rev_walk.BaseOptions.graph` are a `rev_walk.GraphUse` and default to the database's commit-graph. Migration: delete the field and the graph opened for it; `.none` reads every commit from its object.
-- `rev_walk.Error`, and the error sets that hold it, have the errors of reading a commit-graph; `transport.bundle.CreateError` and `transport.receive_pack.Error` hold `rev_walk.Error`. Migration: add an `else` or the new names to a switch over them.
+- `transport.bundle.CreateError` and `transport.receive_pack.Error` hold `rev_walk.Error`. Migration: add an `else` or the new names to a switch over them.
 - `rev_walk.Walk.max_tree_depth` is gone; the walk asks its database. Migration: delete the line; without a repository, set `odb.Options.max_tree_depth` or call `odb.Odb.configureReads`.
 - `merge.ort.max_tree_depth` is gone. Migration: call `odb.Odb.maxTreeDepth`; `object.max_tree_depth` is git's default.
 - `worktree.snapshot.Error` has `TreeTooDeep` where it had `TreeDepthExceeded`. Migration: rename it.
@@ -40,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The working-tree engine is `worktree.engine`: `addAll`, `writeTree`, `status`, `checkout`, `resetIndex`, `list`, `applySparse`, `Rules` and the names beside them. Migration: `relic.worktree.addAll` is `relic.worktree.engine.addAll`, and so for each.
 - `index.Index.write` and `writeShared` take `index.FileOptions`, and `lock` leaves `index.WriteOptions`. Migration: for a repository's index use `repo.lockIndex(io)` and `commit`; for your own write `.{ .lock = .{ .sync = .per_file }, .format = options }`.
 - `odb.Odb.openPackDirectory`, `odb.Odb.writePromisor` and `transport.partial.writePromisor` may return `repo.fs.SyncError`: the name of an `objects/pack` they make is synced where packs are. Migration: name its errors in a `switch` without an `else`.
+- `odb.commit_graph.Graph.openUsable` takes a `?*odb.commit_graph.Status`, told what was passed over. Migration: pass `null`.
+- `odb.Odb.commitGraph`, `rev_walk.describe.Error` and `rev_walk.last_modified.Error` no longer hold a commit-graph's own errors, and `Graph.openUsable` and `odb.midx.Index.openUsable` fail only with `OutOfMemory` and `Canceled`. Migration: delete those prongs from a switch; ask `odb.Odb.commitGraphStatus` for the reason.
 
 ### Added
 
@@ -52,12 +54,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `clock` in `rev_walk.describe.Options`, `rev_walk.last_modified.Options`, `rev_walk.path_walk.Options`, `transport.backfill.Options` and `transport.bundle.CreateRequest`.
 - `config.Sources.home`, filled by `config.user.Locations.sources`.
 - `repo.Repository.timestampResolution`: how finely the git directory's file system keeps times, measured once.
+- `odb.Odb.commitGraphStatus` and `odb.commit_graph.Status`: whether the commit-graph is used, and why not.
 
 ### Changed
 
-- Reflog expiry reports a commit-graph file it may not read, as every other reader of one does.
 - Every history walk, merge base and ancestry question reads commits from the commit-graph where git would believe it. As in git, a commit the graph holds is walked though its object is missing.
 - An operation with a `who` reads a revision's `@{<date>}` against that time and zone.
+- `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
 
 ### Fixed
 
@@ -78,6 +81,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Where `core.fsync` covers loose objects, `odb.Odb.syncBatch`, and so every ref and index relic writes, also makes durable a loose object that a write found there already, and one whose write was canceled once it was in place.
 - Where `core.fsync` covers loose objects, `FETCH_HEAD`, `MERGE_HEAD` and the marks `fast.importer.import` exports are written after the objects are durable, name and all.
 - A pack received that is there already is durable, name and all, when the call returns, and so is the name of an `objects/pack` relic makes.
+- A commit-graph, multi-pack index or bitmap that cannot be read or is damaged stops no walk, lookup or writer, as in git; the readable layers of a split commit-graph are used.
+- A changed-path filter or stored bitmap that does not read is computed again by the writers.
 
 ## [0.31.1] - 2026-12-23
 

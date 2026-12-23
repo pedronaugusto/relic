@@ -46,7 +46,6 @@ const worktree = @import("../checkout/checkout.zig");
 const filter = @import("../checkout/filter.zig");
 const gitlink = @import("../discover.zig").gitlink;
 const program = @import("../process.zig").program;
-const commit_graph = @import("../odb/commit_graph.zig");
 const warning = @import("../report.zig").warning;
 const sorting = @import("../sorting.zig");
 
@@ -138,7 +137,7 @@ pub const Error = error{
     BareRepository,
 } || Allocator.Error || odb_mod.Error || object.ParseError || refs_mod.ReadError || repo_mod.Error ||
     rev_parse.Error || worktree.Error || error{ NotACommit, WalkTooLong, TagDepthExceeded } ||
-    index_mod.ReadError || commit_graph.Error;
+    index_mod.ReadError;
 
 const prio_head: u2 = 0;
 const prio_lightweight: u2 = 1;

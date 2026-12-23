@@ -101,11 +101,15 @@ pub const Index = struct {
     /// `RIDX` chunk.
     reverse: ?Rows,
 
-    /// `open`, with an index that does not read as one taken as no index:
-    /// it is an accelerator, the database reads the same without it, and a
-    /// writer replaces it. A refusal to read the file is still an error.
-    pub fn openUsable(gpa: Allocator, io: Io, pack_dir: Io.Dir, kind: hash.Kind) Self.Error!?Index {
-        return open(gpa, io, pack_dir, kind) catch |err| if (refuses(err)) null else err;
+    /// `open`, with an index that cannot be read or does not read as one
+    /// taken as no index: it is an accelerator, the database reads the same
+    /// without it, and a writer replaces it. A check of the file is `open`.
+    pub fn openUsable(gpa: Allocator, io: Io, pack_dir: Io.Dir, kind: hash.Kind) (Allocator.Error || Io.Cancelable)!?Index {
+        return open(gpa, io, pack_dir, kind) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            else => null,
+        };
     }
 
     /// Whether `err` says the bytes are no multi-pack index this release

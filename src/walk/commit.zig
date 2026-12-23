@@ -28,7 +28,7 @@ pub const GraphUse = enum {
 };
 
 /// Errors from opening a `Reader`.
-pub const OpenError = commit_graph.Graph.Error || odb_mod.Error;
+pub const OpenError = odb_mod.Error;
 
 /// Errors from reading a commit.
 pub const Error = error{
@@ -103,10 +103,10 @@ pub const Reader = struct {
     }
 
     /// git's `parse_commit_in_graph`: `oid` from the commit-graph, or `null`
-    /// where the graph does not have it or cannot give it (a row past one of
-    /// its own tables), when the commit is read from its object instead, as
-    /// git falls back. A graph is a shortcut, so only running out of memory
-    /// fails here.
+    /// where the graph does not have it or cannot give it (a generation past
+    /// the greatest there is), when the commit is read from its object
+    /// instead, as git falls back. A graph is a shortcut, so only running
+    /// out of memory fails here.
     pub fn fromGraph(r: *const Reader, gpa: Allocator, oid: Oid) Allocator.Error!?Followed {
         const graph = if (r.graph) |*g| g else return null;
         const position = (graph.find(oid) catch |err| switch (err) {
