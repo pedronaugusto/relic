@@ -74,11 +74,6 @@
         "README.md",
     },
     .dev_dependencies = .{
-        .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.23.1#742fcc09b4b1f5a22f22d7050bfdfb23b18ef9bb",
-            .hash = "preflight-0.23.1-LX1ZwoEuOADMu1kzfkW-04R6AAHtfDV_ctYo7WRDochB",
-        },
-
         .shakedown = .{
             .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.8.2#7a7dce0fff25659118aab308eac96af5e6c8bed0",
             .hash = "shakedown-0.8.2-BR8U48PmHwArA_nlizF01C7IfnVBIKbNUwxHpecE73B-",
@@ -92,6 +87,12 @@
             .url = "https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-freebsd-amd64-v3.8.0.tar.gz",
             .hash = "N-V-__8AAFwI7ABWXaDNgExJuOGAHJ-y2UjpEjpeWt9cMfIs",
             .lazy = true,
+        },
+    },
+    .tools = .{
+        .preflight = .{
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.23.1#742fcc09b4b1f5a22f22d7050bfdfb23b18ef9bb",
+            .hash = "preflight-0.23.1-LX1ZwoEuOADMu1kzfkW-04R6AAHtfDV_ctYo7WRDochB",
         },
     },
 }
