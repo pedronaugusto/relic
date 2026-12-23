@@ -133,12 +133,10 @@ fn detachExpecting(io: Io, repo: *Repository, old: ?Oid, inputs: MoveInputs, log
     try appendHeadLog(io, repo, old, new, log);
 }
 
-/// Remove `AUTO_MERGE` where git's `remove_branch_state` and
-/// `remove_merge_branch_state` do and this library, asked to run no hook,
-/// leaves it: nothing without a runner. git removes it whether or not it is
-/// there, and tells `reference-transaction` each time.
+/// Remove `AUTO_MERGE`, as git's `remove_branch_state` and
+/// `remove_merge_branch_state` do: it need not be there, and
+/// `reference-transaction` is told each time.
 pub fn dropAutoMerge(io: Io, repo: *Repository, runner: ?*hooks.Runner) refs_mod.TransactionError!void {
-    if (runner == null) return;
     try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, runner);
 }
 

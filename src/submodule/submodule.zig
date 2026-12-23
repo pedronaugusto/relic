@@ -2571,9 +2571,9 @@ fn checkoutCommit(
     } else null;
     try tx.commit(io, log);
 
-    const runner = using.hooks orelse return;
     // git's `remove_branch_state` drops it twice.
-    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, runner);
+    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, using.hooks);
+    const runner = using.hooks orelse return;
     const ran = try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch);
     if (ran.failure) |failure| {
         if (options.hook_failure) |out| out.* = failure;

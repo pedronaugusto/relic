@@ -101,6 +101,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, the checkouts of a bisect and of a submodule update, and `commit.stash.push` with no path given.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.

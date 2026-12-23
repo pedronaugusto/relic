@@ -16,6 +16,7 @@ const rebase = @import("../rebase/rebase.zig");
 const merging = @import("merging.zig");
 const sequencer = @import("sequencer.zig");
 const stash = @import("stash.zig");
+const bisect = @import("../rev_walk/bisect.zig");
 
 const Pair = history.Pair;
 const who = history.who;
@@ -93,6 +94,60 @@ test "a clean merge that cannot be committed is left to be concluded or aborted,
         try pair.git.exec(io, &.{ "merge", "--abort" });
         _ = try merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none });
         try history.expectSameState(&pair, io, &merge_state, &main_logs);
+    }
+}
+
+/// Whether `AUTO_MERGE` is there.
+fn hasAutoMerge(io: Io, repo: *testgit.Repo) !bool {
+    var told = try repo.capture(io, &.{ "rev-parse", "--verify", "-q", "AUTO_MERGE" });
+    defer told.deinit(repo.gpa);
+    return told.code == 0;
+}
+
+test "AUTO_MERGE left by a merge goes where git removes it, with no hook to be told" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Step = enum { merge_up_to_date, stash_a_path, stash_nothing, stash_all, bisect_reset };
+    for (std.enums.values(Step)) |step| {
+        errdefer std.debug.print("{t}\n", .{step});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, cleanScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            if (step == .bisect_reset) try r.exec(io, &.{ "bisect", "start", "main", "main~1" });
+            if (step == .stash_a_path or step == .stash_all) try r.writeFile(io, "b", "changed\n");
+            try r.exec(io, &.{ "update-ref", "AUTO_MERGE", "HEAD^{tree}" });
+        }
+        try pair.git.exec(io, switch (step) {
+            .merge_up_to_date => &.{ "merge", "-q", "main~1" },
+            .stash_a_path => &.{ "stash", "push", "-q", "--", "b" },
+            .stash_nothing => &.{ "stash", "push", "-q" },
+            .stash_all => &.{ "stash", "push", "-q" },
+            .bisect_reset => &.{ "bisect", "reset" },
+        });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        switch (step) {
+            .merge_up_to_date => {
+                // `resolve` takes names and object names, not `~`.
+                const before = try pair.ours.run(io, &.{ "rev-parse", "main~1" });
+                defer gpa.free(before);
+                const target = try merging.resolve(gpa, io, &repo, std.mem.trimEnd(u8, before, "\n"));
+                var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .grants = .none });
+                defer outcome.deinit();
+                try expect.equal(.up_to_date, outcome.result);
+            },
+            .stash_a_path => try std.testing.expect(try stash.push(io, &repo, .{ .who = who, .paths = &.{"b"}, .grants = .none }) != null),
+            .stash_nothing => try std.testing.expect(try stash.push(io, &repo, .{ .who = who, .grants = .none }) == null),
+            .stash_all => try std.testing.expect(try stash.push(io, &repo, .{ .who = who, .grants = .none }) != null),
+            .bisect_reset => {
+                var report = try bisect.reset(gpa, io, &repo, null, .{ .who = who, .grants = .none });
+                defer report.deinit();
+            },
+        }
+        const left = try hasAutoMerge(io, &pair.git);
+        try expect.equal(step == .stash_a_path or step == .stash_nothing, left);
+        try expect.equal(left, try hasAutoMerge(io, &pair.ours));
     }
 }
 

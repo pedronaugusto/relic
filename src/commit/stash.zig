@@ -51,6 +51,7 @@ const merge = @import("../merge/merge.zig");
 const three_way = @import("../merge/three_way.zig");
 const diff = @import("../diff/diff.zig");
 const hooks = @import("../hooks.zig");
+const head_mod = @import("../repo/head.zig");
 const fs = @import("../fs/fs.zig");
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
@@ -664,9 +665,11 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // does, so the new stash starts a list rather than joining a broken one.
     if (!try repo.refStore().logExists(gpa, io, ref_name)) try clear(io, repo, .{ .hooks = options.grants.hooks });
     try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
+    // git runs `git reset --hard` here where no path was given, which
+    // removes `AUTO_MERGE`, twice, and moves `ORIG_HEAD` and `HEAD` to where
+    // `HEAD` is. This moves neither of those, and tells of neither.
+    if (options.paths.len == 0) for (0..2) |_| try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
     if (options.grants.hooks != null) try ctx.takeIndex();
-    // git runs `git reset --hard` here, which moves `ORIG_HEAD` and `HEAD`
-    // to where `HEAD` is. This moves neither ref, and tells of neither.
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
     return stash_commit;
