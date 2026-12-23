@@ -13,6 +13,7 @@ pub const GraphUse = @import("walk/walk.zig").GraphUse;
 pub const Sort = @import("walk/walk.zig").Sort;
 pub const Commit = @import("walk/walk.zig").Commit;
 pub const Walk = @import("walk/walk.zig").Walk;
+pub const Range = @import("walk/walk.zig").Range;
 pub const parentsOf = @import("walk/walk.zig").parentsOf;
 pub const mergeBases = @import("walk/walk.zig").mergeBases;
 pub const Pair = @import("walk/walk.zig").Pair;

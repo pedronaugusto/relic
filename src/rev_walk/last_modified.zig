@@ -28,6 +28,7 @@ const diff = @import("../diff/diff.zig");
 const pathspec = @import("../patterns.zig").pathspec;
 const commit_graph = @import("../odb/commit_graph.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const walk_commit = @import("../walk/commit.zig");
 const repo_mod = @import("../repo/repo.zig");
 
@@ -61,6 +62,9 @@ pub const Options = struct {
     trees: bool = false,
     /// `-n`: commits looked at before the next is a boundary.
     max_count: ?usize = null,
+    /// What an `@{<date>}` in `Inputs` is read against; `null` refuses one with
+    /// `error.DateNeedsClock`.
+    clock: ?gitdate.Context = null,
 };
 
 /// One path and the commit that last changed it.
@@ -166,7 +170,7 @@ const LastModified = struct {
     }
 
     fn commitOf(lm: *LastModified, name: []const u8) Error!Oid {
-        return rev_parse.resolve(lm.gpa, lm.io, lm.repo.revisionSource(), try lm.a.print("{s}^{{commit}}", .{name}));
+        return rev_parse.resolve(lm.gpa, lm.io, lm.repo.revisionSource(), try lm.a.print("{s}^{{commit}}", .{name}), .{ .clock = lm.options.clock });
     }
 
     fn node(lm: *LastModified, oid: Oid) Error!*Node {

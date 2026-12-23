@@ -37,6 +37,7 @@ const walk_mod = @import("../walk/walk.zig");
 const patterns = @import("../patterns.zig");
 const filter_spec = @import("../wire.zig").filter_spec;
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
 
@@ -99,6 +100,10 @@ pub const Options = struct {
     /// `object:type=`, `sparse:oid=` and `combine:` of them; another is
     /// `error.FilterNotSupported`.
     filter: ?[]const u8 = null,
+    /// What an `@{<date>}` in a `sparse:oid=` filter's
+    /// name is read against; `null` refuses one with
+    /// `error.DateNeedsClock`.
+    clock: ?gitdate.Context = null,
 };
 
 /// The objects of one kind found at one path.
@@ -178,7 +183,7 @@ pub const PathWalk = struct {
         errdefer pw.deinit();
         if (options.filter) |text| {
             const spec = try filter_spec.parse(pw.arena.allocator(), text);
-            try pw.applyFilter(io, repo, spec);
+            try pw.applyFilter(io, repo, spec, .{ .clock = options.clock });
         }
         try pw.walkCommits(io, inputs, options);
         return pw;
@@ -204,7 +209,7 @@ pub const PathWalk = struct {
     }
 
     /// git's `prepare_filters`.
-    fn applyFilter(pw: *PathWalk, io: Io, repo: *Repository, spec: filter_spec.Spec) Self.Error!void {
+    fn applyFilter(pw: *PathWalk, io: Io, repo: *Repository, spec: filter_spec.Spec, reading: rev_parse.Options) Self.Error!void {
         switch (spec) {
             .blob_none => pw.blobs = false,
             .blob_limit => |limit| {
@@ -224,9 +229,10 @@ pub const PathWalk = struct {
             },
             .sparse_oid => |name| {
                 if (pw.sparse != null) return error.SparseFilterWithPatterns;
-                const oid = rev_parse.resolve(pw.gpa, io, repo.revisionSource(), name) catch |err| switch (err) {
+                const oid = rev_parse.resolve(pw.gpa, io, repo.revisionSource(), name, reading) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Canceled => return error.Canceled,
+                    error.DateNeedsClock => return error.DateNeedsClock,
                     else => return error.SparseBlobMissing,
                 };
                 const found = try pw.db.read(io, oid);
@@ -241,7 +247,7 @@ pub const PathWalk = struct {
                 pw.filter_patterns = loaded;
                 pw.sparse_trees = false;
             },
-            .combine => |parts| for (parts) |part| try pw.applyFilter(io, repo, part),
+            .combine => |parts| for (parts) |part| try pw.applyFilter(io, repo, part, reading),
         }
     }
 

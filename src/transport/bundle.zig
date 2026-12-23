@@ -38,6 +38,7 @@ const config_mod = @import("../config/config.zig");
 const repo_mod = @import("../repo/repo.zig");
 const refs_mod = @import("../refs/refs.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const object_walk = @import("../walk/object/walk.zig");
 const fsck = @import("../object/fsck.zig");
@@ -452,6 +453,10 @@ pub const CreateRequest = struct {
     /// How the pack is built; `null` takes the repository's settings,
     /// `Odb.packOptions`.
     pack: ?odb_mod.PackOptions = null,
+    /// What an `@{<date>}` in `include`,
+    /// `exclude` or `filter` is read against; `null` refuses one with
+    /// `error.DateNeedsClock`.
+    clock: ?gitdate.Context = null,
 };
 
 /// Errors from writing a bundle.
@@ -502,7 +507,7 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
             error.InvalidFilter => return error.InvalidFilter,
         };
         var sparse_seen = false;
-        filter = try walkFilter(a, io, repo, spec, &sparse_seen);
+        filter = try walkFilter(a, io, repo, spec, .{ .clock = request.clock }, &sparse_seen);
         filter_text = try filter_spec.sendForm(a, text);
     }
     const min: Version = if (kind != .sha1 or request.filter != null) .v3 else .v2;
@@ -515,11 +520,11 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
     const Pending = struct { oid: Oid, name: []const u8, negative: bool, commit: ?Oid };
     var pending: std.ArrayList(Pending) = .empty;
     for (request.include) |name| {
-        const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), name);
+        const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), name, .{ .clock = request.clock });
         try pending.append(a, .{ .oid = oid, .name = name, .negative = false, .commit = try commitOf(io, repo, oid) });
     }
     for (request.exclude) |name| {
-        const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), name);
+        const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), name, .{ .clock = request.clock });
         try pending.append(a, .{ .oid = oid, .name = name, .negative = true, .commit = try commitOf(io, repo, oid) });
     }
 
@@ -598,7 +603,7 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
     try w.flush();
 }
 
-fn walkFilter(a: Allocator, io: Io, repo: *Repository, spec: filter_spec.Spec, sparse_seen: *bool) CreateError!object_walk.Filter {
+fn walkFilter(a: Allocator, io: Io, repo: *Repository, spec: filter_spec.Spec, reading: rev_parse.Options, sparse_seen: *bool) CreateError!object_walk.Filter {
     return switch (spec) {
         .blob_none => .blob_none,
         .blob_limit => |v| .{ .blob_limit = v },
@@ -608,11 +613,11 @@ fn walkFilter(a: Allocator, io: Io, repo: *Repository, spec: filter_spec.Spec, s
             // One set of patterns to a walk.
             if (sparse_seen.*) return error.InvalidFilter;
             sparse_seen.* = true;
-            break :blk .{ .sparse = try sparseRules(a, io, repo, name) };
+            break :blk .{ .sparse = try sparseRules(a, io, repo, name, reading) };
         },
         .combine => |parts| blk: {
             const out = try a.alloc(object_walk.Filter, parts.len);
-            for (parts, out) |part, *f| f.* = try walkFilter(a, io, repo, part, sparse_seen);
+            for (parts, out) |part, *f| f.* = try walkFilter(a, io, repo, part, reading, sparse_seen);
             break :blk .{ .combine = out };
         },
     };
@@ -620,10 +625,11 @@ fn walkFilter(a: Allocator, io: Io, repo: *Repository, spec: filter_spec.Spec, s
 
 /// The sparse-checkout patterns in the blob `name` names, by any revision
 /// expression.
-fn sparseRules(a: Allocator, io: Io, repo: *Repository, name: []const u8) CreateError!*ignore.Stack {
-    const oid = rev_parse.resolve(a, io, repo.revisionSource(), name) catch |err| switch (err) {
+fn sparseRules(a: Allocator, io: Io, repo: *Repository, name: []const u8, reading: rev_parse.Options) CreateError!*ignore.Stack {
+    const oid = rev_parse.resolve(a, io, repo.revisionSource(), name, reading) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
+        error.DateNeedsClock => return error.DateNeedsClock,
         else => return error.SparseBlobMissing,
     };
     const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {

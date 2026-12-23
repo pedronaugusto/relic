@@ -37,6 +37,7 @@ const odb_mod = @import("../odb/odb.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const walk_commit = @import("../walk/commit.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
@@ -103,6 +104,10 @@ pub const Options = struct {
     /// Where git's warnings go: a tag whose object calls itself by another
     /// name.
     warnings: ?*warning.Warnings = null,
+    /// What an `@{<date>}` in the revision
+    /// `describe` is given is read against; `null` refuses one with
+    /// `error.DateNeedsClock`.
+    clock: ?gitdate.Context = null,
 };
 
 /// Errors from describing.
@@ -538,7 +543,7 @@ pub const Describer = struct {
 /// The description of what `rev` names, as `git describe <rev>` prints it
 /// without its newline. The result is the caller's.
 pub fn describe(gpa: Allocator, io: Io, repo: *Repository, rev: []const u8, options: Options) Self.Error![]u8 {
-    const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), rev);
+    const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), rev, .{ .clock = options.clock });
     var d = try Describer.init(gpa, io, repo, options);
     defer d.deinit();
     return d.describe(io, oid);

@@ -33,6 +33,7 @@ const config_mod = @import("../config/config.zig");
 const ref_names = @import("../names.zig").ref;
 const remote_mod = @import("../wire.zig").remote;
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const refs_pretty = @import("../pretty/refs.zig");
 const refspec = @import("../wire.zig").refspec;
 const rev_walk = @import("../walk/walk.zig");
@@ -174,7 +175,11 @@ pub fn create(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
         const busy = try head_mod.checkedOutBranches(a, io, repo);
         if (busy.get(ref) != null) return error.BranchCheckedOut;
     }
-    const at = try resolveStart(a, io, repo, start, how == .explicit);
+    const at = try resolveStart(a, io, repo, .{
+        .start = start,
+        .explicit = how == .explicit,
+        .clock = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes },
+    });
     if (options.dry_run) return .{ .arena = arena_state.state, .gpa = gpa, .oid = at.oid, .upstream = null };
 
     var tx = repo.beginRefs();
@@ -197,7 +202,7 @@ pub fn setUpstream(arena: Allocator, io: Io, repo: *Repository, name: []const u8
     const ref = try branchRef(arena, name);
     if ((try repo.refStore().resolve(arena, io, ref)) == null) return error.NoSuchBranch;
     _ = try configuredRebase(repo.configuration());
-    const at = try resolveStart(arena, io, repo, upstream, true);
+    const at = try resolveStart(arena, io, repo, .{ .start = upstream, .explicit = true });
     return setupTracking(arena, io, repo, name, at.ref.?, .explicit);
 }
 
@@ -246,11 +251,24 @@ fn configuredRebase(config: *const config_mod.Config) Self.Error!AutoRebase {
 /// from one that can be tracked.
 pub const Start = struct { oid: Oid, ref: ?[]const u8 };
 
-/// git's `dwim_branch_start`: the commit `start` names, and the branch it
-/// is when it is one a branch can track; `explicit`, as `--track`, it must
-/// be one. The ref is `a`'s.
-pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, start: []const u8, explicit: bool) Self.Error!Start {
-    const named = rev_parse.resolve(a, io, repo.revisionSource(), start) catch |err| switch (err) {
+/// What `resolveStart` is asked.
+pub const StartInputs = struct {
+    /// Any revision; a branch's name, to track it.
+    start: []const u8,
+    /// `--track`: the start must be a branch.
+    explicit: bool = false,
+    /// What an `@{<date>}` in `start` is read against; with `null` such a
+    /// start names nothing.
+    clock: ?gitdate.Context = null,
+};
+
+/// git's `dwim_branch_start`: the commit `inputs.start` names, and the
+/// branch it is when it is one a branch can track; with `inputs.explicit` it
+/// must be one. The ref is `a`'s.
+pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, inputs: StartInputs) Self.Error!Start {
+    const start = inputs.start;
+    const explicit = inputs.explicit;
+    const named = rev_parse.resolve(a, io, repo.revisionSource(), start, .{ .clock = inputs.clock }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return if (explicit) error.UpstreamNotBranch else error.NotAValidObjectName,
@@ -267,7 +285,7 @@ pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, start: []const u8, 
     } else if (explicit) return error.UpstreamNotBranch;
     // The object already found: after `:/` a suffix would be searched for.
     var hex: [hash.max_hex_len]u8 = undefined;
-    const commit = rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{named.hex(&hex)})) catch |err| switch (err) {
+    const commit = rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{named.hex(&hex)}), .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.NotAValidBranchPoint,

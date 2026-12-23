@@ -1360,10 +1360,11 @@ const Negotiation = struct {
     }
 
     /// What a `sparse:oid=` names: any revision expression git's server
-    /// resolves there (`rev_parse.zig`).
+    /// resolves there (`rev_parse.zig`). A date in it names nothing: the
+    /// clock is not read for a client's text.
     fn resolveBlob(n: *Negotiation, name: []const u8) Error!?Oid {
         const s = n.server;
-        return rev_parse.resolve(s.gpa, s.io, s.remote.repo.revisionSource(), name) catch |err| switch (err) {
+        return rev_parse.resolve(s.gpa, s.io, s.remote.repo.revisionSource(), name, .{}) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => null,

@@ -162,7 +162,8 @@ fn converse(gpa: Allocator, io: Io, repo: *repo_mod.Repository, in: *Io.Reader, 
         };
         if (found == null) return refuse(out, "no such ref: {s}", .{name});
     }
-    const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), treeish) catch |err| switch (err) {
+    // The clock is not read for a client's text: a date names nothing.
+    const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), treeish, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return refuse(out, "not a valid object name: {s}", .{treeish}),
     };

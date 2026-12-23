@@ -13,7 +13,8 @@
 //! | `repo.safe` | `Ownership`, `directoryIsSafe`, `bareRepositories` — `safe.directory` and `safe.bareRepository` as git applies them to a repository it discovers: another user's repository opens only where the system, global or command-line settings name it, and a bare one is not discovered under `explicit`. |
 //! | `repo.ident` | `signature` — who an author or committer is, as git's `ident.c` decides: `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, `author.*`, `committer.*`, `user.*`, `EMAIL`, then what the caller says the machine has; under `user.useConfigOnly` a name or email the configuration does not give is refused by name. |
 //! | `repo.state` | The state files an operation keeps in the git directory: written, read and removed in one place. |
-//! | `repo.rev_parse` | git's revision grammar, `@{<date>}` with git's approximate dates included. |
+//! | `repo.rev_parse` | `resolve`, git's revision grammar, `@{<date>}` with git's approximate dates included, read against the clock the caller gives; `range`, `git rev-list`'s arguments (`v1..main`, `a...b`, `^a`, `a^@`, `a^!`, `a^-`), for `rev_walk.Walk.add`. |
+//! | `repo.date` | `Context`, `Expiry`, `parseExpiry`, `approximate`, `Mode`, `Clock`, `LocalZone`, `show` — the time and zone a date is read against, git's approximate dates and expiries, and git's `--date=` modes. |
 //! | `hash` | `Kind` (`sha1`, `sha256`), `Oid`, `Hasher` with `Options` and `nameObject`. The hash is a parameter from the first line, not a width bolted on later. |
 //! | `hash.sha1` | SHA-1 over the processor's own instructions, with the eighty rounds as the fallback and the choice made at run time. |
 //! | `hash.sha1dc` | SHA-1 that checks each block for the signature of a collision. A database asks for it unless `Odb.Options.detect_sha1_collisions` is false; a bare `Hasher` does not. |
@@ -71,7 +72,7 @@
 //! | `diff.similarity` | How much of one blob another is made of, scored exactly as git's rename detection scores it. |
 //! | `diff.stat` | `files`, `write`, `writeSummary`, `Widths.configured` — `--stat` and `--summary` as git writes them, the widths from `diff.statNameWidth` and `diff.statGraphWidth`. |
 //! | `diff.textconv` | `Textconv` — a file's text as its diff driver's `textconv` program writes it, for diff, blame, grep and range-diff; a cache for `cachetextconv`. |
-//! | `rev_walk` | `Walk` and `Walk.count`, `mergeBase`, `mergeBases`, `mergeBasesMany`, `isAncestor`, `parentsOf` — git's date queue and topological order, commit-graph generation numbers, the shallow boundary, and history simplified by paths (`Walk.paths`) as git simplifies it by default. |
+//! | `rev_walk` | `Walk`, `Walk.count`, `Walk.add` of a `Range`, `mergeBase`, `mergeBases`, `mergeBasesMany`, `isAncestor`, `parentsOf` — git's date queue and topological order, commit-graph generation numbers, the shallow boundary, and history simplified by paths (`Walk.paths`) as git simplifies it by default. |
 //! | `rev_walk.bisect` | `start`, `mark`, `nextStep`, `reset`, `log`, `replay`, `run`, `terms`: `git bisect` as git 2.56 does it, with its state files, its choice of commit, skips, `--first-parent`, `--no-checkout`, `--reset-when-found`, terms and pathspecs. |
 //! | `rev_walk.describe` | `describe`, `head`, `Describer`: `git describe` with `--tags`, `--all`, `--long`, `--abbrev`, `--candidates`, `--match`, `--exclude`, `--first-parent`, `--always`, `--dirty`, `--broken`, a blob as `<commit>:<path>`, and `--contains` as `git name-rev` names it. |
 //! | `rev_walk.fork_point` | `forkPoint` — `git merge-base --fork-point`: where a branch forked from a ref, through the ref's log. |

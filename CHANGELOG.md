@@ -19,6 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.peel` is gone. Migration: `repo.objectDatabase().peelTo(io, oid, .any)`, which is never `null` for `.any`.
 - `transport.push`, `transport.fetch` and `transport.bundle` return the error of a commit or a tag that cannot be read. Migration: handle `odb.Odb.Error` and `object.ParseError` where you took such an object for no commit.
 - A tag chain longer than 2048 is `error.TagDepthExceeded` in `pretty.refs` too. Migration: handle it.
+- `repo.rev_parse.resolve` takes `repo.rev_parse.Options` last, and `repo.rev_parse.resolveAt` is gone. Migration: `resolve(gpa, io, source, expr, .{})`, or `.{ .clock = clock }` where you called `resolveAt`.
+- `repo.rev_parse.Clock` is `repo.date.Context`, with the same fields. Migration: use that name.
+- An `@{<date>}` with no clock is `error.DateNeedsClock`; the `Io`'s clock and UTC were used. `repo.Error` and `rev_walk.mailmap.LoadError` gain it, for `attr.tree` and `mailmap.blob`. Migration: give `Options.clock`.
+- `commit.branch.resolveStart` takes `commit.branch.StartInputs`, and `commit.replay.commitNamed` takes who acts. Migration: `resolveStart(a, io, repo, .{ .start = start, .explicit = explicit, .clock = clock })`, `commitNamed(a, io, repo, name, who)`.
 
 ### Added
 
@@ -26,11 +30,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rev_walk.GraphUse`.
 - `odb.Odb.peelTo` with `odb.PeelWant` and `odb.PeelError`: the object, the commit or the tree a tag chain ends at.
 - `odb.Odb.treeEntry` with `odb.TreeEntry` and `odb.TreeEntryError`: what a path below a tree names, as git finds it.
+- `repo.rev_parse.range` with `repo.rev_parse.RangeError`, `rev_walk.Range` and `rev_walk.Walk.add`: `v1..main`, `a...b`, `^a`, `a^@`, `a^!` and `a^-<n>`, walked in `git rev-list`'s order.
+- `repo.date`: the clock and zone a date is read against, expiries, and how a date is shown.
+- `clock` in `rev_walk.describe.Options`, `rev_walk.last_modified.Options`, `rev_walk.path_walk.Options`, `transport.backfill.Options` and `transport.bundle.CreateRequest`.
 
 ### Changed
 
 - Reflog expiry reports a commit-graph file it may not read, as every other reader of one does.
 - Every history walk, merge base and ancestry question reads commits from the commit-graph where git would believe it. As in git, a commit the graph holds is walked though its object is missing.
+- An operation with a `who` reads a revision's `@{<date>}` against that time and zone.
 
 ### Fixed
 
@@ -41,6 +49,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Checkout, status, diff, merge, `describe`, filtered object walks, sparse index expansion, snapshots, LFS fetch and fast-import stop at `core.maxTreeDepth`, as grep and archive do, instead of always at 2048.
 - `repo.rev_parse` reads `<rev>:<dir>/` as the directory, and refuses a path with a slash before it or two in a row, as git does.
 - Tag chains of up to 2048 tags are followed by every operation.
+- `rev_walk.bisect.mark` skips `<a>...<b>`, a range with an empty side, and what a search with `..` in it finds, as `git bisect skip` does.
+- `pretty.refs` returns `error.OutOfMemory` from a revision an atom names.
 
 ## [0.31.1] - 2026-12-23
 

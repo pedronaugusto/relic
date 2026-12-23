@@ -31,6 +31,7 @@ const sequencer = @import("sequencer.zig");
 const ref_names = @import("../names.zig").ref;
 const rev_walk = @import("../walk/walk.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const repo_mod = @import("../repo/repo.zig");
 const refs_mod = @import("../refs/refs.zig");
 const config_mod = @import("../config/config.zig");
@@ -191,7 +192,7 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
         .advance => |name| try gpa.print("replay --advance {s}", .{name}),
         .onto => |onto| blk: {
             // The name as given, not peeled: git's `repo_get_oid_committish`.
-            const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), onto.revision);
+            const oid = try rev_parse.resolve(gpa, io, repo.revisionSource(), onto.revision, .{ .clock = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes } });
             var hex: [hash.max_hex_len]u8 = undefined;
             break :blk try gpa.print("replay --onto {s}", .{oid.hex(&hex)});
         },
@@ -431,15 +432,15 @@ const Run = struct {
     }
 
     fn commitOf(r: *Run, name: []const u8) Error!Oid {
-        return commitNamed(r.a, r.io, r.repo, name);
+        return commitNamed(r.a, r.io, r.repo, name, r.options.who);
     }
 };
 
-/// The commit `name` peels to: git's
-/// `lookup_commit_reference_by_name`.
-pub fn commitNamed(a: Allocator, io: Io, repo: *Repository, name: []const u8) Self.Error!Oid {
+/// The commit `name` peels to, a date in it read against the time and zone
+/// of `who`: git's `lookup_commit_reference_by_name`.
+pub fn commitNamed(a: Allocator, io: Io, repo: *Repository, name: []const u8, who: object.Signature) Self.Error!Oid {
     // All of a name after `:/` is searched for, a suffix too, and what it
     // finds is a commit.
     const peeled = if (std.mem.startsWith(u8, name, ":/")) name else try a.print("{s}^{{commit}}", .{name});
-    return rev_parse.resolve(a, io, repo.revisionSource(), peeled);
+    return rev_parse.resolve(a, io, repo.revisionSource(), peeled, .{ .clock = .{ .now = gitdate.timestamp(who.when_secs), .local_offset_minutes = who.offset_minutes } });
 }

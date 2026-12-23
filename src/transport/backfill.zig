@@ -31,6 +31,7 @@ const sparse = @import("../patterns.zig").sparse;
 const filter_spec = @import("../wire.zig").filter_spec;
 const path_walk = @import("../rev_walk/path_walk.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 const partial = @import("partial.zig");
 
@@ -77,6 +78,10 @@ pub const Options = struct {
     max_age_as_filter: ?i64 = null,
     /// `--filter=<spec>`: see `path_walk.Options.filter`.
     filter: ?[]const u8 = null,
+    /// What an `@{<date>}` in `Inputs` or
+    /// `filter` is read against; `null` refuses one with
+    /// `error.DateNeedsClock`.
+    clock: ?gitdate.Context = null,
     /// What the promisor remote is asked with.
     lazy: partial.Lazy.Options = .{ .means = .none },
 };
@@ -110,9 +115,9 @@ pub fn backfill(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, optio
     }
 
     var include: std.ArrayList(Oid) = .empty;
-    for (inputs.include) |name| try include.append(a, try commitOf(a, io, repo, name));
+    for (inputs.include) |name| try include.append(a, try commitOf(a, io, repo, name, options.clock));
     if (inputs.include.len == 0) {
-        if (commitOf(a, io, repo, "HEAD")) |head| {
+        if (commitOf(a, io, repo, "HEAD", options.clock)) |head| {
             try include.append(a, head);
         } else |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
@@ -120,7 +125,7 @@ pub fn backfill(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, optio
         }
     }
     const exclude = try a.alloc(Oid, inputs.exclude.len);
-    for (inputs.exclude, exclude) |name, *oid| oid.* = try commitOf(a, io, repo, name);
+    for (inputs.exclude, exclude) |name, *oid| oid.* = try commitOf(a, io, repo, name, options.clock);
 
     var lazy = partial.Lazy.init(gpa, repo, options.lazy);
     defer lazy.deinit();
@@ -139,6 +144,7 @@ pub fn backfill(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, optio
         .sparse = if (patterns) |*p| p else null,
         .sparse_trees = true,
         .filter = options.filter,
+        .clock = options.clock,
     });
     defer pw.deinit();
 
@@ -156,8 +162,8 @@ pub fn backfill(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, optio
     return .{ .fetches = lazy.fetches, .objects = lazy.objects };
 }
 
-fn commitOf(a: Allocator, io: Io, repo: *Repository, name: []const u8) rev_parse.Error!Oid {
-    return rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{name}));
+fn commitOf(a: Allocator, io: Io, repo: *Repository, name: []const u8, clock: ?gitdate.Context) rev_parse.Error!Oid {
+    return rev_parse.resolve(a, io, repo.revisionSource(), try a.print("{s}^{{commit}}", .{name}), .{ .clock = clock });
 }
 
 /// One request for the batch; what it brings is then looked at again,

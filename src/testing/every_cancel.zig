@@ -138,10 +138,10 @@ const Sweep = struct {
                 try walk.push(head.oid);
                 while (try walk.next(io)) |_| {}
             },
-            .rev_parse => _ = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}:d/b"),
+            .rev_parse => _ = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}:d/b", .{}),
             .merge_base => {
-                const one = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{commit}");
-                const two = try rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD");
+                const one = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{commit}", .{});
+                const two = try rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD", .{});
                 gpa.free(try walk_mod.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = one, .b = two }, .{}));
             },
             .grep => {
@@ -159,7 +159,7 @@ const Sweep = struct {
             .checkout => {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
-                const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}");
+                const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}", .{});
                 _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(null), .programs = null });
                 try locked.commit(io);
             },

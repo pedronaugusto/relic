@@ -40,6 +40,7 @@ const odb_mod = @import("../odb/odb.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const diff = @import("../diff/diff.zig");
@@ -196,7 +197,8 @@ pub const Notes = struct {
     }
 
     /// `init_notes`: the notes `ref` names, read lazily. A ref that names
-    /// nothing is an empty tree.
+    /// nothing is an empty tree, and one with an `@{<date>}` is
+    /// `error.DateNeedsClock`.
     pub fn open(gpa: Allocator, io: Io, repo: *Repository, ref: []const u8, combine: Combine) Self.Error!Notes {
         const root = try gpa.create(IntNode);
         root.* = .{};
@@ -213,7 +215,7 @@ pub const Notes = struct {
             return err;
         };
         errdefer t.deinit();
-        const tip = rev_parse.resolve(gpa, io, repo.revisionSource(), ref) catch |err| switch (err) {
+        const tip = rev_parse.resolve(gpa, io, repo.revisionSource(), ref, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadRevision => return t,
             else => |e| return e,
@@ -1481,8 +1483,9 @@ fn pairPosition(pairs: []const Pair, obj: Oid) struct { index: usize, occupied: 
 pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, options: MergeOptions) Self.Error!MergeOutcome {
     const local_ref = try refFor(gpa, repo, options.ref);
     defer gpa.free(local_ref);
+    const clock: gitdate.Context = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes };
     // `expand_loose_notes_ref`: a name that resolves stays as it is.
-    const remote_ref = if (rev_parse.resolve(gpa, io, repo.revisionSource(), remote_in)) |_| try gpa.dupe(u8, remote_in) else |err| switch (err) {
+    const remote_ref = if (rev_parse.resolve(gpa, io, repo.revisionSource(), remote_in, .{ .clock = clock })) |_| try gpa.dupe(u8, remote_in) else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => try expandRef(gpa, remote_in),
@@ -1508,7 +1511,7 @@ pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, o
     defer t.deinit();
 
     const local = try repo.refStore().readOid(gpa, io, local_ref);
-    const remote: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), remote_ref) catch |err| switch (err) {
+    const remote: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), remote_ref, .{ .clock = clock }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => blk: {

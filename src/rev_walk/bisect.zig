@@ -46,6 +46,7 @@ const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const head_mod = @import("../repo/head.zig");
@@ -247,9 +248,15 @@ const Ctx = struct {
         return message.onelineSubject(c.a, commit.message);
     }
 
+    /// How a revision is read: a date against the time `Options.who` acts.
+    fn reading(c: *const Ctx) rev_parse.Options {
+        const who = c.options.who;
+        return .{ .clock = .{ .now = gitdate.timestamp(who.when_secs), .local_offset_minutes = who.offset_minutes } };
+    }
+
     /// The commit `rev` names, peeled.
     fn commitOf(c: *Ctx, rev: []const u8) Error!Oid {
-        const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), rev) catch |err| switch (err) {
+        const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), rev, c.reading()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return error.BadRevision,
@@ -416,7 +423,7 @@ fn bisectWrite(c: *Ctx, state: []const u8, rev: []const u8, t: Terms, nolog: boo
         try c.a.print("refs/bisect/{s}-{s}", .{ state, rev })
     else
         return error.InvalidCommand;
-    const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), rev) catch |err| switch (err) {
+    const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), rev, c.reading()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.BadRevision,
@@ -1104,7 +1111,7 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
     if (first_parent) try c.writeState("BISECT_FIRST_PARENT", "\n");
     if (reset_when_found) |mode| try c.writeState("BISECT_RESET_WHEN_FOUND", try std.mem.concat(c.a, u8, &.{ @tagName(mode), "\n" }));
     if (no_checkout) {
-        const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), start_head) catch |err| switch (err) {
+        const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), start_head, c.reading()) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return error.BadHead,
         };
@@ -1129,7 +1136,8 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
 
 /// `git bisect <term> [<rev>...]`, `git bisect skip [<rev>...]`: `state`
 /// is the bad or the good term or `skip`, and `revs` empty means
-/// `BISECT_HEAD` or `HEAD`. A `skip` of `<a>..<b>` skips the range.
+/// `BISECT_HEAD` or `HEAD`. A `skip` of `<a>..<b>` or `<a>...<b>` skips
+/// every commit `git rev-list` gives for it.
 pub const MarkInputs = struct { state: []const u8, revs: []const []const u8 };
 
 pub fn mark(gpa: Allocator, io: Io, repo: *Repository, inputs: MarkInputs, options: Options) Self.Error!Report {
@@ -1142,13 +1150,19 @@ pub fn mark(gpa: Allocator, io: Io, repo: *Repository, inputs: MarkInputs, optio
     var t = try readTerms(&c);
     var expanded: std.ArrayList([]const u8) = .empty;
     if (std.mem.eql(u8, state, "skip")) {
-        // `bisect_skip`: a range is every commit in it.
+        // `bisect_skip`: what holds `..` is every commit `git rev-list`
+        // gives for it.
         for (revs) |rev| {
-            if (std.mem.find(u8, rev, "..")) |dots| {
+            if (std.mem.find(u8, rev, "..") != null) {
+                var range = rev_parse.range(c.gpa, c.io, c.repo.revisionSource(), &.{rev}, c.reading()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Canceled => return error.Canceled,
+                    else => return error.BadRevision,
+                };
+                defer range.deinit();
                 var walk: rev_walk.Walk = .init(c.gpa, c.repo.objectDatabase());
                 defer walk.deinit();
-                try walk.hide(try c.commitOf(rev[0..dots]));
-                try walk.push(try c.commitOf(rev[dots + 2 ..]));
+                try walk.add(range);
                 while (try walk.next(c.io)) |commit| try expanded.append(c.a, try c.hex(commit.oid));
             } else try expanded.append(c.a, rev);
         }
@@ -1878,6 +1892,23 @@ test "bisect waits for good and bad commits, and skips a range, as git does" {
             try expect.failure(error.TooManyBadRevisions, mark(gpa, io, &t.repo, .{ .state = "bad", .revs = &.{ "HEAD", "HEAD~1" } }, test_options));
             try expectReport(&t, io, &.{ "good", "HEAD~4", "HEAD~6" }, mark(gpa, io, &t.repo, .{ .state = "good", .revs = &.{ "HEAD~4", "HEAD~6" } }, test_options));
             try expectReport(&t, io, &.{ "skip", "HEAD~3..HEAD~1" }, mark(gpa, io, &t.repo, .{ .state = "skip", .revs = &.{"HEAD~3..HEAD~1"} }, test_options));
+        }
+    }.inFormat);
+}
+
+test "a skip of any range skips the commits git rev-list gives, as git does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            // Two dots inside a search part nothing: git walks the commit found.
+            for ([_][]const u8{ "side...HEAD~8", "HEAD~8..", "HEAD^{/commi..7}" }) |range| {
+                var t: Twin = undefined;
+                try Twin.init(gpa, io, &t, format, 1);
+                defer t.deinit(io);
+                try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~14" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~14" }, test_options));
+                try expectReport(&t, io, &.{ "skip", range }, mark(gpa, io, &t.repo, .{ .state = "skip", .revs = &.{range} }, test_options));
+            }
         }
     }.inFormat);
 }

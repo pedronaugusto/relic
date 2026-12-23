@@ -225,6 +225,14 @@ pub const Walk = struct {
         try walk.pending.append(walk.gpa, .{ .oid = oid, .hidden = true });
     }
 
+    /// The commits of `range`, in its order, as `push` and `hide` would add
+    /// them. Copied: the range may go before the walk.
+    pub fn add(walk: *Walk, range: Range) Allocator.Error!void {
+        try walk.pending.ensureUnusedCapacity(walk.gpa, range.starts.len);
+        walk.prepared = false;
+        for (range.starts) |start| walk.pending.appendAssumeCapacity(.{ .oid = start.oid, .hidden = start.hidden });
+    }
+
     fn nodeOf(walk: *Walk, oid: Oid) ErrorNamespace.Error!*Node {
         const slot = try walk.nodes.getOrPut(walk.gpa, OidKey.of(oid));
         if (!slot.found_existing) {
@@ -578,6 +586,25 @@ pub const Walk = struct {
     pub fn isHidden(walk: *const Walk, oid: Oid) bool {
         const n = walk.nodes.get(OidKey.of(oid)) orelse return false;
         return n.uninteresting;
+    }
+};
+
+/// Where a walk starts and what it leaves out, in one order: a walk takes
+/// commits of the same date in the order they were given.
+/// `relic.repo.rev_parse.range` reads one from `git rev-list`'s arguments.
+pub const Range = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    /// A commit to walk from, or one `hidden` with all it reaches.
+    pub const Start = struct { oid: Oid, hidden: bool };
+
+    gpa: Allocator,
+    /// The commits, in git's order.
+    starts: []const Start,
+
+    pub fn deinit(r: *Range) void {
+        r.gpa.free(r.starts);
+        r.* = undefined;
     }
 };
 

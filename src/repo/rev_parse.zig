@@ -16,10 +16,15 @@
 //!
 //! `<ref>@{<date>}` and `@{<date>}` pick the reflog entry in force at a
 //! date, read as git's `approxidate` reads it: `yesterday`, `3.days.ago`,
-//! `2023-11-14 22:15`, or seconds since the epoch. `resolve` reads the
-//! time now from the `Io`'s clock and takes a date naming no zone in UTC;
-//! `resolveAt` takes both from the caller. A path relative to a working
-//! directory (`:./x`) is refused; there is none here to be relative to.
+//! `2023-11-14 22:15`, or seconds since the epoch. The time now and the
+//! zone of a date naming none are the caller's, `Options.clock`; only
+//! seconds since the epoch are read without it. A path relative to a
+//! working directory (`:./x`) is refused; there is none here to be relative
+//! to.
+//!
+//! `range` reads what `git rev-list` takes: revisions, those a `^` leaves
+//! out, `<a>..<b>`, `<a>...<b>`, and a commit's parents by `^@`, `^!` and
+//! `^-<n>`.
 
 const Self = @This();
 
@@ -72,25 +77,41 @@ pub const Error = error{
     AmbiguousRevision,
     /// A path relative to a working directory: `:./x`, `HEAD:../x`.
     RelativePathUnsupported,
+    /// `@{<date>}` and no `Options.clock` to read it against.
+    DateNeedsClock,
 } || ere.Error || ResourceError || config_mod.ValueError;
 
-/// What `expr` names in `source`.
-pub fn resolve(gpa: Allocator, io: Io, source: Source, expr: []const u8) Self.Error!Oid {
-    return resolveWith(gpa, io, source, expr, null);
-}
-
-/// The time a reflog's `@{<date>}` is read against.
-pub const Clock = struct {
-    /// The time now.
-    now: Io.Timestamp,
-    /// Minutes east of UTC that a date naming no zone is taken in: git's
-    /// local time.
-    local_offset_minutes: i32 = 0,
+/// How an expression is read.
+pub const Options = struct {
+    /// What `@{<date>}` is read against. `null` refuses such a date with
+    /// `error.DateNeedsClock`, because relic reads no clock.
+    clock: ?gitdate.Context = null,
 };
 
-/// What `expr` names in `source`, with `@{<date>}` read against `clock`.
-pub fn resolveAt(gpa: Allocator, io: Io, source: Source, expr: []const u8, clock: Clock) Self.Error!Oid {
-    return resolveWith(gpa, io, source, expr, clock);
+/// What `expr` names in `source`.
+pub fn resolve(gpa: Allocator, io: Io, source: Source, expr: []const u8, options: Options) Self.Error!Oid {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = options.clock };
+    return r.withContext(expr, .any);
+}
+
+/// Errors from reading a range. `error.NotACommit` is an argument that
+/// names an object which is no commit and no tag of one.
+pub const RangeError = Self.Error || odb_mod.PeelError || rev_walk.Error;
+
+/// `git rev-list`'s arguments, read in order: `A`, `^A`, `A..B`, `A...B`,
+/// `A^@`, `A^!`, `A^-<n>`. An empty side is `HEAD`. An argument whose sides
+/// name nothing is read whole, so `main:a..b` is a path. The result is the
+/// caller's until `deinit`.
+pub fn range(gpa: Allocator, io: Io, source: Source, args: []const []const u8, options: Options) RangeError!rev_walk.Range {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = options.clock };
+    var starts: std.ArrayList(rev_walk.Range.Start) = .empty;
+    errdefer starts.deinit(gpa);
+    for (args) |arg| try r.argument(&starts, arg);
+    return .{ .gpa = gpa, .starts = try starts.toOwnedSlice(gpa) };
 }
 
 /// A short name taken as git takes it for a ref: `repo_dwim_ref`.
@@ -138,13 +159,6 @@ pub fn shortCommit(gpa: Allocator, io: Io, source: Source, digits: []const u8) S
     return r.short(digits, .committish);
 }
 
-fn resolveWith(gpa: Allocator, io: Io, source: Source, expr: []const u8, clock: ?Clock) Error!Oid {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = clock };
-    return r.withContext(expr);
-}
-
 fn revisionError(err: anyerror) Error {
     inline for (@typeInfo(ResourceError).error_set.error_names.?) |name| {
         const resource = @field(ResourceError, name);
@@ -158,10 +172,12 @@ const Resolver = struct {
     a: Allocator,
     io: Io,
     src: Source,
-    /// `null` reads the `Io`'s clock when a date needs it, in UTC.
-    clock: ?Clock,
+    /// What a date is read against, `Options.clock`.
+    clock: ?gitdate.Context,
 
-    fn withContext(r: *Resolver, name: []const u8) Error!Oid {
+    /// git's `get_oid_with_context`: `hint` what an abbreviation with no
+    /// suffix and no path is taken to name.
+    fn withContext(r: *Resolver, name: []const u8, hint: Hint) Error!Oid {
         if (name.len == 0) return error.BadRevision;
         if (name[0] == ':') {
             if (name.len >= 2 and name[1] == '/') return r.oneline(name[2..], null);
@@ -182,7 +198,91 @@ const Resolver = struct {
                 return r.inTree(tree, name[i + 1 ..]);
             }
         }
-        return r.one(name, .any);
+        return r.one(name, hint);
+    }
+
+    /// git's `handle_revision_arg`: the commits `arg` gives, added to
+    /// `starts`.
+    fn argument(r: *Resolver, starts: *std.ArrayList(rev_walk.Range.Start), arg: []const u8) RangeError!void {
+        // Alone it is the path of the directory above, to git.
+        if (std.mem.eql(u8, arg, "..")) return error.BadRevision;
+        if (std.mem.find(u8, arg, "..")) |dots| if (try r.dotted(starts, arg, dots)) return;
+        var text = arg;
+        if (std.mem.cutSuffix(u8, text, "^@")) |of| {
+            if (try r.addParents(starts, of, .{ .hidden = false })) return;
+        }
+        if (std.mem.cutSuffix(u8, text, "^!")) |of| {
+            if (try r.addParents(starts, of, .{ .hidden = true })) text = of;
+        }
+        if (std.mem.find(u8, text, "^-")) |at| {
+            var nth: u31 = 1;
+            const digits = text[at + 2 ..];
+            if (digits.len != 0) {
+                const read = decimal.strtol(digits, 10, 32);
+                if (read.end != digits.len or read.overflow or read.value < 1) return error.BadRevision;
+                nth = std.math.cast(u31, read.value) orelse return error.BadRevision;
+            }
+            if (try r.addParents(starts, text[0..at], .{ .hidden = true, .only = nth })) text = text[0..at];
+        }
+        const hidden = std.mem.startsWith(u8, text, "^");
+        const oid = try r.withContext(if (hidden) text[1..] else text, .committish);
+        try starts.append(r.gpa, .{ .oid = try r.commitAt(oid), .hidden = hidden });
+    }
+
+    /// git's `handle_dotdot`: `<a>..<b>` or `<a>...<b>`, `dots` where the
+    /// dots begin. `false`, with nothing added, where a side names nothing.
+    fn dotted(r: *Resolver, starts: *std.ArrayList(rev_walk.Range.Start), arg: []const u8, dots: usize) RangeError!bool {
+        const after = arg[dots + 2 ..];
+        const symmetric = std.mem.startsWith(u8, after, ".");
+        const left = arg[0..dots];
+        const right = if (symmetric) after[1..] else after;
+        const a_oid = (try r.maybe(if (left.len == 0) "HEAD" else left)) orelse return false;
+        const b_oid = (try r.maybe(if (right.len == 0) "HEAD" else right)) orelse return false;
+        const a_commit = try r.commitAt(a_oid);
+        const b_commit = try r.commitAt(b_oid);
+        if (symmetric) {
+            const bases = try rev_walk.mergeBases(r.gpa, r.io, r.src.odb, .{ .a = a_commit, .b = b_commit }, .{});
+            defer r.gpa.free(bases);
+            for (bases) |base| try starts.append(r.gpa, .{ .oid = base, .hidden = true });
+        }
+        try starts.append(r.gpa, .{ .oid = a_commit, .hidden = !symmetric });
+        try starts.append(r.gpa, .{ .oid = b_commit, .hidden = false });
+        return true;
+    }
+
+    /// Which parents `addParents` adds: every one, or the `only`-th from
+    /// one, and whether they are hidden.
+    const ParentsOf = struct { hidden: bool, only: ?u31 = null };
+
+    /// git's `add_parents_only`: the parents of the commit `text` names, a
+    /// `^` before it turning `which.hidden` round. `false`, with nothing
+    /// added, where it names no commit or one without that parent.
+    fn addParents(r: *Resolver, starts: *std.ArrayList(rev_walk.Range.Start), text: []const u8, which: ParentsOf) RangeError!bool {
+        const turned = std.mem.startsWith(u8, text, "^");
+        const hidden = which.hidden != turned;
+        const oid = (try r.maybe(if (turned) text[1..] else text)) orelse return false;
+        const commit = (try r.src.odb.peelTo(r.io, oid, .commit)) orelse return false;
+        const list = try r.parents(commit);
+        const chosen: []const Oid = if (which.only) |nth| blk: {
+            if (nth > list.len) return false;
+            break :blk list[nth - 1 ..][0..1];
+        } else list;
+        for (chosen) |each| try starts.append(r.gpa, .{ .oid = each, .hidden = hidden });
+        return true;
+    }
+
+    /// The object `text`, a part of an argument, names, or `null` where it
+    /// names none: the argument may still be one revision, whole.
+    fn maybe(r: *Resolver, text: []const u8) Error!?Oid {
+        return r.withContext(text, .committish) catch |err| switch (err) {
+            error.BadRevision, error.RelativePathUnsupported, error.InvalidPattern, error.PatternTooComplex => return null,
+            else => |e| return e,
+        };
+    }
+
+    /// The commit `oid` is or tags.
+    fn commitAt(r: *Resolver, oid: Oid) RangeError!Oid {
+        return (try r.src.odb.peelTo(r.io, oid, .commit)) orelse error.NotACommit;
     }
 
     /// What the place an abbreviation is written in says it names, git's
@@ -395,7 +495,7 @@ const Resolver = struct {
             n = n *| 10 +| (c - '0');
         } else true;
         const at_time: ?i64 = if (!digits)
-            (r.approximate(what) orelse return error.BadRevision)
+            try r.approximate(what)
         else if (n >= 100_000_000)
             @intCast(@min(n, std.math.maxInt(i64))) // clamped to i64's range
         else
@@ -421,9 +521,14 @@ const Resolver = struct {
         return if (old.isZero()) error.BadRevision else old;
     }
 
-    fn approximate(r: *Resolver, text: []const u8) ?i64 {
-        const clock = r.clock orelse Clock{ .now = Io.Clock.real.now(r.io) };
-        return gitdate.approximate(text, .{ .now = clock.now, .local_offset_minutes = clock.local_offset_minutes });
+    /// The seconds the date `text` is. Words that mean nothing are no date,
+    /// with a clock or without.
+    fn approximate(r: *Resolver, text: []const u8) Error!i64 {
+        const clock = r.clock orelse {
+            if (gitdate.approximate(text, .{ .now = gitdate.timestamp(0) }) == null) return error.BadRevision;
+            return error.DateNeedsClock;
+        };
+        return gitdate.approximate(text, clock) orelse error.BadRevision;
     }
 
     /// git's `read_ref_at` by date: the newest entry made at or before

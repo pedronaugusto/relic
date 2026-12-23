@@ -814,7 +814,7 @@ fn bringObjects(
     boundary_change: *BoundaryChange,
     b: Bringing,
 ) Error!Brought {
-    const restrict = try resolveTips(arena, gpa, io, repo, b.options.negotiation_restrict orelse b.remote.negotiation_restrict, "--negotiation-restrict", b.options.warnings);
+    const restrict = try resolveTips(arena, gpa, io, repo, b.options.negotiation_restrict orelse b.remote.negotiation_restrict, "--negotiation-restrict", b.options);
     // git's v0 takes what is common from every ref the server advertised,
     // v2 from those `ls-refs` listed.
     var advertised: ?protocol.RefList = if (session.protocolVersion()) |v| switch (v) {
@@ -823,7 +823,7 @@ fn bringObjects(
     } else null;
     defer if (advertised) |*list| list.deinit();
     const tips = try negotiationTips(arena, gpa, io, repo, b.local_refs, if (advertised) |list| list.refs else b.remote_refs, b.options, .{ .restrict = restrict, .deepen = b.deepen != null });
-    const include = try resolveTips(arena, gpa, io, repo, b.options.negotiation_include orelse b.remote.negotiation_include, "--negotiation-include", b.options.warnings);
+    const include = try resolveTips(arena, gpa, io, repo, b.options.negotiation_include orelse b.remote.negotiation_include, "--negotiation-include", b.options);
     // The objects: everything the map names that is not here whole.
     // Deepening asks again for what is here: its history is what is
     // wanted.
@@ -1093,8 +1093,8 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, repo: *Repository, remote_name: []c
     defer remote.deinit();
     const restrict_names = options.negotiation_restrict orelse remote.negotiation_restrict;
     if (restrict_names.len == 0) return error.NegotiationRestrictNeeded;
-    const restrict = try resolveTips(arena, gpa, io, repo, restrict_names, "--negotiation-restrict", options.warnings);
-    const include = try resolveTips(arena, gpa, io, repo, options.negotiation_include orelse remote.negotiation_include, "--negotiation-include", options.warnings);
+    const restrict = try resolveTips(arena, gpa, io, repo, restrict_names, "--negotiation-restrict", options);
+    const include = try resolveTips(arena, gpa, io, repo, options.negotiation_include orelse remote.negotiation_include, "--negotiation-include", options);
     var session = try openSession(gpa, io, repo, &remote, remote.urls[0], options);
     defer session.deinit(io);
     return session.negotiateOnly(gpa, io, repo.objectDatabase(), .{
@@ -1538,7 +1538,7 @@ fn negotiationAlgorithm(config: *const config_mod.Config) Error!fetch_pack.Negot
 /// nothing passed over), or every ref a pattern matches -- under `refs/`
 /// unless it starts there, `*` crossing `/` -- with git's warning for a
 /// pattern that matches none. `null` for no names.
-fn resolveTips(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, names: []const []const u8, from: []const u8, warnings: ?*warning.Warnings) Error!?[]const Oid {
+fn resolveTips(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, names: []const []const u8, from: []const u8, options: Options) Error!?[]const Oid {
     if (names.len == 0) return null;
     var oids: std.ArrayList(Oid) = .empty;
     var listing: ?refs_mod.Store.Listing = null;
@@ -1548,7 +1548,7 @@ fn resolveTips(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, name
             if (glob.isSpecial(c)) break true;
         } else false;
         if (!glob_like) {
-            const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), name) catch |err| switch (err) {
+            const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), name, .{ .clock = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes } }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
@@ -1568,7 +1568,7 @@ fn resolveTips(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, name
             };
             try oids.append(arena, oid);
         }
-        if (oids.items.len == before) try warning.note(warnings, .{ .negotiation_tip_unmatched = .{ .from = from, .pattern = name } });
+        if (oids.items.len == before) try warning.note(options.warnings, .{ .negotiation_tip_unmatched = .{ .from = from, .pattern = name } });
     }
     return oids.items;
 }

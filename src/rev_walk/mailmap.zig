@@ -54,7 +54,10 @@ pub const Identity = struct {
 };
 
 /// Errors from loading a repository's mailmap.
-pub const LoadError = Allocator.Error || Io.File.Reader.Error || aegis.own.ReadFileError ||
+pub const LoadError = error{
+    /// `mailmap.blob` names its blob by `@{<date>}`: no clock is given here.
+    DateNeedsClock,
+} || Allocator.Error || Io.File.Reader.Error || aegis.own.ReadFileError ||
     error{MalformedValue} || config_mod.PathSettingError || odb_mod.Error;
 
 /// Keys compared as `strcasecmp` compares them: ASCII case folded.
@@ -210,7 +213,8 @@ pub const Mailmap = struct {
     /// (by default `HEAD:.mailmap` in a bare repository), then
     /// `mailmap.file`. One that is missing, cannot be opened, or does not
     /// name a blob is passed over, as git passes over it with an error on
-    /// its standard error.
+    /// its standard error. A `@{<date>}` in `mailmap.blob` is
+    /// `error.DateNeedsClock`.
     pub fn load(gpa: Allocator, io: Io, repo: *Repository) Self.LoadError!Mailmap {
         var m: Mailmap = .init(gpa);
         errdefer m.deinit();
@@ -228,8 +232,8 @@ pub const Mailmap = struct {
             blob_name = try gpa.dupe(u8, "HEAD:.mailmap");
         }
         if (blob_name) |name| blob: {
-            const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), name) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
+            const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), name, .{}) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.DateNeedsClock => |e| return e,
                 else => break :blob,
             };
             const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {

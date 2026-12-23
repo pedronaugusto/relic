@@ -239,7 +239,7 @@ test "another worktree's HEAD and logs are read as git reads them, and a transac
             };
             for (cases) |case| {
                 const theirs = try oidOf(gpa, io, case.git, case.name);
-                const ours = try rev_parse.resolve(gpa, io, case.repo.revisionSource(), case.name);
+                const ours = try rev_parse.resolve(gpa, io, case.repo.revisionSource(), case.name, .{});
                 std.testing.expect(ours.eql(theirs)) catch |err| {
                     std.debug.print("{s} differs\n", .{case.name});
                     return err;

@@ -133,8 +133,8 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
     if (repo.workDirectory() == null) return error.BareRepository;
-    const original = try replay.commitNamed(a, io, repo, inputs.commit);
-    const head = try replay.commitNamed(a, io, repo, "HEAD");
+    const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
+    const head = try replay.commitNamed(a, io, repo, "HEAD", options.who);
     const head_tree = try repo.commitTree(io, head);
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -179,7 +179,7 @@ pub fn reword(gpa: Allocator, io: Io, repo: *Repository, inputs: RewordInputs, o
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try replay.commitNamed(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
     const range = try h.descendants(original);
     const rewritten = try h.commit(original, .{
@@ -207,7 +207,7 @@ pub fn split(gpa: Allocator, io: Io, repo: *Repository, inputs: SplitInputs, opt
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try replay.commitNamed(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
     const range = try h.descendants(original);
     const parents = try parentsOf(a, io, repo, original);
@@ -241,7 +241,7 @@ pub fn drop(gpa: Allocator, io: Io, repo: *Repository, inputs: DropInputs, optio
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const original = try replay.commitNamed(a, io, repo, inputs.commit);
+    const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
     const parents = try parentsOf(a, io, repo, original);
     if (parents.len == 0) return error.CannotDropRoot;
     if (parents.len > 1) return error.MergeCommit;
@@ -304,7 +304,7 @@ const History = struct {
         var include: std.ArrayList([]const u8) = .empty;
         switch (h.options.update_refs) {
             .head => {
-                const head = try replay.commitNamed(h.a, h.io, h.repo, "HEAD");
+                const head = try replay.commitNamed(h.a, h.io, h.repo, "HEAD", h.options.who);
                 if (!try rev_walk.isAncestor(h.gpa, h.io, h.repo.objectDatabase(), .{ .ancestor = original, .descendant = head }, .{})) return error.NotAncestorOfHead;
             },
             .branches => {
@@ -317,7 +317,7 @@ const History = struct {
         var walk: rev_walk.Walk = .init(h.gpa, h.repo.objectDatabase());
         defer walk.deinit();
         walk.ancestry_path = &.{original};
-        for (include.items) |rev| try walk.push(try replay.commitNamed(h.a, h.io, h.repo, rev));
+        for (include.items) |rev| try walk.push(try replay.commitNamed(h.a, h.io, h.repo, rev, h.options.who));
         try walk.hide(original);
         while (try walk.next(h.io)) |walked| {
             if (walked.parents.len > 1) return error.MergeCommit;

@@ -106,6 +106,9 @@ pub const Error = error{
     InvalidSharedMode,
     /// The tree `attr.tree` names nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
+    /// `attr.tree` names its tree by `@{<date>}`: no clock is given where
+    /// attributes are read.
+    DateNeedsClock,
 } || object.ParseError || discover_directory.Error || Allocator.Error || Io.Dir.OpenError || aegis.own.ReadFileError ||
     Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || Io.Dir.WriteFileError ||
     Io.File.OpenError || Io.Writer.Error || Io.File.SyncError ||
@@ -2116,10 +2119,11 @@ pub const Repository = struct {
     /// repository as git documents it, peeled to a tree as git's
     /// `get_tree_entry` peels it. `null` where it is unset or names nothing,
     /// which git then reads as though it were unset; the empty tree where it
-    /// names an object that is no tree-ish, from which git reads nothing.
+    /// names an object that is no tree-ish, from which git reads nothing. A
+    /// `@{<date>}` in it is `error.DateNeedsClock`.
     pub fn attrTree(repo: *Repository, io: Io) Self.Error!?Oid {
         const name = repo.configuration().get("attr.tree") orelse return null;
-        const oid = rev_parse.resolve(repo.data().gpa, io, repo.revisionSource(), name) catch |err| return switch (err) {
+        const oid = rev_parse.resolve(repo.data().gpa, io, repo.revisionSource(), name, .{}) catch |err| return switch (err) {
             error.BadRevision, error.AmbiguousRevision, error.RelativePathUnsupported, error.InvalidPattern, error.PatternTooComplex => null,
             else => |e| e,
         };

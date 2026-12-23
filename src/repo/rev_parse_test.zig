@@ -11,6 +11,7 @@ const hash = @import("../hash/hash.zig");
 const gitdate = @import("../text.zig").date;
 const rev_parse = @import("rev_parse.zig");
 const Repository = @import("repo.zig").Repository;
+const rev_walk = @import("../walk/walk.zig");
 
 const Oid = hash.Oid;
 const testing = std.testing;
@@ -84,7 +85,7 @@ test "every expression reads as git rev-parse reads it" {
             return err;
         };
         defer gpa.free(theirs);
-        const ours = rev_parse.resolve(gpa, io, repo.revisionSource(), expr) catch |err| {
+        const ours = rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{}) catch |err| {
             std.debug.print("relic refuses {s}: {}\n", .{ expr, err });
             return err;
         };
@@ -97,7 +98,7 @@ test "every expression reads as git rev-parse reads it" {
     // What git refuses is refused.
     for ([_][]const u8{ "nowhere", "HEAD~99", "HEAD^3", "HEAD:missing", "v1^{blob}", ":/no such message", "HEAD:f0/deep", "HEAD:/f0", "HEAD:dir//deep" }) |expr| {
         _ = try arena.alloc(u8, 1);
-        const refused = if (rev_parse.resolve(gpa, io, repo.revisionSource(), expr)) |_| false else |_| true;
+        const refused = if (rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{})) |_| false else |_| true;
         try testing.expect(refused);
     }
 }
@@ -116,7 +117,7 @@ fn expectAsGit(r: *testgit.Repo, repo: *Repository, expr: []const u8) !void {
         else => return err,
     };
     defer if (theirs) |t| gpa.free(t);
-    const ours: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), expr) catch |err| switch (err) {
+    const ours: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{}) catch |err| switch (err) {
         error.BadRevision, error.AmbiguousRevision => null,
         else => return err,
     };
@@ -146,7 +147,7 @@ test "a reflog's count ends where the ref was made: past it nothing is named, as
     try r.exec(io, &.{ "checkout", "-q", "--orphan", "apart" });
     try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "three" });
     for ([_][]const u8{ "HEAD@{0}", "HEAD@{2}", "HEAD@{3}", "HEAD@{4}" }) |expr| try expectAsGit(&r, &repo, expr);
-    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD@{1}"));
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD@{1}", .{}));
 }
 
 test "a commit at a shallow repository's boundary has no parents to name, as in git" {
@@ -328,7 +329,7 @@ test "git 2.56, @{push} is what git rev-parse makes of it: push.default, push re
         defer if (theirs) |t| gpa.free(t);
         var repo = try Repository.open(gpa, io, r.dir, .{});
         defer repo.deinit(io);
-        const ours: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), "@{push}") catch |err| switch (err) {
+        const ours: ?Oid = rev_parse.resolve(gpa, io, repo.revisionSource(), "@{push}", .{}) catch |err| switch (err) {
             error.BadRevision => null,
             else => return err,
         };
@@ -355,7 +356,7 @@ test "@{-N} reads the branch a checkout left as a name or an object name, never 
         const theirs = try r.line(io, &.{ "rev-parse", expr });
         defer gpa.free(theirs);
         var hex: [hash.max_hex_len]u8 = undefined;
-        try testing.expectEqualStrings(theirs, (try rev_parse.resolve(gpa, io, repo.revisionSource(), expr)).hex(&hex));
+        try testing.expectEqualStrings(theirs, (try rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{})).hex(&hex));
     }
 
     // A log line naming `@{-1}` as where it came from is no name at all.
@@ -370,10 +371,10 @@ test "@{-N} reads the branch a checkout left as a name or an object name, never 
     try r.writeFile(io, ".git/logs/HEAD", looped);
     r.report_failures = false;
     try expect.failure(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "-q", "@{-1}" }));
-    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "@{-1}"));
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "@{-1}", .{}));
 }
 
-test "a reflog entry chosen by a date is the one git rev-parse chooses" {
+test "a dated revision without a clock is refused, and with one is git's answer" {
     const gpa = testing.allocator;
     const io = testing.io;
     var r = try testgit.Repo.init(gpa, io, &.{});
@@ -420,7 +421,7 @@ test "a reflog entry chosen by a date is the one git rev-parse chooses" {
             return err;
         };
         defer gpa.free(theirs);
-        const ours = rev_parse.resolveAt(gpa, io, repo.revisionSource(), expr, .{ .now = gitdate.timestamp(now) }) catch |err| {
+        const ours = rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{ .clock = .{ .now = gitdate.timestamp(now) } }) catch |err| {
             std.debug.print("relic refuses {s}: {}\n", .{ expr, err });
             return err;
         };
@@ -433,9 +434,111 @@ test "a reflog entry chosen by a date is the one git rev-parse chooses" {
     // Words that mean nothing are no date, for git and here.
     r.report_failures = false;
     try expect.failure(error.GitFailed, r.run(io, &.{ "rev-parse", "--verify", "--quiet", "main@{whenever}" }));
-    try expect.failure(error.BadRevision, rev_parse.resolveAt(gpa, io, repo.revisionSource(), "main@{whenever}", .{ .now = gitdate.timestamp(now) }));
-    // Without a clock the `Io`'s is read.
-    _ = try rev_parse.resolve(gpa, io, repo.revisionSource(), "main@{yesterday}");
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "main@{whenever}", .{ .clock = .{ .now = gitdate.timestamp(now) } }));
+    try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "main@{whenever}", .{}));
+    // Without a clock a date is refused, in a range too; seconds need none.
+    for ([_][]const u8{ "main@{yesterday}", "@{2.days.ago}", "HEAD@{now}~1" }) |expr| {
+        try expect.failure(error.DateNeedsClock, rev_parse.resolve(gpa, io, repo.revisionSource(), expr, .{}));
+    }
+    try expect.failure(error.DateNeedsClock, rev_parse.range(gpa, io, repo.revisionSource(), &.{"main@{yesterday}..main"}, .{}));
+    const by_seconds = try rev_parse.resolve(gpa, io, repo.revisionSource(), cases[8], .{});
+    const with_clock = try rev_parse.resolve(gpa, io, repo.revisionSource(), cases[8], .{ .clock = .{ .now = gitdate.timestamp(now) } });
+    try testing.expect(by_seconds.eql(with_clock));
+}
+
+/// The names of the commits `args` gives, a line each, as `git rev-list`
+/// writes them.
+fn listed(repo: *Repository, args: []const []const u8) ![]u8 {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var walk: rev_walk.Walk = .init(gpa, repo.objectDatabase());
+    defer walk.deinit();
+    {
+        // Gone before the walk is: `add` copies it.
+        var given = try rev_parse.range(gpa, io, repo.revisionSource(), args, .{});
+        defer given.deinit();
+        try walk.add(given);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    while (try walk.next(io)) |commit| {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        try out.print(gpa, "{s}\n", .{commit.oid.hex(&hex)});
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "every range form gives rev-list's commits in rev-list's order" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    // `one` and `two` have two merge bases, and the commits side by side
+    // have the same date, so that the order they are given in shows.
+    // `octo` has three parents; `main` holds a gitlink at `a..b`.
+    const History = struct { branch: []const u8, minute: u32, message: []const u8, links: []const u8 = "" };
+    const history = [_]History{
+        .{ .branch = "root", .minute = 0, .message = "root" },
+        .{ .branch = "one", .minute = 1, .message = "one base", .links = "from :1\n" },
+        .{ .branch = "two", .minute = 1, .message = "two base", .links = "from :1\n" },
+        .{ .branch = "one", .minute = 2, .message = "one merge", .links = "from :2\nmerge :3\n" },
+        .{ .branch = "two", .minute = 2, .message = "two merge", .links = "from :3\nmerge :2\n" },
+        .{ .branch = "one", .minute = 3, .message = "left..right", .links = "from :4\n" },
+        .{ .branch = "two", .minute = 3, .message = "two tip", .links = "from :5\n" },
+        .{ .branch = "three", .minute = 3, .message = "three tip", .links = "from :1\n" },
+        .{ .branch = "octo", .minute = 4, .message = "octopus", .links = "from :6\nmerge :7\nmerge :8\n" },
+        .{ .branch = "main", .minute = 4, .message = "main tip", .links = "from :9\nM 160000 :6 a..b\n" },
+    };
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    for (history, 1..) |commit, number| {
+        try stream.print(gpa, "commit refs/heads/{s}\nmark :{d}\ncommitter A <a@example.com> {d} +0000\ndata {d}\n{s}\n{s}\n", .{
+            commit.branch, number, 1_700_000_000 + commit.minute * 60, commit.message.len, commit.message, commit.links,
+        });
+    }
+    try stream.appendSlice(gpa, "tag v1\nfrom :2\ntagger A <a@example.com> 1700000000 +0000\ndata 0\n\ndone\n");
+    gpa.free(try r.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const cases = [_][]const []const u8{
+        &.{"main"},                 &.{ "one", "two" }, &.{ "two", "one" },      &.{ "^one", "two" },
+        &.{ "two", "^one" },        &.{"one..two"},     &.{"two..one"},          &.{"one...two"},
+        &.{"two...one"},            &.{"one.."},        &.{"..one"},             &.{"one..."},
+        &.{"...one"},               &.{"..."},          &.{"v1..main"},          &.{"v1...three"},
+        &.{"octo^@"},               &.{"octo^!"},       &.{"octo^-"},            &.{"octo^-1"},
+        &.{"octo^-2"},              &.{"octo^-3"},      &.{ "main", "^octo^@" }, &.{ "main", "^v1^@" },
+        &.{"^octo^!"},              &.{"root^!"},       &.{"main~1..main"},      &.{ "one..two", "octo^-" },
+        &.{ "three", "one...two" },
+        // Two dots that part nothing: in a path and in what is searched for.
+        &.{"main:a..b"},    &.{":/left..right"},     &.{"main^{/left..right}"},
+        &.{ "two", "^main:a..b" },
+    };
+    for (cases) |args| {
+        errdefer std.log.err("rev-list {any} differs", .{args});
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.append(gpa, "rev-list");
+        try argv.appendSlice(gpa, args);
+        const theirs = try r.run(io, argv.items);
+        defer gpa.free(theirs);
+        const ours = try listed(&repo, args);
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+    }
+    // What git refuses is refused.
+    r.report_failures = false;
+    for ([_][]const u8{
+        "..",      "nowhere..one", "one..nowhere", "^one..two", "octo^-4", "octo^-0",
+        "octo^-x", "octo^-1x",     "root^-",       "one^@^@",   "one^!^!", "main:x..y",
+    }) |arg| {
+        errdefer std.log.err("rev-list {s} is not refused by both", .{arg});
+        try expect.failure(error.GitFailed, r.run(io, &.{ "rev-list", arg }));
+        try expect.failure(error.BadRevision, rev_parse.range(gpa, io, repo.revisionSource(), &.{arg}, .{}));
+    }
+    // A range is of commits.
+    try expect.failure(error.NotACommit, rev_parse.range(gpa, io, repo.revisionSource(), &.{"main^{tree}"}, .{}));
+    try expect.failure(error.NotACommit, rev_parse.range(gpa, io, repo.revisionSource(), &.{"one..main^{tree}"}, .{}));
 }
 
 test "revision parsing preserves allocation resource failures" {
@@ -451,8 +554,14 @@ test "revision parsing preserves allocation resource failures" {
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "refs/heads/main", .data = text });
     const Check = struct {
         fn run(allocator: Allocator, repository: *Repository, expr: []const u8, expected: Oid) !void {
-            const got = try rev_parse.resolve(allocator, std.testing.io, repository.revisionSource(), expr);
+            const got = try rev_parse.resolve(allocator, std.testing.io, repository.revisionSource(), expr, .{});
             try std.testing.expect(got.eql(expected));
+        }
+
+        fn ranged(allocator: Allocator, repository: *Repository, arg: []const u8, starts: usize) !void {
+            var given = try rev_parse.range(allocator, std.testing.io, repository.revisionSource(), &.{arg}, .{});
+            defer given.deinit();
+            try expect.equal(starts, given.starts.len);
         }
     };
     {
@@ -464,6 +573,10 @@ test "revision parsing preserves allocation resource failures" {
     {
         var no_resize = shakedown.alloc.NoResize.init(std.testing.allocator);
         try std.testing.checkAllAllocationFailures(no_resize.allocator(), Check.run, .{ &repo, parent_expr, try Oid.parse(.sha1, &@as([40]u8, @splat('1'))) });
+    }
+    {
+        var no_resize = shakedown.alloc.NoResize.init(std.testing.allocator);
+        try std.testing.checkAllAllocationFailures(no_resize.allocator(), Check.ranged, .{ &repo, "HEAD^!", @as(usize, 2) });
     }
 }
 
@@ -480,8 +593,10 @@ test "revision parsing preserves I/O and cancellation resource failures" {
     for ([_]Io.File.ReadPositionalError{ error.InputOutput, error.Canceled }) |failure| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = failure }, .times = 0 }};
         try faults.setPlan(&plan);
-        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "HEAD"));
-        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "@{0}"));
+        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "HEAD", .{}));
+        try expect.failure(failure, rev_parse.resolve(gpa, failing_io, repo.revisionSource(), "@{0}", .{}));
+        // A side that cannot be read is not one that names nothing.
+        try expect.failure(failure, rev_parse.range(gpa, failing_io, repo.revisionSource(), &.{"HEAD.."}, .{}));
     }
 }
 
@@ -502,11 +617,11 @@ test "a walk back from a commit reads each commit once per repository handle" {
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
     var hex: [hash.max_hex_len]u8 = undefined;
-    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~25")).hex(&hex));
+    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~25", .{})).hex(&hex));
     // Every object here is in the one pack, and every read of one asks it.
     const before = repo.objectDatabase().stats.pack_scans;
-    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~25")).hex(&hex));
-    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~24^")).hex(&hex));
+    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~25", .{})).hex(&hex));
+    try testing.expectEqualStrings(expected, (try rev_parse.resolve(gpa, io, repo.revisionSource(), "main~24^", .{})).hex(&hex));
     // Each expression asks the object it starts from, and `^` the one it
     // starts from, for its type; no commit is read again.
     try testing.expect(repo.objectDatabase().stats.pack_scans - before <= 3);

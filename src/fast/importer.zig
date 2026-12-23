@@ -1055,7 +1055,7 @@ const Importer = struct {
         // Text that is no full object id is a name, which rev_parse resolves below.
         const full: ?Oid = Oid.parse(imp.kind, text) catch null;
         if (full) |oid| return oid;
-        return rev_parse.resolve(imp.gpa, imp.io, imp.repo.revisionSource(), text) catch |err| switch (err) {
+        return rev_parse.resolve(imp.gpa, imp.io, imp.repo.revisionSource(), text, .{ .clock = .{ .now = gitdate.timestamp(imp.options.who.when_secs), .local_offset_minutes = imp.options.who.offset_minutes } }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return error.BadRevision,

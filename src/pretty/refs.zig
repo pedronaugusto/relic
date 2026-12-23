@@ -91,7 +91,8 @@ pub const Error = errors: {
         /// A date mode git does not know.
         UnknownDateFormat,
         /// A `relative` or `human` date, or a `-local` one, with no clock or
-        /// zone in the `Context`.
+        /// zone in the `Context`; or `@{<date>}` in a revision an atom names,
+        /// with no clock there.
         DateNeedsClock,
         /// A signature atom for a signed commit, with no `signer`.
         SignatureNeedsSigner,
@@ -213,7 +214,8 @@ pub const Context = struct {
     /// needs none.
     signer: ?*signing.Signer = null,
     /// The time now and the local zone, for `relative`, `human` and
-    /// `-local` dates.
+    /// `-local` dates, and for an `@{<date>}` in a revision an atom names,
+    /// read in UTC where no zone is given.
     clock: gitdate.Clock = .{},
     /// Whether `%(color:...)` writes its colour, as git's `want_color`
     /// decides it for the command: `git for-each-ref` reads no setting
@@ -1084,8 +1086,8 @@ pub const Listing = struct {
             .@"ahead-behind", .@"is-base" => {
                 const text = arg orelse return error.BadFieldArgument;
                 atom.base_name = text;
-                const resolved = revparse_mod.resolve(l.gpa, l.io, l.repo.revisionSource(), text) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
+                const resolved = revparse_mod.resolve(l.gpa, l.io, l.repo.revisionSource(), text, l.reading()) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.DateNeedsClock => |e| return e,
                     else => return error.UnknownCommit,
                 };
                 atom.base = (try l.peelToCommit(resolved)) orelse return error.UnknownCommit;
@@ -1347,10 +1349,18 @@ pub const Listing = struct {
         return x.place < y.place;
     }
 
+    /// How a revision an atom names is read: a date against the context's
+    /// clock.
+    fn reading(l: *const Listing) revparse_mod.Options {
+        const now = l.context.clock.now orelse return .{};
+        const offset = if (l.context.clock.local) |zone| zone.at(gitdate.seconds(now)).offset_minutes else 0;
+        return .{ .clock = .{ .now = now, .local_offset_minutes = offset } };
+    }
+
     /// The commit `name` names, as git's `lookup_commit_reference_by_name`.
     fn commitByName(l: *Listing, name: []const u8) ErrorNamespace.Error!?Oid {
-        const resolved = revparse_mod.resolve(l.gpa, l.io, l.repo.revisionSource(), name) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+        const resolved = revparse_mod.resolve(l.gpa, l.io, l.repo.revisionSource(), name, l.reading()) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.DateNeedsClock => |e| return e,
             else => return null,
         };
         return l.peelToCommit(resolved);

@@ -64,6 +64,7 @@ const merging = @import("../commit/merging.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
 const hooks_mod = @import("../hooks.zig");
 const warning = @import("../report.zig").warning;
+const gitdate = @import("../text.zig").date;
 
 const Oid = hash.Oid;
 const Index = index_mod.Index;
@@ -2982,7 +2983,10 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    const start = try branch_mod.resolveStart(arena, io, repo, at.start, false);
+    const start = try branch_mod.resolveStart(arena, io, repo, .{
+        .start = at.start,
+        .clock = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes },
+    });
     const tracking = at.tracking orelse start.ref;
     const how = at.track orelse try branch_mod.configuredTrack(repo.configuration());
     // What `submodule_create_branch` passes on: `--no-track`,
