@@ -248,7 +248,7 @@ test "git's partial clone is checked out by relic, which fetches what it reads f
     lazy.install();
     try lazy.prefetchTree(io, head);
     _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = head }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     try expect.equal(@as(u32, 1), lazy.fetches);
     try expectSame(gpa, io, twins.by_git, twins.by_relic, true);
 }
@@ -413,7 +413,7 @@ test "a promised object is fetched from the next promisor remote when one fails,
     lazy.install();
     try lazy.prefetchTree(io, head);
     _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = head }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     try expectSame(gpa, io, twins.by_git, twins.by_relic, true);
 
     // With no promisor remote that has them, the read fails by name.

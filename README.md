@@ -101,16 +101,16 @@ rules.attrs = &attrs;
 // Stage the working tree. An entry whose recorded stat still matches is
 // neither opened nor hashed, so a second call over an unchanged tree
 // costs a walk and nothing else.
-var index = try repo.openIndex(io);
-defer index.deinit();
-const staged = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
+var locked = try repo.lockIndex(io);
+defer locked.deinit(io);
+const staged = try relic.worktree.engine.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
 std.debug.assert(staged.added == 3);
 
 // Write the tree, through the cache tree, and the index that describes
-// it. The index goes through `index.lock`; a lock another writer holds
-// is `error.LockHeld` and is never broken.
-const tree = try relic.worktree.writeTree(gpa, io, &index, repo.objectDatabase());
-try index.write(io, repo.gitDirectory(), "index", .{});
+// it. `index.lock` was held from the read on; a lock another writer
+// holds is `error.LockHeld` and is never broken.
+const tree = try relic.worktree.engine.writeTree(gpa, io, &locked.index, repo.objectDatabase());
+try locked.commit(io);
 
 // A commit object, with no ref moved: moving one is a transaction.
 const commit = try repo.writeCommit(io, .{
@@ -134,8 +134,8 @@ std.debug.assert(head.oid.eql(commit));
 
 // Change a file, stage it, and write a second tree.
 try dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void {\n    work();\n}\n" });
-_ = try relic.worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
-const second = try relic.worktree.writeTree(gpa, io, &index, repo.objectDatabase());
+_ = try relic.worktree.engine.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
+const second = try relic.worktree.engine.writeTree(gpa, io, &locked.index, repo.objectDatabase());
 
 // What changed, as values rather than as text.
 var changes = try relic.diff.tree(gpa, io, repo.objectDatabase(), .{ .old = tree, .new = second }, .{});
@@ -152,7 +152,7 @@ std.debug.assert(std.mem.startsWith(u8, patch.written(), "diff --git a/src/main.
 
 // Put the first tree back: files the tree lacks go, changed ones are
 // rewritten, and untracked and ignored files are left alone.
-const restored = try relic.worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .programs = null });
+const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .programs = null });
 std.debug.assert(restored.written == 1);
 
 // A blob of any length is read as it is stored, as `git cat-file`
@@ -704,7 +704,8 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `index` | `Index.read` / `write` / `toBytes`, `Entry`, `CacheTree`, `ResolveUndo`, `RawExtension`. Versions 2, 3 and 4. |
 | `index.sparse` | The sparse index. |
 | `index.untracked` | The untracked cache, git's `UNTR`: read, kept true as entries come and go, and written. |
-| `worktree` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`. |
+| `worktree` | The working tree: the engine, and what it is made of. |
+| `worktree.engine` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`: over a directory, an index and an object database, under the `Rules` a repository gives. |
 | `worktree.sparse_checkout` | `git sparse-checkout` as an operation: `set`, `add`, `reapply`, `disable`, `init` and `list`. |
 | `worktree.linked` | `list`, `add`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair`, each worktree's refs in the repository's ref format. |
 | `worktree.snapshot` | `Store`, `capture`, `adoptTree`, `restore`, `diff`: working trees whose complete Git object closure belongs to a private store. |

@@ -528,7 +528,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
         defer index.deinit();
         const added = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
         try std.testing.expect(added.streamed_pack != null);
-        try index.write(io, repo.gitDirectory(), "index", .{});
+        try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     }
     const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{ .filters = null, .programs = null });
     const stored = try ours.line(io, &.{ "rev-parse", "HEAD:big.txt" });

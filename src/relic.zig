@@ -45,7 +45,8 @@
 //! | `index` | `Index.read` / `write` / `toBytes`, `Entry`, `CacheTree`, `ResolveUndo`, `RawExtension`. Versions 2, 3 and 4. |
 //! | `index.sparse` | The sparse index. |
 //! | `index.untracked` | The untracked cache, git's `UNTR`: read, kept true as entries come and go, and written. |
-//! | `worktree` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`. |
+//! | `worktree` | The working tree: the engine, and what it is made of. |
+//! | `worktree.engine` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`: over a directory, an index and an object database, under the `Rules` a repository gives. |
 //! | `worktree.sparse_checkout` | `git sparse-checkout` as an operation: `set`, `add`, `reapply`, `disable`, `init` and `list`. |
 //! | `worktree.linked` | `list`, `add`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair`, each worktree's refs in the repository's ref format. |
 //! | `worktree.snapshot` | `Store`, `capture`, `adoptTree`, `restore`, `diff`: working trees whose complete Git object closure belongs to a private store. |

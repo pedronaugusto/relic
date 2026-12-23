@@ -14,5 +14,6 @@ pub const Split = @import("index/index.zig").Split;
 pub const ResolveUndo = @import("index/index.zig").ResolveUndo;
 pub const ReadOptions = @import("index/index.zig").ReadOptions;
 pub const WriteOptions = @import("index/index.zig").WriteOptions;
+pub const FileOptions = @import("index/index.zig").FileOptions;
 pub const Index = @import("index/index.zig").Index;
 pub const Error = @import("index/index.zig").Error;

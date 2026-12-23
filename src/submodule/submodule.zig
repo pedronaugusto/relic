@@ -816,7 +816,7 @@ fn statusInto(
 // The superproject's status: what `worktree.status` asks
 //=========================================================================
 
-/// Answers `worktree.status`'s question about each populated submodule the
+/// Answers `worktree.engine.status`'s question about each populated submodule the
 /// way `git status` does.
 ///
 /// The ignore setting comes from `ProbeOptions.ignore` when given, which is
@@ -837,7 +837,7 @@ pub const StatusProbe = struct {
     modules: Gitmodules,
     options: ProbeOptions,
     depth: u32,
-    /// What went wrong when `worktree.status` returned
+    /// What went wrong when `worktree.engine.status` returned
     /// `error.SubmoduleUnreadable`.
     failure: ?Failure = null,
     interface: worktree.SubmoduleProbe,
@@ -919,7 +919,7 @@ pub const StatusProbe = struct {
         p.* = undefined;
     }
 
-    /// The interface `worktree.StatusOptions.submodules` takes. The probe
+    /// The interface `worktree.engine.StatusOptions.submodules` takes. The probe
     /// must outlive the status call, and not move once this is handed out.
     pub fn probe(p: *StatusProbe) *worktree.SubmoduleProbe {
         return &p.interface;
@@ -2665,7 +2665,7 @@ pub const MoveError = Error || three_way.Error;
 
 /// git's `submodule_move_head`: what moves a submodule when a checkout, a
 /// reset or a merge under `--recurse-submodules` writes or removes its
-/// gitlink. `submodules` is what `worktree.Rules.submodules`,
+/// gitlink. `submodules` is what `worktree.engine.Rules.submodules`,
 /// `reset.Options.submodules` and `three_way.Options.submodules` take.
 ///
 /// Only an active submodule moves, and one moved from a commit only where

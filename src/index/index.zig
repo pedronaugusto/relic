@@ -758,17 +758,11 @@ pub const WriteOptions = struct {
     /// keeps one, and so that a caller writing for a particular reader can
     /// say how many.
     entry_offset_blocks: ?u32 = null,
-    /// How the lock behaves: whether to wait for a contended one, and how
-    /// hard to push the bytes towards the disk before the rename.
-    /// How the lock is taken and synced. The default syncs the index, as
-    /// relic's `core.fsync` default does; `Repository.indexLock` gives what
-    /// the repository's configuration says.
-    lock: fs.LockFile.Options = .{ .sync = .per_file },
     /// Whether a racily clean entry's file holds something other than the
     /// entry says. Given, a racy entry is smudged only when it does, which
     /// is git's rule, and an index read and written back keeps its bytes;
     /// without it every racy entry is smudged, which is safe and costs the
-    /// next status a hash of each. `Repository.writeIndex` gives one.
+    /// next status a hash of each. `LockedIndex.commit` gives one.
     racy: ?*const Racy = null,
 
     /// See `racy`.
@@ -786,6 +780,16 @@ pub const WriteOptions = struct {
         v3,
         v4,
     };
+};
+
+/// How an index is put into a file of its own.
+pub const FileOptions = struct {
+    /// How the file's lock is taken, and how hard the bytes are pushed
+    /// towards the disk before the rename. `Repository.indexLock` gives what
+    /// a repository's configuration says.
+    lock: fs.LockFile.Options,
+    /// What the bytes are.
+    format: WriteOptions = .{},
 };
 
 /// The index.
@@ -859,7 +863,7 @@ pub const Index = struct {
     /// status writes the index then, and only then for the monitor's sake;
     /// the token of an answer that changed nothing else is not kept.
     fsmonitor_changed: bool = false,
-    /// Whether `worktree.status` put a file's new stat in an entry whose
+    /// Whether `worktree.engine.status` put a file's new stat in an entry whose
     /// content had not changed: git's refresh, whose index `git status`
     /// and `git diff` write when they can (`refresh_index_quietly`,
     /// `repo_update_index_if_able`), so the next look takes the shortcut.
@@ -1732,17 +1736,17 @@ pub const Index = struct {
     }
 
     /// git's `write_shared_index`: every entry written, with no extension
-    /// but the offset tables `options` asks for, into `sharedindex.<hex>`
+    /// but the offset tables `options.format` asks for, into `sharedindex.<hex>`
     /// in `git_dir`, named by its checksum, which becomes the split
     /// index's base; each entry is then shared at its place. Returns the
     /// new file's modification time, which is the time its expiry counts
     /// from.
-    pub fn writeShared(index: *Index, io: Io, git_dir: Io.Dir, options: WriteOptions) Self.WriteError!Io.Timestamp {
+    pub fn writeShared(index: *Index, io: Io, git_dir: Io.Dir, options: FileOptions) Self.WriteError!Io.Timestamp {
         if (index.sparse) return error.SparseSplitIndex;
-        try index.smudgeRacy(options);
+        try index.smudgeRacy(options.format);
         var bytes: Io.Writer.Allocating = .init(index.gpa);
         defer bytes.deinit();
-        index.writeBody(&bytes.writer, options, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
+        index.writeBody(&bytes.writer, options.format, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };
@@ -1876,16 +1880,19 @@ pub const Index = struct {
             a.skip_worktree == b.skip_worktree and a.intent_to_add == b.intent_to_add;
     }
 
-    /// Write the index to `sub_path` in `dir`, through `<sub_path>.lock`.
+    /// Write the index to `sub_path` in `dir`, through `<sub_path>.lock`:
+    /// for an index of your own. A repository's is `Repository.lockIndex`
+    /// and `commit`, which hold the lock from the read to the write, so that
+    /// no other writer's change is lost.
     ///
     /// A lock another writer holds is `error.LockHeld` and is left exactly as
     /// it was found.
-    pub fn write(index: *Index, io: Io, dir: Io.Dir, sub_path: []const u8, options: WriteOptions) Self.WriteError!void {
+    pub fn write(index: *Index, io: Io, dir: Io.Dir, sub_path: []const u8, options: FileOptions) Self.WriteError!void {
         const buffer = try index.gpa.alloc(u8, 64 * 1024);
         defer index.gpa.free(buffer);
         var lock = try fs.LockFile.open(index.gpa, io, dir, .{ .sub_path = sub_path, .buffer = buffer }, options.lock);
         defer lock.deinit(io);
-        try index.commitTo(io, &lock, options);
+        try index.commitTo(io, &lock, options.format);
     }
 
     /// Write the index into `lock`, already held on the file it replaces,
@@ -2821,7 +2828,7 @@ test "an index's racy cutoff is the time of the file its entries were read from,
         var written: Index = .initEmpty(gpa, .sha1);
         defer written.deinit();
         try written.add(.{ .path = name, .oid = Oid.zero(.sha1), .mode = .file });
-        try written.write(io, tmp.dir, name, .{});
+        try written.write(io, tmp.dir, name, .{ .lock = .{ .sync = .per_file } });
         try fs.setTimestamps(io, tmp.dir, name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
     }
     var replacing: Replacing = .init(io, .{ .dir = .of(tmp.dir) });
@@ -2845,7 +2852,7 @@ test "index read options preserve a measured resolution for both object formats"
     inline for (.{ Kind.sha1, Kind.sha256 }) |kind| {
         var written: Index = .initEmpty(gpa, kind);
         defer written.deinit();
-        try written.write(io, tmp.dir, "index", .{});
+        try written.write(io, tmp.dir, "index", .{ .lock = .{ .sync = .per_file } });
         const measured: fs.Resolution = .{ .ns = 100_000_000, .measured = true };
         var loaded = try Index.read(gpa, io, tmp.dir, "index", .{ .kind = kind, .timestamp_resolution = measured });
         defer loaded.deinit();

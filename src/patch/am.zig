@@ -897,7 +897,7 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
         return err;
     }
     const their_tree = try worktree.writeTree(gpa, io, &fake, db);
-    try fake.write(io, repo.gitDirectory(), state_dir ++ "/patch-merge-index", .{});
+    try fake.write(io, repo.gitDirectory(), state_dir ++ "/patch-merge-index", .{ .lock = repo.indexLock() });
 
     const our_tree = if (head.oid) |oid| try repo.commitTree(io, oid) else s.repo.objectFormat().emptyTree();
     const label = try s.a.print("{s}", .{subjectOf(s.msg.?)});

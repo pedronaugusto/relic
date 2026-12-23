@@ -1224,7 +1224,7 @@ pub const Repository = struct {
     /// `index.recordOffsetTable` say, each else on when `index.threads` asks
     /// for other than one thread; the table only with `index.threads`, in
     /// as many blocks as threads, or for `true` one per ten thousand entries
-    /// up to one fewer than the processors. The index lock's settings too.
+    /// up to one fewer than the processors.
     pub fn indexWriteOptions(repo: *const Repository, index: *const index_mod.Index) Self.Error!index_mod.WriteOptions {
         const config = repo.configuration();
         const many_files = try config.getBool("feature.manyfiles", false);
@@ -1253,7 +1253,6 @@ pub const Repository = struct {
             .skip_hash = try config.getBool("index.skiphash", many_files),
             .end_of_index_entries = end_of_index_entries,
             .entry_offset_blocks = blocks,
-            .lock = repo.indexLock(),
         };
     }
 
@@ -1288,7 +1287,7 @@ pub const Repository = struct {
             @memcpy(name[prefix.len..][0..digits.len], digits);
             return name;
         };
-        const written_at = try index.writeShared(io, repo.gitDirectory(), options);
+        const written_at = try index.writeShared(io, repo.gitDirectory(), .{ .lock = repo.indexLock(), .format = options });
         const text = config.get("splitindex.sharedindexexpire") orelse "2.weeks.ago";
         const expire = date_mod.parseExpiry(text, .{ .now = written_at }) orelse return error.MalformedValue;
         try index.removeSharedBefore(io, repo.gitDirectory(), expire);
@@ -2167,7 +2166,7 @@ pub const Repository = struct {
     }
 
     /// Configured filters and an optional caller-selected native provider,
-    /// for `worktree.Rules.filters`. The result is the caller's, and borrows
+    /// for `worktree.engine.Rules.filters`. The result is the caller's, and borrows
     /// the repository's directories for as long as it lives.
     pub fn loadFilters(repo: *Repository, io: Io, options: filter.Drivers.Options) LoadFiltersError!filter.Drivers {
         var with = options;

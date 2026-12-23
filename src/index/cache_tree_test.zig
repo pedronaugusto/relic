@@ -47,7 +47,7 @@ test "an intent to add is in no tree, and the directories above it stay invalid,
     try std.testing.expect((try worktree.writeTree(gpa, io, &ours, &db)).eql(tree));
     const listed = try git.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(listed);
-    try ours.write(io, git_dir, "index", .{});
+    try ours.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const relisted = try git.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(relisted);
     try std.testing.expectEqualStrings(listed, relisted);
@@ -86,7 +86,7 @@ test "a write-tree refused for a conflict leaves the cache tree whole, and git r
 
     try expect.equal(@as(usize, 2), index.cache_tree.?.root.children.items.len);
     for ([_][]const u8{ "a", "b" }) |dir| try std.testing.expect(index.cache_tree.?.get(dir).?.isValid());
-    try index.write(io, git_dir, "index", .{});
+    try index.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const after = try git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);

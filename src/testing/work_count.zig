@@ -62,7 +62,7 @@ test "staging and cache-tree reuse count only the work they need" {
 
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
 
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     index.deinit();
     index = try repo.openIndex(io);
 

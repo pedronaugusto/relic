@@ -461,7 +461,7 @@ test "a split index is read whole and loses no entry" {
     // Written back split, as it was, which git reads as the same set.
     var write_dir = try repo.gitDir(io);
     defer write_dir.close(io);
-    try index.write(io, write_dir, "index", .{});
+    try index.write(io, write_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const after = try repo.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(after);
     try std.testing.expectEqualStrings(listed, after);
@@ -644,7 +644,7 @@ test "sparse checkout takes paths out of the working tree and puts them back" {
 
     // git reads the index and calls the working tree clean, because the
     // missing file is marked as not wanted there.
-    try index.write(io, git_dir, "index", .{});
+    try index.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try repo.setConfig(io, "core.sparseCheckout", "true");
     const status = try repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
@@ -1674,7 +1674,7 @@ test "a staging pass that writes a pack stages what one that writes loose object
         }
 
         trees[pass] = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
-        try index.write(io, repo.gitDirectory(), "index", .{});
+        try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
 
         // git reads what was written, whichever way it was written.
         var hex: [hash.max_hex_len]u8 = undefined;

@@ -4341,7 +4341,7 @@ test "adding a resolved file replaces its conflict and remembers the stages, as 
                     rules.ignore = &ignore;
                     rules.attrs = &attrs;
                     _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
-                    try index.write(io, repo.gitDirectory(), "index", .{});
+                    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
                 }
                 try expectSameState(&pair, io, &merge_state, &main_logs);
             }

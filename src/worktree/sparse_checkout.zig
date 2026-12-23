@@ -147,7 +147,7 @@ fn settingsOf(config: *const Config) Error!Settings {
 ///
 /// The settings are recorded first, as git records them; an error after that
 /// leaves the pattern file and the index as they were, and of the files, what
-/// `worktree.applySparse` says.
+/// `worktree.engine.applySparse` says.
 pub fn set(io: Io, repo: *Repository, patterns: []const []const u8, options: Options) Self.Error!Outcome {
     var op = try Op.init(io, repo, options);
     defer op.deinit();

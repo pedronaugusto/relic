@@ -366,7 +366,7 @@ pub const Added = struct {
 /// call that fails or is canceled takes back what it made.
 ///
 /// The checkout is a separate call, because it needs an object database and
-/// an index and this does not: `worktree.checkout` into `Added.work_dir`.
+/// an index and this does not: `worktree.engine.checkout` into `Added.work_dir`.
 pub const AddInputs = struct { name: []const u8, dest_dir: aegis.own.Unowned(Io.Dir) };
 
 pub fn add(

@@ -55,3 +55,11 @@ test "the permission to run programs has no default" {
         try std.testing.expect(required);
     }
 }
+
+test "an index file is written with the lock its caller says" {
+    const info = @typeInfo(relic.index.FileOptions).@"struct";
+    inline for (info.field_names, info.field_attrs) |name, attributes| {
+        try expect.equal(comptime std.mem.eql(u8, name, "lock"), attributes.default_value_ptr == null);
+    }
+    try std.testing.expect(!@hasField(relic.index.WriteOptions, "lock"));
+}

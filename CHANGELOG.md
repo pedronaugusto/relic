@@ -37,6 +37,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Odb.timestamp_resolution` is `repo.Repository.timestampResolution(io)`. Migration: call it on the repository.
 - `index.ReadOptions.timestamp_resolution` is required. Migration: pass `try repo.timestampResolution(io)` for a repository's index, and `.nanosecond` where no times are compared.
 - `repo.Repository.worktreeRules` takes `io` before the filters. Migration: `repo.worktreeRules(io, filters)`.
+- The working-tree engine is `worktree.engine`: `addAll`, `writeTree`, `status`, `checkout`, `resetIndex`, `list`, `applySparse`, `Rules` and the names beside them. Migration: `relic.worktree.addAll` is `relic.worktree.engine.addAll`, and so for each.
+- `index.Index.write` and `writeShared` take `index.FileOptions`, and `lock` leaves `index.WriteOptions`. Migration: for a repository's index use `repo.lockIndex(io)` and `commit`; for your own write `.{ .lock = .{ .sync = .per_file }, .format = options }`.
 
 ### Added
 
@@ -71,6 +73,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `~/` in `http.sslCAInfo` and the other `http.*` paths is found from the configuration's home directory when no environment is given.
 - On Windows a path with `\` in `OpenOptions.path` matches an `includeIf "gitdir:"` by the link it came through.
 - Opening a repository, reading a log and comparing trees write no file.
+- The index `patch.am` writes for a three-way merge follows `core.fsync` and `core.sharedRepository`, as git's does.
 
 ## [0.31.1] - 2026-12-23
 

@@ -126,7 +126,7 @@ test "addAll then writeTree equals git add -A and git write-tree" {
     if (has_exec_bit) try std.testing.expect(h.index.find("run.sh").?.mode == .exec);
 
     // And git reads the index this wrote back to the same entries.
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const after = try h.repo.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(after);
     const before = try h.repo.run(io, &.{ "ls-files", "-s" });
@@ -161,7 +161,7 @@ test "ignore-errors reports unreadable files, keeps their entries and stages the
         try h.repo.writeFile(io, "a-unreadable", "old\n");
         _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = .{ .filters = null }, .programs = null });
         const old = h.index.find("a-unreadable").?.*;
-        try h.index.write(io, h.git_dir, "index", .{});
+        try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
 
         try h.repo.writeFile(io, "a-unreadable", "changed and unreadable\n");
         try h.repo.writeFile(io, "b/new-unreadable", "also unreadable\n");
@@ -343,7 +343,7 @@ test "the stat shortcut means a warm addAll hashes nothing" {
 
     // Write and read back, so the index has a real modification time,
     // strictly later than the fixture files on any clock resolution.
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.reload(gpa, io);
 
     const warm = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
@@ -363,7 +363,7 @@ test "the racy rule notices a file rewritten inside one second" {
     // alone cannot tell them apart.
     try h.repo.writeFile(io, "racy.txt", "AAAA\n");
     _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.reload(gpa, io);
 
     const before = h.index.find("racy.txt").?.oid;
@@ -399,7 +399,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     try fs.setTimestamps(io, h.repo.dir, "other.txt", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, other_stat.mtime_sec) * std.time.ns_per_s + other_stat.mtime_nsec } } });
 
     var check: worktree.RacyCheck = .{ .gpa = gpa, .io = io, .wt = .of(h.repo.dir), .rules = h.worktreeRules() };
-    try h.index.write(io, h.git_dir, "index", .{ .racy = check.racy() });
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file }, .format = .{ .racy = check.racy() } });
     var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer back.deinit();
     try expect.equal(@as(u64, 5), back.find("same.txt").?.stat.size);
@@ -411,7 +411,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     // Without the check every racy entry is smudged.
     h.index.racy_cutoff_sec = same.mtime_sec;
     h.index.racy_cutoff_nsec = same.mtime_nsec;
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     var all = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer all.deinit();
     try expect.equal(@as(u64, 0), all.find("same.txt").?.stat.size);
@@ -476,10 +476,10 @@ test "an entry smudged as the index is written stays smudged in the index kept, 
         try fs.setTimestamps(io, h.repo.dir, "f", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, added.mtime_sec) * std.time.ns_per_s + added.mtime_nsec } } });
 
         // Written twice, the second time long after the entry's second.
-        try h.index.write(io, h.git_dir, "index", .{});
+        try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
         h.index.racy_cutoff_sec = added.mtime_sec + 10;
         try std.testing.expect(!h.index.isRacy(h.index.find("f").?.*));
-        try h.index.write(io, h.git_dir, "index", .{});
+        try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
         var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
         defer back.deinit();
         try expect.equal(@as(u64, 0), back.find("f").?.stat.size);
@@ -499,7 +499,7 @@ test "sparse checkout keeps a racily clean modified file" {
 
     try h.repo.writeFile(io, "outside.txt", "AAAA\n");
     _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.reload(gpa, io);
 
     try h.repo.writeFile(io, "outside.txt", "BBBB\n");
@@ -590,7 +590,7 @@ test "checkout sets the tree and leaves untracked and ignored files alone" {
     try std.testing.expectEqualStrings("noise\n", try h.repo.dir.readFile(io, "build.log", &buf));
 
     // The index this wrote describes exactly that tree, and git agrees.
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const written = try h.repo.line(io, &.{"write-tree"});
     defer gpa.free(written);
     try std.testing.expectEqualStrings(first_tree_text, written);
@@ -1036,7 +1036,7 @@ test "resetIndex puts the index back and leaves the files alone" {
     const outcome = try worktree.resetIndex(gpa, io, &h.index, &h.db, try Oid.parse(.sha1, head_tree_text));
     try expect.equal(@as(u32, 1), outcome.removed);
     try expect.equal(@as(u32, 1), outcome.updated);
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
 
     // The files are exactly where they were.
     var buf: [16]u8 = undefined;
@@ -1271,7 +1271,7 @@ test "paths that join or leave the index move its entries once, not once each" {
         try std.testing.expect(h.index.find("a/0") == null);
         try std.testing.expect(h.index.find("b/0") != null);
         cost.* = h.index.entries_moved;
-        try h.index.write(io, h.git_dir, "index", .{});
+        try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
         const status = try h.repo.run(io, &.{ "status", "--porcelain" });
         defer gpa.free(status);
         try std.testing.expectEqualStrings("", status);
@@ -1586,7 +1586,7 @@ test "a change, a deletion or a moved submodule at an assume-unchanged path is n
     const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 0), out.modified);
     try expect.equal(@as(u32, 0), out.removed);
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const ours = try h.repo.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(before, ours);
@@ -1854,7 +1854,7 @@ test "a forced checkout overwrites local changes and untracked files, as read-tr
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("two\n", try h.repo.dir.readFile(io, "change", &buf));
     try std.testing.expectEqualStrings("new\n", try h.repo.dir.readFile(io, "new.txt", &buf));
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     // The index is the target and the working tree matches it; only
     // `HEAD`, which a checkout does not move, is behind.
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
@@ -1961,7 +1961,7 @@ test "a submodule sparse patterns leave out loses its empty directory, and keeps
     const out = try worktree.applySparse(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .patterns = &narrow }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, 4), out.skipped);
     try expect.equal(@as(u32, 0), out.kept_dirty);
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.repo.setConfig(io, "core.sparseCheckout", "true");
     const expected = try theirs.run(io, &.{ "ls-files", "-t" });
     defer gpa.free(expected);
@@ -2425,7 +2425,7 @@ test "a wider sparse pattern brings a link back as a link and a submodule back a
     }
 
     // git calls the result clean.
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.repo.setConfig(io, "core.sparseCheckout", "true");
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
@@ -2451,7 +2451,7 @@ test "a tree with names only Windows refuses checks out elsewhere as git checks 
 
     const out = try worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, tree_text) }, .{ .rules = h.worktreeRules(), .programs = null });
     try expect.equal(@as(u32, names.len), out.written);
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const status = try h.repo.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
     try std.testing.expectEqualStrings("", status);
@@ -2677,7 +2677,7 @@ test "without core.symlinks a link written as a file stays a link to status and 
     try expect.equal(object.Mode.symlink, h.index.find("link").?.mode);
 
     // git, told the same, calls it clean.
-    try h.index.write(io, h.git_dir, "index", .{});
+    try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     try h.repo.setConfig(io, "core.symlinks", "false");
     var hex: [hash.max_hex_len]u8 = undefined;
     const commit = try h.repo.line(io, &.{ "commit-tree", tree.hex(&hex), "-m", "links" });

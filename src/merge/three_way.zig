@@ -107,7 +107,7 @@ pub const Options = struct {
     /// merge: `diff.algorithm` is not read.
     basic: bool = false,
     /// `--recurse-submodules`: what moves the submodules whose gitlinks the
-    /// working tree takes, as `worktree.Rules.submodules`. Without one a
+    /// working tree takes, as `worktree.engine.Rules.submodules`. Without one a
     /// submodule's checkout is left where it is.
     submodules: ?*worktree.SubmoduleMover = null,
     /// `read-tree -n`: every change checked as `read-tree` without `-u`

@@ -15,7 +15,7 @@ const relic_lfs = @import("relic").lfs;
 const testgit = @import("scratchgit.zig");
 const hash = relic.hash;
 const odb_mod = relic.odb;
-const worktree = relic.worktree;
+const worktree = relic.worktree.engine;
 const repo_mod = relic.repo;
 const dir_scan = relic.worktree.dir_scan;
 
@@ -105,7 +105,7 @@ fn row0() !void {
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     const cold_tree_ms = elapsedMs(io, cold_tree_start);
 
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     index.deinit();
     index = try repo.openIndex(io);
 
@@ -568,18 +568,18 @@ fn row4() !void {
     const Load = struct {
         text: []const u8,
         fn ignoreRules(l: @This()) !void {
-            var rules = worktree.ignore.init(std.heap.smp_allocator, .{});
+            var rules = relic.worktree.ignore.init(std.heap.smp_allocator, .{});
             defer rules.deinit();
             for (levels) |base| try rules.addText(l.text, .{ .group = .directory, .base = base, .source = ".gitignore" });
         }
     };
     const load_ms = try bestMs(io, 20, Load{ .text = ignore_text.items }, Load.ignoreRules);
 
-    var rules = worktree.ignore.init(gpa, .{});
+    var rules = relic.worktree.ignore.init(gpa, .{});
     defer rules.deinit();
     for (levels) |base| try rules.addText(ignore_text.items, .{ .group = .directory, .base = base, .source = ".gitignore" });
     const Ask = struct {
-        rules: *worktree.ignore.Stack,
+        rules: *relic.worktree.ignore.Stack,
         paths: []const []const u8,
         fn all(a: @This()) void {
             var excluded: usize = 0;
@@ -591,11 +591,11 @@ fn row4() !void {
     };
     const match_ms = try bestMs(io, 5, Ask{ .rules = &rules, .paths = paths }, Ask.all);
 
-    var attrs = try worktree.attributes.Attrs.init(gpa, .{ .case_fold = false });
+    var attrs = try relic.worktree.attributes.Attrs.init(gpa, .{ .case_fold = false });
     defer attrs.deinit();
     try attrs.addText(attribute_text.items, .{ .base = "", .source = ".gitattributes", .precedence = 1 });
     const Lookup = struct {
-        attrs: *const worktree.attributes.Attrs,
+        attrs: *const relic.worktree.attributes.Attrs,
         paths: []const []const u8,
         fn all(l: @This()) !void {
             var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);

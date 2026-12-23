@@ -484,7 +484,7 @@ test "checkout makes an empty directory for a gitlink and takes an empty one awa
     try expect.equal(@as(u32, 1), outcome.gitlinks);
     const found = (try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")).?;
     try expect.equal(Io.File.Kind.directory, found.kind);
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     try expectPorcelainV2Agrees(gpa, io, &c.git, .{ .programs = null });
 }
 

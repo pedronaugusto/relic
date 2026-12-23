@@ -86,7 +86,7 @@ test "a lock a second process holds is refused, and left exactly as it was" {
     repo.report_failures = true;
     try expect.failure(
         error.LockHeld,
-        index.write(io, git_dir, "index", .{}),
+        index.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } }),
     );
 
     const report = try fs.staleReport(io, git_dir, "index");
@@ -102,7 +102,7 @@ test "a lock a second process holds is refused, and left exactly as it was" {
 
     holder.release(io);
     // With the holder gone, the write goes through.
-    try index.write(io, git_dir, "index", .{});
+    try index.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } });
     const listed = try repo.run(io, &.{"ls-files"});
     defer gpa.free(listed);
     try std.testing.expectEqualStrings("a.txt\n", listed);
@@ -163,7 +163,7 @@ test "writing the index while git reads the same repository" {
         defer db.deinit(io);
         _ = try db.write(io, .blob, "added\n");
         try index.add(.{ .path = path, .oid = blob, .mode = .file });
-        try index.write(io, git_dir, "index", .{});
+        try index.write(io, git_dir, "index", .{ .lock = .{ .sync = .per_file } });
 
         const listed = try repo.run(io, &.{"ls-files"});
         defer gpa.free(listed);

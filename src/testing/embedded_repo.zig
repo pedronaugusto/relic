@@ -237,7 +237,7 @@ test "addAll stages a repository inside the working tree as the gitlink git add 
     const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try expect.equal(@as(u32, 1), outcome.nested_repositories);
     const ours_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
-    try index.write(io, repo.gitDirectory(), "index", .{});
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     const ours = try git.run(io, &.{ "ls-files", "-s" });
     defer gpa.free(ours);
 

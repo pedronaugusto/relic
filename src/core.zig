@@ -63,7 +63,7 @@ test "the core's facades keep the contract: each publishes every declaration of 
         .{ refs, "refs", @import("refs/refs.zig") },
         .{ config, "config", @import("config/config.zig") },
         .{ index, "index", @import("index/index.zig") },
-        .{ worktree, "worktree", @import("checkout/checkout.zig") },
+        .{ worktree.engine, "worktree.engine", @import("checkout/checkout.zig") },
         .{ diff, "diff", @import("diff/diff.zig") },
         .{ rev_walk, "rev_walk", @import("walk/walk.zig") },
         .{ merge, "merge", @import("merge/merge.zig") },

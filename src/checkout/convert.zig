@@ -15,7 +15,7 @@
 //! A `Session` is one operation's worth of this: the filter processes it has
 //! started, one per command and each kept up until the operation ends, the
 //! files a filter or an LFS fetch has asked to hand over later, and where
-//! failures are reported. `worktree.addAll`, `status`, `checkout` and
+//! failures are reported. `worktree.engine.addAll`, `status`, `checkout` and
 //! `applySparse` each run one.
 
 const ErrorNamespace = @This();
@@ -117,7 +117,7 @@ pub const Session = struct {
         wt: aegis.own.Unowned(Io.Dir),
         kind: hash.Kind,
         core: attributes.CoreSettings = .{},
-        /// What `worktree.Rules.required_filters` said, for a session with
+        /// What `worktree.engine.Rules.required_filters` said, for a session with
         /// no `drivers`: the names that are refused.
         required_filters: []const []const u8 = &.{},
         /// The drivers and relic's own LFS. `null` passes every driver over
