@@ -77,7 +77,7 @@
   "jobs": [
     {
       "name": "Objects past 4 GiB (Linux)",
-      "step": "test",
+      "step": "test-suite",
       "args": [
         "-Doptimize=safe",
         "-Dci-lint=false",
