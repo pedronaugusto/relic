@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const fs = @import("../fs/fs.zig");
 const hooks = @import("../hooks.zig");
@@ -15,6 +16,8 @@ pub const Pass = struct {
     /// How long the pass waits for a lock another writer holds.
     waits: Waits = .configured,
 };
+
+const Span = aegis.units.Duration(.nanosecond, i96);
 
 /// How long a transaction waits for a lock another writer holds.
 pub const Waits = enum {
@@ -33,7 +36,7 @@ pub const Waits = enum {
         };
         return switch (wanted) {
             .fail => .fail,
-            .wait => |d| if (d.nanoseconds < most.nanoseconds) wanted else default,
+            .wait => |d| if (Span.fromIoDuration(d, .exact).compare(.fromIoDuration(most, .exact)) == .lt) wanted else default,
         };
     }
 };

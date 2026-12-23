@@ -610,21 +610,23 @@ test "a cancel at any step of a rename that fails leaves the old ref and its log
     const io = std.testing.io;
     var r = try twoCommits(gpa, io, .files);
     defer r.deinit();
-    var repo = try Repository.open(gpa, io, r.dir, .{});
-    defer repo.deinit(io);
-    const store = repo.refStore();
-    store.configureLocks(.{ .packed_refs = .fail, .loose = .fail });
-    // The new ref's lock is held, so the last step fails.
+    const log = try r.readFile(io, ".git/logs/refs/heads/side");
+    defer gpa.free(log);
+    // The new ref's lock is held, so the rename fails with the old ref
+    // deleted and its log set aside.
     try r.writeFile(io, ".git/refs/heads/moved.lock", "");
-    var before = try store.readLog(gpa, io, "refs/heads/side");
-    defer before.deinit();
     const Move = struct {
-        store: *refs.Store,
+        r: *testgit.Repo,
         side: Oid,
         log: []const u8,
-        pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
+        /// Opened for each run, so none starts from what another read.
+        repo: Repository = undefined,
+        pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
+            m.repo = try Repository.open(std.testing.allocator, std.testing.io, m.r.dir, .{});
+            m.repo.refStore().configureLocks(.{ .packed_refs = .fail, .loose = .fail });
+        }
         pub fn run(m: *@This(), task_io: Io) !void {
-            m.store.renameRef(std.testing.allocator, task_io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null }) catch |err| switch (err) {
+            m.repo.refStore().renameRef(std.testing.allocator, task_io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null }) catch |err| switch (err) {
                 error.LockHeld => return,
                 else => |e| return e,
             };
@@ -632,17 +634,17 @@ test "a cancel at any step of a rename that fails leaves the old ref and its log
         }
         pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try io_mod.cancelKept(task_io, result, injected);
-            const allocator = std.testing.allocator;
-            const found = (try m.store.readOid(allocator, std.testing.io, "refs/heads/side")) orelse return error.TestExpectedEqual;
+            const found = (try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, "refs/heads/side")) orelse return error.TestExpectedEqual;
             try std.testing.expect(found.eql(m.side));
-            var after = try m.store.readLog(allocator, std.testing.io, "refs/heads/side");
-            defer after.deinit();
-            try std.testing.expectEqualStrings(m.log, after.bytes);
-            try std.testing.expect(!try m.store.logExists(allocator, std.testing.io, "refs/heads/moved"));
+            const after = try m.r.readFile(std.testing.io, ".git/logs/refs/heads/side");
+            defer std.testing.allocator.free(after);
+            try std.testing.expectEqualStrings(m.log, after);
         }
-        pub fn tearDown(_: *@This()) void {}
+        pub fn tearDown(m: *@This()) void {
+            m.repo.deinit(std.testing.io);
+        }
     };
-    var move: Move = .{ .store = store, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .log = before.bytes };
+    var move: Move = .{ .r = &r, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .log = log };
     try io_mod.everyCancel(gpa, io, &move);
 }
 
@@ -658,27 +660,30 @@ test "a canceled rename's undo waits no longer than git's default for a held loc
     store.configureLocks(.{ .packed_refs = .{ .wait = .max }, .loose = .{ .wait = .max } });
     var before = try store.readLog(gpa, io, "refs/heads/side");
     defer before.deinit();
-    // The old ref is deleted by the time its log goes to the new name:
-    // another writer takes its lock there, the rename fails, and the cancel
-    // comes as the undo waits.
+    // The rename waits for the new ref's lock, the old ref deleted by then.
+    // As it does, another writer takes the old one's lock and the task is
+    // canceled; the undo waits for that lock, and is canceled too.
+    try r.writeFile(io, ".git/refs/heads/moved.lock", "");
     var holder: Holder = .{ .dir = r.dir, .path = ".git/refs/heads/side.lock" };
-    const full: shakedown.IoFault = .{ .fail = error.NoSpaceLeft };
+    const cancel: shakedown.IoFault = .cancel;
     const plan = [_]shakedown.IoPlan.Entry{
-        .{ .at = .{ .nth = .{ .call = .dirRename, .n = 2 } }, .fault = .{ .call = .{ .hook = &holder.hook, .then = &full } }, .times = 1 },
-        .{ .at = .{ .nth = .{ .call = .sleep, .n = 1, .after = 0 } }, .fault = .cancel, .times = 1 },
+        .{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .{ .call = .{ .hook = &holder.hook, .then = &cancel } }, .times = 1 },
+        .{ .at = .{ .nth = .{ .call = .sleep, .n = 2 } }, .fault = .cancel, .times = 1 },
     };
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();
     const canceled = faults.io();
     const which: refs.Store.MoveNames = .{ .old = "refs/heads/side", .new = "refs/heads/moved" };
     const options: refs.Store.MoveOptions = .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null };
-    try expect.failure(error.NoSpaceLeft, store.renameRef(gpa, canceled, which, options));
+    try expect.failure(error.Canceled, store.renameRef(gpa, canceled, which, options));
+    try expect.equal(@as(usize, 2), faults.fired().len);
     try expect.failure(error.Canceled, canceled.checkCancel());
     var after = try store.readLog(gpa, io, "refs/heads/side");
     defer after.deinit();
     try std.testing.expectEqualStrings(before.bytes, after.bytes);
-    // The lock let go and the ref written again, the rename goes whole.
+    // The locks let go and the ref written again, the rename goes whole.
     try r.dir.deleteFile(io, holder.path);
+    try r.dir.deleteFile(io, ".git/refs/heads/moved.lock");
     {
         var tx = store.begin(gpa, null);
         defer tx.deinit(io);
