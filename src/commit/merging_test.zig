@@ -164,6 +164,147 @@ fn conflictScript(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.exec(io, &.{ "commit", "-q", "-m", "main f" });
 }
 
+/// What a stash finds under way.
+const UnderWay = enum {
+    pick,
+    /// The first of two picks, and the last.
+    pick_first,
+    pick_last,
+    /// A pick onto a detached `HEAD`, whose log a reset to itself adds
+    /// nothing to.
+    pick_detached,
+    revert,
+    revert_first,
+    merge,
+    merge_autostash,
+    squash,
+    rebase,
+
+    /// Stop `repo`, made by `conflictScript`, with it under way and its
+    /// conflict in `f` resolved and staged; `b` has a change not staged.
+    fn stop(op: UnderWay, io: Io, repo: *testgit.Repo) !void {
+        try repo.setConfig(io, "rerere.enabled", "true");
+        switch (op) {
+            .pick_detached => try repo.exec(io, &.{ "checkout", "-q", "--detach" }),
+            .revert, .revert_first => {
+                try repo.writeFile(io, "f", "later\n");
+                try repo.exec(io, &.{ "commit", "-q", "-am", "later f" });
+            },
+            .merge_autostash => try repo.writeFile(io, "b", "put aside\n"),
+            .rebase => try repo.exec(io, &.{ "checkout", "-q", "topic" }),
+            else => {},
+        }
+        try history.gitMayFail(io, repo, switch (op) {
+            .pick, .pick_detached => &.{ "cherry-pick", "topic" },
+            .pick_first => &.{ "cherry-pick", "topic", "topic~1" },
+            .pick_last => &.{ "cherry-pick", "topic~1", "topic" },
+            .revert => &.{ "revert", "--no-edit", "HEAD~1" },
+            .revert_first => &.{ "revert", "--no-edit", "HEAD~1", "HEAD~2" },
+            .merge => &.{ "merge", "-q", "topic" },
+            .merge_autostash => &.{ "merge", "-q", "--autostash", "topic" },
+            .squash => &.{ "merge", "-q", "--squash", "topic" },
+            .rebase => &.{ "rebase", "-q", "main" },
+        });
+        try repo.dir.access(io, ".git/MERGE_MSG", .{});
+        try repo.writeFile(io, "f", "resolved\n");
+        try repo.exec(io, &.{ "add", "f" });
+        try repo.writeFile(io, "b", "changed\n");
+        try repo.writeFile(io, "new", "new\n");
+    }
+};
+
+/// How the stash is made: git's arguments and this package's options.
+const Pushing = enum {
+    everything,
+    keep_index,
+    untracked,
+    changed_path,
+    resolved_path,
+
+    fn args(how: Pushing) []const []const u8 {
+        return switch (how) {
+            .everything => &.{ "stash", "push", "-q" },
+            .keep_index => &.{ "stash", "push", "-q", "--keep-index" },
+            .untracked => &.{ "stash", "push", "-q", "--include-untracked" },
+            .changed_path => &.{ "stash", "push", "-q", "--", "b" },
+            .resolved_path => &.{ "stash", "push", "-q", "--", "f" },
+        };
+    }
+
+    fn options(how: Pushing) stash.PushOptions {
+        return .{
+            .who = who,
+            .keep_index = how == .keep_index,
+            .untracked = if (how == .untracked) .include else .none,
+            .paths = switch (how) {
+                .changed_path => &.{"b"},
+                .resolved_path => &.{"f"},
+                else => &.{},
+            },
+            .grants = .none,
+        };
+    }
+
+    fn whole(how: Pushing) bool {
+        return how != .changed_path and how != .resolved_path;
+    }
+};
+
+/// Every ref and file git keeps of what `UnderWay` names.
+const under_way_state = [_][]const u8{
+    "CHERRY_PICK_HEAD",         "REVERT_HEAD",    "MERGE_HEAD", "MERGE_MSG",       "MERGE_MODE",             "MERGE_RR",
+    "SQUASH_MSG",               "AUTO_MERGE",     "ORIG_HEAD",  "MERGE_AUTOSTASH", "sequencer/todo",         "sequencer/head",
+    "sequencer/abort-safety",   "sequencer/opts", "sequencer",  "rebase-merge",    "rebase-merge/head-name", "rebase-merge/git-rebase-todo",
+    "rebase-merge/stopped-sha",
+};
+
+fn expectSameStash(format: testgit.RefFormat, op: UnderWay, how: Pushing) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    errdefer std.debug.print("{t}, {t}\n", .{ op, how });
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, format, conflictScript);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try op.stop(io, r);
+    try pair.git.exec(io, how.args());
+    const made = blk: {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        break :blk (try stash.push(io, &repo, how.options())).?;
+    };
+    try history.expectSameState(&pair, io, &under_way_state, &main_logs);
+
+    // The merge's autostash goes on the list above the stash just made.
+    const at = if (op == .merge_autostash and how.whole()) "stash@{1}" else "stash@{0}";
+    const listed = try pair.ours.line(io, &.{ "rev-parse", at });
+    defer gpa.free(listed);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    try std.testing.expectEqualStrings(listed, made.hex(&hex));
+}
+
+test "a stash of everything ends the pick, revert or merge under way, the staged kept or not, and a stash of a path leaves it, as git's does" {
+    try testgit.inRefFormat(.files, struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            for (std.enums.values(UnderWay)) |op| {
+                for ([_]Pushing{ .everything, .keep_index, .changed_path }) |how| try expectSameStash(format, op, how);
+            }
+            for ([_]UnderWay{ .pick, .merge_autostash }) |op| {
+                for ([_]Pushing{ .untracked, .resolved_path }) |how| try expectSameStash(format, op, how);
+            }
+        }
+    }.inFormat);
+}
+
+test "a stash of everything ends the pick, revert or merge under way in a reftable repository, as git's does" {
+    try testgit.inRefFormat(.reftable, struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            for ([_]UnderWay{ .pick_first, .pick_detached, .revert, .merge, .merge_autostash }) |op| {
+                for ([_]Pushing{ .everything, .changed_path }) |how| try expectSameStash(format, op, how);
+            }
+        }
+    }.inFormat);
+}
+
 test "an abort that fails part of the way still names the autostashed work, and the next one brings it back" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

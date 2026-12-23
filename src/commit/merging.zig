@@ -52,6 +52,7 @@ const config = @import("../config/config.zig");
 const ctype = @import("../text.zig").ctype;
 const pretty = @import("../pretty/pretty.zig");
 const stash = @import("stash.zig");
+const under_way = @import("under_way.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -865,7 +866,7 @@ fn restoreOptions(options: Options) stash.RestoreOptions {
 }
 
 /// Where a merge keeps its autostash.
-const autostash_place: stash.Autostash = .{ .ref = .merge_autostash };
+const autostash_place = stash.merge_autostash;
 
 /// One target, decided on: what `mergeOne` merges.
 const One = struct {
@@ -1411,7 +1412,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
     // git removes `AUTO_MERGE` with a pick's refs and again with the merge's
     // state.
     try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
-    try removeMergeFiles(io, repo, options.grants.hooks);
+    try under_way.endMerge(io, repo, options.grants.hooks);
     return stash.restoreAutostash(io, repo, autostash_place, .{
         .who = who,
         .grants = held.grants(),
@@ -1424,18 +1425,8 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
 /// `remove_merge_branch_state` saves it. `runner`'s `reference-transaction`
 /// hook is told of each ref.
 pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
-    try removeMergeFiles(io, repo, runner);
+    try under_way.endMerge(io, repo, runner);
     _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
-}
-
-/// `removeMergeState` but for the autostash. `MERGE_HEAD` goes last: while
-/// any of it is left, the merge is still one to abort.
-fn removeMergeFiles(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Error!void {
-    for ([_][]const u8{ "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
-        try state_file.remove(io, repo.gitDirectory(), name);
-    }
-    try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, runner);
-    try repo.refStore().special().delete(io, .merge_head);
 }
 
 /// `merge.ff`, every value in order as `git_merge_config` reads it: git's

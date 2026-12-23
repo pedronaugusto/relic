@@ -46,6 +46,7 @@ const abbrev = @import("../odb/abbrev.zig");
 const todo = @import("todo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const merging = @import("merging.zig");
+const under_way = @import("under_way.zig");
 const rerere = @import("../merge/rerere.zig");
 const config_mod = @import("../config/config.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -272,8 +273,8 @@ pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!?Action {
 // The state git keeps
 //=========================================================================
 
-const seq_dir = "sequencer";
-const todo_path = "sequencer/todo";
+const seq_dir = under_way.sequence_dir;
+const todo_path = under_way.sequence_todo;
 const head_path = "sequencer/head";
 const safety_path = "sequencer/abort-safety";
 const opts_path = "sequencer/opts";
@@ -1175,9 +1176,7 @@ pub fn resetMerge(
 /// leaves, all of them. git removes `AUTO_MERGE` with the picks' refs and
 /// again with a merge's state.
 fn removeBranchState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Error!void {
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, runner);
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, runner);
-    try head_mod.dropAutoMerge(io, repo, runner);
+    try under_way.endPick(io, repo, runner);
     try merging.removeMergeState(io, repo, who, runner);
 }
 

@@ -196,6 +196,10 @@ const operations = struct {
         applied.deinit();
     }
 
+    fn pushStash(_: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Runner) anyerror!void {
+        _ = (try stash.push(io, repo, .{ .who = who, .grants = .{ .programs = null, .hooks = runner, .filters = .none } })) orelse return error.TestUnexpectedResult;
+    }
+
     fn clearStash(_: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Runner) anyerror!void {
         try stash.clear(io, repo, .{ .hooks = runner });
     }
@@ -314,6 +318,8 @@ const steps = [_]Step{
     .{ .git = &.{ "stash", "pop", "-q" }, .ours = operations.popStash },
     .{ .git = &.{ "stash", "store", "stashed" }, .ours = operations.storeStash },
     .{ .git = &.{ "stash", "clear" }, .ours = operations.clearStash },
+    // What the pop left changed.
+    .{ .git = &.{ "stash", "push", "-q" }, .ours = operations.pushStash },
     .{ .git = &.{ "update-ref", "ORIG_HEAD", "HEAD" }, .ours = operations.writeRoot },
     .{ .git = &.{ "update-ref", "-d", "ORIG_HEAD" }, .ours = operations.deleteRoot },
 };
@@ -430,9 +436,13 @@ test "a hook told of refs/stash can write the index while a stash is pushed, as 
     const listed = try pair.ours.run(io, &.{ "stash", "list", "--format=%gd" });
     defer gpa.free(listed);
     try std.testing.expectEqualStrings("stash@{0}\n", listed);
+    // The hook runs once more after the reset, for `ORIG_HEAD` and `HEAD`,
+    // and what it stages then stays.
+    const theirs = try pair.git.run(io, &.{ "status", "--porcelain" });
+    defer gpa.free(theirs);
     const status = try pair.ours.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
-    try std.testing.expectEqualStrings("", status);
+    try std.testing.expectEqualStrings(theirs, status);
 }
 
 test "a clone tells the hooks its settings name what git clone tells them" {

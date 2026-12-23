@@ -35,6 +35,7 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const seam = @import("input.zig");
+const under_way = @import("under_way.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -109,7 +110,7 @@ pub const Error = error{
 } || pretty.Error || pathspec_mod.Error || repo_mod.WriteError || refs_mod.TransactionError || worktree.Error || merge.Error || diff.TextError ||
     diff.Error || hooks.Error || refs_mod.LogReadError || fs.LockError || fs.CommitError ||
     ignore.FileError || attributes.Error || convert.Error || state_file.Error || aegis.own.ReadFileError ||
-    reset.Error || refs_mod.ReadError || error{NameTooLong};
+    reset.Error || refs_mod.ReadError || head_mod.Error || under_way.Error || error{NameTooLong};
 
 /// Where a refusal writes the path it is about.
 pub const Refusal = struct {
@@ -156,7 +157,8 @@ pub const PushOptions = struct {
     /// The clean and smudge filters the files go through: with none, a path
     /// a required filter names is refused and every other filter passed
     /// over. Its `reference-transaction` hook is told about the update to
-    /// `refs/stash`.
+    /// `refs/stash`, and without `paths` about `ORIG_HEAD`, `HEAD` and each
+    /// ref of what was under way.
     grants: Grants,
 };
 
@@ -515,7 +517,15 @@ const TreeEntry = worktree.TreeEntry;
 /// `git stash push`: record the index and the working tree — and the
 /// untracked files, if asked — as a stash, then put the working tree and
 /// the index back to `HEAD`, as git does. `null` when there is nothing to
-/// stash, which git reports as "No local changes to save".
+/// stash, which git reports as "No local changes to save", and then nothing
+/// changes.
+///
+/// A stash of everything, one with no `paths`, ends the cherry-pick, revert
+/// or merge that was under way, as git's `reset --hard` does here: its refs
+/// and its message go, `keep_index` or not, and `HEAD`'s log and `ORIG_HEAD`
+/// say `HEAD` was reset. A sequence of picks with more to do keeps those for
+/// its `--continue`. The autostash of a merge goes on the list after the new
+/// stash, which is then `stash@{1}`. With `paths` all of it stays.
 pub fn push(io: Io, repo: *Repository, options: PushOptions) Self.Error!?Oid {
     return save(io, repo, options, .push);
 }
@@ -665,14 +675,26 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // does, so the new stash starts a list rather than joining a broken one.
     if (!try repo.refStore().logExists(gpa, io, ref_name)) try clear(io, repo, .{ .hooks = options.grants.hooks });
     try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
-    // git runs `git reset --hard` here where no path was given, which
-    // removes `AUTO_MERGE`, twice, and moves `ORIG_HEAD` and `HEAD` to where
-    // `HEAD` is. This moves neither of those, and tells of neither.
-    if (options.paths.len == 0) for (0..2) |_| try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
     if (options.grants.hooks != null) try ctx.takeIndex();
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
+    if (options.paths.len == 0) try endUnderWay(io, repo, options);
     return stash_commit;
+}
+
+/// What git's `reset --hard` does once the index and the working tree are
+/// reset: `ORIG_HEAD` and `HEAD`'s log record it, `HEAD` staying where it is
+/// now, and what was under way ends.
+fn endUnderWay(io: Io, repo: *Repository, options: PushOptions) Error!void {
+    const runner = options.grants.hooks;
+    var head = try head_mod.read(repo.allocator(), io, repo);
+    defer head.deinit(repo.allocator());
+    const at = head.oid orelse return error.NoInitialCommit;
+    try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = at, .hooks = runner });
+    try head_mod.advance(io, repo, head, at, .{ .who = options.who, .message = "reset: moving to HEAD", .hooks = runner });
+    try under_way.endLastPick(io, repo, runner);
+    try under_way.endMerge(io, repo, runner);
+    _ = try restoreAutostash(io, repo, merge_autostash, .{ .who = options.who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
 }
 
 /// A path whose file `push` takes from the disk: `null` where it is gone.
@@ -1446,6 +1468,9 @@ pub const Autostash = union(enum) {
     /// A root ref: a merge's `MERGE_AUTOSTASH`.
     ref: ref_names.Root,
 };
+
+/// Where a merge keeps its autostash: `MERGE_AUTOSTASH`.
+pub const merge_autostash: Autostash = .{ .ref = .merge_autostash };
 
 /// How an autostash is made.
 pub const AutostashOptions = struct {

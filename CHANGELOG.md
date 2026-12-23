@@ -57,6 +57,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.UpdateOptions.merge` and `rebasing` are `submodule.MergeOptions` and `RebaseOptions`: the operation's own fields but `onto`, `branch` and the names, with `grants` optional. Null, the default, is the update's own programs, hooks and filters; grants given are the whole answer, and `.none` runs nothing. Migration: leave `grants` out; `RebaseOptions.of(options)` takes a `rebase.Options`.
 - `worktree.remove.Options.submodules` is optional: null, the default, looks into submodules with the programs of `grants`, and options given are the whole answer. Migration: give `programs` in options of your own.
 - `transport.pull` updates submodules with what its merge or rebase is granted, not with `fetch.means.programs`. Migration: give `merge.grants` and `rebasing.grants` the programs, hooks and `.configured` filters the submodules may run.
+- `commit.stash.push` with no `paths` ends the cherry-pick, revert or merge under way, with `keep_index` too, as `git stash push` does: its refs and message go, `ORIG_HEAD` and `HEAD`'s log record a reset, and a merge's autostash goes on the list above the new stash. Migration: push with `paths` to keep it under way, and find the stash by the name `push` returns.
 - `rev_walk.bisect.RunOptions.programs` was not optional; `grants.programs` is, and `rev_walk.bisect.Error` gains `ProgramsNotGranted`. Migration: give `grants.programs`, and name the error in a switch.
 - `repo.Repository.beginRefs` and `refs.Store.begin` take a `?*repo.hooks.Runner` last, and `refs.Transaction.hooks` and `refs.RootRefs.hooks` are set only through it. Migration: pass the runner you assigned to `hooks`, or `null`.
 - `refs.Store.deleteRefs`, `renameRef` and `copyRef` take `log` and `hooks` in one struct, and `refs.RootRefs.write` takes `oid` and `hooks` in one. `refs.Store.writeInitial` and `refs.RootRefs.delete` take a `?*repo.hooks.Runner` last. Migration: name the fields, and give the runner, or `null` to run no hook.
@@ -103,7 +104,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, the checkouts of a bisect and of a submodule update, and `commit.stash.push` with no path given.
+- `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
