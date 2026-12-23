@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-23
+
 ### Fixed
 
 - A clone of a path on this machine syncs and shares its pack as its own configuration says. It followed the source's, so its refs could name a pack that was never synced.
@@ -2330,7 +2332,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.1...HEAD
+[0.31.1]: https://github.com/pedronaugusto/relic/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/pedronaugusto/relic/compare/v0.30.1...v0.31.0
 [0.30.1]: https://github.com/pedronaugusto/relic/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/pedronaugusto/relic/compare/v0.29.3...v0.30.0
