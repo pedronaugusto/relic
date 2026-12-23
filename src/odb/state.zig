@@ -35,11 +35,13 @@ pub const Data = struct {
     /// `Source.changes` of the writable source when `bitmap` was read.
     bitmap_at: u32 = 0,
     deflate_state: ?DeflateState = null,
-    /// Under `core.fsyncMethod = batch`, the fan-out directories that received
-    /// a loose object since the last `syncBatch`, and whether `objects`
-    /// itself received one of those directories.
+    /// Where `core.fsync` asks for loose objects' names, the fan-out
+    /// directories a loose object was written to or found in since the last
+    /// `syncBatch`, and whether `objects` is owed a sync for their own names.
     unsynced_fanouts: std.bit_set.Static(256) = .empty,
     unsynced_objects_dir: bool = false,
+    /// Whether this database made `objects/pack` and has not synced its name.
+    unsynced_pack_dir: bool = false,
     loose_list: LooseList = .{},
     /// The commit-graph read last, held until its files are others.
     commit_graph: ?commit_graph.Held = null,

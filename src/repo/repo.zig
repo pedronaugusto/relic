@@ -1375,7 +1375,11 @@ pub const Repository = struct {
             discovered.close(io);
             return err;
         });
-        return finish(gpa, io, &discovered, .{ .discover = false, .odb = options.odb });
+        var repo = try finish(gpa, io, &discovered, .{ .discover = false, .odb = options.odb });
+        errdefer repo.deinit(io);
+        // A pack is durable, name and all, only where `objects/pack` is.
+        if (repo.data().fsync.sync(.pack) != .none) try fs.syncDirectory(io, repo.gitDirectory(), "objects");
+        return repo;
     }
 
     /// `create`'s git directory, which is there, written, and its handle.

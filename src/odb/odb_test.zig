@@ -528,6 +528,92 @@ test "a fan-out directory emptied into a pack is not left to sync" {
     try db.syncBatch(io);
 }
 
+/// How many directory syncs the seam counts for `n`: Linux hands airlock a
+/// handle it cannot sync and airlock syncs one it reopens, the refused call
+/// counted too.
+fn directorySyncs(seam: *airlock_testing.Seam, n: u32) u32 {
+    return n + if (builtin.target.os.tag == .linux) seam.count(.getfl) else 0;
+}
+
+test "an object whose write a cancel ends once it is in place is synced with the rest" {
+    const bytes = "in place\n";
+    for ([_]bool{ false, true }) |streamed| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all, .track_paths = false });
+        defer faults.deinit();
+        const seam = try airlock_testing.Seam.over(gpa, faults, .{});
+        defer seam.destroy();
+        const seam_io = seam.io();
+        var db = try Odb.open(gpa, seam_io, git_dir, .sha1, .{
+            .fsync = .{ .components = .initOne(.loose_object), .method = .batch },
+        });
+        defer db.deinit(seam_io);
+        // The temporary file's removal, once the object is linked to it.
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 1 } }, .fault = .cancel, .times = 1 }};
+        try faults.setPlan(&plan);
+        if (streamed) {
+            var stream: odb_mod.ObjectStream = undefined;
+            try db.writeStream(seam_io, .blob, bytes.len, &stream);
+            defer stream.deinit(seam_io);
+            try stream.write(bytes);
+            try expect.failure(error.Canceled, stream.finish(seam_io));
+        } else try expect.failure(error.Canceled, db.write(seam_io, .blob, bytes));
+        try faults.setPlan(&.{});
+        try testing.expect(try db.exists(seam_io, blobName(bytes)));
+
+        seam.reset();
+        try db.syncBatch(seam_io);
+        try expect.equal(directorySyncs(seam, 2), seam.count(.sync_dir));
+    }
+}
+
+test "an object found where another writer put it is synced as one written, and so is a directory it made" {
+    const bytes = "found\n";
+    // Another object of the same fan-out directory.
+    var beside_buf: [16]u8 = undefined;
+    var n: u32 = 0;
+    const beside = while (true) : (n += 1) {
+        const text = try std.mem.print(&beside_buf, "{d}\n", .{n});
+        if (blobName(text).raw()[0] == blobName(bytes).raw()[0]) break text;
+    };
+    for ([_]struct { fsync: fs.Fsync, syncs: u32 }{
+        .{ .fsync = .default, .syncs = 0 },
+        .{ .fsync = .{ .components = .initOne(.loose_object) }, .syncs = 2 },
+        .{ .fsync = .{ .components = .initOne(.loose_object), .method = .batch }, .syncs = 2 },
+    }) |case| {
+        for (std.enums.values(enum { write, loosen, beside })) |how| {
+            var repo = try testgit.Repo.init(gpa, io, &.{});
+            defer repo.deinit();
+            const git_dir = try repo.gitDir(io);
+            defer git_dir.close(io);
+            var other = try openDatabase(&repo);
+            defer other.deinit(io);
+            const oid = try other.write(io, .blob, bytes);
+
+            const seam = try airlock_testing.Seam.create(gpa, io, .{});
+            defer seam.destroy();
+            const seam_io = seam.io();
+            var db = try Odb.open(gpa, seam_io, git_dir, .sha1, .{ .fsync = case.fsync });
+            defer db.deinit(seam_io);
+            switch (how) {
+                .write => {
+                    try testing.expect(oid.eql(try db.write(seam_io, .blob, bytes)));
+                    try expect.equal(@as(u64, 1), db.stats.loose_present);
+                },
+                .loosen => try testing.expect(!try db.loosen(seam_io, oid, null)),
+                .beside => _ = try db.write(seam_io, .blob, beside),
+            }
+            seam.reset();
+            try db.syncBatch(seam_io);
+            const want = if (case.syncs == 0) 0 else directorySyncs(seam, case.syncs);
+            try expect.equal(want, seam.count(.sync_dir));
+        }
+    }
+}
+
 test "the commit-graph is read once, and again when another is written" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();

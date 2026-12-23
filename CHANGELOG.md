@@ -39,6 +39,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.worktreeRules` takes `io` before the filters. Migration: `repo.worktreeRules(io, filters)`.
 - The working-tree engine is `worktree.engine`: `addAll`, `writeTree`, `status`, `checkout`, `resetIndex`, `list`, `applySparse`, `Rules` and the names beside them. Migration: `relic.worktree.addAll` is `relic.worktree.engine.addAll`, and so for each.
 - `index.Index.write` and `writeShared` take `index.FileOptions`, and `lock` leaves `index.WriteOptions`. Migration: for a repository's index use `repo.lockIndex(io)` and `commit`; for your own write `.{ .lock = .{ .sync = .per_file }, .format = options }`.
+- `odb.Odb.openPackDirectory`, `odb.Odb.writePromisor` and `transport.partial.writePromisor` may return `repo.fs.SyncError`: the name of an `objects/pack` they make is synced where packs are. Migration: name its errors in a `switch` without an `else`.
 
 ### Added
 
@@ -74,6 +75,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a path with `\` in `OpenOptions.path` matches an `includeIf "gitdir:"` by the link it came through.
 - Opening a repository, reading a log and comparing trees write no file.
 - The index `patch.am` writes for a three-way merge follows `core.fsync` and `core.sharedRepository`, as git's does.
+- Where `core.fsync` covers loose objects, `odb.Odb.syncBatch`, and so every ref and index relic writes, also makes durable a loose object that a write found there already, and one whose write was canceled once it was in place.
+- Where `core.fsync` covers loose objects, `FETCH_HEAD`, `MERGE_HEAD` and the marks `fast.importer.import` exports are written after the objects are durable, name and all.
+- A pack received that is there already is durable, name and all, when the call returns, and so is the name of an `objects/pack` relic makes.
 
 ## [0.31.1] - 2026-12-23
 

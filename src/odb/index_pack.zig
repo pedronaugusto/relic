@@ -563,7 +563,8 @@ const Publication = struct {
 /// the index last, as git renames them, since a reader finds a pack by its
 /// index. The names are then synced as the pack is. The same pack received
 /// twice has the same name, and the one already there, which a reader may
-/// have open, is kept: `false`, nothing put in place. An index with no pack
+/// have open, is kept, its names synced all the same, since whoever put it
+/// there may not have: `false`, nothing put in place. An index with no pack
 /// beside it holds nothing, and is replaced. A pack that has its name stays
 /// when a rename after it fails: another process may have received the same
 /// one meanwhile, and be reading it by an index of its own.
@@ -577,7 +578,10 @@ fn publish(gpa: Allocator, io: Io, db: anytype, p: Publication, options: Options
     var idx_name_buf: PackFileName = undefined;
     const idx_name = packFileName(&idx_name_buf, text, "idx");
 
-    if (try opening.exists(io, pack_dir, idx_name) and try opening.exists(io, pack_dir, pack_name)) return false;
+    if (try opening.exists(io, pack_dir, idx_name) and try opening.exists(io, pack_dir, pack_name)) {
+        try pack.syncNames(io, pack_dir, p.fsync);
+        return false;
+    }
 
     var idx_temp_buf: [64]u8 = undefined;
     const idx_temp = fs.tempName(io, &idx_temp_buf, "tmp_idx_");

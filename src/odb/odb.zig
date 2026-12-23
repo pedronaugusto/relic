@@ -1008,7 +1008,9 @@ pub const Odb = struct {
         odb.backendData().generation += 1;
     }
 
-    /// Close every pack and release everything held.
+    /// Close every pack and release everything held. Nothing is synced: a
+    /// caller that has written objects, and keeps their names somewhere of
+    /// its own, calls `syncBatch` first.
     pub fn deinit(odb: *Odb, io: Io) void {
         odb.clearBitmap();
         odb.dropCommitGraph();
@@ -1826,7 +1828,9 @@ pub const Odb = struct {
     /// an alternate's that is not this user's -- and neither does a cruft
     /// pack, which gives each object a time of its own: the object is then
     /// written. A pack a fetch or a push under way holds counts, as whoever
-    /// unpacks it leaves the object in the database.
+    /// unpacks it leaves the object in the database. A loose file of this
+    /// database's own is noted for `syncBatch` as one written is: whoever
+    /// put it there may not have synced its name.
     fn freshen(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
         return odb.freshenIn(io, oid, .standing);
     }
@@ -1850,7 +1854,9 @@ pub const Odb = struct {
                 error.FileNotFound, error.NotDir => continue,
                 else => |e| return e,
             };
-            if (stat.kind == .file and try touch(io, source.directory(), path)) return true;
+            if (stat.kind != .file or !try touch(io, source.directory(), path)) continue;
+            if (source.writable) odb.noteLooseName(oid);
+            return true;
         }
         return false;
     }
@@ -2054,6 +2060,7 @@ pub const Odb = struct {
             },
             else => |e| return e,
         };
+        odb.noteLooseName(oid);
         return false;
     }
 
@@ -2152,7 +2159,6 @@ pub const Odb = struct {
         var file = source.directory().createFile(io, temp, .{ .exclusive = true, .permissions = object_permissions }) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (source.directory().createDir(io, text[0..2], .default_dir)) |_| {
-                    odb.noteFanOut();
                     try fs.adjustShared(io, source.directory(), text[0..2], shared);
                 } else |e| switch (e) {
                     error.PathAlreadyExists => {},
@@ -2197,8 +2203,10 @@ pub const Odb = struct {
             return err;
         };
 
+        // Before the call that a cancel may end with the object in place.
+        odb.noteLooseName(oid);
         try finalizeLoose(io, source.directory(), temp, final, odb.backendData().options.create_object);
-        odb.noteLooseObject(oid);
+        odb.listLooseObject(oid);
         odb.stats.loose_written += 1;
     }
 
@@ -2276,14 +2284,27 @@ pub const Odb = struct {
 
     /// The writable pack directory, made with the shared mode when it is
     /// missing and opened for iteration, the caller's. Every pack and
-    /// companion this database writes is in it.
-    pub fn openPackDirectory(db: *const Odb, io: Io) (Io.Dir.CreateDirPathError || Io.Dir.OpenError)!fs.OwnedDir {
-        try fs.makeDirs(io, db.objectsDirectory(), "pack", db.sharedPermissions());
-        return fs.OwnedDir.init(try db.objectsDirectory().openDir(io, "pack", .{ .iterate = true }));
+    /// companion this database writes is in it. Where packs are synced, the
+    /// name of one made here is durable before a pack is put in it.
+    pub fn openPackDirectory(db: *const Odb, io: Io) (Io.Dir.CreateDirPathError || Io.Dir.OpenError || fs.SyncError)!fs.OwnedDir {
+        const data = db.backendData();
+        const objects = db.objectsDirectory();
+        if (objects.createDir(io, "pack", .default_dir)) |_| {
+            data.unsynced_pack_dir = true;
+            try fs.adjustShared(io, objects, "pack", data.options.shared);
+        } else |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        }
+        if (data.unsynced_pack_dir and data.options.fsync.sync(.pack) != .none) {
+            try fs.syncDirectory(io, objects, ".");
+            data.unsynced_pack_dir = false;
+        }
+        return fs.OwnedDir.init(try objects.openDir(io, "pack", .{ .iterate = true }));
     }
 
     /// Errors from `writePromisor`.
-    pub const WritePromisorError = Io.Dir.CreateDirPathError || Io.Dir.OpenError || Io.File.OpenError || Io.File.WritePositionalError;
+    pub const WritePromisorError = Io.Dir.CreateDirPathError || Io.Dir.OpenError || Io.File.OpenError || Io.File.WritePositionalError || fs.SyncError;
 
     /// How `writePromisor` treats a `.promisor` already there.
     pub const PromisorExisting = enum {
@@ -3166,7 +3187,8 @@ pub const Odb = struct {
     }
 
     /// Make the loose objects written since the last call durable, with the
-    /// directories that received them.
+    /// directories that received them, and those a write found there: the
+    /// writer that put one there may not have synced its name.
     ///
     /// Under `core.fsyncMethod = batch` each object's bytes were ordered before
     /// its name appeared; this is what then makes the names survive a power
@@ -3181,26 +3203,24 @@ pub const Odb = struct {
         return unsynced.sync(odb.backendData(), odb.objectsDirectory(), io);
     }
 
-    /// Note that a loose object was renamed into its fan-out directory, for
-    /// `syncBatch` and for the names listed.
-    fn noteLooseObject(odb: *Odb, oid: Oid) void {
+    /// Add a loose object that has its name to the names listed.
+    fn listLooseObject(odb: *Odb, oid: Oid) void {
         const data = odb.backendData();
         data.loose_list.add(data.gpa, oid);
-        if (odb.namesSynced()) data.unsynced_fanouts.set(oid.raw()[0]);
     }
 
-    /// Note that `objects` received a fan-out directory, whatever becomes of
-    /// the object it was made for: the next one finds it there.
-    fn noteFanOut(odb: *Odb) void {
-        if (odb.namesSynced()) odb.backendData().unsynced_objects_dir = true;
-    }
-
-    /// Whether `core.fsync` asks for a loose object's name as well.
-    fn namesSynced(odb: *Odb) bool {
-        return switch (odb.looseSync()) {
-            .batch, .per_file => true,
-            .none, .ordered => false,
-        };
+    /// Note for `syncBatch` that `oid` is in its fan-out directory, or about
+    /// to be, where `core.fsync` asks for a loose object's name as well. The
+    /// fan-out directory's own name is noted with it: another writer may
+    /// have made the directory, and not have synced it.
+    fn noteLooseName(odb: *Odb, oid: Oid) void {
+        switch (odb.looseSync()) {
+            .batch, .per_file => {},
+            .none, .ordered => return,
+        }
+        const data = odb.backendData();
+        data.unsynced_fanouts.set(oid.raw()[0]);
+        data.unsynced_objects_dir = true;
     }
 
     /// Write a pack holding exactly these objects, into `pack_dir`.
@@ -4583,15 +4603,8 @@ pub const Odb = struct {
     /// staging a working tree -- does not know it until the walk is over.
     /// `finishPack` is what closes it; `abortPack` leaves nothing behind.
     pub fn beginPack(odb: *Odb, io: Io, options: PackOptions) ErrorNamespace.Error!OpenPack {
-        const source = odb.writableSource();
-        if (source.directory().createDir(io, "pack", .default_dir)) |_| {
-            try fs.adjustShared(io, source.directory(), "pack", odb.backendData().options.shared);
-        } else |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        }
         const gpa = odb.backendData().gpa;
-        var dir = fs.OwnedDir.init(try source.directory().openDir(io, "pack", .{ .iterate = true }));
+        var dir = try odb.openPackDirectory(io);
         errdefer dir.deinit(io);
         const filling = try gpa.create(Filling);
         errdefer gpa.destroy(filling);
@@ -4796,7 +4809,6 @@ pub const ObjectStream = struct {
         var hex: [hash.max_hex_len]u8 = undefined;
         const text = oid.hex(&hex);
         if (s.dir.get().createDir(io, text[0..2], .default_dir)) |_| {
-            s.odb.noteFanOut();
             try fs.adjustShared(io, s.dir.get(), text[0..2], s.odb.backendData().options.shared);
         } else |err| switch (err) {
             error.PathAlreadyExists => {},
@@ -4811,13 +4823,15 @@ pub const ObjectStream = struct {
             fs.removeLeftover(io, s.dir.get(), temp);
             return err;
         };
+        // Before the call that a cancel may end with the object in place.
+        s.odb.noteLooseName(oid);
         finalizeLoose(io, s.dir.get(), temp, final_path, s.odb.backendData().options.create_object) catch |err| {
             // The error is the one to report; a temporary object left behind is what `git gc` prunes.
             fs.removeLeftover(io, s.dir.get(), temp);
             return err;
         };
         s.finished = true;
-        s.odb.noteLooseObject(oid);
+        s.odb.listLooseObject(oid);
         return oid;
     }
 

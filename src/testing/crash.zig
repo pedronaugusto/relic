@@ -6,7 +6,8 @@
 //! `maintenance`'s loose-objects and incremental-repack tasks, and what
 //! writes loose objects and then moves a ref to them (a commit, a merge, a
 //! rebase, a cherry-pick, a tag, a fetch below `fetch.unpackLimit`),
-//! a patch applied to the index and an autostash, each stopped before
+//! a patch applied to the index, an autostash, an object another handle had
+//! written and a push to the repository itself, each stopped before
 //! every `Io` call it makes and every state the disk could come back in
 //! after that tried. airlock's syncs and renames reach the simulated disk
 //! through its seam, at the strength each one has.
@@ -53,6 +54,7 @@ const rebase_mod = @import("../rebase/rebase.zig");
 const stash = @import("../commit/stash.zig");
 const apply = @import("../patch/apply.zig");
 const fetch_mod = @import("../transport/fetch.zig");
+const push_mod = @import("../transport/push.zig");
 const platform = @import("../fs/platform.zig");
 const date = @import("../text.zig").date;
 const order = @import("../text.zig").order;
@@ -68,7 +70,7 @@ const granularity: Io.Duration = .fromSeconds(1);
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
-const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried };
+const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried, found, push_here };
 
 /// A directory tree held in memory: what is put on the simulated disk
 /// before a run, and what a crash state holds.
@@ -458,6 +460,19 @@ pub const Case = struct {
                 c.h.?.setPlan(&.{});
                 try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = try repo.writeTag(io, tag, .{}) });
             },
+            .found => {
+                // Another handle's, which names it nowhere and syncs no name.
+                const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
+                var other = try c.open(io);
+                _ = try other.writeTag(io, tag, .{});
+                try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = try repo.writeTag(io, tag, .{}) });
+                other.deinit(io);
+            },
+            .push_here => {
+                const tag = try repo.writeTag(io, .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved }, .{});
+                const outcome = try push_mod.push(gpa, io, &repo, "./.git", .{ .refspecs = &.{try gpa.print("{f}:refs/tags/v1", .{tag})}, .who = who, .means = .none });
+                if (!outcome.unpack_ok or outcome.anyRejected()) return error.NotPushed;
+            },
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
             .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
@@ -493,7 +508,7 @@ pub const Case = struct {
             // transaction syncs the same directory, and so makes up for a
             // sync the transaction left out: the case whose tables are
             // `kept` is the one that holds the transaction to its own.
-            .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .fetch => c.format == .reftable,
+            .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .found, .push_here, .fetch => c.format == .reftable,
             .checkout, .autostash, .autostash_ref => true,
             // The index's name is not synced, as git leaves it.
             .index_write, .apply_index => false,
@@ -629,7 +644,7 @@ pub const Case = struct {
             .merge => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
             .rebase => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "third" }, .{ .name = "refs/heads/next", .old = second } }),
             .cherry_pick => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = &c.seeds.third, .subject = "second" }, .{ .name = "refs/heads/next", .old = second } }),
-            .tag, .retried => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .old = second }, .{ .name = "refs/tags/v1", .subject = moved } }),
+            .tag, .retried, .found, .push_here => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .old = second }, .{ .name = "refs/tags/v1", .subject = moved } }),
             .fetch => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first }, .{ .name = "refs/heads/next", .subject = "second" } }),
             .autostash, .autostash_ref => {
                 try expectHeads(io, git, &.{first}, &.{second});
@@ -836,7 +851,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shak
         // among the first: what a merge leaves unsynced in the working tree
         // and `.git` multiplies the states after those.
         .max_states = switch (kind) {
-            .merge, .rebase, .cherry_pick, .fetch, .commit, .autostash, .autostash_ref => 64,
+            .merge, .rebase, .cherry_pick, .fetch, .commit, .autostash, .autostash_ref, .push_here => 64,
             else => 256,
         },
         .max_steps = 1_000_000,
@@ -1036,6 +1051,14 @@ test "every crash: an autostash a ref names, reftable" {
 
 test "every crash: an object written at the second try, and its ref" {
     try inFormat(.retried, .files);
+}
+
+test "every crash: an object another handle had written, and its ref" {
+    try inFormat(.found, .files);
+}
+
+test "every crash: a push to the repository itself" {
+    try inFormat(.push_here, .files);
 }
 
 test "every crash: an index write, racily clean files included" {

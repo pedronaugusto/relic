@@ -172,8 +172,10 @@ std.debug.assert(std.mem.eql(u8, copy.written(), "pub fn main() void {\n    work
 **By default an index, a ref or an autostash can name an object that is gone.**
 Loose objects are not synced unless `core.fsync` says so, in git as in relic.
 With `core.fsync=added` or `all` each object's bytes are synced before its name
-appears, and the names before an index, a ref or an autostash that names the
-object is written. `Odb.syncBatch` does the same for a name you keep yourself.
+appears, and the names before an index, a ref, `FETCH_HEAD`, an autostash or
+fast-import's marks that name the object are written. A loose object a write
+finds there already counts as written. `Odb.syncBatch` does the same for a name you
+keep yourself; closing the database does not.
 
 With `core.fsync` unset relic syncs packs, their indexes, the commit-graph, the
 index and the refs; git leaves out the last two. After a power cut a ref, `HEAD`
@@ -355,8 +357,9 @@ the two.
 `repo.fs.Sync.none` syncs nothing, which is what a loose object gets when
 `core.fsync` is unset. `batch` orders each file's
 bytes before its name appears and leaves the end of the batch to make them
-durable: `Odb.syncBatch` flushes the directories that received loose objects,
-once each, and a written pack flushes its directory. `per_file` makes each file
+durable: `Odb.syncBatch` flushes the directories loose objects were written to
+or found in, once each, and `objects` above them, and a written pack flushes its
+directory. `per_file` makes each file
 durable before its name appears, as git does with `core.fsync`; a lock's
 directory is flushed too when it is asked to (`LockFile.Options.sync_directory`).
 A lock's own descriptor is synced before the rename in both, which is the step

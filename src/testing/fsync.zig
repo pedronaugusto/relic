@@ -255,15 +255,95 @@ test "a clone of a repository here syncs and shares its pack as its own configur
     try expect.equal(seen[0], seen[1]);
 }
 
-/// How a ref comes to name an object just written, each past
-/// `Repository.beginRefs`.
-const Route = enum { transaction, root, sibling, initial };
+test "a pack received again has its names synced again, as core.fsync says" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const bytes = try source.run(io, &.{ "pack-objects", "--all", "--stdout" });
+    defer gpa.free(bytes);
+    for ([_]Case{
+        .{ .pack = 3, .pack_dir = 1, .ref = 0 },
+        .{ .fsync = "-pack", .pack = 0, .pack_dir = 0, .ref = 0 },
+    }) |case| {
+        var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
+        defer target.deinit();
+        if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
+        const h = try seam.Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const seam_io = h.io();
+        var repo = try repo_mod.Repository.open(gpa, seam_io, target.dir, .{});
+        defer repo.deinit(seam_io);
+        for (0..2) |_| {
+            const before = h.count(.sync_dir);
+            var reader: Io.Reader = .fixed(bytes);
+            var received = try repo.objectDatabase().receivePack(seam_io, &reader, .{});
+            defer received.deinit(seam_io);
+            try expectSyncs(case.pack_dir, h.count(.sync_dir) - before, case);
+        }
+    }
+}
+
+test "the name of objects/pack is synced where relic makes it, as core.fsync says" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]Case{
+        .{ .pack = 0, .pack_dir = 1, .ref = 0 },
+        .{ .fsync = "-pack", .pack = 0, .pack_dir = 0, .ref = 0 },
+    }) |case| {
+        var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
+        defer target.deinit();
+        if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
+        try target.dir.deleteTree(io, "objects/pack");
+        const h = try seam.Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const seam_io = h.io();
+        var repo = try repo_mod.Repository.open(gpa, seam_io, target.dir, .{});
+        defer repo.deinit(seam_io);
+        if (case.pack_dir != 0) {
+            // A sync that failed is still owed.
+            h.setPlan(&.{seam.fail(.sync_dir, 1, seam.io_error)});
+            if (repo.objectDatabase().openPackDirectory(seam_io)) |opened| {
+                var dir = opened;
+                dir.deinit(seam_io);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            h.setPlan(&.{});
+        }
+        for ([_]u32{ case.pack_dir, 0 }) |want| {
+            const before = h.count(.sync_dir);
+            var dir = try repo.objectDatabase().openPackDirectory(seam_io);
+            defer dir.deinit(seam_io);
+            try expectSyncs(want, h.count(.sync_dir) - before, case);
+        }
+    }
+
+    // A new repository's is synced as it is made, its loose refs' names not.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const h = try seam.Seam.create(gpa, io, .{});
+    defer h.destroy();
+    const seam_io = h.io();
+    var made = try repo_mod.Repository.create(gpa, seam_io, tmp.dir, .{ .bare = true, .ref_format = .files });
+    defer made.deinit(seam_io);
+    try expect.equal(@as(u32, 1), h.count(.sync_dir));
+}
+
+/// How a ref, or a special one, comes to name an object just written, each
+/// past `Repository.beginRefs`.
+const Route = enum { transaction, root, sibling, initial, special };
 
 fn point(gpa: std.mem.Allocator, io: Io, repo: *repo_mod.Repository, route: Route, oid: Oid) !void {
     const store = repo.refStore();
     switch (route) {
         .root => try store.root().write(gpa, io, .orig_head, oid),
         .initial => try store.writeInitial(gpa, io, &.{.{ .name = "refs/tags/initial", .oid = oid }}),
+        .special => {
+            const line = try gpa.print("{f}\n", .{oid});
+            defer gpa.free(line);
+            try store.special().write(gpa, io, .fetch_head, line);
+        },
         .transaction, .sibling => {
             var other = try store.sibling(repo.commonDirectory());
             defer other.deinit();

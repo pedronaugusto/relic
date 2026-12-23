@@ -652,6 +652,8 @@ const Importer = struct {
     fn dumpMarks(imp: *Importer) Error!void {
         const path = imp.export_marks orelse return;
         if (imp.import_marks != null and !imp.import_marks_done) return;
+        // A mark may name an object no ref does: durable first, as before a ref.
+        try imp.repo.objectDatabase().syncBatch(imp.io);
         const dir = if (imp.marksInRepository(path)) imp.repo.commonDirectory() else if (imp.options.cwd) |cwd| cwd.get() else Io.Dir.cwd();
         if (std.Io.Dir.path.dirname(path)) |parent| try dir.createDirPath(imp.io, parent);
         var buffer: [4096]u8 = undefined;

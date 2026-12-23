@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const shakedown = @import("shakedown");
+const airlock_testing = @import("airlock.testing");
 
 const fast_import = @import("importer.zig");
 const object = @import("../object/object.zig");
@@ -222,6 +223,33 @@ test "a stream of every command imports to the objects and refs git makes, and a
     defer gpa.free(b);
     try std.testing.expectEqualStrings(a, b);
     try expect.equal(@as(usize, 7), report.marks.map.count());
+}
+
+test "an object only a mark names is durable before the marks are written, where core.fsync asks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { fsync: ?[]const u8, syncs: u32 }{
+        .{ .fsync = null, .syncs = 0 },
+        // The object's directory, and the one that is made in.
+        .{ .fsync = "added", .syncs = 2 },
+    }) |case| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        if (case.fsync) |value| try git.setConfig(io, "core.fsync", value);
+        const seam = try airlock_testing.Seam.create(gpa, io, .{});
+        defer seam.destroy();
+        const seam_io = seam.io();
+        var repo = try Repository.open(gpa, seam_io, git.dir, .{});
+        defer repo.deinit(seam_io);
+        var input: Io.Reader = .fixed("blob\nmark :1\ndata 4\nabc\n");
+        const before = seam.count(.sync_dir);
+        var report = try fast_import.import(gpa, seam_io, &repo, &input, .{ .who = who, .export_marks = "marks", .cwd = .of(git.dir) });
+        defer report.deinit();
+        try expect.equal(case.syncs, seam.count(.sync_dir) - before);
+        const marks = try git.readFile(io, "marks");
+        defer gpa.free(marks);
+        try std.testing.expectEqualStrings(":1 8baef1b4abc478178b004d62031cf7fe6db6f903\n", marks);
+    }
 }
 
 test "quoted tab filenames import as git imports them where NTFS protection permits them" {

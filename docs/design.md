@@ -52,8 +52,10 @@ backoff while another process holds it and the holder's pid in its first bytes,
 and never breaks one. A replacement that has no lock, a state file, is an
 airlock temp renamed over its name. Relic chooses each file's
 `Sync`: none; the bytes ordered before the name, with the end of the batch making
-them durable (`Odb.syncBatch` flushes the fan-out directories that received loose
-objects, once each, and a written pack flushes its directory); or the bytes
+them durable (`Odb.syncBatch` flushes the fan-out directories loose objects were
+written to or found in, once each, and `objects` above them, since another writer
+may have left either unsynced; a written pack, or one received that is there
+already, flushes its directory); or the bytes
 durable before the name appears, as git's `core.fsync` makes them, with the
 directory too when a lock is asked to. A filesystem that cannot keep the level is a
 named error, never a weaker promise. `Odb.makeDurable` and a durable checkout sync

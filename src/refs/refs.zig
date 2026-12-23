@@ -1653,8 +1653,10 @@ pub const SpecialRefs = struct {
 
     /// Replace `ref` with `bytes` whole, through `<ref>.lock`, so a reader
     /// sees the old file or the new one; with the permissions
-    /// `core.sharedRepository` asks for, and no sync, as git writes it.
+    /// `core.sharedRepository` asks for, and no sync, as git writes it. The
+    /// objects written before it are durable first, as before a ref.
     pub fn write(s: SpecialRefs, gpa: Allocator, io: Io, ref: names.Special, bytes: []const u8) TransactionError!void {
+        try s.syncObjects(io, bytes);
         var buffer: [4096]u8 = undefined;
         var lock = try s.takeLock(gpa, io, ref, &buffer);
         defer lock.deinit(io);
@@ -1666,6 +1668,7 @@ pub const SpecialRefs = struct {
     /// whole is then replaced through, so two writers appending at once
     /// each keep the other's lines: `git fetch --append`.
     pub fn append(s: SpecialRefs, gpa: Allocator, io: Io, ref: names.Special, bytes: []const u8) TransactionError!void {
+        try s.syncObjects(io, bytes);
         var buffer: [4096]u8 = undefined;
         var lock = try s.takeLock(gpa, io, ref, &buffer);
         defer lock.deinit(io);
@@ -1675,6 +1678,13 @@ pub const SpecialRefs = struct {
         }
         try lock.writeAll(bytes);
         try lock.commit(io);
+    }
+
+    /// The objects written so far, durable before `bytes` name one; no
+    /// bytes name none.
+    fn syncObjects(s: SpecialRefs, io: Io, bytes: []const u8) TransactionError!void {
+        if (bytes.len == 0) return;
+        if (s.store.objects()) |written| try written.sync(io);
     }
 
     /// `<ref>.lock`, waiting as long as git waits on a ref's lock.
