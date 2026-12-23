@@ -539,6 +539,7 @@ fn pushTo(
     var sources: std.ArrayList(?[]const u8) = .empty;
     var forced: std.ArrayList(bool) = .empty;
     const order = try sendOrder(arena, results, &remote_refs);
+    assert.invariant(order.len == results.len, "matchRefs refuses two updates of one ref");
     for (order) |i| {
         const r = results[i];
         const u = updates[i];
@@ -557,7 +558,7 @@ fn pushTo(
         for (results) |*r| if (r.status == .ok) {
             r.status = .not_sent;
         };
-        if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, results, outcome);
+        if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
         try all_results.appendSlice(arena, results);
         return;
     }
@@ -607,16 +608,18 @@ fn pushTo(
         }, options, results, outcome);
     }
 
-    // What the remote took moves its remote-tracking ref, as git moves it:
-    // for a remote given as a URL, the configured remote pushing there.
+    // What the remote took moves its remote-tracking ref, in the order and
+    // as git moves it: for a remote given as a URL, the configured remote
+    // pushing there.
     var for_tracking = try remote.forPushTracking(gpa, repo.configuration(), repo.objectFormat());
     defer if (for_tracking) |*t| t.deinit();
     const tracking_remote = if (for_tracking) |*t| t else remote;
-    for (results) |*r| {
+    for (order) |i| {
+        const r = &results[i];
         if (r.status != .ok and r.status != .up_to_date) continue;
         try updateTracking(gpa, io, repo, tracking_remote, r, options);
     }
-    if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, results, outcome);
+    if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
     try all_results.appendSlice(arena, results);
 }
 
@@ -833,11 +836,16 @@ fn negotiatedCommons(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository
 }
 
 /// git's `set_upstreams`: each branch the remote took or had already, to a
-/// branch, tracks it -- `HEAD` as the branch it names.
-fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, results: []const RefResult, outcome: *Outcome) Error!void {
+/// branch, tracks it -- `HEAD` as the branch it names. They are written in
+/// `order`, `sendOrder`'s.
+fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, pushed: struct {
+    results: []const RefResult,
+    order: []const usize,
+}, outcome: *Outcome) Error!void {
     var tracked: std.ArrayList(Tracked) = .empty;
     try tracked.appendSlice(arena, outcome.upstreams);
-    for (results) |r| {
+    for (pushed.order) |i| {
+        const r = pushed.results[i];
         if (r.status != .ok and r.status != .up_to_date) continue;
         if (r.new.isZero()) continue;
         var local = r.local_ref orelse continue;
@@ -2055,6 +2063,43 @@ test "a remote-tracking ref that cannot follow leaves the push done and the othe
     }
     try expect.equal(@as(usize, 3), pushed.upstreams.len);
     try expectSameBranchConfig(&twins);
+}
+
+test "a push of several refs sets their upstreams in the remote's order, and refuses two updates of one ref, as git push does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try PushTwins.init(gpa, io);
+    defer twins.deinit();
+    // The remote has `b` and `d`; `d` is there already.
+    for ([_][]const u8{ "b", "d" }) |name| try twins.inBothRemotes(&.{ "branch", name, "main" });
+    for ([_][]const u8{ "zz", "aa", "b" }) |name| try inBothWorks(&twins, &.{ "branch", name });
+    try inBothWorks(&twins, &.{ "branch", "--no-track", "d", "origin/main" });
+    var pushed = try twins.pushBoth(&.{ "--set-upstream", "origin", "zz", "d", "aa", "b" }, .{
+        .means = .none,
+        .hooks = null,
+        .who = test_who,
+        .refspecs = &.{ "zz", "d", "aa", "b" },
+        .set_upstream = true,
+    });
+    defer pushed.deinit();
+    try expect.equal(@as(usize, 4), pushed.upstreams.len);
+    for ([_][]const u8{ "b", "d", "zz", "aa" }, pushed.upstreams) |name, tracked| try testing.expectEqualStrings(name, tracked.branch);
+    // The sections as they stand in the file.
+    try expectSameBranchConfig(&twins);
+
+    // One the remote has, and one it lacks.
+    for ([_][2][]const u8{ .{ "main:b", "zz:b" }, .{ "main:refs/heads/new", "zz:refs/heads/new" } }) |specs| {
+        var work_git = try twins.root.borrow().dir.openDir(io, "work-git", .{});
+        defer work_git.close(io);
+        const said = try twins.gitOut(work_git, &.{ "push", "-q", "origin", specs[0], specs[1] });
+        defer gpa.free(said);
+        try testing.expectEqualStrings("failed", said);
+        var work_relic = try twins.root.borrow().dir.openDir(io, "work-relic", .{});
+        defer work_relic.close(io);
+        var repo = try Repository.open(gpa, io, work_relic, .{});
+        defer repo.deinit(io);
+        try expect.failure(error.ConflictingRefspecs, push(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .refspecs = &specs, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network } }));
+    }
 }
 
 test "a symbolic ref that ends nowhere is left out of a push of many refs, and refused when named, as git push does" {

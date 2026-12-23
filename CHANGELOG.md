@@ -139,6 +139,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pretty.refs` returns `error.OutOfMemory` from a revision an atom names.
 - An entry added to a reflog, `FETCH_HEAD`, or a bisect's, rebase's or `am`'s log whose last line a crash or a full disk cut short stands on a line of its own. It was joined to the cut line and lost with it, as in git. An append to a reflog that fails takes back what it wrote.
 - A task canceled while relic removes a lock, a temporary or a quarantine of its own leaves none of it. A lock left on a reftable's table kept later compactions off that table, and one cancel left the locks of every table being merged.
+- `transport.push` moves the remote-tracking refs, and sets upstreams, in the order git does: the remote's refs as it lists them, then those new to it. They went in the order of the refspecs, so `reference-transaction` was told of them in another order than git tells it.
 - A branch rename that fails puts the old branch and its log back though the task is canceled; a cancel then could lose both.
 - `rev_walk.bisect`: a start that cannot go to its first commit removes what it wrote though the task is canceled, and the `BISECT_` files go though a lock keeps the refs, as git's do.
 - grep, diff, fetch and push open a submodule with the person's configuration, as git does.
