@@ -110,9 +110,9 @@ pub const Options = struct {
     post_rewrite: bool = true,
     /// Whether and how to sign it. By default `commit.gpgSign` decides,
     /// and signing needs the caller's `Programs`.
-    signing: signing.Request = .{},
+    signing: signing.Request = .{ .programs = null },
     /// Caller-owned output for a refused write or failed signing program.
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
     /// `--trailer`: each `<key>`, `<key>=<value>` or `<key>:<value>` added
     /// to the message as `git interpret-trailers` adds it, before
     /// `prepare-commit-msg` runs, with the repository's `trailer.*` rules.
@@ -155,7 +155,7 @@ pub const Outcome = struct {
 /// `git commit -m <message>`: run the hooks, write the tree the index
 /// describes and a commit of it, and move the branch `HEAD` is on.
 pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     const gpa = repo.allocator();
     if (repo.workDirectory() == null) return error.BareRepository;
     // Through the ref store: a reftable repository keeps the pick's and
@@ -216,7 +216,7 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
         .message = cleaned,
         .extra = place.carried,
         .signing = options.signing,
-    }, .{ .diagnostic = options.diagnostic });
+    }, .{ .diagnostics = options.diagnostics });
 
     const action = if (current == null)
         "commit (initial)"

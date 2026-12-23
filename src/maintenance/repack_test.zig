@@ -311,11 +311,11 @@ fn dates(now: i64, buf: *[2][48]u8) ![2][]const u8 {
 // to start on macOS and Windows, so a test holds a few.
 fn packingModesInFormat(format: testgit.RefFormat) !void {
     try compare(format, &.{
-        .{ .args = &.{}, .options = .{} },
-        .{ .args = &.{"-d"}, .options = .{ .delete = true } },
-        .{ .args = &.{ "-a", "-d" }, .options = .{ .mode = .all, .delete = true } },
-        .{ .args = &.{"-a"}, .options = .{ .mode = .all } },
-        .{ .args = &.{ "-a", "-d", "-k" }, .options = .{ .mode = .all, .delete = true, .keep_unreachable = true } },
+        .{ .args = &.{}, .options = .{ .programs = null } },
+        .{ .args = &.{"-d"}, .options = .{ .delete = true, .programs = null } },
+        .{ .args = &.{ "-a", "-d" }, .options = .{ .mode = .all, .delete = true, .programs = null } },
+        .{ .args = &.{"-a"}, .options = .{ .mode = .all, .programs = null } },
+        .{ .args = &.{ "-a", "-d", "-k" }, .options = .{ .mode = .all, .delete = true, .keep_unreachable = true, .programs = null } },
     }, null);
 }
 
@@ -328,11 +328,11 @@ fn loosenedModesInFormat(format: testgit.RefFormat) !void {
     var buf: [2][48]u8 = undefined;
     const unpack_arg, const expiration_arg = try dates(now, &buf);
     try compare(format, &.{
-        .{ .args = &.{ "-A", "-d" }, .options = .{ .mode = .all_loosen, .delete = true } },
-        .{ .args = &.{ "-A", "-d", unpack_arg }, .options = .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = .fromRaw(now - 14 * day) } },
-        .{ .args = &.{ "--cruft", "-d" }, .options = .{ .mode = .cruft, .delete = true } },
-        .{ .args = &.{ "--cruft", "-d", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day) } },
-        .{ .args = &.{ "-a", "-d", "-l" }, .options = .{ .mode = .all, .delete = true, .local = true } },
+        .{ .args = &.{ "-A", "-d" }, .options = .{ .mode = .all_loosen, .delete = true, .programs = null } },
+        .{ .args = &.{ "-A", "-d", unpack_arg }, .options = .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = .fromRaw(now - 14 * day), .programs = null } },
+        .{ .args = &.{ "--cruft", "-d" }, .options = .{ .mode = .cruft, .delete = true, .programs = null } },
+        .{ .args = &.{ "--cruft", "-d", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day), .programs = null } },
+        .{ .args = &.{ "-a", "-d", "-l" }, .options = .{ .mode = .all, .delete = true, .local = true, .programs = null } },
     }, null);
 }
 
@@ -356,8 +356,8 @@ fn hookInFormat(format: testgit.RefFormat) !void {
     var buf: [2][48]u8 = undefined;
     const unpack_arg, const expiration_arg = try dates(now, &buf);
     try compare(format, &.{
-        .{ .args = &.{ "--cruft", "-d", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day) } },
-        .{ .args = &.{ "-A", "-d", unpack_arg }, .options = .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = .fromRaw(now - 14 * day) } },
+        .{ .args = &.{ "--cruft", "-d", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day), .programs = null } },
+        .{ .args = &.{ "-A", "-d", unpack_arg }, .options = .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = .fromRaw(now - 14 * day), .programs = null } },
     }, hook);
 }
 
@@ -377,9 +377,9 @@ fn twoCruftPacks(repo: *testgit.Repo, now: i64) !void {
 
 fn combineInFormat(format: testgit.RefFormat) !void {
     try compare(format, &.{
-        .{ .args = &.{ "--cruft", "-d" }, .options = .{ .mode = .cruft, .delete = true } },
-        .{ .args = &.{ "--cruft", "-d", "--combine-cruft-below-size=1" }, .options = .{ .mode = .cruft, .delete = true, .combine_cruft_below = 1 } },
-        .{ .args = &.{ "--cruft", "-d", "--combine-cruft-below-size=1m" }, .options = .{ .mode = .cruft, .delete = true, .combine_cruft_below = 1 << 20 } },
+        .{ .args = &.{ "--cruft", "-d" }, .options = .{ .mode = .cruft, .delete = true, .programs = null } },
+        .{ .args = &.{ "--cruft", "-d", "--combine-cruft-below-size=1" }, .options = .{ .mode = .cruft, .delete = true, .combine_cruft_below = 1, .programs = null } },
+        .{ .args = &.{ "--cruft", "-d", "--combine-cruft-below-size=1m" }, .options = .{ .mode = .cruft, .delete = true, .combine_cruft_below = 1 << 20, .programs = null } },
     }, twoCruftPacks);
 }
 
@@ -416,7 +416,7 @@ fn keepPack() !void {
     try theirs.exec(io, &.{ "repack", "-q", "-a", "-d", arg });
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .keep_packs = &.{try largestPack(&ours, &name_buf)}, .pack = .{ .threads = 1 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .keep_packs = &.{try largestPack(&ours, &name_buf)}, .pack = .{ .threads = 1 }, .programs = null });
     const expected = try state(&theirs);
     defer gpa.free(expected);
     const actual = try state(&ours);
@@ -456,7 +456,7 @@ test "--max-pack-size and --max-cruft-size cut the packs at the size, each whole
     defer for (&repos) |*r| r.deinit();
     var native = try repo_mod.Repository.open(gpa, io, repos[1].dir, .{});
     defer native.deinit(io);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .max_pack_bytes = 1 << 20, .max_cruft_bytes = 1 << 20, .pack = .{ .threads = 1 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .max_pack_bytes = 1 << 20, .max_cruft_bytes = 1 << 20, .pack = .{ .threads = 1 }, .programs = null });
     for (&repos) |*r| {
         var pack_dir = try r.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
         defer pack_dir.close(io);
@@ -510,7 +510,7 @@ test "a bare repository's -a carries a bitmap, as git's" {
     try repo.setConfig(io, "core.bare", "true");
     var native = try repo_mod.Repository.open(gpa, io, try repo.gitDir(io), .{});
     defer native.deinit(io);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 }, .programs = null });
     try repo.exec(io, &.{ "--git-dir=.git", "rev-list", "--test-bitmap", "HEAD" });
 }
 
@@ -518,10 +518,10 @@ fn geometricInFormat(format: testgit.RefFormat) !void {
     // The fixture's packs hold 1 (kept), 3 and 7 objects: a factor of 2
     // rolls up only the loose objects, 3 every pack.
     try compare(format, &.{
-        .{ .args = &.{"--geometric=2"}, .options = .{ .geometric = 2 } },
-        .{ .args = &.{ "--geometric=2", "-d" }, .options = .{ .geometric = 2, .delete = true } },
-        .{ .args = &.{ "--geometric=3", "-d" }, .options = .{ .geometric = 3, .delete = true } },
-        .{ .args = &.{ "--geometric=3", "-d", "--pack-kept-objects" }, .options = .{ .geometric = 3, .delete = true, .pack_kept_objects = true } },
+        .{ .args = &.{"--geometric=2"}, .options = .{ .geometric = 2, .programs = null } },
+        .{ .args = &.{ "--geometric=2", "-d" }, .options = .{ .geometric = 2, .delete = true, .programs = null } },
+        .{ .args = &.{ "--geometric=3", "-d" }, .options = .{ .geometric = 3, .delete = true, .programs = null } },
+        .{ .args = &.{ "--geometric=3", "-d", "--pack-kept-objects" }, .options = .{ .geometric = 3, .delete = true, .pack_kept_objects = true, .programs = null } },
     }, null);
 }
 
@@ -534,11 +534,11 @@ fn midxInFormat(format: testgit.RefFormat) !void {
     var buf: [2][48]u8 = undefined;
     _, const expiration_arg = try dates(now, &buf);
     try compare(format, &.{
-        .{ .args = &.{ "--geometric=2", "-d", "--write-midx" }, .options = .{ .geometric = 2, .delete = true, .write_midx = true } },
-        .{ .args = &.{ "--geometric=3", "-d", "--write-midx", "-b" }, .options = .{ .geometric = 3, .delete = true, .write_midx = true, .write_bitmaps = true } },
-        .{ .args = &.{ "-d", "--write-midx" }, .options = .{ .delete = true, .write_midx = true } },
-        .{ .args = &.{ "-a", "-d", "--write-midx", "-b" }, .options = .{ .mode = .all, .delete = true, .write_midx = true, .write_bitmaps = true } },
-        .{ .args = &.{ "--cruft", "-d", "--write-midx", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .write_midx = true, .cruft_expiration = .fromRaw(now - 14 * day) } },
+        .{ .args = &.{ "--geometric=2", "-d", "--write-midx" }, .options = .{ .geometric = 2, .delete = true, .write_midx = true, .programs = null } },
+        .{ .args = &.{ "--geometric=3", "-d", "--write-midx", "-b" }, .options = .{ .geometric = 3, .delete = true, .write_midx = true, .write_bitmaps = true, .programs = null } },
+        .{ .args = &.{ "-d", "--write-midx" }, .options = .{ .delete = true, .write_midx = true, .programs = null } },
+        .{ .args = &.{ "-a", "-d", "--write-midx", "-b" }, .options = .{ .mode = .all, .delete = true, .write_midx = true, .write_bitmaps = true, .programs = null } },
+        .{ .args = &.{ "--cruft", "-d", "--write-midx", expiration_arg }, .options = .{ .mode = .cruft, .delete = true, .write_midx = true, .cruft_expiration = .fromRaw(now - 14 * day), .programs = null } },
     }, null);
 }
 
@@ -573,8 +573,8 @@ fn promisorPacks(repo: *testgit.Repo, now: i64) !void {
 
 fn promisorInFormat(format: testgit.RefFormat) !void {
     try compare(format, &.{
-        .{ .args = &.{ "--geometric=2", "-d" }, .options = .{ .geometric = 2, .delete = true } },
-        .{ .args = &.{ "--geometric=4", "-d", "--write-midx" }, .options = .{ .geometric = 4, .delete = true, .write_midx = true } },
+        .{ .args = &.{ "--geometric=2", "-d" }, .options = .{ .geometric = 2, .delete = true, .programs = null } },
+        .{ .args = &.{ "--geometric=4", "-d", "--write-midx" }, .options = .{ .geometric = 4, .delete = true, .write_midx = true, .programs = null } },
     }, promisorPacks);
 }
 
@@ -604,7 +604,7 @@ test "an object two promisor packs hold goes once into the one they become" {
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
     // The promisor pack, and the commit's.
-    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .update_server_info = false });
+    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .update_server_info = false, .programs = null });
     try expect.equal(@as(u32, 2), report.packs_written);
     for ([_][]const u8{ both, first, second }) |name| try repo.exec(io, &.{ "cat-file", "-e", name });
 }
@@ -615,14 +615,14 @@ test "repack refuses what git refuses" {
     try commitAt(&repo, testgit.fixture_date, "one");
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .keep_unreachable = true }));
-    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all_loosen, .keep_unreachable = true }));
-    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .write_bitmaps = true }));
-    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .geometric = 2, .write_bitmaps = true }));
-    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .geometric = 2 }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .keep_unreachable = true, .programs = null }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all_loosen, .keep_unreachable = true, .programs = null }));
+    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .write_bitmaps = true, .programs = null }));
+    try expect.failure(error.IncrementalBitmaps, repack_mod.repack(gpa, io, &native, .{ .geometric = 2, .write_bitmaps = true, .programs = null }));
+    try expect.failure(error.IncompatibleOptions, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .geometric = 2, .programs = null }));
     try repo.exec(io, &.{ "config", "extensions.preciousObjects", "true" });
     _ = try native.refreshConfig(io, .{});
-    try expect.failure(error.PreciousObjects, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+    try expect.failure(error.PreciousObjects, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }));
 }
 
 /// Each pack's entries as `git verify-pack -v` reads them: whether the
@@ -703,7 +703,7 @@ test "pack.window, pack.depth, pack.compression and pack.indexVersion shape the 
         var pack_options = native.objectDatabase().packOptions();
         pack_options.threads = 1;
         pack_options.reuse_packed = false;
-        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options });
+        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options, .programs = null });
         for ([_]*testgit.Repo{ &theirs, &ours }, 0..) |r, side| {
             const shape = try packShape(r, setting.header);
             std.testing.expect(shape.levels_ok and shape.max_depth <= setting.depth and shape.whole != 0) catch |err| {
@@ -855,7 +855,7 @@ test "repack -i keeps every delta within its object's islands, as git's" {
         var pack_options = native.objectDatabase().packOptions();
         pack_options.threads = 1;
         pack_options.reuse_packed = false;
-        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .delta_islands = islands, .pack = pack_options });
+        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .delta_islands = islands, .pack = pack_options, .programs = null });
         const theirs_crossing = try crossIslandDeltas(&theirs);
         const ours_crossing = try crossIslandDeltas(&ours);
         if (islands) {
@@ -1022,7 +1022,7 @@ test "repack --cruft -d --expire-to writes what goes into a cruft pack of its ow
     defer expired.close(io);
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
-    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day), .expire_to = .{ .dir = .of(expired) }, .pack = pack_options });
+    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .cruft_expiration = .fromRaw(now - 14 * day), .expire_to = .{ .dir = .of(expired) }, .pack = pack_options, .programs = null });
     try expect.equal(@as(u32, 1), report.expired_written);
     const expected_expired = try expiredPacks(&theirs, "expired");
     defer gpa.free(expected_expired);
@@ -1075,7 +1075,7 @@ test "repack --filter puts what the filter leaves out into a pack of its own, as
         defer filtered.close(io);
         var pack_options = native.objectDatabase().packOptions();
         pack_options.threads = 1;
-        const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none, .filter_to = if (elsewhere) .{ .dir = .of(filtered) } else null, .pack = pack_options });
+        const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none, .filter_to = if (elsewhere) .{ .dir = .of(filtered) } else null, .pack = pack_options, .programs = null });
         try expect.equal(@as(u32, 1), report.filtered_written);
         const expected = try state(&theirs);
         defer gpa.free(expected);
@@ -1180,7 +1180,7 @@ test "repack --drop-filtered drops the promisor blobs git 2.56's does, and lists
     try theirs.repo.exec(io, &.{ "-c", "repack.writeBitmaps=false", "repack", "-q", "--drop-filtered", "--filter=blob:limit=1k", "-a" });
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
-    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = filter, .drop_filtered = true, .pack = pack_options });
+    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = filter, .drop_filtered = true, .pack = pack_options, .programs = null });
     try expect.equal(@as(u32, 1), report.dropped);
     const expected = try state(&theirs.repo);
     defer gpa.free(expected);
@@ -1200,10 +1200,10 @@ test "repack --drop-filtered refuses what git 2.56's refuses: no blob:limit filt
     const filter: @FieldType(repack_mod.Options, "filter") = .{ .blob_limit = .fromRaw(1024) };
     const Refusal = struct { args: []const []const u8, options: repack_mod.Options, err: anyerror };
     const refusals = [_]Refusal{
-        .{ .args = &.{ "--drop-filtered", "-a" }, .options = .{ .mode = .all, .drop_filtered = true }, .err = error.DropNeedsBlobLimit },
-        .{ .args = &.{ "--drop-filtered", "--filter=blob:limit=1k" }, .options = .{ .filter = filter, .drop_filtered = true }, .err = error.DropIncompatible },
-        .{ .args = &.{ "--drop-filtered", "--filter=blob:none", "-a" }, .options = .{ .mode = .all, .filter = .blob_none, .drop_filtered = true }, .err = error.DropNeedsBlobLimit },
-        .{ .args = &.{ "--drop-filtered", "--filter=blob:limit=1k", "-a", "-b" }, .options = .{ .mode = .all, .filter = filter, .drop_filtered = true, .write_bitmaps = true }, .err = error.DropIncompatible },
+        .{ .args = &.{ "--drop-filtered", "-a" }, .options = .{ .mode = .all, .drop_filtered = true, .programs = null }, .err = error.DropNeedsBlobLimit },
+        .{ .args = &.{ "--drop-filtered", "--filter=blob:limit=1k" }, .options = .{ .filter = filter, .drop_filtered = true, .programs = null }, .err = error.DropIncompatible },
+        .{ .args = &.{ "--drop-filtered", "--filter=blob:none", "-a" }, .options = .{ .mode = .all, .filter = .blob_none, .drop_filtered = true, .programs = null }, .err = error.DropNeedsBlobLimit },
+        .{ .args = &.{ "--drop-filtered", "--filter=blob:limit=1k", "-a", "-b" }, .options = .{ .mode = .all, .filter = filter, .drop_filtered = true, .write_bitmaps = true, .programs = null }, .err = error.DropIncompatible },
     };
     const Check = struct {
         fn refused(r: *testgit.Repo, args: []const []const u8, options: repack_mod.Options, want: anyerror) !void {
@@ -1224,7 +1224,7 @@ test "repack --drop-filtered refuses what git 2.56's refuses: no blob:limit filt
         }
     };
     for (refusals) |refusal| try Check.refused(repo, refusal.args, refusal.options, refusal.err);
-    const dropping: repack_mod.Options = .{ .mode = .all, .filter = filter, .drop_filtered = true };
+    const dropping: repack_mod.Options = .{ .mode = .all, .filter = filter, .drop_filtered = true, .programs = null };
     const args: []const []const u8 = &.{ "--drop-filtered", "--filter=blob:limit=1k", "-a", "--dry-run" };
 
     // a merge under way
@@ -1282,7 +1282,7 @@ test "repack --drop-filtered keeps a large blob made here, which no promisor rem
     defer native.deinit(io);
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
-    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = .{ .blob_limit = .fromRaw(1024) }, .drop_filtered = true, .pack = pack_options });
+    const report = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .filter = .{ .blob_limit = .fromRaw(1024) }, .drop_filtered = true, .pack = pack_options, .programs = null });
     try expect.equal(@as(u32, 1), report.dropped);
     try repo.exec(io, &.{ "cat-file", "-e", local });
     try repo.exec(io, &.{ "fsck", "--no-progress", "--connectivity-only" });
@@ -1330,18 +1330,18 @@ fn tidyAfterPackWent(tidying: Tidying) !void {
         .repack => {
             var pack_options = db.packOptions();
             pack_options.threads = 1;
-            const report = try repack_mod.repack(gpa, io, &native, .{ .delete = true, .pack = pack_options });
+            const report = try repack_mod.repack(gpa, io, &native, .{ .delete = true, .pack = pack_options, .programs = null });
             // Each object is in the new pack, so its loose file may go.
             try expect.equal(@as(u32, 1), report.packs_written);
             try expect.equal(@as(u32, 6), report.loose_removed);
         },
         .prune => {
-            const report = try prune_mod.prune(gpa, io, &native, .{});
+            const report = try prune_mod.prune(gpa, io, &native, .{ .programs = null });
             try expect.equal(@as(u32, 0), report.objects.packed_removed);
         },
         .prune_packed_dry => try expect.equal(@as(u32, 0), try db.prunePacked(io, true)),
         .loose_objects => {
-            const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.loose_objects} });
+            const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.loose_objects}, .programs = null });
             try std.testing.expect(report.succeeded());
         },
     }
@@ -1403,7 +1403,7 @@ test "a repack is refused by name where only a pack that has been taken away hel
         try removePacksBut(&repo, null);
         var pack_options = db.packOptions();
         pack_options.threads = 1;
-        try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = mode, .delete = true, .local = local, .pack = pack_options }));
+        try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = mode, .delete = true, .local = local, .pack = pack_options, .programs = null }));
         try repo.exec(io, &.{ "cat-file", "-e", "HEAD^{tree}" });
     };
 }
@@ -1478,7 +1478,7 @@ test "a repack and a multi-pack index leave no object to a pack a fetch or a pus
                     try repo.exec(io, &.{ "multi-pack-index", "write" });
                     try expect.equal(@as(u32, 0), try ops.expireMidx(gpa, io, db, null));
                 },
-                inline .all, .all_loosen, .cruft => |mode| _ = try repack_mod.repack(gpa, io, &native, .{ .mode = @field(repack_mod.Mode, @tagName(mode)), .delete = true, .pack = .{ .threads = 1 } }),
+                inline .all, .all_loosen, .cruft => |mode| _ = try repack_mod.repack(gpa, io, &native, .{ .mode = @field(repack_mod.Mode, @tagName(mode)), .delete = true, .pack = .{ .threads = 1 }, .programs = null }),
             }
         }
         // Its receiver saw the old pack hold the objects, and takes its own
@@ -1516,7 +1516,7 @@ fn filesAskedFor(files: usize) !u64 {
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
     const before = faults.count(.dirAccess);
-    _ = try repack_mod.repack(gpa, counted, &native, .{ .mode = .all, .delete = true, .local = true, .pack = pack_options });
+    _ = try repack_mod.repack(gpa, counted, &native, .{ .mode = .all, .delete = true, .local = true, .pack = pack_options, .programs = null });
     return faults.count(.dirAccess) - before;
 }
 
@@ -1580,10 +1580,10 @@ test "a partial clone is repacked, pruned and collected without what its promiso
             var asked: Asked = .{};
             native.objectDatabase().lazy = &asked.interface;
             switch (job) {
-                .repack => _ = try repack_mod.repack(gpa, io, &native, .{}),
-                .repack_all => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }),
-                .repack_filtered => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none }),
-                .prune => _ = try prune_mod.prune(gpa, io, &native, .{}),
+                .repack => _ = try repack_mod.repack(gpa, io, &native, .{ .programs = null }),
+                .repack_all => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }),
+                .repack_filtered => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .filter = .blob_none, .programs = null }),
+                .prune => _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null }),
                 .gc => _ = try collect.collect(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .programs = .{ .environ = &repo.isolated.? } }),
             }
             try expect.equal(@as(u32, 0), asked.count);
@@ -1612,7 +1612,7 @@ test "a repack of a partial clone fails on a missing object no promisor remote w
     defer dir.close(io);
     var native = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+    try expect.failure(error.ObjectNotFound, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }));
     const kept = try repo.run(io, &.{ "-C", "partial", "log", "--format=%s", "origin/main" });
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("three\ntwo\none\n", kept);

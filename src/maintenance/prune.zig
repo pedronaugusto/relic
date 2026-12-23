@@ -35,7 +35,7 @@ pub const PruneOptions = struct {
     /// `-n`: report and remove nothing.
     dry_run: bool = false,
     /// What runs `gc.recentObjectsHook`: `reach.ReachOptions.programs`.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// What `prune` removed, or with `dry_run` would have.

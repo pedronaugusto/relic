@@ -142,7 +142,7 @@ test "what this writes into a reftable repository git reads, logs and all" {
         .name = "v1",
         .tagger = fixtureWho(1_700_000_100),
         .message = "a tag\n",
-    }, .{ .diagnostic = null });
+    }, .{ .diagnostics = null });
 
     // One transaction per commit, each moving main and HEAD's log with it,
     // and the geometric rule compacting as they pile up.

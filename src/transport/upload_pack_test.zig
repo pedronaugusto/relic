@@ -126,7 +126,7 @@ const Request = struct {
     remote_path: []const u8,
     version: protocol.Version,
     text: []const u8,
-    options: upload_pack_mod.Options = .{},
+    options: upload_pack_mod.Options = .{ .programs = null },
 
     /// relic's answer into `out`, the repository opened for it alone.
     fn ours(r: Request, gpa: Allocator, io: Io, out: *Io.Writer) !void {
@@ -385,7 +385,7 @@ test "a v0 want a ref has moved past since it was advertised is taken over HTTP 
     {
         var remote = try local.Remote.open(gpa, io, bare, .{});
         defer remote.deinit(io);
-        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{ .stateless = true });
+        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{ .stateless = true, .programs = null });
         var advertised: Io.Writer.Allocating = .init(gpa);
         defer advertised.deinit();
         try server.advertise(&advertised.writer);
@@ -422,7 +422,7 @@ test "a v0 want a ref has moved past since it was advertised is taken over HTTP 
         try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "upload-pack", bare }, text.written(), false));
         var remote = try local.Remote.open(gpa, io, bare, .{});
         defer remote.deinit(io);
-        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{});
+        var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v0, .{ .programs = null });
         var fixed: Io.Reader = .fixed(text.written());
         var buffer: [pkt_line.max_line]u8 = undefined;
         var in = fixed.limited(.unlimited, &buffer);
@@ -448,7 +448,7 @@ test "the v0 wants the refs reach are found by one walk of the history, however 
         for (0..wants) |i| try pkt_line.print(&text.writer, "want {s}{s}\n", .{ it.next().?, if (i == 0) " side-band-64k" else "" });
         try pkt_line.flush(&text.writer);
         try pkt_line.write(&text.writer, "done\n");
-        const request: Request = .{ .remote_path = path, .version = .v0, .text = text.written(), .options = .{ .allow_reachable = true } };
+        const request: Request = .{ .remote_path = path, .version = .v0, .text = text.written(), .options = .{ .allow_reachable = true, .programs = null } };
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         const faults = try shakedown.FaultIo.init(gpa, io, .{});
@@ -831,7 +831,7 @@ test "git 2.56, relic's upload-pack answers bundle-uri as git's under uploadpack
     defer remote.deinit(io);
     var said: warning.Warnings = .init(gpa);
     defer said.deinit();
-    var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v2, .{ .stateless = true, .warnings = &said });
+    var server: upload_pack_mod.Server = try .init(gpa, io, &remote, .v2, .{ .stateless = true, .warnings = &said, .programs = null });
     var fixed: Io.Reader = .fixed(request);
     var buffer: [pkt_line.max_line]u8 = undefined;
     var in = fixed.limited(.unlimited, &buffer);

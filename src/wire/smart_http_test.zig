@@ -116,7 +116,7 @@ test "a transfer whose caller stops taking it ends at once, the rest of its body
     defer gpa.free(text);
     var room: [1024]u8 = undefined;
     var full: Io.Writer = .fixed(&room);
-    try expect.failure(error.WriteFailed, smart_http.download(gpa, io, &full, try url_mod.Url.parse(text), .{}));
+    try expect.failure(error.WriteFailed, smart_http.download(gpa, io, &full, try url_mod.Url.parse(text), .{ .programs = null }));
     // What the sockets held went out; the body did not.
     try testing.expect(server.poured.load(.monotonic) < Scripted.poured_whole / 2);
 }
@@ -134,7 +134,7 @@ test "a refusal's text is read to 4 KiB, however long the server goes on" {
     defer gpa.free(text);
     var failure: auth.Failure = .{};
     defer failure.deinit();
-    try expect.failure(error.AuthenticationFailed, smart_http.connect(gpa, io, try url_mod.Url.parse(text), .upload_pack, .{ .auth_failure = &failure }));
+    try expect.failure(error.AuthenticationFailed, smart_http.connect(gpa, io, try url_mod.Url.parse(text), .upload_pack, .{ .auth_failure = &failure, .programs = null }));
     try expect.equal(auth.Failure.Reason.forbidden, failure.reason);
     try expect.equal(@as(usize, 4096), failure.server_message.len);
     try testing.expect(server.poured.load(.monotonic) < Scripted.poured_whole / 2);
@@ -157,7 +157,7 @@ test "a redirect to a path whose query names a URL stays on its host" {
     defer config.deinit();
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try smart_http.download(gpa, io, &out.writer, try url_mod.Url.parse(text), .{ .config = &config });
+    try smart_http.download(gpa, io, &out.writer, try url_mod.Url.parse(text), .{ .config = &config, .programs = null });
     try testing.expectEqualStrings("found", out.written());
 }
 
@@ -177,7 +177,7 @@ test "the words an HTTP server fails the first request with are the caller's to 
         defer gpa.free(text);
         const url = try url_mod.Url.parse(text);
         var message: connection.Message = .{};
-        try expect.failure(error.HttpStatus, smart_http.connect(gpa, io, url, .upload_pack, .{ .message = &message }));
+        try expect.failure(error.HttpStatus, smart_http.connect(gpa, io, url, .upload_pack, .{ .message = &message, .programs = null }));
         try testing.expectEqualStrings(case[1], message.text());
     }
     // A file's download keeps its status.
@@ -186,6 +186,6 @@ test "the words an HTTP server fails the first request with are the caller's to 
     var message: connection.Message = .{};
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.HttpStatus, smart_http.download(gpa, io, &out.writer, try url_mod.Url.parse(text), .{ .message = &message }));
+    try expect.failure(error.HttpStatus, smart_http.download(gpa, io, &out.writer, try url_mod.Url.parse(text), .{ .message = &message, .programs = null }));
     try testing.expectEqualStrings("HTTP 503", message.text());
 }

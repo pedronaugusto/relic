@@ -57,7 +57,7 @@ pub const ReachOptions = struct {
     recent: date.Expiry = .fromRaw(0),
     /// What runs the `gc.recentObjectsHook` commands. With none given and
     /// a hook set, `error.ProgramsNotGranted`.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// git's `mark_reachable_objects` with the reflogs: the objects every

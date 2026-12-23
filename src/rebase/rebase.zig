@@ -214,9 +214,9 @@ pub const Options = struct {
     /// Whether and how the commits are signed: `-S`, `-S<key>`,
     /// `--no-gpg-sign`, or `commit.gpgSign` by default, with the programs
     /// that sign. What was decided is kept between steps, as git keeps it.
-    signing: signing_mod.Request = .{},
+    signing: signing_mod.Request = .{ .programs = null },
     /// Caller-owned output for a refused write or failed signing program.
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
     /// The sheet to work through in place of the one git would write: an
     /// interactive rebase, with the sheet a person would have left in the
     /// editor. `plan` gives the sheet to start from.
@@ -1272,7 +1272,7 @@ fn isUnstaged(entry: worktree.StatusEntry) bool {
 /// subjects after them, and git's help below. Edit it and hand it back as
 /// `Options.todo`. The result is the caller's.
 pub fn plan(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error![]u8 {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var r = try newRun(gpa, io, &arena_state, repo, options);
@@ -1319,7 +1319,7 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 /// was and no rebase in progress; one after it leaves the rebase in
 /// progress (`inProgress`), for `proceed`, `skip` or `abort`, as git's does.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     const arena_state = try gpa.create(std.heap.ArenaAllocator);
     arena_state.* = .init(gpa);
     errdefer {
@@ -2211,7 +2211,7 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
         .message = final_text,
         .extra = extra,
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ reflog_action, firstLine(final_text) });
     try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log });
     if (msg_source == .squash_edit) {
@@ -2350,7 +2350,7 @@ fn reword(r: *Run, reflog_action: []const u8) Error!void {
         .message = text,
         .extra = try extraHeadersOf(r, head.oid.?),
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.arena.print("{s}: {s}", .{ reflog_action, firstLine(text) });
     try head_mod.advance(r.io, r.repo, head, made, .{ .who = r.options.who, .message = log });
     // The amend is `git commit --amend`, which takes `AUTO_MERGE` away.
@@ -2895,7 +2895,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         .committer = r.options.who,
         .message = text,
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("merge", firstLine(text));
     try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
     // git makes this commit with `git commit`, whose clean-up takes
@@ -2956,7 +2956,7 @@ fn mergeAsGitMerge(r: *Run, item: todo.Item, merge_heads: []const Oid, author: o
         .filters = r.options.filters,
         .programs = r.options.programs,
         .signing = r.options.signing,
-        .diagnostic = r.options.diagnostic,
+        .diagnostics = r.options.diagnostics,
         .hooks = r.options.hooks,
         .blocked = r.options.blocked,
         .rerere_autoupdate = r.options.rerere_autoupdate,
@@ -3333,7 +3333,7 @@ fn loadBareRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Erro
 /// Continue the rebase that stopped, whoever stopped it: commit what is
 /// staged, as git does, and carry on down the sheet.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     if ((try backendInProgress(io, repo)) == .apply) {
         var r = try loadBareRun(gpa, io, repo, options);
         errdefer freeRun(&r);
@@ -3465,7 +3465,7 @@ fn commitStagedChanges(r: *Run) Error!void {
         .message = text,
         .extra = if (amend) try extraHeadersOf(r, head_oid) else &.{},
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(text));
     try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
     try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
@@ -3558,7 +3558,7 @@ fn amendFinalFixup(r: *Run, h: head_mod.Head, final: FinalFixup) Error!void {
         .message = cleaned,
         .extra = try extraHeadersOf(r, head_oid),
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(cleaned));
     try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log });
     try r.removeState("amend");
@@ -3575,7 +3575,7 @@ const hooksEnv = ?hooks_mod.Runner.CommitEnv;
 /// Leave out the instruction that stopped, with whatever it changed, and
 /// carry on: `--skip`.
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     if ((try backendInProgress(io, repo)) == .apply) {
         var r = try loadBareRun(gpa, io, repo, options);
         errdefer freeRun(&r);

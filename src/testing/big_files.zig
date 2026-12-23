@@ -164,7 +164,7 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
         var pack_options = native.objectDatabase().packOptions();
         pack_options.threads = 1;
         pack_options.reuse_packed = false;
-        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options });
+        _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options, .programs = null });
         const their_deltas = try deltaCount(gpa, io, &theirs);
         const our_deltas = try deltaCount(gpa, io, &ours);
         try expect.equal(case[1], their_deltas != 0);
@@ -188,7 +188,7 @@ test "a repack deltifies no blob past core.bigFileThreshold and reuses a delta a
     defer native.deinit(io);
     var pack_options = native.objectDatabase().packOptions();
     pack_options.threads = 1;
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = pack_options, .programs = null });
     try expect.equal(before, try deltaCount(gpa, io, &theirs));
     // Every delta kept, its base written ahead of it whatever the order,
     // as git's `write_one` writes it.

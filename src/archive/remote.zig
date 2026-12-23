@@ -78,7 +78,7 @@ const max_args = 64;
 /// How the server serves.
 pub const ServeOptions = struct {
     /// For the filters and `export-subst` the archive runs.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// The time now, for a tree archived without a commit's time.
     now: Io.Timestamp,
 };

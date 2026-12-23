@@ -972,7 +972,7 @@ fn writeCommit(io: Io, repo: *Repository, tree: Oid, parents: []const Oid, who: 
         .author = who,
         .committer = who,
         .message = text,
-        .signing = .{ .sign = .never },
+        .signing = .{ .sign = .never, .programs = null },
     }, .{});
 }
 

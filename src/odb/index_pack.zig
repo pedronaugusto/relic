@@ -171,7 +171,7 @@ pub const Options = struct {
     delta_base_cache_limit: Bytes = .literal("96MiB"),
     progress: ?Progress = null,
     /// Where the object behind a refusal is named, when the caller wants it.
-    diagnostic: ?*Diagnostic = null,
+    diagnostics: ?*Diagnostic = null,
     /// Write `pack-<name>.rev` beside the index, as git does while
     /// `pack.writeReverseIndex` is on: `rev_index.wanted`.
     reverse_index: bool = true,
@@ -331,7 +331,7 @@ pub const FoundOptions = struct {
     /// promises.
     promised: bool = false,
     warnings: ?*warning.Warnings = null,
-    diagnostic: ?*Diagnostic = null,
+    diagnostics: ?*Diagnostic = null,
     /// A blob past it is checked as git checks one it will not hold.
     max_object_bytes: Bytes = .literal("2GiB"),
 };
@@ -340,7 +340,7 @@ pub const FoundOptions = struct {
 /// database that now holds the packs, as git's `fsck_finish` does once a
 /// fetch's packs are all in: a `.gitmodules` or `.gitattributes` that is
 /// no blob, or that git's `fsck` refuses, or that nobody has and nothing
-/// promises, is `error.MalformedBlob`, `options.diagnostic` naming it.
+/// promises, is `error.MalformedBlob`, `options.diagnostics` naming it.
 pub fn checkFound(gpa: Allocator, io: Io, owner: anytype, found: *const fsck.Found, options: FoundOptions) Error!void {
     const db: Database = .from(owner);
     var to_warnings: fsck.ToWarnings = .{ .warnings = options.warnings };
@@ -362,7 +362,7 @@ pub fn checkFound(gpa: Allocator, io: Io, owner: anytype, found: *const fsck.Fou
                 break :blk try fsck.checkBlob(gpa, options.rules, .{ .oid = oid, .as = as, .bytes = read.bytes }, .{ .sink = sink });
             } else if (options.promised) null else try fsck.checkFoundObject(options.rules, oid, as, true, sink);
             if (finding) |f| {
-                if (options.diagnostic) |d| d.* = .{ .oid = oid, .problem = f.problem };
+                if (options.diagnostics) |d| d.* = .{ .oid = oid, .problem = f.problem };
                 return error.MalformedBlob;
             }
         }
@@ -685,7 +685,7 @@ fn indexEntries(gpa: Allocator, indexer: *const Indexer, options: Options) Error
     pack.IndexEntry.sort(index_entries);
     for (index_entries[1..], 0..) |entry, i| {
         if (entry.oid.eql(index_entries[i].oid)) {
-            if (options.diagnostic) |d| d.* = .{ .oid = entry.oid };
+            if (options.diagnostics) |d| d.* = .{ .oid = entry.oid };
             return error.DuplicateObject;
         }
     }
@@ -1032,7 +1032,7 @@ const Indexer = struct {
         if (shared.failure != null) return err;
         shared.failure = err;
         x.failed.store(.failed, .release);
-        if (x.options.diagnostic) |d| d.* = diagnostic;
+        if (x.options.diagnostics) |d| d.* = diagnostic;
         return err;
     }
 
@@ -2429,7 +2429,7 @@ test "a thin pack is completed from the database, and git indexes the result ide
     var refused_in: Io.Reader = .fixed(thin);
     try expect.failure(error.DeltaBaseMissing, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &refused_in }, .{
         .fix_thin = false,
-        .diagnostic = &diagnostic,
+        .diagnostics = &diagnostic,
     }));
     try testing.expect(diagnostic.oid != null);
     try expect.equal(packs_before, try countEntries(io, pack_dir));
@@ -2486,7 +2486,7 @@ test "a malformed tree is refused by name, and nothing is kept" {
     defer gpa.free(bytes);
     var diagnostic: Diagnostic = .{};
     var in: Io.Reader = .fixed(bytes);
-    try expect.failure(error.MalformedTree, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.MalformedTree, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostics = &diagnostic }));
     try expect.equal(fsck.Problem.tree_not_sorted, diagnostic.problem.?);
     try testing.expect(diagnostic.oid.?.eql(hash.Hasher.object(.sha1, "tree", tree.items)));
     try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
@@ -2586,7 +2586,7 @@ test "a pack is refused where git's index-pack --fsck-objects refuses it, at the
         }
         var diagnostic: Diagnostic = .{};
         var in: Io.Reader = .fixed(bytes);
-        const refused = if (receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &rules, .diagnostic = &diagnostic })) |_| false else |err| switch (err) {
+        const refused = if (receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &rules, .diagnostics = &diagnostic })) |_| false else |err| switch (err) {
             error.MalformedCommit, error.MalformedTree, error.MalformedTag, error.MalformedBlob => true,
             else => return err,
         };
@@ -2621,7 +2621,7 @@ test "a .gitmodules a tree names and nobody has is refused unless promised" {
     const strict: fsck.Rules = .{ .strict = true };
     var diagnostic: Diagnostic = .{};
     var in: Io.Reader = .fixed(bytes);
-    try expect.failure(error.MalformedBlob, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &strict, .diagnostic = &diagnostic }));
+    try expect.failure(error.MalformedBlob, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .fsck = &strict, .diagnostics = &diagnostic }));
     try expect.equal(fsck.Problem.gitmodules_missing, diagnostic.problem.?);
     var promised: Io.Reader = .fixed(bytes);
     var warnings: warning.Warnings = .init(gpa);
@@ -2832,7 +2832,7 @@ test "a pack that carries an object twice, whole and as a delta, is refused by n
         defer pack_dir.close(io);
         var diagnostic: Diagnostic = .{};
         var in: Io.Reader = .fixed(bytes);
-        try expect.failure(error.DuplicateObject, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.DuplicateObject, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostics = &diagnostic }));
         try testing.expect(diagnostic.oid.?.eql(base_oid));
         try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
     }
@@ -2869,7 +2869,7 @@ test "a .gitmodules that is a reference delta is read back along the bases it wa
         defer pack_dir.close(io);
         var diagnostic: Diagnostic = .{};
         var in: Io.Reader = .fixed(bytes);
-        const received = receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic });
+        const received = receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostics = &diagnostic });
         if (good) {
             try expect.equal(@as(u32, 1), (try received).appended);
         } else {
@@ -3238,7 +3238,7 @@ test "which of a pack's objects the database holds is asked of one listing of it
     defer gpa.free(bytes);
     var diagnostic: Diagnostic = .{};
     var in: Io.Reader = .fixed(bytes);
-    try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostics = &diagnostic }));
     try testing.expect(diagnostic.oid.?.eql(oid));
 }
 
@@ -3269,7 +3269,7 @@ test "an object the database holds under the same name with other bytes is refus
         defer gpa.free(bytes);
         var diagnostic: Diagnostic = .{};
         var in: Io.Reader = .fixed(bytes);
-        try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.HashCollision, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .diagnostics = &diagnostic }));
         try testing.expect(diagnostic.oid.?.eql(oid));
         try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
     }

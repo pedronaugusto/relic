@@ -2167,7 +2167,7 @@ test "an executable file is written as one when core.fileMode is off, by every w
                 .{ .path = "run.sh", .blob = .{ .mode = .exec, .oid = oid } },
             } }, .{ .rules = rules, .programs = null }),
             .entry => {
-                var conv: convert.Session = .open(gpa, io, .{ .wt = .of(h.repo.dir), .kind = .sha1 });
+                var conv: convert.Session = .open(gpa, io, .{ .wt = .of(h.repo.dir), .kind = .sha1, .programs = null });
                 defer conv.deinit(io);
                 _ = try worktree.writeEntry(gpa, io, h.repo.dir, .{ .db = &h.db, .conv = &conv, .path = "run.sh", .mode = .exec, .oid = oid, .rules = rules });
             },

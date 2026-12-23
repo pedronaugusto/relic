@@ -233,7 +233,7 @@ pub const RunOptions = struct {
     /// The `pre-auto-gc` hook's runner, for the gc task.
     hooks: ?*hooks_mod.Runner = null,
     /// What runs `gc.recentObjectsHook`.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// `null` takes the repository's settings, `Odb.packOptions`.
     pack: ?odb_mod.PackOptions = null,
 };

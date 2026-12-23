@@ -163,11 +163,11 @@ const Sweep = struct {
                 _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(null), .programs = null });
                 try locked.commit(io);
             },
-            .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 } }),
-            .repack_cruft => _ = try repack.repack(gpa, io, &repo, .{ .mode = .cruft, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 } }),
+            .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
+            .repack_cruft => _ = try repack.repack(gpa, io, &repo, .{ .mode = .cruft, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
-            .prune => _ = try prune.prune(gpa, io, &repo, .{}),
+            .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
         }
     }
 

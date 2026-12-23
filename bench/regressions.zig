@@ -1016,7 +1016,7 @@ fn row9() !void {
         defer server.stop();
         var url_buf: [64]u8 = undefined;
         const url = try relic.transport.url.Url.parse(try std.mem.print(&url_buf, "http://127.0.0.1:{d}/repo.git", .{server.port}));
-        var opened = try @import("relic").net.network.connect(gpa, io, url, .upload_pack, .{ .protocol_v2 = false });
+        var opened = try @import("relic").net.network.connect(gpa, io, url, .upload_pack, .{ .protocol_v2 = false, .programs = null });
         const conn = switch (opened) {
             .smart => |c| c,
             // The canned server answers as a smart one.

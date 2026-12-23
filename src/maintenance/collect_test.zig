@@ -43,7 +43,7 @@ fn gitGc(repo: *testgit.Repo, args: []const []const u8) !void {
 }
 
 fn clock() collect.Options {
-    return .{ .clock = .{ .now = Io.Clock.real.now(io) } };
+    return .{ .clock = .{ .now = Io.Clock.real.now(io) }, .programs = null };
 }
 
 /// What `gc` leaves besides objects: the loose refs' files and
@@ -146,10 +146,10 @@ fn compare(format: testgit.RefFormat, cases: []const Case, configure: ?*const fn
 fn pruningInFormat(format: testgit.RefFormat) !void {
     const c = clock().clock;
     try compare(format, &.{
-        .{ .args = &.{}, .options = .{ .clock = c } },
-        .{ .args = &.{"--prune=now"}, .options = .{ .clock = c, .prune = .now } },
-        .{ .args = &.{"--no-prune"}, .options = .{ .clock = c, .prune = .never } },
-        .{ .args = &.{"--no-cruft"}, .options = .{ .clock = c, .cruft = false } },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null } },
+        .{ .args = &.{"--prune=now"}, .options = .{ .clock = c, .prune = .now, .programs = null } },
+        .{ .args = &.{"--no-prune"}, .options = .{ .clock = c, .prune = .never, .programs = null } },
+        .{ .args = &.{"--no-cruft"}, .options = .{ .clock = c, .cruft = false, .programs = null } },
     }, null);
 }
 
@@ -160,9 +160,9 @@ test "gc packs the refs, expires the logs, repacks and prunes what git's does, i
 fn packingInFormat(format: testgit.RefFormat) !void {
     const c = clock().clock;
     try compare(format, &.{
-        .{ .args = &.{"--aggressive"}, .options = .{ .clock = c, .aggressive = true } },
-        .{ .args = &.{"--keep-largest-pack"}, .options = .{ .clock = c, .keep_largest_pack = true } },
-        .{ .args = &.{}, .options = .{ .clock = c }, .config = &.{ .{ "gc.bigPackThreshold", "1" }, .{ "gc.pruneExpire", "now" } } },
+        .{ .args = &.{"--aggressive"}, .options = .{ .clock = c, .aggressive = true, .programs = null } },
+        .{ .args = &.{"--keep-largest-pack"}, .options = .{ .clock = c, .keep_largest_pack = true, .programs = null } },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{ .{ "gc.bigPackThreshold", "1" }, .{ "gc.pruneExpire", "now" } } },
     }, null);
 }
 
@@ -173,8 +173,8 @@ test "gc packs the refs, expires the logs, repacks and prunes what git's does, i
 fn settingsInFormat(format: testgit.RefFormat) !void {
     const c = clock().clock;
     try compare(format, &.{
-        .{ .args = &.{}, .options = .{ .clock = c }, .config = &.{ .{ "gc.packRefs", "false" }, .{ "gc.reflogExpire", "never" }, .{ "gc.reflogExpireUnreachable", "never" } } },
-        .{ .args = &.{}, .options = .{ .clock = c }, .config = &.{.{ "gc.writeCommitGraph", "false" }} },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{ .{ "gc.packRefs", "false" }, .{ "gc.reflogExpire", "never" }, .{ "gc.reflogExpireUnreachable", "never" } } },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{.{ "gc.writeCommitGraph", "false" }} },
     }, null);
 }
 
@@ -209,15 +209,15 @@ fn autoInFormat(format: testgit.RefFormat) !void {
     const no_detach: [2][]const u8 = .{ "gc.autoDetach", "false" };
     // Too many packs: the fixture has two that are not kept.
     try compare(format, &.{
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "1" } } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "1" }, .{ "gc.bigPackThreshold", "1" } } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "5" } } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.auto", "0" }, .{ "gc.autoPackLimit", "1" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "1" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "1" }, .{ "gc.bigPackThreshold", "1" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.autoPackLimit", "5" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.auto", "0" }, .{ "gc.autoPackLimit", "1" } } },
     }, null);
     // Too many loose objects: two in `objects/17` are 512, above 256.
     try compare(format, &.{
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.auto", "1" } } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true }, .config = &.{ no_detach, .{ "gc.auto", "512" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.auto", "1" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ no_detach, .{ "gc.auto", "512" } } },
     }, seventeen);
 }
 
@@ -429,7 +429,7 @@ test "a failing pre-auto-gc hook stops gc --auto, as git's" {
 
 test "gc.repackFilter filters the repack of every pack, as git's gc does" {
     try compare(.files, &.{
-        .{ .args = &.{}, .options = .{ .clock = clock().clock }, .config = &.{.{ "gc.repackFilter", "blob:none" }} },
+        .{ .args = &.{}, .options = .{ .clock = clock().clock, .programs = null }, .config = &.{.{ "gc.repackFilter", "blob:none" }} },
     }, null);
 }
 

@@ -187,9 +187,9 @@ pub const Options = struct {
     /// Whether and how the commits are signed: `-S`, `-S<key>`,
     /// `--no-gpg-sign`, or `commit.gpgSign` by default, with the programs
     /// that sign. What was decided is kept between steps, as git keeps it.
-    signing: signing_mod.Request = .{},
+    signing: signing_mod.Request = .{ .programs = null },
     /// Caller-owned output for a refused write or failed signing program.
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
     /// `--cleanup`: how the message is cleaned, in place of the default.
     cleanup: ?message.Cleanup = null,
     /// `null` asks `merge.conflictStyle`.
@@ -240,14 +240,14 @@ pub const Outcome = struct {
 
 /// Cherry-pick `commits` in order onto `HEAD`.
 pub fn pick(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     return start(gpa, io, repo, .pick, commits, options);
 }
 
 /// Revert `commits` in order.
 pub fn revert(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     return start(gpa, io, repo, .revert, commits, options);
 }
@@ -708,7 +708,7 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         .committer = r.options.who,
         .message = cleaned,
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ r.action.name(), firstLine(cleaned) });
     try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log });
     try commit_hooks.postCommit(arena, io, null);
@@ -973,7 +973,7 @@ fn commitStaged(r: *Replay) Error!Oid {
         .committer = r.options.who,
         .message = cleaned,
         .signing = r.options.signing,
-    }, .{ .diagnostic = r.options.diagnostic });
+    }, .{ .diagnostics = r.options.diagnostics });
     const log = if (picked != null)
         try arena.print("commit (cherry-pick): {s}", .{firstLine(cleaned)})
     else
@@ -1000,7 +1000,7 @@ fn unresolved(err: commit_hooks_mod.StagedError) Error {
 /// commit what is staged for the one that stopped, then carry on with the
 /// rest of the sequence.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
@@ -1054,7 +1054,7 @@ fn requireIndexIsHead(r: *Replay) Error!void {
 
 /// Leave out the pick that stopped and carry on with the rest.
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     const action = (try inProgress(io, repo)) orelse return error.NoSequencerInProgress;
     if (!(try repo.refStore().root().exists(repo.allocator(), io, action.headRef()))) {
@@ -1241,13 +1241,13 @@ test "sequencer signing policy refuses malformed values, and reads one without t
     var r = try Repository.create(failing.allocator(), io, tmp.dir, .{ .default_branch = "main" });
     defer r.deinit(io);
     try r.editConfig(io, &.{.{ .name = "commit.gpgsign", .value = "maybe" }}, .{});
-    try expect.failure(error.NotABoolean, Read.run(&r, .{}));
-    try std.testing.expect(try Read.run(&r, .{ .sign = .always }));
-    try std.testing.expect(!try Read.run(&r, .{ .sign = .never }));
+    try expect.failure(error.NotABoolean, Read.run(&r, .{ .programs = null }));
+    try std.testing.expect(try Read.run(&r, .{ .sign = .always, .programs = null }));
+    try std.testing.expect(!try Read.run(&r, .{ .sign = .never, .programs = null }));
     try r.editConfig(io, &.{.{ .name = "commit.gpgsign", .value = "true" }}, .{});
     failing.fail_index = failing.alloc_index;
     defer failing.fail_index = std.math.maxInt(usize);
-    try std.testing.expect(try Read.run(&r, .{}));
+    try std.testing.expect(try Read.run(&r, .{ .programs = null }));
 }
 
 test "a reset to a SHA-256 commit records its whole name in the reflog" {

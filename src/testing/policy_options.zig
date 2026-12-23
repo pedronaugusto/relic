@@ -28,3 +28,30 @@ test "conversion handles use open and explicit cleanup Io" {
     try std.testing.expect(!@hasDecl(Session, "init"));
     try expect.equal(@as(usize, 2), @typeInfo(@TypeOf(Session.deinit)).@"fn".param_types.len);
 }
+
+test "the permission to run programs has no default" {
+    @setEvalBranchQuota(10_000);
+    const structs = .{
+        relic.archive.remote.ServeOptions,
+        relic.commit.signing.Request,
+        relic.maintenance.GcOptions,
+        relic.maintenance.PruneOptions,
+        relic.maintenance.ReachOptions,
+        relic.maintenance.RepackOptions,
+        relic.maintenance.RunOptions,
+        relic.submodule.DiffWriter,
+        relic.transport.credential.Options,
+        relic.transport.smart_http.Options,
+        relic.transport.upload_pack.Options,
+        relic.worktree.convert.Session.Options,
+        relic.transport.ssh.Options,
+    };
+    inline for (structs) |Options| {
+        const info = @typeInfo(Options).@"struct";
+        comptime var required = false;
+        inline for (info.field_names, info.field_attrs) |name, attributes| {
+            if (comptime std.mem.eql(u8, name, "programs")) required = attributes.default_value_ptr == null;
+        }
+        try std.testing.expect(required);
+    }
+}

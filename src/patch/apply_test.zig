@@ -714,7 +714,7 @@ fn expectRefused(io: Io, r: *testgit.Repo, patch: []const u8, options: apply_mod
     var diagnostic: apply_mod.Diagnostic = .init(gpa);
     defer diagnostic.deinit();
     var asked = options;
-    asked.diagnostic = &diagnostic;
+    asked.diagnostics = &diagnostic;
     try expect.failure(error.PatchDoesNotApply, apply_mod.apply(gpa, io, &repo, patch, asked));
     try expect.equal(@as(usize, 1), diagnostic.failures.items.len);
     try std.testing.expectEqualStrings(path, diagnostic.failures.items[0].path);
@@ -1164,7 +1164,7 @@ test "a write that fails brings back every file the patch renamed or deleted, wi
         defer repo.deinit(io);
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
-        if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = &drivers, .programs = .{ .environ = r.environMap() }, .diagnostic = &diagnostic })) |applied| {
+        if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = &drivers, .programs = .{ .environ = r.environMap() }, .diagnostics = &diagnostic })) |applied| {
             var outcome = applied;
             outcome.deinit();
             return error.TestUnexpectedResult;

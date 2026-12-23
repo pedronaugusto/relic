@@ -89,7 +89,7 @@ fn ours(gpa: Allocator, io: Io, pair: *history.Pair, cached: bool, out: *Io.Writ
     rules.attrs = &attrs;
     const db = repo.objectDatabase();
     const wt = repo.workDirectory().?;
-    var conv: convert.Session = .open(gpa, io, .{ .wt = .of(wt), .kind = db.objectFormat(), .core = rules.core, .index = &index, .db = db });
+    var conv: convert.Session = .open(gpa, io, .{ .wt = .of(wt), .kind = db.objectFormat(), .core = rules.core, .index = &index, .db = db, .programs = null });
     defer conv.deinit(io);
     const ext: external.External = .{
         .programs = .{ .environ = &pair.env },

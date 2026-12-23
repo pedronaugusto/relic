@@ -454,7 +454,7 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     try linearCommit(&repo, 6);
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .fetch);
     try repo.exec(io, &.{ "commit-graph", "verify" });
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 2 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 2 }, .programs = null });
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     try repo.exec(io, &.{ "commit-graph", "verify" });
     try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
@@ -559,7 +559,7 @@ test "accelerator files are deterministic across pack worker counts" {
     for (0..16) |n| try linearCommit(&repo, n);
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 1 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 1 }, .programs = null });
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     const graph_bytes = try repo.readFile(io, ".git/objects/info/commit-graph");
     defer gpa.free(graph_bytes);
@@ -567,7 +567,7 @@ test "accelerator files are deterministic across pack worker counts" {
     defer gpa.free(path);
     const bitmap_bytes = try repo.readFile(io, path);
     defer gpa.free(bitmap_bytes);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 4 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .write_bitmaps = true, .pack = .{ .threads = 4 }, .programs = null });
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     const again = try bitmapPath(&repo, "pack-");
     defer gpa.free(again);
@@ -806,7 +806,7 @@ test "a repository with replace refs is repacked; gc writes no commit graph whil
     try repo.exec(io, &.{ "replace", "HEAD~1", "HEAD~2" });
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 } });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .pack = .{ .threads = 1 }, .programs = null });
     // git's gc writes in its own process, replace refs followed, and
     // `commit_graph_compatible` refuses: no graph.
     try expect.equal(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc));

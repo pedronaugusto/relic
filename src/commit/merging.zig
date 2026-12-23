@@ -353,9 +353,9 @@ pub const Options = struct {
     /// Whether and how the commits are signed: `-S`, `-S<key>`,
     /// `--no-gpg-sign`, or `commit.gpgSign` by default, with the programs
     /// that sign.
-    signing: signing_mod.Request = .{},
+    signing: signing_mod.Request = .{ .programs = null },
     /// Caller-owned output for a refused write or failed signing program.
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
     /// Where a refusal writes the path that caused it.
     blocked: ?*three_way.Blocked = null,
     /// Stage what a recorded resolution resolves: `--rerere-autoupdate`,
@@ -683,7 +683,7 @@ fn applyMergeOption(arena: Allocator, set: *Options, messages: *std.ArrayList([]
 
 /// when a target already contains it and a fast-forward is allowed.
 pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Target, given: Options) Self.Error!Outcome {
-    diagnostic.reset(given.diagnostic);
+    diagnostic.reset(given.diagnostics);
     // git's `cmd_merge` reads `commit.cleanup` before it merges anything,
     // and dies there on a mode it does not know.
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1194,7 +1194,7 @@ fn commitOrStop(
             .committer = options.who,
             .message = text,
             .signing = options.signing,
-        }, .{ .diagnostic = options.diagnostic });
+        }, .{ .diagnostics = options.diagnostics });
         const log_message = try arena.print("{s}: Merge made by the '{s}' strategy.", .{ made.reflog_action, made.strategy });
         try head_mod.advance(io, repo, made.head, commit, .{ .who = options.who, .message = log_message });
         // `post-merge` runs before the merge's files go, as in git.
@@ -1269,9 +1269,9 @@ pub const ConcludeOptions = struct {
     /// Whether and how the commits are signed: `-S`, `-S<key>`,
     /// `--no-gpg-sign`, or `commit.gpgSign` by default, with the programs
     /// that sign.
-    signing: signing_mod.Request = .{},
+    signing: signing_mod.Request = .{ .programs = null },
     /// Caller-owned output for a refused write or failed signing program.
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
     /// The filter drivers and the permission to run their programs, for
     /// bringing back `MERGE_AUTOSTASH`.
     filters: ?*const filter.Drivers,
@@ -1291,7 +1291,7 @@ pub const Concluded = struct {
 /// resolved. Then `MERGE_AUTOSTASH` is brought back, as `git commit`
 /// brings it back.
 pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOptions) Self.Error!Concluded {
-    diagnostic.reset(options.diagnostic);
+    diagnostic.reset(options.diagnostics);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -1344,7 +1344,7 @@ pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOpti
         .committer = options.who,
         .message = cleaned,
         .signing = options.signing,
-    }, .{ .diagnostic = options.diagnostic });
+    }, .{ .diagnostics = options.diagnostics });
     const log_message = try arena.print("commit (merge): {s}", .{message.subjectLine(cleaned)});
     try head_mod.advance(io, repo, head, commit, .{ .who = options.who, .message = log_message });
     try rerere.afterCommit(gpa, io, repo);

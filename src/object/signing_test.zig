@@ -244,7 +244,7 @@ fn bothWays(format: signing.Format, init_args: []const []const u8) !void {
             .name = "v-relic",
             .tagger = who,
             .message = "tagged here\n",
-        }, .{ .signing = .{ .programs = k.programs() }, .diagnostic = null });
+        }, .{ .signing = .{ .programs = k.programs() }, .diagnostics = null });
         var tx = repo.beginRefs();
         defer tx.deinit(io);
         try tx.create("refs/tags/v-relic", .{ .direct = tag });
@@ -369,7 +369,7 @@ test "signing configured with no programs is refused by name, never written unsi
         .author = who,
         .committer = who,
         .message = "m\n",
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try testing.expectEqualStrings("commit.gpgSign", diagnostic.unsupported_setting);
     try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, .{
         .target = empty,
@@ -377,15 +377,15 @@ test "signing configured with no programs is refused by name, never written unsi
         .name = "t",
         .tagger = who,
         .message = "m\n",
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     // Asked not to sign, it writes what it was asked to.
     _ = try repo.writeCommit(io, .{
         .tree = empty,
         .author = who,
         .committer = who,
         .message = "m\n",
-        .signing = .{ .sign = .never },
-    }, .{ .diagnostic = &diagnostic });
+        .signing = .{ .sign = .never, .programs = null },
+    }, .{ .diagnostics = &diagnostic });
 }
 
 test "a signing setting git dies on is refused wherever it stands, a good one after it or not" {
@@ -535,27 +535,27 @@ test "history writes leave signing refusals in caller-owned diagnostics" {
         try repo.editConfig(io, &.{.{ .name = "commit.gpgSign", .value = "true" }}, .{});
         if (comptime std.mem.eql(u8, operation, "commit")) {
             var options: commit_mod.Options = .{ .allow_empty = true, .filters = null, .programs = null };
-            options.diagnostic = &diagnostic;
+            options.diagnostics = &diagnostic;
             try expect.failure(error.SigningRequiresPrograms, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "m" }, options));
         } else if (comptime std.mem.eql(u8, operation, "merge")) {
             var options: merging.Options = .{ .who = who, .filters = null, .programs = null };
-            options.diagnostic = &diagnostic;
+            options.diagnostics = &diagnostic;
             try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, try merging.resolve(gpa, io, &repo, "topic"), options));
         } else if (comptime std.mem.eql(u8, operation, "conclude")) {
             var outcome = try merging.start(gpa, io, &repo, try merging.resolve(gpa, io, &repo, "topic"), .{ .who = who, .commit = false, .filters = null, .programs = null });
             defer outcome.deinit();
             var options: merging.ConcludeOptions = .{ .who = who, .filters = null, .programs = null };
-            options.diagnostic = &diagnostic;
+            options.diagnostics = &diagnostic;
             try expect.failure(error.SigningRequiresPrograms, merging.conclude(gpa, io, &repo, options));
         } else if (comptime std.mem.eql(u8, operation, "pick")) {
             const target = try merging.resolve(gpa, io, &repo, "topic");
             var options: sequencer.Options = .{ .who = who, .filters = null, .programs = null };
-            options.diagnostic = &diagnostic;
+            options.diagnostics = &diagnostic;
             try expect.failure(error.SigningRequiresPrograms, sequencer.pick(gpa, io, &repo, &.{target.oid}, options));
         } else {
             const target = try merging.resolve(gpa, io, &repo, "main");
             var options: rebase.Options = .{ .who = who, .force = true, .filters = null, .programs = null };
-            options.diagnostic = &diagnostic;
+            options.diagnostics = &diagnostic;
             try expect.failure(error.SigningRequiresPrograms, rebase.start(gpa, io, &repo, target.oid, options));
         }
         try testing.expectEqualStrings("commit.gpgSign", diagnostic.unsupported_setting);
@@ -595,7 +595,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
                     .committer = who,
                     .message = "m",
                     .signing = .{ .sign = .always, .programs = programs },
-                }, .{ .diagnostic = &diagnostic }));
+                }, .{ .diagnostics = &diagnostic }));
             } else {
                 try expect.failure(error.SigningFailed, repo.writeTag(io, .{
                     .target = tree,
@@ -603,7 +603,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
                     .name = "t",
                     .tagger = who,
                     .message = "m",
-                }, .{ .signing = .{ .sign = .always, .programs = programs }, .diagnostic = &diagnostic }));
+                }, .{ .signing = .{ .sign = .always, .programs = programs }, .diagnostics = &diagnostic }));
             }
         }
         const expected = "signer refused this key\n";
@@ -613,7 +613,7 @@ test "a failed signing program leaves its stderr after the repository closes" {
         // An unrelated failed open clears the previous signer output.
         var not_repo = testing.tmpDir(.{});
         defer not_repo.cleanup();
-        try expect.failure(error.NotARepository, Repository.open(gpa, io, not_repo.dir, .{ .discover = false, .diagnostic = &diagnostic }));
+        try expect.failure(error.NotARepository, Repository.open(gpa, io, not_repo.dir, .{ .discover = false, .diagnostics = &diagnostic }));
         try testing.expectEqualStrings("", Output.stderr(&diagnostic));
         try tmp.dir.deleteTree(io, ".git");
     }
@@ -635,20 +635,20 @@ test "a history refusal before writing clears an earlier diagnostic" {
             .author = who,
             .committer = who,
             .message = "m",
-        }, .{ .diagnostic = &diagnostic }));
+        }, .{ .diagnostics = &diagnostic }));
         diagnostic.signing_stderr = try gpa.dupe(u8, "earlier signer failure");
         if (comptime std.mem.eql(u8, operation, "commit")) {
             try expect.failure(error.NothingToCommit, commit_mod.commit(io, &repo, .{
                 .author = who,
                 .committer = who,
                 .message = "m",
-            }, .{ .diagnostic = &diagnostic, .filters = null, .programs = null }));
+            }, .{ .diagnostics = &diagnostic, .filters = null, .programs = null }));
         } else if (comptime std.mem.eql(u8, operation, "merge")) {
-            try expect.failure(error.NoMergeInProgress, merging.conclude(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic, .filters = null, .programs = null }));
+            try expect.failure(error.NoMergeInProgress, merging.conclude(gpa, io, &repo, .{ .who = who, .diagnostics = &diagnostic, .filters = null, .programs = null }));
         } else if (comptime std.mem.eql(u8, operation, "sequencer")) {
-            try expect.failure(error.NoSequencerInProgress, sequencer.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic, .filters = null, .programs = null }));
+            try expect.failure(error.NoSequencerInProgress, sequencer.proceed(gpa, io, &repo, .{ .who = who, .diagnostics = &diagnostic, .filters = null, .programs = null }));
         } else {
-            try expect.failure(error.NoRebaseInProgress, rebase.proceed(gpa, io, &repo, .{ .who = who, .diagnostic = &diagnostic, .filters = null, .programs = null }));
+            try expect.failure(error.NoRebaseInProgress, rebase.proceed(gpa, io, &repo, .{ .who = who, .diagnostics = &diagnostic, .filters = null, .programs = null }));
         }
         try testing.expectEqualStrings("", diagnostic.unsupported_setting);
         try testing.expectEqualStrings("", diagnostic.signing_stderr);

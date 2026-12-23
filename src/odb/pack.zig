@@ -863,13 +863,13 @@ pub const Pack = struct {
 
     /// What one task inflates pack entries with, apart from the pack's own
     /// decoder and blocks, so that several tasks read one pack at once:
-    /// `inflateWith`.
+    /// `inflate`.
     pub const EntryReader = struct {
         decoder: warp.Decompressor = .{},
         buffer: [stream_buffer_bytes]u8 = undefined,
     };
 
-    /// The room `inflateWith` needs in `out` past the entry's stated size.
+    /// The room `inflate` needs in `out` past the entry's stated size.
     pub const inflate_slack = decode_slack;
 
     /// Inflate the whole object whose entry's data begins at `at` and
@@ -883,7 +883,7 @@ pub const Pack = struct {
     /// `readAt`'s, with the delta-base cache.
     pub const InflateInputs = struct { reader: *EntryReader, at: u64, size: u64 };
 
-    pub fn inflateWith(p: *Pack, io: Io, inputs: InflateInputs, out: []u8) Self.Error!void {
+    pub fn inflate(p: *Pack, io: Io, inputs: InflateInputs, out: []u8) Self.Error!void {
         const reader = inputs.reader;
         const at = inputs.at;
         const size = inputs.size;

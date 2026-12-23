@@ -98,7 +98,7 @@ pub const Options = struct {
     /// For `uploadpack.packObjectsHook`, which makes the pack in place of
     /// this process when the configuration the repository cannot write
     /// names one.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Where what git's upload-pack says on its standard error goes: a
     /// `bundle.*` setting with no value, left out of `bundle-uri`.
     warnings: ?*warning.Warnings = null,
@@ -1866,7 +1866,7 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
         try git.setConfig(io, key, "maybe");
         var remote = try local.Remote.open(gpa, io, path, .{});
         defer remote.deinit(io);
-        const refused = Server.init(gpa, io, &remote, .v2, .{});
+        const refused = Server.init(gpa, io, &remote, .v2, .{ .programs = null });
         if (refused) |_| {
             std.debug.print("{s} = maybe was taken\n", .{key});
             return error.TestUnexpectedResult;
@@ -1877,7 +1877,7 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
     try git.setConfig(io, "promisor.advertise", "maybe");
     var remote = try local.Remote.open(gpa, io, path, .{});
     defer remote.deinit(io);
-    var server: Server = try .init(gpa, io, &remote, .v2, .{});
+    var server: Server = try .init(gpa, io, &remote, .v2, .{ .programs = null });
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try expect.failure(error.NotABoolean, server.advertise(&out.writer));
@@ -1902,7 +1902,7 @@ fn fuzzServe(remote: *local.Remote, case: *shakedown.Case) anyerror!void {
     const request = scratch[0..shakedown.gen.intRange(case.source, usize, 0, scratch.len)];
     case.source.bytes(request);
     for ([_]protocol.Version{ .v2, .v0 }) |version| {
-        var server: Server = try .init(std.testing.allocator, std.testing.io, remote, version, .{ .stateless = true, .allow_filter = true });
+        var server: Server = try .init(std.testing.allocator, std.testing.io, remote, version, .{ .stateless = true, .allow_filter = true, .programs = null });
         var fixed: Io.Reader = .fixed(request);
         var buffer: [pkt_line.max_line]u8 = undefined;
         var limited = fixed.limited(.unlimited, &buffer);

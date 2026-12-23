@@ -91,7 +91,7 @@ pub const Remote = struct {
         /// alternate's.
         network: *const Network,
         /// The conversation's own, for an alternate's files.
-        http: smart_http.Options = .{},
+        http: smart_http.Options = .{ .programs = null },
         /// What `protocol.<name>.allow` an alternate's scheme is checked
         /// against.
         policy: policy.Options = .{},

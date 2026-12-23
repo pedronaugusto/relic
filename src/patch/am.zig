@@ -162,7 +162,7 @@ pub const Options = struct {
     /// `--no-verify`: `applypatch-msg` and `pre-applypatch` are not run.
     verify: bool = true,
     /// Signing, `commit.gpgSign` deciding by default.
-    signing: signing.Request = .{},
+    signing: signing.Request = .{ .programs = null },
     /// For `proceed`: `--allow-empty`, an empty patch committed as it is.
     allow_empty: bool = false,
     /// `--rebasing`, as `git rebase`'s apply backend runs `am`: each mail

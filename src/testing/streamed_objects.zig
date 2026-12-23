@@ -126,7 +126,7 @@ test "a pack written with objects past core.bigFileThreshold holds none whole: a
         pack_options.threads = threads;
         counting.resetPeak();
         const before = counting.live_bytes;
-        _ = try repack_mod.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .pack = pack_options });
+        _ = try repack_mod.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .pack = pack_options, .programs = null });
         if (threads == 1) try std.testing.expect(counting.peak_bytes - before < big_len);
 
         const checked = try git.run(io, &.{ "fsck", "--full", "--strict", "--no-dangling" });

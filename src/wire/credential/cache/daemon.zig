@@ -341,7 +341,7 @@ fn readRequest(gpa: Allocator, text: []const u8) (Allocator.Error || error{Inval
     }
     var session = Session.forRequest(gpa);
     errdefer session.deinit();
-    _ = session.readAnswer(.init(rest)) catch |err| switch (err) {
+    _ = session.readAnswer(rest) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCredentialAnswer,
     };

@@ -164,7 +164,7 @@ pub fn borrow(arena: Allocator, io: Io, repo: *Repository, references: []const R
 /// writes its own objects alone from then on.
 pub fn dissociate(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     if (!repo.objectDatabase().hasAlternates()) return;
-    _ = try repack_mod.repack(gpa, io, repo, .{ .mode = .all, .delete = true });
+    _ = try repack_mod.repack(gpa, io, repo, .{ .mode = .all, .delete = true, .programs = null });
     try repo.objectDatabase().removeAlternates(io);
 }
 

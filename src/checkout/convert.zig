@@ -125,7 +125,7 @@ pub const Session = struct {
         /// passes on what its operation's options, which have none, were
         /// told; `report` names the files passed over.
         drivers: ?*const filter.Drivers = null,
-        programs: ?program.Programs = null,
+        programs: ?program.Programs,
         report: ?*filter.Report = null,
         /// The index the working tree is compared with, and the objects it
         /// names. Where the content decides whether a file is text, a file

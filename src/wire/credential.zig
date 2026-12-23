@@ -123,7 +123,7 @@ pub const Asker = struct {
 /// What `fill` needs besides the URL.
 pub const Options = struct {
     config: ?*const config_mod.Config = null,
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     prompt: ?Prompt = null,
     /// The time, in seconds since the epoch, by the caller's clock: a
     /// helper's password whose `password_expiry_utc` is before it is
@@ -626,7 +626,7 @@ pub const Session = struct {
                 try settings.take(s, entry.name, entry.value);
             }
             const timeout = c.getInt(c_int, "credentialstore.locktimeoutms", 1000) catch return error.InvalidCredentialSetting;
-            settings.store_lock_timeout_ms = std.math.cast(u32, timeout) orelse 0;
+            settings.store_lock_timeout = aegis.units.Duration(.millisecond, c_int).fromRaw(@max(timeout, 0)).toIoDuration();
         }
         s.settings = settings;
         if (!settings.use_http_path and s.protocol != null and isHttp(s.protocol.?)) {
@@ -819,7 +819,7 @@ pub const Session = struct {
         // there, is passed over, but what it wrote first is read, as git
         // reads it before it waits for the helper to end.
         if (operation != .get) return .{ .failed = !answer.succeeded(), .any = false };
-        const any = try s.readAnswer(.init(answer.stdout.expose()));
+        const any = try s.readAnswer(answer.stdout.expose());
         return .{ .failed = !answer.succeeded(), .any = any };
     }
 
@@ -833,7 +833,7 @@ pub const Session = struct {
             .cache => aegis.assert.never("the cache is run by runCache, which the caller picks for it"),
         };
         var settled = files;
-        if (s.settings) |settings| settled.lock_timeout_ms = settings.store_lock_timeout_ms;
+        if (s.settings) |settings| settled.lock_timeout = settings.store_lock_timeout;
         const c: store_mod.Credential = .{
             .protocol = s.protocol,
             .host = s.host,
@@ -861,7 +861,7 @@ pub const Session = struct {
         var answer = try SecretBytes.init(s.gpa, 0);
         defer answer.deinit(s.gpa);
         try parts_mod.appendParts(s.gpa, &answer, &.{ "username=", entry.username, "\npassword=", entry.password.expose(), "\n" });
-        return .{ .failed = false, .any = try s.readAnswer(.init(answer.expose())) };
+        return .{ .failed = false, .any = try s.readAnswer(answer.expose()) };
     }
 
     /// git's own `credential-cache`, run here rather than as `git
@@ -916,7 +916,7 @@ pub const Session = struct {
         defer got.deinit(s.gpa);
         // What the daemon prints is the helper's; only `get` is listened to.
         if (operation != .get) return .{ .failed = false, .any = false };
-        return .{ .failed = false, .any = try s.readAnswer(.init(got.expose())) };
+        return .{ .failed = false, .any = try s.readAnswer(got.expose()) };
     }
 
     /// git's `spawn_daemon`: `git credential-cache--daemon <socket>`
@@ -975,9 +975,9 @@ pub const Session = struct {
     /// a line at a time to the first empty one, or to the first with no
     /// `=`, which ends the answer keeping what came before it. Returns
     /// whether it named a username, password, authtype or credential.
-    pub fn readAnswer(s: *Session, answer: aegis.input.Untrusted([]const u8)) ErrorNamespace.Error!bool {
+    pub fn readAnswer(s: *Session, answer: []const u8) ErrorNamespace.Error!bool {
         var any = false;
-        var rest = answer.readForParse();
+        var rest = answer;
         while (rest.len != 0) {
             // git's `strbuf_getline`: a line ends at a newline, which goes
             // with one carriage return before it.
@@ -1184,8 +1184,8 @@ fn interactive(config: ?*const config_mod.Config) bool {
 pub const Settings = struct {
     helpers: [][]u8 = &.{},
     /// `credentialStore.lockTimeoutMS`: how long the native store waits
-    /// for its file's lock.
-    store_lock_timeout_ms: u32 = 1000,
+    /// for its file's lock. A negative one is zero.
+    store_lock_timeout: std.Io.Duration = .fromMilliseconds(1000),
     use_http_path: bool = false,
     /// `credential.protectProtocol`: a carriage return is refused too.
     protect_protocol: bool = true,
@@ -1466,7 +1466,23 @@ test "a credential setting git dies on is refused" {
         defer config.deinit();
         var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
         defer session.deinit();
-        try expect.failure(error.InvalidCredentialSetting, session.fill(testing.io, .{ .config = &config }));
+        try expect.failure(error.InvalidCredentialSetting, session.fill(testing.io, .{ .config = &config, .programs = null }));
+    }
+}
+
+test "credentialStore.lockTimeoutMS is read in milliseconds, a negative one as zero" {
+    for ([_]struct { []const u8, std.Io.Duration }{
+        .{ "", .fromMilliseconds(1000) },
+        .{ "[credentialStore]\n\tlockTimeoutMS = 250\n", .fromMilliseconds(250) },
+        .{ "[credentialStore]\n\tlockTimeoutMS = -5\n", .zero },
+    }) |case| {
+        var config = try config_mod.Config.parseText(testing.allocator, case[0], .local);
+        defer config.deinit();
+        var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
+        defer session.deinit();
+        try session.fromOrigin();
+        try session.configure(&config);
+        try expect.equal(case[1].nanoseconds, session.settings.?.store_lock_timeout.nanoseconds);
     }
 }
 
@@ -1504,8 +1520,8 @@ test "a URL whose user decodes to a newline is refused before any helper is aske
         defer session.deinit();
         // No programs are granted: a helper reached would be
         // `ProgramsNotGranted`.
-        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
-        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config }));
+        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config, .programs = null }));
+        try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config, .programs = null }));
         try testing.expect(session.authorization() == null);
         try expect.equal(@as(usize, 0), session.asked.items.len);
     }
@@ -1544,7 +1560,7 @@ test "a refused credential is forgotten even when a helper cannot be told" {
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://ada:secret@example.com/r.git") };
     defer session.deinit();
     try testing.expect(session.hasInitial());
-    try expect.failure(error.ProgramsNotGranted, session.reject(testing.io, .{ .config = &config }));
+    try expect.failure(error.ProgramsNotGranted, session.reject(testing.io, .{ .config = &config, .programs = null }));
     try testing.expect(session.password == null);
     try testing.expect(session.username == null);
     try testing.expectEqualStrings("ada", session.refused_username.?);
@@ -1554,16 +1570,16 @@ test "a helper's answer is read a line at a time, to an empty line or one with n
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
     defer session.deinit();
     try session.fromOrigin();
-    try testing.expect(try session.readAnswer(.init("username=a\x00b\npassword=p\r\r\nbroken\nhost=other\n")));
+    try testing.expect(try session.readAnswer("username=a\x00b\npassword=p\r\r\nbroken\nhost=other\n"));
     try testing.expectEqualStrings("a", session.username.?);
     try testing.expectEqualStrings("p\r", session.exposePassword().?);
     try testing.expectEqualStrings("h", session.host.?);
-    try expect.failure(error.InvalidCredentialAnswer, session.readAnswer(.init("quit=maybe\n")));
-    _ = try session.readAnswer(.init("password_expiry_utc=-1\n"));
+    try expect.failure(error.InvalidCredentialAnswer, session.readAnswer("quit=maybe\n"));
+    _ = try session.readAnswer("password_expiry_utc=-1\n");
     try expect.equal(no_expiry, session.password_expiry_utc);
-    _ = try session.readAnswer(.init("password_expiry_utc= 12x\n"));
+    _ = try session.readAnswer("password_expiry_utc= 12x\n");
     try expect.equal(@as(u64, 12), session.password_expiry_utc);
-    _ = try session.readAnswer(.init("password_expiry_utc=99999999999999999999\n"));
+    _ = try session.readAnswer("password_expiry_utc=99999999999999999999\n");
     try expect.equal(no_expiry, session.password_expiry_utc);
 }
 
@@ -1578,7 +1594,7 @@ fn fuzzAnswer(_: void, case: *shakedown.Case) anyerror!void {
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://git.example.com/r.git") };
     defer session.deinit();
     try session.fromOrigin();
-    _ = session.readAnswer(.init(input)) catch |err| switch (err) {
+    _ = session.readAnswer(input) catch |err| switch (err) {
         error.InvalidCredentialAnswer => return,
         else => |e| return e,
     };

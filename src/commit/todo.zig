@@ -171,7 +171,7 @@ pub const ParseOptions = struct {
     /// Whether a `fixup` may be the first instruction, which it may when
     /// some have already been done.
     fixup_first_ok: bool = false,
-    diagnostic: ?*Diagnostic = null,
+    diagnostics: ?*Diagnostic = null,
 };
 
 fn isBlank(c: u8) bool {
@@ -200,7 +200,7 @@ fn matchCommand(command: Command, line: []const u8) ?[]const u8 {
 }
 
 fn fail(options: ParseOptions, line: usize, reason: Diagnostic.Reason) ParseError {
-    if (options.diagnostic) |d| d.* = .{ .line = line, .reason = reason };
+    if (options.diagnostics) |d| d.* = .{ .line = line, .reason = reason };
     return error.InvalidTodoLine;
 }
 
@@ -307,7 +307,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, resolver: anytype, options: Pars
         const item = try parseLine(line, number, resolver, options);
         if (!fixup_ok) {
             if (item.command.isFixup()) {
-                if (options.diagnostic) |d| d.* = .{ .line = number, .reason = .fixup_first };
+                if (options.diagnostics) |d| d.* = .{ .line = number, .reason = .fixup_first };
                 return error.FixupWithoutCommit;
             }
             if (!item.command.isNoop()) fixup_ok = true;
@@ -534,12 +534,12 @@ test "a bad line is refused with its number and why" {
     };
     for (cases) |case| {
         var diagnostic: Diagnostic = .{};
-        try expect.failure(error.InvalidTodoLine, parse(gpa, case.sheet, TestResolver{}, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.InvalidTodoLine, parse(gpa, case.sheet, TestResolver{}, .{ .diagnostics = &diagnostic }));
         try expect.equal(case.line, diagnostic.line);
         try expect.equal(case.reason, diagnostic.reason);
     }
     var diagnostic: Diagnostic = .{};
-    try expect.failure(error.InvalidTodoLine, parse(gpa, "pick f123456\n", TestResolver{}, .{ .rebase = true, .diagnostic = &diagnostic }));
+    try expect.failure(error.InvalidTodoLine, parse(gpa, "pick f123456\n", TestResolver{}, .{ .rebase = true, .diagnostics = &diagnostic }));
     try expect.equal(Diagnostic.Reason.merge_commit, diagnostic.reason);
     try expect.failure(error.FixupWithoutCommit, parse(gpa, "# c\nfixup 1234567\n", TestResolver{}, .{}));
     var ok = try parse(gpa, "fixup 1234567\n", TestResolver{}, .{ .fixup_first_ok = true });

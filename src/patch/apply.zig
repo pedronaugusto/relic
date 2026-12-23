@@ -195,7 +195,7 @@ pub const Options = struct {
     /// The permission to run the filters' programs.
     programs: ?program.Programs,
     /// Where a refusal is described.
-    diagnostic: ?*Diagnostic = null,
+    diagnostics: ?*Diagnostic = null,
     /// An index of the caller's to apply to in place of the repository's:
     /// read and changed here, unless `reject` left something out, and
     /// written by the caller. `git am` applies to such an index when it
@@ -521,7 +521,7 @@ const State = struct {
 
     fn fail(st: *State, entry: *Entry, reason: Reason) Error!bool {
         _ = entry.p;
-        if (st.options.diagnostic) |d| try d.add(entry.p.name(), reason);
+        if (st.options.diagnostics) |d| try d.add(entry.p.name(), reason);
         return false;
     }
 };
@@ -542,7 +542,7 @@ pub const max_patch_size: usize = 1023 * 1024 * 1024;
 /// everything went in.
 pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, options: Options) Self.Error!Outcome {
     if (text.len >= max_patch_size) return error.PatchTooLarge;
-    if (options.diagnostic) |d| d.reset();
+    if (options.diagnostics) |d| d.reset();
     if (options.reject and options.three_way) return error.RejectWithThreeWay;
     if (options.resolve != .markers and !options.three_way) return error.ResolveWithoutThreeWay;
 
@@ -629,7 +629,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     const any_failed = try checkAll(&st, list.items);
 
     if (st.whitespace_error != 0 and st.ws_action == .die) {
-        if (options.diagnostic) |d| d.line = 0;
+        if (options.diagnostics) |d| d.line = 0;
         return error.WhitespaceErrors;
     }
     if (any_failed and !options.reject) return error.PatchDoesNotApply;
@@ -718,9 +718,9 @@ fn parsePatches(gpa: Allocator, a: Allocator, object_format: hash.Kind, text: []
         .recount = options.recount,
         .inaccurate_eof = options.inaccurate_eof,
         .reverse = options.reverse,
-        .diagnostic = &parse_diag,
+        .diagnostics = &parse_diag,
     }) catch |err| {
-        if (options.diagnostic) |d| d.line = parse_diag.line;
+        if (options.diagnostics) |d| d.line = parse_diag.line;
         return err;
     };
 }
@@ -2107,7 +2107,7 @@ fn putBack(st: *State) void {
     while (st.aside.pop()) |aside| restore(st, wt, aside) catch {
         const kept = aside.kept orelse continue;
         // glint-ignore: Z026 -- no memory to say where the old file is; the write's error is reported
-        if (st.options.diagnostic) |d| d.add(kept, .old_file_kept_here) catch continue;
+        if (st.options.diagnostics) |d| d.add(kept, .old_file_kept_here) catch continue;
     };
 }
 
@@ -2361,7 +2361,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     // the same patch again does not apply, and nothing moves
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostic = &diag, .filters = null, .programs = null }));
+    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostics = &diag, .filters = null, .programs = null }));
     try std.testing.expect(diag.failures.items.len >= 1);
     const after = try f.git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(after);

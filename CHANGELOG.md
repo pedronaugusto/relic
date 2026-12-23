@@ -23,6 +23,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.rev_parse.Clock` is `repo.date.Context`, with the same fields. Migration: use that name.
 - An `@{<date>}` with no clock is `error.DateNeedsClock`; the `Io`'s clock and UTC were used. `repo.Error` and `rev_walk.mailmap.LoadError` gain it, for `attr.tree` and `mailmap.blob`. Migration: give `Options.clock`.
 - `commit.branch.resolveStart` takes `commit.branch.StartInputs`, and `commit.replay.commitNamed` takes who acts. Migration: `resolveStart(a, io, repo, .{ .start = start, .explicit = explicit, .clock = clock })`, `commitNamed(a, io, repo, name, who)`.
+- The option field `diagnostic` is `diagnostics` everywhere (`repo.Repository.OpenOptions`, `commit.Options`, `patch.Options`, `odb.index_pack.Options` and the rest). Migration: rename the field.
+- `programs` has no default in the options of `maintenance.gc`, `prune`, `repack`, `run` and `reachableObjects`, `transport.upload_pack`, `transport.credential`, `transport.smart_http`, `transport.ssh`, `archive.remote`, `commit.signing.Request`, `submodule.DiffWriter` and `worktree.convert.Session`. Migration: write `.programs = null` to run none, or the `Programs` to use.
+- `transport.credential.Settings.store_lock_timeout` and the credential store's `Files.lock_timeout` are a `std.Io.Duration`, where they were milliseconds. Migration: drop `_ms` from the name and write `.fromMilliseconds(n)`.
+- `transport.credential.Session.readAnswer` takes `[]const u8`. Migration: pass the bytes, without `.init(...)`.
+- `repo.Repository.programsWith` is `programs`, and `odb.pack.Pack.inflateWith` is `inflate`. Migration: rename the call.
 
 ### Added
 

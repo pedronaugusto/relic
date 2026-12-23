@@ -37,7 +37,7 @@ fn prompted(gpa: std.mem.Allocator, io: Io, config_text: []const u8) ![]u8 {
     errdefer prompts.text.deinit(std.testing.allocator);
     var session: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://%07latrix%20Lestrange@example.org/r.git") };
     defer session.deinit();
-    try std.testing.expect(try session.fill(io, .{ .config = &config, .prompt = .{ .asker = &prompts.interface } }));
+    try std.testing.expect(try session.fill(io, .{ .config = &config, .prompt = .{ .asker = &prompts.interface }, .programs = null }));
     return prompts.text.toOwnedSlice(std.testing.allocator);
 }
 

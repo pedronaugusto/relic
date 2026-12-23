@@ -49,7 +49,8 @@ pub const Found = struct { username: []u8, password: SecretBytes };
 pub const Files = struct {
     /// Absolute paths, in git's order.
     paths: []const []const u8,
-    lock_timeout_ms: u32 = 1000,
+    /// Zero or less tries the lock once.
+    lock_timeout: Io.Duration = .fromMilliseconds(1000),
 };
 
 /// git's files for `credential-store` with no `--file`:
@@ -140,7 +141,7 @@ pub fn store(gpa: Allocator, io: Io, files: Files, c: Credential) Self.Error!voi
     const target = for (files.paths) |path| {
         if (try exists(io, path)) break path;
     } else files.paths[0];
-    try rewrite(gpa, io, target, files.lock_timeout_ms, .{ .first = line.expose(), .drop = c, .match_password = false });
+    try rewrite(gpa, io, target, files.lock_timeout, .{ .first = line.expose(), .drop = c, .match_password = false });
 }
 
 /// git's `remove_credential`: nothing for a pattern with none of the
@@ -150,7 +151,7 @@ pub fn erase(gpa: Allocator, io: Io, files: Files, c: Credential) Self.Error!voi
     if (c.protocol == null and c.host == null and c.path == null and c.username == null) return;
     for (files.paths) |path| {
         if (!try exists(io, path)) continue;
-        try rewrite(gpa, io, path, files.lock_timeout_ms, .{ .first = null, .drop = c, .match_password = true });
+        try rewrite(gpa, io, path, files.lock_timeout, .{ .first = null, .drop = c, .match_password = true });
     }
 }
 
@@ -168,13 +169,13 @@ const Rewrite = struct { first: ?[]const u8, drop: Credential, match_password: b
 
 /// git's `rewrite_credential_file`: under the lock of the file `path`
 /// leads to, `how.first` and then every line but those matching `how.drop`.
-fn rewrite(gpa: Allocator, io: Io, path: []const u8, timeout_ms: u32, how: Rewrite) Self.Error!void {
+fn rewrite(gpa: Allocator, io: Io, path: []const u8, timeout: Io.Duration, how: Rewrite) Self.Error!void {
     const dir_name = Io.Dir.path.dirname(path) orelse ".";
     var dir = try Io.Dir.cwd().openDir(io, dir_name, .{});
     defer dir.close(io);
     var buffer: [4096]u8 = undefined;
     var lock = fs.LockFile.open(gpa, io, dir, .{ .sub_path = Io.Dir.path.basename(path), .buffer = &buffer }, .{
-        .on_contention = .{ .wait = aegis.units.Duration(.millisecond, u32).fromRaw(timeout_ms).toIoDuration() },
+        .on_contention = .{ .wait = timeout },
         .sync = .none,
         .private = true,
     }) catch |err| return switch (err) {
@@ -264,4 +265,24 @@ test "a cancel that lands in asking whether a credentials file is there is retur
     };
     var e: Erase = .{ .dir = tmp.dir, .paths = &.{path} };
     try testing_io.everyCancel(gpa, std.testing.io, &e);
+}
+
+test "a held lock is given up at once when the timeout is zero or negative" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const path = try Io.Dir.path.join(gpa, &.{ base, "credentials" });
+    defer gpa.free(path);
+    const kept = "https://u:p@example.com\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "credentials", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "credentials.lock", .data = "" });
+    for ([_]Io.Duration{ .zero, .fromMilliseconds(-1), .fromSeconds(-3600) }) |timeout| {
+        const files: Files = .{ .paths = &.{path}, .lock_timeout = timeout };
+        try std.testing.expectError(error.LockTimeout, erase(gpa, io, files, .{ .protocol = "https", .host = "example.com" }));
+    }
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(kept, try tmp.dir.readFile(io, "credentials", &buffer));
 }

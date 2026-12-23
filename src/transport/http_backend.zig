@@ -255,7 +255,7 @@ pub const Backend = struct {
         var body = request.reader(io).limited(.unlimited, buffer);
         switch (service) {
             .upload_pack => {
-                var server: upload_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true });
+                var server: upload_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .programs = null });
                 switch (step) {
                     .advertise => try server.advertise(w),
                     .request => try server.serveRequest(w, &body.interface),

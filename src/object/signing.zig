@@ -253,7 +253,7 @@ pub const Request = struct {
     /// names.
     key: ?[]const u8 = null,
     /// Permission to run the signing program.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// The signing settings of a repository, and permission to run them.

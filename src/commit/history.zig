@@ -89,7 +89,7 @@ pub const Options = struct {
     /// required one that cannot run is refused before a ref moves.
     filters: ?*const filter.Drivers,
     programs: ?program.Programs,
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
 };
 
 /// What a rewrite did.
@@ -365,8 +365,8 @@ const History = struct {
             .committer = h.options.who,
             .message = made.message orelse source.message,
             .extra = extra.items,
-            .signing = .{ .sign = .never },
-        }, .{ .diagnostic = h.options.diagnostic });
+            .signing = .{ .sign = .never, .programs = null },
+        }, .{ .diagnostics = h.options.diagnostics });
     }
 
     /// git's `handle_reference_updates`: the descendants replayed onto the
@@ -379,7 +379,7 @@ const History = struct {
             .exclude = f.range.exclude,
             .ancestry_path = f.range.exclude,
             .target = .{ .onto = .{ .revision = onto } },
-        }, .{ .who = h.options.who, .empty = f.empty, .filters = h.options.filters, .programs = h.options.programs, .diagnostic = h.options.diagnostic });
+        }, .{ .who = h.options.who, .empty = f.empty, .filters = h.options.filters, .programs = h.options.programs, .diagnostics = h.options.diagnostics });
         defer planned.deinit();
         var outcome: Outcome = .{ .arena = undefined, .gpa = h.gpa, .rewritten = f.rewritten, .updates = &.{}, .stopped = planned.stopped };
         if (planned.stopped == null) {

@@ -136,7 +136,7 @@ pub const Options = struct {
     /// programs: `three_way.Options.filters`.
     filters: ?*const filter.Drivers,
     programs: ?program.Programs,
-    diagnostic: ?*repo_mod.Diagnostic = null,
+    diagnostics: ?*repo_mod.Diagnostic = null,
 };
 
 /// One ref moved.
@@ -427,8 +427,8 @@ const Run = struct {
             .committer = r.options.who,
             .message = text.items,
             .extra = extra.items,
-            .signing = .{ .sign = .never },
-        }, .{ .diagnostic = r.options.diagnostic });
+            .signing = .{ .sign = .never, .programs = null },
+        }, .{ .diagnostics = r.options.diagnostics });
     }
 
     fn commitOf(r: *Run, name: []const u8) Error!Oid {

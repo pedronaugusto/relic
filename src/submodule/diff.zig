@@ -45,7 +45,7 @@ pub const DiffWriter = struct {
     /// The permission to run a submodule's textconv and external diff
     /// programs in an inline diff, as git's child `git diff` runs them;
     /// `null` runs none.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// What a commit's subject is written in: the superproject's
     /// `i18n.logOutputEncoding`, as git's `get_log_output_encoding` is.
     log_encoding: []const u8,

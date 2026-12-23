@@ -157,10 +157,10 @@ const Case = struct { args: []const []const u8, options: prune_mod.PruneOptions 
 fn pruneInFormat(format: testgit.RefFormat) !void {
     const now = std.Io.Clock.real.now(io).toSeconds();
     const cases = [_]Case{
-        .{ .args = &.{}, .options = .{} },
-        .{ .args = &.{"--expire=2.weeks.ago"}, .options = .{ .expire = .fromRaw(now - 14 * day) } },
-        .{ .args = &.{"--expire=never"}, .options = .{ .expire = .fromRaw(0) } },
-        .{ .args = &.{"--expire=200.days.ago"}, .options = .{ .expire = .fromRaw(now - 200 * day) } },
+        .{ .args = &.{}, .options = .{ .programs = null } },
+        .{ .args = &.{"--expire=2.weeks.ago"}, .options = .{ .expire = .fromRaw(now - 14 * day), .programs = null } },
+        .{ .args = &.{"--expire=never"}, .options = .{ .expire = .fromRaw(0), .programs = null } },
+        .{ .args = &.{"--expire=200.days.ago"}, .options = .{ .expire = .fromRaw(now - 200 * day), .programs = null } },
     };
     // Built once, and each side of each case a copy.
     var built = try fixture(format, now);
@@ -201,7 +201,7 @@ test "a dry run removes nothing" {
     defer gpa.free(before);
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    const report = try prune_mod.prune(gpa, io, &native, .{ .dry_run = true });
+    const report = try prune_mod.prune(gpa, io, &native, .{ .dry_run = true, .programs = null });
     try std.testing.expect(report.objects.pruned != 0 and report.objects.packed_removed != 0 and report.shallow_removed == 1);
     const after = try state(&repo);
     defer gpa.free(after);
@@ -217,7 +217,7 @@ test "precious objects are never pruned" {
     try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.PreciousObjects, prune_mod.prune(gpa, io, &native, .{}));
+    try expect.failure(error.PreciousObjects, prune_mod.prune(gpa, io, &native, .{ .programs = null }));
 }
 
 test "gc.pruneExpire as git's gc reads it" {
@@ -276,8 +276,8 @@ fn hookFixture(now: i64) !struct { repo: testgit.Repo, commit: []u8, blob: []u8 
 test "gc.recentObjectsHook: each command's object names are recent with what they reach, as git's prune keeps them" {
     const now = std.Io.Clock.real.now(io).toSeconds();
     const cases = [_]Case{
-        .{ .args = &.{}, .options = .{} },
-        .{ .args = &.{"--expire=2.weeks.ago"}, .options = .{ .expire = .fromRaw(now - 14 * day) } },
+        .{ .args = &.{}, .options = .{ .programs = null } },
+        .{ .args = &.{"--expire=2.weeks.ago"}, .options = .{ .expire = .fromRaw(now - 14 * day), .programs = null } },
     };
     for (cases) |case| {
         var sides: [2]@TypeOf(try hookFixture(now)) = undefined;
@@ -340,8 +340,8 @@ test "gc.recentObjectsHook failures stop prune where git's dies, and run only wh
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
         try expect.failure(failure.err, prune_mod.prune(gpa, io, &native, .{ .programs = .{ .environ = &repo.isolated.? } }));
-        try expect.failure(error.ProgramsNotGranted, prune_mod.prune(gpa, io, &native, .{}));
-        _ = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(0) });
+        try expect.failure(error.ProgramsNotGranted, prune_mod.prune(gpa, io, &native, .{ .programs = null }));
+        _ = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(0), .programs = null });
         const after = try state(repo);
         defer gpa.free(after);
         try std.testing.expectEqualStrings(before, after);
@@ -388,7 +388,7 @@ test "a cruft pack's objects are recent each by its own time in .mtimes, as git'
     try theirs.exec(io, &.{ "prune", "--expire=2.weeks.ago" });
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    const report = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(now - 14 * day) });
+    const report = try prune_mod.prune(gpa, io, &native, .{ .expire = .fromRaw(now - 14 * day), .programs = null });
     try expect.equal(@as(u32, 1), report.objects.pruned);
     const expected = try state(&theirs);
     defer gpa.free(expected);
@@ -413,7 +413,7 @@ test "an .mtimes that is not git's stops prune, as git dies on it" {
     try expect.failure(error.GitFailed, repo.exec(io, &.{"prune"}));
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    try expect.failure(error.InvalidMtimes, prune_mod.prune(gpa, io, &native, .{}));
+    try expect.failure(error.InvalidMtimes, prune_mod.prune(gpa, io, &native, .{ .programs = null }));
 }
 
 test "prune keeps what a loose branch and a reflog hold where the filesystem gives no entry its kind" {
@@ -433,7 +433,7 @@ test "prune keeps what a loose branch and a reflog hold where the filesystem giv
     var unknown: testing_io.UnknownKinds = .init(io, .{});
     var native = try repo_mod.Repository.open(gpa, unknown.io(), repo.dir, .{});
     defer native.deinit(unknown.io());
-    const report = try prune_mod.prune(gpa, unknown.io(), &native, .{});
+    const report = try prune_mod.prune(gpa, unknown.io(), &native, .{ .programs = null });
     try expect.equal(@as(u32, 0), report.objects.pruned);
     try std.testing.expect(unknown.state.hidden != 0);
     try repo.exec(io, &.{ "rev-list", "--objects", "topic/deep" });
@@ -470,8 +470,8 @@ test "prune and repack stop at a ref that does not read, as git's do, and keep e
         try expect.failure(error.GitFailed, repo.exec(io, &.{ "repack", "-q", "-a", "-d" }));
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
-        try expect.failure(case.err, prune_mod.prune(gpa, io, &native, .{}));
-        try expect.failure(case.err, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true }));
+        try expect.failure(case.err, prune_mod.prune(gpa, io, &native, .{ .programs = null }));
+        try expect.failure(case.err, repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }));
         const after = try state(&repo);
         defer gpa.free(after);
         try std.testing.expectEqualStrings(before, after);
@@ -484,8 +484,8 @@ test "prune and repack stop at a ref that does not read, as git's do, and keep e
     try repo.exec(io, &.{"prune"});
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    _ = try prune_mod.prune(gpa, io, &native, .{});
-    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true });
+    _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null });
+    _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null });
     try repo.exec(io, &.{ "rev-list", "--objects", "v1" });
 }
 
@@ -506,6 +506,6 @@ test "prune keeps what a loose ref names however deep its name goes" {
     try repo.exec(io, &.{ "update-ref", name, deep });
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);
-    _ = try prune_mod.prune(gpa, io, &native, .{});
+    _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null });
     try repo.exec(io, &.{ "rev-list", "--objects", name });
 }

@@ -965,7 +965,7 @@ pub const Session = struct {
                     .rules = options.receive.fsck.?,
                     .promised = options.receive.promised,
                     .warnings = options.receive.warnings,
-                    .diagnostic = options.receive.diagnostic,
+                    .diagnostics = options.receive.diagnostics,
                     .max_object_bytes = options.receive.max_object_bytes,
                 });
                 return .{ .pack = result.pack.name, .objects = result.pack.objects, .keep = result.pack.keep, .uri_packs = uri_packs, .uri_gpa = gpa };

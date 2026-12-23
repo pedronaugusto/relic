@@ -134,7 +134,7 @@ pub const Options = struct {
     pack: ?odb_mod.PackOptions = null,
     /// What runs `gc.recentObjectsHook`, for a cruft expiration and
     /// `--unpack-unreachable`.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
 };
 
 /// What a repack did.

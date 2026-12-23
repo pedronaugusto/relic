@@ -458,13 +458,13 @@ pub const Case = struct {
             },
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"} }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
-            .prune => _ = try prune.prune(gpa, io, &repo, .{}),
-            .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 } }),
-            .repack_cruft => _ = try repack.repack(gpa, io, &repo, .{ .mode = .cruft, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 } }),
-            .repack_geometric => _ = try repack.repack(gpa, io, &repo, .{ .geometric = 2, .delete = true, .write_midx = true, .update_server_info = false, .pack = .{ .threads = 1 } }),
+            .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
+            .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
+            .repack_cruft => _ = try repack.repack(gpa, io, &repo, .{ .mode = .cruft, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
+            .repack_geometric => _ = try repack.repack(gpa, io, &repo, .{ .geometric = 2, .delete = true, .write_midx = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
             .commit_graph => _ = try maintenance.writeConfiguredCommitGraph(gpa, io, &repo, .gc),
             .loose_objects, .incremental_repack => {
-                const report = try maintenance_run.run(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .tasks = &.{if (c.kind == .loose_objects) .loose_objects else .incremental_repack}, .pack = .{ .threads = 1 } });
+                const report = try maintenance_run.run(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .tasks = &.{if (c.kind == .loose_objects) .loose_objects else .incremental_repack}, .pack = .{ .threads = 1 }, .programs = null });
                 for (std.enums.values(maintenance_run.Task)) |task| switch (report.outcomes.get(task)) {
                     .failed => |err| return err,
                     else => {},

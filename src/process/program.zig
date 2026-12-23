@@ -50,7 +50,7 @@ pub const Programs = struct {
     environ: *const Environ.Map,
     /// Names taken out of every program's environment, before its own
     /// `Invocation.unset` and `set`: git for Windows' `core.unsetenvvars`,
-    /// which `Repository.programsWith` fills from the configuration.
+    /// which `Repository.programs` fills from the configuration.
     unset: []const []const u8 = &.{},
     /// Override process creation for every program relic runs. The hook
     /// receives the fully prepared argv, environment, cwd and streams, and

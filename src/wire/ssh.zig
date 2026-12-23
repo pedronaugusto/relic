@@ -83,7 +83,7 @@ pub const Variant = enum {
 
 /// How the conversation is started.
 pub const Options = struct {
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     config: ?*const config_mod.Config = null,
     /// The program asked for on the remote side, in place of
     /// `git-upload-pack` or `git-receive-pack`.
@@ -309,7 +309,7 @@ test "ssh without the permission to run it, or a port a simple ssh cannot take, 
     const gpa = testing.allocator;
     const io = testing.io;
     const url = try url_mod.Url.parse("ssh://example.invalid:2222/srv/repo");
-    try expect.failure(error.ProgramsNotGranted, connect(gpa, io, url, .upload_pack, .{}));
+    try expect.failure(error.ProgramsNotGranted, connect(gpa, io, url, .upload_pack, .{ .programs = null }));
     var env = try testremote.environ(gpa);
     defer env.deinit();
     var config = try config_mod.Config.parseText(gpa, "[ssh]\nvariant = simple\n", .local);

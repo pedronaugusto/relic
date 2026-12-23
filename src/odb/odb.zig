@@ -1681,7 +1681,7 @@ pub const Odb = struct {
     }
 
     /// Where `oid`'s whole object is in the first pack that holds it, for
-    /// `Pack.inflateWith`; `null` when no pack holds it or it is a delta
+    /// `Pack.inflate`; `null` when no pack holds it or it is a delta
     /// there, which `read` resolves.
     fn locateWhole(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!?PackedAt {
         for (odb.backendData().sources.items) |source| {
@@ -5752,7 +5752,7 @@ const Build = struct {
             fn read(c: Self, task_io: Io, worker: usize, oid: Oid, p: *Pending) Error!void {
                 const into = p.bytes orelse return;
                 if (p.packed_at) |at| {
-                    at.pack.inflateWith(task_io, .{ .reader = &c.readers[worker], .at = at.at, .size = at.size }, into) catch |err| switch (err) {
+                    at.pack.inflate(task_io, .{ .reader = &c.readers[worker], .at = at.at, .size = at.size }, into) catch |err| switch (err) {
                         // Read again on the calling task, which says why.
                         error.CorruptPackEntry => return,
                         else => |e| return e,

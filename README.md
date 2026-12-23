@@ -214,12 +214,12 @@ that original handle in the caller. Odb owns its format, sources and storage
 policy together. Use `objectFormat()`, `settings()` and `allocator()` to
 read them; changing format or storage policy requires a new database.
 Repository configuration is borrowed through `configuration()`, and
-changed through the repository. `writeConfig(io, .local, edits, .{ .diagnostic = d })`
+changed through the repository. `writeConfig(io, .local, edits, .{ .diagnostics = d })`
 writes `.git/config` (`.worktree` the worktree's `config.worktree`, or the
 shared file while `extensions.worktreeConfig` is off): the file is read again
 under its lock and only those edits applied, so another process's `git
 config` since open stays; the configuration it would leave is checked whole
-before it lands, and then published. `editConfig(io, values, .{ .diagnostic = d })`
+before it lands, and then published. `editConfig(io, values, .{ .diagnostics = d })`
 sets values in memory only, over every file as later `-c` values are, kept
 through `refreshConfig` and every write and never written; the repository's
 format (`core.repositoryFormatVersion`, `extensions.*`) is refused there.
@@ -871,7 +871,7 @@ native content in `native_fallbacks` and `filter.Report.native_missing`.
 
 Public declarations document their contracts. A refusal is a named error. For a refused
 repository format or extension,
-pass a caller-owned `repo.Diagnostic` in `Repository.OpenOptions.diagnostic`:
+pass a caller-owned `repo.Diagnostic` in `Repository.OpenOptions.diagnostics`:
 its `unsupported_setting` survives a failed open, and `deinit` releases its copy.
 Pass the same output to `refreshConfig` or `writeCommit`, or through
 `writeTag` options. Each call clears it; the repository never retains it.

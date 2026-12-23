@@ -681,7 +681,7 @@ pub const Notes = struct {
             .author = who,
             .committer = who,
             .message = msg,
-            .signing = .{ .sign = .never },
+            .signing = .{ .sign = .never, .programs = null },
         }, .{});
     }
 

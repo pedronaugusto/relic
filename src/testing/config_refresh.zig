@@ -130,17 +130,17 @@ test "a configuration the repository can no longer be opened with is refused, an
     try git.exec(io, &.{ "config", "-f", ".git/config", "core.repositoryformatversion", "1" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "extensions.somethingNew", "true" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "user.name", "Grace" });
-    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try testing.expectEqualStrings("somethingnew", diagnostic.unsupported_setting);
     try expectValue(&repo, "user.name", "Ada");
 
     try git.exec(io, &.{ "config", "-f", ".git/config", "--unset", "extensions.somethingNew" });
     try git.exec(io, &.{ "config", "-f", ".git/config", "extensions.objectFormat", "sha256" });
-    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try expectValue(&repo, "user.name", "Ada");
 
     try git.exec(io, &.{ "config", "-f", ".git/config", "--unset", "extensions.objectFormat" });
-    try testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try testing.expect(try repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try expectValue(&repo, "user.name", "Grace");
 }
 

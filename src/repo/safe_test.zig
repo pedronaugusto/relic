@@ -171,7 +171,7 @@ test "safe.bareRepository=explicit refuses a bare repository found by discovery,
     try expect.failure(error.ImplicitBareRepository, Repository.open(gpa, io, bare, .{
         .global_config = .{ .dir = .of(home.tmp.dir), .sub_path = ".gitconfig" },
         .home = home.path,
-        .diagnostic = &diagnostic,
+        .diagnostics = &diagnostic,
     }));
     try std.testing.expectEqualStrings("safe.bareRepository", diagnostic.unsupported_setting);
 }

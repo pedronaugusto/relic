@@ -186,7 +186,7 @@ pub const Options = struct {
     /// The permission to run credential helpers and `askpass`; its
     /// environment is also where `http_proxy`, `https_proxy`, `all_proxy`
     /// and `GIT_ASKPASS` are read.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// Ask an upload-pack for protocol v2.
     protocol_v2: bool = true,
     /// Answers the credential prompt git would show on a terminal, when no
@@ -1902,7 +1902,7 @@ test "an https proxy is checked against http.proxySSLCAInfo, or the system's, wh
             .base_path = undefined,
             .service = .upload_pack,
             .v2 = false,
-            .options = .{ .config = &config },
+            .options = .{ .config = &config, .programs = null },
             .post_buffer = undefined,
             .post = undefined,
             .body_buffer = undefined,
@@ -1962,7 +1962,7 @@ test "a cancel that lands in a request too large to send whole is returned, not 
         config: *const config_mod.Config,
         prefixes: []const []const u8,
         pub fn run(l: *const @This(), run_io: Io) !void {
-            const conn = switch (try connect(testing.allocator, run_io, l.url, .upload_pack, .{ .config = l.config })) {
+            const conn = switch (try connect(testing.allocator, run_io, l.url, .upload_pack, .{ .config = l.config, .programs = null })) {
                 .smart => |c| c,
                 .dumb => |files| {
                     var f = files;

@@ -61,7 +61,7 @@ pub const Error = error{
     /// `.git/shallow` holds a line that is not an object name.
     MalformedShallowFile,
     /// `core.repositoryFormatVersion` is a number this release does not
-    /// know. `OpenOptions.diagnostic` names the setting on a failed open;
+    /// know. `OpenOptions.diagnostics` names the setting on a failed open;
     /// the caller-owned diagnostic does so on a failed refresh.
     UnsupportedRepositoryVersion,
     /// An `extensions.*` this release does not implement, at format version
@@ -318,7 +318,7 @@ const RepositoryData = struct {
     /// `extensions.submodulePathConfig`, from the repository's format.
     submodule_path_config: bool = false,
     /// git for Windows' `core.unsetenvvars`, each name owned: what
-    /// `Repository.programsWith` takes out of every program's environment.
+    /// `Repository.programs` takes out of every program's environment.
     unset_env_vars: [][]u8 = &.{},
     /// `OpenOptions.replace_objects`: whether replace refs may be followed
     /// at all, whatever `core.useReplaceRefs` says.
@@ -510,25 +510,25 @@ pub const Repository = struct {
     /// How `refreshConfig` reports.
     pub const RefreshConfigOptions = struct {
         /// Names a refusal; cleared on every call.
-        diagnostic: ?*Diagnostic = null,
+        diagnostics: ?*Diagnostic = null,
     };
 
     /// How `writeConfig` reports.
     pub const WriteConfigOptions = struct {
         /// Names a refusal; cleared on every call.
-        diagnostic: ?*Diagnostic = null,
+        diagnostics: ?*Diagnostic = null,
     };
 
     /// How `editConfig` reports.
     pub const EditConfigOptions = struct {
         /// Names a refusal; cleared on every call.
-        diagnostic: ?*Diagnostic = null,
+        diagnostics: ?*Diagnostic = null,
     };
 
     /// How `writeCommit` reports.
     pub const WriteCommitOptions = struct {
         /// Keeps the refused setting or signing stderr; cleared on every call.
-        diagnostic: ?*Diagnostic = null,
+        diagnostics: ?*Diagnostic = null,
     };
 
     /// How a repository is created.
@@ -647,7 +647,7 @@ pub const Repository = struct {
     /// worktree. A `.git` *file* is followed, which is how a linked worktree
     /// is opened.
     pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: OpenOptions) Self.Error!Repository {
-        diagnostic_mod.reset(options.diagnostic);
+        diagnostic_mod.reset(options.diagnostics);
         var discovered = try discover(gpa, io, dir, options);
         return finish(gpa, io, &discovered, options);
     }
@@ -694,7 +694,7 @@ pub const Repository = struct {
     pub const OpenOptions = struct {
         /// Caller-owned output for a refused repository format or extension.
         /// Cleared on every open, and never retained by the repository.
-        diagnostic: ?*Diagnostic = null,
+        diagnostics: ?*Diagnostic = null,
         /// Whether to walk upwards looking for a `.git`.
         discover: bool = true,
         /// The absolute path the directory was reached by, `/`-separated and
@@ -932,7 +932,7 @@ pub const Repository = struct {
         var protected = try protectedConfig(gpa, io, options);
         defer protected.deinit();
         if (!try safe.directoryIsSafe(gpa, io, &protected, path, options.home)) {
-            try refuseSetting(options.diagnostic, "safe.directory");
+            try refuseSetting(options.diagnostics, "safe.directory");
             return error.DubiousOwnership;
         }
     }
@@ -953,7 +953,7 @@ pub const Repository = struct {
         };
         defer gpa.free(path);
         if (!safe.isImplicitBare(path)) {
-            try refuseSetting(options.diagnostic, "safe.bareRepository");
+            try refuseSetting(options.diagnostics, "safe.bareRepository");
             return error.ImplicitBareRepository;
         }
     }
@@ -1021,7 +1021,7 @@ pub const Repository = struct {
         // git's `read_repository_format` reads it: no include, no other
         // file and no `-c` decides which hash a repository's objects are
         // named with, or where its refs are kept.
-        const format = try repository_format.read(gpa, io, repo.commonDirectory(), options.diagnostic);
+        const format = try repository_format.read(gpa, io, repo.commonDirectory(), options.diagnostics);
         const branch = try currentBranch(gpa, io, repo.gitDirectory(), repo.commonDirectory(), format);
         defer if (branch) |b| gpa.free(b);
         const config = try repo.readConfig(io, .{
@@ -1105,10 +1105,10 @@ pub const Repository = struct {
     /// as `-c` values are. A configuration that no longer passes `open`'s
     /// checks is that check's error, and the one held before is kept. A
     /// changed hash or ref backend requires reopening
-    /// (`ObjectFormatChanged`, `RefStorageChanged`). `options.diagnostic`,
+    /// (`ObjectFormatChanged`, `RefStorageChanged`). `options.diagnostics`,
     /// when given, names the refusal and is cleared on every call.
     pub fn refreshConfig(repo: *Repository, io: Io, options: RefreshConfigOptions) Self.Error!bool {
-        const diagnostic = options.diagnostic;
+        const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
         // `onbranch:` makes the branch `HEAD` is on part of what was read.
         const short = try branchOf(repo.data().gpa, io, repo.refStore());
@@ -1215,7 +1215,7 @@ pub const Repository = struct {
     /// `base` with git for Windows' `core.unsetenvvars` taken out of every
     /// program's environment (`PERL5LIB` unless set), as git's
     /// `mingw_spawnve_fd` takes them. Elsewhere `base` as it is.
-    pub fn programsWith(repo: *const Repository, base: program.Programs) program.Programs {
+    pub fn programs(repo: *const Repository, base: program.Programs) program.Programs {
         var with = base;
         with.unset = repo.data().unset_env_vars;
         return with;
@@ -1774,10 +1774,10 @@ pub const Repository = struct {
     /// hash or ref backend (`ObjectFormatChanged`, `RefStorageChanged`), or
     /// a setting `open` would refuse, writes nothing. Then the file keeps
     /// its mode, is put in place, and that configuration is published,
-    /// memory-only edits replayed over it. `options.diagnostic`, when given,
+    /// memory-only edits replayed over it. `options.diagnostics`, when given,
     /// names a refusal and is cleared on every call.
     pub fn writeConfig(repo: *Repository, io: Io, file: ConfigFile, edits: []const ConfigEdit, options: WriteConfigOptions) WriteConfigError!WriteOutcome {
-        const diagnostic = options.diagnostic;
+        const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
         const current = repo.configuration();
         const worktree_file = file == .worktree and current.sources.worktree != null;
@@ -1835,7 +1835,7 @@ pub const Repository = struct {
     /// value for `core.repositoryFormatVersion` or an `extensions.*` is
     /// refused (`FormatEditInMemory`); `writeConfig` writes one.
     pub fn editConfig(repo: *Repository, io: Io, values: []const config_mod.Sources.Pair, options: EditConfigOptions) EditConfigError!void {
-        const diagnostic = options.diagnostic;
+        const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
         for (values) |value| {
             const key = try config_mod.checkKey(value.name);
@@ -2515,7 +2515,7 @@ pub const Repository = struct {
         extra: []const object.ExtraHeader = &.{},
         /// Whether and how to sign it. By default `commit.gpgSign` decides,
         /// as it does for `git commit-tree`.
-        signing: signing.Request = .{},
+        signing: signing.Request = .{ .programs = null },
     };
 
     /// Write a commit object. No ref is moved and no log is written: that is
@@ -2524,10 +2524,10 @@ pub const Repository = struct {
     ///
     /// A commit that is to be signed and comes with no `Programs` to sign it
     /// is `error.SigningRequiresPrograms`, never an unsigned commit.
-    /// `options.diagnostic`, when given, keeps the refused setting or signing
+    /// `options.diagnostics`, when given, keeps the refused setting or signing
     /// stderr and is cleared on every call.
     pub fn writeCommit(repo: *Repository, io: Io, request: CommitRequest, options: WriteCommitOptions) Self.WriteError!Oid {
-        const diagnostic = options.diagnostic;
+        const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
         const commit_encoding = message.commitEncoding(repo.configuration()) catch |err| {
             try refuseSetting(diagnostic, "i18n.commitEncoding");
@@ -2575,18 +2575,18 @@ pub const Repository = struct {
     /// Write an annotated tag object. `tag.gpgSign` or
     /// `tag.forceSignAnnotated` makes it signed, which needs `writeTagWith`
     /// and the caller's `Programs`; here it is refused.
-    /// `diagnostic` has the same lifetime as it does for `writeCommit`.
+    /// `diagnostics` has the same lifetime as it does for `writeCommit`.
     /// Write an annotated tag object, signed as `request` and the
     /// configuration say, with the signature after the message.
-    /// `diagnostic` has the same lifetime as it does for `writeCommit`.
+    /// `diagnostics` has the same lifetime as it does for `writeCommit`.
     pub const TagOptions = struct {
-        signing: signing.Request = .{},
-        diagnostic: ?*Diagnostic = null,
+        signing: signing.Request = .{ .programs = null },
+        diagnostics: ?*Diagnostic = null,
     };
 
     pub fn writeTag(repo: *Repository, io: Io, fields: object.Tag.Fields, options: TagOptions) Self.WriteError!Oid {
         const request = options.signing;
-        const diagnostic = options.diagnostic;
+        const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
         var signer = try repo.signerFor(io, request, .tag, diagnostic);
         defer if (signer) |*s| s.deinit();
@@ -2618,11 +2618,11 @@ pub const Repository = struct {
                 return null;
             },
         };
-        const programs = request.programs orelse {
+        const granted = request.programs orelse {
             if (setting.len != 0) try refuseSetting(diagnostic, setting);
             return error.SigningRequiresPrograms;
         };
-        return signing.Signer.init(repo.data().gpa, io, repo.configuration(), repo.topDirectory(), programs) catch |err| {
+        return signing.Signer.init(repo.data().gpa, io, repo.configuration(), repo.topDirectory(), granted) catch |err| {
             switch (err) {
                 error.UnknownSignatureFormat => try refuseSetting(diagnostic, "gpg.format"),
                 error.UnknownTrustLevel => try refuseSetting(diagnostic, "gpg.minTrustLevel"),
@@ -2705,7 +2705,7 @@ pub const Repository = struct {
     pub fn hookRunner(
         repo: *Repository,
         io: Io,
-        programs: program.Programs,
+        granted: program.Programs,
         options: hooks.Options,
     ) hooks.InitError!hooks.Runner {
         return hooks.Runner.init(repo.data().gpa, io, .{
@@ -2713,7 +2713,7 @@ pub const Repository = struct {
             .git_dir = .of(repo.gitDirectory()),
             .common_dir = .of(repo.commonDirectory()),
             .work_dir = if (repo.workDirectory()) |work| .of(work) else null,
-        }, programs, options);
+        }, granted, options);
     }
 
     /// Every linked worktree.
@@ -2752,7 +2752,7 @@ test "reading a signing policy allocates nothing of the configuration's" {
         .target_type = .tree,
         .name = "t",
         .message = "m",
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("tag.gpgSign", diagnostic.unsupported_setting);
 }
 

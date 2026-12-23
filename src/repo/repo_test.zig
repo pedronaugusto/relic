@@ -321,16 +321,16 @@ test "failed opens leave the full refused setting in caller-owned diagnostics" {
     };
     inline for (cases) |case| {
         try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = case[0] });
-        try expect.failure(case[1], repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic }));
+        try expect.failure(case[1], repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostics = &diagnostic }));
         try std.testing.expectEqualStrings(case[2], diagnostic.unsupported_setting);
     }
     try tmp.dir.createDir(io, "empty", .default_dir);
     var empty = try tmp.dir.openDir(io, "empty", .{});
     defer empty.close(io);
-    try expect.failure(error.NotARepository, repo_mod.Repository.open(gpa, io, empty, .{ .discover = false, .diagnostic = &diagnostic }));
+    try expect.failure(error.NotARepository, repo_mod.Repository.open(gpa, io, empty, .{ .discover = false, .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[core]\nrepositoryformatversion = 0\n" });
-    var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic });
+    var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostics = &diagnostic });
     defer repo.deinit(io);
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
@@ -834,15 +834,15 @@ test "a config refresh keeps only its own refused setting" {
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\nsomethingNew = true\n" });
-    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("somethingnew", diagnostic.unsupported_setting);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 0\n" });
-    try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try std.testing.expect(!try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try std.testing.expect(!try repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n" });
-    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.ObjectFormatChanged, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.objectFormat", diagnostic.unsupported_setting);
 }
 
@@ -910,7 +910,7 @@ test "a refresh preserves a refused extension beyond sixty-four bytes" {
         var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
         defer repo.deinit(io);
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 1\n[extensions]\n" ++ name ++ " = true\n" });
-        try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.UnsupportedExtension, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     }
     try std.testing.expectEqualStrings(name, diagnostic.unsupported_setting);
 }
@@ -931,17 +931,17 @@ test "a signing write keeps only its own refused setting" {
         .name = "t",
         .message = "m",
     };
-    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("tag.gpgSign", diagnostic.unsupported_setting);
-    _ = try repo.writeTag(io, fields, .{ .signing = .{ .sign = .never }, .diagnostic = &diagnostic });
+    _ = try repo.writeTag(io, fields, .{ .signing = .{ .sign = .never, .programs = null }, .diagnostics = &diagnostic });
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
-    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .signing = .{ .sign = .always }, .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostics = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .signing = .{ .sign = .always, .programs = null }, .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
-    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostics = &diagnostic }));
     var invalid = fields;
     invalid.target = hash.Hasher.object(.sha256, "tree", "");
-    try expect.failure(error.MixedHashKinds, repo.writeTag(io, invalid, .{ .signing = .{ .sign = .never }, .diagnostic = &diagnostic }));
+    try expect.failure(error.MixedHashKinds, repo.writeTag(io, invalid, .{ .signing = .{ .sign = .never, .programs = null }, .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
 
@@ -956,7 +956,7 @@ test "a refusal preserves the diagnostic allocator's resource failure" {
     var diagnostic = repo_mod.Diagnostic.init(failing.allocator());
     defer diagnostic.deinit();
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = "[core]\nrepositoryformatversion = 9\n" });
-    try expect.failure(error.OutOfMemory, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.OutOfMemory, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
     try expect.equal(@as(c_int, 0), try repo.configuration().getInt(c_int, "core.repositoryformatversion", -1));
     try expect.failure(error.UnsupportedRepositoryVersion, repo.refreshConfig(io, .{}));
@@ -967,8 +967,8 @@ test "a refusal preserves the diagnostic allocator's resource failure" {
         .name = "t",
         .message = "m",
     };
-    try expect.failure(error.OutOfMemory, repo.writeTag(io, fields, .{ .diagnostic = &diagnostic }));
-    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostic = null }));
+    try expect.failure(error.OutOfMemory, repo.writeTag(io, fields, .{ .diagnostics = &diagnostic }));
+    try expect.failure(error.SigningRequiresPrograms, repo.writeTag(io, fields, .{ .diagnostics = null }));
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
 
@@ -988,7 +988,7 @@ test "a refresh changing the ref backend requires reopening and keeps the old st
         else
             "[core]\nrepositoryformatversion = 1\n[extensions]\nrefStorage = files\n[user]\nname = changed\n";
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = replacement });
-        try expect.failure(error.RefStorageChanged, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+        try expect.failure(error.RefStorageChanged, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
         try std.testing.expectEqualStrings("extensions.refStorage", diagnostic.unsupported_setting);
         try expect.equal(format, repo.refStore().refFormat());
         try expect.equal(cache, repo.refStore().state.cache);
@@ -1000,7 +1000,7 @@ test "a refresh changing the ref backend requires reopening and keeps the old st
         else
             "[core]\nrepositoryformatversion = 1\n[extensions]\nrefStorage = reftable\n[user]\nname = accepted\n";
         try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = restored });
-        try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+        try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
         try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
         try std.testing.expectEqualStrings("accepted", repo.configuration().get("user.name").?);
         try expect.equal(cache, repo.refStore().state.cache);
@@ -1022,7 +1022,7 @@ test "a signing refusal names the tag setting that required it" {
         .target_type = .tree,
         .name = "t",
         .message = "m",
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("tag.forceSignAnnotated", diagnostic.unsupported_setting);
 }
 
@@ -1106,14 +1106,14 @@ test "a malformed signing policy is refused before an unsigned object is written
                 .author = fixture_who,
                 .committer = fixture_who,
                 .message = "m",
-            }, .{ .diagnostic = &diagnostic }));
+            }, .{ .diagnostics = &diagnostic }));
         } else {
             try expect.failure(error.NotABoolean, repo.writeTag(io, .{
                 .target = tree,
                 .target_type = .tree,
                 .name = "t",
                 .message = "m",
-            }, .{ .diagnostic = &diagnostic }));
+            }, .{ .diagnostics = &diagnostic }));
         }
         try std.testing.expectEqualStrings(setting, diagnostic.unsupported_setting);
         var objects = try repo.gitDirectory().openDir(io, "objects", .{ .iterate = true });
@@ -1224,7 +1224,7 @@ test "a signer configuration refusal names its setting in caller-owned output" {
             .target_type = .tree,
             .name = "t",
             .message = "m",
-        }, .{ .signing = request, .diagnostic = &diagnostic }));
+        }, .{ .signing = request, .diagnostics = &diagnostic }));
         try std.testing.expectEqualStrings(case[0], diagnostic.unsupported_setting);
         try repo.editConfig(io, &.{.{ .name = case[0], .value = case[3] }}, .{});
     }
@@ -1242,10 +1242,10 @@ test "a malformed worktree configuration policy is refused instead of disabling 
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config.worktree", .data = "[user]\nname = worktree\n" });
     const shared = "[core]\nrepositoryformatversion = 1\n[extensions]\nworktreeConfig = ";
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = shared ++ "maybe\n" });
-    try expect.failure(error.NotABoolean, repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.NotABoolean, repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.worktreeConfig", diagnostic.unsupported_setting);
     try std.testing.expect(repo.configuration().get("user.name") == null);
-    if (repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostic = &diagnostic })) |opened| {
+    if (repo_mod.Repository.open(gpa, io, tmp.dir, .{ .diagnostics = &diagnostic })) |opened| {
         var unexpected = opened;
         unexpected.deinit(io);
         return error.TestExpectedError;
@@ -1254,7 +1254,7 @@ test "a malformed worktree configuration policy is refused instead of disabling 
         try std.testing.expectEqualStrings("extensions.worktreeConfig", diagnostic.unsupported_setting);
     }
     try repo.gitDirectory().writeFile(io, .{ .sub_path = "config", .data = shared ++ "true\n" });
-    try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostic = &diagnostic }));
+    try std.testing.expect(try repo.refreshConfig(io, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("worktree", repo.configuration().get("user.name").?);
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
@@ -1289,13 +1289,13 @@ test "repository writes preserve signature and hash refusals" {
         .name = "t",
         .tagger = invalid,
         .message = "m",
-    }, .{ .diagnostic = null }));
+    }, .{ .diagnostics = null }));
     try expect.failure(error.MixedHashKinds, repo.writeTag(io, .{
         .target = hash.Hasher.object(.sha256, "tree", ""),
         .target_type = .tree,
         .name = "t",
         .message = "m",
-    }, .{ .diagnostic = null }));
+    }, .{ .diagnostics = null }));
 }
 
 test "repository format and ref cache state have no writable public fields" {
@@ -1344,29 +1344,29 @@ test "repository configuration edits publish policy only after validating the wh
     try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{
         .{ .name = "fixture.value", .value = "discard" },
         .{ .name = "extensions.objectformat", .value = "sha256" },
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try std.testing.expect(r.configuration().get("fixture.value") == null);
     try std.testing.expectEqualStrings("extensions.objectformat", diagnostic.unsupported_setting);
-    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "core.repositoryFormatVersion", .value = "1" }}, .{ .diagnostic = &diagnostic }));
-    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "extensions.worktreeconfig", .value = "true" }}, .{ .diagnostic = &diagnostic }));
+    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "core.repositoryFormatVersion", .value = "1" }}, .{ .diagnostics = &diagnostic }));
+    try expect.failure(error.FormatEditInMemory, r.editConfig(io, &.{.{ .name = "extensions.worktreeconfig", .value = "true" }}, .{ .diagnostics = &diagnostic }));
     try std.testing.expect(r.configuration().sources.worktree == null);
     // A write of the format is checked before it lands, and refused.
     try expect.failure(error.ObjectFormatChanged, r.writeConfig(io, .local, &.{
         .{ .set = .{ .name = "fixture.value", .value = "discard" } },
         .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
         .{ .set = .{ .name = "extensions.objectformat", .value = "sha256" } },
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try std.testing.expectEqualStrings("extensions.objectFormat", diagnostic.unsupported_setting);
     try expect.failure(error.RefStorageChanged, r.writeConfig(io, .local, &.{
         .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
         .{ .set = .{ .name = "extensions.refstorage", .value = "reftable" } },
-    }, .{ .diagnostic = &diagnostic }));
+    }, .{ .diagnostics = &diagnostic }));
     try expect.equal(hash.Kind.sha1, r.objectDatabase().objectFormat());
     try expect.equal(refs_mod.Format.files, r.refStore().refFormat());
     var reopened = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
     defer reopened.deinit(io);
     try std.testing.expect(reopened.configuration().get("fixture.value") == null);
-    try r.editConfig(io, &.{.{ .name = "fixture.value", .value = "published" }}, .{ .diagnostic = &diagnostic });
+    try r.editConfig(io, &.{.{ .name = "fixture.value", .value = "published" }}, .{ .diagnostics = &diagnostic });
     try std.testing.expectEqualStrings("published", r.configuration().get("fixture.value").?);
     try std.testing.expectEqualStrings("", diagnostic.unsupported_setting);
 }
@@ -2522,7 +2522,7 @@ test "core.hideDotFiles and core.unsetenvvars, read on Windows as git for Window
     defer repo.deinit(io);
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
-    const with = repo.programsWith(.{ .environ = &env });
+    const with = repo.programs(.{ .environ = &env });
     try expect.equal(@as(usize, 1), with.unset.len);
     try std.testing.expectEqualStrings("PERL5LIB", with.unset[0]);
 }

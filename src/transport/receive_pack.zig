@@ -808,7 +808,7 @@ pub const Server = struct {
             .reverse_index = try rev_index.wanted(config),
             .links = &received.links,
             .threads = index_pack.configuredThreads(config),
-            .diagnostic = diagnostic,
+            .diagnostics = diagnostic,
             .progress = progress,
         });
         errdefer received.result.deinit(s.io);

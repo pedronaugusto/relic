@@ -84,7 +84,7 @@ pub const Options = struct {
     /// The `pre-auto-gc` hook's runner; `null` runs none.
     hooks: ?*hooks_mod.Runner = null,
     /// What runs `gc.recentObjectsHook`.
-    programs: ?program.Programs = null,
+    programs: ?program.Programs,
     /// How each pack is built.
     /// `null` takes the repository's settings, `Odb.packOptions`.
     pack: ?odb_mod.PackOptions = null,
@@ -260,7 +260,7 @@ pub fn autoNeeded(gpa: Allocator, io: Io, repo: *Repository, options: Options) S
     var s = try Settings.read(repo, options.clock);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
-    var plan: repack_mod.Options = .{};
+    var plan: repack_mod.Options = .{ .programs = null };
     if (!try needToGc(arena_instance.allocator(), io, repo, &s, &plan)) return false;
     if (options.hooks) |runner| return (try runner.run(io, "pre-auto-gc", .{})).succeeded();
     return true;

@@ -57,7 +57,7 @@ test "a clean merge that cannot be committed is left to be concluded or aborted,
     const io = std.testing.io;
     const Stopped = enum { signing, pre_merge_commit, commit_msg, empty_message };
     const cases = [_]struct { by: Stopped, args: []const []const u8, options: merging.Options, err: anyerror }{
-        .{ .by = .signing, .args = &.{ "--no-ff", "--signoff", "-S" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .signing = .{ .sign = .always }, .filters = null, .programs = null }, .err = error.SigningRequiresPrograms },
+        .{ .by = .signing, .args = &.{ "--no-ff", "--signoff", "-S" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .signing = .{ .sign = .always, .programs = null }, .filters = null, .programs = null }, .err = error.SigningRequiresPrograms },
         .{ .by = .pre_merge_commit, .args = &.{ "--no-ff", "--signoff" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .filters = null, .programs = null }, .err = error.HookRejected },
         .{ .by = .commit_msg, .args = &.{"--signoff"}, .options = .{ .who = who, .signoff = true, .filters = null, .programs = null }, .err = error.HookRejected },
         .{ .by = .empty_message, .args = &.{ "-m", "" }, .options = .{ .who = who, .message = "", .filters = null, .programs = null }, .err = error.EmptyMessage },

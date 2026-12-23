@@ -239,10 +239,10 @@ test "what git runs with replace refs off reads the stored objects: the commit-g
         try std.testing.expect(try db.commitGraph(io) == null);
         // A prune while the first commit's objects are loose, then a repack
         // that takes away the pack holding them.
-        _ = try prune.prune(gpa, io, &repo, .{ .expire = date.expire_all });
+        _ = try prune.prune(gpa, io, &repo, .{ .expire = date.expire_all, .programs = null });
         try git.exec(io, &.{ "repack", "-a", "-d", "-q" });
         try repo.objectDatabase().refresh(io);
-        _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true });
+        _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .programs = null });
     }
     {
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .replace_objects = false });

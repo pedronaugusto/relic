@@ -84,7 +84,7 @@ pub const Options = struct {
     /// have is not read, as git's `gitdiff_index` reads none.
     object_format: hash.Kind = .sha1,
     /// Where the line a refusal was found at is written.
-    diagnostic: ?*Diagnostic = null,
+    diagnostics: ?*Diagnostic = null,
 };
 
 /// Where a patch was refused.
@@ -234,7 +234,7 @@ const Parser = struct {
     linenr: usize = 1,
 
     fn fail(p: *Parser, err: Error, line: usize) Error {
-        if (p.options.diagnostic) |d| d.line = line;
+        if (p.options.diagnostics) |d| d.line = line;
         return err;
     }
 };
@@ -1092,7 +1092,7 @@ test "a hunk whose counts do not add up is a corrupt patch, at its line" {
     const gpa = std.testing.allocator;
     var diag: Diagnostic = .{};
     const text = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n";
-    try expect.failure(error.CorruptPatch, parse(gpa, text, .{ .diagnostic = &diag }));
+    try expect.failure(error.CorruptPatch, parse(gpa, text, .{ .diagnostics = &diag }));
     try std.testing.expect(diag.line != 0);
     try expect.failure(error.FragmentWithoutHeader, parse(gpa, "@@ -1 +1 @@\n-a\n+b\n", .{}));
 }
