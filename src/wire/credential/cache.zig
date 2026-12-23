@@ -234,7 +234,7 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
 
 const shakedown = @import("shakedown");
 const testing_io = @import("../../testing/io.zig");
-const expect = @import("../../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 test "a daemon gone before it answered is no answer, whether the read is reset or finds the socket unconnected" {
     const gpa = std.testing.allocator;

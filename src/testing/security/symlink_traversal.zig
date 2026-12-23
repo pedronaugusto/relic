@@ -11,7 +11,7 @@
 
 const local = @import("../../transport/local.zig");
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const path_mod = @import("../../names.zig").path;
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");

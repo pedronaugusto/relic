@@ -5,7 +5,7 @@
 //! are.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 
 /// How much of a file a read takes: each read names the kind of file it is.

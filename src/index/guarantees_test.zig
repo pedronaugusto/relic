@@ -7,7 +7,7 @@
 //! package too").
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const index_mod = @import("index.zig");
 const hash = @import("../hash/hash.zig");

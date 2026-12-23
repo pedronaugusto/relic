@@ -2,7 +2,7 @@
 //! checkout, and pointers left by GIT_LFS_SKIP_SMUDGE.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const transfer_test_mod = @import("transfer_test.zig");
 const lfs_mod = @import("../testing/lfs.zig");
 const lfs = @import("lfs.zig");

@@ -5,7 +5,7 @@
 //! position a corrupt file gives past the end is refused, not read past.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 
 pub const Rows = struct {

@@ -1,6 +1,6 @@
 //! Negotiation and received-pack integration against Git upload-pack.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

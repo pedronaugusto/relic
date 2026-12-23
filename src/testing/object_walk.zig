@@ -1,6 +1,6 @@
 //! Object-walk integration against repositories produced by Git.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const testing = std.testing;
 const shakedown = @import("shakedown");
 const Oid = @import("../hash/hash.zig").Oid;

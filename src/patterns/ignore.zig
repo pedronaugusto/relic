@@ -9,7 +9,7 @@
 //! `command_line`). Within a level the last matching line wins.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const sweep = @import("sweep");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

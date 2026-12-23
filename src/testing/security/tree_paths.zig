@@ -9,7 +9,7 @@
 //! name that climbs out of it reaches a victim the test owns.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

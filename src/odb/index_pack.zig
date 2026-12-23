@@ -28,7 +28,7 @@ const Self = @This();
 const retention = @import("keep.zig");
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Bytes = aegis.units.Bytes(u64);
 const shakedown = @import("shakedown");

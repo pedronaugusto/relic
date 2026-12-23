@@ -5,7 +5,7 @@
 //! `gc.log` and the `pre-auto-gc` hook decided as git's.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const shared = @import("repack_test.zig");

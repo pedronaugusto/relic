@@ -855,7 +855,7 @@ pub fn GitMapIterator(comptime Map: type) type {
 // Tests
 //=========================================================================
 
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 /// Pair `n` files moved from one directory to another, each with contents
 /// of its own or all with the `same`, and return how many sources that took

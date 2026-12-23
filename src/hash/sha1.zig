@@ -23,7 +23,7 @@
 //! on every length from zero to a little over four kilobytes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const ladar = @import("ladar");

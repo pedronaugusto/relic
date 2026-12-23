@@ -3,7 +3,7 @@
 //! `git ls-tree` for tree entries, `git cat-file -p` for a tag, and `git
 //! fsck` for whether each is refused.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const testing = std.testing;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

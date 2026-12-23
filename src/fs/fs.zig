@@ -16,7 +16,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const decimal = @import("../text.zig").decimal;
 const encoding = @import("../text.zig").encoding;
 const airlock_mod = @import("airlock.testing");

@@ -10,7 +10,7 @@ const suite = @import("../helpers.zig");
 const object = @import("../../object/object.zig");
 const testgit = @import("../git.zig");
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 const clone_mod = @import("../../transport/clone.zig");

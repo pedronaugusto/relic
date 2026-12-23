@@ -2,7 +2,7 @@
 //! what the filters write goes to the snapshot's private store.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testing = std.testing;
 const core = @import("relic_core");
 const snapshot = core.worktree.snapshot;

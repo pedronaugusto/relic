@@ -2,7 +2,7 @@
 //! same bytes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const repeat = @import("shakedown").corpus.repeat;
 const warp = @import("warp");
 const builtin = @import("builtin");

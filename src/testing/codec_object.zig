@@ -1,5 +1,5 @@
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const relic = @import("../relic.zig");
 
 test "a loose object's Adler checksum is verified before returning content" {

@@ -12,7 +12,7 @@
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const text_quote = @import("../text.zig").quote;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;

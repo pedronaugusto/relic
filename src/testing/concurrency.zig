@@ -4,7 +4,7 @@
 //! processes and a single-process test of one proves nothing.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("helpers.zig");
 const Io = std.Io;
 const testgit = @import("git.zig");

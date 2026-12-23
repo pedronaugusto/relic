@@ -10,7 +10,7 @@ const sha1 = @import("sha1.zig");
 const sha1dc = @import("sha1dc.zig");
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 
 /// A repository's hash function.

@@ -23,7 +23,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const gitdate = @import("../text.zig").date;
 const httpsettings_mod = @import("../wire.zig").http_settings;
 const io_mod = @import("../testing/io.zig");

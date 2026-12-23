@@ -1,6 +1,6 @@
 //! Accelerator files are held to git's writer and git's verifier.
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const testgit = @import("../testing/git.zig");
 const repack_mod = @import("repack.zig");

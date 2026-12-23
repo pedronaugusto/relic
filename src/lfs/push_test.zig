@@ -8,7 +8,7 @@
 //! own home directory. Nothing of the person running the suite is reached.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown");

@@ -6,7 +6,7 @@
 //! edits the lines it parsed rather than reading them again.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 
 const gitmodules = @import("../../config/gitmodules.zig");
 const submodule = @import("../../submodule/submodule.zig");

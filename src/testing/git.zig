@@ -23,7 +23,7 @@
 //! test, is one forgotten line from doing all of it.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("helpers.zig");
 const git_release = @import("git_release.zig");
 const builtin = @import("builtin");

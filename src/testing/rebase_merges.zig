@@ -8,7 +8,7 @@
 //! octopus, and a commit upstream already has by patch id.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const testgit = @import("git.zig");

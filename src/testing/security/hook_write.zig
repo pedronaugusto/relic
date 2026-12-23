@@ -7,7 +7,7 @@
 //! none, and takes the person's `core.hooksPath` as git does.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 const clone_mod = @import("../../transport/clone.zig");

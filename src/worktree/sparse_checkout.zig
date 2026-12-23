@@ -20,7 +20,7 @@ const index_mod = @import("../index/index.zig");
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const assert = aegis.assert;
 const Allocator = std.mem.Allocator;

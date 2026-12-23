@@ -2,7 +2,7 @@
 //! configuration and kept by every writer they name: what a received pack,
 //! its index, a repack and a ref update sync, counted where airlock syncs.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const seam = @import("airlock.testing");
 const testing = std.testing;
 const Io = std.Io;

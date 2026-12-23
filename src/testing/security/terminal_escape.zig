@@ -7,7 +7,7 @@
 
 const pkt_line = @import("../../codec.zig").pkt_line;
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const credential = @import("../../wire.zig").credential;

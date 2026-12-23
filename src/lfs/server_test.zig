@@ -10,7 +10,7 @@
 //! suite is reached.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;

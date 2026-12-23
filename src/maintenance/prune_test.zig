@@ -2,7 +2,7 @@
 //! object directory and `.git/shallow` compared.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const date = @import("../text.zig").date;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");

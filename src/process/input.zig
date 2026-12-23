@@ -3,7 +3,7 @@
 //! here and nowhere else in the layer; what reads the bytes these hand back
 //! parses them as the file they are.
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 /// How much of a program's file a read takes: each read names why it reads.

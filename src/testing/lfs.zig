@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const testing_io = @import("io.zig");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const warp = @import("warp");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");

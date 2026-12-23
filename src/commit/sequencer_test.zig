@@ -1,7 +1,7 @@
 //! What a sequence of picks costs, and that it is git's all the same.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");

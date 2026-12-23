@@ -9,7 +9,7 @@ const core = @import("relic_core");
 const repo_mod = core.repo;
 const worktree = core.checkout.engine;
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const filter_mod = @import("filter.zig");
 const Io = std.Io;
 

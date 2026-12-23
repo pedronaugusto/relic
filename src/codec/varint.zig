@@ -7,7 +7,7 @@
 //! other is the classic way to read a pack slightly wrong.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 /// Errors from reading a varint.
 pub const Error = error{

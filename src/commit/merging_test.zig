@@ -3,7 +3,7 @@
 //! way in both, and what each leaves for whoever finishes it.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");

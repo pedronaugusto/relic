@@ -5,7 +5,7 @@
 //! nothing more; what git makes of it is `fs.zig`'s.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Io = std.Io;
 const aegis = @import("aegis");

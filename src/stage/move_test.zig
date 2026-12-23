@@ -5,7 +5,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const fs = @import("../fs/fs.zig");

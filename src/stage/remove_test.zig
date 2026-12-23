@@ -3,7 +3,7 @@
 //! whether it refused.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
 const repo_mod = @import("../repo/repo.zig");

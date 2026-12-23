@@ -6,7 +6,7 @@
 //! checked-out branch, in protocol v0, v1 and v2.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

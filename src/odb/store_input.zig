@@ -6,7 +6,7 @@
 //! named here: a whole file to `Limit`'s bytes, and a reader over an object
 //! file to the length the object's own header states (`objectFile`).
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

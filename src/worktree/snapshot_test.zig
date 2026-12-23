@@ -1,5 +1,5 @@
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
 const testing = std.testing;

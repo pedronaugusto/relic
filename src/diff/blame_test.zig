@@ -3,7 +3,7 @@
 //! `git blame --line-porcelain` says.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const shakedown = @import("shakedown");

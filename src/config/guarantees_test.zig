@@ -7,7 +7,7 @@
 //! is `parse_value`'s quotes and escapes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const config = @import("config.zig");
 const testing = std.testing;

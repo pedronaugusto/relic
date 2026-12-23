@@ -23,7 +23,7 @@ const testgit = @import("../testing/git.zig");
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const percent = @import("../text.zig").percent;
 const urlmatch = @import("../text.zig").urlmatch;

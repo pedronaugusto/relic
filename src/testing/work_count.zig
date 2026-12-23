@@ -1,7 +1,7 @@
 //! Work and result checks, independent of the machine's clock.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const builtin = @import("builtin");
 

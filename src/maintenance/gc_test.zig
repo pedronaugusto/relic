@@ -2,7 +2,7 @@
 //! twice, git's command run in one and relic's in the other, and what each
 //! left compared.
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const date = @import("../text.zig").date;
 const testgit = @import("../testing/git.zig");
 const gc = @import("gc.zig");

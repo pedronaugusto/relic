@@ -33,7 +33,7 @@
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const xenoglyph = @import("xenoglyph");

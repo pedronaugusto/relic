@@ -10,7 +10,7 @@
 //! value holds a line break, a name given twice its last value.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const lfs = @import("lfs.zig");
 const transfer = @import("transfer.zig");

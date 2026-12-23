@@ -13,7 +13,7 @@
 //! `std.sort.insertion`, itself stable and a few hundred instructions.
 
 const std = @import("std");
-const expect = @import("testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 
 /// Sorts `items` by `lessThan` as `std.mem.sort` does: rising, and equal items in the

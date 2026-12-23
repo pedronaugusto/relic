@@ -6,7 +6,7 @@
 //! tests' compile wait on every one of them.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testgit = @import("git.zig");

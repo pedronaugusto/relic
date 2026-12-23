@@ -47,7 +47,7 @@ comptime {
     for (@typeInfo(@This()).@"struct".decl_names) |name| if (!@hasDecl(core, name)) @compileError("src/tests.zig's `" ++ name ++ "` is not core's");
 }
 const std = @import("std");
-const expect = @import("testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("testing/git.zig");
 const builtin = @import("builtin");
 const relic = @import("relic.zig");
@@ -226,7 +226,6 @@ test {
         _ = @import("text/ctype.zig");
         _ = @import("text/order.zig");
         _ = @import("sorting.zig");
-        _ = @import("testing/expect.zig");
         _ = @import("testing/lfs/answer.zig");
         _ = @import("text/quote.zig");
         _ = @import("fs/stat.zig");

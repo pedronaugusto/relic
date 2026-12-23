@@ -3,7 +3,7 @@
 //! what each of its operations then leaves for whoever reads them next.
 const std = @import("std");
 const builtin = @import("builtin");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");

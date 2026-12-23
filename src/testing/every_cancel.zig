@@ -5,7 +5,7 @@
 //! it, and the operation runs on to its end as if never canceled.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown");

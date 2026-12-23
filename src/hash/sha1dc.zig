@@ -36,7 +36,7 @@
 //! detected, and no object any of the fixture repositories holds is.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 
 /// SHA-1, with the collision check run on every block.

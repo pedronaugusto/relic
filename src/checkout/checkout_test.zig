@@ -2,7 +2,7 @@
 //! out, and a working tree git calls clean.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const repo_mod = @import("../repo/repo.zig");
 const path_mod = @import("../names.zig").path;
 const shakedown = @import("shakedown");

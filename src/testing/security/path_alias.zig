@@ -5,7 +5,7 @@
 //! the index and fsck all ask it.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 const hostile = @import("hostile.zig");

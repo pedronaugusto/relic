@@ -20,7 +20,7 @@ const builtin = @import("builtin");
 const stack_engine = @import("reftable/stack/transaction.zig");
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const glob = @import("../text.zig").glob;

@@ -10,7 +10,7 @@
 //! program in `PREFLIGHT_GIT`.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 

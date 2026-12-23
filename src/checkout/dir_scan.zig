@@ -17,7 +17,7 @@
 const ErrorNamespace = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const airlock = @import("airlock");

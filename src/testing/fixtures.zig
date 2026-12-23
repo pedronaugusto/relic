@@ -3,7 +3,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const testgit = @import("git.zig");
 const hash = @import("../hash/hash.zig");

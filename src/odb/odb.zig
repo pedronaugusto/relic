@@ -18,7 +18,7 @@ const pack = @import("pack.zig");
 const delta = @import("../codec.zig").delta;
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const ctype = @import("../text.zig").ctype;
 const policy_mod = @import("policy.zig");
 const database = @import("database.zig");

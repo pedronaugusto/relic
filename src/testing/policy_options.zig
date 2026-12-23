@@ -1,5 +1,5 @@
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const relic = @import("../relic.zig");
 /// relic_lfs's root.
 const relic_lfs = @import("../lfs.zig");

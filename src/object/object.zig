@@ -10,7 +10,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.object.<name>`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const decimal = @import("../text.zig").decimal;
 const ctype = @import("../text.zig").ctype;
 const crud = @import("crud.zig");

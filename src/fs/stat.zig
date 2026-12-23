@@ -25,7 +25,7 @@
 //! is git's here is how its fields are taken.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Io = std.Io;
 const airlock = @import("airlock");

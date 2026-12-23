@@ -4,7 +4,7 @@
 //! --check` read lines through it.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const ctype = @import("ctype.zig");
 const decimal = @import("decimal.zig");
 const Allocator = std.mem.Allocator;

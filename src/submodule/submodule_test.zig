@@ -9,7 +9,7 @@
 
 const suite = @import("../testing/helpers.zig");
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const fs_mod = @import("../fs/fs.zig");
 const builtin = @import("builtin");
 const Io = std.Io;

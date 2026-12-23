@@ -2,7 +2,7 @@
 //! repository, the same colour settings, the same bytes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const pretty = @import("pretty.zig");

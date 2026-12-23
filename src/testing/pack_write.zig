@@ -2,7 +2,7 @@
 //! of `std.Io` writes the bytes the serial writer writes.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const warp_mod = @import("warp");
 const Io = std.Io;
 const hash = @import("../hash/hash.zig");

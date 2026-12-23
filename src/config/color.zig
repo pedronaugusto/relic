@@ -5,7 +5,7 @@
 //! here; what it paints with them is the writer's.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const config_mod = @import("config.zig");
 const decimal = @import("../text.zig").decimal;

@@ -102,7 +102,6 @@ test {
         _ = @import("text/ctype.zig");
         _ = @import("text/order.zig");
         _ = @import("sorting.zig");
-        _ = @import("testing/expect.zig");
         _ = @import("testing/lfs/answer.zig");
         _ = @import("text/quote.zig");
         _ = @import("fs/stat.zig");

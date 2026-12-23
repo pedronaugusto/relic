@@ -5,7 +5,7 @@
 //! the branches, what their logs say, and their tracking settings.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const move_test = @import("move_test.zig");
 const repo_mod = @import("../repo/repo.zig");

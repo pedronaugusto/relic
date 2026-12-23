@@ -10,7 +10,7 @@
 //!   `strtoul_ui`).
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 
 /// All errors reported by this namespace: none, a text that is no number

@@ -9,7 +9,7 @@
 //! a built tree holds its entries once each, sorted by git's key.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const object = @import("object.zig");
 const hash = @import("../hash/hash.zig");

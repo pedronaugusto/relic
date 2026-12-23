@@ -5,7 +5,7 @@
 //! it, every other file going loose.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 

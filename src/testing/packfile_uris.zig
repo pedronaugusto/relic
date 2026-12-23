@@ -7,7 +7,7 @@
 //! `fsck_finish` checks it; a pack that is not the one named is refused.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

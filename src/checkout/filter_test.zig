@@ -7,7 +7,7 @@
 //! compiles and hands the tests when they run (`testing/helpers.zig`).
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;

@@ -251,7 +251,7 @@ fn moveFile(io: Io, from: Io.Dir, from_name: []const u8, to: Io.Dir, to_name: []
 
 const shakedown = @import("shakedown");
 const testing_io = @import("../testing/io.zig");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const airlock_testing = @import("airlock.testing");
 
 test "what a quarantine held is durable under the repository's own names once it is moved" {

@@ -7,7 +7,7 @@
 //! the parser above it, which holds each read to its own bound (a pkt-line's
 //! length, a request's most, a credential's).
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Io = std.Io;
 

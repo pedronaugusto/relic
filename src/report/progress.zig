@@ -6,7 +6,7 @@
 //! passes no `Progress` hears nothing and loses nothing.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 /// Something worth telling the caller.
 pub const Event = union(enum) {

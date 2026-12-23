@@ -6,7 +6,7 @@
 //! what is written reads back as itself.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 const config_mod = @import("../../config/config.zig");

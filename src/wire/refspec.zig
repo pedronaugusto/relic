@@ -15,7 +15,7 @@
 //! would refuse is `error.InvalidRefspec` here too.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 

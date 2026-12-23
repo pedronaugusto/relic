@@ -2,7 +2,7 @@
 //! git runs the command in one repository and relic in its twin, and the
 //! files and the index each leaves are compared.
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
 const ft = @import("../testing/filters.zig");

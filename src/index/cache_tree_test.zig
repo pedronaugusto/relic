@@ -2,7 +2,7 @@
 //! `TREE` extension it leaves, node for node.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const hash = @import("../hash/hash.zig");
 const index_mod = @import("index.zig");
 const odb_mod = @import("../odb/odb.zig");

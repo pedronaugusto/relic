@@ -5,7 +5,7 @@
 //! helper's private refs and its marks agree.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const suite = @import("../testing/helpers.zig");
 const builtin = @import("builtin");

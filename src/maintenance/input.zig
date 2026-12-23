@@ -3,7 +3,7 @@
 //! lines and the server info files are read here and nowhere else in the layer; what takes
 //! the bytes these hand back parses them as the input they are.
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const fs = @import("../fs/fs.zig");
 

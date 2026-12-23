@@ -8,7 +8,7 @@
 //! no bytes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const side_band = @import("side_band.zig");
 const pkt_line = @import("../codec.zig").pkt_line;

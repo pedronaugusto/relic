@@ -2,7 +2,7 @@
 //! executor runs them: a layer whose state is the counts, so each test
 //! holds its own. Await every submitted task before reading them.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Io = std.Io;
 const shakedown = @import("shakedown");

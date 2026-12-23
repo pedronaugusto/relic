@@ -21,7 +21,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.rev_walk.<name>`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 

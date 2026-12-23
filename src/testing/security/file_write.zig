@@ -6,7 +6,7 @@
 //! the remote helper's own import does as git's transport helper does.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const fast_import = @import("../../fast/importer.zig");

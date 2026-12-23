@@ -12,7 +12,7 @@
 //! `d/f` alone -- unless a cone takes in `z` and not `d`.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;

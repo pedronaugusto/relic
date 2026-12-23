@@ -12,7 +12,7 @@
 //! git asks the C library's local time for.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const ctype = @import("ctype.zig");
 const shakedown = @import("shakedown");

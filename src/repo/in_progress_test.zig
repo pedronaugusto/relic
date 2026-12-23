@@ -1,5 +1,5 @@
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const in_progress = @import("in_progress.zig");
 const Repository = @import("repo.zig").Repository;

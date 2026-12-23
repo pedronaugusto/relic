@@ -6,7 +6,7 @@
 //! data so it reads back, refusing data past `max_data` before a byte.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const pkt_line = @import("pkt_line.zig");
 const testing = std.testing;

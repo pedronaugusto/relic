@@ -21,7 +21,7 @@
 //! characters encoded, as git encodes them.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const percent = @import("../text.zig").percent;
 const Allocator = std.mem.Allocator;
 

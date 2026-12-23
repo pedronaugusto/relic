@@ -34,7 +34,7 @@ const filter = @import("../checkout/filter.zig");
 const program = @import("../process.zig").program;
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const seam = @import("input.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

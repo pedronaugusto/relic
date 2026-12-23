@@ -2,7 +2,7 @@
 //! output: the LFS transfer helper's scripted `list-lock` pages read the
 //! server's answer back, then write it again with the script's cursor.
 //! The helper's program compiles this file, so its test asserts with
-//! std's: relic's src/testing/expect.zig is in relic's own module.
+//! std's: this program is built without shakedown.
 
 const std = @import("std");
 const Io = std.Io;

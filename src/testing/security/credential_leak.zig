@@ -5,7 +5,7 @@
 //! fetch, clone and push opens its remote through.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 
 const transport = @import("../../transport/transport.zig");
 const config_mod = @import("../../config/config.zig");

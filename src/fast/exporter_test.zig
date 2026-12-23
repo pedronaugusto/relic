@@ -3,7 +3,7 @@
 //! back by `fast_import` makes the objects git's fast-import makes of it.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

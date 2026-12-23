@@ -1210,7 +1210,7 @@ fn clearMidxBitmaps(gpa: Allocator, io: Io, dir: Io.Dir, keep: ?[]const u8) Midx
     }
 }
 
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 /// A multi-pack index of 64 objects dealt out among its packs, which counts
 /// how often it is asked where one is.

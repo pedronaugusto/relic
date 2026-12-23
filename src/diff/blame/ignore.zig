@@ -15,7 +15,7 @@
 //! for in the whole parent file, where it must share ten pairs or more.
 
 const std = @import("std");
-const expect = @import("../../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const ctype = @import("../../text.zig").ctype;
 

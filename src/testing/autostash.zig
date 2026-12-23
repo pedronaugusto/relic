@@ -8,7 +8,7 @@
 //! list among it. Where an operation stops, each side finishes the other's.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 

@@ -15,7 +15,7 @@
 //! sparse checkout a path left out of the working tree stays out of it.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const git_mod = @import("../testing/git.zig");
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");

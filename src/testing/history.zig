@@ -9,7 +9,7 @@
 //! the other started.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("helpers.zig");
 const Counting = @import("shakedown").alloc.Counting;
 const builtin = @import("builtin");

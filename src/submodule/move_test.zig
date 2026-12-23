@@ -7,7 +7,7 @@
 //! `HEAD`, index and files.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const suite = @import("../testing/helpers.zig");
 const remove_test = @import("../stage/remove_test.zig");

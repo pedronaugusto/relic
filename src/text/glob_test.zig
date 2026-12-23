@@ -1,7 +1,7 @@
 //! git's wildmatch through sweep, at every length git takes a pattern.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const glob = @import("glob.zig");
 const repeat = @import("shakedown").corpus.repeat;
 

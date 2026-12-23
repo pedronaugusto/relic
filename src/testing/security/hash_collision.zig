@@ -5,7 +5,7 @@
 //! a received object with the one of its name already in the database.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const hash = @import("../../hash/hash.zig");

@@ -5,7 +5,7 @@
 //! and compares what each made.
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;

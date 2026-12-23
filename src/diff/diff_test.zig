@@ -2,7 +2,7 @@
 //! same counts, and the same patch text byte for byte.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const testgit = @import("../testing/git.zig");

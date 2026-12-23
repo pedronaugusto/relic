@@ -8,7 +8,7 @@
 //! architecture's `checkout/`), `object.zig` and `index.zig`.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const object = @import("../../object/object.zig");

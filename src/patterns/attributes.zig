@@ -17,7 +17,7 @@ const c_quote = @import("../text.zig").c_quote;
 const Self = @This();
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const shakedown_mod = @import("shakedown");
 const builtin = @import("builtin");

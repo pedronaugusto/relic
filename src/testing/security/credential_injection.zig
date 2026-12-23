@@ -6,7 +6,7 @@
 //! into a request in one place.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const suite = @import("../helpers.zig");
 const builtin = @import("builtin");
 

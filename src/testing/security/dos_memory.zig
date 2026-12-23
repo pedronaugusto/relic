@@ -4,7 +4,7 @@
 //! each object a client has is kept once, whatever its type.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const local = @import("../../transport/local.zig");

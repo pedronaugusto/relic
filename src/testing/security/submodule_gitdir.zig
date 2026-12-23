@@ -7,7 +7,7 @@
 //! one another.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 const submodule = @import("../../submodule/submodule.zig");

@@ -7,7 +7,7 @@ const Io = std.Io;
 const testing = std.testing;
 
 const config_mod = @import("../config/config.zig");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testing_io = @import("../testing/io.zig");
 const auth = @import("auth.zig");
 const connection = @import("connection.zig");

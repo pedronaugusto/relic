@@ -5,7 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const testgit = @import("../testing/git.zig");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const describe = @import("describe.zig");
 const submodule = @import("../submodule/submodule.zig");
 const Repository = @import("../repo/repo.zig").Repository;

@@ -6,7 +6,7 @@
 //! `*Moved*` slots, as git's `diff_flush_patch_all_file_pairs` does.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const parallax = @import("parallax");
 const config_mod = @import("../config/config.zig");

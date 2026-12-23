@@ -1,6 +1,6 @@
 //! Received-pack retention through reference publication, against Git collection.
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const seam = @import("airlock.testing");
 

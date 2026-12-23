@@ -10,7 +10,7 @@
 //! (`legacy_disputes.zig`, designs/relic.md §14).
 
 const std = @import("std");
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const testgit = @import("git.zig");

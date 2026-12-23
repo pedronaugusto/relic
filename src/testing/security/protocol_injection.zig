@@ -6,7 +6,7 @@
 //! (the architecture's `config/`) as git's fsck checks it.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 
 const transport = @import("../../transport/transport.zig");
 const gitmodules = @import("../../config/gitmodules.zig");

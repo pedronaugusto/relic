@@ -3,7 +3,7 @@
 //! closes, over an engine that answers as a test says, in the order it says.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;

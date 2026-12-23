@@ -9,7 +9,7 @@
 //! is `quote_c_style` in git's `quote.c`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 

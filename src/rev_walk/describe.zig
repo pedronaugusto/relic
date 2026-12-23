@@ -26,7 +26,7 @@ const Self = @This();
 
 const std = @import("std");
 const aegis = @import("aegis");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const index_mod = @import("../index/index.zig");

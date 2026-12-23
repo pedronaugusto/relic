@@ -3,7 +3,7 @@
 //! client takes from git's server what git's client takes.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const testing_io = @import("../testing/io.zig");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;

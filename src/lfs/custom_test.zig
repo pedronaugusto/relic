@@ -4,7 +4,7 @@
 //! and an agent that refuses to start.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const custom_mod = @import("custom.zig");
 const shakedown_mod = @import("shakedown");
 const suite = @import("../testing/helpers.zig");

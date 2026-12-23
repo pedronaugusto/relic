@@ -12,7 +12,7 @@
 //! path, then the one naming the user: git's `cmp_matches`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const percent = @import("percent.zig");
 

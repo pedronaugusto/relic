@@ -11,7 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const expect = @import("expect.zig");
+const expect = @import("shakedown").expect;
 const testgit = @import("git.zig");
 const repo_mod = @import("../repo/repo.zig");
 const diff = @import("../diff/diff.zig");

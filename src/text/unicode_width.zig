@@ -3,7 +3,7 @@
 //! diffstat, a wrapped line and a padded name are measured with these.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 
 /// A closed range of code points.
 const Interval = struct { first: u21, last: u21 };

@@ -17,7 +17,7 @@
 //! kernel's tree holds `aux.c`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const builtin = @import("builtin");

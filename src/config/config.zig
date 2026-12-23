@@ -14,7 +14,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.config.<name>`.
 
 const std = @import("std");
-const expect = @import("../testing/expect.zig");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const ctype = @import("../text.zig").ctype;
 const shakedown = @import("shakedown");

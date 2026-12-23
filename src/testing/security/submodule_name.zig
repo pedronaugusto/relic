@@ -7,7 +7,7 @@
 //! `.gitmodules` that is a symbolic link.
 
 const std = @import("std");
-const expect = @import("../expect.zig");
+const expect = @import("shakedown").expect;
 const path_mod = @import("../../names.zig").path;
 
 const gitmodules = @import("../../config/gitmodules.zig");
