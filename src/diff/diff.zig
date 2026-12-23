@@ -90,7 +90,7 @@ pub const TextError = Allocator.Error || Io.Cancelable || error{
 pub const Error = error{
     /// A tree entry pointed at something that is not a tree.
     NotATree,
-    /// The trees nest deeper than the walk will go.
+    /// The trees nest deeper than `Odb.maxTreeDepth`.
     TreeTooDeep,
 } || rename.Error || Allocator.Error || odb_mod.Error || object.TreeParseError;
 
@@ -519,7 +519,7 @@ const Walk = struct {
     list_trees: bool = false,
 
     fn trees(w: *Walk, old: ?Oid, new: ?Oid, base: []const u8, depth: u32) Error!void {
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > w.db.maxTreeDepth()) return error.TreeTooDeep;
         if (old != null and new != null and old.?.eql(new.?)) return;
         const old_bytes = if (old) |oid| try w.readTree(oid) else null;
         defer if (old_bytes) |b| w.db.allocator().free(b);
@@ -676,7 +676,7 @@ const TreeFiles = struct {
     /// Add the files of `tree_oid`, which stands at `base` and which `node`
     /// of the cache tree stands for.
     fn add(t: *TreeFiles, tree_oid: Oid, base: []const u8, node: ?*const index_mod.CacheTreeNode, depth: u32) Error!void {
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > t.db.maxTreeDepth()) return error.TreeTooDeep;
         const found = try t.db.read(t.io, tree_oid);
         defer t.db.allocator().free(found.bytes);
         if (found.type != .tree) return error.NotATree;

@@ -63,7 +63,7 @@ pub const Error = error{
     NotABlob,
     /// A commit named something that is not a commit.
     NotACommit,
-    /// The trees nest deeper than `max_tree_depth`, where git's walk stops.
+    /// The trees nest deeper than `Odb.maxTreeDepth`, where git's walk stops.
     TreeTooDeep,
     /// A path's `merge` attribute names a driver `merge.<name>.driver`
     /// configures, which is a program this merge does not run.
@@ -470,9 +470,6 @@ const CommitRef = union(enum) {
     virtual: usize,
 };
 
-/// How deep trees nest before a walk of them stops: `object.max_tree_depth`.
-pub const max_tree_depth = object.max_tree_depth;
-
 const Outcome = struct {
     tree: Oid,
     /// What rename processing returned on the pass that counted.
@@ -632,7 +629,7 @@ const Merge = struct {
     /// `traverse_trees` over three trees: every name any of them holds,
     /// in `meetingOrder`, a file and a directory of one name met together.
     fn traverse(m: *Merge, tree_ids: [3]?Oid, dir: []const u8, depth: u32) Error!void {
-        if (depth > max_tree_depth) return error.TreeTooDeep;
+        if (depth > m.db.maxTreeDepth()) return error.TreeTooDeep;
         var lists: [3][]TreeItem = undefined;
         for (0..3) |i| lists[i] = try m.readTree(tree_ids[i]);
         var names: std.array_hash_map.String(Names) = .empty;

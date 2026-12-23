@@ -35,7 +35,7 @@ const Oid = hash.Oid;
 pub const Error = error{
     /// A tree entry pointed at something that is not a tree.
     NotATree,
-    /// The trees nest deeper than the walk will go.
+    /// The trees nest deeper than `Odb.maxTreeDepth`.
     TreeTooDeep,
 } || ort.Error || attributes.Error || Allocator.Error || odb_mod.Error || object.TreeParseError || index_mod.Index.AddError ||
     object.Tree.Builder.AddError || index_mod.ReadError;
@@ -436,7 +436,7 @@ fn flatten(
     out: *Entries,
     depth: u32,
 ) Error!void {
-    if (depth > ort.max_tree_depth) return error.TreeTooDeep;
+    if (depth > db.maxTreeDepth()) return error.TreeTooDeep;
     const found = try db.read(io, tree_oid);
     defer db.allocator().free(found.bytes);
     if (found.type != .tree) return error.NotATree;

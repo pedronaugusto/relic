@@ -317,6 +317,7 @@ test {
         _ = @import("testing/diff_prefixes.zig");
         _ = @import("testing/diff_cached.zig");
         _ = @import("testing/replace_refs.zig");
+        _ = @import("testing/tree_depth.zig");
         _ = @import("testing/packfile_uris.zig");
         _ = @import("testing/dumb_http.zig");
         _ = @import("testing/git_daemon.zig");

@@ -22,7 +22,6 @@ const Self = @This();
 
 const std = @import("std");
 const expect = @import("../testing/expect.zig");
-const object_depth = @import("../object/object.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -44,7 +43,7 @@ pub const Error = error{
     /// bound a history it does not trust.
     WalkTooLong,
     /// A tree a path limit is checked in nests deeper than
-    /// `object.max_tree_depth`.
+    /// `core.maxTreeDepth`.
     TreeTooDeep,
 } || Allocator.Error || odb_mod.Error || commit_graph.Graph.Error || object.ParseError || object.TreeParseError;
 
@@ -143,9 +142,6 @@ pub const Walk = struct {
     /// `--since-as-filter`: a commit whose committer date is before this
     /// is not shown; the walk goes on through it.
     max_age_as_filter: ?i64 = null,
-    /// `core.maxTreeDepth`, how deep `paths` may look into a tree: a caller
-    /// with a repository gives `Repository.settings().max_tree_depth`.
-    max_tree_depth: u32 = object_depth.max_tree_depth,
 
     /// The commits given, in the order given: git's pending list.
     pending: std.ArrayList(Pending) = .empty,
@@ -301,7 +297,7 @@ pub const Walk = struct {
     fn simplifyCommit(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         const paths = walk.paths orelse return;
         if (n.parents.len == 0) {
-            n.treesame = try simplify.sameWithin(walk.gpa, io, walk.db, null, n.tree, .{ .paths = paths, .max_depth = walk.max_tree_depth });
+            n.treesame = try simplify.sameWithin(walk.gpa, io, walk.db, null, n.tree, .{ .paths = paths, .max_depth = walk.db.maxTreeDepth() });
             return;
         }
         var relevant_parents: usize = 0;
@@ -317,7 +313,7 @@ pub const Walk = struct {
             // parent alone.
             if (i == 1 and walk.first_parent) break;
             try walk.parse(io, p);
-            if (try simplify.sameWithin(walk.gpa, io, walk.db, p.tree, n.tree, .{ .paths = paths, .max_depth = walk.max_tree_depth })) {
+            if (try simplify.sameWithin(walk.gpa, io, walk.db, p.tree, n.tree, .{ .paths = paths, .max_depth = walk.db.maxTreeDepth() })) {
                 if (!relevant) continue;
                 const only = try walk.gpa.alloc(Oid, 1);
                 only[0] = parent_oid;

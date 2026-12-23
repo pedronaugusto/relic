@@ -355,7 +355,7 @@ test "trees nested to git's depth limit merge, and deeper ones are refused by na
         defer db.deinit(io);
         const tips = try revParsePair(gpa, io, &repo, "main", "topic");
         const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, .{});
-        if (depth > ort.max_tree_depth) {
+        if (depth > db.maxTreeDepth()) {
             try expect.failure(error.TreeTooDeep, merged);
         } else {
             var result = try merged;

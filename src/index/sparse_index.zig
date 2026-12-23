@@ -40,13 +40,10 @@ const Odb = odb_mod.Odb;
 pub const Error = error{
     /// A sparse directory names something that is not a tree.
     NotATree,
-    /// Trees nested deeper than a walk will follow.
+    /// Trees nested deeper than `Odb.maxTreeDepth`.
     TreeTooDeep,
 } || Allocator.Error || odb_mod.Error || index_mod.ReadError || index_mod.Index.AddError ||
     object.TreeParseError || object.Tree.Builder.AddError;
-
-/// How deep an expansion follows trees.
-const max_depth: u32 = object.max_tree_depth;
 
 /// Whether the index holds any sparse directory entry.
 pub fn hasSparseDirectories(index: *const Index) bool {
@@ -233,7 +230,7 @@ fn expandTree(
     out: *std.ArrayList(Entry),
     depth: u32,
 ) Error!void {
-    if (depth > max_depth) return error.TreeTooDeep;
+    if (depth > db.maxTreeDepth()) return error.TreeTooDeep;
     const found = try db.read(io, oid);
     defer db.allocator().free(found.bytes);
     if (found.type != .tree) return error.NotATree;

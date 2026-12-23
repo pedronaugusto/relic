@@ -104,6 +104,8 @@ pub const Error = error{
     /// `core.sharedRepository` is a mode that leaves the owner unable to
     /// read or write.
     InvalidSharedMode,
+    /// The tree `attr.tree` names nests deeper than `core.maxTreeDepth`.
+    TreeTooDeep,
 } || object.ParseError || discover_directory.Error || Allocator.Error || Io.Dir.OpenError || aegis.own.ReadFileError ||
     Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || Io.Dir.WriteFileError ||
     Io.File.OpenError || Io.Writer.Error || Io.File.SyncError ||
@@ -2136,8 +2138,8 @@ pub const Repository = struct {
     /// was when this returns; `attrs` keeps the paths of what it takes.
     fn addAttrsOfTree(repo: *Repository, io: Io, attrs: *attributes.Attrs, tree: Oid, path: *std.ArrayList(u8), depth: u32, only: ?*const Directories) Self.Error!void {
         const file_name = ".gitattributes";
-        if (depth > repo.settings().max_tree_depth) return;
         const db = repo.objectDatabase();
+        if (depth > db.maxTreeDepth()) return error.TreeTooDeep;
         const found = try db.read(io, tree);
         defer db.allocator().free(found.bytes);
         if (found.type != .tree) return;

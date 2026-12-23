@@ -929,8 +929,8 @@ const Walk = struct {
 
     fn walk(wk: *Walk, tree_oid: Oid, base: []const u8) Error!void {
         // The directories queued are the ones this walk is inside.
-        if (wk.queued.items.len > wk.repo.settings().max_tree_depth) return error.TreeTooDeep;
         const db = wk.repo.objectDatabase();
+        if (wk.queued.items.len > db.maxTreeDepth()) return error.TreeTooDeep;
         const found = try db.read(wk.io, tree_oid);
         defer db.allocator().free(found.bytes);
         if (found.type != .tree) return error.NotATree;
@@ -1124,7 +1124,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         if (p.len == 0) continue;
         var one = try pathspec_mod.parse(gpa, &.{p});
         defer one.deinit();
-        if (!try anyMatch(a, io, db, tree, "", &one, 0, inputs.repo.settings().max_tree_depth)) return error.PathspecNoMatch;
+        if (!try anyMatch(a, io, db, tree, "", &one, 0, db.maxTreeDepth())) return error.PathspecNoMatch;
     }
     var spec = try pathspec_mod.parse(gpa, options.pathspecs);
     defer spec.deinit();

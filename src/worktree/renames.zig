@@ -175,7 +175,7 @@ const HeadEntries = struct {
     /// below it.
     fn read(h: *HeadEntries, oid: hash.Oid, prefix: []const u8, depth: u32) Error!void {
         if (h.wanted.count() == 0) return;
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > h.db.maxTreeDepth()) return error.TreeTooDeep;
         const tree = try h.db.read(h.io, oid);
         defer h.db.allocator().free(tree.bytes);
         if (tree.type != .tree) return error.UnsupportedEntry;

@@ -2652,3 +2652,26 @@ test "a recent fetch reads the recent commits, not the history before them, and 
     }
     try testing.expect(seen[1] < seen[0] + 20);
 }
+
+test "an LFS fetch goes through a tree within core.maxTreeDepth, and one past it is TreeTooDeep" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a/a/a/a/a/f", "no pointer\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "deep" });
+    for ([_][]const u8{ "64", "3" }, [_]bool{ true, false }) |depth, goes_through| {
+        try git.exec(io, &.{ "config", "core.maxTreeDepth", depth });
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{ .means = .none });
+        defer server.deinit(io);
+        const fetched = lfstransfer.fetch(io, server, &repo, .{});
+        if (goes_through) {
+            var outcome = try fetched;
+            defer outcome.deinit();
+            try expect.equal(@as(usize, 0), outcome.results.len);
+        } else try expect.failure(error.TreeTooDeep, fetched);
+    }
+}

@@ -2348,7 +2348,7 @@ pub const FetchError = Error || object_walk.Error || repo_mod.Error || error{
     /// A recent fetch counts `lfs.fetchrecentrefsdays` back from now, and
     /// `FetchOptions.now` was not given.
     LfsRecentNeedsTime,
-    /// A tree nests deeper than `object.max_tree_depth`.
+    /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
 } || rev_walk.Error || diff_mod.Error || index_mod.ReadError || index_mod.WriteError || fs.AtomicWriteError || fs.StatError || Io.Dir.SetFilePermissionsError;
 
@@ -2418,7 +2418,7 @@ const Pointers = struct {
     /// The objects under `tree`, which is at `path`; with `only`, those of
     /// its blobs alone.
     fn addTree(p: *Pointers, tree: Oid, only: ?*const Oid.Set, depth: u32) FetchError!void {
-        if (depth > object_mod.max_tree_depth) return error.TreeTooDeep;
+        if (depth > p.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
         p.key.clearRetainingCapacity();
         try p.key.appendSlice(p.arena, tree.raw());
         if (p.paths != null) try p.key.appendSlice(p.arena, p.path.items);

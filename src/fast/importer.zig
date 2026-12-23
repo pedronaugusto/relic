@@ -122,7 +122,7 @@ pub const Error = error{
     /// A marks file line that is not `:<mark> <name>`.
     CorruptMarks,
     /// A path, or a tree a copy or rename builds, nesting deeper than
-    /// `object.max_tree_depth`. git's fast-import writes such a tree, which
+    /// `core.maxTreeDepth`. git's fast-import writes such a tree, which
     /// git's own walks then refuse; relic stops at the stream.
     TreeTooDeep,
 } || Allocator.Error || config_mod.ValueError || odb_mod.Error || refs_mod.ReadError || refs_mod.TransactionError || rev_walk.Error ||
@@ -1526,7 +1526,7 @@ const Importer = struct {
 
     /// git's `tree_content_set`: whether anything changed.
     fn setPath(imp: *Importer, node: *Node, path: []const u8, oid: Oid, mode: u32, subtree: ?*Node) Error!bool {
-        try checkDepth(path);
+        try checkDepth(path, imp.repo.objectDatabase().maxTreeDepth());
         return imp.setPathIn(node, path, oid, mode, subtree);
     }
 
@@ -1583,7 +1583,7 @@ const Importer = struct {
             } else imp.release(node);
             return true;
         }
-        try checkDepth(path);
+        try checkDepth(path, imp.repo.objectDatabase().maxTreeDepth());
         return imp.removeIn(node, path, backup);
     }
 
@@ -1620,7 +1620,7 @@ const Importer = struct {
     /// git's `tree_content_get`: the entry at `path`, a held tree copied so
     /// changes to one do not reach the other.
     fn getPath(imp: *Importer, node: *Node, path: []const u8, leaf: *Entry, allow_root: bool) Error!bool {
-        try checkDepth(path);
+        try checkDepth(path, imp.repo.objectDatabase().maxTreeDepth());
         return imp.getPathIn(node, path, leaf, allow_root);
     }
 
@@ -1652,7 +1652,7 @@ const Importer = struct {
 
     fn copyNodeAt(imp: *Importer, node: *Node, depth: u32) Error!*Node {
         if (node.oid) |oid| return imp.newNode(oid);
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > imp.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
         const copy = try imp.newNode(null);
         for (node.entries.?.items) |e| {
             var c = e;
@@ -1673,7 +1673,7 @@ const Importer = struct {
     /// counted here too.
     fn storeTreeAt(imp: *Importer, node: *Node, depth: u32) Error!Oid {
         if (node.oid) |oid| return oid;
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > imp.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
         try imp.load(node);
         const entries = &node.entries.?;
         var kept: usize = 0;
@@ -1966,10 +1966,10 @@ fn validRawDate(text: []const u8, strict: bool) bool {
     return !(strict and value > 1400);
 }
 
-/// A path deeper than `object.max_tree_depth` is refused before a walk
-/// along it recurses once per component.
-fn checkDepth(path: []const u8) Error!void {
-    if (std.mem.countScalar(u8, path, '/') >= object.max_tree_depth) return error.TreeTooDeep;
+/// A path deeper than `limit` is refused before a walk along it recurses
+/// once per component.
+fn checkDepth(path: []const u8, limit: u32) Error!void {
+    if (std.mem.countScalar(u8, path, '/') >= limit) return error.TreeTooDeep;
 }
 
 /// git's `verify_path`, as the repository's `core.protectNTFS` and

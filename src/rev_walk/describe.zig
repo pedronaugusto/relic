@@ -109,7 +109,7 @@ pub const Options = struct {
 pub const Error = error{
     /// No ref the options allow: `No names found, cannot describe anything.`
     NoNames,
-    /// A tree nests deeper than `object.max_tree_depth`.
+    /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
     /// `--exact-match` and no name is on the commit.
     NoExactMatch,
@@ -795,7 +795,7 @@ fn finishDepth(w: *Walk, io: Io, depth: *u32, within: u32) Error!void {
 /// `traverse_commit_list`'s tree walk for one commit: entries in tree
 /// order, a subtree as it is met, nothing seen in an earlier commit again.
 fn findInTree(d: *Describer, io: Io, tree: Oid, blob: Oid, seen: *Oid.Set, path: *std.ArrayList(u8), depth: u32) Error!bool {
-    if (depth > object.max_tree_depth) return error.TreeTooDeep;
+    if (depth > d.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
     if ((try seen.getOrPut(d.gpa, tree)).found_existing) return false;
     const found = try d.repo.objectDatabase().read(io, tree);
     defer d.repo.objectDatabase().allocator().free(found.bytes);

@@ -30,7 +30,7 @@ const fs = @import("../fs/fs.zig");
 const opening = @import("../odb/open.zig");
 
 pub const Error = worktree.Error || repo.Error || repo.Repository.LoadFiltersError ||
-    diff_mod.Error || error{ BareRepository, ObjectFormatMismatch, TreeDepthExceeded };
+    diff_mod.Error || error{ BareRepository, ObjectFormatMismatch, TreeTooDeep };
 
 /// A retained tree ID is all that is needed to reopen a snapshot. The
 /// caller keeps its IDs and decides their order and when to prune objects.
@@ -286,7 +286,8 @@ const Adoption = struct {
     fn takeTree(a: *Adoption, oid: hash.Oid, depth: u32) Error!void {
         const store = a.store;
         if (store.complete.contains(oid)) return;
-        if (depth > object.max_tree_depth) return error.TreeDepthExceeded;
+        // The source's setting rules what is taken from it.
+        if (depth > (a.source orelse &store.db).maxTreeDepth()) return error.TreeTooDeep;
         // One in the pack was walked when it was put there.
         if (try a.holds(oid, .tree)) return;
         const present = try store.db.existsOwn(a.io, oid);

@@ -198,7 +198,7 @@ const Traversal = struct {
 
     fn tree(t: *Traversal, oid: Oid, user_given: bool, depth: u32) object_walk.Error!void {
         try t.io.checkCancel();
-        if (depth > object.max_tree_depth) return error.TreeTooDeep;
+        if (depth > t.db.maxTreeDepth()) return error.TreeTooDeep;
         if (t.had.contains(oid) or t.seen.contains(oid)) return;
         if (try t.absent(oid)) return;
         const begin = if (user_given) Verdict.shown else try t.verdict(&t.state, .begin_tree, oid, t.path.items);

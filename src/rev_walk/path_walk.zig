@@ -180,7 +180,7 @@ pub const PathWalk = struct {
             const spec = try filter_spec.parse(pw.arena.allocator(), text);
             try pw.applyFilter(io, repo, spec);
         }
-        try pw.walkCommits(io, repo, inputs, options);
+        try pw.walkCommits(io, inputs, options);
         return pw;
     }
 
@@ -246,7 +246,7 @@ pub const PathWalk = struct {
     }
 
     /// The commit walk, the root trees from it, and the commits' batch.
-    fn walkCommits(pw: *PathWalk, io: Io, repo: *Repository, inputs: Inputs, options: Options) Self.Error!void {
+    fn walkCommits(pw: *PathWalk, io: Io, inputs: Inputs, options: Options) Self.Error!void {
         const gpa = pw.gpa;
         var w = walk_mod.Walk.init(gpa, pw.db);
         defer w.deinit();
@@ -256,7 +256,6 @@ pub const PathWalk = struct {
         w.max_age = options.max_age;
         w.min_age = options.min_age;
         w.max_age_as_filter = options.max_age_as_filter;
-        w.max_tree_depth = repo.settings().max_tree_depth;
         for (inputs.include) |oid| try w.push(oid);
         for (inputs.exclude) |oid| try w.hide(oid);
         try w.prepare(io);

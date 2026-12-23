@@ -12,6 +12,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
 - `rev_walk.Walk.graph` and `rev_walk.BaseOptions.graph` are a `rev_walk.GraphUse` and default to the database's commit-graph. Migration: delete the field and the graph opened for it; `.none` reads every commit from its object.
 - `rev_walk.Error`, and the error sets that hold it, have the errors of reading a commit-graph; `transport.bundle.CreateError` and `transport.receive_pack.Error` hold `rev_walk.Error`. Migration: add an `else` or the new names to a switch over them.
+- `rev_walk.Walk.max_tree_depth` is gone; the walk asks its database. Migration: delete the line; without a repository, set `odb.Options.max_tree_depth` or call `odb.Odb.configureReads`.
+- `merge.ort.max_tree_depth` is gone. Migration: call `odb.Odb.maxTreeDepth`; `object.max_tree_depth` is git's default.
+- `worktree.snapshot.Error` has `TreeTooDeep` where it had `TreeDepthExceeded`. Migration: rename it.
+- `repo.Error` has `TreeTooDeep`: `repo.Repository.loadAttrs` returns it for an `attr.tree` that nests past `core.maxTreeDepth`. Migration: add it to a switch over the errors.
 
 ### Added
 
@@ -29,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `stage.move.move` takes a name too long for the disk for one that is not there, as `git mv` does. On Linux a safe build panicked.
 - A submodule's path under a file where a directory was counts as empty on Linux too.
 - `core.commitGraph=false` leaves the commit-graph unread, as git does, and a value that is no boolean refuses the repository.
+- Checkout, status, diff, merge, `describe`, filtered object walks, sparse index expansion, snapshots, LFS fetch and fast-import stop at `core.maxTreeDepth`, as grep and archive do, instead of always at 2048.
 
 ## [0.31.1] - 2026-12-23
 

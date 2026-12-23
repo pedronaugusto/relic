@@ -1142,8 +1142,8 @@ const Collector = struct {
 
     fn tree(c: *const Collector, at: At, t: TreeAt) Error!void {
         const r = c.repo(at);
-        if (t.depth > r.settings().max_tree_depth) return error.TreeTooDeep;
         const db = r.objectDatabase();
+        if (t.depth > db.maxTreeDepth()) return error.TreeTooDeep;
         const found = try db.read(c.io, t.oid);
         defer db.allocator().free(found.bytes);
         if (found.type != .tree) return error.NotATree;
