@@ -289,6 +289,7 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     const before = counting.live_bytes;
     var report = try repo.objectDatabase().verify(one);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try std.testing.expect(counting.peak_bytes - before < verified_len);
     try expect.equal(@as(u32, 1), report.loose);
 
@@ -300,7 +301,11 @@ test "verify checks each object past the threshold as it reads it, loose and pac
     defer std.testing.allocator.free(whole);
     try git.dir.deleteFile(one, path);
     try git.dir.writeFile(one, .{ .sub_path = path, .data = whole[0 .. whole.len / 2] });
-    try expect.failure(error.CorruptLooseObject, repo.objectDatabase().verify(one));
+    var cut = try repo.objectDatabase().verify(one);
+    defer cut.deinit();
+    try std.testing.expect(cut.damaged);
+    try expect.equal(@as(usize, 1), cut.findings.len);
+    try expect.equal(@as(anyerror, error.CorruptLooseObject), @as(anyerror, cut.findings[0].err));
 }
 
 test "git pushes objects past the threshold to relic's receive-pack and clones them from its upload-pack, each held by neither" {
@@ -539,6 +544,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try std.testing.expectEqualStrings(blob, stored);
     var verified = try repo.objectDatabase().verify(io);
     defer verified.deinit();
+    try expect.equal(@as(usize, 0), verified.findings.len);
 
     // git adds and commits the same file: the same commit. Each working
     // tree's copy goes once it is stored, so the disk holds one at a time.
@@ -593,6 +599,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
     var clone_verified = try cloned.objectDatabase().verify(io);
     defer clone_verified.deinit();
+    try expect.equal(@as(usize, 0), clone_verified.findings.len);
     try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // Through all of it this process held a small part of the blob.

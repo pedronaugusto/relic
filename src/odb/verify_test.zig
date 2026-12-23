@@ -1,5 +1,5 @@
-//! `Odb.verify` over the files that only make reads faster, each held to
-//! what `git fsck` says of the same repository.
+//! `Odb.verify` over damaged objects and packs and the files that only make
+//! reads faster, each held to what `git fsck` says of the same repository.
 const std = @import("std");
 const builtin = @import("builtin");
 const shakedown = @import("shakedown");
@@ -8,6 +8,7 @@ const testgit = @import("../testing/git.zig");
 const hash = @import("../hash/hash.zig");
 const odb_mod = @import("odb.zig");
 const commit_graph = @import("commit_graph.zig");
+const pack = @import("pack.zig");
 const testing = std.testing;
 const Io = std.Io;
 const Oid = hash.Oid;
@@ -138,6 +139,7 @@ const Wanted = struct {
     file: Odb.Finding.File,
     path: []const u8,
     err: anyerror,
+    object: ?Oid = null,
     layer: ?Oid = null,
 };
 
@@ -147,10 +149,12 @@ fn expectFindings(db: *Odb, wanted: []const Wanted) !void {
     defer report.deinit();
     errdefer for (report.findings) |found| std.debug.print("{s}: {t}\n", .{ found.path, found.err });
     try expect.equal(wanted.len, report.findings.len);
+    var damaged = false;
     for (wanted) |want| {
         const found = for (report.findings) |found| {
-            if (std.mem.endsWith(u8, found.path, want.path[objects.len..])) break found;
+            if (std.mem.endsWith(u8, found.path, want.path[objects.len..]) and std.meta.eql(want.object, found.object)) break found;
         } else return error.TestUnexpectedResult;
+        damaged = damaged or want.file.holdsObjects();
         try expect.equal(want.file, found.file);
         try expect.equal(want.err, @as(anyerror, found.err));
         try expect.equal(want.layer == null, found.layer == null);
@@ -158,6 +162,23 @@ fn expectFindings(db: *Odb, wanted: []const Wanted) !void {
         // The whole path, the objects directory's with it.
         if (builtin.target.os.tag != .windows) try testing.expect(std.mem.endsWith(u8, found.path, want.path));
     }
+    try expect.equal(damaged, report.damaged);
+}
+
+/// The object `revision` names, and the path of its loose file, the
+/// caller's.
+fn looseObject(repo: *testgit.Repo, revision: []const u8) !struct { oid: Oid, path: []u8 } {
+    const hex = try repo.line(io, &.{ "rev-parse", revision });
+    defer gpa.free(hex);
+    return .{ .oid = try .parse(.sha1, hex), .path = try gpa.print("{s}{s}/{s}", .{ objects, hex[0..2], hex[2..] }) };
+}
+
+/// Put `other`'s loose file in place of `path`: bytes that inflate and have
+/// another name.
+fn swapLoose(repo: *testgit.Repo, path: []const u8, other: []const u8) !void {
+    const bytes = try repo.readFile(io, other);
+    defer gpa.free(bytes);
+    try replaceFile(repo, path, bytes);
 }
 
 test "a sound repository with every file that only makes reads faster is verified without a finding, as git's fsck finds none" {
@@ -443,28 +464,99 @@ test "a commit-graph and a multi-pack index that are turned off are not checked,
     try expectFsck(&repo, false, &.{});
 }
 
-test "a damaged object is the error it is without a file at fault beside it" {
+test "a damaged object, a damaged pack and a damaged commit-graph are each named, as git's fsck names all three" {
+    var repo = try accelerated(&.{});
+    defer repo.deinit();
+    // A commit past the packs: its objects are loose.
+    try commitFile(&repo, 6);
+    const blob = try looseObject(&repo, "HEAD:file6");
+    defer gpa.free(blob.path);
+    const tree = try looseObject(&repo, "HEAD^{tree}");
+    defer gpa.free(tree.path);
+    try swapLoose(&repo, blob.path, tree.path);
+    try damageFile(&repo, graph_path, .changed);
+
+    // One byte of one object in the pack that has a bitmap, the first three
+    // commits'.
+    const packed_hex = try repo.line(io, &.{ "rev-parse", "HEAD:file0" });
+    defer gpa.free(packed_hex);
+    const packed_oid = try Oid.parse(.sha1, packed_hex);
+    const bitmap_path = try packFile(&repo, "pack-", ".bitmap");
+    defer gpa.free(bitmap_path);
+    const base = bitmap_path[0 .. bitmap_path.len - ".bitmap".len];
+    const pack_path = try gpa.print("{s}.pack", .{base});
+    defer gpa.free(pack_path);
+    {
+        const pack_dir = try repo.dir.openDir(io, objects ++ "pack", .{});
+        defer pack_dir.close(io);
+        const index_name = try gpa.print("{s}.idx", .{std.Io.Dir.path.basename(base)});
+        defer gpa.free(index_name);
+        var index = try pack.Index.open(gpa, io, pack_dir, index_name, .{ .kind = .sha1, .max_bytes = 1 << 20 });
+        defer index.deinit();
+        const bytes = try repo.readFile(io, pack_path);
+        defer gpa.free(bytes);
+        bytes[@intCast((try index.find(packed_oid)).?.offset + 4)] ^= 1;
+        try replaceFile(&repo, pack_path, bytes);
+    }
+
+    var db = try openDatabase(&repo, .{});
+    defer db.deinit(io);
+    try expectFindings(&db, &.{
+        .{ .file = .loose_object, .path = blob.path, .object = blob.oid, .err = error.ObjectNameMismatch },
+        // The pack by its own checksum, and the object in it by its name.
+        .{ .file = .pack, .path = pack_path, .err = error.ChecksumMismatch },
+        .{ .file = .pack, .path = pack_path, .object = packed_oid, .err = error.ChecksumMismatch },
+        .{ .file = .commit_graph, .path = graph_path, .err = error.CorruptCommitGraph },
+    });
+    try expectFsck(&repo, true, &.{ "hash-path mismatch", packed_hex, "commit-graph" });
+}
+
+test "a damaged commit is a finding of its own and none of the commit-graph's, and the objects after it are checked" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     for (0..2) |n| try commitFile(&repo, n);
     try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    var damaged: [2]Oid = undefined;
     var paths: [2][]u8 = undefined;
-    for (&paths, [_][]const u8{ "HEAD:file0", "HEAD:file1" }, 0..) |*path, name, i| {
+    for (&damaged, &paths, [_][]const u8{ "HEAD~1", "HEAD:file1" }, 0..) |*oid, *path, name, i| {
         errdefer for (paths[0..i]) |made| gpa.free(made);
-        const hex = try repo.line(io, &.{ "rev-parse", name });
-        defer gpa.free(hex);
-        path.* = try gpa.print("{s}{s}/{s}", .{ objects, hex[0..2], hex[2..] });
+        const object = try looseObject(&repo, name);
+        oid.* = object.oid;
+        path.* = object.path;
     }
     defer for (paths) |path| gpa.free(path);
-    const other = try repo.readFile(io, paths[1]);
-    defer gpa.free(other);
-    try replaceFile(&repo, paths[0], other);
+    const other = try looseObject(&repo, "HEAD:file0");
+    defer gpa.free(other.path);
+    for (paths) |path| try swapLoose(&repo, path, other.path);
     var db = try openDatabase(&repo, .{});
     defer db.deinit(io);
-    try expect.failure(error.ObjectNameMismatch, db.verify(io));
-    try damageFile(&repo, graph_path, .changed);
-    try expect.failure(error.ObjectNameMismatch, db.verify(io));
-    try expectFsck(&repo, true, &.{ "hash-path mismatch", "commit-graph" });
+    try expectFindings(&db, &.{
+        .{ .file = .loose_object, .path = paths[0], .object = damaged[0], .err = error.ObjectNameMismatch },
+        .{ .file = .loose_object, .path = paths[1], .object = damaged[1], .err = error.ObjectNameMismatch },
+    });
+}
+
+test "each copy of a loose object is checked, an alternate's too" {
+    var lender = try testgit.Repo.init(gpa, io, &.{});
+    defer lender.deinit();
+    try commitFile(&lender, 0);
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try commitFile(&repo, 0);
+    const lent = try lender.dir.realPathFileAlloc(io, ".git/objects", gpa);
+    defer gpa.free(lent);
+    const blob = try looseObject(&lender, "HEAD:file0");
+    defer gpa.free(blob.path);
+    const tree = try looseObject(&lender, "HEAD^{tree}");
+    defer gpa.free(tree.path);
+    try swapLoose(&lender, blob.path, tree.path);
+    var db = try openDatabase(&repo, .{});
+    defer db.deinit(io);
+    try db.addAlternate(io, lent);
+    try expectFindings(&db, &.{.{ .file = .loose_object, .path = blob.path, .object = blob.oid, .err = error.ObjectNameMismatch }});
+    var report = try db.verify(io);
+    defer report.deinit();
+    try testing.expect(std.mem.startsWith(u8, report.findings[0].path, lent));
 }
 
 test "a cancel ends a verify at each file that only makes reads faster, and a refusal does not" {

@@ -888,6 +888,7 @@ test "verifying a database checks its packs' entries on several tasks" {
         var tasks: Tasks = .init(each_io, .{});
         var report = try db.verify(tasks.io());
         defer report.deinit();
+        try expect.equal(@as(usize, 0), report.findings.len);
         try std.testing.expect(report.packed_objects > 100);
         try expect.equal(@as(u32, 1), report.packs);
         try expect.equal(@as(u32, 0), report.loose);

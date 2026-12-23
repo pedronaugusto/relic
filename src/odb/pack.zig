@@ -1157,6 +1157,31 @@ pub const Pack = struct {
         /// `core.bigFileThreshold`: a whole object past it is checked as it
         /// is read, never held, as git's fsck checks a large blob.
         stream_past: u64 = std.math.maxInt(u64),
+        /// Where each failure is kept, allocated with the pack's own
+        /// allocator, and the check goes on to the next entry. Only a
+        /// cancel and memory running out end it then. With `null` the first
+        /// failure is the error.
+        failures: ?*std.ArrayList(Failure) = null,
+
+        /// Keep `err`, of the entry at `position` in the index or of the
+        /// pack itself, or return it.
+        fn fail(options: VerifyOptions, p: *Pack, position: ?u32, err: NamingError) NamingError!void {
+            const list = options.failures orelse return err;
+            switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => try list.append(p.gpa, .{ .position = position, .err = err }),
+            }
+        }
+    };
+
+    /// One thing `verify` found wrong.
+    pub const Failure = struct {
+        pub const Error = NamingError;
+
+        /// The object's position in the index; `null` where the pack itself
+        /// is at fault.
+        position: ?u32,
+        err: NamingError,
     };
 
     /// Rehash every object in the pack against the name the index gives it,
@@ -1164,8 +1189,8 @@ pub const Pack = struct {
     /// version 1 index has none, and the inflate and the name check the
     /// entry there, as git's verify does.
     ///
-    /// The pack's own trailing checksum is checked first, so a truncated file
-    /// is one error and not thousands.
+    /// The pack's own trailing checksum is checked first, so that without
+    /// `VerifyOptions.failures` a truncated file is that one error.
     pub fn verify(p: *Pack, io: Io, options: VerifyOptions) Self.Error!Report {
         return p.verifyNaming(io, options, .{}) catch |err| switch (err) {
             error.CollisionAttack => aegis.assert.never("the names are taken with no check for a collision"),
@@ -1182,7 +1207,7 @@ pub const Pack = struct {
 
     /// `verify`, each object's name taken as `naming` says.
     pub fn verifyNaming(p: *Pack, io: Io, options: VerifyOptions, naming: hash.Hasher.Options) NamingError!Report {
-        try p.verifyChecksum(io);
+        p.verifyChecksum(io) catch |err| try options.fail(p, null, err);
 
         // The compressed span of an entry runs to the next entry's offset, so
         // a CRC needs the offsets in file order rather than in name order.
@@ -1202,35 +1227,40 @@ pub const Pack = struct {
 
         var report: Report = .{};
         for (order, 0..) |position, rank| {
-            const offset = try p.index.offsetAt(position);
-            const end = if (rank + 1 < order.len)
-                try p.index.offsetAt(order[rank + 1])
-            else
-                p.bodyEnd();
-            if (end < offset or end > p.bodyEnd()) return error.TruncatedPack;
-
-            const entry = try p.entryHeaderAt(io, offset);
-            if (entry.kind == .object and entry.size > options.stream_past) {
-                var crc: warp.Crc32 = .init;
-                try p.sumStored(io, offset, end, .{ .crc = &crc });
-                if (try p.index.crcAt(position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
-                try p.checkName(position, try p.nameStreamedAs(io, offset, naming));
-                report.objects += 1;
-                report.bytes +|= entry.size;
+            // An offset past the pack is that entry's fault, not the one's
+            // before it, which then runs to the trailer.
+            const next = if (rank + 1 < order.len) p.index.offsetAt(order[rank + 1]) catch p.bodyEnd() else p.bodyEnd();
+            const bytes = p.verifyEntry(io, .{ .position = position, .end = @min(next, p.bodyEnd()) }, options, naming) catch |err| {
+                try options.fail(p, position, err);
                 continue;
-            }
-
-            var crc: warp.Crc32 = .init;
-            try p.sumStored(io, offset, end, .{ .crc = &crc });
-            if (try p.index.crcAt(position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
-
-            const obj = try p.readAt(io, offset, .{ .cache = options.cache, .pack_id = options.pack_id });
-            defer p.gpa.free(obj.bytes);
-            try p.checkName(position, hash.Hasher.nameObject(p.kind, naming, obj.type.name(), obj.bytes));
+            };
             report.objects += 1;
-            report.bytes +|= obj.bytes.len;
+            report.bytes +|= bytes;
         }
         return report;
+    }
+
+    /// An entry `verifyNaming` checks: its position in the index, and where
+    /// the next one begins.
+    const Checked = struct { position: u32, end: u64 };
+
+    /// Check one entry; how many bytes its object has.
+    fn verifyEntry(p: *Pack, io: Io, checked: Checked, options: VerifyOptions, naming: hash.Hasher.Options) NamingError!u64 {
+        const position = checked.position;
+        const offset = try p.index.offsetAt(position);
+        if (checked.end < offset) return error.TruncatedPack;
+        const entry = try p.entryHeaderAt(io, offset);
+        var crc: warp.Crc32 = .init;
+        try p.sumStored(io, offset, checked.end, .{ .crc = &crc });
+        if (try p.index.crcAt(position)) |want| if (crc.final() != want) return error.ChecksumMismatch;
+        if (entry.kind == .object and entry.size > options.stream_past) {
+            try p.checkName(position, try p.nameStreamedAs(io, offset, naming));
+            return entry.size;
+        }
+        const obj = try p.readAt(io, offset, .{ .cache = options.cache, .pack_id = options.pack_id });
+        defer p.gpa.free(obj.bytes);
+        try p.checkName(position, hash.Hasher.nameObject(p.kind, naming, obj.type.name(), obj.bytes));
+        return obj.bytes.len;
     }
 
     /// Hold the name taken of the object at `position` in the index to the

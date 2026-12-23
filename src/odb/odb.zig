@@ -944,7 +944,7 @@ pub const Odb = struct {
 
     /// Every pack `scanPacks` left out because it did not read as one,
     /// opened again for its error.
-    fn verifyUnopened(odb: *Odb, io: Io, source: *Source) ErrorNamespace.Error!void {
+    fn verifyUnopened(odb: *Odb, io: Io, source: *Source, found: *Findings) ErrorNamespace.Error!void {
         const pack_dir = source.packDirectory() orelse return;
         var it = pack_dir.iterate();
         while (try it.next(io)) |entry| {
@@ -954,7 +954,12 @@ pub const Odb = struct {
                 if (std.mem.eql(u8, named.name, base)) break true;
             } else false;
             if (listed) continue;
-            var opened = (try odb.openPack(io, pack_dir, base)) orelse continue;
+            var opened = (odb.openPack(io, pack_dir, base) catch |err| {
+                const path = try odb.backendData().gpa.print("pack/{s}.pack", .{base});
+                defer odb.backendData().gpa.free(path);
+                try found.take(source, .{ .file = .pack, .path = path }, err);
+                continue;
+            }) orelse continue;
             opened.deinit(io);
         }
     }
@@ -2484,9 +2489,12 @@ pub const Odb = struct {
         packed_objects: u32 = 0,
         packs: u32 = 0,
         bytes: u64 = 0,
-        /// The files at fault that only make reads faster, each once, in the
-        /// order they were checked. No object is lost by one.
+        /// What is at fault, in the order it was checked: each object and
+        /// pack, and each file that only makes reads faster.
         findings: []const Finding = &.{},
+        /// Whether an object or a pack is among `findings`. A file that only
+        /// makes reads faster loses no object.
+        damaged: bool = false,
         /// Private: what holds the findings.
         arena: std.heap.ArenaAllocator,
 
@@ -2496,20 +2504,40 @@ pub const Odb = struct {
         }
     };
 
-    /// A file that only makes reads faster and cannot be read, is damaged,
-    /// or says something other than the objects do. Reads that can tell pass
-    /// it over; it may be removed or written again.
+    /// An object or a pack that cannot be read or is damaged; or a file that
+    /// only makes reads faster and cannot be read, is damaged, or says
+    /// something other than the objects do. Reads that can tell pass over
+    /// one that only makes them faster; it may be removed or written again.
     pub const Finding = struct {
         pub const Error = commit_graph_mod.Error || midx.Error || reachability.Error || rev_index_mod.CheckError || ErrorNamespace.Error;
 
         /// What a file is for.
-        pub const File = enum { commit_graph, multi_pack_index, bitmap, reverse_index };
+        pub const File = enum {
+            loose_object,
+            /// A pack, or its index.
+            pack,
+            commit_graph,
+            multi_pack_index,
+            bitmap,
+            reverse_index,
+
+            /// Whether it holds objects; the others only make reads faster.
+            pub fn holdsObjects(file: File) bool {
+                return switch (file) {
+                    .loose_object, .pack => true,
+                    .commit_graph, .multi_pack_index, .bitmap, .reverse_index => false,
+                };
+            }
+        };
 
         file: File,
         /// Where the file is, its objects directory with every link
         /// resolved; from the objects directory on where the platform
         /// cannot say.
         path: []const u8,
+        /// The object at fault: a loose one, or one in the pack. `null`
+        /// where the pack itself is, and for a file that holds none.
+        object: ?Oid = null,
         /// The layer, where the file is one of a split commit-graph.
         layer: ?Oid = null,
         /// The first thing wrong with it.
@@ -2522,21 +2550,27 @@ pub const Odb = struct {
     /// its trailing checksum, every entry against the CRC a version 2 index
     /// carries, and every object against the name the index gives it. With
     /// `Options.detect_sha1_collisions` an object that carries the signature
-    /// of a collision is `error.CollisionAttack`, loose or packed.
+    /// of a collision is `error.CollisionAttack`, loose or packed. The check
+    /// goes on past each one at fault.
     ///
     /// Then the files that only make reads faster, of this database and of
     /// its alternates, as `git fsck` checks them: each pack's reverse index
     /// and bitmap, the multi-pack index against the packs it names, its
     /// bitmap, and the commit-graph, single and split, against the commits.
-    /// One at fault is in `Report.findings` and is no error; only an object
-    /// or a pack at fault is. The multi-pack index is left out where it is
+    /// The multi-pack index is left out where it is
     /// turned off (`Packing.multi_pack_index`), and so is the commit-graph
     /// (`Options.use_commit_graph`). Each file is read once, but a layer in
     /// an alternate once for each commit-graph that lists it, and one commit
     /// for each commit a commit-graph holds; no promisor is asked for any.
+    ///
+    /// What is at fault is in `Report.findings`, and `Report.damaged` says
+    /// whether objects are. An error is what ends the check itself: a
+    /// cancel, no memory or file handle left, or a directory of objects or
+    /// packs that cannot be listed.
     pub fn verify(odb: *Odb, io: Io) ErrorNamespace.Error!Report {
         var report: Report = .{ .arena = .init(odb.backendData().gpa) };
         errdefer report.deinit();
+        var found: Findings = .{ .arena = report.arena.allocator() };
         for (odb.backendData().sources.items) |source| {
             var top = source.directory().iterate();
             while (try top.next(io)) |entry| {
@@ -2549,53 +2583,25 @@ pub const Odb = struct {
                 while (try it.next(io)) |file_entry| {
                     if (file_entry.kind == .directory) continue;
                     const oid = looseFileOid(odb.backendData().kind, entry.name, file_entry.name) orelse continue;
-                    const header = ((try odb.readLooseFor(io, oid, .header)) orelse continue).header;
-                    if (header.size > odb.backendData().options.packing.big_file_bytes) {
-                        // Past the threshold: named as it is read.
-                        var location: Location = .{ .loose = (try odb.openLoose(io, oid)) orelse continue };
-                        const s = try odb.streamAt(io, &location);
-                        defer s.close(io);
-                        var hasher: hash.Hasher = .initOptions(odb.backendData().kind, odb.hashOptions());
-                        hasher.updateHeader(s.type.name(), s.size);
-                        var chunk: [16 * 1024]u8 = undefined;
-                        var left = s.size;
-                        while (left != 0) {
-                            try io.checkCancel();
-                            const n: usize = @intCast(@min(@as(u64, chunk.len), left));
-                            s.reader().readSliceAll(chunk[0..n]) catch |err| return switch (err) {
-                                error.ReadFailed => s.err() orelse error.ReadFailed,
-                                error.EndOfStream => error.CorruptLooseObject,
-                            };
-                            hasher.update(chunk[0..n]);
-                            left = std.math.sub(u64, left, n) catch return error.CorruptLooseObject;
-                        }
-                        const named = hasher.final();
-                        if (hasher.collisionAttack()) return error.CollisionAttack;
-                        if (!named.eql(oid)) return error.ObjectNameMismatch;
-                        report.loose += 1;
-                        report.bytes +|= s.size;
-                        continue;
+                    if (odb.verifyLoose(io, sub, file_entry.name, oid)) |size| {
+                        report.loose += @intFromBool(size != null);
+                        report.bytes +|= size orelse 0;
+                    } else |err| {
+                        var path: [hash.max_hex_len + 2]u8 = undefined;
+                        try found.take(source, .{ .file = .loose_object, .path = odb.loosePath(oid, &path), .object = oid }, err);
                     }
-                    const found = (try odb.readLoose(io, oid)) orelse continue;
-                    defer odb.backendData().gpa.free(found.bytes);
-                    const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), found.type.name(), found.bytes);
-                    if (named.collision_attack) return error.CollisionAttack;
-                    if (!named.oid.eql(oid)) return error.ObjectNameMismatch;
-                    report.loose += 1;
-                    report.bytes +|= found.bytes.len;
                 }
             }
         }
         for (odb.backendData().sources.items) |source| {
-            try odb.verifyUnopened(io, source);
+            try odb.verifyUnopened(io, source, &found);
             for (source.packs.items) |named| {
-                const pack_report = try odb.verifyPack(io, &named.pack, named.id);
+                const pack_report = try odb.verifyPack(io, source, named, &found);
                 report.packs += 1;
                 report.packed_objects +|= pack_report.objects;
                 report.bytes +|= pack_report.bytes;
             }
         }
-        var found: Findings = .{ .arena = report.arena.allocator() };
         for (odb.backendData().sources.items) |source| try odb.verifyPackCompanions(io, source, &found);
         if (odb.backendData().options.use_commit_graph) {
             // A graph holds the commits as stored, and what a row lacks its
@@ -2608,34 +2614,86 @@ pub const Odb = struct {
             for (odb.backendData().sources.items) |source| try odb.verifyCommitGraphs(io, source, &found);
         }
         report.findings = found.list.items;
+        report.damaged = found.damaged;
         return report;
+    }
+
+    /// Check the loose object `oid` in the file `name` of its directory
+    /// `sub`, this copy of it whatever another source holds; how many bytes
+    /// it has, or `null` where the file is gone.
+    fn verifyLoose(odb: *Odb, io: Io, sub: Io.Dir, name: []const u8, oid: Oid) ErrorNamespace.Error!?u64 {
+        var file: fs.OwnedFile = .init(sub.openFile(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => |e| return e,
+        });
+        defer file.deinit(io);
+        const header = (try odb.readLooseFrom(io, file.borrow().*, .header)).header;
+        if (header.size <= odb.backendData().options.packing.big_file_bytes and !odb.tooLarge(header.size)) {
+            const whole = try odb.readLooseFile(io, file.borrow().*);
+            defer odb.backendData().gpa.free(whole.bytes);
+            const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), whole.type.name(), whole.bytes);
+            if (named.collision_attack) return error.CollisionAttack;
+            if (!named.oid.eql(oid)) return error.ObjectNameMismatch;
+            return whole.bytes.len;
+        }
+        // Past the threshold: named as it is read.
+        var input: [loose_input_bytes]u8 = undefined;
+        var window: [inflate_window_bytes]u8 = undefined;
+        var inflating: LooseInflate = undefined;
+        try inflating.start(io, file.borrow().*, &input, &window);
+        var hasher: hash.Hasher = .initOptions(odb.backendData().kind, odb.hashOptions());
+        hasher.updateHeader(inflating.header.type.name(), inflating.header.size);
+        var chunk: [16 * 1024]u8 = undefined;
+        var left = inflating.header.size;
+        while (left != 0) {
+            try io.checkCancel();
+            const n: usize = @intCast(@min(@as(u64, chunk.len), left));
+            inflating.inflate.interface.readSliceAll(chunk[0..n]) catch |err| return switch (err) {
+                error.ReadFailed => looseInflateError(&inflating.file_reader),
+                error.EndOfStream => error.CorruptLooseObject,
+            };
+            hasher.update(chunk[0..n]);
+            left = std.math.sub(u64, left, n) catch return error.CorruptLooseObject;
+        }
+        try inflating.end();
+        const named = hasher.final();
+        if (hasher.collisionAttack()) return error.CollisionAttack;
+        if (!named.eql(oid)) return error.ObjectNameMismatch;
+        return inflating.header.size;
     }
 
     /// What `verify` gathers `Report.findings` in.
     const Findings = struct {
         arena: Allocator,
         list: std.ArrayList(Finding) = .empty,
+        /// `Report.damaged`, and the objects named so far.
+        damaged: bool = false,
+        objects: Oid.Set = .empty,
 
-        /// A file as it was checked: what it is, and where in its objects
-        /// directory.
+        /// A file as it was checked: what it is, where in its objects
+        /// directory, and the object it was checked for.
         const Place = struct {
             file: Finding.File,
             path: []const u8,
+            object: ?Oid = null,
             layer: ?Oid = null,
         };
 
         /// Keep what a check of the file at `place` in `source` ended with,
-        /// the first of each file. What says nothing about it is returned.
-        fn take(found: *Findings, source: *const Source, place: Place, checked: Finding.Error!void) (Allocator.Error || Io.Cancelable)!void {
+        /// the first of each file that only makes reads faster. What says
+        /// nothing about the file is returned.
+        fn take(found: *Findings, source: *const Source, place: Place, checked: Finding.Error!void) ErrorNamespace.Error!void {
             const err = if (checked) |_| return else |err| err;
             switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
+                error.OutOfMemory, error.Canceled, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => |ends| return ends,
                 else => {},
             }
             const path = try found.arena.print("{s}{s}{s}", .{ source.real_path, if (source.real_path.len == 0) "" else "/", place.path });
-            for (found.list.items) |before| if (std.mem.eql(u8, before.path, path)) return;
-            try found.list.append(found.arena, .{ .file = place.file, .path = path, .layer = place.layer, .err = err });
+            if (place.file.holdsObjects()) {
+                found.damaged = true;
+                if (place.object) |oid| try found.objects.put(found.arena, oid, {});
+            } else for (found.list.items) |before| if (std.mem.eql(u8, before.path, path)) return;
+            try found.list.append(found.arena, .{ .file = place.file, .path = path, .object = place.object, .layer = place.layer, .err = err });
         }
     };
 
@@ -2735,7 +2793,7 @@ pub const Odb = struct {
             if (opened) |read_now| {
                 var graph = read_now;
                 defer graph.deinit();
-                try found.take(source, single, odb.checkGraph(io, &graph, graph.hasGenerations()));
+                try found.take(source, single, odb.checkGraph(io, .{ .graph = &graph, .corrected = graph.hasGenerations(), .damaged = &found.objects }));
             }
         } else |err| try found.take(source, single, err);
 
@@ -2781,7 +2839,7 @@ pub const Odb = struct {
             if (holder != source) continue;
             const layer = graph.checksum();
             var path: commit_graph_mod.LayerPath = undefined;
-            try found.take(source, .{ .file = .commit_graph, .path = commit_graph_mod.layerPath(&path, layer), .layer = layer }, odb.checkGraph(io, graph, corrected));
+            try found.take(source, .{ .file = .commit_graph, .path = commit_graph_mod.layerPath(&path, layer), .layer = layer }, odb.checkGraph(io, .{ .graph = graph, .corrected = corrected, .damaged = &found.objects }));
         }
     }
 
@@ -2802,16 +2860,20 @@ pub const Odb = struct {
     }
 
     /// Check one file of a commit-graph: its own numbers, and then each row
-    /// against the commit it is of. `corrected` is `Graph.verifyLayer`'s.
-    fn checkGraph(odb: *Odb, io: Io, graph: *const commit_graph_mod.Graph, corrected: bool) Finding.Error!void {
+    /// against the commit it is of.
+    fn checkGraph(odb: *Odb, io: Io, checked: CheckedGraph) Finding.Error!void {
         const gpa = odb.backendData().gpa;
-        try graph.verifyLayer(corrected);
+        const graph = checked.graph;
+        try graph.verifyLayer(checked.corrected);
         var buffer: std.ArrayList(u8) = .empty;
         defer buffer.deinit(gpa);
         for (0..graph.local_count) |i| {
             try io.checkCancel();
             const position = graph.base_count + @as(u32, @intCast(i));
-            const stored = try odb.readInto(io, try graph.nameAt(position), &buffer);
+            const name = try graph.nameAt(position);
+            // The commit's damage is not the graph's.
+            if (checked.damaged.contains(name)) continue;
+            const stored = try odb.readInto(io, name, &buffer);
             if (stored.type != .commit) return error.UnexpectedObjectType;
             var commit = try object.Commit.parse(gpa, odb.backendData().kind, stored.bytes);
             defer commit.deinit();
@@ -2819,7 +2881,47 @@ pub const Odb = struct {
         }
     }
 
-    /// What `verifyPack` holds at once besides one object: half of it the
+    /// A commit-graph file `checkGraph` checks: `corrected` is
+    /// `Graph.verifyLayer`'s, `damaged` the objects already found damaged.
+    const CheckedGraph = struct {
+        graph: *const commit_graph_mod.Graph,
+        corrected: bool,
+        damaged: *const Oid.Set,
+    };
+
+    /// Check the pack `named` of `source`, each object of it. One at fault
+    /// is checked once more, an entry after the other, so that every object
+    /// at fault is named.
+    fn verifyPack(odb: *Odb, io: Io, source: *const Source, named: *storage.NamedPack, found: *Findings) ErrorNamespace.Error!pack.Pack.Report {
+        const p = &named.pack;
+        const first = if (odb.checkPack(io, p, named.id)) |report| return report else |err| err;
+        switch (first) {
+            error.Canceled, error.OutOfMemory => return first,
+            else => {},
+        }
+        var failures: std.ArrayList(pack.Pack.Failure) = .empty;
+        defer failures.deinit(p.gpa);
+        var options = odb.packVerifyOptions(named.id);
+        options.failures = &failures;
+        const report = try p.verifyNaming(io, options, odb.hashOptions());
+        const gpa = odb.backendData().gpa;
+        const path = try gpa.print("pack/{s}.pack", .{named.name});
+        defer gpa.free(path);
+        // What only the first look finds, such as bytes before the first
+        // entry.
+        if (failures.items.len == 0) try found.take(source, .{ .file = .pack, .path = path }, first);
+        for (failures.items) |failure| {
+            const oid: ?Oid = if (failure.position) |position| p.index.nameAt(position) catch null else null;
+            try found.take(source, .{ .file = .pack, .path = path, .object = oid }, failure.err);
+        }
+        return report;
+    }
+
+    fn packVerifyOptions(odb: *Odb, pack_id: u32) pack.Pack.VerifyOptions {
+        return .{ .cache = &odb.backendData().cache, .pack_id = pack_id, .stream_past = odb.backendData().options.packing.big_file_bytes };
+    }
+
+    /// What `checkPack` holds at once besides one object: half of it the
     /// entries' stored bytes, half the whole objects they inflate to. Tests
     /// hold less, so that a small pack takes several batches.
     const verify_held_bytes: usize = if (builtin.is_test) 1 << 20 else 64 << 20;
@@ -2833,11 +2935,11 @@ pub const Odb = struct {
     /// resolved here afterwards, through the delta-base cache, as `verify`
     /// resolves them. The first failure of a batch in file order is the one
     /// returned.
-    fn verifyPack(odb: *Odb, io: Io, p: *pack.Pack, pack_id: u32) ErrorNamespace.Error!pack.Pack.Report {
+    fn checkPack(odb: *Odb, io: Io, p: *pack.Pack, pack_id: u32) ErrorNamespace.Error!pack.Pack.Report {
         const gpa = odb.backendData().gpa;
         const workers = taskCount(0);
         const big = odb.backendData().options.packing.big_file_bytes;
-        const serial: pack.Pack.VerifyOptions = .{ .cache = &odb.backendData().cache, .pack_id = pack_id, .stream_past = big };
+        const serial = odb.packVerifyOptions(pack_id);
         if (workers == 1 or p.count != p.index.count) return p.verifyNaming(io, serial, odb.hashOptions());
 
         if (p.size >= 1 << 32) return p.verifyNaming(io, serial, odb.hashOptions());
@@ -2878,7 +2980,7 @@ pub const Odb = struct {
         return check.report;
     }
 
-    /// What one `verifyPack` carries from span to span.
+    /// What one `checkPack` carries from span to span.
     const PackCheck = struct {
         odb: *Odb,
         p: *pack.Pack,
@@ -3001,7 +3103,7 @@ pub const Odb = struct {
         return through[start..];
     }
 
-    /// One entry of a pack `verifyPack` checks: where its bytes lie, and
+    /// One entry of a pack `checkPack` checks: where its bytes lie, and
     /// the buffer a whole object's body inflates into.
     const VerifyItem = struct {
         position: u32,
@@ -3024,7 +3126,7 @@ pub const Odb = struct {
         }
     };
 
-    /// The tasks of one `verifyPack` batch: an entry each, and, with a
+    /// The tasks of one `checkPack` batch: an entry each, and, with a
     /// span's first batch, the pack's checksum on through the span as the
     /// last.
     const VerifyBatch = struct {
@@ -6541,6 +6643,7 @@ test "a loose object written is a loose object read" {
 
     var report = try odb.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try expect.equal(@as(u32, 1), report.loose);
 
     try expect.failure(
@@ -6862,7 +6965,17 @@ test "an index offset past its pack is refused by verify, not read as another en
     var db = try Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     try expect.equal(@as(usize, 1), db.packCount());
-    try expect.failure(error.TruncatedPack, db.verify(io));
+    // That object is named, and none of the others.
+    var report = try db.verify(io);
+    defer report.deinit();
+    try std.testing.expect(report.damaged);
+    try expect.equal(@as(usize, 1), report.findings.len);
+    try expect.equal(@as(anyerror, error.TruncatedPack), @as(anyerror, report.findings[0].err));
+    try expect.equal(Odb.Finding.File.pack, report.findings[0].file);
+    const far = for (entries) |e| {
+        if (e.offset > 1 << 32) break e.oid;
+    } else unreachable;
+    try std.testing.expect(far.eql(report.findings[0].object.?));
 }
 
 test "a pack with a version 1 index reads and verifies, as git's does" {
@@ -6893,6 +7006,7 @@ test "a pack with a version 1 index reads and verifies, as git's does" {
     try std.testing.expectEqualStrings("file 3\n", found.bytes);
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try expect.equal(@as(u32, 12), report.packed_objects);
     const commit = try db.read(io, try Oid.parse(.sha1, head));
     defer gpa.free(commit.bytes);
@@ -7314,6 +7428,7 @@ test "loose objects are listed, packed and verified where the filesystem gives n
     try expect.equal(@as(usize, 1), collected.entries.len);
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try expect.equal(@as(u32, 1), report.loose);
     try std.testing.expect(unknown.state.hidden != 0);
 }
@@ -7346,11 +7461,17 @@ test "object source discovery keeps alternate and pack read refusals" {
     try expect.equal(@as(usize, 0), without_pack.packCount());
     var verified = try without_pack.verify(base);
     defer verified.deinit();
+    try expect.equal(@as(usize, 0), verified.findings.len);
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.pack", .data = "PACK" });
     var beside_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{});
     defer beside_pack.deinit(base);
     try expect.equal(@as(usize, 0), beside_pack.packCount());
-    try expect.failure(error.TruncatedIndex, beside_pack.verify(base));
+    var refused = try beside_pack.verify(base);
+    defer refused.deinit();
+    try std.testing.expect(refused.damaged);
+    try expect.equal(@as(usize, 1), refused.findings.len);
+    try expect.equal(@as(anyerror, error.TruncatedIndex), @as(anyerror, refused.findings[0].err));
+    try std.testing.expect(std.mem.endsWith(u8, refused.findings[0].path, "pack/pack-invalid.pack"));
 }
 
 test "running out of system resources passes over a multi-pack index, and not a loose object" {

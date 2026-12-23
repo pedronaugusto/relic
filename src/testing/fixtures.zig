@@ -74,6 +74,7 @@ test "every object of a packed repository reads back, both delta kinds" {
     // And the pack itself verifies: trailer, every CRC, every name.
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try std.testing.expect(report.packs >= 1);
     try std.testing.expect(report.packed_objects > 0);
 }
@@ -115,6 +116,7 @@ test "a pack holds both ofs-delta and ref-delta entries and both resolve" {
     try std.testing.expect(saw_ref_delta);
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try std.testing.expect(report.packed_objects > 0);
 
     // Now repack with offsets, which is git's default, and check the other
@@ -136,6 +138,7 @@ test "a pack holds both ofs-delta and ref-delta entries and both resolve" {
     try std.testing.expect(saw_ofs_delta);
     var again = try db2.verify(io);
     defer again.deinit();
+    try expect.equal(@as(usize, 0), again.findings.len);
 }
 
 test "a sha256 repository reads end to end" {
@@ -174,6 +177,7 @@ test "a sha256 repository reads end to end" {
     try std.testing.expect(seen >= 3);
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
 }
 
 test "a loose object this writes is one git reads" {
@@ -1107,6 +1111,7 @@ test "with the collision check on, nothing git wrote is flagged" {
     // no-op rather than a refusal.
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try std.testing.expect(report.packs >= 1);
 }
 

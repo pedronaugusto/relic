@@ -498,6 +498,7 @@ test "verifying a pack holds its budget and an object more, however small its ob
     const before = counting.live_bytes;
     var report = try db.verify(io);
     defer report.deinit();
+    try expect.equal(@as(usize, 0), report.findings.len);
     try expect.equal(@as(u32, count), report.packed_objects);
     try expect.equal(@as(u64, count * (256 << 10)), report.bytes);
     // Besides the budget, a mebibyte under test: the tasks' readers.
@@ -1181,6 +1182,7 @@ test "the objects of a pack that holds one twice are read as git reads them, and
     try testing.expect((try db.findPrefix(io, oid.hex(&hex)[0..7])).eql(oid));
     var verified = try db.verify(io);
     defer verified.deinit();
+    try expect.equal(@as(usize, 0), verified.findings.len);
     try expect.equal(@as(u32, 2), verified.packed_objects);
     const report = try db.repack(io, .{ .remove_packs = true });
     try expect.equal(@as(u32, 1), report.written.?.objects);

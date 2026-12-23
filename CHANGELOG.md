@@ -48,7 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `engine.StatusOptions.head_tree` is required. Migration: `try repo.headTree(io)`, or `null` for an unborn branch.
 - `engine.AddOptions.prefix` is `paths`, a parsed pathspec. Migration: `var paths = try relic.repo.pathspec.parse(gpa, &.{"src"}); defer paths.deinit();` and `.paths = &paths`.
 - `worktree.snapshot.Store.restore` does not read `checkout.rules.ignore`: an ignored file in the way is refused. Migration: remove the file first where it may go.
-- `odb.Odb.verify`'s `Report` owns memory. Migration: `var report = try db.verify(io); defer report.deinit();`
+- `odb.Odb.verify` returns a damaged object or pack in `Report.findings`, not as an error, and goes on to the next; `Report.damaged` says whether there is one. `Report` owns memory. Migration: `var report = try db.verify(io); defer report.deinit(); if (report.damaged) ...`.
 - `filters`, `programs` and `hooks` are one required field, `grants: repo.Grants`, in the options of `commit.commit`, `commit.stash`, `sequencer`, `merging`, `history`, `replay`, `rebase` and `reset`, `merge.three_way` and `rerere`, `worktree.sparse_checkout`, `move` and `remove`, `patch.am`, `apply` and `commit_diff`, `rev_walk.bisect` and `describe`, `submodule.gitmodulesStaged` and `archive`. Migration: null for all three is `.grants = .none`; otherwise `.grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } }`.
 - `archive.Options` with no `filters` took the configured ones; now it is said. Migration: `.grants = .{ .programs = programs, .hooks = null, .filters = .configured }`.
 - `transport.clone.Options.native_filters` is `filters`, a `transport.clone.FilterSource`. Migration: `.filters = .{ .loader = &loader }`; drop the field where it was null.
@@ -80,6 +80,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `engine.AddOptions.paths`: globs, exclusions and several paths, as `git add` takes them.
 - `engine.StatusOptions.changed_content` and `StatusEntry.changed`: what each changed file would be stored as, beside the name it would have.
 - `odb.Odb.verify` checks the commit-graph, the multi-pack index, the bitmaps and the reverse indexes, the alternates' too, and names each one at fault in `Report.findings` (`odb.Odb.Finding`), as `git fsck` does.
+- `odb.pack.Pack.VerifyOptions.failures` gathers each entry at fault (`Pack.Failure`), where `null` ends at the first.
 - `odb.commit_graph.Graph.checkCommit` compares a row with its commit; `openSingle`, `readChain`, `openLayer`, `checkLayer` and `verifyLayer` read and check one file of a commit-graph.
 - `odb.rev_index.check` checks a reverse index against its pack's order.
 - `repo.pathspec`: `parse` and `Pathspec`, for `worktree.engine.AddOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk` and the other options that take a parsed pathspec.
@@ -100,6 +101,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
 - `stage.move.move` takes a name too long for the disk for one that is not there, as `git mv` does. On Linux a safe build panicked.
