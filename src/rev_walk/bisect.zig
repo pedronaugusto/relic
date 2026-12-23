@@ -37,6 +37,7 @@ const ctype = @import("../text.zig").ctype;
 const quote = @import("../text.zig").quote;
 const decimal = @import("../text.zig").decimal;
 const state_file = @import("../repo/state.zig");
+const undo = @import("../refs/undo.zig");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -397,20 +398,52 @@ pub fn terms(gpa: Allocator, io: Io, repo: *Repository) Self.Error!?struct { bad
 // State.
 
 /// `bisect_clean_state`: every ref and file a bisection keeps, removed;
-/// `BISECT_START` last.
+/// `BISECT_START` last. The files go though the refs' deletion fails, a
+/// hook refusing it or a lock held, as git's do; the refs left are ones
+/// `reset` removes.
 fn cleanState(c: *Ctx) Error!void {
+    return cleanAs(c, .{ .hooks = c.options.grants.hooks });
+}
+
+/// `cleanState` as one pass of an undo. The first failure is returned once
+/// the rest is gone; a cancel ends it there.
+fn cleanAs(c: *Ctx, pass: undo.Pass) Error!void {
+    var first: ?Error = null;
+    removeRefs(c, pass) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => |e| first = e,
+    };
+    for ([_][]const u8{ "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_RESET_WHEN_FOUND", "BISECT_START" }) |name| {
+        c.removeState(name) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => |e| first = first orelse e,
+        };
+    }
+    if (first) |err| return err;
+}
+
+/// Every ref a bisection keeps, removed in one transaction, as git's
+/// `refs_delete_refs` makes it.
+fn removeRefs(c: *Ctx, pass: undo.Pass) Error!void {
     const store = c.repo.refStore();
     var listing = try store.list(c.gpa, c.io, "refs/bisect/");
     defer listing.deinit();
-    // One transaction, as git's `refs_delete_refs` makes it.
-    var removed: std.ArrayList([]const u8) = .empty;
-    for (listing.entries) |e| try removed.append(c.a, e.name);
-    for ([_]ref_names.Root{ .bisect_head, .bisect_expected_rev }) |root| try removed.append(c.a, root.name());
-    try store.deleteRefs(c.gpa, c.io, removed.items, .{ .hooks = c.options.grants.hooks });
-    for ([_][]const u8{ "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_RESET_WHEN_FOUND", "BISECT_START" }) |name| {
-        try c.removeState(name);
-    }
+    var tx = store.begin(c.gpa, pass.hooks);
+    defer tx.deinit(c.io);
+    tx.waits = pass.waits;
+    for (listing.entries) |e| try tx.change(e.name, null, .any, .{ .no_deref = true });
+    for ([_]ref_names.Root{ .bisect_head, .bisect_expected_rev }) |root| try tx.change(root.name(), null, .any, .{ .no_deref = true });
+    try tx.commit(c.io, null);
 }
+
+/// A start that failed, taken back: what `undo.takeBack` runs.
+const Unstart = struct {
+    c: *Ctx,
+
+    pub fn run(u: Unstart, _: Io, pass: undo.Pass) Error!void {
+        return cleanAs(u.c, pass);
+    }
+};
 
 /// `bisect_write`: the ref for `state` at `rev`, and its lines in
 /// `BISECT_LOG`.
@@ -1029,6 +1062,12 @@ fn startLine(w: *std.Io.Writer, args: []const []const u8) std.Io.Writer.Error!vo
 /// [--no-checkout] [--first-parent] [--reset-when-found[=<where>]] [<bad>
 /// [<good>...]] [--] [<pathspec>...]`, `args` as git is given them: they
 /// are what the log records.
+///
+/// A start that fails in choosing or checking out the commit to test first
+/// is taken back: its refs and files are removed though the task is
+/// canceled. The `reference-transaction` hook is told of that as git tells
+/// it, unless a cancel ends it, when the rest is removed without telling
+/// the hook.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, args: []const []const u8, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
@@ -1138,7 +1177,8 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
     try c.appendLog(log_line.written());
     // A bisection that cannot go on is not left half started.
     return autoNext(c, t.*) catch |err| {
-        cleanState(c) catch |clean_err| if (clean_err == error.Canceled) c.io.recancel();
+        // glint-ignore: Z026 -- the start's own error is the one to report
+        undo.takeBack(c.io, c.options.grants.hooks, Unstart{ .c = c }) catch {};
         return err;
     };
 }
@@ -1889,6 +1929,169 @@ test "bisect refuses what git refuses" {
             try expect.failure(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, test_options));
             try expect.failure(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, test_options));
             try expect.failure(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, test_options));
+        }
+    }.inFormat);
+}
+
+/// The plan of a start whose checkout of the commit to test fails: the
+/// index's lock finds the disk full.
+const checkout_at: shakedown.IoPlan.At = .{ .nth = .{ .call = .dirCreateFile, .n = 1, .path = .{ .suffix = "index.lock" } } };
+
+fn expectNoBisection(io: Io, t: *Twin) !void {
+    const left = try gitOrFailed(io, &t.ours, &.{ "for-each-ref", "refs/bisect/" });
+    defer t.ours.gpa.free(left);
+    try std.testing.expectEqualStrings("", left);
+    try expectNoFiles(io, t);
+}
+
+fn expectNoFiles(io: Io, t: *Twin) !void {
+    const git_dir = try t.ours.dir.openDir(io, ".git", .{ .iterate = true });
+    defer git_dir.close(io);
+    var it = git_dir.iterate();
+    while (try it.next(io)) |entry| if (std.mem.startsWith(u8, entry.name, "BISECT_")) {
+        std.log.err("{s} is left", .{entry.name});
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "a cancel at any step of taking back a failed bisect start leaves none of it, and is not dropped" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var t: Twin = undefined;
+            try Twin.init(gpa, io, &t, format, 0);
+            defer t.deinit(io);
+            const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+            defer faults.deinit();
+            var step: u32 = 1;
+            var landed: usize = 0;
+            while (true) : (step += 1) {
+                const plan = [_]shakedown.IoPlan.Entry{
+                    .{ .at = checkout_at, .fault = .{ .fail = error.NoSpaceLeft }, .times = 1 },
+                    .{ .at = .{ .nth = .{ .n = step, .after = 0 } }, .fault = .cancel, .times = 1 },
+                };
+                try faults.setPlan(&plan);
+                faults.reset();
+                const canceled = faults.io();
+                errdefer std.log.err("canceled at step {d} after the checkout failed", .{step});
+                const result = start(gpa, canceled, &t.repo, &.{ "HEAD", "HEAD~3" }, test_options);
+                const at = for (faults.fired()) |fired| {
+                    if (fired.entry == 1) break fired.step;
+                } else null;
+                // One planned where cancels are blocked never landed.
+                const lands = for (faults.trace().records()) |record| {
+                    if (record.step == at) break switch (record.event.outcome) {
+                        .err => |err| err == error.Canceled,
+                        .ok => false,
+                    };
+                } else false;
+                const waits = if (canceled.checkCancel()) |_| false else |_| true;
+                if (result) |_| return error.TestExpectedError else |err| {
+                    try expect.equal(lands, waits or err == error.Canceled);
+                }
+                try expectNoBisection(io, &t);
+                if (at == null) break;
+                landed += @intFromBool(lands);
+            }
+            // The refs' step and each of the files' was canceled.
+            try std.testing.expect(landed > 8);
+        }
+    }.inFormat);
+}
+
+test "a canceled bisect start waits no longer than git's default for a held lock, and a reset clears what is left" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var t: Twin = undefined;
+            try Twin.init(gpa, io, &t, format, 0);
+            defer t.deinit(io);
+            const store = t.repo.refStore();
+            store.configureLocks(.{ .packed_refs = .{ .wait = .max }, .loose = .{ .wait = .max } });
+            var stack = store.reftableOptions();
+            stack.lock = .{ .wait = .max };
+            store.configureReftable(stack);
+            // Another writer takes the lock as the checkout fails, and the
+            // cancel comes as the undo waits for it.
+            var holder: Holder = .{ .dir = t.ours.dir, .path = switch (format) {
+                .files => ".git/refs/bisect/bad.lock",
+                .reftable => ".git/reftable/tables.list.lock",
+            } };
+            const full: shakedown.IoFault = .{ .fail = error.NoSpaceLeft };
+            const plan = [_]shakedown.IoPlan.Entry{
+                .{ .at = checkout_at, .fault = .{ .call = .{ .hook = &holder.hook, .then = &full } }, .times = 1 },
+                .{ .at = .{ .nth = .{ .call = .sleep, .n = 1, .after = 0 } }, .fault = .cancel, .times = 1 },
+            };
+            const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+            defer faults.deinit();
+            const canceled = faults.io();
+            try expect.failure(error.NoSpaceLeft, start(gpa, canceled, &t.repo, &.{ "HEAD", "HEAD~3" }, test_options));
+            try expect.failure(error.Canceled, canceled.checkCancel());
+            try expectNoFiles(io, &t);
+            try std.testing.expect(try store.readOid(gpa, io, "refs/bisect/bad") != null);
+            try t.ours.dir.deleteFile(io, holder.path);
+            var report = try reset(gpa, io, &t.repo, null, test_options);
+            defer report.deinit();
+            try expectNoBisection(io, &t);
+        }
+    }.inFormat);
+}
+
+/// Another writer that takes a lock when a planned call is reached.
+const Holder = struct {
+    hook: shakedown.Hook = .{ .run = take },
+    dir: Io.Dir,
+    path: []const u8,
+
+    fn take(hook: *shakedown.Hook, io: Io) void {
+        const holder: *Holder = @alignCast(@fieldParentPtr("hook", hook));
+        holder.dir.writeFile(io, .{ .sub_path = holder.path, .data = "" }) catch |err| std.debug.panic("{s}: {t}", .{ holder.path, err });
+    }
+};
+
+test "a hook that refuses a bisection's refs their deletion keeps the refs and not the files, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            const Command = enum { start, reset, undo };
+            for ([_]Command{ .start, .reset, .undo }) |command| {
+                errdefer std.log.err("in the {t} ref format, at the {t}", .{ format, command });
+                var t: Twin = undefined;
+                try Twin.init(gpa, io, &t, format, 0);
+                defer t.deinit(io);
+                const begun = [_][]const u8{ "HEAD", "HEAD~3" };
+                if (command != .undo) try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~3" }, start(gpa, io, &t.repo, &begun, test_options));
+                for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+                    try testgit.fixtureHook(gpa, io, r.dir, ".git/hooks/reference-transaction", "refuse_deletion", "refs/bisect/");
+                    // The commit to test cannot be checked out over it.
+                    if (command == .undo) try r.writeFile(io, "n", "changed\n");
+                }
+                var environ = try testgit.programEnviron(gpa);
+                defer environ.deinit();
+                var runner = try t.repo.hookRunner(io, .{ .environ = &environ }, .{ .output = .ignore });
+                defer runner.deinit();
+                const options: Options = .{ .who = test_who, .grants = .{ .programs = null, .hooks = &runner, .filters = .none } };
+                const said = try gitOrFailed(io, &t.git, switch (command) {
+                    .start, .undo => &.{ "-c", "core.hooksPath=.git/hooks", "bisect", "start", "HEAD", "HEAD~3" },
+                    .reset => &.{ "-c", "core.hooksPath=.git/hooks", "bisect", "reset" },
+                });
+                defer gpa.free(said);
+                try std.testing.expectEqualStrings("<failed>", said);
+                const result = switch (command) {
+                    .start, .undo => start(gpa, io, &t.repo, &begun, options),
+                    .reset => reset(gpa, io, &t.repo, null, options),
+                };
+                if (result) |_| return error.TestExpectedError else |err| {
+                    // An undo's refusal is not what its start reports.
+                    if ((err == error.HookRejected) != (command != .undo)) return err;
+                }
+                try expectNoFiles(io, &t);
+                try std.testing.expect(try t.repo.refStore().readOid(gpa, io, "refs/bisect/bad") != null);
+                try t.expectSameState(io);
+            }
         }
     }.inFormat);
 }

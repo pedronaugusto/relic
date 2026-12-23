@@ -78,6 +78,7 @@ const actions: std.StaticStringMap(Action) = .initComptime(.{
     .{ "text", text },
     .{ "status", status },
     .{ "reject", reject },
+    .{ "refuse_deletion", refuseDeletion },
     .{ "proc_receive", procReceive },
     .{ "arg", arg },
     .{ "args_stdin", argsStdin },
@@ -114,6 +115,20 @@ fn reject(h: *const Hook) !u8 {
     }
     try h.stderr.writeByte('\n');
     return code;
+}
+
+/// `reference-transaction`, refusing one that deletes a ref whose name
+/// starts with the data, and no other.
+fn refuseDeletion(h: *const Hook) !u8 {
+    const input = try h.readStdin();
+    var lines = std.mem.tokenizeScalar(u8, input.items, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ' ');
+        _ = fields.next() orelse return error.InvalidFixture;
+        const new = fields.next() orelse return error.InvalidFixture;
+        if (std.mem.trim(u8, new, "0").len == 0 and std.mem.startsWith(u8, fields.rest(), h.data)) return 1;
+    }
+    return 0;
 }
 
 /// git's `proc-receive` hook, as git's own test hook speaks it: the
