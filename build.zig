@@ -317,8 +317,11 @@ pub fn dev(b: *std.Build, tools: type) void {
     // The crash sweeps (`src/testing/crash.zig`) run where they can find
     // something: ReleaseFast is ReleaseSafe's code with fewer checks, and
     // the coverage build only counts lines, so those two leave them out.
-    const crash_sweeps = optimize != .fast and !b.user_input_options.contains("ci-coverage");
+    // macOS runs them in Debug alone, the quick suite's too: Linux's do not stand in for them (Darwin's names, airlock's syncs there), and ReleaseSafe's one job has no time for them.
+    const on_mac = target.result.os.tag == .macos;
+    const crash_sweeps = optimize != .fast and !b.user_input_options.contains("ci-coverage") and (!on_mac or optimize == .debug);
     build_options.addOption(bool, "crash_sweeps", crash_sweeps);
+    build_options.addOption(bool, "quick_crash_sweeps", crash_sweeps and on_mac);
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
@@ -332,8 +335,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // module over the core module holds them twice and does not compile.
     // Which tests the binary holds: the whole suite, or its quick form, the
     // core's files with their own tests and none of the suites that compare
-    // relic with git or sweep its crash and cancel points, which the ci
-    // tier runs (`ci/workflow.json`'s `suite_args`) and the release and
+    // relic with git or sweep its crash and cancel points (macOS's crash
+    // sweeps but for, above), which the ci tier runs (`ci/workflow.json`'s `suite_args`) and the release and
     // nightly tiers run whole; or the arch form, the tests of the files whose
     // results the instruction set can change (src/arch_tests.zig), which the
     // riscv64 machine runs under QEMU.

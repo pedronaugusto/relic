@@ -903,12 +903,11 @@ fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
 }
 
 fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shakedown.EveryCrashOptions.Shard) !void {
-    // ReleaseFast and the coverage build leave the sweeps out (`build.zig`).
+    // `build.zig` says which builds leave the sweeps out. Each names its ref
+    // format, so `-Dref-formats` leaves none out.
     if (os == .windows or !build_options.crash_sweeps) return error.SkipZigTest;
-    for (try testgit.refFormats(testing.allocator, testing.io)) |found| {
-        if (found == format) return everyCrash(kind, format, tables, shard);
-    }
-    return error.SkipZigTest;
+    try testgit.requireGit(testing.allocator, testing.io);
+    return everyCrash(kind, format, tables, shard);
 }
 
 test "every crash: a ref update, files" {
