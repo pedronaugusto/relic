@@ -20,7 +20,7 @@ const hash = @import("../hash/hash.zig");
 pub const Error = fs.AtomicWriteError || Io.Dir.CreateDirPathError || Io.Dir.DeleteFileError;
 
 /// Errors from `append`.
-pub const AppendError = Io.File.OpenError || Io.File.LengthError || Io.File.WritePositionalError;
+pub const AppendError = Io.File.OpenError || fs.AppendLinesError;
 
 /// Replace the state file `sub_path` under `dir` with `bytes`, making the
 /// directories above it. State files are written unsynced, as git writes
@@ -49,21 +49,13 @@ pub fn writeSynced(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8,
     }
 }
 
-/// Add `bytes` to the end of the state file `sub_path` under `dir`, made
-/// when it is missing, as git appends to its logs. What is there is not
-/// read, and an append that fails takes back what it wrote.
-pub fn append(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) AppendError!void {
-    // The lock is held from the length query to the write, so another relic
-    // adding to the same file neither overwrites these bytes nor loses its
-    // own when these are taken back. Opened for reading too because Windows
-    // does not let a write-only handle query the length.
+/// Add `lines` to the end of the state file `sub_path` under `dir`, made
+/// when it is missing, as git appends to its logs. Of what is there only the
+/// last byte is read, and an append that fails takes back what it wrote.
+pub fn append(io: Io, dir: Io.Dir, sub_path: []const u8, lines: []const u8) AppendError!void {
     const file = try dir.createFile(io, sub_path, .{ .truncate = false, .read = true, .lock = .exclusive });
     defer file.close(io);
-    const end = try file.length(io);
-    file.writePositionalAll(io, bytes, end) catch |err| {
-        file.setLength(io, end) catch |undo_err| if (undo_err == error.Canceled) io.recancel();
-        return err;
-    };
+    try fs.appendLines(io, file, lines);
 }
 
 /// The state file `sub_path` under `dir`, or `null`. The bytes are the
@@ -215,11 +207,14 @@ test "an append writes only what it adds, and a failed one adds nothing" {
     const long = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(long);
     @memset(long, 'x');
+    long[long.len - 1] = '\n';
     try append(io, tmp.dir, "LOG", long);
     faults.reset();
     try append(io, tmp.dir, "LOG", "last\n");
     try expect.equal(@as(u64, "last\n".len), io_mod.moved(faults, .fileWritePositional));
-    try expect.equal(@as(u64, 0), faults.count(.fileReadPositional));
+    // Whether the last line was whole, on the handle the write uses.
+    try expect.equal(@as(u64, 1), io_mod.moved(faults, .fileReadPositional));
+    try expect.equal(@as(usize, 1), io_mod.opens(faults, "LOG"));
 
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } }, .fault = .{ .fail = error.NoSpaceLeft } }};
     try faults.setPlan(&plan);
@@ -227,5 +222,15 @@ test "an append writes only what it adds, and a failed one adds nothing" {
     const held = (try read(gpa, std.testing.io, tmp.dir, "LOG")).?;
     defer gpa.free(held);
     try expect.equal("first\n".len + long.len + "last\n".len, held.len);
-    try std.testing.expect(std.mem.endsWith(u8, held, "xlast\n"));
+    try std.testing.expect(std.mem.endsWith(u8, held, "x\nlast\n"));
+
+    // After a line cut short, one write adds its newline and the new line.
+    try faults.setPlan(&.{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "CUT", .data = "whole\ncu" });
+    faults.reset();
+    try append(io, tmp.dir, "CUT", "last\n");
+    try expect.equal(@as(u64, 1), faults.count(.fileWritePositional));
+    const cut = (try read(gpa, std.testing.io, tmp.dir, "CUT")).?;
+    defer gpa.free(cut);
+    try std.testing.expectEqualStrings("whole\ncu\nlast\n", cut);
 }

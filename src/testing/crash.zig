@@ -43,6 +43,8 @@ const checkout = @import("../checkout/checkout.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs = @import("../refs/refs.zig");
+const reflog = @import("../refs/reflog.zig");
+const fs_mod = @import("../fs/fs.zig");
 const gc = @import("../maintenance/gc.zig");
 const prune = @import("../maintenance/prune.zig");
 const repack = @import("../maintenance/repack.zig");
@@ -1162,4 +1164,83 @@ test "every crash: maintenance's incremental-repack task, files" {
 
 test "every crash: maintenance's incremental-repack task, reftable" {
     try inFormat(.incremental_repack, .reftable);
+}
+
+/// A log, the entry a crash stops at every call and in every state the disk
+/// keeps of it, and the next one, added after the crash.
+const LogCase = struct {
+    /// What relic allocates in a run a crash abandons.
+    arena: std.heap.ArenaAllocator,
+    h: ?*seam.Seam = null,
+    returned: bool = false,
+    /// States whose last line has no newline: without one, nothing was tried.
+    cut: usize = 0,
+
+    const ref = "refs/heads/main";
+    const words = [_][]const u8{ "before the crash", "cut short", "after the crash" };
+
+    fn add(gpa: std.mem.Allocator, io: Io, nth: usize, sync: fs_mod.Sync) !void {
+        try reflog.append(gpa, io, Io.Dir.cwd(), .{ .ref = ref, .old = .zero(.sha1), .new = hash.Hasher.object(.sha1, "blob", words[nth]), .who = who, .message = words[nth], .sync = sync });
+    }
+
+    pub fn setUp(c: *LogCase, sim: *shakedown.Sim) !void {
+        c.returned = false;
+        const line = try c.arena.allocator().print("{f} {f} Fixture <fixture@example.com> 1700000000 +0000\t{s}\n", .{ Oid.zero(.sha1), hash.Hasher.object(.sha1, "blob", words[0]), words[0] });
+        for ([_][]const u8{ "logs", "logs/refs", "logs/refs/heads" }) |d| try sim.fs().mkdir(d);
+        try sim.fs().write("logs/" ++ ref, line);
+        c.h = try seam.Seam.create(testing.allocator, sim.io(), .{ .trace = .off });
+    }
+
+    pub fn tearDown(c: *LogCase) void {
+        if (c.h) |h| h.destroy();
+        c.h = null;
+        _ = c.arena.reset(.free_all);
+    }
+
+    pub fn run(c: *LogCase, _: Io) !void {
+        try add(c.arena.allocator(), c.h.?.io(), 1, .per_file);
+        c.returned = true;
+    }
+
+    pub fn promised(c: *const LogCase) u64 {
+        return @intFromBool(c.returned);
+    }
+
+    pub fn recover(c: *LogCase, io: Io, gpa: std.mem.Allocator) !void {
+        const text = try Io.Dir.cwd().readFileAlloc(io, "logs/" ++ ref, gpa, .limited(4096));
+        defer gpa.free(text);
+        c.cut += @intFromBool(!std.mem.endsWith(u8, text, "\n"));
+        try add(gpa, io, 2, .none);
+    }
+
+    pub fn check(c: *LogCase, io: Io, gpa: std.mem.Allocator) !void {
+        var log = try reflog.read(gpa, io, Io.Dir.cwd(), ref, .sha1);
+        defer log.deinit();
+        for (words, [_]bool{ true, c.returned, true }) |message, owed| {
+            const kept = for (log.entries) |entry| {
+                if (std.mem.eql(u8, entry.message, message)) break true;
+            } else false;
+            if (kept or !owed) continue;
+            std.debug.print("the entry '{s}' is lost\n", .{message});
+            return error.EntryLost;
+        }
+    }
+};
+
+test "a reflog entry a crash cuts short takes neither the one before it nor the next one with it" {
+    if (os == .windows) return error.SkipZigTest;
+    var case: LogCase = .{ .arena = .init(testing.allocator) };
+    defer case.arena.deinit();
+    var report: shakedown.EveryFaultReport = .{};
+    defer report.deinit();
+    // A line is three sectors, so a state keeps any part of it.
+    _ = shakedown.everyCrash(testing.allocator, &case, .{
+        .sim = .{ .fs = .{ .names = names, .sector = 64 }, .stack_size = .fromRaw(512 << 10), .watchdog = null },
+        .max_states = 256,
+        .diagnostics = &report,
+    }) catch |err| {
+        if (report.failure) |f| std.debug.print("{t} at {any}\n{s}\n", .{ f.err, f.injected, f.trace });
+        return err;
+    };
+    try testing.expect(case.cut != 0);
 }

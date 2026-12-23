@@ -31,7 +31,7 @@ const Oid = hash.Oid;
 /// Errors from appending to a log.
 pub const AppendError = errors: {
     break :errors Io.File.OpenError || Io.Writer.Error ||
-        Io.File.WritePositionalError || Io.File.StatError ||
+        fs.AppendLinesError || Io.File.StatError ||
         Io.Dir.CreateDirError || Io.Dir.CreateDirPathError || Allocator.Error ||
         fs.SyncError || fs.RemoveEmptyTreeError;
 };
@@ -199,18 +199,14 @@ pub fn append(gpa: Allocator, io: Io, git_dir: Io.Dir, options: AppendOptions) A
     defer line.deinit();
     try writeEntry(&line.writer, .{ .old = options.old, .new = options.new, .who = options.who, .message = options.message });
 
-    // Hold the file's exclusive advisory lock across the length query and
-    // the single positional write. Every relic appender therefore observes
-    // the prior line before choosing its offset instead of overwriting it.
-    // Opened for reading too because Windows does not let a write-only handle
-    // query the length.
+    // The file's exclusive advisory lock is held from before its end is
+    // looked at to after the write, as `fs.appendLines` asks.
     const file = git_dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive }) catch |err| switch (err) {
         error.FileNotFound, error.IsDir => try start(io, git_dir, path, .{ .truncate = false, .read = true, .lock = .exclusive }, shared),
         else => |e| return e,
     };
     defer file.close(io);
-    const end = try file.length(io);
-    try file.writePositionalAll(io, line.written(), end);
+    try fs.appendLines(io, file, line.written());
     // A log is a reference to git's `core.fsync`.
     try fs.syncFile(io, file, .{ .policy = options.sync });
 }

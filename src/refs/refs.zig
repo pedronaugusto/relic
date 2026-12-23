@@ -1808,7 +1808,8 @@ pub const SpecialRefs = struct {
 
     /// Add `bytes` after what `ref` holds, read under the same lock the
     /// whole is then replaced through, so two writers appending at once
-    /// each keep the other's lines: `git fetch --append`.
+    /// each keep the other's lines, and after the newline a last line cut
+    /// short lacks: `git fetch --append`.
     pub fn append(s: SpecialRefs, gpa: Allocator, io: Io, ref: names.Special, bytes: []const u8) TransactionError!void {
         try s.syncObjects(io, bytes);
         var buffer: [4096]u8 = undefined;
@@ -1817,6 +1818,7 @@ pub const SpecialRefs = struct {
         if (try s.readAll(gpa, io, ref)) |existing| {
             defer gpa.free(existing);
             try lock.writeAll(existing);
+            try lock.writeAll(fs.missingNewline(existing));
         }
         try lock.writeAll(bytes);
         try lock.commit(io);

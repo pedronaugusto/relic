@@ -1639,6 +1639,38 @@ pub fn atomicWrite(
     _ = try pending.commit(io, .{ .level = .none });
 }
 
+/// The newline a log's text lacks where a crash or a full disk cut its last
+/// line short, else nothing. What is added to the log goes after it: joined
+/// to such a line, it would be lost with it, as git loses it.
+pub fn missingNewline(text: []const u8) []const u8 {
+    return if (text.len == 0 or text[text.len - 1] == '\n') "" else "\n";
+}
+
+/// Errors from `appendLines`.
+pub const AppendLinesError = Io.File.LengthError || Io.File.ReadPositionalError || Io.File.WritePositionalError;
+
+/// Add `lines`, whole ones, to the end of a log, after the newline its last
+/// line may lack, all in one write where the system takes it in one; an
+/// append that fails takes back what it wrote.
+///
+/// `file` is open for reading too, and the caller holds its lock from before
+/// this to after it, so another relic adding to the same log neither
+/// overwrites these lines nor loses its own when these are taken back.
+pub fn appendLines(io: Io, file: Io.File, lines: []const u8) AppendLinesError!void {
+    const end = try file.length(io);
+    var last: [1]u8 = undefined;
+    const read = if (end == 0) 0 else try file.readPositionalAll(io, &last, end - 1);
+    const newline = missingNewline(last[0..read]);
+    var written: usize = 0;
+    while (written < newline.len + lines.len) {
+        const rest = [_][]const u8{ newline[@min(written, newline.len)..], lines[written -| newline.len..] };
+        written += file.writePositional(io, &rest, end + written) catch |err| {
+            file.setLength(io, end) catch |undo_err| if (undo_err == error.Canceled) io.recancel();
+            return err;
+        };
+    }
+}
+
 /// A name no other process will pick, written into `buf`.
 ///
 /// Randomness comes from the operating system, not from a clock: nothing in
