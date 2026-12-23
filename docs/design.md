@@ -19,8 +19,9 @@ than through publishing facades. Test fixtures live in testing modules and do no
 create production dependencies upward. Stateful owners release their resources
 through deinit. Public functions group policy and optional inputs in named options, with one
 canonical operation instead of parallel With variants. Index.read is the
-constructor exception: reading describes its creation operation. Index read options carry
-a premeasured timestamp resolution when a repository already has one.
+constructor exception: reading describes its creation operation. Index read options name
+the timestamp resolution: a repository measures its own once, at its first index, and
+opening one writes nothing.
 Tree, commit and ancestry inputs group the participating object names, keeping
 operation policy in a separate options value. Public functions name error sets
 and distinguish refusal from an empty successful result.

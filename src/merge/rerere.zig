@@ -385,7 +385,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
 
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.attrs = &attrs;
     rules.required_filters = try repo.requiredFilters(arena);
     var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
@@ -799,7 +799,7 @@ pub const Paths = struct {
 
 fn startRun(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, attrs: ?*attributes.Attrs) Error!Run {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.attrs = attrs;
     return .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
 }

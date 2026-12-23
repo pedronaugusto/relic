@@ -273,7 +273,7 @@ test "git add streams a file past core.bigFileThreshold that nothing converts in
     defer index.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.attrs = &attrs;
     const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try std.testing.expect(outcome.streamed_pack != null);
@@ -370,7 +370,7 @@ test "git add holds no more of a file past core.bigFileThreshold than the pieces
     defer repo.deinit(io);
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const rules = try repo.worktreeRules(null);
+    const rules = try repo.worktreeRules(io, null);
     counting.resetPeak();
     const before = counting.live_bytes;
     const outcome = try worktree.addAll(counted, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
@@ -454,7 +454,7 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
         if (by_checkout) {
             var attrs = try repo.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try repo.worktreeRules(null);
+            var rules = try repo.worktreeRules(io, null);
             rules.attrs = &attrs;
             _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules, .programs = null });
         } else {
@@ -556,7 +556,7 @@ test "status and a working-tree comparison name a tracked file past core.bigFile
     defer repo.deinit(one);
     var index = try repo.openIndex(one);
     defer index.deinit();
-    const rules = try repo.worktreeRules(null);
+    const rules = try repo.worktreeRules(io, null);
     const entry = index.find("big.txt").?.*;
 
     for ([_]bool{ false, true }, 0..) |changed, i| {
@@ -610,7 +610,7 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
         defer patterns.deinit();
         counting.resetPeak();
         const before = counting.live_bytes;
-        const outcome = try worktree.applySparse(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .patterns = &patterns }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+        const outcome = try worktree.applySparse(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .patterns = &patterns }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
         try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
         // Unchanged, it goes; changed, it stays, the work in it kept.
         try expect.equal(@as(u32, if (changed) 1 else 0), outcome.kept_dirty);

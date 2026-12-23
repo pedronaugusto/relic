@@ -50,7 +50,7 @@ test "snapshot owns unchanged nested history before a rewrite and prune" {
     defer gpa.free(old_blob);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var first: snapshot.Snapshot = undefined;
     var second: snapshot.Snapshot = undefined;
@@ -120,7 +120,7 @@ test "snapshot follows repository membership and current ignore and attribute ru
     defer gpa.free(index_before);
     const counts_before = try source.run(io, &.{ "count-objects", "-v" });
     defer gpa.free(counts_before);
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
@@ -213,7 +213,7 @@ fn allocationCase(gpa: std.mem.Allocator, source: Io.Dir) !void {
     defer private.cleanup();
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    var r = try repo.Repository.open(gpa, io, source, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source, .{});
     defer r.deinit(io);
     var store = try snapshot.Store.open(gpa, io, private.dir, .{});
     defer store.deinit(io);
@@ -272,7 +272,7 @@ test "snapshot retains sparse tracked files absent from disk and captures presen
     try source.exec(io, &.{ "sparse-checkout", "set", "included" });
     try expect.failure(error.FileNotFound, source.dir.access(io, "excluded/deep/file", .{}));
     try source.writeFile(io, "included/file", "after\n");
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
@@ -296,7 +296,7 @@ test "snapshot reopening does not depend on the source alternate metadata" {
     try source.writeFile(io, "file", "owned\n");
     try source.exec(io, &.{ "add", "." });
     try source.exec(io, &.{ "commit", "-qm", "base" });
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
@@ -357,7 +357,7 @@ test "a live snapshot store reads its own objects after source packs are damaged
         }
         try testing.expect(replaced);
     }
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
@@ -455,7 +455,7 @@ test "durable snapshots sync their closure and restored files before directories
     try folder.dir.writeFile(io, .{ .sub_path = "nested/deep/file", .data = "kept" });
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
-    var options: snapshot.OpenOptions = .{ .odb = .{ .probe_timestamp_resolution = false } };
+    var options: snapshot.OpenOptions = .{};
     options.durability = .durable;
     var store = try snapshot.Store.open(gpa, io, private.dir, options);
     defer store.deinit(io);
@@ -511,7 +511,7 @@ test "selected object durability syncs a used pack and index once" {
     try folder.dir.writeFile(base, .{ .sub_path = "a", .data = "a" });
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
-    var store = try snapshot.Store.open(gpa, base, private.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var store = try snapshot.Store.open(gpa, base, private.dir, .{});
     defer store.deinit(base);
     const saved = try store.capture(base, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     // This unrelated object is packed too; durable roots need no refs.
@@ -537,7 +537,7 @@ test "durable checkout covers unchanged files and surviving parents of deletions
     try folder.dir.writeFile(base, .{ .sub_path = "kept", .data = "kept" });
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
-    var store = try snapshot.Store.open(gpa, base, private.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var store = try snapshot.Store.open(gpa, base, private.dir, .{});
     defer store.deinit(base);
     const before = try store.capture(base, .{ .folder = .of(folder.dir) }, .{ .programs = null });
     try folder.dir.deleteTree(base, "old");
@@ -577,7 +577,7 @@ test "snapshot adoption keeps a mixed tree after the source has moved on" {
     defer private.cleanup();
     var frame: snapshot.Snapshot = undefined;
     {
-        var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+        var r = try repo.Repository.open(gpa, io, source.dir, .{});
         defer r.deinit(io);
         var store = try snapshot.Store.open(gpa, io, private.dir, .{});
         defer store.deinit(io);

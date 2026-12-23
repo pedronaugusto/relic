@@ -542,7 +542,7 @@ fn expireCanceledInFormat(format: testgit.RefFormat) !void {
             e.copy = null;
         }
         pub fn run(e: *@This(), run_io: std.Io) !void {
-            var native = try repo_mod.Repository.open(gpa, run_io, e.copy.?.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+            var native = try repo_mod.Repository.open(gpa, run_io, e.copy.?.dir, .{});
             defer native.deinit(run_io);
             try gc.expireReflogs(gpa, run_io, &native, e.options);
         }

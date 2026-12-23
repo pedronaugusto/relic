@@ -11,7 +11,7 @@ test "a loose object's Adler checksum is verified before returning content" {
         try tmp.dir.createDirPath(io, "objects/pack");
         const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
         defer objects.close(io);
-        var db = try relic.odb.Odb.openAt(gpa, io, objects, kind, .{ .probe_timestamp_resolution = false });
+        var db = try relic.odb.Odb.openAt(gpa, io, objects, kind, .{});
         defer db.deinit(io);
         const oid = try db.write(io, .blob, "checksum contract\n");
         var hex: [relic.hash.max_hex_len]u8 = undefined;

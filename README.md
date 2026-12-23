@@ -94,7 +94,7 @@ var attrs = try repo.loadAttrs(io);
 defer attrs.deinit();
 // No filter runs here: `null` says so. A repository whose attributes name
 // one gives what `repo.loadFilters` loads, and `programs` to run it.
-var rules = try repo.worktreeRules(null);
+var rules = try repo.worktreeRules(io, null);
 rules.ignore = &ignore_rules;
 rules.attrs = &attrs;
 

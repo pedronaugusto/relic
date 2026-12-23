@@ -126,9 +126,9 @@ pub const Rules = struct {
     /// `core.trustCtime`.
     trust_ctime: bool = true,
     /// How fine a modification time the working tree's filesystem records.
-    /// `Repository.worktreeRules` fills it in from what the object database
-    /// measured at open; the default believes every nanosecond, which is
-    /// what this package assumed before it measured.
+    /// `Repository.worktreeRules` fills it in from
+    /// `Repository.timestampResolution`; the default believes every
+    /// nanosecond.
     timestamp_resolution: fs.Resolution = .nanosecond,
     /// `core.bigFileThreshold`: past it, a regular file that nothing
     /// converts is read in pieces to be stored or named, never whole

@@ -89,7 +89,7 @@ fn apply(theirs: *testgit.Repo, ours: *testgit.Repo, op: Op) !void {
     for (op.write) |path| {
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(null), .prefix = path, .stage_deletions = false, .programs = null });
+        _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = path, .stage_deletions = false, .programs = null });
         try locked.commit(io);
     }
     for (op.remove) |path| {

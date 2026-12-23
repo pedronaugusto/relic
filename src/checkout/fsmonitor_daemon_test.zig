@@ -316,7 +316,7 @@ fn ourStatus(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     defer arena.deinit();
     const source = try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &env });
     var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-        .rules = try repo.worktreeRules(null),
+        .rules = try repo.worktreeRules(io, null),
         .head_tree = try repo.headTree(io),
         .untracked = .no,
         .fsmonitor = source,
@@ -433,7 +433,7 @@ fn code(change: worktree.Change) u8 {
 fn tokenOf(gpa: Allocator, io: Io, r: *testgit.Repo) !?[]u8 {
     const git_dir = try r.gitDir(io);
     defer git_dir.close(io);
-    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
     const t = index.fsmonitor_token orelse return null;
     // A first token is a time, git's and this package's alike.

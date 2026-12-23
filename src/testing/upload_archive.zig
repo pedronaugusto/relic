@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     // remote's is opened: upload-archive reads nothing else of a remote.
     var dir = try Io.Dir.cwd().openDir(io, args[1], .{ .iterate = true });
     defer dir.close(io);
-    var repo = try Repository.open(gpa, io, dir, .{ .discover = false, .odb = .{ .probe_timestamp_resolution = false } });
+    var repo = try Repository.open(gpa, io, dir, .{ .discover = false });
     defer repo.deinit(io);
 
     const in_buffer = try arena.alloc(u8, pkt_line.max_line);

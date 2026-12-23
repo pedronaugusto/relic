@@ -74,7 +74,7 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
     defer attrs.deinit();
     // No filter runs here: `null` says so. A repository whose attributes name
     // one gives what `repo.loadFilters` loads, and `programs` to run it.
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
 

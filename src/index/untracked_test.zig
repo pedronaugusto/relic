@@ -64,7 +64,7 @@ fn indexBytes(repo: *testgit.Repo) ![]u8 {
 fn readIndex(repo: *testgit.Repo) !index_mod.Index {
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    return index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    return index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
 }
 
 test "an untracked cache git filled is read and written back byte for byte" {
@@ -107,7 +107,7 @@ test "core.untrackedCache=true gives the index git's new cache, and false takes 
         defer native.deinit(io);
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(null), .prefix = "staged.txt", .programs = null });
+        _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = "staged.txt", .programs = null });
         try locked.commit(io);
     }
     const ours = try indexBytes(&repo);
@@ -156,7 +156,7 @@ test "a path that joins or leaves the index invalidates git's directories, and g
             defer native.deinit(io);
             var locked = try native.lockIndex(io);
             defer locked.deinit(io);
-            for (change.add) |path| _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(null), .prefix = path, .programs = null });
+            for (change.add) |path| _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = path, .programs = null });
             for (change.remove) |path| _ = locked.index.remove(path);
             try locked.commit(io);
         }

@@ -117,7 +117,7 @@ const Pair = struct {
         defer arena.deinit();
         const source = (try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &pair.env })).?;
         var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(null),
+            .rules = try repo.worktreeRules(io, null),
             .head_tree = try repo.headTree(io),
             .untracked = untracked,
             .fsmonitor = source,
@@ -166,7 +166,7 @@ fn versionsAsked(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
 fn tokenOf(gpa: Allocator, io: Io, r: *testgit.Repo) !?[]u8 {
     const git_dir = try r.gitDir(io);
     defer git_dir.close(io);
-    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
     const t = index.fsmonitor_token orelse return null;
     const token = try gpa.dupe(u8, t);
@@ -291,7 +291,7 @@ test "an index git wrote with FSMN is written back byte for byte" {
     defer gpa.free(original);
     const git_dir = try pair.git.gitDir(io);
     defer git_dir.close(io);
-    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
     // The second answer changed nothing git writes the index for.
     try std.testing.expectEqualStrings("token", index.fsmonitor_token.?);
@@ -358,7 +358,7 @@ test "a program's own change source decides what status looks at" {
             defer locked_index.deinit(io_);
             const index = &locked_index.index;
             var result = try worktree.status(g, io_, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-                .rules = try repo.worktreeRules(null),
+                .rules = try repo.worktreeRules(io_, null),
                 .head_tree = try repo.headTree(io_),
                 .untracked = untracked,
                 .fsmonitor = feed.source(),

@@ -3491,7 +3491,7 @@ fn fuzzReceive(_: void, case: *shakedown.Case) anyerror!void {
     try tmp.dir.createDirPath(io, "objects/pack");
     const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
     defer objects.close(io);
-    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
     defer db.deinit(io);
     var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
     defer pack_dir.close(io);

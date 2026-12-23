@@ -96,7 +96,7 @@ pub fn toTree(
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
 
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.submodules = options.submodules;
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);

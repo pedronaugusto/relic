@@ -111,7 +111,7 @@ test "a whole commit cycle, and git agrees with every part of it" {
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
 
-    var wt_rules = try repo.worktreeRules(null);
+    var wt_rules = try repo.worktreeRules(io, null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
@@ -192,7 +192,7 @@ test "a sha256 repository this creates is one git uses" {
     defer index.deinit();
     var rules = try repo.loadIgnore(io);
     defer rules.deinit();
-    var wt_rules = try repo.worktreeRules(null);
+    var wt_rules = try repo.worktreeRules(io, null);
     wt_rules.ignore = &rules;
     _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -1399,7 +1399,7 @@ test "repository configuration edits keep their owners when allocation stops" {
             const io = std.testing.io;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var r = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .ref_format = .reftable, .odb = .{ .probe_timestamp_resolution = false } });
+            var r = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .ref_format = .reftable });
             defer r.deinit(io);
             try r.editConfig(io, &.{.{ .name = "fixture.kept", .value = "before" }}, .{});
             r.editConfig(io, &.{
@@ -1684,7 +1684,7 @@ test "a create that fails or is canceled leaves nothing in the way of the next, 
         root: Io.Dir,
         pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
         pub fn run(c: *@This(), run_io: Io) !void {
-            var repo = try repo_mod.Repository.create(std.testing.allocator, run_io, c.root, .{ .default_branch = "main", .odb = .{ .probe_timestamp_resolution = false } });
+            var repo = try repo_mod.Repository.create(std.testing.allocator, run_io, c.root, .{ .default_branch = "main" });
             repo.deinit(run_io);
         }
         pub fn check(c: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
@@ -2252,12 +2252,12 @@ test "the index is written in the version, trailer and offset extensions git's s
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(null), .programs = null });
+                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .programs = null });
                 try locked.commit(io);
             }
             const git_dir = try repo.gitDir(io);
             defer git_dir.close(io);
-            read[side] = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+            read[side] = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
         }
         defer for (&read) |*i| i.deinit();
         const theirs = &read[0];
@@ -2299,7 +2299,7 @@ test "core.ignoreStat marks what an add and a write take the stat of, as git's d
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                const rules = try native.worktreeRules(null);
+                const rules = try native.worktreeRules(io, null);
                 switch (step) {
                     .add_all, .add_changed => _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = rules, .programs = null }),
                     .checkout_index => {
@@ -2588,6 +2588,89 @@ test "core.createObject: what relic writes under either mode git reads, and a mo
     try expect.failure(error.MalformedValue, repo_mod.Repository.open(gpa, io, repo.dir, .{}));
 }
 
+/// How many calls through `faults` made, changed or removed something.
+fn writesOf(faults: *const shakedown.FaultIo) u64 {
+    var made: u64 = 0;
+    for ([_]shakedown.IoCall{
+        .dirCreateDir,        .dirCreateDirPath,   .dirCreateDirPathOpen, .dirCreateFile,
+        .dirCreateFileAtomic, .dirDeleteFile,      .dirDeleteDir,         .dirRename,
+        .dirRenamePreserve,   .dirSymLink,         .dirHardLink,          .fileWritePositional,
+        .fileSetLength,       .fileSetPermissions, .fileSetTimestamps,    .file_write_streaming,
+    }) |call| made += faults.count(call);
+    return made;
+}
+
+test "opening, reading a log and comparing trees write nothing in a read-only repository" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const diff = @import("../diff/diff.zig");
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one\n", "two\n" }) |text| {
+        try git.writeFile(io, "a", text);
+        try git.exec(io, &.{ "add", "a" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "change" });
+    }
+    const old = try git.line(io, &.{ "rev-parse", "HEAD~1^{tree}" });
+    defer gpa.free(old);
+    const new = try git.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(new);
+
+    // Every call is counted, so that a write the file system would refuse
+    // here and allow elsewhere shows.
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    var repo = try repo_mod.Repository.open(gpa, faults.io(), git.dir, .{});
+    defer repo.deinit(io);
+    var log = try repo.readLog(faults.io(), "HEAD");
+    defer log.deinit();
+    try expect.equal(@as(usize, 2), log.entries.len);
+    var changes = try diff.tree(gpa, faults.io(), repo.objectDatabase(), .{ .old = try Oid.parse(.sha1, old), .new = try Oid.parse(.sha1, new) }, .{});
+    defer changes.deinit();
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(@as(u64, 0), writesOf(faults));
+}
+
+test "how finely times are kept is measured once, by the first index, and the file that measures it goes" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a", "one\n");
+    try git.exec(io, &.{ "add", "a" });
+
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    var repo = try repo_mod.Repository.open(gpa, faults.io(), git.dir, .{});
+    defer repo.deinit(io);
+    var first = try repo.openIndex(faults.io());
+    defer first.deinit();
+    try std.testing.expect(first.timestamp_resolution.measured);
+    try std.testing.expect(first.timestamp_resolution.ns >= 1);
+    try std.testing.expect(first.timestamp_resolution.ns <= std.time.ns_per_s);
+    try expect.equal(@as(u64, 1), faults.count(.dirCreateFile));
+
+    var again = try repo.openIndexAt(faults.io(), repo.gitDirectory(), "index");
+    defer again.deinit();
+    const rules = try repo.worktreeRules(faults.io(), null);
+    const kept = try repo.timestampResolution(faults.io());
+    for ([_]fs_mod.Resolution{ again.timestamp_resolution, rules.timestamp_resolution, kept }) |resolution| {
+        try expect.equal(first.timestamp_resolution, resolution);
+    }
+    try expect.equal(@as(u64, 1), faults.count(.dirCreateFile));
+
+    var git_dir = try git.gitDir(io);
+    defer git_dir.close(io);
+    var entries = git_dir.iterate();
+    while (try entries.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "relic_tres_"));
+
+    // Where no file can be made, every nanosecond is believed.
+    var exact = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer exact.deinit(io);
+    var unwritable: testing_io.Unwritable = .init(io, .{});
+    try expect.equal(fs_mod.Resolution.nanosecond, try exact.timestampResolution(unwritable.io()));
+}
+
 test "a cancel that lands in finding a repository is returned, never taken for no repository there" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2617,17 +2700,7 @@ test "a cancel that lands in finding a repository is returned, never taken for n
         pub fn check(_: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(check_io, result, injected);
         }
-        // A cancel in the removal of the timestamp probe's file leaves it,
-        // as a leftover is left; the next run starts without it.
-        pub fn tearDown(o: *@This()) void {
-            const real = std.testing.io;
-            var objects = o.root.openDir(real, "main/.git/objects", .{ .iterate = true }) catch return;
-            defer objects.close(real);
-            var it = objects.iterate();
-            while (it.next(real) catch return) |entry| {
-                if (std.mem.startsWith(u8, entry.name, "relic_tres_")) objects.deleteFile(real, entry.name) catch return;
-            }
-        }
+        pub fn tearDown(_: *@This()) void {}
     };
     for ([_][]const u8{ "main/a/b", "linked/c" }) |from| {
         var open: Open = .{ .root = tmp.dir, .from = from };

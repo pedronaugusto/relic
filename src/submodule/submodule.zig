@@ -1020,7 +1020,7 @@ fn inspectRepository(
     defer attrs.deinit();
     var filters = try loadFilters(arena, gpa, io, sub, options.filters);
     defer filters.deinit(io);
-    var rules = try sub.worktreeRules(&filters.drivers);
+    var rules = try sub.worktreeRules(io, &filters.drivers);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
 
@@ -1658,7 +1658,7 @@ pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const
     defer attrs.deinit();
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.attrs = &attrs;
     rules.required_filters = required;
     return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.programs }, rules);
@@ -2493,7 +2493,7 @@ fn checkoutCommit(
     defer ignore_rules.deinit();
     var attrs = try sub.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try sub.worktreeRules(using.filters);
+    var rules = try sub.worktreeRules(io, using.filters);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
 
@@ -2844,7 +2844,7 @@ pub const Mover = struct {
             defer ignore_rules.deinit();
             var attrs = try sub.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try sub.worktreeRules(&filters.drivers);
+            var rules = try sub.worktreeRules(io, &filters.drivers);
             rules.ignore = &ignore_rules;
             rules.attrs = &attrs;
             rules.submodules = nested.submodules();

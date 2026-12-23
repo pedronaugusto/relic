@@ -89,7 +89,7 @@ fn row0() !void {
     defer rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules(null);
+    var wt_rules = try repo.worktreeRules(io, null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
@@ -149,7 +149,7 @@ fn row0() !void {
         fileCount(),
         directoryCount(),
         dir_scan.armFor(gpa, io, repo.workDirectory().?),
-        repo.objectDatabase().timestamp_resolution.ns,
+        (try repo.timestampResolution(io)).ns,
         cold_add_ms,
         warm_add_ms,
         cold_tree_ms,
@@ -405,7 +405,7 @@ fn row3() !void {
         defer repo.deinit(io);
         var rules = try repo.loadIgnore(io);
         defer rules.deinit();
-        var wt_rules = try repo.worktreeRules(null);
+        var wt_rules = try repo.worktreeRules(io, null);
         wt_rules.ignore = &rules;
         var index = try repo.openIndex(io);
         defer index.deinit();
@@ -668,7 +668,7 @@ fn row5() !void {
             defer rules.deinit();
             var attrs = try p.repo.loadAttrs(benchmark_io);
             defer attrs.deinit();
-            var wt_rules = try p.repo.worktreeRules(null);
+            var wt_rules = try p.repo.worktreeRules(benchmark_io, null);
             wt_rules.ignore = &rules;
             wt_rules.attrs = &attrs;
             var result = try worktree.status(std.heap.smp_allocator, benchmark_io, p.repo.workDirectory().?, .{ .index = p.index, .db = p.repo.objectDatabase() }, .{

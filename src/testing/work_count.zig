@@ -50,7 +50,7 @@ test "staging and cache-tree reuse count only the work they need" {
     defer rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules(null);
+    var wt_rules = try repo.worktreeRules(io, null);
     wt_rules.ignore = &rules;
     wt_rules.attrs = &attrs;
 
@@ -411,7 +411,7 @@ test "loose and packed staging count object writes and deltas reduce pack bytes"
         defer repo.deinit(io);
         var rules = try repo.loadIgnore(io);
         defer rules.deinit();
-        var wt_rules = try repo.worktreeRules(null);
+        var wt_rules = try repo.worktreeRules(io, null);
         wt_rules.ignore = &rules;
         var index = try repo.openIndex(io);
         defer index.deinit();

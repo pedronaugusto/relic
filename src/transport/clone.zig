@@ -1314,7 +1314,7 @@ fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Opt
     else
         Filters{ .drivers = try repo.loadFilters(io, .{}) };
     defer filters.deinit(io);
-    var rules = try repo.worktreeRules(&filters.drivers);
+    var rules = try repo.worktreeRules(io, &filters.drivers);
     rules.attrs = &attrs;
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);

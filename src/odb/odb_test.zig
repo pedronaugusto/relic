@@ -23,7 +23,7 @@ const io = testing.io;
 fn openDatabase(repo: *testgit.Repo) !Odb {
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    return Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    return Odb.open(gpa, io, git_dir, .sha1, .{});
 }
 
 /// `text` in the file `path`, committed.
@@ -398,7 +398,7 @@ test "an object past the whole-read limit is made durable unread" {
     try commitFile(&repo, "big", &big);
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false, .max_object_bytes = .fromRaw(1024) });
+    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .max_object_bytes = .fromRaw(1024) });
     defer db.deinit(io);
     try expect.failure(error.ObjectTooLarge, db.read(io, blobName(&big)));
     try db.makeDurable(io, &.{try revision(&repo, "HEAD")});
@@ -492,7 +492,7 @@ test "verifying a pack holds its budget and an object more, however small its ob
     var counting: shakedown.alloc.Counting = .init(gpa);
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{});
     defer db.deinit(io);
     counting.resetPeak();
     const before = counting.live_bytes;
@@ -510,7 +510,6 @@ test "a fan-out directory emptied into a pack is not left to sync" {
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try Odb.open(gpa, io, git_dir, .sha1, .{
-        .probe_timestamp_resolution = false,
         .fsync = .{ .components = .initOne(.loose_object), .method = .batch },
     });
     defer db.deinit(io);
@@ -586,7 +585,6 @@ test "a pack goes only after the loose objects that replace it are durable" {
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try Odb.open(gpa, refused, git_dir, .sha1, .{
-        .probe_timestamp_resolution = false,
         .fsync = .{ .components = .initOne(.loose_object), .method = .batch },
     });
     defer db.deinit(refused);
@@ -625,7 +623,7 @@ test "collecting a packed repository's trees holds one of them at a time" {
     var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{});
     defer db.deinit(io);
     counting.resetPeak();
     const before = counting.live_bytes;
@@ -656,7 +654,7 @@ test "collecting loose trees on one task holds one of them at a time" {
     var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(counting.allocator(), io, git_dir, .sha1, .{});
     defer db.deinit(io);
     counting.resetPeak();
     const before = counting.live_bytes;
@@ -684,7 +682,7 @@ test "a pack of packed objects is written without looking for one of them loose"
     const counted = faults.io();
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, counted, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, counted, git_dir, .sha1, .{});
     defer db.deinit(counted);
     var entries: [oids.len]odb_mod.PackEntry = undefined;
     for (&entries, oids) |*entry, oid| entry.* = .{ .oid = oid };
@@ -711,7 +709,7 @@ test "a multi-pack index is read again only when it is another one" {
     const watched = faults.io();
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, watched, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, watched, git_dir, .sha1, .{});
     defer db.deinit(watched);
     try expect.equal(@as(usize, 1), db.multiPackIndexCount());
 
@@ -788,7 +786,7 @@ test "a bitmap is opened beside the indexes the database holds, which are read o
         const faults = try shakedown.FaultIo.init(gpa, io, .{ .track_paths = false });
         defer faults.deinit();
         const watched = faults.io();
-        var db = try Odb.open(gpa, watched, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try Odb.open(gpa, watched, git_dir, .sha1, .{});
         defer db.deinit(watched);
         try expect.equal(@as(usize, @intFromBool(many)), db.multiPackIndexCount());
         const unread = [_]shakedown.IoPlan.Entry{
@@ -959,7 +957,7 @@ test "a short name in capitals finds a loose object where names have a case" {
     defer faults.deinit();
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, faults.io(), git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, faults.io(), git_dir, .sha1, .{});
     defer db.deinit(faults.io());
     // ce013625030ba8dba906f756967f9e9ca394464a
     const oid = try db.write(faults.io(), .blob, "hello\n");
@@ -1066,7 +1064,7 @@ test "a streamed object is compressed as core.looseCompression says" {
         defer repo.deinit();
         const git_dir = try repo.gitDir(io);
         defer git_dir.close(io);
-        var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false, .packing = .{ .loose_compression = level } });
+        var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .packing = .{ .loose_compression = level } });
         defer db.deinit(io);
         const oid = try streamBlob(&db, &text, false);
         const path = try loosePath(oid);

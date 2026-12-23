@@ -247,7 +247,7 @@ fn run(
     // it; without one, every entry is compared.
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
 
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
@@ -304,7 +304,7 @@ pub fn fastForward(
     if (repo.workDirectory() == null) return error.BareRepository;
     try readyIndex(io, repo.objectDatabase(), index, options.blocked);
     const exact = try indexDiffers(arena, io, repo.objectDatabase(), index, inputs.old) == null;
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
@@ -339,7 +339,7 @@ pub fn applyOctopus(
     try readyIndex(io, db, index, options.blocked);
     const ours = try repo.commitTree(io, head);
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
@@ -911,7 +911,7 @@ fn inMemory(gpa: Allocator, io: Io, repo: *Repository, what: InMemory, options: 
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.required_filters = try repo.requiredFilters(arena);
     var machinery: Machinery = undefined;
     try machinery.init(gpa, arena, io, repo, repo.workDirectory(), .{ .rules = rules, .options = options });

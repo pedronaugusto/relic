@@ -77,7 +77,7 @@ test "history is whole when everything past what is known is here, and what is k
             var path_buf: [80]u8 = undefined;
             try git_dir.deleteFile(io, try std.mem.print(&path_buf, "objects/{s}/{s}", .{ text[0..2], text[2..] }));
         }
-        var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
         defer db.deinit(io);
         try expect.equal(case.whole, try whole(gpa, io, &db, commits[2..3], case.known));
     }
@@ -101,7 +101,7 @@ test "a tag among what is known whose target is not here is passed over, as git'
     defer git_dir.close(io);
     var path_buf: [80]u8 = undefined;
     try git_dir.deleteFile(io, try std.mem.print(&path_buf, "objects/{s}/{s}", .{ target[0..2], target[2..] }));
-    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     const tips = [_]Oid{try .parse(.sha1, commit)};
     const known = [_]Oid{try .parse(.sha1, tag)};

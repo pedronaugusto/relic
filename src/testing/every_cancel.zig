@@ -11,6 +11,7 @@ const testing = std.testing;
 const shakedown = @import("shakedown");
 
 const testgit = @import("git.zig");
+const testing_io = @import("io.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const describe = @import("../rev_walk/describe.zig");
@@ -113,17 +114,18 @@ const Sweep = struct {
 
     pub fn run(s: *Sweep, io: Io) !void {
         const gpa = testing.allocator;
-        // The probe measures the real disk's clock, which no two runs share.
         const dir = if (s.copy) |c| c.dir else s.git.dir;
-        var repo = try repo_mod.Repository.open(gpa, io, dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+        var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
+        var unwritable: testing_io.Unwritable = .init(testing.io, .{});
+        _ = try repo.timestampResolution(unwritable.io());
         switch (s.op) {
             .open => {},
             .status => {
                 var index = try repo.openIndex(io);
                 defer index.deinit();
                 var status = try worktree.status(gpa, io, s.git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
-                    .rules = try repo.worktreeRules(null),
+                    .rules = try repo.worktreeRules(io, null),
                     .head_tree = try repo.headTree(io),
                     .programs = null,
                 });
@@ -152,7 +154,7 @@ const Sweep = struct {
             .add, .commit => {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
                 try locked.commit(io);
                 if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false, .filters = null, .programs = null });
             },
@@ -160,7 +162,7 @@ const Sweep = struct {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
                 const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}", .{});
-                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(null), .programs = null });
+                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(io, null), .programs = null });
                 try locked.commit(io);
             },
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),

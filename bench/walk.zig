@@ -122,7 +122,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     scratchgit.environment = init.minimal.environ;
     var scratch = try scratchgit.Repo.init(gpa, io);
     defer scratch.deinit();
-    var repo = try api.repo.Repository.open(gpa, io, scratch.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var repo = try api.repo.Repository.open(gpa, io, scratch.dir, .{});
     defer repo.deinit(io);
     const db = repo.objectDatabase();
     // A smoke run, which only checks that each row works, writes a short

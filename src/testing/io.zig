@@ -72,6 +72,16 @@ fn readUnknown(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.
     return n;
 }
 
+/// The base, in which no file can be created. `timestampResolution` asked
+/// through it takes the repository's directory as exact and keeps that, so
+/// what a test then stops at every call, or counts, never measures the
+/// real disk's clock, which no two runs share.
+pub const Unwritable = shakedown.Layer(struct { unused: u8 = 0 }, .{ .dirCreateFile = refuseCreate });
+
+fn refuseCreate(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    return error.AccessDenied;
+}
+
 /// The next client of a test's server, the caller's to close, or `null`
 /// where the server's loop is to end: its task canceled, or an accept that
 /// failed, which is said, since every client after it waits unanswered. A

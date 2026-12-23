@@ -758,9 +758,10 @@ test "a cancel that lands in looking for a stray am directory is returned, not t
             try q.git.writeFile(std.testing.io, ".git/rebase-apply/patch", "stray\n");
         }
         pub fn run(q: *@This(), io: Io) !void {
-            // The probe measures the real disk's clock, which no two runs share.
-            var repo = try repo_mod.Repository.open(std.testing.allocator, io, q.git.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+            var repo = try repo_mod.Repository.open(std.testing.allocator, io, q.git.dir, .{});
             defer repo.deinit(io);
+            var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
+            _ = try repo.timestampResolution(unwritable.io());
             try am.quit(io, &repo);
         }
         pub fn check(_: *@This(), io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {

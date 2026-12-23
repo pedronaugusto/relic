@@ -35,7 +35,7 @@ fn ours(gpa: std.mem.Allocator, io: std.Io, git: *testgit.Repo) ![]u8 {
     defer ignore_rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     var result = try checkout.status(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{

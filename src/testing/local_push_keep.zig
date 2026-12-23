@@ -65,7 +65,7 @@ test "local push retains its pack through collection failure and cancellation" {
             try source.exec(io, &.{ "commit", "-qm", "push" });
             const head = try source.line(io, &.{ "rev-parse", "HEAD" });
             defer gpa.free(head);
-            var from = try repo_mod.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+            var from = try repo_mod.Repository.open(gpa, io, source.dir, .{});
             defer from.deinit(io);
             const oid = try hash.Oid.parse(from.objectFormat(), head);
             var objects = try from.objectDatabase().collectReachable(io, &.{oid}, .{});

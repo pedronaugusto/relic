@@ -104,7 +104,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         defer gpa.free(body);
         try source.writeFile(io, name, body);
     }
-    var repo = try relic.repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var repo = try relic.repo.Repository.open(gpa, io, source.dir, .{});
     defer repo.deinit(io);
     var context: Context = .{ .gpa = gpa, .io = io, .text = text, .repo = &repo, .applying = applying };
     var buffer: [4096]u8 = undefined;

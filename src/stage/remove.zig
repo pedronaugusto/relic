@@ -155,7 +155,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     outcome.sparse_only = try sparse_only.toOwnedSlice(arena);
     if (!seen_any) return outcome;
 
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
     rules.attrs = &attrs;

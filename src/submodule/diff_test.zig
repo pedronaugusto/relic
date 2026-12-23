@@ -134,16 +134,7 @@ test "a cancel that lands in writing a submodule's log is returned, not written 
         pub fn check(_: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(check_io, result, injected);
         }
-        // A cancel in the removal of the submodule's timestamp probe file
-        // leaves it, as a leftover is left; the next run starts without it.
-        pub fn tearDown(w: *@This()) void {
-            var objects = w.root.openDir(io, ".git/modules/sub/objects", .{ .iterate = true }) catch return;
-            defer objects.close(io);
-            var it = objects.iterate();
-            while (it.next(io) catch return) |entry| {
-                if (std.mem.startsWith(u8, entry.name, "relic_tres_")) objects.deleteFile(io, entry.name) catch return;
-            }
-        }
+        pub fn tearDown(_: *@This()) void {}
     };
     var w: Write = .{ .root = git.dir, .changes = changes.items };
     try testing_io.everyCancel(gpa, io, &w);

@@ -31,7 +31,7 @@ const Corpus = struct {
         c.objects = try c.tmp.dir.openDir(io, "objects", .{ .iterate = true });
         errdefer c.deinit(gpa, io);
 
-        var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{});
         defer db.deinit(io);
         var prng: std.Random.DefaultPrng = .init(0x9ac4);
         const random = prng.random();
@@ -71,7 +71,7 @@ const Corpus = struct {
     /// The pack goes outside the database, whose objects stay loose for the
     /// next write to read.
     fn write(c: *Corpus, gpa: std.mem.Allocator, io: Io, options: odb_mod.PackOptions) !pack_mod.WriteReport {
-        var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{});
         defer db.deinit(io);
         var pack_dir = try c.tmp.dir.openDir(io, "written", .{ .iterate = true });
         defer pack_dir.close(io);
@@ -188,7 +188,7 @@ test "the tasks allocate nothing, and a batch holds no more than its budget" {
     var entries: std.ArrayList(odb_mod.PackEntry) = .empty;
     defer entries.deinit(gpa);
     {
-        var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
         defer db.deinit(io);
         var prng: std.Random.DefaultPrng = .init(0xb0d9);
         const noise = try gpa.alloc(u8, 64 * 1024);
@@ -209,7 +209,7 @@ test "the tasks allocate nothing, and a batch holds no more than its budget" {
     for ([_]usize{ 256 * 1024, 64 << 20 }, &runs) |budget, *run| {
         var counting: OneThread = .{ .child = gpa, .owner = std.Thread.getCurrentId() };
         const counted = counting.allocator();
-        var db = try odb_mod.Odb.openAt(counted, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(counted, io, objects, .sha1, .{});
         defer db.deinit(io);
         var pack_dir = try objects.openDir(io, "pack", .{ .iterate = true });
         defer pack_dir.close(io);
@@ -329,7 +329,7 @@ test "objects repacked from packs are read by several tasks, and the pack is the
     defer corpus.deinit(gpa, io);
     {
         // Everything into one pack, and nothing left loose.
-        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{});
         defer db.deinit(io);
         _ = try db.packLoose(io, .{});
     }
@@ -338,7 +338,7 @@ test "objects repacked from packs are read by several tasks, and the pack is the
     const Repack = struct {
         fn write(c: *Corpus, a: std.mem.Allocator, opened: Io, read: Io, threads: u16) !pack_mod.WriteReport {
             // One block cached, so that reading is reading the file.
-            var db = try odb_mod.Odb.openAt(a, opened, c.objects, .sha1, .{ .probe_timestamp_resolution = false, .pack_read_cache_bytes = .fromRaw(0) });
+            var db = try odb_mod.Odb.openAt(a, opened, c.objects, .sha1, .{ .pack_read_cache_bytes = .fromRaw(0) });
             defer db.deinit(opened);
             var collected = try db.collectAll(opened, .{});
             defer collected.deinit();
@@ -453,7 +453,7 @@ test "the tasks read the next batch while one is searched, and the pack is the s
     // Headers given, as `collectLoose` gives them, so that the only loose
     // opens are the bodies'.
     {
-        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{});
         defer db.deinit(io);
         for (corpus.entries.items) |*entry| entry.header = try db.readHeader(io, entry.oid);
     }
@@ -465,7 +465,7 @@ test "the tasks read the next batch while one is searched, and the pack is the s
         var phases: Phases = .{};
         var watch: Phases.Watch = .init(base, .{ .phases = &phases });
         var spy: Phases.Spy = .{ .child = gpa, .phases = &phases };
-        var db = try odb_mod.Odb.openAt(spy.allocator(), io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(spy.allocator(), io, corpus.objects, .sha1, .{});
         defer db.deinit(io);
         var sink: Phases.Sink = .{ .phases = &phases };
         const report = try db.writePackTo(watch.io(), &sink.writer, corpus.entries.items, options);
@@ -484,7 +484,7 @@ test "collecting loose objects reads their trees on several tasks and hints as o
     defer corpus.deinit(gpa, io);
     {
         // Trees naming the blobs, each version of each file in one of them.
-        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+        var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{});
         defer db.deinit(io);
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(gpa);
@@ -500,7 +500,7 @@ test "collecting loose objects reads their trees on several tasks and hints as o
     }
 
     var single: Io.Threaded = .init_single_threaded;
-    var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, io, corpus.objects, .sha1, .{});
     defer db.deinit(io);
     var serial_tasks: Tasks = .init(io, .{});
     var serial = try db.collectLoose(serial_tasks.io(), .{ .threads = 1 });
@@ -638,7 +638,7 @@ test "the searching tasks enter the database's allocator one at a time" {
     var corpus = try groupedCorpus(gpa, io);
     defer corpus.deinit(gpa, io);
     var one: OneAtATime = .{ .child = gpa };
-    var db = try odb_mod.Odb.openAt(one.allocator(), io, corpus.objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(one.allocator(), io, corpus.objects, .sha1, .{});
     defer db.deinit(io);
     var pack_dir = try corpus.objects.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
@@ -741,7 +741,7 @@ fn repackInto(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, out_name: []c
     defer git_dir.close(io);
     var objects = try git_dir.openDir(io, "objects", .{ .iterate = true });
     defer objects.close(io);
-    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
     defer db.deinit(io);
     var collected = try db.collectAll(io, .{});
     defer collected.deinit();
@@ -872,7 +872,7 @@ test "verifying a database checks its packs' entries on several tasks" {
     var objects = try git_dir.openDir(io, "objects", .{ .iterate = true });
     defer objects.close(io);
 
-    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, io, objects, .sha1, .{});
     defer db.deinit(io);
     var pack_dir = try objects.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);

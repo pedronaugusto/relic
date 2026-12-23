@@ -1246,7 +1246,7 @@ fn changesIn(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index,
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.attrs = &attrs;
     return worktree.status(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{
         .rules = rules,

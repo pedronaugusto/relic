@@ -582,7 +582,7 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
     defer attrs.deinit();
     const required = try repo.requiredFilters(gpa);
     defer gpa.free(required);
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.attrs = &attrs;
     rules.required_filters = required;
     var submodules: Submodules = .init(gpa, wt, options.submodules);

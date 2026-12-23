@@ -1755,7 +1755,7 @@ pub const Server = struct {
         // `diff-index --quiet --cached --ignore-submodules HEAD`.
         const changes = deploy: {
             const wt_dir = repo.workDirectory() orelse break :deploy error.BareRepository;
-            var rules = try repo.worktreeRules(&filters.drivers);
+            var rules = try repo.worktreeRules(s.io, &filters.drivers);
             var attrs = try repo.loadAttrs(s.io);
             defer attrs.deinit();
             rules.attrs = &attrs;

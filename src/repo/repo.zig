@@ -304,6 +304,8 @@ const RepositoryData = struct {
     fsync: fs.Fsync = .default,
     /// What `lfsconfigText` last found, and what it was found from.
     lfsconfig_cache: aegis.BlockingGuarded(?LfsconfigCache) = .init(null),
+    /// What `Repository.timestampResolution` measured; `null` until asked.
+    timestamp_resolution: aegis.BlockingGuarded(?fs.Resolution) = .init(null),
     /// The engines' `core` settings, from the published configuration.
     settings: Settings = undefined,
     /// The shallow file as it was read or last written: a write over
@@ -1972,7 +1974,7 @@ pub const Repository = struct {
     /// over, so it is said and never left out. Invalid settings and resource
     /// failures are returned instead of replacing the configured policy with
     /// defaults.
-    pub fn worktreeRules(repo: *const Repository, filters: ?*const filter.Drivers) Self.Error!worktree.Rules {
+    pub fn worktreeRules(repo: *Repository, io: Io, filters: ?*const filter.Drivers) Self.Error!worktree.Rules {
         return .{
             .filters = filters,
             .core = try repo.coreSettings(),
@@ -1982,7 +1984,7 @@ pub const Repository = struct {
             .trust_ctime = repo.data().settings.trust_ctime,
             .ignore_stat = repo.data().settings.ignore_stat,
             .hide_dot_files = repo.data().settings.hide_dot_files,
-            .timestamp_resolution = repo.data().odb.timestamp_resolution,
+            .timestamp_resolution = try repo.timestampResolution(io),
             .big_file_bytes = repo.data().odb.packOptions().big_file_bytes,
             .file_mode = repo.data().settings.file_mode,
             .symlinks = repo.data().settings.symlinks,
@@ -2341,7 +2343,7 @@ pub const Repository = struct {
                 attrs = try repo.loadRacyAttrs(io, &locked.index);
                 // No filter runs: a filtered file that is racily clean
                 // counts as changed, and is looked at again.
-                var rules = try repo.worktreeRules(null);
+                var rules = try repo.worktreeRules(io, null);
                 rules.attrs = if (attrs) |*a| a else null;
                 check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules, .db = repo.objectDatabase() };
                 options.racy = check.racy();
@@ -2376,9 +2378,24 @@ pub const Repository = struct {
         return .{ .index = index, .lock = lock, .buffer = buffer, .repo = repo };
     }
 
-    /// How this repository's index file is read.
-    fn indexReadOptions(repo: *const Repository) index_mod.ReadOptions {
-        return .{ .git_dir = .of(repo.gitDirectory()), .kind = repo.objectFormat(), .timestamp_resolution = repo.data().odb.timestamp_resolution, .protect = repo.settings().protect };
+    /// How finely the git directory's filesystem keeps times, which is how
+    /// much of an index's times to believe. Measured once, at the first
+    /// call, by writing and removing a file; a directory that cannot be
+    /// written is taken as exact. `openIndex`, `openIndexAt`, `lockIndex`
+    /// and `worktreeRules` ask it; `open` never does.
+    pub fn timestampResolution(repo: *Repository, io: Io) Io.Cancelable!fs.Resolution {
+        var guard = try repo.data().timestamp_resolution.acquire(io);
+        defer guard.deinit(io);
+        const kept = guard.value();
+        if (kept.*) |measured| return measured;
+        const measured = try fs.probeTimestampResolution(io, repo.gitDirectory());
+        kept.* = measured;
+        return measured;
+    }
+
+    /// How this repository's index files are read.
+    fn indexReadOptions(repo: *const Repository, resolution: fs.Resolution) index_mod.ReadOptions {
+        return .{ .git_dir = .of(repo.gitDirectory()), .kind = repo.objectFormat(), .timestamp_resolution = resolution, .protect = repo.settings().protect };
     }
 
     /// The stores a revision expression is read against (`rev_parse`).
@@ -2389,14 +2406,15 @@ pub const Repository = struct {
             .odb = repo.objectDatabase(),
             .refs = repo.refStore(),
             .commits = &repo.data().commits,
-            .index = repo.indexReadOptions(),
+            // `:<path>` compares no times.
+            .index = repo.indexReadOptions(.nanosecond),
         };
     }
 
     /// Read the index, its untracked cache made, kept or dropped as
     /// `core.untrackedCache` says (git's `tweak_untracked_cache`).
     pub fn openIndex(repo: *Repository, io: Io) index_mod.ReadError!index_mod.Index {
-        var index = try index_mod.Index.read(repo.data().gpa, io, repo.gitDirectory(), "index", repo.indexReadOptions());
+        var index = try index_mod.Index.read(repo.data().gpa, io, repo.gitDirectory(), "index", repo.indexReadOptions(try repo.timestampResolution(io)));
         errdefer index.deinit();
         try repo.tweakUntrackedCache(&index);
         return index;
@@ -2435,7 +2453,7 @@ pub const Repository = struct {
         dir: Io.Dir,
         sub_path: []const u8,
     ) index_mod.ReadError!index_mod.Index {
-        var index = try index_mod.Index.read(repo.data().gpa, io, dir, sub_path, .{ .git_dir = .of(repo.gitDirectory()), .kind = repo.objectFormat(), .protect = repo.settings().protect });
+        var index = try index_mod.Index.read(repo.data().gpa, io, dir, sub_path, repo.indexReadOptions(try repo.timestampResolution(io)));
         errdefer index.deinit();
         try repo.tweakUntrackedCache(&index);
         return index;
@@ -2730,8 +2748,8 @@ test "a malformed core setting is refused when it is published, as git dies read
         fn core(r: *const Self.Repository) !attributes.CoreSettings {
             return r.coreSettings();
         }
-        fn rules(r: *const Self.Repository) !worktree.Rules {
-            return r.worktreeRules(null);
+        fn rules(r: *Self.Repository) !worktree.Rules {
+            return r.worktreeRules(std.testing.io, null);
         }
     };
     const gpa = std.testing.allocator;

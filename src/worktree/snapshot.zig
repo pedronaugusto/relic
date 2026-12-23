@@ -146,11 +146,11 @@ pub const Store = struct {
             if (drivers.?.native_driver) |implementation| implementation.retarget(store.dir.borrow().*);
         }
         const filters: ?*const filter.Drivers = if (drivers) |*d| d else null;
-        var rules = if (source_repo) |r| try r.worktreeRules(filters) else worktree.Rules{ .filters = null };
+        var rules = if (source_repo) |r| try r.worktreeRules(io, filters) else worktree.Rules{ .filters = null };
         rules.ignore = &ignored;
         rules.attrs = &attrs;
         var staged = if (source_repo) |r|
-            try index.Index.read(store.gpa, io, r.gitDirectory(), "index", .{ .git_dir = .of(r.gitDirectory()), .kind = r.objectFormat(), .timestamp_resolution = r.objectDatabase().timestamp_resolution })
+            try index.Index.read(store.gpa, io, r.gitDirectory(), "index", .{ .git_dir = .of(r.gitDirectory()), .kind = r.objectFormat(), .timestamp_resolution = try r.timestampResolution(io) })
         else
             index.Index.initEmpty(store.gpa, store.db.objectFormat());
         defer staged.deinit();

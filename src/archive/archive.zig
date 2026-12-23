@@ -1140,7 +1140,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         try worktree.addTreeAttributes(a, io, db, &attrs, &flat);
     }
     // For `core` alone: the session below is given the drivers.
-    const rules = try repo.worktreeRules(null);
+    const rules = try repo.worktreeRules(io, null);
     var configured: ?content_filter.Drivers = if (options.filters == null) try repo.loadFilters(io, .{}) else null;
     defer if (configured) |*drivers| drivers.deinit(io);
     var conv: convert.Session = .open(gpa, io, .{

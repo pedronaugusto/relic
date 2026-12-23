@@ -190,7 +190,7 @@ test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don
             defer attrs.deinit();
             var drivers = try repo.loadFilters(io, .{});
             defer drivers.deinit(io);
-            var rules = try repo.worktreeRules(null);
+            var rules = try repo.worktreeRules(io, null);
             rules.attrs = &attrs;
             rules.filters = &drivers;
             var index = index_mod.Index.initEmpty(gpa, .sha1);
@@ -237,7 +237,7 @@ test "CVE-2021-21300 by named paths: writePaths writes no delayed file through a
         defer attrs.deinit();
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
-        var rules = try repo.worktreeRules(null);
+        var rules = try repo.worktreeRules(io, null);
         rules.attrs = &attrs;
         rules.filters = &drivers;
         var index = index_mod.Index.initEmpty(gpa, .sha1);

@@ -33,6 +33,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.OpenOptions` and `CreateOptions` have one field `user_config: config.Sources` for `system_config`, `xdg_config`, `global_config`, `config_overrides`, `config_pairs` and `home`. Migration: `.user_config = locations.sources()`, or `.user_config = .{ .system, .xdg, .global, .command, .pairs, .home }`.
 - `transport.clone.Options.home` is `user_config.home`. Migration: `Locations.sources` sets it; drop the field.
 - `config.Context.home` is `config.Sources.home`, and `config.Config.openFile` takes `config.FileOptions`. Migration: move `home` into the sources, and write `openFile(gpa, io, path, .{ .level = level, .context = context, .home = home })`.
+- `odb.Options.probe_timestamp_resolution` is gone: opening never measures. Migration: drop the field.
+- `odb.Odb.timestamp_resolution` is `repo.Repository.timestampResolution(io)`. Migration: call it on the repository.
+- `index.ReadOptions.timestamp_resolution` is required. Migration: pass `try repo.timestampResolution(io)` for a repository's index, and `.nanosecond` where no times are compared.
+- `repo.Repository.worktreeRules` takes `io` before the filters. Migration: `repo.worktreeRules(io, filters)`.
 
 ### Added
 
@@ -44,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.date`: the clock and zone a date is read against, expiries, and how a date is shown.
 - `clock` in `rev_walk.describe.Options`, `rev_walk.last_modified.Options`, `rev_walk.path_walk.Options`, `transport.backfill.Options` and `transport.bundle.CreateRequest`.
 - `config.Sources.home`, filled by `config.user.Locations.sources`.
+- `repo.Repository.timestampResolution`: how finely the git directory's file system keeps times, measured once.
 
 ### Changed
 
@@ -65,6 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - grep, diff, fetch and push open a submodule with the person's configuration, as git does.
 - `~/` in `http.sslCAInfo` and the other `http.*` paths is found from the configuration's home directory when no environment is given.
 - On Windows a path with `\` in `OpenOptions.path` matches an `includeIf "gitdir:"` by the link it came through.
+- Opening a repository, reading a log and comparing trees write no file.
 
 ## [0.31.1] - 2026-12-23
 

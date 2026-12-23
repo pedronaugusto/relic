@@ -713,12 +713,16 @@ pub const ResolveUndo = struct {
 const ieot_version: u32 = 1;
 
 /// How an index is written.
-/// Where split-index files live, the object format and an optional measured
-/// filesystem timestamp resolution. Without a measurement, read probes it.
+/// Where split-index files live, the object format and how finely the
+/// file's filesystem keeps times.
 pub const ReadOptions = struct {
     git_dir: ?aegis.own.Unowned(Io.Dir) = null,
     kind: Kind,
-    timestamp_resolution: ?fs.Resolution = null,
+    /// How much of the file's own time the racy rule may believe:
+    /// `Repository.timestampResolution` for a repository's index, `.second`
+    /// for one elsewhere whose filesystem is not known, and `.nanosecond`
+    /// where no times are compared.
+    timestamp_resolution: fs.Resolution,
     /// What `Index.add` refuses, as `core.protectNTFS` and `core.protectHFS`
     /// say; git's defaults unless given.
     protect: names_path.Protect = .{},
@@ -822,7 +826,7 @@ pub const Index = struct {
     racy_cutoff_sec: u32 = 0,
     racy_cutoff_nsec: u32 = 0,
     /// How fine a modification time the filesystem holding this index
-    /// records, measured when it was read. It decides how much of an entry's
+    /// records, as `ReadOptions` gave it. It decides how much of an entry's
     /// nanosecond field the racy rule is allowed to believe.
     timestamp_resolution: fs.Resolution = .nanosecond,
     /// The split index this was read as, or is to be written as: git's
@@ -902,7 +906,6 @@ pub const Index = struct {
     pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, options: ReadOptions) Self.ReadError!Index {
         const git_dir = if (options.git_dir) |kept| kept.get() else dir;
         const kind = options.kind;
-        const timestamp_resolution = options.timestamp_resolution;
         const file = (try fs.readFileStated(gpa, io, dir, sub_path, 1 << 31)) orelse {
             var empty = initEmpty(gpa, kind);
             empty.protect = options.protect;
@@ -917,11 +920,7 @@ pub const Index = struct {
         // The time of the file these entries came from, whatever a writer
         // has put at its name since.
         index.datedBy(file.stat);
-        // How much of that cutoff's nanoseconds means anything is a property
-        // of the filesystem, and it is measured rather than assumed. It is
-        // measured here because this is where the cutoff is taken and
-        // because it is the filesystem the cutoff came from.
-        index.timestamp_resolution = timestamp_resolution orelse try fs.probeTimestampResolution(io, dir);
+        index.timestamp_resolution = options.timestamp_resolution;
 
         if (index.split) |split| if (split.base) |base| {
             try index.mergeShared(gpa, io, git_dir, base);
@@ -2355,7 +2354,7 @@ test "a rebuild that meets a conflict leaves the directory above it invalid and 
     const entries = [_]Entry{.{ .path = "dir/a.txt", .oid = Oid.zero(.sha1), .mode = .file, .stage = 2 }};
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var db = try odb_mod.Odb.openAt(gpa, std.testing.io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, std.testing.io, tmp.dir, .sha1, .{});
     defer db.deinit(std.testing.io);
     try expect.failure(error.CorruptCacheTree, tree.rebuild(std.testing.io, &entries, &db));
     try std.testing.expect(!tree.root.isValid());
@@ -2370,7 +2369,7 @@ test "a rebuild into a pack that meets a conflict leaves no directory naming a t
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var db = try odb_mod.Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.openAt(gpa, io, tmp.dir, .sha1, .{});
     defer db.deinit(io);
     var tree = try CacheTree.empty(gpa);
     defer tree.deinit();
@@ -2799,23 +2798,6 @@ test "the racy rule uses the resolution the filesystem was measured to have" {
     try std.testing.expect(index.isRacy(close));
 }
 
-test "an index read from a disk measures the filesystem it was read from" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var written: Index = .initEmpty(gpa, .sha1);
-    defer written.deinit();
-    try written.write(io, tmp.dir, "index", .{});
-
-    var index = try Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 });
-    defer index.deinit();
-    try std.testing.expect(index.timestamp_resolution.measured);
-    try std.testing.expect(index.timestamp_resolution.ns >= 1);
-    try std.testing.expect(index.timestamp_resolution.ns <= std.time.ns_per_s);
-}
-
 /// An Io that puts "index.new" in the place of "index" as the first file
 /// is closed: another writer's rename between a read of the file and
 /// whatever looks at its name next.
@@ -2902,7 +2884,7 @@ test "an index git writes with names only Windows refuses is read, as git reads 
     defer gpa.free(listed);
     var git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var index = try Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    var index = try Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
     var ours: std.ArrayList(u8) = .empty;
     defer ours.deinit(gpa);
@@ -2962,7 +2944,7 @@ test "a split index is checked once merged: no empty name, no name twice, and th
         const linked = try withLink(gpa, plain, base);
         defer gpa.free(linked);
         try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = linked });
-        try expect.failure(case.err, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+        try expect.failure(case.err, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1, .timestamp_resolution = .nanosecond }));
     }
 
     // A shared file under a name its checksum is not.
@@ -2977,7 +2959,7 @@ test "a split index is checked once merged: no empty name, no name twice, and th
     const linked = try withLink(gpa, plain, other);
     defer gpa.free(linked);
     try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = linked });
-    try expect.failure(error.ChecksumMismatch, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+    try expect.failure(error.ChecksumMismatch, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1, .timestamp_resolution = .nanosecond }));
 }
 
 test "a split index's link is held to its shared index as git's merge_base_index holds it" {
@@ -3043,10 +3025,10 @@ test "a split index's link is held to its shared index as git's merge_base_index
         try tmp.dir.writeFile(io, .{ .sub_path = "index", .data = out.items });
 
         const want = case.want orelse {
-            try expect.failure(error.CorruptLinkExtension, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 }));
+            try expect.failure(error.CorruptLinkExtension, Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1, .timestamp_resolution = .nanosecond }));
             continue;
         };
-        var index = try Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1 });
+        var index = try Index.read(gpa, io, tmp.dir, "index", .{ .git_dir = .of(tmp.dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
         defer index.deinit();
         var got: std.ArrayList(u8) = .empty;
         defer got.deinit(gpa);

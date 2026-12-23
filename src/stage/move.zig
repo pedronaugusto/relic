@@ -476,7 +476,7 @@ const Mover = struct {
         const arena = m.arena;
         const wt = m.wt.get();
         try m.verifyDestinations();
-        var rules = try m.repo.worktreeRules(m.options.filters);
+        var rules = try m.repo.worktreeRules(io, m.options.filters);
         var attrs = try m.repo.loadAttrs(io);
         defer attrs.deinit();
         rules.attrs = &attrs;

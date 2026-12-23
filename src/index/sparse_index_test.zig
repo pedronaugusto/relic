@@ -179,7 +179,7 @@ test "patterns that are not a cone, or an unmerged entry, leave the index full" 
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1 });
+    var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
 
     var plain = try sparse.Patterns.fromText(gpa, "/A/\n", .{});
@@ -234,7 +234,7 @@ fn code(change: worktree.Change) u8 {
 fn relicStatus(gpa: Allocator, io: Io, repo: *repo_mod.Repository, index: *index_mod.Index) ![]u8 {
     var ignore_rules = try repo.loadIgnore(io);
     defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.ignore = &ignore_rules;
     var status = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
         .rules = rules,
@@ -300,7 +300,7 @@ test "status, write-tree and add on a sparse index say what they say on the full
     // and stages what a full index would.
     var ignore_rules = try repo.loadIgnore(io);
     defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.ignore = &ignore_rules;
     _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &full, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });

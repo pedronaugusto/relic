@@ -35,6 +35,7 @@ const Io = std.Io;
 const shakedown = @import("shakedown");
 const seam = @import("airlock.testing");
 const testgit = @import("git.zig");
+const testing_io = @import("io.zig");
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
 const hash = @import("../hash/hash.zig");
@@ -352,16 +353,17 @@ pub const Case = struct {
         _ = c.arena.reset(.free_all);
     }
 
-    /// The repository at the simulated disk's root. Its clock keeps whole
-    /// seconds, which is what relic's probe would measure: the probe's
-    /// own file, made and removed at every open, is not what is under test.
+    /// The repository at the simulated disk's root. The file that measures
+    /// its times is not what is under test, so it is never made: with a
+    /// clock that keeps whole seconds every file written in the index's own
+    /// second has its nanoseconds zero, and is racily clean all the same.
     fn open(c: *Case, io: Io) !repo_mod.Repository {
         var repo = try repo_mod.Repository.open(c.arena.allocator(), io, Io.Dir.cwd(), .{
             .discover = false,
             .ownership = .trust,
-            .odb = .{ .probe_timestamp_resolution = false },
         });
-        repo.objectDatabase().timestamp_resolution = .second;
+        var unwritable: testing_io.Unwritable = .init(testing.io, .{});
+        _ = try repo.timestampResolution(unwritable.io());
         if (c.tables == .kept) {
             var options = repo.refStore().reftableOptions();
             options.auto_compact = false;
@@ -392,7 +394,7 @@ pub const Case = struct {
             },
             .index_write => {
                 var locked = try repo.lockIndex(io);
-                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
                 try locked.commit(io);
                 locked.deinit(io);
                 // The same size in the same second: only the content
@@ -404,7 +406,7 @@ pub const Case = struct {
                 const tree = try repo.commitTree(io, try Oid.parse(.sha1, &c.seeds.second));
                 _ = try checkout.checkout(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{
                     .durability = .durable,
-                    .rules = try repo.worktreeRules(null),
+                    .rules = try repo.worktreeRules(io, null),
                     .programs = null,
                 });
                 try locked.commit(io);
@@ -413,7 +415,7 @@ pub const Case = struct {
             },
             .commit => {
                 var locked = try repo.lockIndex(io);
-                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+                _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
                 try locked.commit(io);
                 locked.deinit(io);
                 _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = moved }, .{ .filters = null, .programs = null });
@@ -549,7 +551,7 @@ pub const Case = struct {
         defer index.deinit();
         const wt = repo.workDirectory().?;
         var status = try checkout.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(null),
+            .rules = try repo.worktreeRules(io, null),
             .head_tree = try repo.headTree(io),
             .programs = null,
         });

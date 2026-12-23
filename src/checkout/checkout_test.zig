@@ -63,7 +63,7 @@ const Harness = struct {
 
     fn reload(h: *Harness, gpa: std.mem.Allocator, io: Io) !void {
         h.index.deinit();
-        h.index = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
+        h.index = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     }
 
     fn worktreeRules(h: *Harness) worktree.Rules {
@@ -400,7 +400,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
 
     var check: worktree.RacyCheck = .{ .gpa = gpa, .io = io, .wt = .of(h.repo.dir), .rules = h.worktreeRules() };
     try h.index.write(io, h.git_dir, "index", .{ .racy = check.racy() });
-    var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
+    var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer back.deinit();
     try expect.equal(@as(u64, 5), back.find("same.txt").?.stat.size);
     try expect.equal(@as(u64, 0), back.find("other.txt").?.stat.size);
@@ -412,7 +412,7 @@ test "a racily clean entry is smudged on the way out only when its file changed,
     h.index.racy_cutoff_sec = same.mtime_sec;
     h.index.racy_cutoff_nsec = same.mtime_nsec;
     try h.index.write(io, h.git_dir, "index", .{});
-    var all = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
+    var all = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer all.deinit();
     try expect.equal(@as(u64, 0), all.find("same.txt").?.stat.size);
 }
@@ -480,7 +480,7 @@ test "an entry smudged as the index is written stays smudged in the index kept, 
         h.index.racy_cutoff_sec = added.mtime_sec + 10;
         try std.testing.expect(!h.index.isRacy(h.index.find("f").?.*));
         try h.index.write(io, h.git_dir, "index", .{});
-        var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1 });
+        var back = try index_mod.Index.read(gpa, io, h.git_dir, "index", .{ .git_dir = .of(h.git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
         defer back.deinit();
         try expect.equal(@as(u64, 0), back.find("f").?.stat.size);
 
@@ -1087,7 +1087,7 @@ test "checkout and writePaths apply every .gitattributes on the way down, as git
     defer repo.deinit(io);
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.attrs = &attrs;
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -1426,7 +1426,7 @@ fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
 
     var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
     defer native.deinit(io);
-    var rules = try native.worktreeRules(null);
+    var rules = try native.worktreeRules(io, null);
     var ignore_rules = try native.loadIgnore(io);
     defer ignore_rules.deinit();
     rules.ignore = &ignore_rules;
@@ -1639,7 +1639,7 @@ fn refusesCheckout(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, force: b
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
     _ = worktree.checkout(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = target }, .{
-        .rules = try native.worktreeRules(null),
+        .rules = try native.worktreeRules(io, null),
         .ignore = &ignore_rules,
         .force = force,
         .programs = null,
@@ -2037,7 +2037,7 @@ fn stagingAllocationCase(gpa: std.mem.Allocator, wt: Io.Dir) !void {
     var private = std.testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
     try private.dir.createDirPath(io, "objects");
-    var db = try odb_mod.Odb.open(gpa, io, private.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try odb_mod.Odb.open(gpa, io, private.dir, .sha1, .{});
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
@@ -2708,7 +2708,7 @@ test "status.showUntrackedFiles lists untracked files as git status lists them u
         var index = try repo.openIndex(io);
         defer index.deinit();
         var result = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(null),
+            .rules = try repo.worktreeRules(io, null),
             .head_tree = try repo.headTree(io),
             .untracked = try worktree.StatusOptions.Untracked.configured(repo.configuration()),
             .programs = null,
@@ -2867,7 +2867,7 @@ test "diff.autoRefreshIndex: a file whose stat alone changed is refreshed into t
         defer locked.deinit(io);
         const stat_only = try worktree.StatusOptions.StatOnly.configured(repo.configuration());
         var result = try worktree.status(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(null),
+            .rules = try repo.worktreeRules(io, null),
             .head_tree = try repo.headTree(io),
             .untracked = .no,
             .stat_only = stat_only,
@@ -2958,7 +2958,7 @@ test "add --resolved stages the resolved conflicts and nothing else, and refuses
         defer locked.deinit(io);
         var attrs = try repo.loadAttrs(io);
         defer attrs.deinit();
-        var rules = try repo.worktreeRules(null);
+        var rules = try repo.worktreeRules(io, null);
         rules.attrs = &attrs;
         var outcome = try worktree.addResolved(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .prefix = case.prefix, .programs = null });
         defer outcome.deinit();
@@ -2998,7 +2998,7 @@ test "a conflicted submodule is staged as the commit it has checked out, and ref
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
         var refusal: worktree.Refusal = .{};
-        const options: worktree.AddOptions = .{ .rules = try repo.worktreeRules(null), .refusal = &refusal, .programs = null };
+        const options: worktree.AddOptions = .{ .rules = try repo.worktreeRules(io, null), .refusal = &refusal, .programs = null };
         const inputs: worktree.Inputs = .{ .index = &locked.index, .db = repo.objectDatabase() };
         const failed: ?anyerror = if (resolved) blk: {
             var outcome = worktree.addResolved(gpa, io, ours.dir, inputs, options) catch |err| break :blk err;

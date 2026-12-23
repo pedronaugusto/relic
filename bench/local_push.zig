@@ -44,7 +44,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     try source.writeFile(io, "a", "push benchmark\n");
     try source.exec(io, &.{ "add", "a" });
     try source.exec(io, &.{ "commit", "-qm", "benchmark" });
-    var from = try api.repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var from = try api.repo.Repository.open(gpa, io, source.dir, .{});
     defer from.deinit(io);
     const oid = (try from.refStore().readOid(gpa, io, "refs/heads/main")).?;
     var objects = try from.objectDatabase().collectReachable(io, &.{oid}, .{});

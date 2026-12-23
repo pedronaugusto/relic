@@ -500,7 +500,7 @@ const Op = struct {
             unmarked = try sparse_index.clearSkipFromPresent(repo.allocator(), io, repo.workDirectory().?, index, repo.objectDatabase());
         }
 
-        var rules = try repo.worktreeRules(op.options.filters);
+        var rules = try repo.worktreeRules(io, op.options.filters);
         var attrs = try repo.loadAttrs(io);
         defer attrs.deinit();
         rules.attrs = &attrs;

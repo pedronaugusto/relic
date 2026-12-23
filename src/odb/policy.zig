@@ -60,14 +60,6 @@ pub const Options = struct {
     /// `error.ObjectTooLarge`. A loose object or a pack's whole entry of any
     /// length is read through `Odb.stream`.
     max_object_bytes: Bytes = .fromRaw(1 << 31),
-    /// Whether to measure, at open, how fine a modification time the
-    /// filesystem under `objects` records.
-    ///
-    /// On, because the answer decides whether a stat shortcut may believe an
-    /// entry's nanoseconds, and neither answer is safe to assume. It costs
-    /// one file created, written to three times and removed. Off for a
-    /// caller that will not have anything written into that directory.
-    probe_timestamp_resolution: bool = true,
     /// Whether every SHA-1 name this database takes is additionally checked
     /// for the signature of a collision attack, which is
     /// `error.CollisionAttack`.

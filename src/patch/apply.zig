@@ -568,7 +568,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     // filters.
     var own_attrs: ?attributes.Attrs = null;
     defer if (own_attrs) |*x| x.deinit();
-    var rules = try repo.worktreeRules(options.filters);
+    var rules = try repo.worktreeRules(io, options.filters);
     rules.required_filters = try repo.requiredFilters(a);
     if (wt != null) {
         own_attrs = try repo.loadAttrs(io);

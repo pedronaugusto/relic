@@ -121,7 +121,7 @@ test "status, add, checkout and grep canceled at a file's point return Canceled,
         .git = &git,
         .repo = &repo,
         .index = &index,
-        .rules = try repo.worktreeRules(null),
+        .rules = try repo.worktreeRules(io, null),
         .tree = try hash.Oid.parse(.sha1, tree_text),
     };
     try cancel.eachBackend(&scan, scans);

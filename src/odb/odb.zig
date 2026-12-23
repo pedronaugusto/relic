@@ -197,11 +197,6 @@ pub const Odb = struct {
     state: *storage.Data,
     /// How lookups resolved. Read it; nothing in the package does.
     stats: Stats = .{},
-    /// How fine a modification time this repository's filesystem records,
-    /// measured at open unless `Options.probe_timestamp_resolution` said not
-    /// to. `Repository.worktreeRules` hands it to the working tree, which is
-    /// what makes a stat shortcut believe exactly as much as it should.
-    timestamp_resolution: fs.Resolution = .nanosecond,
     /// The commits of a shallow repository's boundary, `.git/shallow`,
     /// which `Repository.open` fills: every history walk takes them as
     /// having no parents, because theirs are not here. Empty in a whole
@@ -578,9 +573,6 @@ pub const Odb = struct {
 
         var objects = fs.OwnedDir.init(try git_dir.openDir(io, "objects", .{ .iterate = true }));
         try odb.addSource(io, &objects, true, 0);
-        if (options.probe_timestamp_resolution) {
-            odb.timestamp_resolution = try fs.probeTimestampResolution(io, odb.objectsDirectory());
-        }
         return odb;
     }
 
@@ -598,9 +590,6 @@ pub const Odb = struct {
         errdefer odb.deinit(io);
         var owned = fs.OwnedDir.init(try objects_dir.openDir(io, ".", .{ .iterate = true }));
         try odb.addSource(io, &owned, true, 0);
-        if (options.probe_timestamp_resolution) {
-            odb.timestamp_resolution = try fs.probeTimestampResolution(io, odb.objectsDirectory());
-        }
         return odb;
     }
 
@@ -6461,7 +6450,7 @@ test "alternates are read as git reads them: each once, never the database's own
 
     const git_dir = try repos[0].gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     repos[0].report_failures = false;
     for (names) |name| {
@@ -6557,7 +6546,7 @@ test "an index offset past its pack is refused by verify, not read as another en
 
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     try expect.equal(@as(usize, 1), db.packCount());
     try expect.failure(error.TruncatedPack, db.verify(io));
@@ -6583,7 +6572,7 @@ test "a pack with a version 1 index reads and verifies, as git's does" {
 
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     try expect.equal(@as(usize, 1), db.packCount());
     const found = try db.read(io, try Oid.parse(.sha1, blob));
@@ -6620,7 +6609,7 @@ test "bytes after a loose object's stream are refused, as git refuses them" {
     try expect.failure(error.GitFailed, repo.run(io, &.{ "cat-file", "commit", hex }));
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
-    var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
     const oid = try Oid.parse(.sha1, hex);
     try expect.failure(error.CorruptLooseObject, db.read(io, oid));
@@ -6904,7 +6893,7 @@ test "packed source registration owns its files and names when allocation stops"
     defer dir.close(io);
     const Case = struct {
         fn run(allocator: Allocator, git_dir: Io.Dir) !void {
-            var db = try Odb.open(allocator, std.testing.io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+            var db = try Odb.open(allocator, std.testing.io, git_dir, .sha1, .{});
             defer db.deinit(std.testing.io);
             try expect.equal(@as(usize, 1), db.packCount());
         }
@@ -6933,7 +6922,7 @@ test "openAt borrows its directory on success and every allocation failure" {
             try tmp.dir.createDirPath(base, "pack");
             var borrow: Borrow = .init(base, .{ .original = tmp.dir });
             const io = borrow.io();
-            var db = Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false }) catch |err| {
+            var db = Odb.openAt(gpa, io, tmp.dir, .sha1, .{}) catch |err| {
                 try std.testing.expect(!borrow.state.closed);
                 return err;
             };
@@ -6952,7 +6941,7 @@ test "selected object durability names a foreign object format" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var db = try Odb.openAt(std.testing.allocator, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.openAt(std.testing.allocator, io, tmp.dir, .sha1, .{});
     defer db.deinit(io);
     try expect.failure(error.ObjectFormatMismatch, db.makeDurable(io, &.{hash.Hasher.object(.sha256, "blob", "a")}));
 }
@@ -6962,7 +6951,7 @@ test "object discovery refuses unreadable loose state instead of partial answers
     const base = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var db = try Odb.openAt(gpa, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.openAt(gpa, base, tmp.dir, .sha1, .{});
     defer db.deinit(base);
     const oid = try db.write(base, .blob, "a");
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -6997,7 +6986,7 @@ test "loose objects are listed, packed and verified where the filesystem gives n
     defer tmp.cleanup();
     var unknown: io_mod.UnknownKinds = .init(base, .{});
     const io = unknown.io();
-    var db = try Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.openAt(gpa, io, tmp.dir, .sha1, .{});
     defer db.deinit(io);
     const oid = try db.write(io, .blob, "a");
     // A file under a fan-out directory's name is none.
@@ -7026,7 +7015,7 @@ test "object source discovery keeps alternate and pack read refusals" {
     const faults = try shakedown.FaultIo.init(gpa, base, .{ .plan = &plan, .track_paths = false });
     defer faults.deinit();
     const io = faults.io();
-    if (Odb.open(gpa, io, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false })) |value| {
+    if (Odb.open(gpa, io, tmp.dir, .sha1, .{})) |value| {
         var unexpected = value;
         unexpected.deinit(base);
         return error.TestUnexpectedResult;
@@ -7037,12 +7026,12 @@ test "object source discovery keeps alternate and pack read refusals" {
     // of the database, as git warns and leaves it out, and `verify` names
     // it.
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.idx", .data = "x" });
-    var without_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var without_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{});
     defer without_pack.deinit(base);
     try expect.equal(@as(usize, 0), without_pack.packCount());
     _ = try without_pack.verify(base);
     try tmp.dir.writeFile(base, .{ .sub_path = "objects/pack/pack-invalid.pack", .data = "PACK" });
-    var beside_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var beside_pack = try Odb.open(gpa, base, tmp.dir, .sha1, .{});
     defer beside_pack.deinit(base);
     try expect.equal(@as(usize, 0), beside_pack.packCount());
     try expect.failure(error.TruncatedIndex, beside_pack.verify(base));
@@ -7051,7 +7040,7 @@ test "object source discovery keeps alternate and pack read refusals" {
 test "object discovery preserves optional index and hint read resources" {
     const Probe = struct {
         fn open(io: Io, dir: Io.Dir) !void {
-            var db = try Odb.openAt(std.testing.allocator, io, dir, .sha1, .{ .probe_timestamp_resolution = false });
+            var db = try Odb.openAt(std.testing.allocator, io, dir, .sha1, .{});
             defer db.deinit(std.testing.io);
         }
         fn collect(db: *Odb, io: Io) !void {
@@ -7071,7 +7060,7 @@ test "object discovery preserves optional index and hint read resources" {
     const no_index = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .exact = "multi-pack-index" } } }, .fault = .{ .fail = error.SystemResources }, .times = 0 }};
     try faults.setPlan(&no_index);
     try expect.failure(error.SystemResources, Probe.open(io, tmp.dir));
-    var db = try Odb.openAt(std.testing.allocator, base, tmp.dir, .sha1, .{ .probe_timestamp_resolution = false });
+    var db = try Odb.openAt(std.testing.allocator, base, tmp.dir, .sha1, .{});
     defer db.deinit(base);
     const tree = try db.write(base, .tree, "");
     // The loose object's own file, `<fan-out>/<rest>`.
@@ -7132,7 +7121,7 @@ test "an object read into a kept buffer is the object read, and borrows the buff
     try tmp.dir.createDirPath(io, "objects/pack");
     const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
     defer objects.close(io);
-    var odb = try Odb.openAt(gpa, io, objects, .sha1, .{ .probe_timestamp_resolution = false });
+    var odb = try Odb.openAt(gpa, io, objects, .sha1, .{});
     defer odb.deinit(io);
 
     // Versions of one file, which pack as a whole object and deltas, and a

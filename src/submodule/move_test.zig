@@ -196,7 +196,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
             defer ignore_rules.deinit();
             var attrs = try native.loadAttrs(io);
             defer attrs.deinit();
-            var rules = try native.worktreeRules(null);
+            var rules = try native.worktreeRules(io, null);
             rules.ignore = &ignore_rules;
             rules.attrs = &attrs;
             rules.submodules = mover.submodules();

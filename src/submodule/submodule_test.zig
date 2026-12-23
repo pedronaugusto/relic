@@ -217,7 +217,7 @@ fn relicPorcelainV2(gpa: Allocator, io: Io, repo: *Repository, options: submodul
     defer ignore_rules.deinit();
     var attrs = try repo.loadAttrs(io);
     defer attrs.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.ignore = &ignore_rules;
     rules.attrs = &attrs;
     var probe = try submodule.StatusProbe.init(gpa, io, repo, &index, options);
@@ -402,7 +402,7 @@ test "a moved submodule is staged as git add -A stages it, and the tree is git's
 
     var index = try repo.openIndex(io);
     defer index.deinit();
-    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
     try expect.equal(@as(u32, 1), outcome.gitlinks_moved);
     try testing.expect(index.find("vendor/lib/untracked.txt") == null);
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -429,13 +429,13 @@ test "an unpopulated submodule stays recorded, and a removed one is staged as re
     {
         var index = try repo.openIndex(io);
         defer index.deinit();
-        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
         try testing.expect(index.find("vendor/lib").?.mode == .gitlink);
         try testing.expect(index.find("vendor/lib/junk") == null);
         const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
         try testing.expect(tree.eql((try repo.headTree(io)).?));
 
-        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, try repo.worktreeRules(null));
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, try repo.worktreeRules(io, null));
         defer listing.deinit();
         const others = try c.git.run(io, &.{ "ls-files", "-o" });
         defer gpa.free(others);
@@ -450,7 +450,7 @@ test "an unpopulated submodule stays recorded, and a removed one is staged as re
     {
         var index = try repo.openIndex(io);
         defer index.deinit();
-        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
         try testing.expect(index.find("vendor/lib") == null);
         const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
         try c.git.exec(io, &.{ "add", "-A" });
@@ -478,9 +478,9 @@ test "checkout makes an empty directory for a gitlink and takes an empty one awa
 
     var index = try repo.openIndex(io);
     defer index.deinit();
-    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
     try testing.expect((try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")) == null);
-    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib }, .{ .rules = try repo.worktreeRules(null), .programs = null });
+    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
     try expect.equal(@as(u32, 1), outcome.gitlinks);
     const found = (try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")).?;
     try expect.equal(Io.File.Kind.directory, found.kind);

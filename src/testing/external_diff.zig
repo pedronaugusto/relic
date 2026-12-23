@@ -85,7 +85,7 @@ fn ours(gpa: Allocator, io: Io, pair: *history.Pair, cached: bool, out: *Io.Writ
     defer attrs.deinit();
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.attrs = &attrs;
     const db = repo.objectDatabase();
     const wt = repo.workDirectory().?;

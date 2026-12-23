@@ -337,7 +337,7 @@ test "status names an LFS file by hashing it, and stores nothing" {
     defer attrs.deinit();
     var drivers = try filter_mod.load(gpa, io, &repo, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(null);
+    var rules = try repo.worktreeRules(io, null);
     rules.attrs = &attrs;
     rules.filters = &drivers;
     var index = try repo.openIndex(io);

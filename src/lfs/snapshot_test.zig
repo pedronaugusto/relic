@@ -23,7 +23,7 @@ test "snapshot keeps native LFS writes inside the private store" {
     try source.setConfig(io, "lfs.storage", external);
     try source.writeFile(io, ".gitattributes", "*.bin filter=lfs\n");
     try source.writeFile(io, "large.bin", "the LFS content\n");
-    var r = try repo.Repository.open(gpa, io, source.dir, .{ .odb = .{ .probe_timestamp_resolution = false } });
+    var r = try repo.Repository.open(gpa, io, source.dir, .{});
     defer r.deinit(io);
     var private = testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();

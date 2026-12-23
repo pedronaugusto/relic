@@ -28,7 +28,7 @@ const Corpus = struct {
         errdefer repo.deinit();
         const git_dir = try repo.gitDir(io);
         errdefer git_dir.close(io);
-        const db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{ .probe_timestamp_resolution = false });
+        const db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
         return .{ .repo = repo, .git_dir = git_dir, .db = db };
     }
 
