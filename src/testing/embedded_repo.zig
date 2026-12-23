@@ -120,10 +120,9 @@ fn relicStatus(gpa: Allocator, io: Io, git: *testgit.Repo, untracked: worktree.S
     defer repo.deinit(io);
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = try repo.headTree(io),
@@ -192,10 +191,9 @@ test "list names a repository inside the working tree once, as git ls-files --ot
     defer repo.deinit(io);
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, rules);
     defer listing.deinit();
 
@@ -230,10 +228,9 @@ test "addAll stages a repository inside the working tree as the gitlink git add 
     defer repo.deinit(io);
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
     try expect.equal(@as(u32, 1), outcome.nested_repositories);
     const ours_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -267,8 +264,10 @@ test "a repository inside the working tree with no commit stops addAll, as it st
     var index = try repo.openIndex(io);
     defer index.deinit();
     var refusal: worktree.Refusal = .{};
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
     try expect.failure(error.NoCommitCheckedOut, worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
-        .rules = try repo.worktreeRules(io, null),
+        .rules = state.rules(),
         .refusal = &refusal,
         .programs = null,
     }));

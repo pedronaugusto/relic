@@ -436,6 +436,29 @@ test "a stash that would overwrite local changes or untracked files is refused a
     }
 }
 
+test "an ignored file where a stash puts an untracked one back is refused and kept, as git keeps it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twin = try Twin.create(gpa, io, .files);
+    defer twin.destroy(gpa);
+    try twin.write(io, "a.txt", "one\n");
+    try twin.both(io, &.{ "add", "-A" });
+    try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+    try twin.write(io, "loose.txt", "stashed\n");
+    try twin.both(io, &.{ "stash", "push", "-q", "-u" });
+    try twin.write(io, ".git/info/exclude", "loose.txt\n");
+    try twin.write(io, "loose.txt", "mine\n");
+
+    twin.git.report_failures = false;
+    try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q" }));
+    var repo = try twin.open(gpa, io);
+    defer repo.deinit(io);
+    var refusal: stash.Refusal = .{};
+    try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .filters = null, .programs = null }));
+    try testing.expectEqualStrings("loose.txt", refusal.path());
+    try twin.expectSameState(io, &.{ "a.txt", "loose.txt" });
+}
+
 test "dropping and clearing leave git's list" {
     const gpa = testing.allocator;
     const io = testing.io;

@@ -117,14 +117,10 @@ pub const Session = struct {
         wt: aegis.own.Unowned(Io.Dir),
         kind: hash.Kind,
         core: attributes.CoreSettings = .{},
-        /// What `worktree.engine.Rules.required_filters` said, for a session with
-        /// no `drivers`: the names that are refused.
-        required_filters: []const []const u8 = &.{},
-        /// The drivers and relic's own LFS. `null` passes every driver over
-        /// and refuses the required ones. It has a default because a session
-        /// passes on what its operation's options, which have none, were
-        /// told; `report` names the files passed over.
-        drivers: ?*const filter.Drivers = null,
+        /// The drivers and relic's own LFS, or the names of the ones
+        /// refused where none runs.
+        filters: filter.Selected,
+        /// The permission to run the drivers' programs.
         programs: ?program.Programs,
         report: ?*filter.Report = null,
         /// The index the working tree is compared with, and the objects it
@@ -168,7 +164,7 @@ pub const Session = struct {
 
     fn nativeOf(s: *Session) ErrorNamespace.Error!native.Session {
         if (s.native_session) |implementation| return implementation;
-        const driver = s.options.drivers.?.native_driver.?;
+        const driver = s.options.filters.drivers.native_driver.?;
         s.native_session = try driver.open(s.gpa, s.io, .{
             .wt = s.options.wt,
             .observer = if (s.options.report) |r| &r.observer else null,
@@ -181,8 +177,11 @@ pub const Session = struct {
 
     fn resolve(s: *Session, path: []const u8, applied: attributes.Attributes) ErrorNamespace.Error!filter.Drivers.Resolved {
         const name = applied.value("filter") orelse return .none;
-        if (s.options.drivers) |drivers| return drivers.resolve(name);
-        for (s.options.required_filters) |required| {
+        const refused = switch (s.options.filters) {
+            .drivers => |drivers| return drivers.resolve(name),
+            .without => |names| names,
+        };
+        for (refused) |required| {
             if (!std.mem.eql(u8, required, name)) continue;
             if (s.options.report) |r| try r.fail(path, name, .needs_program, "");
             return error.UnsupportedAttribute;
@@ -1130,7 +1129,7 @@ test "conversion cleanup passes its supplied Io to the native owner once" {
     var cleanup: shakedown.Layer(struct { unused: u8 = 0 }, .{}) = .init(io, .{});
     const cleanup_io = cleanup.io();
     var probe: Probe = .{};
-    var session: Session = .open(std.testing.allocator, io, .{ .wt = .of(Io.Dir.cwd()), .kind = .sha1 });
+    var session: Session = .open(std.testing.allocator, io, .{ .wt = .of(Io.Dir.cwd()), .kind = .sha1, .filters = .{ .without = &.{} }, .programs = null });
     session.native_session = .{ .context = &probe, .vtable = &Probe.vtable };
     session.deinit(cleanup_io);
     try expect.equal(@as(usize, 1), probe.calls);

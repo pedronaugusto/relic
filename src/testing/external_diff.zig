@@ -81,15 +81,14 @@ fn commandOf(gpa: Allocator, status: []const u8) ![]u8 {
 fn ours(gpa: Allocator, io: Io, pair: *history.Pair, cached: bool, out: *Io.Writer) !void {
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     const db = repo.objectDatabase();
     const wt = repo.workDirectory().?;
-    var conv: convert.Session = .open(gpa, io, .{ .wt = .of(wt), .kind = db.objectFormat(), .core = rules.core, .index = &index, .db = db, .programs = null });
+    var conv: convert.Session = .open(gpa, io, .{ .wt = .of(wt), .kind = db.objectFormat(), .core = rules.core, .filters = rules.filters, .index = &index, .db = db, .programs = null });
     defer conv.deinit(io);
     const ext: external.External = .{
         .programs = .{ .environ = &pair.env },
@@ -108,7 +107,7 @@ fn ours(gpa: Allocator, io: Io, pair: *history.Pair, cached: bool, out: *Io.Writ
     else
         try diff.tree(gpa, io, db, .{ .old = old, .new = new }, .{ .renames = .{} });
     defer changes.deinit();
-    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(wt), .config = repo.configuration() };
+    const drivers: driver.Drivers = .{ .attrs = &state.attributes, .work_dir = .of(wt), .config = repo.configuration() };
     try diff.unified(gpa, io, out, .{ .db = db, .changes = changes.items, .drivers = drivers, .external = &ext }, options);
 }
 

@@ -1301,8 +1301,6 @@ const SubmoduleFilters = struct {
 fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Options) Error!void {
     const programs = options.means.programs;
     const tree = try repo.commitTree(io, try peelOrSelf(io, repo, commit));
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var filters = if (options.native_filters) |loader|
         try loader.load(gpa, io, repo, .{
             .remote = options.origin.?,
@@ -1314,11 +1312,11 @@ fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Opt
     else
         Filters{ .drivers = try repo.loadFilters(io, .{}) };
     defer filters.deinit(io);
-    var rules = try repo.worktreeRules(io, &filters.drivers);
-    rules.attrs = &attrs;
-    const required = try repo.requiredFilters(gpa);
-    defer gpa.free(required);
-    rules.required_filters = required;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+    defer state.deinit(io);
+    var rules = state.rules();
+    // Nothing in the way of a clone gives way for being ignored.
+    rules.ignore = null;
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;

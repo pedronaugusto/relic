@@ -1755,11 +1755,11 @@ pub const Server = struct {
         // `diff-index --quiet --cached --ignore-submodules HEAD`.
         const changes = deploy: {
             const wt_dir = repo.workDirectory() orelse break :deploy error.BareRepository;
-            var rules = try repo.worktreeRules(s.io, &filters.drivers);
-            var attrs = try repo.loadAttrs(s.io);
-            defer attrs.deinit();
-            rules.attrs = &attrs;
-            rules.required_filters = try repo.requiredFilters(arena);
+            var state = repo.loadWorktree(s.io, .{ .filters = .{ .drivers = &filters.drivers } }) catch |err| break :deploy err;
+            defer state.deinit(s.io);
+            var rules = state.rules();
+            // Only tracked files are looked at.
+            rules.ignore = null;
             break :deploy checkout.status(s.gpa, s.io, wt_dir, .{ .index = index, .db = repo.objectDatabase() }, .{
                 .rules = rules,
                 .head_tree = head_tree,

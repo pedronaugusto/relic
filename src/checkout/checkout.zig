@@ -11,6 +11,7 @@ const Self = @This();
 // The modules relic's API puts under this one, as `relic.worktree.<name>`.
 
 const sparse = @import("../patterns.zig").sparse;
+const pathspec = @import("../patterns.zig").pathspec;
 
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
@@ -96,65 +97,85 @@ pub const Error = error{
     ignore.FileError;
 
 /// What the caller supplies so that a blob is hashed the way git would hash
-/// it, and so that ignore rules are the ones git would apply.
+/// it, and so that ignore rules are the ones git would apply. A repository's
+/// are `Repository.loadWorktree`'s, and those of a directory that has none
+/// are `folder`'s: a setting left out is not one of git's.
 pub const Rules = struct {
     /// Ignore rules, already loaded for the root. The walk pushes and pops
-    /// deeper levels itself.
-    ignore: ?*ignore.Stack = null,
-    /// Attributes, already loaded for the root.
-    attrs: ?*attributes.Attrs = null,
+    /// deeper levels itself. An update replaces an ignored file in its way,
+    /// as git's checkout and merge do, and refuses any other; with `null`
+    /// nothing is ignored, so every untracked file in the way is refused.
+    ignore: ?*ignore.Stack,
+    /// Attributes, already loaded for the root. With `null` no file is
+    /// converted or filtered, whatever `core` and `filters` say.
+    attrs: ?*attributes.Attrs,
     /// The `core` settings that take part in line-ending conversion.
-    core: attributes.CoreSettings = .{},
-    /// Filter names whose `filter.<name>.required` is true. Read only when
-    /// `filters` is null, and then a path naming one is refused.
-    required_filters: []const []const u8 = &.{},
-    /// The filter drivers and relic's own LFS, from `Repository.loadFilters`.
-    /// `null` refuses a required driver through `required_filters` and passes
-    /// every other over, so it is said and never left out.
-    filters: ?*const filter.Drivers,
+    core: attributes.CoreSettings,
+    /// The filter drivers and relic's own LFS, from `Repository.loadFilters`,
+    /// or the required ones, refused where none runs.
+    filters: filter.Selected,
     /// Whether the filesystem folds case, from `core.ignoreCase`.
-    ignore_case: bool = false,
+    ignore_case: bool,
     /// `core.precomposeUnicode`, which git acts on only on macOS: a name
     /// read from the working tree in its decomposed spelling is taken
     /// composed (`fs.readName`), as git's `readdir` gives it.
-    precompose_unicode: bool = false,
+    precompose_unicode: bool,
     /// How much of a cached stat to believe, from `core.checkStat`.
-    check_stat: fs.Stat.Check = .full,
+    check_stat: fs.Stat.Check,
     /// `core.protectNTFS` and `core.protectHFS`: the spellings of `.git`
     /// another file system opens as it, refused in what is written.
-    protect: safe_path.Protect = .{},
+    protect: safe_path.Protect,
     /// `core.trustCtime`.
-    trust_ctime: bool = true,
-    /// How fine a modification time the working tree's filesystem records.
-    /// `Repository.worktreeRules` fills it in from
-    /// `Repository.timestampResolution`; the default believes every
+    trust_ctime: bool,
+    /// How fine a modification time the working tree's filesystem records:
+    /// `Repository.timestampResolution`. `.nanosecond` believes every
     /// nanosecond.
-    timestamp_resolution: fs.Resolution = .nanosecond,
+    timestamp_resolution: fs.Resolution,
     /// `core.bigFileThreshold`: past it, a regular file that nothing
     /// converts is read in pieces to be stored or named, never whole
-    /// (`streamsIn`). `Repository.worktreeRules` fills it in from the object
-    /// database's settings; the default is git's.
-    big_file_bytes: aegis.units.Bytes(u64) = (odb_mod.PackOptions{}).big_file_bytes,
+    /// (`streamsIn`).
+    big_file_bytes: aegis.units.Bytes(u64),
     /// Whether the executable bit on the disk says anything, from
     /// `core.fileMode`. When false the index's mode is preserved rather
     /// than taken from the disk. An executable file is written as one
     /// either way, as git writes it.
-    file_mode: bool = Io.File.Permissions.has_executable_bit,
+    file_mode: bool,
     /// Whether symlinks can be created, from `core.symlinks`. When false a
     /// symlink is written as a file holding its target, which is what that
     /// setting means, and the outcome records it.
-    symlinks: bool = builtin.target.os.tag != .windows,
-
+    symlinks: bool,
     /// git for Windows' `core.hideDotFiles`: which files and directories a
     /// checkout makes are hidden. Nothing outside Windows.
-    hide_dot_files: fs.HideDotFiles = .dot_git_only,
+    hide_dot_files: fs.HideDotFiles,
     /// `core.ignoreStat`: an entry an add or a write takes the stat of is
     /// marked `assume_valid`, which nothing compares against the disk.
-    ignore_stat: bool = false,
+    ignore_stat: bool,
     /// `--recurse-submodules` and `submodule.recurse`: what moves the
     /// submodules whose gitlinks are written or removed. Without one a
     /// gitlink is written as an empty directory.
     submodules: ?*SubmoduleMover = null,
+
+    /// The rules of a directory with no repository: git's own value for
+    /// every setting, and what the caller gives for the rest.
+    pub fn folder(ignore_rules: ?*ignore.Stack, attrs: ?*attributes.Attrs, filters: filter.Selected) Rules {
+        return .{
+            .ignore = ignore_rules,
+            .attrs = attrs,
+            .core = .{},
+            .filters = filters,
+            .ignore_case = false,
+            .precompose_unicode = false,
+            .check_stat = .full,
+            .protect = .{},
+            .trust_ctime = true,
+            .timestamp_resolution = .nanosecond,
+            .big_file_bytes = (odb_mod.PackOptions{}).big_file_bytes,
+            .file_mode = Io.File.Permissions.has_executable_bit,
+            .symlinks = builtin.target.os.tag != .windows,
+            .hide_dot_files = .dot_git_only,
+            .ignore_stat = false,
+        };
+    }
 
     /// Put the stat an add or a write found into `entry`: git's
     /// `fill_stat_cache_info`, which under `ignore_stat` marks the entry
@@ -267,20 +288,19 @@ pub const AddOptions = struct {
     ignore_errors: bool = false,
     /// Where files skipped under `ignore_errors` are reported.
     error_report: ?*AddErrorReport = null,
-    /// A path to limit the walk to, `/`-separated: a directory, whose
-    /// files are walked, or one file. Empty walks the whole tree. It is
-    /// staged as a walk of the whole tree would stage it: under the ignore
-    /// and attribute files of every directory above it, an ignored one not
-    /// at all, a submodule as its commit. One past a symbolic link, or in a
-    /// submodule, is `error.UnsafePath`, as git refuses it.
-    prefix: []const u8 = "",
+    /// `git add <pathspec>...`: only the paths these name, `null` for all.
+    /// Each is staged as a walk of the whole tree would stage it: under the
+    /// ignore and attribute files of every directory above it, an ignored
+    /// one not at all, a submodule as its commit. One past a symbolic link,
+    /// or in a submodule, is `error.UnsafePath`, as git refuses it.
+    paths: ?*const pathspec.Pathspec = null,
     /// The permission to run the filter programs `rules.filters` names.
     programs: ?program.Programs,
     /// Where filters passed over are reported.
     filter_report: ?*filter.Report = null,
     /// Where the path is written when a repository inside the working tree
     /// stops the walk with `error.NoCommitCheckedOut`, or the link or the
-    /// submodule `prefix` is past, with `error.UnsafePath`.
+    /// submodule one of `paths` is past, with `error.UnsafePath`.
     refusal: ?*Refusal = null,
 };
 
@@ -363,7 +383,8 @@ pub fn addAll(
     inputs: Inputs,
     options: AddOptions,
 ) Self.Error!AddOutcome {
-    return addFrom(gpa, io, wt, inputs, options, .refused);
+    if (options.paths) |paths| try refuseElsewhere(io, wt, inputs.index, paths, options.refusal);
+    return addFrom(gpa, io, wt, inputs, options, .{ .named = options.paths });
 }
 
 fn addFrom(
@@ -372,7 +393,7 @@ fn addFrom(
     wt: Io.Dir,
     inputs: Inputs,
     options: AddOptions,
-    elsewhere: Elsewhere,
+    scope: AddScope,
 ) Error!AddOutcome {
     const index = inputs.index;
     const db = inputs.db;
@@ -410,8 +431,7 @@ fn addFrom(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = options.rules.core,
-        .required_filters = options.rules.required_filters,
-        .drivers = options.rules.filters,
+        .filters = options.rules.filters,
         .programs = options.programs,
         .report = options.filter_report,
         .index = index,
@@ -435,9 +455,9 @@ fn addFrom(
         .restaged = &restaged,
         .filling = &filling,
         .streamed = &streamed,
-        .elsewhere = elsewhere,
+        .scope = scope,
     };
-    try walker.walkFrom(options.prefix);
+    if (scope.single()) |path| try walker.walkTo(path) else try walker.walk("", 0);
     if (filling) |open| {
         // Out of the errdefer's reach before it is closed, because closing
         // it releases it whether it succeeded or not.
@@ -468,11 +488,7 @@ fn addFrom(
         var gone: std.ArrayList([]const u8) = .empty;
         defer gone.deinit(gpa);
         for (index.entries.items) |entry| {
-            const under_prefix = options.prefix.len == 0 or std.mem.eql(u8, entry.path, options.prefix) or
-                (std.mem.startsWith(u8, entry.path, options.prefix) and
-                    entry.path.len > options.prefix.len and
-                    entry.path[options.prefix.len] == '/');
-            if (!under_prefix or unwatched(entry) or entry.isSparseDirectory() or seen.contains(entry.path)) continue;
+            if (!scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or seen.contains(entry.path)) continue;
             // The file is gone from the working tree: stage its removal,
             // remembering a conflict's stages as git does.
             try index.recordResolveUndo(entry);
@@ -538,10 +554,70 @@ fn openWalkDirectory(io: Io, wt: Io.Dir, path: []const u8) Error!?fs.OwnedDir {
     });
 }
 
-/// What a prefix past a symbolic link or in a submodule is: refused, as
-/// `git add` refuses a path it is given, or followed, as `git add
-/// --resolved` follows the paths it finds in the index.
-const Elsewhere = enum { refused, followed };
+/// What a staging pass is limited to.
+const AddScope = union(enum) {
+    /// `AddOptions.paths`, none of them past a symbolic link or in a
+    /// submodule (`refuseElsewhere`).
+    named: ?*const pathspec.Pathspec,
+    /// A path of the index and what is under it, wherever a link leads, as
+    /// `git add --resolved` follows the paths it finds there.
+    at: []const u8,
+
+    /// The one path a walk may go straight to, `null` where it has to look
+    /// for what is named.
+    fn single(s: AddScope) ?[]const u8 {
+        const paths = switch (s) {
+            .at => |path| return path,
+            .named => |named| named orelse return null,
+        };
+        if (paths.items.len != 1 or !paths.isExact()) return null;
+        const path = paths.items[0].match;
+        return if (path.len == 0 or path[path.len - 1] == '/') null else path;
+    }
+
+    /// Whether the file at `path`, or the submodule where `is_gitlink`, is
+    /// the pass's to stage.
+    fn names(s: AddScope, path: []const u8, is_gitlink: bool) bool {
+        return switch (s) {
+            .named => |named| if (named) |paths| paths.matchesEntry(path, is_gitlink) else true,
+            .at => |top| isUnder(path, top),
+        };
+    }
+
+    /// Whether anything in the directory at `path` could be.
+    fn reaches(s: AddScope, path: []const u8) bool {
+        return switch (s) {
+            .named => |named| if (named) |paths| paths.matchesDir(path) or paths.couldMatchUnder(path) else true,
+            .at => true,
+        };
+    }
+};
+
+/// Refuse a pathspec past a symbolic link, or in a submodule of the index,
+/// as `git add` refuses one before it stages anything (`parse_pathspec`'s
+/// `PATHSPEC_SYMLINK_LEADING_PATH`, `die_path_inside_submodule`).
+fn refuseElsewhere(io: Io, wt: Io.Dir, index: *const Index, paths: *const pathspec.Pathspec, refusal: ?*Refusal) Error!void {
+    for (paths.items) |item| {
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, item.match[0..item.nowildcard_len], at, '/')) |slash| : (at = slash + 1) {
+            const above = item.match[0..slash];
+            if (above.len == 0) continue;
+            const entry: ?*const index_mod.Entry = index.find(above) orelse unmergedEntry(index, above);
+            if (entry != null and entry.?.mode == .gitlink) {
+                // `sub/` is the submodule itself.
+                if (slash + 1 == item.match.len) break;
+                if (refusal) |r| r.set(null, above);
+                return error.UnsafePath;
+            }
+            const found = (try fs.statAt(io, wt, above)) orelse break;
+            if (found.kind == .directory) continue;
+            // A file where the directory was: nothing is under it.
+            if (found.kind != .sym_link) break;
+            if (refusal) |r| r.set(.beyond_symlink, above);
+            return error.UnsafePath;
+        }
+    }
+}
 
 const Walker = struct {
     gpa: Allocator,
@@ -571,24 +647,23 @@ const Walker = struct {
     streamed: *?Odb.OpenPack,
     /// New blobs this pass has written loose, for `NewBlobs.auto`.
     loose_new: u32 = 0,
-    elsewhere: Elsewhere,
+    scope: AddScope,
 
-    /// The walk from `prefix`, a directory or one file: what a walk of the
+    /// The walk from `top`, a directory or one file: what a walk of the
     /// whole tree does on reaching it, under the rules of every directory on
     /// the way down, and nothing where the walk would not have reached it.
-    fn walkFrom(w: *Walker, prefix: []const u8) Error!void {
-        if (prefix.len == 0) return w.walk("", 0);
+    fn walkTo(w: *Walker, top: []const u8) Error!void {
         const ignore_mark = if (w.options.rules.ignore) |rules| rules.mark() else null;
         defer if (ignore_mark) |mark| w.options.rules.ignore.?.popTo(mark);
         defer if (w.options.rules.attrs) |attrs| attrs.popTo(1);
         var depth: u32 = 0;
         var at: usize = 0;
         while (true) : (depth += 1) {
-            const dir_path = prefix[0..at -| 1];
+            const dir_path = top[0..at -| 1];
             if (w.options.rules.ignore) |rules| try ignore.addDirectory(rules, w.io, w.wt.get(), dir_path);
             if (w.options.rules.attrs) |attrs| try attrs.addDirectory(w.io, w.wt.get(), dir_path, depth);
-            const slash = std.mem.findScalarPos(u8, prefix, at, '/');
-            const path = if (slash) |s| prefix[0..s] else prefix;
+            const slash = std.mem.findScalarPos(u8, top, at, '/');
+            const path = if (slash) |s| top[0..s] else top;
             const found = (try fs.statAt(w.io, w.wt.get(), path)) orelse return;
             if (slash) |s| {
                 if (!try w.leadsOn(path, found)) return;
@@ -603,23 +678,17 @@ const Walker = struct {
         }
     }
 
-    /// Whether a walk goes through `path`, above the prefix asked for. Past
-    /// a link, or in a submodule, is another tree's, and is refused as
-    /// git's `add` refuses it.
+    /// Whether a walk goes through `path`, above the one asked for: past a
+    /// link, or into a submodule, only for `AddScope.at`.
     fn leadsOn(w: *Walker, path: []const u8, found: fs.Entry) Error!bool {
-        const beyond: ?safe_path.Reason = switch (found.kind) {
-            .directory => null,
-            .sym_link => .beyond_symlink,
+        switch (found.kind) {
+            .directory => {},
+            .sym_link => return w.scope == .at,
             // A file where the directory was: nothing is under it.
             else => return false,
-        };
-        const entry: ?*const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path);
-        const in_submodule = found.kind == .directory and entry != null and entry.?.mode == .gitlink;
-        if (beyond != null or in_submodule) {
-            if (w.elsewhere == .followed) return true;
-            if (w.options.refusal) |r| r.set(beyond, path);
-            return error.UnsafePath;
         }
+        const entry: ?*const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path);
+        if (entry != null and entry.?.mode == .gitlink) return w.scope == .at;
         if (w.index.hasDirectory(path)) return true;
         if (w.excluded(path, .dir)) return false;
         return !try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path);
@@ -675,8 +744,8 @@ const Walker = struct {
             defer w.gpa.free(path);
 
             switch (e.entry.kind) {
-                .directory => try w.enterDirectory(path, depth, e.entry),
-                .sym_link, .file => try w.stageFile(path, e.entry),
+                .directory => if (w.scope.reaches(path)) try w.enterDirectory(path, depth, e.entry),
+                .sym_link, .file => if (w.scope.names(path, false)) try w.stageFile(path, e.entry),
                 // A socket, a fifo or a device is not something a tree can
                 // hold, and git skips it silently.
                 else => {},
@@ -691,6 +760,7 @@ const Walker = struct {
         // populated, or whose `HEAD` names nothing, stays as recorded.
         if (w.index.find(path)) |entry| {
             if (entry.mode == .gitlink) {
+                if (!w.scope.names(path, true)) return;
                 try w.markSeen(path);
                 if (unwatched(entry.*)) return;
                 const checked_out = (try gitlink.head(w.gpa, w.io, w.wt.get(), path)) orelse {
@@ -718,7 +788,14 @@ const Walker = struct {
             // with no commit checked out in it the conflict has no
             // resolution to stage, and its stages are not a deletion.
             const submodule = conflict != null and conflict.?.mode == .gitlink;
-            if (submodule or try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path)) return w.stageRepository(path, found);
+            if (submodule or try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path)) {
+                // git asks for one the index does not have as `sub/`, which
+                // `sub/*` names too (`treat_directory`).
+                const as_directory = try w.gpa.print("{s}/", .{path});
+                defer w.gpa.free(as_directory);
+                if (w.scope.names(as_directory, false)) try w.stageRepository(path, found);
+                return;
+            }
         }
         try w.walk(path, depth + 1);
     }
@@ -1004,10 +1081,16 @@ pub const Tracked = struct {
         if (!t.index.isRacy(entry) and entry.matchesStat(found.stat, t.rules.statCompare())) return true;
         // The stat says it may have changed; the content says whether it
         // did. This is the racy rule doing its work.
-        const conversion: ?Conversion = if (t.rules.attrs) |attrs| .{ .session = t.conv, .path = path.bytes, .applied = try attrs.lookup(a, path.bytes, .file) } else null;
-        if (try streamsIn(t.rules.big_file_bytes, found, conversion)) return (try hashFile(t.io, t.wt.get(), t.db.objectFormat(), path)).eql(entry.oid);
+        if (try t.streams(a, path, found)) return (try hashFile(t.io, t.wt.get(), t.db.objectFormat(), path)).eql(entry.oid);
         const content = try t.storedBytes(a, path, found);
         return hash.Hasher.object(t.db.objectFormat(), "blob", content).eql(entry.oid);
+    }
+
+    /// Whether git reads the file `found` at `path` in pieces to name it
+    /// (`streamsIn`).
+    fn streams(t: Tracked, a: Allocator, path: safe_path.Checked, found: fs.Entry) ErrorNamespace.Error!bool {
+        const conversion: ?Conversion = if (t.rules.attrs) |attrs| .{ .session = t.conv, .path = path.bytes, .applied = try attrs.lookup(a, path.bytes, .file) } else null;
+        return streamsIn(t.rules.big_file_bytes, found, conversion);
     }
 
     /// What `path` would be stored as: a symlink's target, a file's bytes
@@ -1107,10 +1190,32 @@ pub const StatusEntry = struct {
     /// `StatusOptions.added_content` asks: what the working tree holds
     /// there.
     added: ?Added = null,
+    /// For a tracked path whose file in the working tree is not the index's,
+    /// when `StatusOptions.changed_content` asks: what that file holds. Read
+    /// once, so the name is that of the content beside it. `null` where there
+    /// is no file, and for a submodule.
+    changed: ?Changed = null,
 
     /// A working-tree file as it would be stored: its mode, its bytes
     /// through the clean filter and line endings, and the blob they make.
     pub const Added = struct { mode: object.Mode, oid: Oid, bytes: []const u8 };
+
+    /// A working-tree file as it would be stored.
+    pub const Changed = struct {
+        mode: object.Mode,
+        oid: Oid,
+        content: Content,
+
+        pub const Content = union(enum) {
+            /// A symlink's target, or a file's bytes through the clean
+            /// filter, encoding, line endings and `ident`. The `Status` owns
+            /// them.
+            bytes: []const u8,
+            /// The size of a file past `core.bigFileThreshold` that nothing
+            /// converts, which is named as it is read and never held.
+            large: u64,
+        };
+    };
 };
 
 /// What a submodule's working tree holds, as its superproject's status sees
@@ -1254,8 +1359,9 @@ pub const Status = struct {
 /// How `status` behaves.
 pub const StatusOptions = struct {
     rules: Rules,
-    /// The tree `HEAD` points at, or `null` on an unborn branch.
-    head_tree: ?Oid = null,
+    /// The tree `HEAD` points at, or `null` on an unborn branch, against
+    /// which every file of the index is added.
+    head_tree: ?Oid,
     /// Whether to list untracked files. `all` is what
     /// `--untracked-files=all` asks for; `normal` reports a directory
     /// holding only untracked files once, by its name. Under either, a
@@ -1289,6 +1395,10 @@ pub const StatusOptions = struct {
     /// tree's deletions with, read as git's rename detection reads such a
     /// file (`diff_populate_filespec`, `hash_filespec`).
     added_content: bool = false,
+    /// Whether to keep `StatusEntry.changed` for each tracked file the
+    /// working tree holds another version of: the side `git diff` reads from
+    /// the disk, under the name it has there.
+    changed_content: bool = false,
     /// A tracked file whose stat changed and whose content did not.
     stat_only: StatOnly = .refresh,
 
@@ -1505,8 +1615,7 @@ fn recordUnstaged(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = options.rules.core,
-        .required_filters = options.rules.required_filters,
-        .drivers = options.rules.filters,
+        .filters = options.rules.filters,
         .programs = options.programs,
         .report = options.filter_report,
         .index = index,
@@ -1782,8 +1891,7 @@ const StatusScan = struct {
             if (s.monitored and entry_ptr.fsmonitor_valid) continue;
 
             const checked = try readable(path, s.options.rules.protect);
-            const change = try s.compare(entry_ptr, checked, found);
-            if (change != .unmodified) try s.recordFound(entry_ptr, checked, found, change) else s.vouch(entry_ptr);
+            try s.settle(entry_ptr, checked, found);
         }
     }
 
@@ -1819,8 +1927,7 @@ const StatusScan = struct {
             }
             try s.seen.put(s.gpa, entry.path, {});
             if (s.options.rules.attrs) |attrs| try attrs.enter(s.io, s.wt.get(), entry.path);
-            const change = try s.compare(entry, checked, found);
-            if (change != .unmodified) try s.recordFound(entry, checked, found, change) else s.vouch(entry);
+            try s.settle(entry, checked, found);
         }
     }
 
@@ -1973,7 +2080,41 @@ const StatusScan = struct {
         return out;
     }
 
-    fn compare(s: *StatusScan, entry: *index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!Change {
+    /// Compare the tracked file `found` at `path` with its entry, and record
+    /// a change or vouch for the file.
+    fn settle(s: *StatusScan, entry: *index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!void {
+        var scratch: std.heap.ArenaAllocator = .init(s.gpa);
+        defer scratch.deinit();
+        var read: ?StatusEntry.Changed = null;
+        const change = try s.compare(scratch.allocator(), entry, path, found, &read);
+        if (change == .unmodified) return s.vouch(entry);
+        try s.recordFound(entry, path, found, change);
+        if (!s.options.changed_content) return;
+        var changed = read orelse try s.readChanged(scratch.allocator(), entry, path, found);
+        switch (changed.content) {
+            .bytes => |bytes| changed.content = .{ .bytes = try s.arena.dupe(u8, bytes) },
+            .large => {},
+        }
+        s.entries.getPtr(path.bytes).?.changed = changed;
+    }
+
+    /// The file `found` at `path` as it would be stored, in `a`.
+    fn readChanged(s: *StatusScan, a: Allocator, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!StatusEntry.Changed {
+        const mode = modeOnDisk(found, entry.mode, s.options.rules);
+        const files = s.trackedFiles();
+        if (try files.streams(a, path, found)) return .{
+            .mode = mode,
+            .oid = try hashFile(s.io, s.wt.get(), s.db.objectFormat(), path),
+            .content = .{ .large = found.size },
+        };
+        const bytes = try files.storedBytes(a, path, found);
+        return .{ .mode = mode, .oid = hash.Hasher.object(s.db.objectFormat(), "blob", bytes), .content = .{ .bytes = bytes } };
+    }
+
+    /// What became of the tracked file `found` at `path`. Where its content
+    /// decides and `StatusOptions.changed_content` asks, what was read is put
+    /// in `read`, in `a`.
+    fn compare(s: *StatusScan, a: Allocator, entry: *index_mod.Entry, path: safe_path.Checked, found: fs.Entry, read: *?StatusEntry.Changed) Error!Change {
         // An intent to add is the file added, whatever it holds: git's
         // `run_diff_files` under `ita_invisible_in_index`.
         if (entry.intent_to_add) return .added;
@@ -1987,9 +2128,10 @@ const StatusScan = struct {
         if (entry.mode != mode) return .modified;
         const stat_matches = entry.matchesStat(found.stat, s.options.rules.statCompare());
         if (!stat_matches and s.options.stat_only == .report) return .modified;
-        var scratch: std.heap.ArenaAllocator = .init(s.gpa);
-        defer scratch.deinit();
-        if (!try s.trackedFiles().sameContent(scratch.allocator(), entry.*, path, found)) return .modified;
+        if (s.options.changed_content and !(stat_matches and !s.index.isRacy(entry.*))) {
+            read.* = try s.readChanged(a, entry, path, found);
+            if (!read.*.?.oid.eql(entry.oid)) return .modified;
+        } else if (!try s.trackedFiles().sameContent(a, entry.*, path, found)) return .modified;
         // git's refresh: the content is the index's, so its stat is too
         if (!stat_matches) {
             s.options.rules.fillStat(entry, found.stat);
@@ -2231,11 +2373,6 @@ pub const CheckoutOptions = struct {
     force: bool = false,
     /// Where a refusal lists the paths that caused it.
     obstructions: ?*Obstructions = null,
-    /// Ignore rules for the root, for telling an ignored file in the way,
-    /// which is replaced as git replaces it, from an untracked one, which
-    /// is not. The `.gitignore` files further down are read into it as
-    /// needed. Without it every file in the way counts as untracked.
-    ignore: ?*ignore.Stack = null,
     /// Whether to remove a directory once the last file in it is removed.
     remove_empty_directories: bool = true,
     /// Where to write the path and the rule when a tree entry is refused.
@@ -2289,8 +2426,7 @@ pub fn checkout(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = options.rules.core,
-        .required_filters = options.rules.required_filters,
-        .drivers = options.rules.filters,
+        .filters = options.rules.filters,
         .programs = options.programs,
         .report = options.filter_report,
     });
@@ -2310,7 +2446,6 @@ pub fn checkout(
         }
         try verifyUpdates(gpa, io, wt, inputs_checked, .{
             .rules = options.rules,
-            .ignore = options.ignore,
             .obstructions = options.obstructions,
             .replaced = &replaced,
             .programs = options.programs,
@@ -2467,10 +2602,12 @@ fn verifyForced(
     });
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
-    // the caller's rules go back to the caller
-    var ignores: ?ignore.Checker = if (options.ignore) |rules| .init(rules.*, wt) else null;
+    // the caller's rules go back to the caller as they were
+    const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
     defer if (ignores) |*checker| {
-        options.ignore.?.* = checker.toStack();
+        options.rules.ignore.?.* = checker.toStack();
+        options.rules.ignore.?.popTo(ignore_mark.?);
     };
     var way: InTheWay = .{
         .arena = arena_instance.allocator(),
@@ -3116,8 +3253,8 @@ pub const ResolvedOutcome = struct {
     }
 };
 
-/// git 2.56's `add --resolved`: every unmerged path under
-/// `options.prefix` staged as `addAll` stages it, its file or its removal,
+/// git 2.56's `add --resolved`: every unmerged path that `options.paths`
+/// names staged as `addAll` stages it, its file or its removal,
 /// and nothing else, so a local change elsewhere stays unstaged. A regular
 /// file with a line that is a conflict marker of its `conflict-marker-size`
 /// (seven unless set) stages nothing at all.
@@ -3133,7 +3270,8 @@ pub fn addResolved(
     const arena = arena_state.allocator();
     var unmerged: std.ArrayList([]const u8) = .empty;
     for (inputs.index.entries.items) |entry| {
-        if (entry.stage == 0 or !underPrefix(entry.path, options.prefix)) continue;
+        if (entry.stage == 0) continue;
+        if (options.paths) |paths| if (!paths.matchesEntry(entry.path, entry.mode == .gitlink)) continue;
         if (unmerged.items.len != 0 and std.mem.eql(u8, unmerged.items[unmerged.items.len - 1], entry.path)) continue;
         try unmerged.append(arena, try arena.dupe(u8, entry.path));
     }
@@ -3149,16 +3287,15 @@ pub fn addResolved(
     if (unresolved.items.len != 0) return .{ .staged = &.{}, .unresolved = unresolved.items, .arena = arena_state };
     for (unmerged.items) |path| {
         var each = options;
-        each.prefix = path;
         each.stage_deletions = true;
-        _ = try addFrom(gpa, io, wt, inputs, each, .followed);
+        _ = try addFrom(gpa, io, wt, inputs, each, .{ .at = path });
     }
     return .{ .staged = unmerged.items, .unresolved = &.{}, .arena = arena_state };
 }
 
-fn underPrefix(path: []const u8, prefix: []const u8) bool {
-    return prefix.len == 0 or std.mem.eql(u8, path, prefix) or
-        (std.mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/');
+/// Whether `path` is `top` or lies under it.
+fn isUnder(path: []const u8, top: []const u8) bool {
+    return std.mem.startsWith(u8, path, top) and (path.len == top.len or path[top.len] == '/');
 }
 
 /// The length of a conflict marker in the file at `path`. Its directories'
@@ -3330,8 +3467,7 @@ fn writePathsWhere(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = options.rules.core,
-        .required_filters = options.rules.required_filters,
-        .drivers = options.rules.filters,
+        .filters = options.rules.filters,
         .programs = options.programs,
         .report = options.filter_report,
     });
@@ -3741,11 +3877,6 @@ pub const Obstructions = struct {
 /// What `verifyUpdates` is told.
 pub const VerifyOptions = struct {
     rules: Rules,
-    /// Ignore rules for the root; the `.gitignore` files below are read
-    /// into it as needed. An ignored file in the way is not an obstruction,
-    /// as git's checkout and merge overwrite it. Without rules, none is
-    /// ignored.
-    ignore: ?*ignore.Stack = null,
     obstructions: ?*Obstructions = null,
     /// Whether what stands in the way of a new path is looked for. An
     /// update that writes nothing, `read-tree` without `-u`, does not look:
@@ -3943,11 +4074,14 @@ pub fn verifyUpdates(
 
     var changed: std.ArrayList([]const u8) = .empty;
     var untracked: std.ArrayList([]const u8) = .empty;
-    // the caller's rules, with every `.gitignore` read along the way, go
-    // back to the caller; one that cannot be read counts as absent
-    var ignores: ?ignore.Checker = if (options.ignore) |rules| .init(rules.*, wt) else null;
+    // the caller's rules go back to the caller as they were, without the
+    // `.gitignore` files read along the way, which the update may change;
+    // one that cannot be read counts as absent
+    const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
     defer if (ignores) |*checker| {
-        options.ignore.?.* = checker.toStack();
+        options.rules.ignore.?.* = checker.toStack();
+        options.rules.ignore.?.popTo(ignore_mark.?);
     };
 
     var way: InTheWay = .{
@@ -4196,8 +4330,7 @@ fn foundDiffers(
         .wt = .of(wt),
         .kind = index.kind,
         .core = rules.core,
-        .required_filters = rules.required_filters,
-        .drivers = rules.filters,
+        .filters = rules.filters,
         .programs = inputs.programs,
         .report = inputs.report,
         .index = index,
@@ -4474,8 +4607,7 @@ const SparseUpdate = struct {
             .wt = u.wt,
             .kind = u.db.objectFormat(),
             .core = u.options.rules.core,
-            .required_filters = u.options.rules.required_filters,
-            .drivers = u.options.rules.filters,
+            .filters = u.options.rules.filters,
             .programs = u.options.programs,
             .report = u.options.filter_report,
             .index = u.index,

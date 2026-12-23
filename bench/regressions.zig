@@ -85,13 +85,9 @@ fn row0() !void {
 
     var repo = try repo_mod.Repository.open(gpa, io, repo_git.dir, .{});
     defer repo.deinit(io);
-    var rules = try repo.loadIgnore(io);
-    defer rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules(io, null);
-    wt_rules.ignore = &rules;
-    wt_rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const wt_rules = state.rules();
 
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -403,10 +399,9 @@ fn row3() !void {
 
         var repo = try repo_mod.Repository.open(gpa, io, repo_git.dir, .{});
         defer repo.deinit(io);
-        var rules = try repo.loadIgnore(io);
-        defer rules.deinit();
-        var wt_rules = try repo.worktreeRules(io, null);
-        wt_rules.ignore = &rules;
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        const wt_rules = state.rules();
         var index = try repo.openIndex(io);
         defer index.deinit();
 
@@ -664,15 +659,10 @@ fn row5() !void {
         repo: *repo_mod.Repository,
         index: *relic.index.Index,
         fn status(p: @This()) !void {
-            var rules = try p.repo.loadIgnore(benchmark_io);
-            defer rules.deinit();
-            var attrs = try p.repo.loadAttrs(benchmark_io);
-            defer attrs.deinit();
-            var wt_rules = try p.repo.worktreeRules(benchmark_io, null);
-            wt_rules.ignore = &rules;
-            wt_rules.attrs = &attrs;
+            var state = try p.repo.loadWorktree(benchmark_io, .{ .filters = .none });
+            defer state.deinit(benchmark_io);
             var result = try worktree.status(std.heap.smp_allocator, benchmark_io, p.repo.workDirectory().?, .{ .index = p.index, .db = p.repo.objectDatabase() }, .{
-                .rules = wt_rules,
+                .rules = state.rules(),
                 .programs = null,
                 .head_tree = null,
             });

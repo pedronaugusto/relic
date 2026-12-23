@@ -36,12 +36,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Options.probe_timestamp_resolution` is gone: opening never measures. Migration: drop the field.
 - `odb.Odb.timestamp_resolution` is `repo.Repository.timestampResolution(io)`. Migration: call it on the repository.
 - `index.ReadOptions.timestamp_resolution` is required. Migration: pass `try repo.timestampResolution(io)` for a repository's index, and `.nanosecond` where no times are compared.
-- `repo.Repository.worktreeRules` takes `io` before the filters. Migration: `repo.worktreeRules(io, filters)`.
 - The working-tree engine is `worktree.engine`: `addAll`, `writeTree`, `status`, `checkout`, `resetIndex`, `list`, `applySparse`, `Rules` and the names beside them. Migration: `relic.worktree.addAll` is `relic.worktree.engine.addAll`, and so for each.
 - `index.Index.write` and `writeShared` take `index.FileOptions`, and `lock` leaves `index.WriteOptions`. Migration: for a repository's index use `repo.lockIndex(io)` and `commit`; for your own write `.{ .lock = .{ .sync = .per_file }, .format = options }`.
 - `odb.Odb.openPackDirectory`, `odb.Odb.writePromisor` and `transport.partial.writePromisor` may return `repo.fs.SyncError`: the name of an `objects/pack` they make is synced where packs are. Migration: name its errors in a `switch` without an `else`.
 - `odb.commit_graph.Graph.openUsable` takes a `?*odb.commit_graph.Status`, told what was passed over. Migration: pass `null`.
 - `odb.Odb.commitGraph`, `rev_walk.describe.Error` and `rev_walk.last_modified.Error` no longer hold a commit-graph's own errors, and `Graph.openUsable` and `odb.midx.Index.openUsable` fail only with `OutOfMemory` and `Canceled`. Migration: delete those prongs from a switch; ask `odb.Odb.commitGraphStatus` for the reason.
+- `repo.Repository.worktreeRules` and `requiredFilters` are `loadWorktree`, whose state holds the ignore rules and the attributes too. Migration: `var state = try repo.loadWorktree(io, .{ .filters = .none }); defer state.deinit(io);` and `state.rules()`; drop your own `loadIgnore` and `loadAttrs`.
+- `worktree.engine.Rules` has no defaults but `submodules`, and `required_filters` is gone. Migration: `state.rules()` for a repository, `Rules.folder(ignore, attributes, .{ .without = &.{} })` for a directory without one.
+- `Rules.filters` and `worktree.convert.Session.Options.filters` are a `filter.Selected`; the session's `drivers` and `required_filters` are gone and its `programs` is required. Migration: `.{ .drivers = &drivers }`, or `.{ .without = names }` with the required filters' names.
+- `engine.CheckoutOptions.ignore` and `VerifyOptions.ignore` are gone: `rules.ignore` says which files in the way are ignored, and so replaced. Migration: move the value into `rules.ignore`; where you passed none, write `rules.ignore = null`, because `state.rules()` has the repository's.
+- `engine.StatusOptions.head_tree` is required. Migration: `try repo.headTree(io)`, or `null` for an unborn branch.
+- `engine.AddOptions.prefix` is `paths`, a parsed pathspec. Migration: `var paths = try relic.repo.pathspec.parse(gpa, &.{"src"}); defer paths.deinit();` and `.paths = &paths`.
+- `worktree.snapshot.Store.restore` does not read `checkout.rules.ignore`: an ignored file in the way is refused. Migration: remove the file first where it may go.
 
 ### Added
 
@@ -55,6 +61,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `config.Sources.home`, filled by `config.user.Locations.sources`.
 - `repo.Repository.timestampResolution`: how finely the git directory's file system keeps times, measured once.
 - `odb.Odb.commitGraphStatus` and `odb.commit_graph.Status`: whether the commit-graph is used, and why not.
+- `repo.Repository.loadWorktree`, `WorktreeState` and `repo.Filters`.
+- `engine.Rules.folder`: git's defaults for a directory with no repository.
+- `engine.AddOptions.paths`: globs, exclusions and several paths, as `git add` takes them.
+- `engine.StatusOptions.changed_content` and `StatusEntry.changed`: what each changed file would be stored as, beside the name it would have.
 
 ### Changed
 
@@ -83,6 +93,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pack received that is there already is durable, name and all, when the call returns, and so is the name of an `objects/pack` relic makes.
 - A commit-graph, multi-pack index or bitmap that cannot be read or is damaged stops no walk, lookup or writer, as in git; the readable layers of a split commit-graph are used.
 - A changed-path filter or stored bitmap that does not read is computed again by the writers.
+- A rebase asked over a file under a required filter that may not run is `error.UnsupportedAttribute`, as git stops where such a filter fails.
+- `archive` writes no file into the repository it reads.
 
 ## [0.31.1] - 2026-12-23
 

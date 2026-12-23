@@ -500,16 +500,11 @@ const Op = struct {
             unmarked = try sparse_index.clearSkipFromPresent(repo.allocator(), io, repo.workDirectory().?, index, repo.objectDatabase());
         }
 
-        var rules = try repo.worktreeRules(io, op.options.filters);
-        var attrs = try repo.loadAttrs(io);
-        defer attrs.deinit();
-        rules.attrs = &attrs;
-        const required = try repo.requiredFilters(repo.allocator());
-        defer repo.allocator().free(required);
-        rules.required_filters = required;
+        var state = try repo.loadWorktree(io, .{ .filters = if (op.options.filters) |drivers| .{ .drivers = drivers } else .none });
+        defer state.deinit(io);
 
         const update = try worktree.applySparse(repo.allocator(), io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .patterns = patterns }, .{
-            .rules = rules,
+            .rules = state.rules(),
             .programs = op.options.programs,
             .filter_report = op.options.filter_report,
         });

@@ -284,6 +284,7 @@ test {
         _ = @import("worktree/renames_test.zig");
         _ = @import("object/signing_test.zig");
         _ = @import("testing/embedded_repo.zig");
+        _ = @import("testing/required_filter.zig");
         _ = @import("testing/config_refresh.zig");
         _ = @import("wire/auth_test.zig");
         _ = @import("walk/walk_test.zig");

@@ -57,7 +57,9 @@ pub const Harness = struct {
     /// The rules git's own tests check out hostile trees with:
     /// `core.protectHFS` and `core.protectNTFS` both on, on every platform.
     pub fn worktreeRules(h: *Harness) worktree.Rules {
-        return .{ .ignore = &h.rules, .attrs = &h.attrs, .protect = .{ .ntfs = true, .hfs = true }, .filters = null };
+        var rules: worktree.Rules = .folder(&h.rules, &h.attrs, .{ .without = &.{} });
+        rules.protect = .{ .ntfs = true, .hfs = true };
+        return rules;
     }
 
     /// Check `root` out into the working tree, and say which rule refused

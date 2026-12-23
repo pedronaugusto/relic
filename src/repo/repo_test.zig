@@ -106,14 +106,10 @@ test "a whole commit cycle, and git agrees with every part of it" {
 
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var rules = try repo.loadIgnore(io);
-    defer rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
 
-    var wt_rules = try repo.worktreeRules(io, null);
-    wt_rules.ignore = &rules;
-    wt_rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const wt_rules = state.rules();
 
     _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
@@ -190,10 +186,9 @@ test "a sha256 repository this creates is one git uses" {
     try git.writeFile(io, "a.txt", "hello\n");
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var rules = try repo.loadIgnore(io);
-    defer rules.deinit();
-    var wt_rules = try repo.worktreeRules(io, null);
-    wt_rules.ignore = &rules;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const wt_rules = state.rules();
     _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = wt_rules, .programs = null });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
@@ -393,7 +388,7 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
         try std.testing.expect(linked.isLinkedWorktree());
         var linked_index = try linked.openIndex(io);
         defer linked_index.deinit();
-        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{ .rules = .{ .filters = null }, .programs = null });
+        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         try linked_index.write(io, linked.gitDirectory(), "index", .{ .lock = linked.indexLock() });
     }
     var buf: [64]u8 = undefined;
@@ -1307,8 +1302,8 @@ test "repository format and ref cache state have no writable public fields" {
 test "required filter discovery refuses malformed required policy" {
     const Read = struct {
         fn run(r: *repo_mod.Repository) !void {
-            const names = try r.requiredFilters(r.allocator());
-            defer r.allocator().free(names);
+            var state = try r.loadWorktree(std.testing.io, .{ .filters = .none });
+            state.deinit(std.testing.io);
         }
     };
     const gpa = std.testing.allocator;
@@ -1769,7 +1764,7 @@ test "an index writer holds index.lock from its read to its write: git and relic
     {
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = .{ .filters = null }, .programs = null });
+        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         // While relic holds the index, a second writer is refused, relic
         // or git, and changes nothing.
         try expect.failure(error.LockHeld, repo.lockIndex(io));
@@ -2252,7 +2247,9 @@ test "the index is written in the version, trailer and offset extensions git's s
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .programs = null });
+                var state = try native.loadWorktree(io, .{ .filters = .none });
+                defer state.deinit(io);
+                _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
                 try locked.commit(io);
             }
             const git_dir = try repo.gitDir(io);
@@ -2299,7 +2296,9 @@ test "core.ignoreStat marks what an add and a write take the stat of, as git's d
                 defer native.deinit(io);
                 var locked = try native.lockIndex(io);
                 defer locked.deinit(io);
-                const rules = try native.worktreeRules(io, null);
+                var state = try native.loadWorktree(io, .{ .filters = .none });
+                defer state.deinit(io);
+                const rules = state.rules();
                 switch (step) {
                     .add_all, .add_changed => _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = rules, .programs = null }),
                     .checkout_index => {
@@ -2652,7 +2651,9 @@ test "how finely times are kept is measured once, by the first index, and the fi
 
     var again = try repo.openIndexAt(faults.io(), repo.gitDirectory(), "index");
     defer again.deinit();
-    const rules = try repo.worktreeRules(faults.io(), null);
+    var state = try repo.loadWorktree(faults.io(), .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     const kept = try repo.timestampResolution(faults.io());
     for ([_]fs_mod.Resolution{ again.timestamp_resolution, rules.timestamp_resolution, kept }) |resolution| {
         try expect.equal(first.timestamp_resolution, resolution);
@@ -2669,6 +2670,126 @@ test "how finely times are kept is measured once, by the first index, and the fi
     defer exact.deinit(io);
     var unwritable: testing_io.Unwritable = .init(io, .{});
     try expect.equal(fs_mod.Resolution.nanosecond, try exact.timestampResolution(unwritable.io()));
+}
+
+test "a repository archived is not written to, nor its times measured" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const archive = @import("../archive/archive.zig");
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a", "one\n");
+    try git.exec(io, &.{ "add", "a" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+
+    const faults = try shakedown.FaultIo.init(gpa, io, .{});
+    defer faults.deinit();
+    var repo = try repo_mod.Repository.open(gpa, faults.io(), git.dir, .{});
+    defer repo.deinit(io);
+    for ([_]bool{ false, true }) |worktree_attributes| {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try archive.archive(gpa, faults.io(), &out.writer, .{ .repo = &repo, .treeish = try Oid.parse(.sha1, head) }, .{ .worktree_attributes = worktree_attributes, .programs = null });
+        try std.testing.expect(out.written().len != 0);
+    }
+    var apart = try repo.loadWorktree(faults.io(), .{ .filters = .configured, .attributes = .global });
+    defer apart.deinit(io);
+    try expect.equal(fs_mod.Resolution.nanosecond, apart.rules().timestamp_resolution);
+    try expect.equal(@as(u64, 0), writesOf(faults));
+
+    // The working tree's own files are compared by their times, so there
+    // the file system is asked.
+    var own = try repo.loadWorktree(faults.io(), .{ .filters = .none });
+    defer own.deinit(io);
+    try std.testing.expect(own.rules().timestamp_resolution.measured);
+    try std.testing.expect(writesOf(faults) != 0);
+}
+
+test "the rules a repository gives hold its attributes, its ignore rules and its required filters" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "filter.needed.required", "true");
+    try git.setConfig(io, "filter.spare.required", "false");
+    try git.setConfig(io, "core.checkRoundtripEncoding", "UTF-16");
+    try git.writeFile(io, ".git/info/exclude", "*.log\n");
+    try git.writeFile(io, ".git/info/attributes", "*.dos text eol=crlf\n*.up filter=needed\n*.any filter=spare\n");
+    try git.writeFile(io, "skip.log", "ignored\n");
+    try git.writeFile(io, "a.dos", "one\r\ntwo\r\n");
+    try git.writeFile(io, "a.any", "kept\n");
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
+    try expect.equal(@as(usize, 1), rules.filters.without.len);
+    try std.testing.expectEqualStrings("needed", rules.filters.without[0]);
+    try std.testing.expectEqualStrings("UTF-16", rules.core.check_roundtrip_encoding);
+
+    const theirs = theirs: {
+        var twin = try testgit.Repo.copyOfUnrefreshed(gpa, io, &git);
+        defer twin.deinit();
+        try twin.exec(io, &.{ "add", "-A" });
+        break :theirs try twin.run(io, &.{ "ls-files", "-s" });
+    };
+    defer gpa.free(theirs);
+    {
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
+        try locked.commit(io);
+    }
+    const ours = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+
+    // The required one has no driver, or one that may not run.
+    try git.writeFile(io, "a.up", "raw\n");
+    var configured = try repo.loadWorktree(io, .{ .filters = .configured });
+    defer configured.deinit(io);
+    var drivers = try repo.loadFilters(io, .{});
+    defer drivers.deinit(io);
+    var lent = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer lent.deinit(io);
+    try std.testing.expect(lent.rules().filters.drivers == &drivers);
+    for ([_]*repo_mod.Repository.WorktreeState{ &state, &configured, &lent }) |each| {
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        try expect.failure(error.UnsupportedAttribute, worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = each.rules(), .programs = null }));
+        try std.testing.expect(locked.index.find("a.up") == null);
+    }
+}
+
+test "a loaded working tree outlives a refresh of the configuration" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "filter.a-filter-with-a-long-name.required", "true");
+    try git.setConfig(io, "core.checkRoundtripEncoding", "UTF-16, SHIFT-JIS");
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
+
+    // Read again after another program wrote it, and replaced from here.
+    try git.exec(io, &.{ "config", "--unset", "filter.a-filter-with-a-long-name.required" });
+    try git.exec(io, &.{ "config", "--unset", "core.checkRoundtripEncoding" });
+    try std.testing.expect(try repo.refreshConfig(io, .{}));
+    try repo.editConfig(io, &.{.{ .name = "filter.other.required", .value = "true" }}, .{});
+
+    try expect.equal(@as(usize, 1), rules.filters.without.len);
+    try std.testing.expectEqualStrings("a-filter-with-a-long-name", rules.filters.without[0]);
+    try std.testing.expectEqualStrings("UTF-16, SHIFT-JIS", rules.core.check_roundtrip_encoding);
+    var again = try repo.loadWorktree(io, .{ .filters = .none });
+    defer again.deinit(io);
+    try std.testing.expectEqualStrings("other", again.rules().filters.without[0]);
+    try std.testing.expectEqualStrings("SHIFT-JIS", again.rules().core.check_roundtrip_encoding);
 }
 
 test "a cancel that lands in finding a repository is returned, never taken for no repository there" {

@@ -33,7 +33,7 @@ test "snapshot keeps native LFS writes inside the private store" {
     try expect.failure(error.FileNotFound, source.dir.access(io, "external-lfs", .{}));
     var dest = testing.tmpDir(.{ .iterate = true });
     defer dest.cleanup();
-    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .{ .filters = null }, .programs = null } });
+    _ = try store.restore(io, captured.snapshot, dest.dir, .{ .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null } });
     const pointer_text = try dest.dir.readFileAlloc(io, "large.bin", gpa, .limited(1024));
     defer gpa.free(pointer_text);
     const pointer = lfs.Pointer.recognize(pointer_text) orelse return error.TestUnexpectedResult;

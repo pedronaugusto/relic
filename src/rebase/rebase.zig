@@ -1213,7 +1213,8 @@ pub const CleanOptions = struct {
     blocked: ?*three_way.Blocked = null,
     /// The filter drivers a changed file is read through and the permission
     /// to run their programs, as `Options.filters` and `Options.programs`:
-    /// without them a filtered file whose stat changed counts as changed.
+    /// without them such a file is `error.UnsupportedAttribute` where its
+    /// filter is required, and is read unfiltered where it is not.
     filters: ?*const filter.Drivers,
     programs: ?program.Programs,
 
@@ -1244,12 +1245,10 @@ pub fn requireClean(gpa: Allocator, io: Io, repo: *Repository, options: CleanOpt
 /// `index`: the one status every check a rebase makes is read from.
 fn changesIn(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index, options: CleanOptions) Error!worktree.Status {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
     return worktree.status(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{
-        .rules = rules,
+        .rules = state.rules(),
         .head_tree = try repo.headTree(io),
         .untracked = .no,
         .programs = options.programs,

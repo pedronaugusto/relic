@@ -383,12 +383,9 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
     // `rerere.enabled` true makes the directory.
     try repo.commonDirectory().createDirPath(io, "rr-cache");
 
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.attrs = &attrs;
-    rules.required_filters = try repo.requiredFilters(arena);
-    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
+    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = state.rules() };
     const autoupdate = options.autoupdate orelse (try repo.configuration().getBool("rerere.autoupdate", false));
 
     try r.hold();
@@ -671,8 +668,7 @@ fn stagePaths(r: *Run, index: *Index, paths: []const []const u8, programs: ?prog
         .wt = r.wt,
         .kind = db.objectFormat(),
         .core = r.rules.core,
-        .required_filters = r.rules.required_filters,
-        .drivers = r.rules.filters,
+        .filters = r.rules.filters,
         .programs = programs,
         .index = index,
         .db = db,
@@ -709,7 +705,7 @@ pub fn clear(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(repo.workDirectory() orelse return error.BareRepository), .rules = .{ .filters = null } };
+    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(repo.workDirectory() orelse return error.BareRepository), .rules = .folder(null, null, .{ .without = &.{} }) };
     try r.hold();
     defer r.release();
     // `read_rr`, which refuses a corrupt `MERGE_RR` as git's dies on one:
@@ -797,11 +793,10 @@ pub const Paths = struct {
     }
 };
 
-fn startRun(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, attrs: ?*attributes.Attrs) Error!Run {
+/// `state` stays where it is for as long as the run.
+fn startRun(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, state: *Repository.WorktreeState) Error!Run {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = attrs;
-    return .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = rules };
+    return .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = state.rules() };
 }
 
 /// `git rerere status`: the paths `MERGE_RR` records, in path order.
@@ -811,7 +806,9 @@ pub fn status(gpa: Allocator, io: Io, repo: *Repository) Self.Error!Paths {
     errdefer arena_instance.deinit();
     var out: Paths = .{ .gpa = gpa, .arena = undefined };
     if (try enabled(io, repo)) {
-        var r = try startRun(gpa, arena_instance.allocator(), io, repo, null);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        var r = try startRun(gpa, arena_instance.allocator(), io, repo, &state);
         const rr = try readMergeRr(&r);
         out.paths = try arena_instance.allocator().dupe([]const u8, rr.keys());
     }
@@ -829,7 +826,9 @@ pub fn remaining(gpa: Allocator, io: Io, repo: *Repository) Self.Error!Paths {
     const arena = arena_instance.allocator();
     var out: Paths = .{ .gpa = gpa, .arena = undefined };
     if (try enabled(io, repo)) {
-        var r = try startRun(gpa, arena, io, repo, null);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        var r = try startRun(gpa, arena, io, repo, &state);
         var rr = try readMergeRr(&r);
         var resolved: std.StringHashMapUnmanaged(void) = .empty;
         var index = try repo.openIndex(io);
@@ -874,7 +873,9 @@ pub fn diff(gpa: Allocator, io: Io, repo: *Repository) Self.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     if (!try enabled(io, repo)) return out.toOwnedSlice() catch return error.OutOfMemory;
-    var r = try startRun(gpa, arena, io, repo, null);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var r = try startRun(gpa, arena, io, repo, &state);
     const rr = try readMergeRr(&r);
     for (rr.keys(), rr.values()) |path, slot| {
         const id = slot orelse continue;
@@ -939,9 +940,9 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
     }
     var parsed_paths = try pathspec_mod.parse(arena, pathspec);
     defer parsed_paths.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var r = try startRun(gpa, arena, io, repo, &attrs);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var r = try startRun(gpa, arena, io, repo, &state);
     try r.hold();
     defer r.release();
     var rr = try readMergeRr(&r);
@@ -1051,7 +1052,9 @@ pub fn gc(gpa: Allocator, io: Io, repo: *Repository, now_at: Io.Timestamp) Self.
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var r = try startRun(gpa, arena, io, repo, null);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var r = try startRun(gpa, arena, io, repo, &state);
     const cutoffs = try gcCutoffs(repo, now);
 
     var dir = repo.commonDirectory().openDir(io, "rr-cache", .{ .iterate = true }) catch |err| switch (err) {
@@ -1098,7 +1101,9 @@ pub fn gcNeeded(gpa: Allocator, io: Io, repo: *Repository, now_at: Io.Timestamp,
         else => |e| return e,
     };
     defer dir.close(io);
-    var r = try startRun(gpa, arena, io, repo, null);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var r = try startRun(gpa, arena, io, repo, &state);
     const cutoffs = try gcCutoffs(repo, date.seconds(now_at));
     var count: u64 = 0;
     var it = dir.iterate();

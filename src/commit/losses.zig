@@ -22,7 +22,8 @@ pub const Updates = std.array_hash_map.String(?worktree.TreeEntry);
 
 /// How the check is made.
 pub const Options = struct {
-    /// How the files are read and compared.
+    /// How the files are read and compared, and which of those in the way
+    /// are ignored.
     rules: worktree.Rules,
     /// The permission to run the filters a file is compared through.
     programs: ?program.Programs,
@@ -53,13 +54,13 @@ pub fn refuse(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.Verify
     var rules = options.rules;
     // The mover is asked by `verifySubmoduleMoves`, over every path.
     rules.submodules = null;
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
+    // Where nothing removes an ignored file in the way, it is refused as any
+    // other untracked one is.
+    if (options.replaced == null) rules.ignore = null;
     var obstructions: worktree.Obstructions = .init(gpa);
     defer obstructions.deinit();
     worktree.verifyUpdates(gpa, io, wt, inputs, .{
         .rules = rules,
-        .ignore = if (options.replaced != null) &ignore_rules else null,
         .obstructions = &obstructions,
         .replaced = options.replaced,
         .programs = options.programs,

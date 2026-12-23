@@ -186,13 +186,11 @@ test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don
 
             var repo = try Repository.open(gpa, io, git.dir, .{});
             defer repo.deinit(io);
-            var attrs = try repo.loadAttrs(io);
-            defer attrs.deinit();
             var drivers = try repo.loadFilters(io, .{});
             defer drivers.deinit(io);
-            var rules = try repo.worktreeRules(io, null);
-            rules.attrs = &attrs;
-            rules.filters = &drivers;
+            var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+            defer state.deinit(io);
+            const rules = state.rules();
             var index = index_mod.Index.initEmpty(gpa, .sha1);
             defer index.deinit();
             // Refused, or written with the delayed file kept inside: what
@@ -233,13 +231,11 @@ test "CVE-2021-21300 by named paths: writePaths writes no delayed file through a
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         const db = repo.objectDatabase();
-        var attrs = try repo.loadAttrs(io);
-        defer attrs.deinit();
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
-        var rules = try repo.worktreeRules(io, null);
-        rules.attrs = &attrs;
-        rules.filters = &drivers;
+        var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+        defer state.deinit(io);
+        const rules = state.rules();
         var index = index_mod.Index.initEmpty(gpa, .sha1);
         defer index.deinit();
         const result = worktree.writePaths(gpa, io, git.dir, .{ .index = &index, .db = db, .writes = &.{

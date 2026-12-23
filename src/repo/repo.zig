@@ -16,6 +16,7 @@ const names_ref = @import("../names.zig").ref;
 const discover_directory = @import("../discover/directory.zig");
 const safe = @import("safe.zig");
 const rev_parse = @import("rev_parse.zig");
+const grants = @import("grants.zig");
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -1971,23 +1972,126 @@ pub const Repository = struct {
         return error.MalformedValue;
     }
 
-    /// The rules a working-tree operation needs, with `ignore` and `attrs`
-    /// left for the caller to fill in, and `filters` what the files are read
-    /// and written through, from `loadFilters`. `null` passes every filter
-    /// over, so it is said and never left out. Invalid settings and resource
-    /// failures are returned instead of replacing the configured policy with
-    /// defaults.
-    pub fn worktreeRules(repo: *Repository, io: Io, filters: ?*const filter.Drivers) Self.Error!worktree.Rules {
+    /// How `loadWorktree` loads.
+    pub const LoadWorktreeOptions = struct {
+        /// What the files are read and written through.
+        filters: grants.Filters,
+        attributes: Reading = .working_tree,
+
+        /// Where the attributes are read from, besides
+        /// `core.attributesFile` and `info/attributes`.
+        pub const Reading = enum {
+            /// The working tree, as its files are met, or `attr.tree`.
+            working_tree,
+            /// Nowhere: for a tree read apart from the working tree, as an
+            /// archive reads one. No ignore rules are loaded, and nothing is
+            /// written into the repository: the rules' times are taken as
+            /// exact, not measured.
+            global,
+        };
+    };
+
+    /// Errors from `loadWorktree`.
+    pub const LoadWorktreeError = ErrorNamespace.Error || LoadFiltersError || config_mod.ValueError;
+
+    /// How this repository's working tree is read and written, as its
+    /// configuration, attributes and ignore files say. For one task at a
+    /// time: a walk enters and leaves directories in it. The repository must
+    /// outlive it, and so must the drivers `LoadWorktreeOptions.filters`
+    /// lent; a `refreshConfig` meanwhile changes nothing here.
+    pub const WorktreeState = struct {
+        /// The ignore rules above any directory of the tree. Owned.
+        ignore: ignore.Stack,
+        /// The attributes above any directory of the tree. Owned.
+        attributes: attributes.Attrs,
+        /// Private: what `arena` and the drivers came from.
+        gpa: Allocator,
+        /// Private: the copies `base` holds of what the configuration says.
+        arena: std.heap.ArenaAllocator.State,
+        /// Private: the drivers loaded for `Filters.configured`. Owned.
+        loaded: ?filter.Drivers,
+        /// Private: the rules, but for what points into this.
+        base: worktree.Rules,
+
+        /// The engine's rules, for as long as the state stays where it is.
+        /// A caller that wants no ignored file replaced, or listed as
+        /// ignored, sets `ignore` to null in what this returns.
+        pub fn rules(state: *WorktreeState) worktree.Rules {
+            var out = state.base;
+            out.ignore = &state.ignore;
+            out.attrs = &state.attributes;
+            if (state.loaded) |*drivers| out.filters = .{ .drivers = drivers };
+            return out;
+        }
+
+        /// Release everything.
+        pub fn deinit(state: *WorktreeState, io: Io) void {
+            if (state.loaded) |*drivers| drivers.deinit(io);
+            state.attributes.deinit();
+            state.ignore.deinit();
+            var arena = state.arena.promote(state.gpa);
+            arena.deinit();
+            state.* = undefined;
+        }
+    };
+
+    /// Load what decides how the working tree's files are read and written.
+    /// Invalid settings and resource failures are returned instead of
+    /// replacing the configured policy with defaults. The index is
+    /// `lockIndex`'s, to change it, or `openIndex`'s, to look.
+    pub fn loadWorktree(repo: *Repository, io: Io, options: LoadWorktreeOptions) LoadWorktreeError!WorktreeState {
+        const gpa = repo.data().gpa;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        var core = try repo.coreSettings();
+        core.check_roundtrip_encoding = try arena.allocator().dupe(u8, core.check_roundtrip_encoding);
+        const selected: filter.Selected = switch (options.filters) {
+            .none => .{ .without = try repo.requiredFilters(arena.allocator()) },
+            // `WorktreeState.rules` points at the drivers it holds.
+            .configured => .{ .without = &.{} },
+            .drivers => |drivers| .{ .drivers = drivers },
+        };
+        var loaded: ?filter.Drivers = if (options.filters == .configured) try repo.loadFilters(io, .{}) else null;
+        errdefer if (loaded) |*drivers| drivers.deinit(io);
+        var ignored = switch (options.attributes) {
+            .working_tree => try repo.loadIgnore(io),
+            .global => ignore.init(gpa, .{ .case_fold = repo.data().settings.ignore_case }),
+        };
+        errdefer ignored.deinit();
+        var attrs = switch (options.attributes) {
+            .working_tree => try repo.loadAttrs(io),
+            .global => try repo.loadGlobalAttrs(io),
+        };
+        errdefer attrs.deinit();
+        const resolution: fs.Resolution = switch (options.attributes) {
+            .working_tree => try repo.timestampResolution(io),
+            .global => .nanosecond,
+        };
         return .{
+            .ignore = ignored,
+            .attributes = attrs,
+            .gpa = gpa,
+            .arena = arena.state,
+            .loaded = loaded,
+            .base = repo.engineRules(core, selected, resolution),
+        };
+    }
+
+    /// The engine's rules as the published settings have them, with no
+    /// ignore rules and no attributes.
+    fn engineRules(repo: *Repository, core: attributes.CoreSettings, filters: filter.Selected, resolution: fs.Resolution) worktree.Rules {
+        return .{
+            .ignore = null,
+            .attrs = null,
             .filters = filters,
-            .core = try repo.coreSettings(),
+            .core = core,
             .ignore_case = repo.data().settings.ignore_case,
             .precompose_unicode = repo.data().settings.precompose_unicode,
             .check_stat = repo.data().settings.check_stat,
             .trust_ctime = repo.data().settings.trust_ctime,
             .ignore_stat = repo.data().settings.ignore_stat,
             .hide_dot_files = repo.data().settings.hide_dot_files,
-            .timestamp_resolution = try repo.timestampResolution(io),
+            .timestamp_resolution = resolution,
             .big_file_bytes = repo.data().odb.packOptions().big_file_bytes,
             .file_mode = repo.data().settings.file_mode,
             .symlinks = repo.data().settings.symlinks,
@@ -2150,23 +2254,16 @@ pub const Repository = struct {
         return attrs;
     }
 
-    /// The filter names whose `filter.<name>.required` is true. The result
-    /// is the caller's.
-    ///
-    /// A repository naming one of these in its attributes is refused, by
-    /// name, rather than handed a blob git would not write.
-    pub fn requiredFilters(repo: *const Repository, gpa: Allocator) config_mod.ValueError![][]const u8 {
+    /// The filter names whose `filter.<name>.required` is true, for
+    /// `filter.Selected.without`. They are copies, in `arena`: the
+    /// configuration may be replaced under whoever holds them.
+    fn requiredFilters(repo: *const Repository, arena: Allocator) config_mod.ValueError![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
-        errdefer out.deinit(gpa);
-        const names = try repo.configuration().subsections(gpa, "filter");
-        defer gpa.free(names);
-        for (names) |name| {
-            const key = try gpa.print("filter.{s}.required", .{name});
-            defer gpa.free(key);
-            const required = try repo.configuration().getBool(key, false);
-            if (required) try out.append(gpa, name);
+        for (try repo.configuration().subsections(arena, "filter")) |name| {
+            const key = try arena.print("filter.{s}.required", .{name});
+            if (try repo.configuration().getBool(key, false)) try out.append(arena, try arena.dupe(u8, name));
         }
-        return out.toOwnedSlice(gpa);
+        return out.items;
     }
 
     /// Configured filters and an optional caller-selected native provider,
@@ -2341,12 +2438,16 @@ pub const Repository = struct {
             var options = try repo.indexWriteOptions(&locked.index);
             var attrs: ?attributes.Attrs = null;
             defer if (attrs) |*a| a.deinit();
+            var names: std.heap.ArenaAllocator = .init(repo.data().gpa);
+            defer names.deinit();
             var check: worktree.RacyCheck = undefined;
             if (repo.workDirectory()) |wt| {
                 attrs = try repo.loadRacyAttrs(io, &locked.index);
-                // No filter runs: a filtered file that is racily clean
-                // counts as changed, and is looked at again.
-                var rules = try repo.worktreeRules(io, null);
+                // No filter runs: a racily clean file under a required one is
+                // refused, which counts as changed, and one under any other
+                // is compared unfiltered. Either is looked at again.
+                const required: []const []const u8 = if (attrs != null) try repo.requiredFilters(names.allocator()) else &.{};
+                var rules = repo.engineRules(try repo.coreSettings(), .{ .without = required }, try repo.timestampResolution(io));
                 rules.attrs = if (attrs) |*a| a else null;
                 check = .{ .gpa = repo.data().gpa, .io = io, .wt = .of(wt), .rules = rules, .db = repo.objectDatabase() };
                 options.racy = check.racy();
@@ -2385,7 +2486,8 @@ pub const Repository = struct {
     /// much of an index's times to believe. Measured once, at the first
     /// call, by writing and removing a file; a directory that cannot be
     /// written is taken as exact. `openIndex`, `openIndexAt`, `lockIndex`
-    /// and `worktreeRules` ask it; `open` never does.
+    /// and `loadWorktree`, for the working tree's own attributes, ask it;
+    /// `open` never does.
     pub fn timestampResolution(repo: *Repository, io: Io) Io.Cancelable!fs.Resolution {
         var guard = try repo.data().timestamp_resolution.acquire(io);
         defer guard.deinit(io);
@@ -2751,8 +2853,9 @@ test "a malformed core setting is refused when it is published, as git dies read
         fn core(r: *const Self.Repository) !attributes.CoreSettings {
             return r.coreSettings();
         }
-        fn rules(r: *Self.Repository) !worktree.Rules {
-            return r.worktreeRules(std.testing.io, null);
+        fn load(run_io: Io, r: *Self.Repository) !void {
+            var state = try r.loadWorktree(run_io, .{ .filters = .none });
+            state.deinit(run_io);
         }
     };
     const gpa = std.testing.allocator;
@@ -2769,11 +2872,11 @@ test "a malformed core setting is refused when it is published, as git dies read
     // The line-ending settings are asked for by the conversions that use them.
     inline for (.{ "core.autocrlf", "core.safecrlf" }) |setting| {
         try repo.editConfig(io, &.{.{ .name = setting, .value = "maybe" }}, .{});
-        try expect.failure(error.NotABoolean, Adapter.rules(&repo));
+        try expect.failure(error.NotABoolean, Adapter.load(io, &repo));
         try repo.editConfig(io, &.{.{ .name = setting, .value = "false" }}, .{});
     }
     try repo.editConfig(io, &.{.{ .name = "core.eol", .value = "unknown" }}, .{});
-    try expect.failure(error.MalformedValue, Adapter.rules(&repo));
+    try expect.failure(error.MalformedValue, Adapter.load(io, &repo));
     try repo.editConfig(io, &.{.{ .name = "core.eol", .value = "native" }}, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[core]\n autocrlf = \"input\"\n" });
     var reread = try Self.Repository.open(gpa, io, tmp.dir, .{});
@@ -2815,13 +2918,6 @@ test "a malformed case policy is refused when it is published, and the rule load
 }
 
 test "required filter discovery keeps full names, and reads the policy without the configuration allocating" {
-    const Read = struct {
-        fn count(r: *Self.Repository) !usize {
-            const names = try r.requiredFilters(r.allocator());
-            defer r.allocator().free(names);
-            return names.len;
-        }
-    };
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2830,8 +2926,9 @@ test "required filter discovery keeps full names, and reads the policy without t
     defer r.deinit(io);
     const long_name = &@as([300]u8, @splat('x'));
     try r.editConfig(io, &.{.{ .name = "filter." ++ long_name ++ ".required", .value = "true" }}, .{});
-    const names = try r.requiredFilters(gpa);
-    defer gpa.free(names);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const names = try r.requiredFilters(arena.allocator());
     try expect.equal(@as(usize, 1), names.len);
     try std.testing.expectEqualStrings(long_name, names[0]);
     // The values were read when the file was: asking for them allocates
@@ -2840,7 +2937,7 @@ test "required filter discovery keeps full names, and reads the policy without t
     const config_gpa = &config_owner.get(r.data().config_state).gpa;
     config_gpa.* = failing.allocator();
     defer config_gpa.* = gpa;
-    try expect.equal(@as(usize, 1), try Read.count(&r));
+    try expect.equal(@as(usize, 1), (try r.requiredFilters(arena.allocator())).len);
 }
 
 const shakedown = @import("shakedown");

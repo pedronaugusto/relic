@@ -476,11 +476,11 @@ const Mover = struct {
         const arena = m.arena;
         const wt = m.wt.get();
         try m.verifyDestinations();
-        var rules = try m.repo.worktreeRules(io, m.options.filters);
-        var attrs = try m.repo.loadAttrs(io);
-        defer attrs.deinit();
-        rules.attrs = &attrs;
-        rules.required_filters = try m.repo.requiredFilters(arena);
+        var state = try m.repo.loadWorktree(io, .{ .filters = if (m.options.filters) |drivers| .{ .drivers = drivers } else .none });
+        defer state.deinit(io);
+        var rules = state.rules();
+        // `.gitmodules` is staged whether or not a rule ignores it.
+        rules.ignore = null;
         var renamed: std.ArrayList(Rename) = .empty;
         var gitmodules_modified = false;
         // The items whose entry takes a new name.
@@ -521,7 +521,11 @@ const Mover = struct {
             .writes = m.coming.items,
         }, .{ .rules = rules, .programs = m.options.programs });
         // `stage_updated_gitmodules`, before anything is removed.
-        if (gitmodules_modified) _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.programs, .prefix = ".gitmodules", .stage_deletions = false });
+        if (gitmodules_modified) {
+            var spec = try pathspec_mod.parse(m.gpa, &.{".gitmodules"});
+            defer spec.deinit();
+            _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.programs, .paths = &spec, .stage_deletions = false });
+        }
 
         // `remove_empty_src_dirs`: a directory everything moved out of goes,
         // but for what no entry has, which git takes with it.

@@ -4333,13 +4333,9 @@ test "adding a resolved file replaces its conflict and remembers the stages, as 
                     defer repo.deinit(io);
                     var index = try repo.openIndex(io);
                     defer index.deinit();
-                    var ignore = try repo.loadIgnore(io);
-                    defer ignore.deinit();
-                    var attrs = try repo.loadAttrs(io);
-                    defer attrs.deinit();
-                    var rules = try repo.worktreeRules(io, null);
-                    rules.ignore = &ignore;
-                    rules.attrs = &attrs;
+                    var state = try repo.loadWorktree(io, .{ .filters = .none });
+                    defer state.deinit(io);
+                    const rules = state.rules();
                     _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
                     try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
                 }

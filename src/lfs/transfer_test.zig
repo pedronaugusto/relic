@@ -565,13 +565,11 @@ test "checkout fetches what the store lacks through the server, many at once, an
     } };
     defer fetcher.deinit();
 
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try filter_mod.load(gpa, io, &repo, .{ .fetch = fetcher.fetcher() });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     const tree = (try repo.headTree(io)).?;
@@ -1247,13 +1245,11 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
                 defer server.deinit(io);
                 var fetcher: lfstransfer.Fetcher = .{ .server = server };
                 defer fetcher.deinit();
-                var attrs = try repo.loadAttrs(io);
-                defer attrs.deinit();
                 var drivers = try filter_mod.load(gpa, io, &repo, .{ .fetch = fetcher.fetcher() });
                 defer drivers.deinit(io);
-                var rules = try repo.worktreeRules(io, null);
-                rules.attrs = &attrs;
-                rules.filters = &drivers;
+                var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+                defer state.deinit(io);
+                const rules = state.rules();
                 var index = try repo.openIndex(io);
                 defer index.deinit();
                 const tree = (try repo.headTree(io)).?;

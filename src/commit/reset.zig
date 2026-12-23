@@ -96,12 +96,10 @@ pub fn toTree(
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
 
-    var rules = try repo.worktreeRules(io, options.filters);
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
+    var rules = state.rules();
     rules.submodules = options.submodules;
-    rules.required_filters = try repo.requiredFilters(arena);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
 
     var plan: Plan = .{ .wanted = try worktree.flatten(arena, io, db, tree) };
     // Every path of the tree, before any reaches the working tree: one git
@@ -144,8 +142,7 @@ pub fn toTree(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = rules.core,
-        .required_filters = rules.required_filters,
-        .drivers = rules.filters,
+        .filters = rules.filters,
         .programs = options.programs,
     });
     defer conv.deinit(io);

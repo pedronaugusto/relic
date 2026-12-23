@@ -333,13 +333,11 @@ test "status names an LFS file by hashing it, and stores nothing" {
 
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try filter_mod.load(gpa, io, &repo, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     var result = try worktree.status(gpa, io, r.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{

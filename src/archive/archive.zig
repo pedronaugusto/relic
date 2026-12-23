@@ -1132,22 +1132,26 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     // the attributes: the tree's own files, or the working tree's
     // git reads the archived tree's in its index direction, where
     // `attr.tree` has no say, and the working tree's as a checkin does.
-    var attrs = if (options.worktree_attributes) try repo.loadAttrs(io) else try repo.loadGlobalAttrs(io);
-    defer attrs.deinit();
+    // Nothing is written into the repository, which may only be served.
+    var state = try repo.loadWorktree(io, .{
+        .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .configured,
+        .attributes = .global,
+    });
+    defer state.deinit(io);
+    var worktree_attrs = if (options.worktree_attributes) try repo.loadAttrs(io) else null;
+    defer if (worktree_attrs) |*own| own.deinit();
+    const attrs = if (worktree_attrs) |*own| own else &state.attributes;
     defer attrs.leave();
     if (!options.worktree_attributes) {
         const flat = try worktree.flatten(a, io, db, tree);
-        try worktree.addTreeAttributes(a, io, db, &attrs, &flat);
+        try worktree.addTreeAttributes(a, io, db, attrs, &flat);
     }
-    // For `core` alone: the session below is given the drivers.
-    const rules = try repo.worktreeRules(io, null);
-    var configured: ?content_filter.Drivers = if (options.filters == null) try repo.loadFilters(io, .{}) else null;
-    defer if (configured) |*drivers| drivers.deinit(io);
+    const rules = state.rules();
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(repo.topDirectory()),
         .kind = db.objectFormat(),
         .core = rules.core,
-        .drivers = options.filters orelse &configured.?,
+        .filters = rules.filters,
         .programs = options.programs,
     });
     defer conv.deinit(io);
@@ -1159,7 +1163,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         .io = io,
         .repo = repo,
         .options = options,
-        .attrs = &attrs,
+        .attrs = attrs,
         .conv = &conv,
         .spec = &spec,
         .commit = commit,

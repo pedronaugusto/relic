@@ -151,7 +151,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
             if (command == .status_renames) db.configureReads(.{ .use_commit_graph = true, .max_tree_depth = within });
             defer db.configureReads(.{ .use_commit_graph = true, .max_tree_depth = depth });
             var result = try worktree.status(gpa, io, d.git.dir, .{ .index = &index, .db = db }, .{
-                .rules = .{ .filters = null },
+                .rules = .folder(null, null, .{ .without = &.{} }),
                 .head_tree = d.main_tree,
                 .programs = null,
             });
@@ -164,7 +164,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
         .checkout => {
             var index = try repo.openIndex(io);
             defer index.deinit();
-            _ = try worktree.checkout(gpa, io, d.git.dir, .{ .index = &index, .db = db, .tree = d.main_tree }, .{ .force = true, .rules = .{ .filters = null }, .programs = null });
+            _ = try worktree.checkout(gpa, io, d.git.dir, .{ .index = &index, .db = db, .tree = d.main_tree }, .{ .force = true, .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         },
         .merge_ort => {
             var merged = try ort.trees(gpa, io, db, .{ .base = d.base_tree, .ours = d.main_tree, .theirs = d.topic_tree }, .{});

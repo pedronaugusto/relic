@@ -55,7 +55,7 @@ const Scan = struct {
 };
 
 fn statusCount(io: Io, s: *const Scan) !usize {
-    var status = try worktree.status(std.testing.allocator, io, s.git.dir, .{ .index = s.index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules, .programs = null });
+    var status = try worktree.status(std.testing.allocator, io, s.git.dir, .{ .index = s.index, .db = s.repo.objectDatabase() }, .{ .rules = s.rules, .head_tree = null, .programs = null });
     defer status.deinit();
     return status.entries.len;
 }
@@ -117,11 +117,13 @@ test "status, add, checkout and grep canceled at a file's point return Canceled,
     defer index.deinit();
     const tree_text = try git.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(tree_text);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
     const scan: Scan = .{
         .git = &git,
         .repo = &repo,
         .index = &index,
-        .rules = try repo.worktreeRules(io, null),
+        .rules = state.rules(),
         .tree = try hash.Oid.parse(.sha1, tree_text),
     };
     try cancel.eachBackend(&scan, scans);

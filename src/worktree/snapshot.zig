@@ -129,10 +129,6 @@ pub const Store = struct {
             .repository => |r| r.workDirectory() orelse return error.BareRepository,
             .folder => |dir| dir.get(),
         };
-        var ignored = if (source_repo) |r| try r.loadIgnore(io) else ignore_mod.init(store.gpa, .{});
-        defer ignored.deinit();
-        var attrs = if (source_repo) |r| try r.loadAttrs(io) else try attributes_mod.Attrs.init(store.gpa, .{ .case_fold = false });
-        defer attrs.deinit();
         var drivers: ?filter.Drivers = null;
         defer if (drivers) |*d| d.deinit(io);
         if (source_repo) |r| {
@@ -145,10 +141,13 @@ pub const Store = struct {
             // a snapshot write out of the private store.
             if (drivers.?.native_driver) |implementation| implementation.retarget(store.dir.borrow().*);
         }
-        const filters: ?*const filter.Drivers = if (drivers) |*d| d else null;
-        var rules = if (source_repo) |r| try r.worktreeRules(io, filters) else worktree.Rules{ .filters = null };
-        rules.ignore = &ignored;
-        rules.attrs = &attrs;
+        var state: ?repo.Repository.WorktreeState = if (source_repo) |r| try r.loadWorktree(io, .{ .filters = .{ .drivers = &drivers.? } }) else null;
+        defer if (state) |*s| s.deinit(io);
+        var folder_ignore = ignore_mod.init(store.gpa, .{});
+        defer folder_ignore.deinit();
+        var folder_attrs = try attributes_mod.Attrs.init(store.gpa, .{ .case_fold = false });
+        defer folder_attrs.deinit();
+        const rules: worktree.Rules = if (state) |*s| s.rules() else .folder(&folder_ignore, &folder_attrs, .{ .without = &.{} });
         var staged = if (source_repo) |r|
             try index.Index.read(store.gpa, io, r.gitDirectory(), "index", .{ .git_dir = .of(r.gitDirectory()), .kind = r.objectFormat(), .timestamp_resolution = try r.timestampResolution(io) })
         else
@@ -225,6 +224,8 @@ pub const Store = struct {
     /// Materialize a snapshot using checkout's path checks and overwrite
     /// policy. Tree attributes apply even in an empty destination; callers
     /// may supply core settings and filter drivers through `checkout.rules`.
+    /// Its `ignore` is not read: a file in the way is refused whether or not
+    /// it is ignored.
     pub fn restore(store: *Store, io: Io, snapshot: Snapshot, wt: Io.Dir, options: RestoreOptions) Self.Error!worktree.CheckoutOutcome {
         if (snapshot.tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
         if (options.from) |before| if (before.tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
@@ -235,6 +236,7 @@ pub const Store = struct {
         defer attrs.deinit();
         var checkout = options.checkout;
         if (store.durability == .durable) checkout.durability = .durable;
+        checkout.rules.ignore = null;
         if (checkout.rules.attrs == null) checkout.rules.attrs = &attrs;
         return worktree.checkout(store.gpa, io, wt, .{ .index = &staged, .db = &store.db, .tree = snapshot.tree }, checkout);
     }

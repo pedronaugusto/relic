@@ -31,13 +31,9 @@ fn ours(gpa: std.mem.Allocator, io: std.Io, git: *testgit.Repo) ![]u8 {
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const head_tree = try repo.headTree(io);
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
-    rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const rules = state.rules();
     var result = try checkout.status(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{
         .rules = rules,
         .head_tree = head_tree,

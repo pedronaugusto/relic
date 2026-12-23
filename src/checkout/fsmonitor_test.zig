@@ -116,8 +116,10 @@ const Pair = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const source = (try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &pair.env })).?;
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
         var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(io, null),
+            .rules = state.rules(),
             .head_tree = try repo.headTree(io),
             .untracked = untracked,
             .fsmonitor = source,
@@ -357,8 +359,10 @@ test "a program's own change source decides what status looks at" {
             var locked_index = try repo.lockIndex(io_);
             defer locked_index.deinit(io_);
             const index = &locked_index.index;
+            var state = try repo.loadWorktree(io_, .{ .filters = .none });
+            defer state.deinit(io_);
             var result = try worktree.status(g, io_, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-                .rules = try repo.worktreeRules(io_, null),
+                .rules = state.rules(),
                 .head_tree = try repo.headTree(io_),
                 .untracked = untracked,
                 .fsmonitor = feed.source(),

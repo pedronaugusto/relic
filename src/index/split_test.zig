@@ -11,6 +11,7 @@ const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const index_mod = @import("index.zig");
 const repo_mod = @import("../repo/repo.zig");
+const pathspec = @import("../patterns.zig").pathspec;
 const worktree = @import("../checkout/checkout.zig");
 const io = std.testing.io;
 const gpa = std.testing.allocator;
@@ -89,7 +90,11 @@ fn apply(theirs: *testgit.Repo, ours: *testgit.Repo, op: Op) !void {
     for (op.write) |path| {
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = path, .stage_deletions = false, .programs = null });
+        var state = try native.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        var paths = try pathspec.parse(gpa, &.{path});
+        defer paths.deinit();
+        _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = state.rules(), .paths = &paths, .stage_deletions = false, .programs = null });
         try locked.commit(io);
     }
     for (op.remove) |path| {

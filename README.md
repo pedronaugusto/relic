@@ -85,18 +85,14 @@ try dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "pub fn main() void
 try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.log\n" });
 try dir.writeFile(io, .{ .sub_path = "build.log", .data = "not staged\n" });
 
-// The ignore rules and the attributes come from the repository, because
-// `core.autocrlf` and a `text=auto` line decide the bytes a blob holds
-// and therefore its name.
-var ignore_rules = try repo.loadIgnore(io);
-defer ignore_rules.deinit();
-var attrs = try repo.loadAttrs(io);
-defer attrs.deinit();
-// No filter runs here: `null` says so. A repository whose attributes name
-// one gives what `repo.loadFilters` loads, and `programs` to run it.
-var rules = try repo.worktreeRules(io, null);
-rules.ignore = &ignore_rules;
-rules.attrs = &attrs;
+// The ignore rules, the attributes and the settings come from the
+// repository, because `core.autocrlf` and a `text=auto` line decide the
+// bytes a blob holds and therefore its name. No filter runs here: `.none`
+// says so. A repository whose attributes name one is given `.configured`,
+// and `programs` to run it.
+var state = try repo.loadWorktree(io, .{ .filters = .none });
+defer state.deinit(io);
+const rules = state.rules();
 
 // Stage the working tree. An entry whose recorded stat still matches is
 // neither opened nor hashed, so a second call over an unchanged tree
@@ -151,8 +147,11 @@ try relic.diff.unified(gpa, io, &patch.writer, .{ .db = repo.objectDatabase(), .
 std.debug.assert(std.mem.startsWith(u8, patch.written(), "diff --git a/src/main.zig b/src/main.zig\n"));
 
 // Put the first tree back: files the tree lacks go, changed ones are
-// rewritten, and untracked and ignored files are left alone.
-const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .programs = null });
+// rewritten, and untracked and ignored files are left alone. With no
+// ignore rules, an ignored file in the way is refused like any other.
+var careful = rules;
+careful.ignore = null;
+const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = careful, .programs = null });
 std.debug.assert(restored.written == 1);
 
 // A blob of any length is read as it is stored, as `git cat-file`
@@ -247,7 +246,7 @@ const second = (try store.capture(io, .{ .repository = &repo }, .{ .programs = n
 var changes = try store.diff(io, first, second, .{});
 defer changes.deinit();
 _ = try store.restore(io, first, destination_dir, .{
-    .checkout = .{ .rules = .{ .filters = null }, .programs = null },
+    .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null },
 });
 ```
 
@@ -667,7 +666,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 <!-- BEGIN MODULES -->
 | Module | Purpose |
 |---|---|
-| `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `editConfig`, `refreshConfig`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
+| `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `editConfig`, `refreshConfig`, `loadWorktree`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
 | `repo.warning` | What git would print as a warning, as a value. |
 | `repo.hooks` | git's hooks with git's arguments, environment and input. |
 | `repo.program` | `Programs`, `SpawnHook`, `Invocation`, `run` — the one place a process starts. `Programs.spawn` supplies creation and termination using conduit children. |
@@ -863,7 +862,7 @@ served on uplink's server. Its namespaces:
 
 Native LFS belongs to the operation owner. Use `relic_lfs.filter.load(gpa, io, &repo,
 .{ .fetch = fetcher })` to load native LFS alongside configured program filters,
-then give that collection to `repo.worktreeRules`, or as an operation's `filters`. `repo.loadFilters` loads
+then give that collection to `repo.loadWorktree` as `.{ .drivers = &filters }`, or as an operation's `filters`. `repo.loadFilters` loads
 ordinary program filters unless its options supply a native provider. Use
 `relic_lfs.clone.clone` for clone with native LFS downloads, and `relic_lfs.push.push` for
 push with LFS locks and uploads. Transport's lower operations accept neutral

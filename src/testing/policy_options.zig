@@ -63,3 +63,32 @@ test "an index file is written with the lock its caller says" {
     }
     try std.testing.expect(!@hasField(relic.index.WriteOptions, "lock"));
 }
+
+test "the rules a working tree is read by, and the tree its status is against, are said and never left out" {
+    @setEvalBranchQuota(10_000);
+    const Rules = relic.worktree.engine.Rules;
+    const info = @typeInfo(Rules).@"struct";
+    inline for (info.field_names, info.field_attrs) |name, attributes| {
+        try expect.equal(comptime !std.mem.eql(u8, name, "submodules"), attributes.default_value_ptr == null);
+    }
+    const said = .{
+        .{ relic.worktree.engine.StatusOptions, "rules" },
+        .{ relic.worktree.engine.StatusOptions, "head_tree" },
+        .{ relic.worktree.engine.CheckoutOptions, "rules" },
+        .{ relic.worktree.engine.VerifyOptions, "rules" },
+        .{ relic.worktree.engine.AddOptions, "rules" },
+        .{ relic.worktree.convert.Session.Options, "filters" },
+        .{ relic.repo.Repository.LoadWorktreeOptions, "filters" },
+    };
+    inline for (said) |each| {
+        const options = @typeInfo(each[0]).@"struct";
+        comptime var required = false;
+        inline for (options.field_names, options.field_attrs) |name, attributes| {
+            if (comptime std.mem.eql(u8, name, each[1])) required = attributes.default_value_ptr == null;
+        }
+        try std.testing.expect(required);
+    }
+    // The ignore rules have one place.
+    try std.testing.expect(!@hasField(relic.worktree.engine.CheckoutOptions, "ignore"));
+    try std.testing.expect(!@hasField(relic.worktree.engine.VerifyOptions, "ignore"));
+}

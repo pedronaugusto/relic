@@ -577,17 +577,12 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    const required = try repo.requiredFilters(gpa);
-    defer gpa.free(required);
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.attrs = &attrs;
-    rules.required_filters = required;
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
     var submodules: Submodules = .init(gpa, wt, options.submodules);
     defer submodules.deinit();
     var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = repo.objectDatabase() }, .{
-        .rules = rules,
+        .rules = state.rules(),
         .head_tree = try repo.commitTree(io, head_oid),
         .untracked = .no,
         .submodules = &submodules.interface,

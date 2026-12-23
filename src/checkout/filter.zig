@@ -180,6 +180,16 @@ pub const Drivers = struct {
     };
 };
 
+/// The drivers a file's `filter` attribute is read against.
+pub const Selected = union(enum) {
+    /// These, each run or refused as `Driver.required` and the caller's
+    /// `Programs` say.
+    drivers: *const Drivers,
+    /// No driver runs. These are the required ones, and a path naming one
+    /// is refused; any other driver is passed over.
+    without: []const []const u8,
+};
+
 /// Why a filter did not produce content.
 pub const Reason = enum {
     /// No `Programs` were handed in, so the program was not run.

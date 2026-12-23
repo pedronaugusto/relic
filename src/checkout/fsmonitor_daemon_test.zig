@@ -315,8 +315,10 @@ fn ourStatus(gpa: Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const source = try fsmonitor.configured(arena.allocator(), io, repo.configuration(), .{ .git_dir = .of(repo.gitDirectory()), .work_tree = .of(repo.workDirectory().?) }, .{ .environ = &env });
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
     var result = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase() }, .{
-        .rules = try repo.worktreeRules(io, null),
+        .rules = state.rules(),
         .head_tree = try repo.headTree(io),
         .untracked = .no,
         .fsmonitor = source,

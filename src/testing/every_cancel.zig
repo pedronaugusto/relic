@@ -124,8 +124,10 @@ const Sweep = struct {
             .status => {
                 var index = try repo.openIndex(io);
                 defer index.deinit();
+                var state = try repo.loadWorktree(io, .{ .filters = .none });
+                defer state.deinit(io);
                 var status = try worktree.status(gpa, io, s.git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
-                    .rules = try repo.worktreeRules(io, null),
+                    .rules = state.rules(),
                     .head_tree = try repo.headTree(io),
                     .programs = null,
                 });
@@ -154,7 +156,9 @@ const Sweep = struct {
             .add, .commit => {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
-                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
+                var state = try repo.loadWorktree(io, .{ .filters = .none });
+                defer state.deinit(io);
+                _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
                 try locked.commit(io);
                 if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false, .filters = null, .programs = null });
             },
@@ -162,7 +166,9 @@ const Sweep = struct {
                 var locked = try repo.lockIndex(io);
                 defer locked.deinit(io);
                 const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}", .{});
-                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = try repo.worktreeRules(io, null), .programs = null });
+                var state = try repo.loadWorktree(io, .{ .filters = .none });
+                defer state.deinit(io);
+                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = state.rules(), .programs = null });
                 try locked.commit(io);
             },
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),

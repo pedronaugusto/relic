@@ -192,17 +192,12 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
     defer obstructions.deinit();
     switch (case.command) {
         .checkout => {
-            var ignore_rules = try native.loadIgnore(io);
-            defer ignore_rules.deinit();
-            var attrs = try native.loadAttrs(io);
-            defer attrs.deinit();
-            var rules = try native.worktreeRules(io, null);
-            rules.ignore = &ignore_rules;
-            rules.attrs = &attrs;
+            var loaded = try native.loadWorktree(io, .{ .filters = .none });
+            defer loaded.deinit(io);
+            var rules = loaded.rules();
             rules.submodules = mover.submodules();
             _ = worktree.checkout(gpa, io, native.workDirectory().?, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = tree }, .{
                 .rules = rules,
-                .ignore = &ignore_rules,
                 .obstructions = &obstructions,
                 .programs = null,
             }) catch |err| switch (err) {

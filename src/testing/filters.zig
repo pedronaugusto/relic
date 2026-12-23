@@ -40,16 +40,11 @@ pub const Run = struct {
 pub fn relicAdd(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !Oid {
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     _ = try worktree.addAll(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
@@ -67,13 +62,11 @@ pub fn relicAdd(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !Oid {
 pub fn relicCheckout(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, tree: Oid, run: Run) !worktree.CheckoutOutcome {
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = index_mod.Index.initEmpty(gpa, repo.objectFormat());
     defer index.deinit();
     const outcome = try worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{
@@ -89,16 +82,11 @@ pub fn relicCheckout(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, tree: Oid, run
 pub fn relicStatus(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !worktree.Status {
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{ .native_provider = run.native_provider });
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.ignore = &ignore_rules;
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     return worktree.status(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase() }, .{

@@ -46,13 +46,9 @@ test "staging and cache-tree reuse count only the work they need" {
 
     var repo = try repo_mod.Repository.open(gpa, io, repo_git.dir, .{});
     defer repo.deinit(io);
-    var rules = try repo.loadIgnore(io);
-    defer rules.deinit();
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    var wt_rules = try repo.worktreeRules(io, null);
-    wt_rules.ignore = &rules;
-    wt_rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const wt_rules = state.rules();
 
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -409,10 +405,9 @@ test "loose and packed staging count object writes and deltas reduce pack bytes"
 
         var repo = try repo_mod.Repository.open(gpa, io, repo_git.dir, .{});
         defer repo.deinit(io);
-        var rules = try repo.loadIgnore(io);
-        defer rules.deinit();
-        var wt_rules = try repo.worktreeRules(io, null);
-        wt_rules.ignore = &rules;
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        const wt_rules = state.rules();
         var index = try repo.openIndex(io);
         defer index.deinit();
 

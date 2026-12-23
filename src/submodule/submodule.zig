@@ -1014,15 +1014,10 @@ fn inspectRepository(
 
     var index = try sub.openIndex(io);
     defer index.deinit();
-    var ignore_rules = try sub.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var attrs = try sub.loadAttrs(io);
-    defer attrs.deinit();
     var filters = try loadFilters(arena, gpa, io, sub, options.filters);
     defer filters.deinit(io);
-    var rules = try sub.worktreeRules(io, &filters.drivers);
-    rules.ignore = &ignore_rules;
-    rules.attrs = &attrs;
+    var loaded = try sub.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+    defer loaded.deinit(io);
 
     var child_options = options;
     child_options.ignore = null;
@@ -1030,7 +1025,7 @@ fn inspectRepository(
     var child = try StatusProbe.initAt(gpa, io, sub, &index, child_options, depth);
     defer child.deinit();
     var result = worktree.status(gpa, io, sub.workDirectory() orelse return error.BareRepository, .{ .index = &index, .db = sub.objectDatabase() }, .{
-        .rules = rules,
+        .rules = loaded.rules(),
         .head_tree = try sub.headTree(io),
         .untracked = if (ignore == .untracked) .no else .normal,
         .submodules = child.probe(),
@@ -1654,14 +1649,9 @@ pub const GitmodulesStagedOptions = struct {
 pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const Index, options: GitmodulesStagedOptions) Self.Error!bool {
     const wt = repo.workDirectory() orelse return true;
     const entry = index.find(".gitmodules") orelse return true;
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    const required = try repo.requiredFilters(gpa);
-    defer gpa.free(required);
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.attrs = &attrs;
-    rules.required_filters = required;
-    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.programs }, rules);
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
+    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.programs }, state.rules());
 }
 
 /// Take the `submodule.<name>` section whose path is `path` out of
@@ -2489,13 +2479,9 @@ fn checkoutCommit(
     var locked_index = try sub.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    var ignore_rules = try sub.loadIgnore(io);
-    defer ignore_rules.deinit();
-    var attrs = try sub.loadAttrs(io);
-    defer attrs.deinit();
-    var rules = try sub.worktreeRules(io, using.filters);
-    rules.ignore = &ignore_rules;
-    rules.attrs = &attrs;
+    var state = try sub.loadWorktree(io, .{ .filters = .{ .drivers = using.filters } });
+    defer state.deinit(io);
+    const rules = state.rules();
 
     if (!force) {
         var current = try worktree.status(gpa, io, work, .{ .index = index, .db = sub.objectDatabase() }, .{
@@ -2521,7 +2507,6 @@ fn checkoutCommit(
     // submodule update runs it.
     _ = worktree.checkout(gpa, io, work, .{ .index = index, .db = sub.objectDatabase(), .tree = tree }, .{
         .rules = rules,
-        .ignore = &ignore_rules,
         .obstructions = &obstructions,
         .refusal = &refusal,
         .force = force,
@@ -2840,17 +2825,12 @@ pub const Mover = struct {
         var filters = try loadFilters(arena, m.gpa, io, sub, m.options.filters);
         defer filters.deinit(io);
         if (request.force) {
-            var ignore_rules = try sub.loadIgnore(io);
-            defer ignore_rules.deinit();
-            var attrs = try sub.loadAttrs(io);
-            defer attrs.deinit();
-            var rules = try sub.worktreeRules(io, &filters.drivers);
-            rules.ignore = &ignore_rules;
-            rules.attrs = &attrs;
+            var state = try sub.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+            defer state.deinit(io);
+            var rules = state.rules();
             rules.submodules = nested.submodules();
             _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
                 .rules = rules,
-                .ignore = &ignore_rules,
                 .force = true,
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);

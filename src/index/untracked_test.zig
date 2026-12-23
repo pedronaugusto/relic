@@ -12,6 +12,7 @@ const hash = @import("../hash/hash.zig");
 const index_mod = @import("index.zig");
 const untracked = @import("untracked.zig");
 const repo_mod = @import("../repo/repo.zig");
+const pathspec = @import("../patterns.zig").pathspec;
 const worktree = @import("../checkout/checkout.zig");
 const io = std.testing.io;
 const gpa = std.testing.allocator;
@@ -107,7 +108,11 @@ test "core.untrackedCache=true gives the index git's new cache, and false takes 
         defer native.deinit(io);
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = "staged.txt", .programs = null });
+        var state = try native.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        var paths = try pathspec.parse(gpa, &.{"staged.txt"});
+        defer paths.deinit();
+        _ = try worktree.addAll(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = state.rules(), .paths = &paths, .programs = null });
         try locked.commit(io);
     }
     const ours = try indexBytes(&repo);
@@ -156,7 +161,13 @@ test "a path that joins or leaves the index invalidates git's directories, and g
             defer native.deinit(io);
             var locked = try native.lockIndex(io);
             defer locked.deinit(io);
-            for (change.add) |path| _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = try native.worktreeRules(io, null), .prefix = path, .programs = null });
+            var state = try native.loadWorktree(io, .{ .filters = .none });
+            defer state.deinit(io);
+            for (change.add) |path| {
+                var paths = try pathspec.parse(gpa, &.{path});
+                defer paths.deinit();
+                _ = try worktree.addAll(gpa, io, ours.dir, .{ .index = &locked.index, .db = native.objectDatabase() }, .{ .rules = state.rules(), .paths = &paths, .programs = null });
+            }
             for (change.remove) |path| _ = locked.index.remove(path);
             try locked.commit(io);
         }

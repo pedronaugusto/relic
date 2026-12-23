@@ -247,13 +247,10 @@ fn run(
     // it; without one, every entry is compared.
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
 
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.required_filters = try repo.requiredFilters(arena);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
     var machinery: Machinery = undefined;
-    try machinery.init(gpa, arena, io, repo, wt, .{ .rules = rules, .options = options });
+    try machinery.init(gpa, arena, io, repo, wt, .{ .rules = state.rules(), .options = options });
     defer machinery.deinit(io);
     var merged = switch (sides) {
         .trees => |t| try ort.trees(gpa, io, db, .{ .base = t.base, .ours = t.ours, .theirs = t.theirs }, machinery.ort),
@@ -264,7 +261,7 @@ fn run(
         },
     };
     defer merged.deinit();
-    return carry(gpa, io, repo, index, &arena_instance, ours, rules, .{
+    return carry(gpa, io, repo, index, &arena_instance, ours, state.rules(), .{
         .tree = merged.tree,
         .conflicted = merged.conflicted,
         .messages = merged.messages,
@@ -304,12 +301,9 @@ pub fn fastForward(
     if (repo.workDirectory() == null) return error.BareRepository;
     try readyIndex(io, repo.objectDatabase(), index, options.blocked);
     const exact = try indexDiffers(arena, io, repo.objectDatabase(), index, inputs.old) == null;
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.required_filters = try repo.requiredFilters(arena);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
-    return carry(gpa, io, repo, index, &arena_instance, inputs.old, rules, .{
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
+    return carry(gpa, io, repo, index, &arena_instance, inputs.old, state.rules(), .{
         .tree = inputs.new,
         .conflicted = &.{},
         .two_way = true,
@@ -339,14 +333,11 @@ pub fn applyOctopus(
     try readyIndex(io, db, index, options.blocked);
     const ours = try repo.commitTree(io, head);
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.required_filters = try repo.requiredFilters(arena);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
     var merged = try octopus.commits(gpa, io, db, .{ .head = head, .heads = heads }, .{ .conflict_style = options.blob.conflict_style });
     defer merged.deinit();
-    return carry(gpa, io, repo, index, &arena_instance, ours, rules, .{
+    return carry(gpa, io, repo, index, &arena_instance, ours, state.rules(), .{
         .tree = merged.worktree_tree,
         .conflicted = merged.conflicted,
     }, options);
@@ -459,8 +450,7 @@ fn carry(
         .wt = .of(wt),
         .kind = db.objectFormat(),
         .core = rules.core,
-        .required_filters = rules.required_filters,
-        .drivers = rules.filters,
+        .filters = rules.filters,
         .programs = options.programs,
     });
     defer conv.deinit(io);
@@ -572,13 +562,10 @@ fn refuseUnsafeChanges(desired: *const Desired, protect: names_path.Protect, blo
 /// tree, the first path refused into `options.blocked` and the ignored ones
 /// that give way into `replaced`.
 fn verifyCarry(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.VerifyInputs, rules: worktree.Rules, replaced: *worktree.Replaced, options: Options) Error!void {
-    var ignore_rules = try repo.loadIgnore(io);
-    defer ignore_rules.deinit();
     var obstructions: worktree.Obstructions = .init(gpa);
     defer obstructions.deinit();
     worktree.verifyUpdates(gpa, io, repo.workDirectory().?, inputs, .{
         .rules = rules,
-        .ignore = &ignore_rules,
         .obstructions = &obstructions,
         .untracked = !options.dry_run,
         .replaced = replaced,
@@ -911,10 +898,12 @@ fn inMemory(gpa: Allocator, io: Io, repo: *Repository, what: InMemory, options: 
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.required_filters = try repo.requiredFilters(arena);
+    // No file of the working tree is compared or written, so the repository
+    // may be a bare one that is only read.
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none, .attributes = .global });
+    defer state.deinit(io);
     var machinery: Machinery = undefined;
-    try machinery.init(gpa, arena, io, repo, repo.workDirectory(), .{ .rules = rules, .options = options });
+    try machinery.init(gpa, arena, io, repo, repo.workDirectory(), .{ .rules = state.rules(), .options = options });
     defer machinery.deinit(io);
     return switch (what.sides) {
         .trees => |t| ort.trees(gpa, io, what.db, .{ .base = t.base, .ours = t.ours, .theirs = t.theirs }, machinery.ort),
@@ -963,8 +952,7 @@ const Machinery = struct {
             .wt = .of(wt orelse repo.gitDirectory()),
             .kind = repo.objectFormat(),
             .core = rules.core,
-            .required_filters = rules.required_filters,
-            .drivers = rules.filters,
+            .filters = rules.filters,
             .programs = options.programs,
         });
         errdefer m.normalizer.deinit(io);

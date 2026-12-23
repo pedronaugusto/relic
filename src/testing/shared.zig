@@ -99,7 +99,9 @@ fn byRelic(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    _ = try relic.worktree.engine.addAll(gpa, io, git.dir, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    _ = try relic.worktree.engine.addAll(gpa, io, git.dir, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
     const tree = try relic.worktree.engine.writeTree(gpa, io, index, repo.objectDatabase());
     try locked_index.commit(io);
     const commit = try repo.writeCommit(io, .{ .tree = tree, .author = who, .committer = who, .message = "first\n" }, .{});

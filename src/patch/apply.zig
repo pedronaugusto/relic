@@ -566,14 +566,14 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
 
     // git reads the attributes for the whitespace rule, line endings and
     // filters.
-    var own_attrs: ?attributes.Attrs = null;
-    defer if (own_attrs) |*x| x.deinit();
-    var rules = try repo.worktreeRules(io, options.filters);
-    rules.required_filters = try repo.requiredFilters(a);
-    if (wt != null) {
-        own_attrs = try repo.loadAttrs(io);
-        rules.attrs = &own_attrs.?;
-    }
+    var state = try repo.loadWorktree(io, .{
+        .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none,
+        .attributes = if (wt == null) .global else .working_tree,
+    });
+    defer state.deinit(io);
+    var rules = state.rules();
+    // With no working tree none is asked.
+    if (wt == null) rules.attrs = null;
     const configured_ws = if (config.get("core.whitespace")) |v|
         whitespace.parse(v) catch return error.ConflictingWhitespaceRules
     else
@@ -594,8 +594,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
             .wt = .of(wt orelse repo.gitDirectory()),
             .kind = repo.objectFormat(),
             .core = rules.core,
-            .required_filters = rules.required_filters,
-            .drivers = rules.filters,
+            .filters = rules.filters,
             .programs = options.programs,
         }),
         .ws_action = ws.action,
@@ -662,7 +661,7 @@ fn writeAll(st: *State, list: []const *Entry) Error![][]const u8 {
     order.bytes([]const u8, conflicted.items);
     if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
     if (conflicted.items.len != 0 and !st.cached and st.index != null) {
-        _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .filters = st.rules.filters, .programs = st.options.programs });
+        _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .filters = st.options.filters, .programs = st.options.programs });
     }
     return conflicted.items;
 }

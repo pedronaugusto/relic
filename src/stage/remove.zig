@@ -155,11 +155,11 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     outcome.sparse_only = try sparse_only.toOwnedSlice(arena);
     if (!seen_any) return outcome;
 
-    var rules = try repo.worktreeRules(io, options.filters);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
-    rules.attrs = &attrs;
-    rules.required_filters = try repo.requiredFilters(arena);
+    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    defer state.deinit(io);
+    var rules = state.rules();
+    // `.gitmodules` is staged whether or not a rule ignores it.
+    rules.ignore = null;
     for (picked.items) |p| if (p.gitlink) {
         if (!try submodule.gitmodulesStaged(gpa, io, repo, index, .{ .filters = options.filters, .programs = options.programs })) return error.GitmodulesNotStaged;
         break;
@@ -178,7 +178,11 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
 
     if (!options.cached) if (wt) |work| {
         // `stage_updated_gitmodules`.
-        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.programs, .prefix = ".gitmodules", .stage_deletions = false });
+        if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) {
+            var gitmodules = try pathspec_mod.parse(gpa, &.{".gitmodules"});
+            defer gitmodules.deinit();
+            _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.programs, .paths = &gitmodules, .stage_deletions = false });
+        }
     };
     try locked.commit(io);
     return outcome;

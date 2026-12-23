@@ -484,13 +484,11 @@ test "status compares a filtered file through what it would be stored as" {
 
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     var result = try worktree.status(gpa, io, r.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
@@ -537,13 +535,11 @@ test "a file only touched does not stop a checkout that changes it: it is compar
 
     var repo = try repo_mod.Repository.open(gpa, io, twin.ours.dir, .{});
     defer repo.deinit(io);
-    var attrs = try repo.loadAttrs(io);
-    defer attrs.deinit();
     var drivers = try repo.loadFilters(io, .{});
     defer drivers.deinit(io);
-    var rules = try repo.worktreeRules(io, null);
-    rules.attrs = &attrs;
-    rules.filters = &drivers;
+    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &drivers } });
+    defer state.deinit(io);
+    const rules = state.rules();
     var index = try repo.openIndex(io);
     defer index.deinit();
     const tree_text = try twin.ours.line(io, &.{ "rev-parse", "two^{tree}" });

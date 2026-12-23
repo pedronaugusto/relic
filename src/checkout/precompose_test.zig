@@ -68,8 +68,11 @@ test "untracked names, the names added and clean's names are git's under core.pr
         defer gpa.free(theirs);
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
         var result = try checkout.status(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{
-            .rules = try repo.worktreeRules(io, null),
+            .rules = state.rules(),
+            .head_tree = null,
             .untracked = .all,
             .programs = null,
         });
@@ -113,7 +116,9 @@ test "untracked names, the names added and clean's names are git's under core.pr
 
         var index = try repo.openIndex(io);
         defer index.deinit();
-        _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = try repo.worktreeRules(io, null), .programs = null });
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
         var mine: std.ArrayList(u8) = .empty;
         defer mine.deinit(gpa);
         for (index.items()) |e| {

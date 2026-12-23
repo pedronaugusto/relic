@@ -5,7 +5,7 @@
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `editConfig`, `refreshConfig`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
+//! | `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `editConfig`, `refreshConfig`, `loadWorktree`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
 //! | `repo.warning` | What git would print as a warning, as a value. |
 //! | `repo.hooks` | git's hooks with git's arguments, environment and input. |
 //! | `repo.program` | `Programs`, `SpawnHook`, `Invocation`, `run` — the one place a process starts. `Programs.spawn` supplies creation and termination using conduit children. |

@@ -307,10 +307,11 @@ const Ctx = struct {
     arena: Allocator,
     /// The working tree, the repository's to close.
     wt: aegis.own.Unowned(Io.Dir),
-    ignore_rules: ignore.Stack,
-    attrs: attributes.Attrs,
+    state: Repository.WorktreeState,
+    /// `state`'s.
     rules: worktree.Rules,
     locked: Repository.LockedIndex,
+    filters: ?*const filter.Drivers,
     programs: ?program.Programs,
     /// What a file in the working tree is stored as: line endings, clean
     /// filters and LFS, as `addAll` stores it.
@@ -337,21 +338,15 @@ const Ctx = struct {
             .gpa = repo.allocator(),
             .arena = arena,
             .wt = .of(wt),
-            .ignore_rules = try repo.loadIgnore(io),
-            .attrs = undefined,
-            .rules = try repo.worktreeRules(io, filters),
+            .state = try repo.loadWorktree(io, .{ .filters = if (filters) |drivers| .{ .drivers = drivers } else .none }),
+            .rules = undefined,
             .locked = undefined,
+            .filters = filters,
             .programs = programs,
             .conv = undefined,
         };
-        errdefer ctx.ignore_rules.deinit();
-        ctx.attrs = try repo.loadAttrs(io);
-        errdefer ctx.attrs.deinit();
-        ctx.rules.ignore = &ctx.ignore_rules;
-        ctx.rules.attrs = &ctx.attrs;
-        const required = try repo.requiredFilters(repo.allocator());
-        defer repo.allocator().free(required);
-        ctx.rules.required_filters = try arena.dupe([]const u8, required);
+        errdefer ctx.state.deinit(io);
+        ctx.rules = ctx.state.rules();
         ctx.locked = try repo.lockIndex(io);
         errdefer ctx.locked.deinit(io);
         // The index as git reads one: full, with no path marked
@@ -363,8 +358,7 @@ const Ctx = struct {
             .wt = .of(wt),
             .kind = repo.objectFormat(),
             .core = ctx.rules.core,
-            .required_filters = ctx.rules.required_filters,
-            .drivers = filters,
+            .filters = ctx.rules.filters,
             .programs = programs,
             .index = &ctx.locked.index,
             .db = db,
@@ -373,7 +367,10 @@ const Ctx = struct {
 
     /// How the working tree is written: as a checkout writes it.
     fn checkoutOptions(ctx: *const Ctx) worktree.CheckoutOptions {
-        return .{ .rules = ctx.rules, .programs = ctx.programs };
+        var rules = ctx.rules;
+        // No file of the working tree gives way for being ignored.
+        rules.ignore = null;
+        return .{ .rules = rules, .programs = ctx.programs };
     }
 
     /// How a stash's files go back: as `reset --hard` writes them, since
@@ -388,8 +385,7 @@ const Ctx = struct {
         if (ctx.streamed) |open| ctx.repo.objectDatabase().abortPack(ctx.io, open);
         ctx.conv.deinit(ctx.io);
         ctx.locked.deinit(ctx.io);
-        ctx.attrs.deinit();
-        ctx.ignore_rules.deinit();
+        ctx.state.deinit(ctx.io);
         ctx.* = undefined;
     }
 
@@ -433,8 +429,8 @@ const Ctx = struct {
         const a = scratch.allocator();
         var applied: ?attributes.Attributes = null;
         if (mode != .symlink) {
-            try ctx.attrs.enter(ctx.io, ctx.wt.get(), path);
-            applied = try ctx.attrs.lookup(a, path, .file);
+            try ctx.state.attributes.enter(ctx.io, ctx.wt.get(), path);
+            applied = try ctx.state.attributes.lookup(a, path, .file);
         }
         // Past the threshold with nothing to convert it, read in pieces.
         const conversion: ?worktree.Conversion = if (applied) |each| .{ .session = &ctx.conv, .path = path, .applied = each } else null;
@@ -809,6 +805,8 @@ fn workTree(ctx: *Ctx, updates: []const Update) Error!Oid {
 fn collectUntracked(ctx: *Ctx, options: PushOptions, out: *std.ArrayList([]const u8)) Error!void {
     var status = try worktree.status(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase() }, .{
         .rules = ctx.rules,
+        // Only the untracked files are looked at.
+        .head_tree = null,
         .programs = ctx.programs,
         .untracked = .all,
         .include_ignored = options.untracked == .all,
@@ -875,7 +873,7 @@ fn resetAfterPush(
             .index = &ctx.locked.index,
             .tree = head_tree,
             .mode = .hard,
-            .filters = ctx.rules.filters,
+            .filters = ctx.filters,
             .programs = ctx.programs,
         });
     } else {
@@ -1083,7 +1081,7 @@ fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, refusal: ?*Refusal) Er
                 .theirs = "Stashed changes",
             },
         },
-        .filters = ctx.rules.filters,
+        .filters = ctx.filters,
         .programs = ctx.programs,
         .blocked = &blocked,
     }) catch |err| {
