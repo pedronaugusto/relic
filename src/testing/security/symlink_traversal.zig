@@ -71,11 +71,11 @@ test "git 2.3.3, t4139-apply-escape and t4122-apply-symlink-inside: apply writes
     defer inside.dir.close(io);
     try inside.exec(io, &.{ "init", "-q" });
 
-    try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{ .filters = null, .programs = null }));
-    try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{ .target = .index, .filters = null, .programs = null }));
+    try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{ .grants = .none }));
+    try std.testing.expect(try refuses(gpa, io, &inside, add("../foo"), .{ .target = .index, .grants = .none }));
     try expect.failure(error.FileNotFound, outer.dir.access(io, "foo", .{}));
     try outer.writeFile(io, "foo", "evil\n");
-    try std.testing.expect(try refuses(gpa, io, &inside, "diff --git a/../foo b/../foo\ndeleted file mode 100644\n--- a/../foo\n+++ /dev/null\n@@ -1 +0,0 @@\n-evil\n", .{ .filters = null, .programs = null }));
+    try std.testing.expect(try refuses(gpa, io, &inside, "diff --git a/../foo b/../foo\ndeleted file mode 100644\n--- a/../foo\n+++ /dev/null\n@@ -1 +0,0 @@\n-evil\n", .{ .grants = .none }));
     try outer.dir.access(io, "foo", .{});
     try outer.dir.deleteFile(io, "foo");
     if (!links) return;
@@ -84,14 +84,14 @@ test "git 2.3.3, t4139-apply-escape and t4122-apply-symlink-inside: apply writes
     const absolute = try gpa.print("diff --git a/tmp b/tmp\nnew file mode 120000\n--- /dev/null\n+++ b/tmp\n@@ -0,0 +1 @@\n+{s}\n\\ No newline at end of file\n" ++ comptime add("tmp/foo"), .{outer_path});
     defer gpa.free(absolute);
     for ([_][]const u8{ comptime symlink("tmp", "..") ++ add("tmp/foo"), absolute }) |patch| {
-        try std.testing.expect(try refuses(gpa, io, &inside, patch, .{ .filters = null, .programs = null }));
+        try std.testing.expect(try refuses(gpa, io, &inside, patch, .{ .grants = .none }));
         try expect.failure(error.FileNotFound, inside.dir.access(io, "tmp", .{}));
         try expect.failure(error.FileNotFound, outer.dir.access(io, "foo", .{}));
     }
     // t4122: a change read from past a link in the working tree.
     try inside.writeFile(io, "elsewhere/file", "line\n");
     try inside.dir.symLink(io, "elsewhere", "dir", .{ .is_directory = true });
-    try std.testing.expect(try refuses(gpa, io, &inside, "diff --git a/dir/file b/dir/file\n--- a/dir/file\n+++ b/dir/file\n@@ -1 +1 @@\n-line\n+changed\n", .{ .filters = null, .programs = null }));
+    try std.testing.expect(try refuses(gpa, io, &inside, "diff --git a/dir/file b/dir/file\n--- a/dir/file\n+++ b/dir/file\n@@ -1 +1 @@\n-line\n+changed\n", .{ .grants = .none }));
     const kept = try inside.readFile(io, "elsewhere/file");
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("line\n", kept);
@@ -114,7 +114,7 @@ test "CVE-2023-23946, t4115-apply-symlink 'symlink escape when creating new file
         rename ++ "diff --git a/renamed-symlink/modify-me b/renamed-symlink/modify-me\nindex 1111111..2222222 100644\n--- a/renamed-symlink/modify-me\n+++ b/renamed-symlink/modify-me\n@@ -0,0 +1,1 @@\n+busted\n",
         rename ++ "diff --git a/renamed-symlink/delete-me b/renamed-symlink/delete-me\ndeleted file mode 100644\nindex 1111111..0000000 100644\n",
     }) |patch| {
-        try std.testing.expect(try refuses(gpa, io, &git, patch, .{ .filters = null, .programs = null }));
+        try std.testing.expect(try refuses(gpa, io, &git, patch, .{ .grants = .none }));
     }
     try expect.failure(error.FileNotFound, git.dir.access(io, ".git/create-me", .{}));
     const modified = try git.readFile(io, ".git/modify-me");
@@ -138,7 +138,7 @@ test "CVE-2023-25652, t4115-apply-symlink '--reject removes .rej symlink if it e
     try git.writeFile(io, "file.t", "modified-again\n");
     try git.dir.symLink(io, "foo", "file.t.rej", .{});
 
-    try std.testing.expect(try refuses(gpa, io, &git, patch, .{ .reject = true, .filters = null, .programs = null }));
+    try std.testing.expect(try refuses(gpa, io, &git, patch, .{ .reject = true, .grants = .none }));
     try expect.failure(error.FileNotFound, git.dir.access(io, "foo", .{}));
     const rej = try git.dir.statFile(io, "file.t.rej", .{ .follow_symlinks = false });
     try expect.equal(Io.File.Kind.file, rej.kind);
@@ -283,7 +283,7 @@ fn relicClone(gpa: std.mem.Allocator, io: Io, path: []const u8, into: *testgit.R
     try into.dir.createDirPath(io, "c");
     var target = try into.dir.openDir(io, "c", .{ .iterate = true });
     defer target.close(io);
-    return clone_mod.clone(gpa, io, path, target, .{ .means = testnet.means(null), .who = who }) catch |err| switch (err) {
+    return clone_mod.clone(gpa, io, path, target, .{ .means = testnet.means(null), .who = who, .hooks = null }) catch |err| switch (err) {
         error.OutOfMemory => err,
         else => null,
     };
@@ -443,7 +443,7 @@ test "CVE-2024-32002, t7423-submodule-symlinks 'git submodule update must not cr
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &super };
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null }));
+    try expect.failure(error.SymlinkInPath, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null, .hooks = null }));
     try expect.failure(error.FileNotFound, super.dir.access(io, "b/sm", .{}));
 
     // t7406: a link `a` to `.git` beside a submodule at `A/modules/x`,

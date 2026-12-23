@@ -116,7 +116,7 @@ test "a tree path git's verify_path refuses is refused before reset --hard delet
         const tree = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        expect.failure(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .filters = null, .programs = null })) catch |err| {
+        expect.failure(error.UnsafePath, reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .grants = .none })) catch |err| {
             std.debug.print("reset --hard to a tree holding '{s}'\n", .{name});
             return err;
         };
@@ -140,7 +140,7 @@ test "a tree path git's verify_path refuses is refused before a merge touches th
         const theirs = try treeWith(gpa, io, &repo, name);
         var index = try repo.openIndex(io);
         defer index.deinit();
-        const merged = three_way.apply(gpa, io, &repo, .{ .index = &index, .base = base, .ours = base, .theirs = theirs }, .{ .filters = null, .programs = null });
+        const merged = three_way.apply(gpa, io, &repo, .{ .index = &index, .base = base, .ours = base, .theirs = theirs }, .{ .grants = .none });
         if (merged) |_| {
             std.debug.print("a merge of a tree holding '{s}' was written\n", .{name});
             return error.TestUnexpectedResult;
@@ -199,6 +199,6 @@ test "reset --hard deletes nothing through a symbolic link in the working tree" 
     const tree = try treeWith(gpa, io, &repo, "link/victim");
     var index = try repo.openIndex(io);
     defer index.deinit();
-    _ = reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .filters = null, .programs = null }) catch {};
+    _ = reset.toTree(gpa, io, &repo, .{ .index = &index, .tree = tree, .mode = .hard, .grants = .none }) catch {};
     try f.expectSentinels(gpa, io);
 }

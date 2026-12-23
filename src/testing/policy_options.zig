@@ -56,6 +56,70 @@ test "the permission to run programs has no default" {
     }
 }
 
+/// Whether `Options` has the field `name`, without a default.
+fn isRequired(comptime Options: type, comptime name: []const u8) bool {
+    const info = @typeInfo(Options).@"struct";
+    for (info.field_names, info.field_attrs) |field, attributes| {
+        if (std.mem.eql(u8, field, name)) return attributes.default_value_ptr == null;
+    }
+    return false;
+}
+
+test "what an operation on a repository may run is one field, said and never left out" {
+    @setEvalBranchQuota(20_000);
+    const structs = .{
+        relic.archive.Options,
+        relic.commit.Options,
+        relic.commit.history.Options,
+        relic.commit.merging.Options,
+        relic.commit.merging.ConcludeOptions,
+        relic.commit.merging.AbortOptions,
+        relic.commit.replay.Options,
+        relic.commit.sequencer.Options,
+        relic.commit.sequencer.ResetOptions,
+        relic.commit.stash.PushOptions,
+        relic.commit.stash.ApplyOptions,
+        relic.commit.stash.CreateOptions,
+        relic.commit.stash.AutostashOptions,
+        relic.commit.stash.RestoreOptions,
+        relic.commit.rebase.Options,
+        relic.commit.rebase.CleanOptions,
+        relic.commit.reset.Options,
+        relic.merge.three_way.Options,
+        relic.merge.rerere.Options,
+        relic.merge.rerere.AfterStopOptions,
+        relic.worktree.sparse_checkout.Options,
+        relic.worktree.sparse_checkout.DisableOptions,
+        relic.worktree.move.Options,
+        relic.worktree.remove.Options,
+        relic.patch.am.Options,
+        relic.patch.apply.Options,
+        relic.patch.commit_diff.Options,
+        relic.rev_walk.bisect.Options,
+        relic.rev_walk.bisect.RunOptions,
+        relic.rev_walk.describe.Options,
+        relic.submodule.GitmodulesStagedOptions,
+    };
+    inline for (structs) |Options| {
+        try std.testing.expect(comptime isRequired(Options, "grants"));
+        inline for (.{ "filters", "programs", "hooks" }) |name| try std.testing.expect(!@hasField(Options, name));
+    }
+    inline for (.{ "programs", "hooks", "filters" }) |name| try std.testing.expect(comptime isRequired(relic.repo.Grants, name));
+}
+
+test "the hooks of an operation no filter takes part in, and of a repository not made yet, are said and never left out" {
+    @setEvalBranchQuota(10_000);
+    inline for (.{
+        relic.commit.stash.StoreOptions,
+        relic.commit.stash.DropOptions,
+        relic.commit.replay.UpdateOptions,
+        relic.maintenance.GcOptions,
+        relic.maintenance.RunOptions,
+        relic.submodule.UpdateOptions,
+        relic.transport.clone.Options,
+    }) |Options| try std.testing.expect(comptime isRequired(Options, "hooks"));
+}
+
 test "an index file is written with the lock its caller says" {
     const info = @typeInfo(relic.index.FileOptions).@"struct";
     inline for (info.field_names, info.field_attrs) |name, attributes| {

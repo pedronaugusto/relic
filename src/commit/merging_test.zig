@@ -57,10 +57,10 @@ test "a clean merge that cannot be committed is left to be concluded or aborted,
     const io = std.testing.io;
     const Stopped = enum { signing, pre_merge_commit, commit_msg, empty_message };
     const cases = [_]struct { by: Stopped, args: []const []const u8, options: merging.Options, err: anyerror }{
-        .{ .by = .signing, .args = &.{ "--no-ff", "--signoff", "-S" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .signing = .{ .sign = .always, .programs = null }, .filters = null, .programs = null }, .err = error.SigningRequiresPrograms },
-        .{ .by = .pre_merge_commit, .args = &.{ "--no-ff", "--signoff" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .filters = null, .programs = null }, .err = error.HookRejected },
-        .{ .by = .commit_msg, .args = &.{"--signoff"}, .options = .{ .who = who, .signoff = true, .filters = null, .programs = null }, .err = error.HookRejected },
-        .{ .by = .empty_message, .args = &.{ "-m", "" }, .options = .{ .who = who, .message = "", .filters = null, .programs = null }, .err = error.EmptyMessage },
+        .{ .by = .signing, .args = &.{ "--no-ff", "--signoff", "-S" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .signing = .{ .sign = .always, .programs = null }, .grants = .none }, .err = error.SigningRequiresPrograms },
+        .{ .by = .pre_merge_commit, .args = &.{ "--no-ff", "--signoff" }, .options = .{ .who = who, .fast_forward = .never, .signoff = true, .grants = .none }, .err = error.HookRejected },
+        .{ .by = .commit_msg, .args = &.{"--signoff"}, .options = .{ .who = who, .signoff = true, .grants = .none }, .err = error.HookRejected },
+        .{ .by = .empty_message, .args = &.{ "-m", "" }, .options = .{ .who = who, .message = "", .grants = .none }, .err = error.EmptyMessage },
     };
     for (cases) |case| {
         errdefer std.debug.print("stopped by {t}\n", .{case.by});
@@ -84,14 +84,14 @@ test "a clean merge that cannot be committed is left to be concluded or aborted,
         defer runner.deinit();
         var options = case.options;
         options.autostash = true;
-        if (case.by == .pre_merge_commit or case.by == .commit_msg) options.hooks = &runner;
+        if (case.by == .pre_merge_commit or case.by == .commit_msg) options.grants.hooks = &runner;
         const target = try merging.resolve(gpa, io, &repo, "topic");
         try expect.failure(case.err, merging.start(gpa, io, &repo, target, options));
         try std.testing.expect(try merging.inProgress(io, &repo));
         try history.expectSameState(&pair, io, &merge_state, &main_logs);
 
         try pair.git.exec(io, &.{ "merge", "--abort" });
-        _ = try merging.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
+        _ = try merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none });
         try history.expectSameState(&pair, io, &merge_state, &main_logs);
     }
 }
@@ -129,14 +129,14 @@ test "an abort that fails part of the way still names the autostashed work, and 
         var repo = try pair.open(io);
         defer repo.deinit(io);
         try pair.ours.writeFile(io, held, "");
-        try expect.failure(error.LockHeld, merging.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
+        try expect.failure(error.LockHeld, merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none }));
         try pair.ours.dir.deleteFile(io, held);
         const named = try pair.ours.line(io, &.{ "rev-parse", "--verify", "MERGE_AUTOSTASH" });
         defer gpa.free(named);
         try std.testing.expectEqualStrings(stashed, named);
 
         try pair.git.exec(io, &.{ "merge", "--abort" });
-        try expect.equal(stash.Restored.applied, (try merging.abort(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null })).?);
+        try expect.equal(stash.Restored.applied, (try merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none })).?);
         try history.expectSameState(&pair, io, &merge_state, &.{"refs/stash"});
         const b = try pair.ours.readFile(io, "b");
         defer gpa.free(b);
@@ -167,9 +167,9 @@ test "what pre-commit stages is in the commit that concludes a merge or a pick, 
         defer runner.deinit();
         if (merges) {
             // `--no-edit` keeps the list of conflicts, a comment.
-            _ = try merging.conclude(gpa, io, &repo, .{ .who = who, .hooks = &runner, .cleanup = .whitespace, .filters = null, .programs = null });
+            _ = try merging.conclude(gpa, io, &repo, .{ .who = who, .grants = .{ .programs = null, .hooks = &runner, .filters = .none }, .cleanup = .whitespace });
         } else {
-            var outcome = try sequencer.proceed(gpa, io, &repo, .{ .who = who, .hooks = &runner, .filters = null, .programs = null });
+            var outcome = try sequencer.proceed(gpa, io, &repo, .{ .who = who, .grants = .{ .programs = null, .hooks = &runner, .filters = .none } });
             defer outcome.deinit();
             try std.testing.expect(outcome.stopped == null);
         }
@@ -198,10 +198,10 @@ test "a conflict left in the index refuses the conclusion before pre-commit runs
         var runner = try repo.hookRunner(io, .{ .environ = &pair.env }, .{ .output = .ignore });
         defer runner.deinit();
         if (merges) {
-            try expect.failure(error.UnresolvedConflicts, merging.conclude(gpa, io, &repo, .{ .who = who, .hooks = &runner, .filters = null, .programs = null }));
+            try expect.failure(error.UnresolvedConflicts, merging.conclude(gpa, io, &repo, .{ .who = who, .grants = .{ .programs = null, .hooks = &runner, .filters = .none } }));
         } else {
             var blocked: three_way.Blocked = .{};
-            try expect.failure(error.UnresolvedConflicts, sequencer.proceed(gpa, io, &repo, .{ .who = who, .hooks = &runner, .blocked = &blocked, .filters = null, .programs = null }));
+            try expect.failure(error.UnresolvedConflicts, sequencer.proceed(gpa, io, &repo, .{ .who = who, .grants = .{ .programs = null, .hooks = &runner, .filters = .none }, .blocked = &blocked }));
             try std.testing.expectEqualStrings("f", blocked.path());
         }
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try std.testing.expect(try r.readOptional(io, "gen.txt") == null);
@@ -258,9 +258,9 @@ test "a stop concluded with a message of nothing but sign-offs is refused, as gi
         var repo = try pair.open(io);
         defer repo.deinit(io);
         if (merges) {
-            try expect.failure(error.EmptyMessage, merging.conclude(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
+            try expect.failure(error.EmptyMessage, merging.conclude(gpa, io, &repo, .{ .who = who, .grants = .none }));
         } else {
-            try expect.failure(error.EmptyMessage, sequencer.proceed(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null }));
+            try expect.failure(error.EmptyMessage, sequencer.proceed(gpa, io, &repo, .{ .who = who, .grants = .none }));
         }
         try history.expectSameState(&pair, io, &merge_state, &main_logs);
     }
@@ -307,23 +307,23 @@ test "a fast-forward writes files through their required filter, in a merge, a p
         const topic = try merging.resolve(gpa, io, &repo, "topic");
         switch (operation) {
             .merge => {
-                try expect.failure(error.UnsupportedAttribute, merging.start(gpa, io, &repo, topic, .{ .who = who, .filters = null, .programs = null }));
+                try expect.failure(error.UnsupportedAttribute, merging.start(gpa, io, &repo, topic, .{ .who = who, .grants = .none }));
                 try expectHello(io, &pair);
                 try pair.git.exec(io, &.{ "merge", "-q", "topic" });
-                var outcome = try merging.start(gpa, io, &repo, topic, .{ .who = who, .filters = &drivers, .programs = programs });
+                var outcome = try merging.start(gpa, io, &repo, topic, .{ .who = who, .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
                 defer outcome.deinit();
                 try expect.equal(merging.Outcome.Result.fast_forward, outcome.result);
             },
             .pick => {
-                try expect.failure(error.UnsupportedAttribute, sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true, .filters = null, .programs = null }));
+                try expect.failure(error.UnsupportedAttribute, sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true, .grants = .none }));
                 try expectHello(io, &pair);
                 try pair.git.exec(io, &.{ "cherry-pick", "--ff", "topic" });
-                var outcome = try sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true, .filters = &drivers, .programs = programs });
+                var outcome = try sequencer.pick(gpa, io, &repo, &.{topic.oid}, .{ .who = who, .allow_ff = true, .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
                 defer outcome.deinit();
             },
             .rebase => {
                 try pair.git.exec(io, &.{ "rebase", "-q", "topic" });
-                var outcome = try rebase.start(gpa, io, &repo, topic.oid, .{ .who = who, .onto_name = "topic", .filters = &drivers, .programs = programs });
+                var outcome = try rebase.start(gpa, io, &repo, topic.oid, .{ .who = who, .onto_name = "topic", .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
                 defer outcome.deinit();
             },
         }
@@ -366,7 +366,7 @@ test "branch.<name>.mergeOptions decides the autostash and the signature check o
         var repo = try pair.open(io);
         defer repo.deinit(io);
         const target = try merging.resolve(gpa, io, &repo, "topic");
-        var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .autostash = case.given, .filters = null, .programs = null });
+        var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .autostash = case.given, .grants = .none });
         defer outcome.deinit();
         try expect.equal(case.stashes, outcome.autostash != null);
         try history.expectSameState(&pair, io, &merge_state, &main_logs);
@@ -382,8 +382,8 @@ test "branch.<name>.mergeOptions decides the autostash and the signature check o
     var repo = try pair.open(io);
     defer repo.deinit(io);
     const target = try merging.resolve(gpa, io, &repo, "topic");
-    try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, target, .{ .who = who, .filters = null, .programs = null }));
+    try expect.failure(error.SigningRequiresPrograms, merging.start(gpa, io, &repo, target, .{ .who = who, .grants = .none }));
     const programs: program.Programs = .{ .environ = &pair.env };
-    try expect.failure(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs }, .filters = null, .programs = null }));
+    try expect.failure(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs }, .grants = .none }));
     try history.expectSameState(&pair, io, &.{ "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_AUTOSTASH" }, &main_logs);
 }

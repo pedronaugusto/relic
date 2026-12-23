@@ -11,6 +11,7 @@ pub const rev_parse = @import("repo/rev_parse.zig");
 pub const date = date_facade;
 pub const pathspec = @import("patterns.zig").pathspec;
 pub const Filters = @import("repo/grants.zig").Filters;
+pub const Grants = @import("repo/grants.zig").Grants;
 pub const Error = @import("repo/repo.zig").Error;
 pub const WriteError = @import("repo/repo.zig").WriteError;
 pub const max_discovery_depth = @import("repo/repo.zig").max_discovery_depth;

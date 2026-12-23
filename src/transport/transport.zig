@@ -162,7 +162,7 @@ pub const Options = struct {
     who: ?object.Signature = null,
     /// `receive_pack.Options.filters`, for a push to a repository on this
     /// machine. Its default is that repository's own drivers.
-    receive_filters: ?*const submodule.FilterLoader = null,
+    receive_filters: submodule.FilterSource = .configured,
     /// The repository is a clone's, new: a remote helper is told so.
     cloning: bool = false,
     /// `--server-option`s for every v2 request of the session, `ls-refs`

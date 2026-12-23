@@ -230,8 +230,8 @@ pub const RunOptions = struct {
     /// `--task=<task>`, each once.
     tasks: []const Task = &.{},
     prefetch: ?*Prefetch = null,
-    /// The `pre-auto-gc` hook's runner, for the gc task.
-    hooks: ?*hooks_mod.Runner = null,
+    /// The `pre-auto-gc` hook's runner, for the gc task; `null` runs none.
+    hooks: ?*hooks_mod.Runner,
     /// What runs `gc.recentObjectsHook`.
     programs: ?program.Programs,
     /// `null` takes the repository's settings, `Odb.packOptions`.

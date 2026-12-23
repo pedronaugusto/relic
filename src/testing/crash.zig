@@ -426,18 +426,18 @@ pub const Case = struct {
                 _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
                 try locked.commit(io);
                 locked.deinit(io);
-                _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = moved }, .{ .filters = null, .programs = null });
+                _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = moved }, .{ .grants = .none });
             },
             .merge => {
-                const outcome = try merging.start(gpa, io, &repo, .{ .oid = try Oid.parse(.sha1, &c.seeds.second), .name = "next", .kind = .branch }, .{ .who = who, .message = moved, .filters = null, .programs = null });
+                const outcome = try merging.start(gpa, io, &repo, .{ .oid = try Oid.parse(.sha1, &c.seeds.second), .name = "next", .kind = .branch }, .{ .who = who, .message = moved, .grants = .none });
                 if (outcome.result != .merged) return error.NotMerged;
             },
             .rebase => {
-                const outcome = try rebase_mod.start(gpa, io, &repo, try Oid.parse(.sha1, &c.seeds.second), .{ .who = who, .filters = null, .programs = null });
+                const outcome = try rebase_mod.start(gpa, io, &repo, try Oid.parse(.sha1, &c.seeds.second), .{ .who = who, .grants = .none });
                 if (outcome.result != .done) return error.NotRebased;
             },
             .cherry_pick => {
-                const outcome = try sequencer.pick(gpa, io, &repo, &.{try Oid.parse(.sha1, &c.seeds.second)}, .{ .who = who, .filters = null, .programs = null });
+                const outcome = try sequencer.pick(gpa, io, &repo, &.{try Oid.parse(.sha1, &c.seeds.second)}, .{ .who = who, .grants = .none });
                 if (outcome.stopped != null) return error.NotPicked;
             },
             .tag => {
@@ -450,12 +450,12 @@ pub const Case = struct {
                 if (outcome.pack != null or outcome.objects == 0) return error.NotLoose;
             },
             .apply_index => {
-                const outcome = try apply.apply(gpa, io, &repo, "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-one\n+six\n", .{ .target = .cached, .filters = null, .programs = null });
+                const outcome = try apply.apply(gpa, io, &repo, "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-one\n+six\n", .{ .target = .cached, .grants = .none });
                 if (!outcome.written) return error.NotApplied;
             },
             .autostash, .autostash_ref => {
                 const place: stash.Autostash = if (c.kind == .autostash) .{ .file = autostash_file } else .{ .ref = .merge_autostash };
-                if (try stash.createAutostash(io, &repo, place, .{ .who = who, .filters = null, .programs = null }) == null) return error.NothingStashed;
+                if (try stash.createAutostash(io, &repo, place, .{ .who = who, .grants = .none }) == null) return error.NothingStashed;
             },
             .retried => {
                 const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
@@ -487,7 +487,7 @@ pub const Case = struct {
             .repack_geometric => _ = try repack.repack(gpa, io, &repo, .{ .geometric = 2, .delete = true, .write_midx = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
             .commit_graph => _ = try maintenance.writeConfiguredCommitGraph(gpa, io, &repo, .gc),
             .loose_objects, .incremental_repack => {
-                const report = try maintenance_run.run(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .tasks = &.{if (c.kind == .loose_objects) .loose_objects else .incremental_repack}, .pack = .{ .threads = 1 }, .programs = null });
+                const report = try maintenance_run.run(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .tasks = &.{if (c.kind == .loose_objects) .loose_objects else .incremental_repack}, .pack = .{ .threads = 1 }, .programs = null, .hooks = null });
                 for (std.enums.values(maintenance_run.Task)) |task| switch (report.outcomes.get(task)) {
                     .failed => |err| return err,
                     else => {},

@@ -51,7 +51,8 @@ const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const head_mod = @import("../repo/head.zig");
 const three_way = @import("../merge/three_way.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const hooks = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const ref_names = @import("../names.zig").ref;
@@ -112,6 +113,8 @@ pub const Error = error{
     /// `--reset-when-found` with `--no-checkout`, which git refuses
     /// together.
     ResetWhenFoundWithoutCheckout,
+    /// `run` without the permission to run its command.
+    ProgramsNotGranted,
 } || Allocator.Error || pathspec.Error || refs_mod.TransactionError || refs_mod.ReadError || repo_mod.Error || rev_parse.Error ||
     rev_walk.Error || head_mod.Error || three_way.Error || hooks.Error || program.Error || aegis.own.ReadFileError ||
     Io.Dir.DeleteFileError || state_file.AppendError;
@@ -120,16 +123,12 @@ pub const Error = error{
 pub const Options = struct {
     /// Who moves `HEAD`, for its log, and when.
     who: object.Signature,
-    /// `post-checkout` and `reference-transaction`, or `null` for none.
-    hooks: ?*hooks.Runner = null,
     /// Where a checkout that would lose a change writes the path.
     blocked: ?*three_way.Blocked = null,
-    /// The filter drivers and relic's own LFS a commit's files are written
-    /// and compared through, as `Repository.loadFilters` gives them. `null`
-    /// passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The `post-checkout` and `reference-transaction` hooks, and the
+    /// filters a commit's files are written and compared through. With none
+    /// a required one is refused and any other passed over.
+    grants: Grants,
 };
 
 /// Where `--reset-when-found` goes once the first bad commit is found:
@@ -190,6 +189,14 @@ const Ctx = struct {
     a: Allocator,
     options: Options,
     out: *std.ArrayList(u8),
+    /// `options.grants` as a checkout is made with it, held from the first
+    /// to the last.
+    held: ?Granted = null,
+
+    fn deinit(c: *Ctx) void {
+        if (c.held) |*held| held.deinit(c.io);
+        c.* = undefined;
+    }
 
     fn print(c: *Ctx, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         try c.out.print(c.a, fmt, args);
@@ -272,7 +279,7 @@ const Ctx = struct {
     fn updateRef(c: *Ctx, name: []const u8, oid: Oid) Error!void {
         var tx = c.repo.beginRefs();
         defer tx.deinit(c.io);
-        tx.hooks = c.options.hooks;
+        tx.hooks = c.options.grants.hooks;
         try tx.update(name, .{ .direct = oid }, .any);
         try tx.commit(c.io, null);
     }
@@ -281,7 +288,7 @@ const Ctx = struct {
     /// as each of git's ref updates tells `reference-transaction`.
     fn roots(c: *Ctx) refs_mod.RootRefs {
         var r = c.repo.refStore().root();
-        r.hooks = c.options.hooks;
+        r.hooks = c.options.grants.hooks;
         return r;
     }
 };
@@ -384,7 +391,7 @@ pub fn terms(gpa: Allocator, io: Io, repo: *Repository) Self.Error!?struct { bad
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
-    var c = begin(gpa, io, repo, .{ .who = undefined, .filters = null, .programs = null }, &arena, &out);
+    var c = begin(gpa, io, repo, .{ .who = undefined, .grants = .none }, &arena, &out);
     const t = (try getTerms(&c)) orelse return null;
     const bad = try gpa.dupe(u8, t.bad);
     errdefer gpa.free(bad);
@@ -403,7 +410,7 @@ fn cleanState(c: *Ctx) Error!void {
     if (listing.entries.len != 0) {
         var tx = c.repo.beginRefs();
         defer tx.deinit(c.io);
-        tx.hooks = c.options.hooks;
+        tx.hooks = c.options.grants.hooks;
         for (listing.entries) |e| try tx.change(e.name, null, .any, .{ .no_deref = true });
         try tx.commit(c.io, null);
     }
@@ -978,10 +985,10 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
     defer locked_index.deinit(c.io);
     const index = &locked_index.index;
     const from_tree = if (h.oid) |oid| try c.repo.commitTree(c.io, oid) else try c.repo.objectDatabase().write(c.io, .tree, "");
+    if (c.held == null) c.held = try .init(c.io, c.repo, c.options.grants);
     var outcome = try three_way.fastForward(c.gpa, c.io, c.repo, .{ .index = index, .old = from_tree, .new = try c.repo.commitTree(c.io, target) }, .{
         .blocked = c.options.blocked,
-        .filters = c.options.filters,
-        .programs = c.options.programs,
+        .grants = c.held.?.grants(),
     });
     outcome.deinit();
     try locked_index.commit(c.io);
@@ -994,7 +1001,7 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
         // logs no move.
         try head_mod.detach(c.io, c.repo, h.oid, target, line);
     }
-    if (c.options.hooks) |runner| _ = try runner.postCheckout(c.io, h.oid orelse Oid.zero(c.repo.objectFormat()), target, .branch);
+    if (c.options.grants.hooks) |runner| _ = try runner.postCheckout(c.io, h.oid orelse Oid.zero(c.repo.objectFormat()), target, .branch);
 }
 
 /// `git checkout <name> --` for a name `BISECT_START` holds: a branch is
@@ -1026,6 +1033,7 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, args: []const []const u8
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, options, &arena, &out);
+    defer c.deinit();
     var t: Terms = .{};
     const step = try startWith(&c, &t, args);
     try resetWhenFound(&c, step);
@@ -1147,6 +1155,7 @@ pub fn mark(gpa: Allocator, io: Io, repo: *Repository, inputs: MarkInputs, optio
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, options, &arena, &out);
+    defer c.deinit();
     var t = try readTerms(&c);
     var expanded: std.ArrayList([]const u8) = .empty;
     if (std.mem.eql(u8, state, "skip")) {
@@ -1204,6 +1213,7 @@ pub fn nextStep(gpa: Allocator, io: Io, repo: *Repository, options: Options) Sel
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, options, &arena, &out);
+    defer c.deinit();
     const t = try readTerms(&c);
     const step = try next(&c, t);
     try resetWhenFound(&c, step);
@@ -1217,6 +1227,7 @@ pub fn reset(gpa: Allocator, io: Io, repo: *Repository, commit: ?[]const u8, opt
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, options, &arena, &out);
+    defer c.deinit();
     try resetTo(&c, commit);
     return finish(arena, out, .waiting);
 }
@@ -1258,6 +1269,7 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, log_text: []const u8, o
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, options, &arena, &out);
+    defer c.deinit();
     if (log_text.len == 0) return error.NoLog;
     try cleanState(&c);
     var t: Terms = .{};
@@ -1320,29 +1332,27 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, log_text: []const u8, o
 /// How `run` runs the test command.
 pub const RunOptions = struct {
     who: object.Signature,
-    hooks: ?*hooks.Runner = null,
     blocked: ?*three_way.Blocked = null,
-    /// What a commit's files go through: `Options.filters`.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the command, through the shell, as git runs it,
-    /// and the filters' programs.
-    programs: program.Programs,
+    /// `Options.grants`, whose `programs` runs the command too, through the
+    /// shell, as git runs it: without it a run is
+    /// `error.ProgramsNotGranted`, before anything is written.
+    grants: Grants,
 };
 
 /// `git bisect run <cmd> [<arg>...]`: the command run on each commit to
 /// test, its exit status the verdict -- 0 good, 125 skip, 1 to 127 bad --
 /// until the first bad commit is found or only skipped ones are left.
 pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u8, options: RunOptions) Self.Error!Report {
+    const programs = options.grants.programs orelse return error.ProgramsNotGranted;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     var c = begin(gpa, io, repo, .{
         .who = options.who,
-        .hooks = options.hooks,
         .blocked = options.blocked,
-        .filters = options.filters,
-        .programs = options.programs,
+        .grants = options.grants,
     }, &arena, &out);
+    defer c.deinit();
     var t = try readTerms(&c);
     if (!try nextCheck(&c, t, null)) return error.NeedGoodAndBad;
     var argv = argv_in;
@@ -1363,11 +1373,11 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
     const line = std.mem.trimStart(u8, command.written(), " \t\n\r");
     var first = true;
     while (true) {
-        const code = try runCommand(&c, line, options);
+        const code = try runCommand(&c, line, programs);
         if (first and (code == 126 or code == 127)) {
             // The shell's own codes for a command it could not run: tried
             // on a good commit before they are believed.
-            const verified = try verifyGood(&c, t, line, options);
+            const verified = try verifyGood(&c, t, line, programs);
             if (verified < 0 or verified >= 128 or verified == code) return error.RunFailed;
         }
         first = false;
@@ -1394,9 +1404,9 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
 }
 
 /// `do_bisect_run`: `running <cmd>`, and its exit status.
-fn runCommand(c: *Ctx, line: []const u8, run_options: RunOptions) Error!i32 {
+fn runCommand(c: *Ctx, line: []const u8, programs: program.Programs) Error!i32 {
     try c.print("running {s}\n", .{line});
-    var outcome = try program.run(c.gpa, c.io, run_options.programs, .{
+    var outcome = try program.run(c.gpa, c.io, programs, .{
         .argv = &.{line},
         .shell = true,
         .cwd = if (c.repo.workDirectory()) |wt| .{ .dir = .of(wt) } else .inherit,
@@ -1410,7 +1420,7 @@ fn runCommand(c: *Ctx, line: []const u8, run_options: RunOptions) Error!i32 {
 
 /// `verify_good`: the command run on the first good commit, then the
 /// commit being tested put back.
-fn verifyGood(c: *Ctx, t: Terms, line: []const u8, run_options: RunOptions) Error!i32 {
+fn verifyGood(c: *Ctx, t: Terms, line: []const u8, programs: program.Programs) Error!i32 {
     const no_checkout = try c.roots().read(c.a, c.io, .bisect_head) != null;
     const good_prefix = try c.a.print("refs/bisect/{s}-", .{t.good});
     var listing = try c.repo.refStore().list(c.gpa, c.io, "refs/bisect/");
@@ -1425,7 +1435,7 @@ fn verifyGood(c: *Ctx, t: Terms, line: []const u8, run_options: RunOptions) Erro
         else => return -1,
     });
     try checkout(c, good orelse return -1, no_checkout);
-    const code = try runCommand(c, line, run_options);
+    const code = try runCommand(c, line, programs);
     try checkout(c, current, no_checkout);
     return code;
 }
@@ -1469,7 +1479,7 @@ const testgit = @import("../testing/git.zig");
 const suite = @import("../testing/helpers.zig");
 
 const test_who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
-const test_options: Options = .{ .who = test_who, .filters = null, .programs = null };
+const test_options: Options = .{ .who = test_who, .grants = .none };
 
 /// Two repositories with the same history: git bisects one, this the other,
 /// and everything either leaves is compared after each command.
@@ -1733,15 +1743,17 @@ test "a bisection writes the files of the commits it steps to through the filter
     defer repo.deinit(io);
     var drivers = try repo.loadFilters(io, .{});
     defer drivers.deinit(io);
-    const options: Options = .{ .who = test_who, .filters = &drivers, .programs = .{ .environ = &t.env } };
-    try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~4" }, start(gpa, io, &repo, &.{ "HEAD", "HEAD~4" }, options));
-    const stepped = try t.ours.readFile(io, "a.up");
-    defer gpa.free(stepped);
-    try std.testing.expectEqualStrings("two\n", stepped);
-    try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &repo, null, options));
-    const back = try t.ours.readFile(io, "a.up");
-    defer gpa.free(back);
-    try std.testing.expectEqualStrings("four\n", back);
+    for ([_]@FieldType(Grants, "filters"){ .{ .drivers = &drivers }, .configured }) |filters| {
+        const options: Options = .{ .who = test_who, .grants = .{ .programs = .{ .environ = &t.env }, .hooks = null, .filters = filters } };
+        try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~4" }, start(gpa, io, &repo, &.{ "HEAD", "HEAD~4" }, options));
+        const stepped = try t.ours.readFile(io, "a.up");
+        defer gpa.free(stepped);
+        try std.testing.expectEqualStrings("two\n", stepped);
+        try expectReport(&t, io, &.{"reset"}, reset(gpa, io, &repo, null, options));
+        const back = try t.ours.readFile(io, "a.up");
+        defer gpa.free(back);
+        try std.testing.expectEqualStrings("four\n", back);
+    }
 }
 
 test "a bisection with skipped commits steps away from them as git does" {
@@ -1857,7 +1869,10 @@ test "bisect run tests each commit with the command, as git's does" {
             defer env.deinit();
             const script = "n=$(cat n); if [ $n -eq 13 ]; then exit 125; fi; [ $n -lt 12 ]";
             try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~16" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~16" }, test_options));
-            try expectReport(&t, io, &.{ "run", "sh", "-c", script }, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .filters = null, .programs = .{ .environ = &env } }));
+            // No permission to run the command: nothing is tested or written.
+            try expect.failure(error.ProgramsNotGranted, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = .none }));
+            try t.expectSameState(io);
+            try expectReport(&t, io, &.{ "run", "sh", "-c", script }, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none } }));
         }
     }.inFormat);
 }

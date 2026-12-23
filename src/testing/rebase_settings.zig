@@ -92,19 +92,19 @@ fn expectForkPoints(comptime cases: []const ForkRebase) !void {
 
 test "the fork point leaves out what the upstream dropped: by default for the branch's own upstream, and not by --no-fork-point or rebase.forkPoint false" {
     try expectForkPoints(&.{
-        .{ .args = &.{"rebase"}, .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .filters = null, .programs = null }, .script = droppedScript },
-        .{ .args = &.{ "rebase", "upstream" }, .options = .{ .who = who, .upstream_name = "upstream", .onto_name = "upstream", .filters = null, .programs = null }, .script = droppedScript },
-        .{ .args = &.{"rebase"}, .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .filters = null, .programs = null } },
-        .{ .args = &.{ "rebase", "--no-fork-point" }, .options = .{ .who = who, .fork_point = false, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .filters = null, .programs = null } },
-        .{ .args = &.{"rebase"}, .config = "false", .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .filters = null, .programs = null } },
+        .{ .args = &.{"rebase"}, .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .grants = .none }, .script = droppedScript },
+        .{ .args = &.{ "rebase", "upstream" }, .options = .{ .who = who, .upstream_name = "upstream", .onto_name = "upstream", .grants = .none }, .script = droppedScript },
+        .{ .args = &.{"rebase"}, .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .grants = .none } },
+        .{ .args = &.{ "rebase", "--no-fork-point" }, .options = .{ .who = who, .fork_point = false, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .grants = .none } },
+        .{ .args = &.{"rebase"}, .config = "false", .options = .{ .who = who, .default_upstream = true, .upstream_name = "refs/heads/upstream", .onto_name = "refs/heads/upstream", .grants = .none } },
     });
 }
 
 test "the fork point leaves out what the upstream dropped: not for an upstream named unless asked, and when asked, interactive too" {
     try expectForkPoints(&.{
-        .{ .args = &.{ "rebase", "upstream" }, .options = .{ .who = who, .upstream_name = "upstream", .onto_name = "upstream", .filters = null, .programs = null } },
-        .{ .args = &.{ "rebase", "--fork-point", "upstream" }, .options = .{ .who = who, .fork_point = true, .upstream_name = "upstream", .onto_name = "upstream", .filters = null, .programs = null } },
-        .{ .args = &.{ "rebase", "-i", "--fork-point", "upstream" }, .options = .{ .who = who, .fork_point = true, .interactive = true, .upstream_name = "upstream", .onto_name = "upstream", .filters = null, .programs = null } },
+        .{ .args = &.{ "rebase", "upstream" }, .options = .{ .who = who, .upstream_name = "upstream", .onto_name = "upstream", .grants = .none } },
+        .{ .args = &.{ "rebase", "--fork-point", "upstream" }, .options = .{ .who = who, .fork_point = true, .upstream_name = "upstream", .onto_name = "upstream", .grants = .none } },
+        .{ .args = &.{ "rebase", "-i", "--fork-point", "upstream" }, .options = .{ .who = who, .fork_point = true, .interactive = true, .upstream_name = "upstream", .onto_name = "upstream", .grants = .none } },
     });
 }
 
@@ -148,13 +148,13 @@ test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decid
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const cases = [_]struct { config: []const u8, value: []const u8 = "true", args: []const []const u8, options: rebase.Options }{
-        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "-i", "main" }, .options = .{ .who = who, .onto_name = "main", .interactive = true, .filters = null, .programs = null } },
-        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "main" }, .options = .{ .who = who, .onto_name = "main", .filters = null, .programs = null } },
-        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "-i", "--no-autosquash", "main" }, .options = .{ .who = who, .onto_name = "main", .interactive = true, .autosquash = false, .filters = null, .programs = null } },
-        .{ .config = "rebase.updateRefs", .args = &.{ "rebase", "main" }, .options = .{ .who = who, .onto_name = "main", .filters = null, .programs = null } },
-        .{ .config = "rebase.updateRefs", .args = &.{ "rebase", "--no-update-refs", "main" }, .options = .{ .who = who, .onto_name = "main", .update_refs = false, .filters = null, .programs = null } },
-        .{ .config = "rebase.rescheduleFailedExec", .args = &.{ "rebase", "--exec", "false", "main" }, .options = .{ .who = who, .onto_name = "main", .exec = &.{"false"}, .filters = null, .programs = null } },
-        .{ .config = "rebase.rescheduleFailedExec", .value = "false", .args = &.{ "rebase", "--reschedule-failed-exec", "--exec", "false", "main" }, .options = .{ .who = who, .onto_name = "main", .exec = &.{"false"}, .reschedule_failed_exec = true, .filters = null, .programs = null } },
+        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "-i", "main" }, .options = .{ .who = who, .onto_name = "main", .interactive = true, .grants = .none } },
+        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "main" }, .options = .{ .who = who, .onto_name = "main", .grants = .none } },
+        .{ .config = "rebase.autoSquash", .args = &.{ "rebase", "-i", "--no-autosquash", "main" }, .options = .{ .who = who, .onto_name = "main", .interactive = true, .autosquash = false, .grants = .none } },
+        .{ .config = "rebase.updateRefs", .args = &.{ "rebase", "main" }, .options = .{ .who = who, .onto_name = "main", .grants = .none } },
+        .{ .config = "rebase.updateRefs", .args = &.{ "rebase", "--no-update-refs", "main" }, .options = .{ .who = who, .onto_name = "main", .update_refs = false, .grants = .none } },
+        .{ .config = "rebase.rescheduleFailedExec", .args = &.{ "rebase", "--exec", "false", "main" }, .options = .{ .who = who, .onto_name = "main", .exec = &.{"false"}, .grants = .none } },
+        .{ .config = "rebase.rescheduleFailedExec", .value = "false", .args = &.{ "rebase", "--reschedule-failed-exec", "--exec", "false", "main" }, .options = .{ .who = who, .onto_name = "main", .exec = &.{"false"}, .reschedule_failed_exec = true, .grants = .none } },
     };
     for (cases) |case| {
         var pair: Pair = undefined;
@@ -165,7 +165,7 @@ test "rebase.autoSquash, rebase.updateRefs and rebase.rescheduleFailedExec decid
         var repo = try pair.open(io);
         defer repo.deinit(io);
         var options = case.options;
-        options.programs = .{ .environ = &pair.env };
+        options.grants.programs = .{ .environ = &pair.env };
         var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), options);
         defer outcome.deinit();
         expectSameSettings(&pair, io) catch |err| {
@@ -193,7 +193,7 @@ test "rebase.instructionFormat writes the sheet's lines, and %h is the full name
         try pair.git.dir.deleteFile(io, ".git/relic-sheet");
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        const ours = try rebase.plan(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .filters = null, .programs = null });
+        const ours = try rebase.plan(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .grants = .none });
         defer gpa.free(ours);
         try std.testing.expectEqualStrings(theirs[0 .. std.mem.find(u8, theirs, "\n# Rebase ") orelse theirs.len], ours[0 .. std.mem.find(u8, ours, "\n# Rebase ") orelse ours.len]);
     }
@@ -219,7 +219,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
     {
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = short, .filters = null, .programs = null });
+        var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = short, .grants = .none });
         defer outcome.deinit();
         try expect.equal(rebase.Stop.missing_commits, outcome.stopped.?);
     }
@@ -231,7 +231,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
     {
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
+        var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
         defer outcome.deinit();
         try expect.equal(rebase.Stop.missing_commits, outcome.stopped.?);
     }
@@ -243,7 +243,7 @@ test "rebase.missingCommitsCheck=error refuses a sheet that leaves commits out, 
     {
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .filters = null, .programs = null });
+        var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
         defer outcome.deinit();
         try expect.equal(rebase.Outcome.Result.done, outcome.result);
     }
@@ -279,7 +279,7 @@ test "a commit a rebase drops as empty is not rewritten, so its note is not copi
                 try pair.git.exec(io, if (interactive) &.{ "rebase", "-i", "--empty=drop", "main" } else &.{ "rebase", "main" });
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
-                var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .interactive = interactive, .empty = if (interactive) .drop else null, .upstream_name = "main", .onto_name = "main", .filters = null, .programs = null });
+                var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .interactive = interactive, .empty = if (interactive) .drop else null, .upstream_name = "main", .onto_name = "main", .grants = .none });
                 defer outcome.deinit();
                 try expectSame(&pair, io);
                 const theirs = try pair.git.run(io, &.{ "notes", "list" });
@@ -357,14 +357,14 @@ test "a fixup or squash that fails and is skipped leaves the chain as git 2.56's
         {
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet, .messages = &messages, .filters = null, .programs = null });
+            var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .onto_name = "main", .todo = sheet, .messages = &messages, .grants = .none });
             defer outcome.deinit();
             try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
         }
         {
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            var outcome = try rebase.skip(gpa, io, &repo, .{ .who = who, .messages = &messages, .filters = null, .programs = null });
+            var outcome = try rebase.skip(gpa, io, &repo, .{ .who = who, .messages = &messages, .grants = .none });
             defer outcome.deinit();
         }
         try expectSame(&pair, io);

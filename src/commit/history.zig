@@ -21,10 +21,9 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
-const hooks_mod = @import("../hooks.zig");
 const message = @import("../object/message.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const pretty = @import("../pretty/pretty.zig");
 const replay = @import("replay.zig");
 const worktree = @import("../checkout/checkout.zig");
@@ -81,14 +80,11 @@ pub const Options = struct {
     /// `--dry-run`: the commits are made and the refs that would move
     /// returned, none moved.
     dry_run: bool = false,
-    /// The `reference-transaction` hook, or `null` for none.
-    hooks: ?*hooks_mod.Runner = null,
-    /// The filter drivers the files `drop` changes go through, and those
-    /// each merge renormalizes where `merge.renormalize` asks for it, with
-    /// the permission to run their programs: `three_way.Options.filters`. A
-    /// required one that cannot run is refused before a ref moves.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The `reference-transaction` hook, and the filters the files `drop`
+    /// changes go through and those each merge renormalizes where
+    /// `merge.renormalize` asks for it, as `three_way.Options.grants` has
+    /// them. A required one that cannot run is refused before a ref moves.
+    grants: Grants,
     diagnostics: ?*repo_mod.Diagnostic = null,
 };
 
@@ -141,7 +137,9 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
     const index_tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     if (index_tree.eql(head_tree)) return error.NothingStaged;
     const original_tree = try repo.commitTree(io, original);
-    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true, .filters = options.filters, .programs = options.programs });
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    var merged = try three_way.inCore(gpa, io, repo, .{ .base = head_tree, .ours = original_tree, .theirs = index_tree }, .{ .basic = true, .grants = held.grants() });
     defer merged.deinit();
     if (!merged.isClean()) return error.FixupConflicts;
 
@@ -157,6 +155,7 @@ pub fn fixup(gpa: Allocator, io: Io, repo: *Repository, inputs: FixupInputs, opt
         .abort => return error.FixupMakesCommitEmpty,
     };
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
+    h.options.grants = held.grants();
     const range = try h.descendants(original);
     const rewritten = if (dropped) parents[0] else try h.commit(original, .{
         .parents = parents,
@@ -180,7 +179,10 @@ pub fn reword(gpa: Allocator, io: Io, repo: *Repository, inputs: RewordInputs, o
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
     const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
+    h.options.grants = held.grants();
     const range = try h.descendants(original);
     const rewritten = try h.commit(original, .{
         .parents = try parentsOf(a, io, repo, original),
@@ -208,7 +210,10 @@ pub fn split(gpa: Allocator, io: Io, repo: *Repository, inputs: SplitInputs, opt
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
     const original = try replay.commitNamed(a, io, repo, inputs.commit, options.who);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
+    h.options.grants = held.grants();
     const range = try h.descendants(original);
     const parents = try parentsOf(a, io, repo, original);
     if (parents.len > 1) return error.MergeCommit;
@@ -245,7 +250,10 @@ pub fn drop(gpa: Allocator, io: Io, repo: *Repository, inputs: DropInputs, optio
     const parents = try parentsOf(a, io, repo, original);
     if (parents.len == 0) return error.CannotDropRoot;
     if (parents.len > 1) return error.MergeCommit;
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
     var h: History = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options };
+    h.options.grants = held.grants();
     const range = try h.descendants(original);
     return h.finish(&arena_state, .{
         .range = range,
@@ -379,7 +387,7 @@ const History = struct {
             .exclude = f.range.exclude,
             .ancestry_path = f.range.exclude,
             .target = .{ .onto = .{ .revision = onto } },
-        }, .{ .who = h.options.who, .empty = f.empty, .filters = h.options.filters, .programs = h.options.programs, .diagnostics = h.options.diagnostics });
+        }, .{ .who = h.options.who, .empty = f.empty, .grants = .{ .programs = h.options.grants.programs, .hooks = null, .filters = h.options.grants.filters }, .diagnostics = h.options.diagnostics });
         defer planned.deinit();
         var outcome: Outcome = .{ .arena = undefined, .gpa = h.gpa, .rewritten = f.rewritten, .updates = &.{}, .stopped = planned.stopped };
         if (planned.stopped == null) {
@@ -392,7 +400,7 @@ const History = struct {
             if (move) |m| try h.moveWorktree(m, true);
             if (!h.options.dry_run) {
                 const log = try h.a.print("{s}: {s} {s}", .{ f.action, f.verb, f.name });
-                try replay.updateRefs(h.io, h.repo, outcome.updates, .{ .who = h.options.who, .message = log, .hooks = h.options.hooks });
+                try replay.updateRefs(h.io, h.repo, outcome.updates, .{ .who = h.options.who, .message = log, .hooks = h.options.grants.hooks });
                 outcome.updated = true;
                 if (move) |m| try h.moveWorktree(m, false);
             }
@@ -428,8 +436,7 @@ const History = struct {
         var locked = try h.repo.lockIndex(h.io);
         defer locked.deinit(h.io);
         var moved = try three_way.fastForward(h.gpa, h.io, h.repo, .{ .index = &locked.index, .old = move.old, .new = move.new }, .{
-            .filters = h.options.filters,
-            .programs = h.options.programs,
+            .grants = h.options.grants,
             .dry_run = check,
         });
         defer moved.deinit();

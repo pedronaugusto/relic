@@ -239,6 +239,7 @@ test "a clone of a repository here syncs and shares its pack as its own configur
             .bare = true,
             .means = .none,
             .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 },
+            .hooks = null,
         });
         defer repo.deinit(seam_io);
         got.* = .{ .files = h.count(.sync_full) + h.count(.sync_data) + h.count(.sync_plain) + h.count(.sync_barrier) + h.count(.sync_writeout), .directories = h.count(.sync_dir) };

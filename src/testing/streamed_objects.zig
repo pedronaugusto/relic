@@ -533,7 +533,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
         try std.testing.expect(added.streamed_pack != null);
         try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     }
-    const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{ .filters = null, .programs = null });
+    const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{ .grants = .none });
     const stored = try ours.line(io, &.{ "rev-parse", "HEAD:big.txt" });
     defer gpa.free(stored);
     try std.testing.expectEqualStrings(blob, stored);
@@ -571,7 +571,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
         try std.testing.expectEqualStrings(blob, named);
     }
     try root.dir.deleteTree(io, "by-git");
-    try sameArchive(gpa, io, &env, target_dir, &.{"--format=tar"}, &repo, made.commit, .{ .format = .tar, .programs = null });
+    try sameArchive(gpa, io, &env, target_dir, &.{"--format=tar"}, &repo, made.commit, .{ .format = .tar, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // relic clones what git committed from git's upload-pack and checks it
     // out; git checks what relic received and wrote, and relic archives it
@@ -585,7 +585,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try root.dir.createDirPath(io, "by-relic");
     var by_relic = try root.dir.openDir(io, "by-relic", .{});
     defer by_relic.close(io);
-    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options });
+    var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options, .hooks = null });
     defer cloned.deinit(io);
     const named = try gitNames(gpa, io, &env, by_relic, "big.txt");
     defer gpa.free(named);
@@ -593,7 +593,7 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
     var clone_verified = try cloned.objectDatabase().verify(io);
     defer clone_verified.deinit();
-    try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .programs = null });
+    try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // Through all of it this process held a small part of the blob.
     if (builtin.target.os.tag != .windows) try std.testing.expect(peakResident() < past_4gib / 8);

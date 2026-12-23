@@ -101,7 +101,7 @@ test "CVE-2022-41903, t4205-log-pretty-formats 'log --pretty with overflowing wr
     }
     var sink: Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
-    try expect.failure(error.UnsupportedPlaceholder, archive.archive(gpa, io, &sink.writer, .{ .repo = &repo, .treeish = commit }, .{ .programs = null }));
+    try expect.failure(error.UnsupportedPlaceholder, archive.archive(gpa, io, &sink.writer, .{ .repo = &repo, .treeish = commit }, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "CVE-2022-23521, t0003-attributes 'large attributes line ignored in tree' and '...ignores trailing content': a line of 2048 bytes or more is passed over whole" {
@@ -133,6 +133,6 @@ test "git 2.39.0 apply input cap, t4141-apply-too-large 'git apply rejects patch
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     const huge = unread(u8, apply.max_patch_size);
-    try expect.failure(error.PatchTooLarge, apply.apply(gpa, io, &repo, huge, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PatchTooLarge, apply.keptFiles(gpa, .sha1, huge, .{ .filters = null, .programs = null }));
+    try expect.failure(error.PatchTooLarge, apply.apply(gpa, io, &repo, huge, .{ .grants = .none }));
+    try expect.failure(error.PatchTooLarge, apply.keptFiles(gpa, .sha1, huge, .{ .grants = .none }));
 }

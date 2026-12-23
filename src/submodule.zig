@@ -7,6 +7,7 @@ pub const Error = @import("submodule/submodule.zig").Error;
 pub const Refusal = @import("submodule/submodule.zig").Refusal;
 pub const Filters = @import("submodule/submodule.zig").Filters;
 pub const FilterLoader = @import("submodule/submodule.zig").FilterLoader;
+pub const FilterSource = @import("submodule/submodule.zig").FilterSource;
 pub const loadFilters = @import("submodule/submodule.zig").loadFilters;
 pub const loadGitmodules = @import("submodule/submodule.zig").loadGitmodules;
 pub const DiffWriter = @import("submodule/diff.zig").DiffWriter;

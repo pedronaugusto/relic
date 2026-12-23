@@ -188,10 +188,10 @@ fn strategiesInFormat(format: testgit.RefFormat) !void {
     const c: @import("../text.zig").date.Context = .{ .now = Io.Clock.real.now(io) };
     try compare(format, &.{
         // The geometric strategy, git 2.55's default for a manual run.
-        .{ .args = &.{}, .options = .{ .clock = c, .programs = null } },
-        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{.{ "maintenance.strategy", "gc" }} },
-        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{.{ "maintenance.strategy", "incremental" }} },
-        .{ .args = &.{}, .options = .{ .clock = c, .programs = null }, .config = &.{ .{ "maintenance.commit-graph.enabled", "false" }, .{ "maintenance.loose-objects.enabled", "true" } } },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null, .hooks = null } },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null, .hooks = null }, .config = &.{.{ "maintenance.strategy", "gc" }} },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null, .hooks = null }, .config = &.{.{ "maintenance.strategy", "incremental" }} },
+        .{ .args = &.{}, .options = .{ .clock = c, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.commit-graph.enabled", "false" }, .{ "maintenance.loose-objects.enabled", "true" } } },
     });
 }
 
@@ -202,10 +202,10 @@ test "maintenance run runs the tasks git's does and leaves what git's leaves, in
 fn tasksInFormat(format: testgit.RefFormat) !void {
     const c: @import("../text.zig").date.Context = .{ .now = Io.Clock.real.now(io) };
     try compare(format, &.{
-        .{ .args = &.{"--task=loose-objects"}, .options = .{ .clock = c, .tasks = &.{.loose_objects}, .programs = null } },
-        .{ .args = &.{"--task=incremental-repack"}, .options = .{ .clock = c, .tasks = &.{.incremental_repack}, .programs = null } },
-        .{ .args = &.{ "--task=pack-refs", "--task=gc" }, .options = .{ .clock = c, .tasks = &.{ .pack_refs, .gc }, .programs = null } },
-        .{ .args = &.{"--task=geometric-repack"}, .options = .{ .clock = c, .tasks = &.{.geometric_repack}, .programs = null }, .config = &.{.{ "maintenance.geometric-repack.splitFactor", "3" }} },
+        .{ .args = &.{"--task=loose-objects"}, .options = .{ .clock = c, .tasks = &.{.loose_objects}, .programs = null, .hooks = null } },
+        .{ .args = &.{"--task=incremental-repack"}, .options = .{ .clock = c, .tasks = &.{.incremental_repack}, .programs = null, .hooks = null } },
+        .{ .args = &.{ "--task=pack-refs", "--task=gc" }, .options = .{ .clock = c, .tasks = &.{ .pack_refs, .gc }, .programs = null, .hooks = null } },
+        .{ .args = &.{"--task=geometric-repack"}, .options = .{ .clock = c, .tasks = &.{.geometric_repack}, .programs = null, .hooks = null }, .config = &.{.{ "maintenance.geometric-repack.splitFactor", "3" }} },
     });
 }
 
@@ -216,9 +216,9 @@ test "maintenance run runs the tasks git's does and leaves what git's leaves, in
 fn schedulesInFormat(format: testgit.RefFormat) !void {
     const c: @import("../text.zig").date.Context = .{ .now = Io.Clock.real.now(io) };
     try compare(format, &.{
-        .{ .args = &.{"--schedule=daily"}, .options = .{ .clock = c, .schedule = .daily, .programs = null }, .config = &.{ .{ "maintenance.strategy", "incremental" }, .{ "maintenance.prefetch.enabled", "false" } } },
-        .{ .args = &.{"--schedule=weekly"}, .options = .{ .clock = c, .schedule = .weekly, .programs = null }, .config = &.{ .{ "maintenance.strategy", "incremental" }, .{ "maintenance.prefetch.enabled", "false" } } },
-        .{ .args = &.{"--schedule=hourly"}, .options = .{ .clock = c, .schedule = .hourly, .programs = null } },
+        .{ .args = &.{"--schedule=daily"}, .options = .{ .clock = c, .schedule = .daily, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.strategy", "incremental" }, .{ "maintenance.prefetch.enabled", "false" } } },
+        .{ .args = &.{"--schedule=weekly"}, .options = .{ .clock = c, .schedule = .weekly, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.strategy", "incremental" }, .{ "maintenance.prefetch.enabled", "false" } } },
+        .{ .args = &.{"--schedule=hourly"}, .options = .{ .clock = c, .schedule = .hourly, .programs = null, .hooks = null } },
     });
 }
 
@@ -229,11 +229,11 @@ test "maintenance run runs the tasks git's does and leaves what git's leaves, in
 fn autoInFormat(format: testgit.RefFormat) !void {
     const c: @import("../text.zig").date.Context = .{ .now = Io.Clock.real.now(io) };
     try compare(format, &.{
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ .{ "maintenance.geometric-repack.auto", "-1" }, .{ "maintenance.commit-graph.auto", "1" }, .{ "maintenance.reflog-expire.auto", "1" } } },
-        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null }, .config = &.{ .{ "maintenance.strategy", "gc" }, .{ "gc.autoPackLimit", "1" } } },
-        .{ .args = &.{ "--auto", "--task=loose-objects", "--task=incremental-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{ .loose_objects, .incremental_repack }, .programs = null }, .config = &.{ .{ "maintenance.loose-objects.auto", "5" }, .{ "maintenance.incremental-repack.auto", "2" } } },
-        .{ .args = &.{ "--auto", "--task=worktree-prune", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{ .worktree_prune, .rerere_gc }, .programs = null } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null, .hooks = null } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.geometric-repack.auto", "-1" }, .{ "maintenance.commit-graph.auto", "1" }, .{ "maintenance.reflog-expire.auto", "1" } } },
+        .{ .args = &.{"--auto"}, .options = .{ .clock = c, .auto = true, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.strategy", "gc" }, .{ "gc.autoPackLimit", "1" } } },
+        .{ .args = &.{ "--auto", "--task=loose-objects", "--task=incremental-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{ .loose_objects, .incremental_repack }, .programs = null, .hooks = null }, .config = &.{ .{ "maintenance.loose-objects.auto", "5" }, .{ "maintenance.incremental-repack.auto", "2" } } },
+        .{ .args = &.{ "--auto", "--task=worktree-prune", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{ .worktree_prune, .rerere_gc }, .programs = null, .hooks = null } },
     });
 }
 
@@ -246,14 +246,14 @@ fn thresholdsInFormat(format: testgit.RefFormat) !void {
     // Loose objects past git 2.55's threshold for the geometric task and
     // short of git 2.56's, `gc --auto`'s; then past the one set.
     try compare(format, &.{
-        .{ .args = &.{ "--auto", "--task=geometric-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.geometric_repack}, .programs = null }, .loose_in_17 = 3 },
-        .{ .args = &.{ "--auto", "--task=geometric-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.geometric_repack}, .programs = null }, .loose_in_17 = 3, .config = &.{.{ "maintenance.geometric-repack.auto", "300" }} },
+        .{ .args = &.{ "--auto", "--task=geometric-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.geometric_repack}, .programs = null, .hooks = null }, .loose_in_17 = 3 },
+        .{ .args = &.{ "--auto", "--task=geometric-repack" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.geometric_repack}, .programs = null, .hooks = null }, .loose_in_17 = 3, .config = &.{.{ "maintenance.geometric-repack.auto", "300" }} },
         // rerere-gc: fresh records only, too few stale ones for the 512
         // git 2.56 asks (each counting 256), enough, and past a limit set
-        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null }, .rerere_ages = &.{ 1, 2, 3 } },
-        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null }, .rerere_ages = &.{ 1, 30 } },
-        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null }, .rerere_ages = &.{ 30, 40 } },
-        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null }, .rerere_ages = &.{30}, .config = &.{.{ "maintenance.rerere-gc.auto", "256" }} },
+        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null, .hooks = null }, .rerere_ages = &.{ 1, 2, 3 } },
+        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null, .hooks = null }, .rerere_ages = &.{ 1, 30 } },
+        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null, .hooks = null }, .rerere_ages = &.{ 30, 40 } },
+        .{ .args = &.{ "--auto", "--task=rerere-gc" }, .options = .{ .clock = c, .auto = true, .tasks = &.{.rerere_gc}, .programs = null, .hooks = null }, .rerere_ages = &.{30}, .config = &.{.{ "maintenance.rerere-gc.auto", "256" }} },
     });
 }
 
@@ -446,7 +446,7 @@ test "the prefetch task fetches each remote into refs/prefetch/ as git's" {
     var native = try repo_mod.Repository.open(gpa, io, repos[1].dir, .{});
     defer native.deinit(io);
     var prefetcher: fetch.Prefetcher = .{ .gpa = gpa, .options = .{ .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 }, .means = .{ .programs = .{ .environ = &repos[1].isolated.? }, .network = &testnet.network } } };
-    const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.prefetch}, .prefetch = prefetcher.maintenance(), .programs = null });
+    const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.prefetch}, .prefetch = prefetcher.maintenance(), .programs = null, .hooks = null });
     try std.testing.expect(report.succeeded());
     const expected = try repos[0].run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
     defer gpa.free(expected);
@@ -517,7 +517,7 @@ test "the commit-graph task writes the changed-path filters git's does: changedP
         try repos[0].exec(io, &.{ "maintenance", "run", "--quiet", "--task=commit-graph" });
         var native = try repo_mod.Repository.open(gpa, io, repos[1].dir, .{});
         defer native.deinit(io);
-        const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.commit_graph}, .programs = null });
+        const report = try run_mod.run(gpa, io, &native, .{ .clock = .{ .now = Io.Clock.real.now(io) }, .tasks = &.{.commit_graph}, .programs = null, .hooks = null });
         try std.testing.expect(report.succeeded());
         const expected = try graphFilters(&repos[0]);
         defer gpa.free(expected);
@@ -550,7 +550,7 @@ test "the commit-graph task's condition counts down to a shallow repository's bo
         var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
         defer native.deinit(io);
         try std.testing.expect(!try native.objectDatabase().exists(io, try hash.Oid.parse(.sha1, below)));
-        const options: run_mod.RunOptions = .{ .clock = .{ .now = Io.Clock.real.now(io) }, .auto = true, .tasks = &.{.commit_graph}, .programs = null };
+        const options: run_mod.RunOptions = .{ .clock = .{ .now = Io.Clock.real.now(io) }, .auto = true, .tasks = &.{.commit_graph}, .programs = null, .hooks = null };
         try expect.equal(needed, try run_mod.isNeeded(gpa, io, &native, options));
         const report = try run_mod.run(gpa, io, &native, options);
         try std.testing.expect(report.succeeded());
@@ -575,7 +575,7 @@ test "a cancel that lands in a task, or in asking whether it is needed, stops th
         // cancel in either is the run's, and the next task does not run.
         pub fn run(m: *@This(), fio: Io) !void {
             for ([_]bool{ true, false }) |auto| {
-                _ = try run_mod.run(gpa, fio, &m.repo, .{ .clock = .{ .now = m.now }, .auto = auto, .tasks = &.{ .worktree_prune, .rerere_gc }, .programs = null });
+                _ = try run_mod.run(gpa, fio, &m.repo, .{ .clock = .{ .now = m.now }, .auto = auto, .tasks = &.{ .worktree_prune, .rerere_gc }, .programs = null, .hooks = null });
             }
         }
         pub fn check(_: *@This(), fio: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
@@ -607,7 +607,7 @@ test "a cancel that lands in the prefetch comes back through maintenance.Prefetc
         prefetcher: fetch.Prefetcher,
         now: Io.Timestamp,
         pub fn run(p: *@This(), fio: Io) !void {
-            _ = try run_mod.run(gpa, fio, p.repo, .{ .clock = .{ .now = p.now }, .tasks = &.{.prefetch}, .prefetch = p.prefetcher.maintenance(), .programs = null });
+            _ = try run_mod.run(gpa, fio, p.repo, .{ .clock = .{ .now = p.now }, .tasks = &.{.prefetch}, .prefetch = p.prefetcher.maintenance(), .programs = null, .hooks = null });
         }
     };
     var prefetch: Prefetch = .{

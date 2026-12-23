@@ -133,7 +133,7 @@ const Sweep = struct {
                 });
                 status.deinit();
             },
-            .describe => gpa.free(try describe.describe(gpa, io, &repo, "HEAD", .{ .filters = null, .programs = null })),
+            .describe => gpa.free(try describe.describe(gpa, io, &repo, "HEAD", .{ .grants = .none })),
             .log => {
                 var walk: Walk = .init(gpa, repo.objectDatabase());
                 defer walk.deinit();
@@ -160,7 +160,7 @@ const Sweep = struct {
                 defer state.deinit(io);
                 _ = try worktree.addAll(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
                 try locked.commit(io);
-                if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false, .filters = null, .programs = null });
+                if (s.op == .commit) _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "swept\n" }, .{ .verify = false, .grants = .none });
             },
             .checkout => {
                 var locked = try repo.lockIndex(io);

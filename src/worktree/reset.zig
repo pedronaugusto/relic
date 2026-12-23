@@ -26,7 +26,7 @@ const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
 const odb_mod = @import("../odb/odb.zig");
@@ -60,13 +60,10 @@ pub const Options = struct {
     tree: Oid,
     mode: Mode = .merge,
     blocked: ?*three_way.Blocked = null,
-    /// The filter drivers and relic's own LFS the files are compared and
-    /// written through, as `Repository.loadFilters` gives them. `null`
-    /// passes every driver over and refuses a required one, so it is said
-    /// and never left out.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters the files are compared and written through. With none a
+    /// required one is refused and any other passed over. No hook runs
+    /// here.
+    grants: Grants,
     /// `--recurse-submodules`: what moves the submodules, as
     /// `worktree.engine.Rules.submodules`. `hard` moves every one to the commit
     /// the tree records, forced, as git's `read-tree --reset`; `merge`
@@ -96,7 +93,7 @@ pub fn toTree(
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
 
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var rules = state.rules();
     rules.submodules = options.submodules;
@@ -112,13 +109,13 @@ pub fn toTree(
     if (left_out.enabled) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
     try sparse_index.expand(gpa, io, index, db, null);
     try readCurrent(arena, index, &plan.current);
-    try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.programs, .rules = rules, .left_out = &left_out });
+    try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
     const updates = try plan.updates(arena);
     var replaced: worktree.Replaced = .init(gpa);
     defer replaced.deinit();
     if (options.mode == .merge) try losses.refuse(gpa, io, repo, .{ .index = index, .updates = &updates, .db = db }, .{
         .rules = rules,
-        .programs = options.programs,
+        .programs = options.grants.programs,
         .replaced = &replaced,
         .blocked = options.blocked,
     });
@@ -143,7 +140,7 @@ pub fn toTree(
         .kind = db.objectFormat(),
         .core = rules.core,
         .filters = rules.filters,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     });
     defer conv.deinit(io);
     // A required filter that cannot run is found before anything goes.
@@ -373,7 +370,7 @@ test "reset writes through the target tree's attributes as git reset hard does" 
     defer repo.deinit(io);
     var idx = try repo.openIndex(io);
     defer idx.deinit();
-    try toTree(gpa, io, &repo, .{ .index = &idx, .tree = tree, .mode = .hard, .filters = null, .programs = null });
+    try toTree(gpa, io, &repo, .{ .index = &idx, .tree = tree, .mode = .hard, .grants = .none });
     const actual = try fixture.dir.readFileAlloc(io, "file", gpa, .limited(100));
     defer gpa.free(actual);
     try expect.equalSlices(u8, expected, actual);

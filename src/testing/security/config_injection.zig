@@ -39,7 +39,7 @@ test "CVE-2019-19604, t7406-submodule-update 'submodule update - command in .git
     var env = try testgit.programEnviron(gpa);
     defer env.deinit();
     try expect.failure(error.InvalidUpdate, submodule.init(gpa, io, &repo, .{}));
-    try expect.failure(error.InvalidUpdate, submodule.update(gpa, io, &repo, .{ .init = true, .programs = .{ .environ = &env } }));
+    try expect.failure(error.InvalidUpdate, submodule.update(gpa, io, &repo, .{ .init = true, .programs = .{ .environ = &env }, .hooks = null }));
     const config = try git.readFile(io, ".git/config");
     defer gpa.free(config);
     try std.testing.expect(std.mem.find(u8, config, "[submodule") == null);

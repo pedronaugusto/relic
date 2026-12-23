@@ -59,8 +59,8 @@ const odb_mod = @import("../odb/odb.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
 const parallax = @import("parallax");
 const convert = @import("../checkout/convert.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const granted = @import("../repo/granted.zig");
 const state_file = @import("../repo/state.zig");
 const reset = @import("../worktree/reset.zig");
 const losses = @import("../worktree/losses.zig");
@@ -151,14 +151,12 @@ pub const PushOptions = struct {
     /// Only these paths: each names a file, a directory, or a glob in which
     /// `*` crosses `/`, as a pathspec does. Empty is everything.
     paths: []const []const u8 = &.{},
-    /// Told about the update to `refs/stash`, or `null`.
-    hooks: ?*hooks.Runner = null,
     refusal: ?*Refusal = null,
-    /// The clean and smudge filters to run, as `Repository.loadFilters`
-    /// gives them, and the permission to run them. `null` refuses a path a
-    /// required filter names and passes every other filter over.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The clean and smudge filters the files go through: with none, a path
+    /// a required filter names is refused and every other filter passed
+    /// over. Its `reference-transaction` hook is told about the update to
+    /// `refs/stash`.
+    grants: Grants,
 };
 
 /// How `apply` and `pop` restore.
@@ -166,12 +164,9 @@ pub const ApplyOptions = struct {
     /// `--index`: restore the index as it was stashed, not only the working
     /// tree. `null` asks `stash.index`, which is off unless set.
     index: ?bool = null,
-    /// Told about any update to `refs/stash`, or `null`.
-    hooks: ?*hooks.Runner = null,
     refusal: ?*Refusal = null,
-    /// As for `push`.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// As for `push`, its hook told about any update to `refs/stash`.
+    grants: Grants,
 };
 
 /// One stash, with the commits and trees that make it.
@@ -311,8 +306,9 @@ const Ctx = struct {
     /// `state`'s.
     rules: worktree.Rules,
     locked: Repository.LockedIndex,
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// What the operation was granted, its filters `state`'s: those of a
+    /// merge made while this lasts.
+    grants: Grants,
     /// What a file in the working tree is stored as: line endings, clean
     /// filters and LFS, as `addAll` stores it.
     conv: convert.Session,
@@ -328,8 +324,7 @@ const Ctx = struct {
         arena: Allocator,
         io: Io,
         repo: *Repository,
-        filters: ?*const filter.Drivers,
-        programs: ?program.Programs,
+        grants: Grants,
     ) Error!void {
         const wt = repo.workDirectory() orelse return error.BareRepository;
         ctx.* = .{
@@ -338,15 +333,15 @@ const Ctx = struct {
             .gpa = repo.allocator(),
             .arena = arena,
             .wt = .of(wt),
-            .state = try repo.loadWorktree(io, .{ .filters = if (filters) |drivers| .{ .drivers = drivers } else .none }),
+            .state = try repo.loadWorktree(io, .{ .filters = grants.filters }),
             .rules = undefined,
             .locked = undefined,
-            .filters = filters,
-            .programs = programs,
+            .grants = grants,
             .conv = undefined,
         };
         errdefer ctx.state.deinit(io);
         ctx.rules = ctx.state.rules();
+        ctx.grants.filters = granted.lent(ctx.rules.filters);
         ctx.locked = try repo.lockIndex(io);
         errdefer ctx.locked.deinit(io);
         // The index as git reads one: full, with no path marked
@@ -359,7 +354,7 @@ const Ctx = struct {
             .kind = repo.objectFormat(),
             .core = ctx.rules.core,
             .filters = ctx.rules.filters,
-            .programs = programs,
+            .programs = grants.programs,
             .index = &ctx.locked.index,
             .db = db,
         });
@@ -370,7 +365,7 @@ const Ctx = struct {
         var rules = ctx.rules;
         // No file of the working tree gives way for being ignored.
         rules.ignore = null;
-        return .{ .rules = rules, .programs = ctx.programs };
+        return .{ .rules = rules, .programs = ctx.grants.programs };
     }
 
     /// How a stash's files go back: as `reset --hard` writes them, since
@@ -516,8 +511,8 @@ pub const CreateOptions = struct {
     /// `null`.
     message: ?[]const u8 = null,
     refusal: ?*Refusal = null,
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The filters, as for `push`. No hook runs here.
+    grants: Grants,
 };
 
 /// `git stash create`: the stash `push` would make of the index and the
@@ -528,8 +523,7 @@ pub fn create(io: Io, repo: *Repository, options: CreateOptions) Self.Error!?Oid
         .who = options.who,
         .message = options.message,
         .refusal = options.refusal,
-        .filters = options.filters,
-        .programs = options.programs,
+        .grants = .{ .programs = options.grants.programs, .hooks = null, .filters = options.grants.filters },
     }, .create);
 }
 
@@ -541,7 +535,7 @@ pub const StoreOptions = struct {
     /// when `null`.
     message: ?[]const u8 = null,
     /// Told about the update to `refs/stash`, or `null`.
-    hooks: ?*hooks.Runner = null,
+    hooks: ?*hooks.Runner,
 };
 
 /// `git stash store`: put a stash commit on the list, as `stash@{0}`. A
@@ -589,7 +583,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     var ctx: Ctx = undefined;
-    try ctx.init(arena, io, repo, options.filters, options.programs);
+    try ctx.init(arena, io, repo, options.grants);
     defer ctx.deinit();
     var parsed_paths = try pathspec_mod.parse(arena, options.paths);
     defer parsed_paths.deinit();
@@ -616,7 +610,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // A log that is gone with its ref still there is cleared first, as git
     // does, so the new stash starts a list rather than joining a broken one.
     if (saving == .push and !try repo.refStore().logExists(gpa, io, ref_name)) {
-        if (try repo.refStore().read(arena, io, ref_name)) |_| try clear(io, repo, .{ .hooks = options.hooks });
+        if (try repo.refStore().read(arena, io, ref_name)) |_| try clear(io, repo, .{ .hooks = options.grants.hooks });
     }
 
     // `<branch>: <abbrev> <subject>`, which every message builds on.
@@ -653,7 +647,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     const stash_commit = try writeCommit(io, repo, work_tree, parents.items, options.who, stash_message);
     if (saving != .push) return stash_commit;
 
-    try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.hooks });
+    try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
     return stash_commit;
@@ -807,7 +801,7 @@ fn collectUntracked(ctx: *Ctx, options: PushOptions, out: *std.ArrayList([]const
         .rules = ctx.rules,
         // Only the untracked files are looked at.
         .head_tree = null,
-        .programs = ctx.programs,
+        .programs = ctx.grants.programs,
         .untracked = .all,
         .include_ignored = options.untracked == .all,
     });
@@ -873,8 +867,7 @@ fn resetAfterPush(
             .index = &ctx.locked.index,
             .tree = head_tree,
             .mode = .hard,
-            .filters = ctx.filters,
-            .programs = ctx.programs,
+            .grants = ctx.grants,
         });
     } else {
         try resetPaths(ctx, head_map, untracked);
@@ -988,7 +981,7 @@ pub fn pop(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Erro
     var applied = try applyEntry(io, repo, stash, options);
     errdefer applied.deinit();
     if (applied.isClean()) {
-        applied.dropped = try dropCommit(io, repo, .{ .commit = stash.commit, .n = n }, .{ .hooks = options.hooks });
+        applied.dropped = try dropCommit(io, repo, .{ .commit = stash.commit, .n = n }, .{ .hooks = options.grants.hooks });
     }
     return applied;
 }
@@ -1002,7 +995,7 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     var ctx: Ctx = undefined;
-    try ctx.init(arena, io, repo, options.filters, options.programs);
+    try ctx.init(arena, io, repo, options.grants);
     defer ctx.deinit();
     const db = repo.objectDatabase();
 
@@ -1081,8 +1074,7 @@ fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, refusal: ?*Refusal) Er
                 .theirs = "Stashed changes",
             },
         },
-        .filters = ctx.filters,
-        .programs = ctx.programs,
+        .grants = ctx.grants,
         .blocked = &blocked,
     }) catch |err| {
         if (refusal) |r| if (blocked.len != 0) r.set(blocked.path());
@@ -1200,7 +1192,7 @@ fn refuseLosses(ctx: *Ctx, plan: *Plan, refusal: ?*Refusal) Error!void {
     }
     try losses.refuse(ctx.gpa, ctx.io, ctx.repo, .{ .index = index, .updates = &plan.updates, .db = ctx.repo.objectDatabase() }, .{
         .rules = ctx.rules,
-        .programs = ctx.programs,
+        .programs = ctx.grants.programs,
         .blocked = &blocked,
     });
     // A `.gitattributes` the stash brings is on the disk by the time the
@@ -1328,7 +1320,8 @@ fn unstageUnlessNew(ctx: *Ctx, before: *std.StringHashMapUnmanaged(TreeEntry)) E
 /// What `drop` and `clear` need.
 pub const DropOptions = struct {
     /// Told about the removal of `refs/stash`, when the last stash goes.
-    hooks: ?*hooks.Runner = null,
+    /// `null` runs none.
+    hooks: ?*hooks.Runner,
 };
 
 /// `git stash drop stash@{n}`: take the entry out of the list, and move
@@ -1437,8 +1430,8 @@ pub const Autostash = union(enum) {
 pub const AutostashOptions = struct {
     /// As for `push`.
     who: object.Signature,
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The filters, as for `push`. No hook runs here.
+    grants: Grants,
 };
 
 /// Put the index's and the working tree's changes aside before an
@@ -1449,7 +1442,11 @@ pub const AutostashOptions = struct {
 /// differs from `HEAD`. A ref at `place` must not be there already. Where
 /// the reset fails, nothing is left at `place`: the work is still where it
 /// was, or, with some of it reset, on the stash list as `autostash`.
-pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, options: AutostashOptions) Self.Error!?Oid {
+pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: AutostashOptions) Self.Error!?Oid {
+    var held: granted.Granted = try .init(io, repo, given.grants);
+    defer held.deinit(io);
+    var options = given;
+    options.grants = held.grants();
     const made = (try save(io, repo, autostashPush(options), .autostash)) orelse return null;
     // The name is kept before anything is reset, so the work is never only
     // in an object nothing names.
@@ -1481,7 +1478,7 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, options: Aut
 }
 
 fn autostashPush(options: AutostashOptions) PushOptions {
-    return .{ .who = options.who, .message = "autostash", .filters = options.filters, .programs = options.programs };
+    return .{ .who = options.who, .message = "autostash", .grants = .{ .programs = options.grants.programs, .hooks = null, .filters = options.grants.filters } };
 }
 
 /// The index and the working tree back to `HEAD`, once an autostash holds
@@ -1490,7 +1487,7 @@ fn resetToHead(io: Io, repo: *Repository, options: AutostashOptions) Error!void 
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const head_tree = (try repo.headTree(io)) orelse return error.NoInitialCommit;
-    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard, .filters = options.filters, .programs = options.programs });
+    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard, .grants = options.grants });
     try locked.commit(io);
 }
 
@@ -1506,7 +1503,7 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
     const now: ?Oid = save(io, repo, autostashPush(options), .create) catch null;
     if (now == null or !now.?.eql(made)) {
         // glint-ignore: Z026 -- the reset's error is the one reported; the name stays, and the work with it
-        store(io, repo, made, .{ .who = options.who, .message = "autostash" }) catch return;
+        store(io, repo, made, .{ .who = options.who, .message = "autostash", .hooks = null }) catch return;
     }
     // glint-ignore: Z026 -- the reset's error is the one reported; a name left behind holds the same work
     forgetAutostash(io, repo, place) catch return;
@@ -1551,10 +1548,9 @@ pub const RestoreOptions = struct {
     /// `save_autostash` does when an operation is given up and its work
     /// left as it stands.
     apply: bool = true,
-    /// Told about the update to `refs/stash`, or `null`.
-    hooks: ?*hooks.Runner = null,
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The filters it is applied through, as for `push`, and the
+    /// `reference-transaction` hook, told about the update to `refs/stash`.
+    grants: Grants,
 };
 
 /// Bring back the autostash kept at `place`, and forget the place: git's
@@ -1585,7 +1581,7 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
 /// name, as `restoreAutostash` does: git's `apply_autostash_oid`.
 pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
     const restored: Restored = if (!options.apply) .stored else if (try applyAutostash(io, repo, commit, options)) .applied else .conflicted;
-    if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.hooks });
+    if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.grants.hooks });
     return restored;
 }
 
@@ -1594,7 +1590,7 @@ pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOpti
 /// the stash is kept.
 fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!bool {
     const stash = try inspect(io, repo, commit);
-    var applied = applyEntry(io, repo, stash, .{ .hooks = options.hooks, .filters = options.filters, .programs = options.programs }) catch |err| switch (err) {
+    var applied = applyEntry(io, repo, stash, .{ .grants = options.grants }) catch |err| switch (err) {
         error.UnmergedIndex,
         error.IndexConflict,
         error.LocalChangesWouldBeOverwritten,

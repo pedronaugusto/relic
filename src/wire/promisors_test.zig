@@ -189,7 +189,7 @@ test "a clone with the filter auto takes it from the promisor remotes taken, as 
     defer b.close(io);
     var env = try testremote.environ(gpa);
     defer env.deinit();
-    var repo = try clone_mod.clone(gpa, io, url, b, .{ .who = test_who, .filter = "auto", .user_config = .{ .command = &.{ "protocol.version=2", "promisor.acceptFromServer=All", lop_url, "remote.lop.promisor=true" } }, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    var repo = try clone_mod.clone(gpa, io, url, b, .{ .who = test_who, .filter = "auto", .user_config = .{ .command = &.{ "protocol.version=2", "promisor.acceptFromServer=All", lop_url, "remote.lop.promisor=true" } }, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .hooks = null });
     repo.deinit(io);
 
     for ([_][]const []const u8{

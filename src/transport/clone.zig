@@ -126,6 +126,17 @@ pub const FilterLoader = struct {
     }
 };
 
+/// Which filters a clone's files go through, its submodules' among them.
+pub const FilterSource = union(enum) {
+    /// None. A path under a required one is refused; any other filter is
+    /// passed over.
+    none,
+    /// The drivers each new repository's configuration names.
+    configured,
+    /// What this loads for each.
+    loader: *const FilterLoader,
+};
+
 /// A `--reference` or `--reference-if-able`: see `clone/reference.zig`.
 pub const Reference = reference.Reference;
 
@@ -160,11 +171,10 @@ pub const Options = struct {
     /// `--jobs`: how many submodules are cloned at once, as
     /// `submodule.UpdateOptions.jobs`; `null` takes `submodule.fetchJobs`.
     submodule_jobs: ?u32 = null,
-    /// What loads the filters the checkout writes through, native ones among
-    /// them. It has a default because `null` passes nothing over: it takes
-    /// the drivers the configuration names, each a program run with
-    /// `means.programs`.
-    native_filters: ?*const FilterLoader = null,
+    /// The filters the checkout writes through: by default the drivers the
+    /// configuration names, each a program run with `means.programs`. A
+    /// loader's may be native ones.
+    filters: FilterSource = .configured,
     /// The remote's name in the new configuration: git's `--origin`.
     /// `null` takes `clone.defaultRemoteName`, else `origin`.
     origin: ?[]const u8 = null,
@@ -209,7 +219,7 @@ pub const Options = struct {
     /// exist until the clone makes it, so the clone makes the runner, as
     /// `receive_pack.Server` makes its own. Without `programs` it is
     /// `error.ProgramsNotGranted`; `null` runs none.
-    hooks: ?hooks_mod.Options = null,
+    hooks: ?hooks_mod.Options,
     /// Filled in when a hook fails the clone: see `hooks`.
     hook_failure: ?*hooks_mod.Failure = null,
     /// Check the branch out.
@@ -374,7 +384,7 @@ fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const
         .template = options.submodule_template,
     });
     defer t.deinit();
-    const filters: ?SubmoduleFilters = if (options.native_filters) |loader| .{ .loader = loader, .options = .{
+    const filters: ?SubmoduleFilters = if (options.filters == .loader) .{ .loader = options.filters.loader, .options = .{
         .remote = options.origin.?,
         .means = options.means,
         .prompt = options.prompt,
@@ -387,7 +397,11 @@ fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const
         .who = options.who,
         .transport = t.transport(),
         .programs = options.means.programs,
-        .filters = if (filters) |*f| &f.interface else null,
+        .filters = switch (options.filters) {
+            .none => .none,
+            .configured => .configured,
+            .loader => .{ .loader = &filters.?.interface },
+        },
         .remote = options.remote_submodules,
         .fetch = !options.remote_submodules,
         .jobs = options.submodule_jobs,
@@ -1297,22 +1311,24 @@ const SubmoduleFilters = struct {
 };
 
 /// Check out the commit using its attributes and configured filter programs.
-/// The operation owner supplies native formats through `native_filters`.
+/// The operation owner supplies native formats through a loader in
+/// `filters`.
 fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Options) Error!void {
     const programs = options.means.programs;
     const tree = try repo.commitTree(io, try peelOrSelf(io, repo, commit));
-    var filters = if (options.native_filters) |loader|
-        try loader.load(gpa, io, repo, .{
+    var filters: ?Filters = switch (options.filters) {
+        .none => null,
+        .configured => .{ .drivers = try repo.loadFilters(io, .{}) },
+        .loader => |loader| try loader.load(gpa, io, repo, .{
             .remote = options.origin.?,
             .means = options.means,
             .prompt = options.prompt,
             .auth_failure = options.auth_failure,
             .skip_smudge = skipsSmudge(options.means),
-        })
-    else
-        Filters{ .drivers = try repo.loadFilters(io, .{}) };
-    defer filters.deinit(io);
-    var state = try repo.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+        }),
+    };
+    defer if (filters) |*f| f.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none });
     defer state.deinit(io);
     var rules = state.rules();
     // Nothing in the way of a clone gives way for being ignored.
@@ -1485,6 +1501,7 @@ pub const SubmoduleTransport = struct {
             .separate_git_dir = true,
             .who = o.who,
             .means = o.means,
+            .hooks = null,
             .config = o.config,
             .prompt = o.prompt,
             .auth_failure = &apart.auth_failure,
@@ -1670,13 +1687,13 @@ test "a clone from a local repository is the clone git makes, checked out, bare,
 
     const Case = struct { git_args: []const []const u8, options: Options };
     const cases = [_]Case{
-        .{ .git_args = &.{}, .options = .{ .means = .none, .who = test_who } },
-        .{ .git_args = &.{"--bare"}, .options = .{ .means = .none, .who = test_who, .bare = true } },
-        .{ .git_args = &.{ "--branch", "side" }, .options = .{ .means = .none, .who = test_who, .branch = "side" } },
-        .{ .git_args = &.{ "--branch", "old" }, .options = .{ .means = .none, .who = test_who, .branch = "old" } },
-        .{ .git_args = &.{ "--origin", "upstream", "--no-tags" }, .options = .{ .means = .none, .who = test_who, .origin = "upstream", .tags = false } },
-        .{ .git_args = &.{"--ref-format=reftable"}, .options = .{ .means = .none, .who = test_who, .ref_format = .reftable } },
-        .{ .git_args = &.{ "--ref-format=reftable", "--bare" }, .options = .{ .means = .none, .who = test_who, .ref_format = .reftable, .bare = true } },
+        .{ .git_args = &.{}, .options = .{ .means = .none, .hooks = null, .who = test_who } },
+        .{ .git_args = &.{"--bare"}, .options = .{ .means = .none, .hooks = null, .who = test_who, .bare = true } },
+        .{ .git_args = &.{ "--branch", "side" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .branch = "side" } },
+        .{ .git_args = &.{ "--branch", "old" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .branch = "old" } },
+        .{ .git_args = &.{ "--origin", "upstream", "--no-tags" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .origin = "upstream", .tags = false } },
+        .{ .git_args = &.{"--ref-format=reftable"}, .options = .{ .means = .none, .hooks = null, .who = test_who, .ref_format = .reftable } },
+        .{ .git_args = &.{ "--ref-format=reftable", "--bare" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .ref_format = .reftable, .bare = true } },
     };
     for (cases) |case| {
         // A reftable repository is git 2.45's to make.
@@ -1741,7 +1758,7 @@ test "a local clone writes its pack on the tasks pack.threads asks for, as git's
     var serial_target = try Twin.init(gpa, io);
     defer serial_target.deinit(gpa, io);
     var serial_tasks: io_mod.Tasks = .init(io, .{});
-    var serial = try clone(gpa, serial_tasks.io(), source_path, serial_target.dir.borrow().*, .{ .means = .none, .who = test_who, .checkout = false, .user_config = .{ .pairs = &.{.{ .name = "pack.threads", .value = "1" }} } });
+    var serial = try clone(gpa, serial_tasks.io(), source_path, serial_target.dir.borrow().*, .{ .means = .none, .who = test_who, .checkout = false, .user_config = .{ .pairs = &.{.{ .name = "pack.threads", .value = "1" }} }, .hooks = null });
     defer serial.deinit(io);
     try serial_tasks.state.expectSettled(0, 0);
     var serial_packs = try serial.gitDirectory().openDir(io, "objects/pack", .{ .iterate = true });
@@ -1767,7 +1784,7 @@ test "a local clone writes its pack on the tasks pack.threads asks for, as git's
             var target = try Twin.init(gpa, io);
             defer target.deinit(gpa, io);
             var tasks: io_mod.Tasks = .init(each_io, .{});
-            var repo = try clone(gpa, tasks.io(), source_path, target.dir.borrow().*, .{ .means = .none, .who = test_who, .checkout = false, .user_config = .{ .pairs = case.pairs } });
+            var repo = try clone(gpa, tasks.io(), source_path, target.dir.borrow().*, .{ .means = .none, .who = test_who, .checkout = false, .user_config = .{ .pairs = case.pairs }, .hooks = null });
             defer repo.deinit(io);
             // Headers and bodies on at most six tasks, one search group,
             // then deflation on all tasks, each including the caller.
@@ -1837,6 +1854,7 @@ test "a clone over ssh and over HTTP is the clone git makes" {
             .who = test_who,
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .config = &settings,
+            .hooks = null,
         });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
@@ -1858,7 +1876,7 @@ test "an empty remote clones to an unborn branch, as git's does" {
     defer by_relic.deinit(gpa, io);
     const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "clone", "-q", empty_path, by_git.path });
     gpa.free(out);
-    var repo = try clone(gpa, io, empty_path, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who });
+    var repo = try clone(gpa, io, empty_path, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who, .hooks = null });
     repo.deinit(io);
     const theirs = try git(gpa, io, &env, by_git.dir.borrow().*, &.{ "symbolic-ref", "HEAD" });
     defer gpa.free(theirs);
@@ -1933,6 +1951,7 @@ test "a remote HEAD that names no branch it lists clones as git's does: detached
                 .depth = case.depth,
                 .single_branch = case.single_branch,
                 .tags = case.tags,
+                .hooks = null,
             });
             repo.deinit(io);
             try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
@@ -2011,6 +2030,7 @@ test "a remote whose HEAD names nothing there clones onto the default branch it 
             .default_branch = "main",
             .bare = case.bare,
             .single_branch = case.single_branch,
+            .hooks = null,
         });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
@@ -2048,6 +2068,7 @@ test "a remote with a branch named HEAD clones as git's does, its remote HEAD at
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .bare = case.bare,
             .single_branch = case.single_branch,
+            .hooks = null,
         });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
@@ -2095,7 +2116,7 @@ test "a clone that fails leaves the directory it was given empty, and the next o
 
     var into = testing.tmpDir(.{ .iterate = true });
     defer into.cleanup();
-    if (clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who })) |opened| {
+    if (clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who, .hooks = null })) |opened| {
         var repo = opened;
         repo.deinit(io);
         return error.TestUnexpectedResult;
@@ -2114,7 +2135,7 @@ test "a clone that fails leaves the directory it was given empty, and the next o
     try testing.expect(try isEmpty(io, module.dir));
 
     try source.writeFile(io, object_path, held);
-    var repo = try clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who });
+    var repo = try clone(gpa, io, source_path, into.dir, .{ .means = .none, .who = test_who, .hooks = null });
     repo.deinit(io);
     try t.transport().clone(gpa, io, .{ .url = source_path, .git_dir = .of(module.dir) });
     var kept = t.take(io);
@@ -2139,7 +2160,7 @@ test "a clone canceled at any file it creates leaves nothing behind" {
         defer faults.deinit();
         var into = testing.tmpDir(.{ .iterate = true });
         defer into.cleanup();
-        if (clone(gpa, faults.io(), source_path, into.dir, .{ .means = .none, .who = test_who, .bare = true })) |opened| {
+        if (clone(gpa, faults.io(), source_path, into.dir, .{ .means = .none, .who = test_who, .bare = true, .hooks = null })) |opened| {
             var repo = opened;
             repo.deinit(io);
             if (faults.fired().len == 0) break;
@@ -2158,10 +2179,10 @@ test "a destination that is not empty and a filter git does not have are refused
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "occupied", .data = "x" });
-    try expect.failure(error.DestinationNotEmpty, clone(gpa, io, "/nowhere", tmp.dir, .{ .means = .none, .who = test_who }));
+    try expect.failure(error.DestinationNotEmpty, clone(gpa, io, "/nowhere", tmp.dir, .{ .means = .none, .who = test_who, .hooks = null }));
     var empty = testing.tmpDir(.{ .iterate = true });
     defer empty.cleanup();
-    try expect.failure(error.InvalidFilter, clone(gpa, io, "/nowhere", empty.dir, .{ .means = .none, .who = test_who, .filter = "blob:some" }));
+    try expect.failure(error.InvalidFilter, clone(gpa, io, "/nowhere", empty.dir, .{ .means = .none, .who = test_who, .filter = "blob:some", .hooks = null }));
 }
 
 test "clone.defaultRemoteName names the remote unless the clone does, and clone.rejectShallow refuses a shallow source, as git's clone reads them" {
@@ -2211,7 +2232,7 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
         gpa.free(out);
         var settings = try config_mod.Config.parseText(gpa, "[clone]\ndefaultRemoteName = upstream\n", .command);
         defer settings.deinit();
-        var repo = try clone(gpa, io, repo_path, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who, .origin = origin, .config = &settings });
+        var repo = try clone(gpa, io, repo_path, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who, .origin = origin, .config = &settings, .hooks = null });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
         const remotes = try git(gpa, io, &env, by_relic.dir.borrow().*, &.{"remote"});
@@ -2266,6 +2287,7 @@ test "clone.defaultRemoteName names the remote unless the clone does, and clone.
             .config = &settings,
             .depth = case.depth,
             .reject_shallow = case.reject,
+            .hooks = null,
         });
         if (case.refused) {
             try expect.failure(error.ShallowSourceRefused, made);
@@ -2333,7 +2355,7 @@ test "a clone copies its template and reads the template's configuration, as git
 
         var template = try root.dir.openDir(io, case.template, .{ .iterate = true });
         defer template.close(io);
-        var repo = try clone(gpa, io, case.url, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who, .bare = case.bare, .template = .of(template) });
+        var repo = try clone(gpa, io, case.url, by_relic.dir.borrow().*, .{ .means = .none, .who = test_who, .bare = case.bare, .template = .of(template), .hooks = null });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, case.bare);
         const remotes = try git(gpa, io, &env, by_relic.dir.borrow().*, &.{"remote"});
@@ -2499,7 +2521,7 @@ test "a clone takes init.defaultBranch for an empty remote that names no branch,
             .{ .name = "init.defaultBranch", .value = "stem" },
             .{ .name = "init.defaultRefFormat", .value = @tagName(refs_mod.Format.reftable) },
         };
-        var repo = try clone(gpa, io, ssh_url, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .user_config = .{ .pairs = &pairs } });
+        var repo = try clone(gpa, io, ssh_url, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .user_config = .{ .pairs = &pairs }, .hooks = null });
         repo.deinit(io);
         for ([_][]const []const u8{ &.{ "symbolic-ref", "HEAD" }, &.{ "rev-parse", "--show-ref-format" }, &.{ "config", "--local", "--get-regexp", "^(remote|branch)\\." } }) |args| {
             const theirs = try git(gpa, io, &env, by_git.dir.borrow().*, args);
@@ -2608,7 +2630,7 @@ test "submodules cloned and fetched from a remote are what git submodule update 
     {
         var repo = try Repository.open(gpa, io, by_relic, .{});
         defer repo.deinit(io);
-        _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .who = test_who, .programs = null });
+        _ = try submodule.update(gpa, io, &repo, .{ .init = true, .recursive = true, .transport = t.transport(), .who = test_who, .programs = null, .hooks = null });
     }
     try expect.equal(@as(u32, 2), t.take(io).clones);
     try expectSameSubmodules(gpa, io, by_git, by_relic);
@@ -2649,7 +2671,7 @@ test "submodules cloned and fetched from a remote are what git submodule update 
     {
         var repo = try Repository.open(gpa, io, by_relic, .{});
         defer repo.deinit(io);
-        _ = try submodule.update(gpa, io, &repo, .{ .recursive = true, .transport = t.transport(), .who = test_who, .programs = null });
+        _ = try submodule.update(gpa, io, &repo, .{ .recursive = true, .transport = t.transport(), .who = test_who, .programs = null, .hooks = null });
     }
     // `lib`'s fetch goes on into `inner` itself, on demand, as git's
     // `fetch` inside a submodule does.
@@ -2771,7 +2793,7 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         try argv.appendSlice(gpa, &.{ served, by_git.path });
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
-        const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .warnings = &warnings });
+        const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .warnings = &warnings, .hooks = null });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false));
             try expect.failure(err, made);
@@ -2826,7 +2848,7 @@ test "what is written through a dissociated clone is its own, a lender's object 
     var made = try Twin.init(gpa, io);
     defer made.deinit(gpa, io);
     {
-        var repo = try clone(gpa, io, source_path, made.dir.borrow().*, .{ .who = test_who, .means = .none, .reference = &.{.{ .path = lender }}, .dissociate = true });
+        var repo = try clone(gpa, io, source_path, made.dir.borrow().*, .{ .who = test_who, .means = .none, .reference = &.{.{ .path = lender }}, .dissociate = true, .hooks = null });
         defer repo.deinit(io);
         try testing.expect(!repo.objectDatabase().hasAlternates());
         try testing.expect(oid.eql(try repo.objectDatabase().write(io, .blob, text)));

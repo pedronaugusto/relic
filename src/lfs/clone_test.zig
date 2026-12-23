@@ -42,6 +42,7 @@ test "native LFS clone fetches content and skip-smudge leaves pointers" {
             .who = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 },
             .means = .{ .programs = .{ .environ = &env }, .network = &testlfs.network },
             .user_config = .{ .command = &.{ "filter.lfs.clean=git-lfs clean -- %f", "filter.lfs.smudge=git-lfs smudge -- %f", "filter.lfs.process=git-lfs filter-process" } },
+            .hooks = null,
         });
         defer repository.deinit(io);
         const bytes = try target.readFileAlloc(io, "one.bin", gpa, .limited(4096));

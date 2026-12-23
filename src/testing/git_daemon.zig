@@ -186,7 +186,7 @@ test "git://: a clone, a fetch and ls-remote under protocol v0 and v2 are what g
         {
             var dir = try s.out.dir.openDir(io, ours_name, .{ .iterate = true });
             defer dir.close(io);
-            var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &config, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+            var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &config, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
             repo.deinit(io);
         }
         try expectSameClone(s, io, theirs, ours);
@@ -223,7 +223,7 @@ test "git://: a push goes where the daemon takes receive-pack, and where it does
         try s.out.dir.createDirPath(io, "ours");
         var dir = try s.out.dir.openDir(io, "ours", .{ .iterate = true });
         defer dir.close(io);
-        var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+        var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
         defer repo.deinit(io);
         const ours = try std.Io.Dir.path.join(s.arena(), &.{ s.out_path, "ours" });
         try dir.writeFile(io, .{ .sub_path = "pushed.txt", .data = "pushed\n" });

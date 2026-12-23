@@ -30,7 +30,7 @@ fn stopMerge(pair: *Pair, io: Io) !void {
     var repo = try pair.open(io);
     defer repo.deinit(io);
     const target = try merging.resolve(pair.gpa, io, &repo, "topic");
-    var outcome = try merging.start(pair.gpa, io, &repo, target, .{ .who = history.who, .filters = null, .programs = null });
+    var outcome = try merging.start(pair.gpa, io, &repo, target, .{ .who = history.who, .grants = .none });
     defer outcome.deinit();
     try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
 }
@@ -41,7 +41,7 @@ fn abortMerge(pair: *Pair, io: Io) !void {
     {
         var repo = try pair.open(io);
         defer repo.deinit(io);
-        _ = try merging.abort(pair.gpa, io, &repo, .{ .who = history.who, .filters = null, .programs = null });
+        _ = try merging.abort(pair.gpa, io, &repo, .{ .who = history.who, .grants = .none });
     }
     try history.expectSameState(pair, io, &merge_state, &main_logs);
 }
@@ -121,7 +121,7 @@ test "an aborted merge refuses to lose what stands where a file goes back, as gi
             var repo = try pair.open(io);
             defer repo.deinit(io);
             var blocked: three_way.Blocked = .{};
-            try expect.failure(case.err, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
+            try expect.failure(case.err, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .grants = .none }));
             try std.testing.expectEqualStrings(case.blocked, blocked.path());
         }
         try expectFile(io, &pair.ours, case.made, "mine\n");
@@ -158,7 +158,7 @@ test "an aborted merge puts back a file marked skip-worktree that the merge chan
             var repo = try pair.open(io);
             defer repo.deinit(io);
             var blocked: three_way.Blocked = .{};
-            try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
+            try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .grants = .none }));
             try std.testing.expectEqualStrings("d/clean", blocked.path());
         } else try abortMerge(&pair, io);
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -260,7 +260,7 @@ test "an aborted merge makes a submodule's directory where the merge left a file
         var repo = try pair.open(io);
         defer repo.deinit(io);
         var blocked: three_way.Blocked = .{};
-        try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
+        try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .grants = .none }));
         try std.testing.expectEqualStrings("lib", blocked.path());
     }
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
@@ -283,7 +283,7 @@ test "an aborted merge refuses to put a file back over a submodule's checkout" {
     var repo = try pair.open(io);
     defer repo.deinit(io);
     var blocked: three_way.Blocked = .{};
-    try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .filters = null, .programs = null }));
+    try expect.failure(error.LocalChangesWouldBeOverwritten, merging.abort(gpa, io, &repo, .{ .who = history.who, .blocked = &blocked, .grants = .none }));
     try std.testing.expectEqualStrings("lib", blocked.path());
     try expectFile(io, &pair.ours, "lib/notes", "mine\n");
 }
@@ -323,7 +323,7 @@ test "an aborted merge or cherry-pick writes files through their required filter
 
         fn abort(operation: @This(), repo: *repo_mod.Repository, options: sequencer.ResetOptions) !void {
             switch (operation) {
-                .merge => _ = try merging.abort(std.testing.allocator, std.testing.io, repo, .{ .who = options.who, .filters = options.filters, .programs = options.programs }),
+                .merge => _ = try merging.abort(std.testing.allocator, std.testing.io, repo, .{ .who = options.who, .grants = options.grants }),
                 .@"cherry-pick" => try sequencer.abort(std.testing.allocator, std.testing.io, repo, options),
             }
         }
@@ -345,13 +345,13 @@ test "an aborted merge or cherry-pick writes files through their required filter
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
         // No drivers, then drivers and no permission to run them.
-        try expect.failure(error.UnsupportedAttribute, operation.abort(&repo, .{ .who = history.who, .filters = null, .programs = null }));
-        try expect.failure(error.UnsupportedAttribute, operation.abort(&repo, .{ .who = history.who, .filters = &drivers, .programs = null }));
+        try expect.failure(error.UnsupportedAttribute, operation.abort(&repo, .{ .who = history.who, .grants = .none }));
+        try expect.failure(error.UnsupportedAttribute, operation.abort(&repo, .{ .who = history.who, .grants = .{ .programs = null, .hooks = null, .filters = .{ .drivers = &drivers } } }));
         try history.expectSameState(&pair, io, &stopped_state, &main_logs);
         try expectFile(io, &pair.ours, "new", "new\n");
         try expectFile(io, &pair.ours, "a.up", "topic\n");
 
-        try operation.abort(&repo, .{ .who = history.who, .filters = &drivers, .programs = .{ .environ = &pair.env } });
+        try operation.abort(&repo, .{ .who = history.who, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .{ .drivers = &drivers } } });
         try pair.git.exec(io, &.{ @tagName(operation), "--abort" });
         try history.expectSameState(&pair, io, &stopped_state, &main_logs);
         try expectFile(io, &pair.ours, "a.up", "hello\n");
@@ -404,7 +404,7 @@ test "a reset in a sparse checkout keeps what is outside the cone off the disk, 
         {
             var repo = try pair.open(io);
             defer repo.deinit(io);
-            try sequencer.resetMerge(gpa, io, &repo, try hash.Oid.parse(.sha1, topic), .{ .who = history.who, .filters = null, .programs = null });
+            try sequencer.resetMerge(gpa, io, &repo, try hash.Oid.parse(.sha1, topic), .{ .who = history.who, .grants = .none });
         }
         try history.expectSameState(&pair, io, &.{"ORIG_HEAD"}, &main_logs);
         try expect.failure(error.FileNotFound, pair.ours.dir.statFile(io, "b", .{}));
@@ -435,7 +435,7 @@ fn statsOfHardReset(gpa: std.mem.Allocator, io: Io, files: usize) !usize {
     var index = try repo.openIndex(io);
     defer index.deinit();
     const tree = (try repo.headTree(io)).?;
-    try reset.toTree(gpa, seam.io(), &repo, .{ .index = &index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
+    try reset.toTree(gpa, seam.io(), &repo, .{ .index = &index, .tree = tree, .mode = .hard, .grants = .none });
     return seam.count(.stat);
 }
 

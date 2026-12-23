@@ -190,7 +190,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
             try sparse_index.expand(gpa, io, &index, db, null);
         },
         .describe_blob => {
-            const name = try describe.describe(gpa, io, repo, "changed:" ++ deep, .{ .tags = true, .filters = null, .programs = null });
+            const name = try describe.describe(gpa, io, repo, "changed:" ++ deep, .{ .tags = true, .grants = .none });
             defer gpa.free(name);
         },
         .snapshot => {
@@ -213,8 +213,8 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
             var attrs = try named.loadAttrs(io);
             defer attrs.deinit();
         },
-        .archive => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .programs = null }),
-        .archive_pathspec => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .pathspecs = &.{deep}, .programs = null }),
+        .archive => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } }),
+        .archive_pathspec => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .pathspecs = &.{deep}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }),
         .grep => _ = try grep.grep(gpa, io, &out.writer, repo, .{ .patterns = &.{"two"}, .source = .{ .tree = .{ .oid = d.main } }, .threads = 1 }),
     }
 }

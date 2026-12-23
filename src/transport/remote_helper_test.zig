@@ -169,7 +169,7 @@ test "clone, fetch and push through a helper's import and export as git does, it
     try scratch.dir.createDirPath(io, "mine");
     const mine_dir = try scratch.dir.openDir(io, "mine", .{ .iterate = true });
     defer mine_dir.close(io);
-    var repo = try clone_mod.clone(gpa, io, mine_url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network } });
+    var repo = try clone_mod.clone(gpa, io, mine_url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .hooks = null });
     defer repo.deinit(io);
     try expectSameRefs(gpa, io, &scratch, "theirs", "mine");
     const marks_a = try scratch.readFile(io, "theirs/.git/testgit/origin/git.marks");
@@ -261,7 +261,7 @@ test "clone and push through a helper's fetch and push, and a connect helper's c
         try scratch.dir.createDirPath(io, mine);
         const mine_dir = try scratch.dir.openDir(io, mine, .{ .iterate = true });
         defer mine_dir.close(io);
-        var repo = try clone_mod.clone(gpa, io, url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .config = &config });
+        var repo = try clone_mod.clone(gpa, io, url, mine_dir, .{ .who = who, .means = .{ .programs = helpers.programs(), .network = &testnet.network }, .config = &config, .hooks = null });
         defer repo.deinit(io);
         try expectSameRefs(gpa, io, &scratch, theirs, mine);
     }

@@ -187,7 +187,7 @@ test "dumb HTTP: a clone of a repository all loose, all packed and mixed is the 
     try source.exec(io, &.{ "push", "-q", mixed, "HEAD:main" });
 
     for ([_][]const u8{ "loose.git", "packed.git", "mixed.git" }) |name| {
-        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .who = who });
+        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .who = who, .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
 
         // The refs, as git's ls-remote lists them.
@@ -240,7 +240,7 @@ test "dumb HTTP: a SHA-256 repository, a detached HEAD and a HEAD naming no list
     _ = try s.git(io, &.{ "-C", nowhere, "symbolic-ref", "HEAD", "refs/heads/gone" });
 
     for ([_][]const u8{ "sha256.git", "detached.git", "nowhere.git" }) |name| {
-        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .who = who });
+        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .who = who, .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
         const remote = try s.url(name);
         try testing.expectEqualStrings(try s.git(io, &.{ "ls-remote", remote }), try lsRemote(s, io, remote));
@@ -279,7 +279,7 @@ test "dumb HTTP: objects borrowed through http-alternates (/, ../ and a URL) and
         try dir.writeFile(io, .{ .sub_path = "alternates", .data = "../../base.git/objects\n" });
         try dir.writeFile(io, .{ .sub_path = case.file, .data = case.text });
 
-        const made = try cloneBoth(s, io, case.name, case.name, &.{ "-c", "http.followRedirects=true" }, .{ .means = testnet.means(null), .who = who, .config = &config });
+        const made = try cloneBoth(s, io, case.name, case.name, &.{ "-c", "http.followRedirects=true" }, .{ .means = testnet.means(null), .who = who, .config = &config, .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
     }
 
@@ -289,7 +289,7 @@ test "dumb HTTP: objects borrowed through http-alternates (/, ../ and a URL) and
     const made = try s.target(io, "relic-refused");
     var dir = made.dir;
     defer dir.close(io);
-    try expect.failure(error.ObjectMissing, clone_mod.clone(gpa, io, try s.url("slash.git"), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+    try expect.failure(error.ObjectMissing, clone_mod.clone(gpa, io, try s.url("slash.git"), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null }));
 }
 
 test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, and its refs are git's" {
@@ -300,7 +300,7 @@ test "dumb HTTP: a fetch takes only what is missing, as the server's log shows, 
     var source = try testremote.historyRepo(gpa, io, 3);
     defer source.deinit();
     const served = try s.publish(io, &source, "repo.git");
-    const made = try cloneBoth(s, io, "repo.git", "repo", &.{}, .{ .means = testnet.means(null), .who = who });
+    const made = try cloneBoth(s, io, "repo.git", "repo", &.{}, .{ .means = testnet.means(null), .who = who, .hooks = null });
     const before = try s.git(io, &.{ "-C", served, "rev-parse", "main" });
 
     try testremote.addCommits(gpa, io, &source, 10, 2);
@@ -379,7 +379,7 @@ test "dumb HTTP: a fetch that ended before an object came asks for that object t
     var source = try testremote.historyRepo(gpa, io, 3);
     defer source.deinit();
     const served = try publishLoose(s, io, &source, "repo.git");
-    const made = try cloneBoth(s, io, "repo.git", "repo", &.{}, .{ .means = testnet.means(null), .who = who });
+    const made = try cloneBoth(s, io, "repo.git", "repo", &.{}, .{ .means = testnet.means(null), .who = who, .hooks = null });
 
     try source.writeFile(io, "fresh.txt", "fresh\n");
     try source.exec(io, &.{ "add", "fresh.txt" });
@@ -464,7 +464,7 @@ test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as 
     const made = try s.target(io, "relic-repo");
     var dir = made.dir;
     defer dir.close(io);
-    var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+    var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
     repo.deinit(io);
     const ours_most = s.server.mostAtOnce();
     try expectSameClone(s, io, theirs, made.path, false);
@@ -533,18 +533,18 @@ test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a re
     _ = whole;
 
     // Followed only where every redirect is.
-    try expectBothRefuse(s, io, try s.url("whole.git"), "initial", &.{}, .{ .means = testnet.means(null), .who = who }, error.HttpStatus);
+    try expectBothRefuse(s, io, try s.url("whole.git"), "initial", &.{}, .{ .means = testnet.means(null), .who = who, .hooks = null }, error.HttpStatus);
     var follow = try config_mod.Config.parseText(gpa, "[http]\n\tfollowRedirects = true\n", .command);
     defer follow.deinit();
     const git_follow = [_][]const u8{ "-c", "http.followRedirects=true" };
     {
-        const made = try cloneBoth(s, io, "whole.git", "followed", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow });
+        const made = try cloneBoth(s, io, "whole.git", "followed", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow, .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
     }
-    try expectBothRefuse(s, io, try s.url("corrupt.git"), "corrupt", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow }, error.CorruptObject);
-    try expectBothRefuse(s, io, try s.url("missing.git"), "missing", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow }, error.ObjectMissing);
-    try expectBothRefuse(s, io, try s.url("whole.git"), "depth", &(git_follow ++ [_][]const u8{ "--depth", "1" }), .{ .means = testnet.means(null), .who = who, .config = &follow, .depth = 1 }, error.DumbHttpShallow);
-    try expectBothRefuse(s, io, try s.url("whole.git"), "since", &(git_follow ++ [_][]const u8{"--shallow-since=2000-01-01"}), .{ .means = testnet.means(null), .who = who, .config = &follow, .shallow_since = .fromNanoseconds(946_684_800 * std.time.ns_per_s) }, error.DumbHttpShallow);
+    try expectBothRefuse(s, io, try s.url("corrupt.git"), "corrupt", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow, .hooks = null }, error.CorruptObject);
+    try expectBothRefuse(s, io, try s.url("missing.git"), "missing", &git_follow, .{ .means = testnet.means(null), .who = who, .config = &follow, .hooks = null }, error.ObjectMissing);
+    try expectBothRefuse(s, io, try s.url("whole.git"), "depth", &(git_follow ++ [_][]const u8{ "--depth", "1" }), .{ .means = testnet.means(null), .who = who, .config = &follow, .depth = 1, .hooks = null }, error.DumbHttpShallow);
+    try expectBothRefuse(s, io, try s.url("whole.git"), "since", &(git_follow ++ [_][]const u8{"--shallow-since=2000-01-01"}), .{ .means = testnet.means(null), .who = who, .config = &follow, .shallow_since = .fromNanoseconds(946_684_800 * std.time.ns_per_s), .hooks = null }, error.DumbHttpShallow);
 
     // An exclusion, which git's `fetch_dumb` drops without a word
     // (remote-curl.c:1175), handing back a whole clone: relic refuses it,
@@ -556,13 +556,13 @@ test "dumb HTTP: a corrupt or missing object, a depth or a date, a push and a re
         const made = try s.target(io, "relic-exclude");
         var dir = made.dir;
         defer dir.close(io);
-        try expect.failure(error.DumbHttpShallow, clone_mod.clone(gpa, io, try s.url("whole.git"), dir, .{ .who = who, .config = &follow, .shallow_exclude = &.{"side"}, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+        try expect.failure(error.DumbHttpShallow, clone_mod.clone(gpa, io, try s.url("whole.git"), dir, .{ .who = who, .config = &follow, .shallow_exclude = &.{"side"}, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null }));
     }
 
     // A filter is never read: everything comes, and what each records of
     // it is git's.
     {
-        const made = try cloneBoth(s, io, "whole.git", "filter", &(git_follow ++ [_][]const u8{"--filter=blob:none"}), .{ .means = testnet.means(null), .who = who, .config = &follow, .filter = "blob:none" });
+        const made = try cloneBoth(s, io, "whole.git", "filter", &(git_follow ++ [_][]const u8{"--filter=blob:none"}), .{ .means = testnet.means(null), .who = who, .config = &follow, .filter = "blob:none", .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
     }
 
@@ -591,7 +591,7 @@ test "dumb HTTP: objects redirected to another host come from there, each asked 
         const s = try Served.init(gpa, io, .{ .redirect_objects = true, .redirect_to = elsewhere });
         defer s.deinit();
         _ = try publishLoose(s, io, &source, "repo.git");
-        const made = try cloneBoth(s, io, "repo.git", "elsewhere", &.{ "-c", "http.followRedirects=true" }, .{ .means = testnet.means(null), .who = who, .config = &follow });
+        const made = try cloneBoth(s, io, "repo.git", "elsewhere", &.{ "-c", "http.followRedirects=true" }, .{ .means = testnet.means(null), .who = who, .config = &follow, .hooks = null });
         try expectSameClone(s, io, made.theirs, made.ours, false);
     }
     const s = try Served.init(gpa, io, .{ .redirect_objects = true, .redirect_to = elsewhere, .basic_auth = .{ .user = "ada", .password = "secret" } });
@@ -602,7 +602,7 @@ test "dumb HTTP: objects redirected to another host come from there, each asked 
     var dir = made.dir;
     defer dir.close(io);
     const remote = try s.arena().print("http://ada:secret@127.0.0.1:{d}/repo.git", .{s.server.port});
-    var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &follow, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } });
+    var repo = try clone_mod.clone(gpa, io, remote, dir, .{ .who = who, .config = &follow, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network }, .hooks = null });
     repo.deinit(io);
     // The repository's host is shown the credential with every object asked
     // for, the other host never.
@@ -652,7 +652,7 @@ test "dumb HTTP: a cancel that stops any read of an answer or of the cookie file
             const made = try c.s.target(io, try c.s.arena().print("{s}-{d}", .{ c.name, c.runs }));
             var dir = made.dir;
             defer dir.close(io);
-            var repo = try clone_mod.clone(gpa, run_io, try c.s.url(c.name), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &c.s.env }, .network = &testnet.network } });
+            var repo = try clone_mod.clone(gpa, run_io, try c.s.url(c.name), dir, .{ .who = who, .means = .{ .programs = .{ .environ = &c.s.env }, .network = &testnet.network }, .hooks = null });
             repo.deinit(run_io);
         }
     };

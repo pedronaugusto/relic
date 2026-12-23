@@ -71,12 +71,12 @@ pub const Fetcher = struct {
     }
 };
 
-/// Clone with native LFS filtering and lazy batched downloads. A caller's
-/// own filter loader takes precedence when supplied.
+/// Clone with native LFS filtering and lazy batched downloads, in place of
+/// `.configured` filters. A caller's own loader, or `.none`, is obeyed.
 pub const Error = clone_mod.Error;
 pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, options: clone_mod.Options) Error!repo_mod.Repository {
     var with = options;
-    if (with.native_filters == null) with.native_filters = &loader;
+    if (with.filters == .configured) with.filters = .{ .loader = &loader };
     return clone_mod.clone(gpa, io, url, dir, with);
 }
 const loader: clone_mod.FilterLoader = .{ .vtable = &.{ .load = loadFilters } };

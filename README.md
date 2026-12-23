@@ -296,7 +296,9 @@ resolving a received pack's deltas — goes to the caller's executor, never to
 threads of the package's own. A
 process starts only through a `repo.program.Programs` the caller hands in; without
 one, a hook is not run and a setting that would run a program is a named
-refusal. Relic prepares git commands, scrubs the supplied environment and
+refusal. An operation that reads or writes a repository's files takes it in
+`grants`, a `repo.Grants`, with the hooks to run and the filters the files go
+through; no field of it has a default, and `.none` runs nothing. Relic prepares git commands, scrubs the supplied environment and
 keeps the caller's launcher and execution policy; conduit spawns, feeds,
 collects, waits and kills. `program.run` applies one deadline to input, output,
 waiting and cleanup, and refuses unavailable concurrency. Clocks are read
@@ -863,7 +865,7 @@ served on uplink's server. Its namespaces:
 
 Native LFS belongs to the operation owner. Use `relic_lfs.filter.load(gpa, io, &repo,
 .{ .fetch = fetcher })` to load native LFS alongside configured program filters,
-then give that collection to `repo.loadWorktree` as `.{ .drivers = &filters }`, or as an operation's `filters`. `repo.loadFilters` loads
+then give that collection to `repo.loadWorktree` as `.{ .drivers = &filters }`, or to an operation as its `grants.filters`. `repo.loadFilters` loads
 ordinary program filters unless its options supply a native provider. Use
 `relic_lfs.clone.clone` for clone with native LFS downloads, and `relic_lfs.push.push` for
 push with LFS locks and uploads. Transport's lower operations accept neutral

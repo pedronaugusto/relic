@@ -202,7 +202,7 @@ test "a mailbox git format-patch wrote becomes the commits git am makes" {
             defer p.deinit();
             try setupPair(&p, io);
             try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
-            try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .filters = null, .programs = null })) == null);
+            try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .grants = .none })) == null);
             try expectSame(gpa, io, &p);
         }
     }.inFormat);
@@ -222,7 +222,7 @@ test "a malformed am.keepcr, am.threeway, am.messageid or mailinfo.scissors is r
             std.debug.print("git am took {s} = maybe\n", .{key});
             return err;
         };
-        expect.failure(error.NotABoolean, oursAm(gpa, io, &p, mbox, .{ .committer = committer, .filters = null, .programs = null })) catch |err| {
+        expect.failure(error.NotABoolean, oursAm(gpa, io, &p, mbox, .{ .committer = committer, .grants = .none })) catch |err| {
             std.debug.print("{s} = maybe\n", .{key});
             return err;
         };
@@ -237,10 +237,10 @@ test "keep, keep-non-patch, sign-off and message ids shape the commits as git's 
             const mbox = try makeMailbox(gpa, io, &.{"--thread"}, threeCommits);
             defer gpa.free(mbox);
             const variants = [_]struct { args: []const []const u8, options: am.Options }{
-                .{ .args = &.{"-k"}, .options = .{ .committer = committer, .keep = .subject, .filters = null, .programs = null } },
-                .{ .args = &.{"--keep-non-patch"}, .options = .{ .committer = committer, .keep = .non_patch, .filters = null, .programs = null } },
-                .{ .args = &.{ "-s", "--message-id" }, .options = .{ .committer = committer, .signoff = true, .message_id = true, .filters = null, .programs = null } },
-                .{ .args = &.{"--committer-date-is-author-date"}, .options = .{ .committer = committer, .committer_date_is_author_date = true, .filters = null, .programs = null } },
+                .{ .args = &.{"-k"}, .options = .{ .committer = committer, .keep = .subject, .grants = .none } },
+                .{ .args = &.{"--keep-non-patch"}, .options = .{ .committer = committer, .keep = .non_patch, .grants = .none } },
+                .{ .args = &.{ "-s", "--message-id" }, .options = .{ .committer = committer, .signoff = true, .message_id = true, .grants = .none } },
+                .{ .args = &.{"--committer-date-is-author-date"}, .options = .{ .committer = committer, .committer_date_is_author_date = true, .grants = .none } },
             };
             for (variants) |v| {
                 // git spells the header it adds `Message-ID` since 2.41
@@ -273,7 +273,7 @@ test "a mail whose author has no address is committed as its author's, as git's 
     defer p.deinit();
     try setupPair(&p, io);
     try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
-    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .filters = null, .programs = null })) == null);
+    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .grants = .none })) == null);
     try expectSame(gpa, io, &p);
     const author = try p.ours.line(io, &.{ "log", "-1", "--format=%an <%ae>" });
     defer gpa.free(author);
@@ -295,7 +295,7 @@ test "a patch that does not apply stops both at the same mail with the same stat
                 try p.write(io, "other.txt", "alpha\nbeta\nGamma-ours\n");
                 try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
                 try std.testing.expect(try gitAm(gpa, io, &p, &.{}, mbox) != 0);
-                const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .filters = null, .programs = null })).?;
+                const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .grants = .none })).?;
                 try expect.equal(@as(usize, 3), stop.number);
                 try expect.equal(am.StopReason.does_not_apply, stop.reason);
                 try expectSame(gpa, io, &p);
@@ -308,7 +308,7 @@ test "a patch that does not apply stops both at the same mail with the same stat
                     // each tool continues the session the other stopped
                     var git_side = try Repository.open(gpa, io, p.git.dir, .{});
                     defer git_side.deinit(io);
-                    var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .filters = null, .programs = null });
+                    var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .grants = .none });
                     defer done.deinit();
                     try std.testing.expect(done.stopped == null);
                     try p.ours.exec(io, &.{ "am", "--continue" });
@@ -316,7 +316,7 @@ test "a patch that does not apply stops both at the same mail with the same stat
                     try p.git.exec(io, &.{ "am", "--continue" });
                     var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                     defer ours.deinit(io);
-                    var done = try am.proceed(gpa, io, &ours, .{ .committer = committer, .filters = null, .programs = null });
+                    var done = try am.proceed(gpa, io, &ours, .{ .committer = committer, .grants = .none });
                     defer done.deinit();
                     try std.testing.expect(done.stopped == null);
                 }
@@ -345,7 +345,7 @@ test "a session git am started with -C in any of git's integer spellings is fini
         var git_side = try Repository.open(gpa, io, p.git.dir, .{});
         defer git_side.deinit(io);
         errdefer std.debug.print("{s}\n", .{context});
-        var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .filters = null, .programs = null });
+        var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .grants = .none });
         defer done.deinit();
         try std.testing.expect(done.stopped == null);
     }
@@ -381,10 +381,10 @@ test "a session git am started with -p in any of git's spellings is finished by 
         var git_side = try Repository.open(gpa, io, p.git.dir, .{});
         defer git_side.deinit(io);
         if (!spelling.ok) {
-            try expect.failure(error.UnsupportedApplyOption, am.proceed(gpa, io, &git_side, .{ .committer = committer, .filters = null, .programs = null }));
+            try expect.failure(error.UnsupportedApplyOption, am.proceed(gpa, io, &git_side, .{ .committer = committer, .grants = .none }));
             continue;
         }
-        var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .filters = null, .programs = null });
+        var done = try am.proceed(gpa, io, &git_side, .{ .committer = committer, .grants = .none });
         defer done.deinit();
         try std.testing.expect(done.stopped == null);
     }
@@ -413,7 +413,7 @@ test "a session whose next or last is no count git wrote is refused, where it ra
         try p.write(io, ".git/rebase-apply/last", state.last);
         var git_side = try Repository.open(gpa, io, p.git.dir, .{});
         defer git_side.deinit(io);
-        try expect.failure(error.MalformedState, am.skip(gpa, io, &git_side, .{ .committer = committer, .filters = null, .programs = null }));
+        try expect.failure(error.MalformedState, am.skip(gpa, io, &git_side, .{ .committer = committer, .grants = .none }));
     }
 }
 
@@ -431,18 +431,18 @@ test "the three-way fallback leaves git's conflict, and skip and abort put thing
                 try p.write(io, "other.txt", "alpha\nbeta\nGamma-ours\n");
                 try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
                 try std.testing.expect(try gitAm(gpa, io, &p, &.{"--3way"}, mbox) != 0);
-                const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .filters = null, .programs = null })).?;
+                const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .grants = .none })).?;
                 try expect.equal(am.StopReason.conflicts, stop.reason);
                 try expectSame(gpa, io, &p);
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
                 if (std.mem.eql(u8, how, "skip")) {
                     try p.git.exec(io, &.{ "am", "--skip" });
-                    var done = try am.skip(gpa, io, &ours, .{ .committer = committer, .filters = null, .programs = null });
+                    var done = try am.skip(gpa, io, &ours, .{ .committer = committer, .grants = .none });
                     done.deinit();
                 } else {
                     try p.git.exec(io, &.{ "am", "--abort" });
-                    try am.abort(gpa, io, &ours, .{ .committer = committer, .filters = null, .programs = null });
+                    try am.abort(gpa, io, &ours, .{ .committer = committer, .grants = .none });
                 }
                 try expectSame(gpa, io, &p);
             }
@@ -480,7 +480,7 @@ test "the three-way fallback finds the blob an index line abbreviates among obje
         try p.write(io, "base.txt", "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\n");
         try p.both(io, &.{ "commit", "-q", "-a", "-m", "five" });
         try expect.equal(other.applies, try gitAm(gpa, io, &p, &.{"-3"}, mbox) == 0);
-        const stop = try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .filters = null, .programs = null });
+        const stop = try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .grants = .none });
         try expect.equal(@as(?am.StopReason, if (other.applies) null else .does_not_apply), if (stop) |at| at.reason else null);
         try expectSame(gpa, io, &p);
     }
@@ -525,7 +525,7 @@ test "the three-way fallback merges a patch that moves a submodule too, as git's
             try r.exec(io, &.{ "commit", "-q", "-m", "five" });
         }
         try expect.equal(applies, try gitAm(gpa, io, &p, &.{"-3"}, mail) == 0);
-        const stop = try oursAm(gpa, io, &p, mail, .{ .committer = committer, .three_way = true, .filters = null, .programs = null });
+        const stop = try oursAm(gpa, io, &p, mail, .{ .committer = committer, .three_way = true, .grants = .none });
         try expect.equal(applies, stop == null);
         try expectSame(gpa, io, &p);
     }
@@ -573,7 +573,7 @@ test "a session in a repository with a sparse index applies inside the cone and 
         }
         const args: []const []const u8 = if (merged) &.{"-3"} else &.{};
         try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, args, mbox));
-        try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = merged, .filters = null, .programs = null })) == null);
+        try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = merged, .grants = .none })) == null);
         try expectSame(gpa, io, &p);
     }
 }
@@ -594,14 +594,14 @@ test "the three-way fallback reads the patch under --directory as the apply did,
             try p.write(io, "sub/other.txt", "alpha\nbeta\nGamma-ours\n");
             try p.both(io, &.{ "commit", "-q", "-a", "-m", "ours" });
             try std.testing.expect(try gitAm(gpa, io, &p, &.{ "--3way", "--directory=sub" }, mbox) != 0);
-            const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .apply = .{ .directory = "sub" }, .filters = null, .programs = null })).?;
+            const stop = (try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .three_way = true, .apply = .{ .directory = "sub" }, .grants = .none })).?;
             try expect.equal(am.StopReason.conflicts, stop.reason);
             try expectSame(gpa, io, &p);
             try p.git.exec(io, &.{ "am", "--abort" });
             {
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
-                try am.abort(gpa, io, &ours, .{ .committer = committer, .filters = null, .programs = null });
+                try am.abort(gpa, io, &ours, .{ .committer = committer, .grants = .none });
             }
             try expectSame(gpa, io, &p);
 
@@ -610,7 +610,7 @@ test "the three-way fallback reads the patch under --directory as the apply did,
                 try p.git.exec(io, &.{ "am", how });
                 var ours = try Repository.open(gpa, io, p.ours.dir, .{});
                 defer ours.deinit(io);
-                if (std.mem.eql(u8, how, "--abort")) try am.abort(gpa, io, &ours, .{ .committer = committer, .filters = null, .programs = null }) else try am.quit(io, &ours);
+                if (std.mem.eql(u8, how, "--abort")) try am.abort(gpa, io, &ours, .{ .committer = committer, .grants = .none }) else try am.quit(io, &ours);
                 try expect.failure(error.FileNotFound, p.ours.dir.statFile(io, ".git/rebase-apply", .{}));
                 try expect.failure(error.NoAmInProgress, am.quit(io, &ours));
             }
@@ -644,17 +644,17 @@ test "mails in quoted-printable, base64, Latin-1, flowed and multipart text, wit
             const gpa = std.testing.allocator;
             const io = std.testing.io;
             const mails = [_]struct { mbox: []const u8, args: []const []const u8, options: am.Options }{
-                .{ .mbox = mailWith("From: =?ISO-8859-1?Q?Ren=E9_Lat?= <rene@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0100\nSubject: [PATCH] Quoted =?UTF-8?B?w6l0w6k=?=\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable\n", "Caf=C3=A9 is =\nfolded.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: A Latin <latin@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 -0500\nSubject: Latin body\nContent-Type: text/plain; charset=ISO-8859-1\nContent-Transfer-Encoding: 8bit\n", "Caf\xe9 in Latin-1.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: B64 <b64@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Base64\nContent-Transfer-Encoding: base64\n", "QSBiYXNlNjQgYm9keS4KLS0tCiBiYXNlLnR4dCB8IDIgKy0KCmRpZmYgLS1naXQgYS9iYXNl\nLnR4dCBiL2Jhc2UudHh0Ci0tLSBhL2Jhc2UudHh0CisrKyBiL2Jhc2UudHh0CkBAIC0xLDMgKzEs\nMyBAQAogb25lCi10d28KK1RXTwogdGhyZWUK\n"), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Sender <sender@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: [PATCH] Sent for someone\n", "From: Real Author <real@example.com>\nSubject: The real subject\n\nThe body.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Cut <cut@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Discussion\n", "Chatter to drop.\n\n-- >8 --\nSubject: After the scissors\n\nKept.\n" ++ plain_patch), .args = &.{"--scissors"}, .options = .{ .committer = committer, .scissors = true, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Flow <flow@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Flowed\nContent-Type: text/plain; charset=UTF-8; format=flowed\n", "A line that is \nflowed together.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Multi <multi@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Multipart\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"XYZ\"\n", "This is a multi-part message in MIME format.\n--XYZ\nContent-Type: text/plain; charset=UTF-8\n\nThe text part.\n\n--XYZ\nContent-Type: text/x-patch; name=\"p.patch\"\nContent-Transfer-Encoding: 8bit\n\n" ++ plain_patch ++ "\n--XYZ--\n"), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{"--empty=keep"}, .options = .{ .committer = committer, .empty = .keep, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{"--empty=drop"}, .options = .{ .committer = committer, .empty = .drop, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{}, .options = .{ .committer = committer, .filters = null, .programs = null } },
-                .{ .mbox = mailWith("From: Spaces <spaces@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Fix whitespace\n", "Body.\n---\ndiff --git a/base.txt b/base.txt\n--- a/base.txt\n+++ b/base.txt\n@@ -1,3 +1,4 @@\n one\n+trailing  \n two\n three\n"), .args = &.{"--whitespace=fix"}, .options = .{ .committer = committer, .apply = .{ .whitespace = .fix }, .filters = null, .programs = null } },
+                .{ .mbox = mailWith("From: =?ISO-8859-1?Q?Ren=E9_Lat?= <rene@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0100\nSubject: [PATCH] Quoted =?UTF-8?B?w6l0w6k=?=\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable\n", "Caf=C3=A9 is =\nfolded.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: A Latin <latin@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 -0500\nSubject: Latin body\nContent-Type: text/plain; charset=ISO-8859-1\nContent-Transfer-Encoding: 8bit\n", "Caf\xe9 in Latin-1.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: B64 <b64@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Base64\nContent-Transfer-Encoding: base64\n", "QSBiYXNlNjQgYm9keS4KLS0tCiBiYXNlLnR4dCB8IDIgKy0KCmRpZmYgLS1naXQgYS9iYXNl\nLnR4dCBiL2Jhc2UudHh0Ci0tLSBhL2Jhc2UudHh0CisrKyBiL2Jhc2UudHh0CkBAIC0xLDMgKzEs\nMyBAQAogb25lCi10d28KK1RXTwogdGhyZWUK\n"), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: Sender <sender@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: [PATCH] Sent for someone\n", "From: Real Author <real@example.com>\nSubject: The real subject\n\nThe body.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: Cut <cut@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Discussion\n", "Chatter to drop.\n\n-- >8 --\nSubject: After the scissors\n\nKept.\n" ++ plain_patch), .args = &.{"--scissors"}, .options = .{ .committer = committer, .scissors = true, .grants = .none } },
+                .{ .mbox = mailWith("From: Flow <flow@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Flowed\nContent-Type: text/plain; charset=UTF-8; format=flowed\n", "A line that is \nflowed together.\n" ++ plain_patch), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: Multi <multi@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Multipart\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"XYZ\"\n", "This is a multi-part message in MIME format.\n--XYZ\nContent-Type: text/plain; charset=UTF-8\n\nThe text part.\n\n--XYZ\nContent-Type: text/x-patch; name=\"p.patch\"\nContent-Transfer-Encoding: 8bit\n\n" ++ plain_patch ++ "\n--XYZ--\n"), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{"--empty=keep"}, .options = .{ .committer = committer, .empty = .keep, .grants = .none } },
+                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{"--empty=drop"}, .options = .{ .committer = committer, .empty = .drop, .grants = .none } },
+                .{ .mbox = mailWith("From: Empty <empty@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Nothing\n", "No patch here.\n"), .args = &.{}, .options = .{ .committer = committer, .grants = .none } },
+                .{ .mbox = mailWith("From: Spaces <spaces@example.com>\nDate: Wed, 15 Nov 2023 10:00:00 +0000\nSubject: Fix whitespace\n", "Body.\n---\ndiff --git a/base.txt b/base.txt\n--- a/base.txt\n+++ b/base.txt\n@@ -1,3 +1,4 @@\n one\n+trailing  \n two\n three\n"), .args = &.{"--whitespace=fix"}, .options = .{ .committer = committer, .apply = .{ .whitespace = .fix }, .grants = .none } },
             };
             for (mails, 0..) |m, i| {
                 var p = try Pair.init(gpa, io, format);
@@ -693,7 +693,7 @@ test "a mail and its patch may be larger than a state file" {
     defer p.deinit();
     try setupPair(&p, io);
     try expect.equal(@as(u8, 0), try gitAm(gpa, io, &p, &.{}, mbox));
-    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .filters = null, .programs = null })) == null);
+    try std.testing.expect((try oursAm(gpa, io, &p, mbox, .{ .committer = committer, .grants = .none })) == null);
     try expectSame(gpa, io, &p);
 }
 
@@ -726,7 +726,7 @@ fn heldFor(gpa: Allocator, io: Io, count: usize) !Held {
     // Where none does, the peak follows from what was asked for.
     var no_resize = shakedown.alloc.NoResize.init(gpa);
     var counting: shakedown.alloc.Counting = .init(no_resize.allocator());
-    var outcome = try am.start(counting.allocator(), io, &repo, &.{mbox}, .{ .committer = committer, .rebasing = true, .filters = null, .programs = null });
+    var outcome = try am.start(counting.allocator(), io, &repo, &.{mbox}, .{ .committer = committer, .rebasing = true, .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(outcome.stopped == null);
     try expect.equal(count, outcome.commits.len);

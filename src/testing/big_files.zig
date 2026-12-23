@@ -458,7 +458,7 @@ fn checkoutAsGit(gpa: Allocator, io: Io, case: Checkout) !void {
             const rules = state.rules();
             _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = rules, .programs = null });
         } else {
-            try @import("../worktree/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .filters = null, .programs = null });
+            try @import("../worktree/reset.zig").toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .grants = .none });
         }
         for (all, expected.items) |path, want| {
             const got = try git.readFile(io, path);
@@ -648,7 +648,7 @@ test "stash writes a file past core.bigFileThreshold that nothing converts into 
     const who: @import("../object/object.zig").Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
     counting.resetPeak();
     const before = counting.live_bytes;
-    _ = (try stash.push(one, &repo, .{ .who = who, .untracked = .include, .filters = null, .programs = null })).?;
+    _ = (try stash.push(one, &repo, .{ .who = who, .untracked = .include, .grants = .none })).?;
     try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
 
     // The working tree's and the untracked files' trees are git's.

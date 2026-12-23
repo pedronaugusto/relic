@@ -157,7 +157,7 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
     const by_relic = try std.Io.Dir.path.join(arena, &.{ outside, "by-relic" });
     var dir = try out.dir.openDir(io, "by-relic", .{});
     defer dir.close(io);
-    var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config });
+    var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null });
     cloned.deinit(io);
 
     // The same packs, the named one among them, and nothing kept.
@@ -224,7 +224,7 @@ test "packfile URIs: a clone and a fetch take the blobs a server names by URI as
     try out.dir.createDirPath(io, "refused");
     var refused = try out.dir.openDir(io, "refused", .{});
     defer refused.close(io);
-    try expect.failure(error.PackfileUriMismatch, clone_mod.clone(gpa, io, url, refused, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config }));
+    try expect.failure(error.PackfileUriMismatch, clone_mod.clone(gpa, io, url, refused, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null }));
 }
 
 test "packfile URIs in a partial clone: the packs named by URI are promisor packs, as git 2.56 marks them, in a clone, a fetch and a lazy fetch" {
@@ -273,7 +273,7 @@ test "packfile URIs in a partial clone: the packs named by URI are promisor pack
     const by_relic = try std.Io.Dir.path.join(arena, &.{ outside, "by-relic" });
     var dir = try out.dir.openDir(io, "by-relic", .{});
     defer dir.close(io);
-    var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .filter = "blob:limit=1m", .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config });
+    var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .filter = "blob:limit=1m", .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null });
     cloned.deinit(io);
     try expectSamePacks(gpa, io, &src, by_git, by_relic, &.{first_pack}, 4);
 
@@ -303,7 +303,7 @@ test "packfile URIs in a partial clone: the packs named by URI are promisor pack
     const lazy_relic = try std.Io.Dir.path.join(arena, &.{ outside, "lazy-relic" });
     var lazy_dir = try out.dir.openDir(io, "lazy-relic", .{});
     defer lazy_dir.close(io);
-    var none = try clone_mod.clone(gpa, io, url, lazy_dir, .{ .who = who, .checkout = false, .filter = "blob:none", .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    var none = try clone_mod.clone(gpa, io, url, lazy_dir, .{ .who = who, .checkout = false, .filter = "blob:none", .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .hooks = null });
     none.deinit(io);
     for ([_][]const u8{ lazy_git, lazy_relic }) |path| try src.exec(io, &.{ "-C", path, "config", "fetch.uriProtocols", "http" });
     const blob_text = try src.line(io, &.{ "rev-parse", "HEAD:big.bin" });
@@ -479,7 +479,7 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
         try out.dir.createDirPath(io, "relic-both");
         var dir = try out.dir.openDir(io, "relic-both", .{});
         defer dir.close(io);
-        var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config });
+        var cloned = try clone_mod.clone(gpa, io, url, dir, .{ .who = who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null });
         cloned.deinit(io);
         const packs = try packsOf(gpa, io, try std.Io.Dir.path.join(arena, &.{ outside, "relic-both" }));
         defer gpa.free(packs);

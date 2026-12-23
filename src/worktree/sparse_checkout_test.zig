@@ -75,8 +75,7 @@ test "a file that leaves and comes back goes through its filter, under the index
         defer drivers.deinit(io);
         const options: sparse_checkout.Options = .{
             .cone = std.mem.eql(u8, case.mode, "--cone"),
-            .filters = &drivers,
-            .programs = .{ .environ = &env },
+            .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .{ .drivers = &drivers } },
         };
         const narrowed = try sparse_checkout.set(io, &repo, &.{case.narrow}, options);
         try expect.equal(@as(u32, 0), narrowed.update.kept_dirty);
@@ -101,7 +100,7 @@ test "a file that leaves and comes back goes through its filter, under the index
         try twin.theirs.exec(io, &.{ "sparse-checkout", "disable" });
         _ = try sparse_checkout.set(io, &repo, &.{case.narrow}, options);
         try expectAbsent(io, &twin.ours, "E/e.x");
-        _ = try sparse_checkout.disable(io, &repo, .{ .filters = &drivers, .programs = .{ .environ = &env } });
+        _ = try sparse_checkout.disable(io, &repo, .{ .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .{ .drivers = &drivers } } });
         try testing.expect(!(try sparse_checkout.settings(io, &repo)).enabled);
         try ft.expectSameFile(gpa, io, &twin.ours, &twin.theirs, "E/e.x");
         const theirs_full = try stateOf(gpa, io, &twin.theirs);
@@ -148,8 +147,7 @@ test "a required filter that cannot run stops the operation with every file wher
         defer report.deinit();
         // `A` leaves, and `D` and `E` come back.
         try expect.failure(case.failure, sparse_checkout.set(io, &repo, &.{ "D", "E" }, .{
-            .filters = if (case.given == .nothing) null else &drivers,
-            .programs = if (case.given == .everything) .{ .environ = &env } else null,
+            .grants = .{ .programs = if (case.given == .everything) .{ .environ = &env } else null, .hooks = null, .filters = if (case.given == .nothing) .none else .{ .drivers = &drivers } },
             .filter_report = &report,
         }));
         try testing.expectEqualStrings("E/e.x", report.failure.?.path);
@@ -170,8 +168,7 @@ test "a required filter that cannot run stops the operation with every file wher
 
         // `disable` brings the same file back, and the worktree stays sparse.
         try expect.failure(case.failure, sparse_checkout.disable(io, &repo, .{
-            .filters = if (case.given == .nothing) null else &drivers,
-            .programs = if (case.given == .everything) .{ .environ = &env } else null,
+            .grants = .{ .programs = if (case.given == .everything) .{ .environ = &env } else null, .hooks = null, .filters = if (case.given == .nothing) .none else .{ .drivers = &drivers } },
         }));
         try testing.expect((try sparse_checkout.settings(io, &repo)).enabled);
         try expectAbsent(io, r, "E/e.x");
@@ -211,7 +208,7 @@ test "a file made or changed while the others come back stays as it is and shows
         defer repo.deinit(io);
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
-        const back = try sparse_checkout.add(io, &repo, &.{"E"}, .{ .filters = &drivers, .programs = .{ .environ = &env } });
+        const back = try sparse_checkout.add(io, &repo, &.{"E"}, .{ .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .{ .drivers = &drivers } } });
         try expect.equal(@as(u32, 3), back.update.restored);
         try expect.equal(@as(u32, 1), back.update.already_present);
     }

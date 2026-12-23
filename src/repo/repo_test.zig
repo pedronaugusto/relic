@@ -2691,7 +2691,7 @@ test "a repository archived is not written to, nor its times measured" {
     for ([_]bool{ false, true }) |worktree_attributes| {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        try archive.archive(gpa, faults.io(), &out.writer, .{ .repo = &repo, .treeish = try Oid.parse(.sha1, head) }, .{ .worktree_attributes = worktree_attributes, .programs = null });
+        try archive.archive(gpa, faults.io(), &out.writer, .{ .repo = &repo, .treeish = try Oid.parse(.sha1, head) }, .{ .worktree_attributes = worktree_attributes, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
         try std.testing.expect(out.written().len != 0);
     }
     var apart = try repo.loadWorktree(faults.io(), .{ .filters = .configured, .attributes = .global });

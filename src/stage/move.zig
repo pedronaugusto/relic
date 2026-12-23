@@ -12,8 +12,8 @@ const repo_mod = @import("../repo/repo.zig");
 const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const checkout = @import("../checkout/checkout.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const fs = @import("../fs/fs.zig");
 const platstat = @import("../fs/stat.zig");
 const patterns = @import("../patterns.zig");
@@ -43,14 +43,11 @@ pub const Options = struct {
     dry_run: bool = false,
     /// `--sparse`: entries outside the sparse-checkout cone may move too.
     sparse: bool = false,
-    /// The filter drivers and relic's own LFS a file that comes into the
-    /// cone is written through, one whose stat changed is compared through,
-    /// and `.gitmodules` is staged through, as `Repository.loadFilters`
-    /// gives them. `null` passes every driver over and refuses a required
-    /// one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters a file that comes into the cone is written through, one
+    /// whose stat changed is compared through, and `.gitmodules` is staged
+    /// through. With none a required one is refused and any other passed
+    /// over. No hook runs here.
+    grants: Grants,
 };
 
 /// Why git refuses a source: each of `mv`'s "%s, source=%s,
@@ -202,6 +199,8 @@ pub fn move(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         null;
     defer if (cone_patterns) |*p| p.deinit();
 
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
     var mover: Mover = .{
         .gpa = gpa,
         .io = io,
@@ -215,6 +214,7 @@ pub fn move(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         .ignore_case = ignore_case,
         .outcome = &outcome,
     };
+    mover.options.grants = held.grants();
     if (try mover.place()) |refusal| {
         outcome.refusal = refusal;
         return outcome;
@@ -433,7 +433,7 @@ const Mover = struct {
         if (m.index.find(src)) |entry| {
             if (entry.mode != .gitlink) return error.DirectoryNotSubmodule;
             if (try m.directoryRefused(m.items.items[i])) |reason| return .{ .bad = reason };
-            if (!try submodule.gitmodulesStaged(m.gpa, m.io, m.repo, m.index, .{ .filters = m.options.filters, .programs = m.options.programs })) return error.GitmodulesNotStaged;
+            if (!try submodule.gitmodulesStaged(m.gpa, m.io, m.repo, m.index, .{ .grants = m.options.grants })) return error.GitmodulesNotStaged;
             m.items.items[i].gitfile = if (try submodule.gitDirOf(m.arena, m.io, m.repo, src)) |path| .{ .path = path } else .with_git_dir;
             try m.src_for_dst.put(m.arena, dst, {});
             return .keep;
@@ -477,7 +477,7 @@ const Mover = struct {
         const arena = m.arena;
         const wt = m.wt.get();
         try m.verifyDestinations();
-        var state = try m.repo.loadWorktree(io, .{ .filters = if (m.options.filters) |drivers| .{ .drivers = drivers } else .none });
+        var state = try m.repo.loadWorktree(io, .{ .filters = m.options.grants.filters });
         defer state.deinit(io);
         var rules = state.rules();
         // `.gitmodules` is staged whether or not a rule ignores it.
@@ -520,12 +520,12 @@ const Mover = struct {
             .index = m.index,
             .db = m.repo.objectDatabase(),
             .writes = m.coming.items,
-        }, .{ .rules = rules, .programs = m.options.programs });
+        }, .{ .rules = rules, .programs = m.options.grants.programs });
         // `stage_updated_gitmodules`, before anything is removed.
         if (gitmodules_modified) {
             var spec = try pathspec_mod.parse(m.gpa, &.{".gitmodules"});
             defer spec.deinit();
-            _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.programs, .paths = &spec, .stage_deletions = false });
+            _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.grants.programs, .paths = &spec, .stage_deletions = false });
         }
 
         // `remove_empty_src_dirs`: a directory everything moved out of goes,
@@ -645,7 +645,7 @@ const Mover = struct {
             .index = m.index,
             .entry = entry,
             .db = m.repo.objectDatabase(),
-            .programs = m.options.programs,
+            .programs = m.options.grants.programs,
         }, rules) catch |err| switch (err) {
             error.UnsupportedAttribute, error.FilterFailed, error.FilterCapability, error.FilterReply => true,
             else => |e| return e,

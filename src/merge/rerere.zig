@@ -44,7 +44,7 @@ const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
 const program = @import("../process.zig").program;
 const attributes = @import("../patterns.zig").attributes;
 const blob_merge = @import("blob_merge.zig");
@@ -86,12 +86,9 @@ pub const Options = struct {
     /// when `true`, `--no-rerere-autoupdate` when `false`, and
     /// `rerere.autoUpdate` when `null`.
     autoupdate: ?bool = null,
-    /// The filter drivers a resolution is staged through, as
-    /// `Repository.loadFilters` gives them. `null` passes every driver
-    /// over and refuses a required one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters a resolution is staged through. With none a required one
+    /// is refused and any other passed over. No hook runs here.
+    grants: Grants,
 };
 
 /// What a run did, path by path, as git reports it.
@@ -383,7 +380,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
     // `rerere.enabled` true makes the directory.
     try repo.commonDirectory().createDirPath(io, "rr-cache");
 
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = state.rules() };
     const autoupdate = options.autoupdate orelse (try repo.configuration().getBool("rerere.autoupdate", false));
@@ -447,7 +444,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
         }
         slot.* = outcome_kind.id;
     }
-    if (update.items.len != 0) try stagePaths(&r, index, update.items, options.programs);
+    if (update.items.len != 0) try stagePaths(&r, index, update.items, options.grants.programs);
 
     try writeMergeRr(&r, &rr);
 
@@ -744,7 +741,7 @@ pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
     if (!try enabled(io, repo)) return;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var outcome = try run(gpa, io, repo, &index, .{ .autoupdate = false, .filters = null, .programs = null });
+    var outcome = try run(gpa, io, repo, &index, .{ .autoupdate = false, .grants = .none });
     outcome.deinit();
 }
 
@@ -754,17 +751,16 @@ pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
 /// `arena`.
 pub const AfterStopOptions = struct {
     arena: Allocator,
-    /// `Options.autoupdate`, `Options.filters` and `Options.programs`.
+    /// `Options.autoupdate` and `Options.grants`.
     autoupdate: ?bool = null,
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    grants: Grants,
 };
 
 pub fn afterStop(gpa: Allocator, io: Io, repo: *Repository, options: AfterStopOptions) Self.Error![]const []const u8 {
     const arena = options.arena;
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
-    var outcome = try run(gpa, io, repo, &locked.index, .{ .autoupdate = options.autoupdate, .filters = options.filters, .programs = options.programs });
+    var outcome = try run(gpa, io, repo, &locked.index, .{ .autoupdate = options.autoupdate, .grants = options.grants });
     defer outcome.deinit();
     if (outcome.staged.len != 0) try locked.commit(io);
     var reused: std.ArrayList([]const u8) = .empty;
@@ -1297,10 +1293,10 @@ test "a rerere run holds MERGE_RR.lock from its read to its write, and is refuse
     try g.writeFile(io, ".git/MERGE_RR.lock", "");
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
-    try expect.failure(error.LockHeld, run(gpa, io, &repo, &locked.index, .{ .filters = null, .programs = null }));
+    try expect.failure(error.LockHeld, run(gpa, io, &repo, &locked.index, .{ .grants = .none }));
     try expect.failure(error.LockHeld, clear(gpa, io, &repo));
     try g.dir.deleteFile(io, ".git/MERGE_RR.lock");
-    var outcome = try run(gpa, io, &repo, &locked.index, .{ .filters = null, .programs = null });
+    var outcome = try run(gpa, io, &repo, &locked.index, .{ .grants = .none });
     outcome.deinit();
     try g.dir.access(io, ".git/MERGE_RR", .{});
     try expect.failure(error.FileNotFound, g.dir.access(io, ".git/MERGE_RR.lock", .{}));

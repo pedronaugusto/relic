@@ -48,14 +48,14 @@ const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const attributes = @import("../patterns.zig").attributes;
 const convert = @import("../checkout/convert.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
+const granted = @import("../repo/granted.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const diff = @import("../diff/diff.zig");
 const fs = @import("../fs/fs.zig");
 const safe_path = @import("../names.zig").path;
 const glob_mod = @import("../text.zig").glob;
 const rerere = @import("../merge/rerere.zig");
-const program = @import("../process.zig").program;
 const order = @import("../text.zig").order;
 
 const Oid = hash.Oid;
@@ -187,13 +187,10 @@ pub const Options = struct {
     intent_to_add: bool = false,
     /// `--include` and `--exclude`.
     limits: []const Limit = &.{},
-    /// The filter drivers and relic's own LFS files are compared, read and
-    /// written through, as `Repository.loadFilters` gives them. `null`
-    /// passes every driver over and refuses a required one, before anything
-    /// is written.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters files are compared, read and written through. With none a
+    /// required one is refused before anything is written, and any other
+    /// passed over. No hook runs here.
+    grants: Grants,
     /// Where a refusal is described.
     diagnostics: ?*Diagnostic = null,
     /// An index of the caller's to apply to in place of the repository's:
@@ -567,7 +564,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     // git reads the attributes for the whitespace rule, line endings and
     // filters.
     var state = try repo.loadWorktree(io, .{
-        .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none,
+        .filters = options.grants.filters,
         .attributes = if (wt == null) .global else .working_tree,
     });
     defer state.deinit(io);
@@ -582,6 +579,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
     // git's `check_apply_state`: the index takes every file whole.
     var effective = options;
     effective.intent_to_add = options.intent_to_add and !check_index;
+    effective.grants.filters = granted.lent(rules.filters);
 
     var st: State = .{
         .gpa = gpa,
@@ -595,7 +593,7 @@ pub fn apply(gpa: Allocator, io: Io, repo: *Repository, text: []const u8, option
             .kind = repo.objectFormat(),
             .core = rules.core,
             .filters = rules.filters,
-            .programs = options.programs,
+            .programs = options.grants.programs,
         }),
         .ws_action = ws.action,
         .ws_ignore_change = ignore_change,
@@ -661,7 +659,7 @@ fn writeAll(st: *State, list: []const *Entry) Error![][]const u8 {
     order.bytes([]const u8, conflicted.items);
     if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
     if (conflicted.items.len != 0 and !st.cached and st.index != null) {
-        _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .filters = st.options.filters, .programs = st.options.programs });
+        _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .grants = st.options.grants });
     }
     return conflicted.items;
 }
@@ -2344,7 +2342,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     try f.git.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
     try f.reopen(gpa, io);
 
-    var outcome = try apply(gpa, io, &f.repo, patch, .{ .target = .index, .filters = null, .programs = null });
+    var outcome = try apply(gpa, io, &f.repo, patch, .{ .target = .index, .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(outcome.clean());
     try expect.equal(@as(usize, 4), outcome.files.len);
@@ -2360,7 +2358,7 @@ test "a patch git made applies here to the bytes git apply leaves, and a stale o
     // the same patch again does not apply, and nothing moves
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostics = &diag, .filters = null, .programs = null }));
+    try expect.failure(error.PatchDoesNotApply, apply(gpa, io, &f.repo, patch, .{ .diagnostics = &diag, .grants = .none }));
     try std.testing.expect(diag.failures.items.len >= 1);
     const after = try f.git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(after);

@@ -49,6 +49,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `engine.AddOptions.prefix` is `paths`, a parsed pathspec. Migration: `var paths = try relic.repo.pathspec.parse(gpa, &.{"src"}); defer paths.deinit();` and `.paths = &paths`.
 - `worktree.snapshot.Store.restore` does not read `checkout.rules.ignore`: an ignored file in the way is refused. Migration: remove the file first where it may go.
 - `odb.Odb.verify`'s `Report` owns memory. Migration: `var report = try db.verify(io); defer report.deinit();`
+- `filters`, `programs` and `hooks` are one required field, `grants: repo.Grants`, in the options of `commit.commit`, `commit.stash`, `sequencer`, `merging`, `history`, `replay`, `rebase` and `reset`, `merge.three_way` and `rerere`, `worktree.sparse_checkout`, `move` and `remove`, `patch.am`, `apply` and `commit_diff`, `rev_walk.bisect` and `describe`, `submodule.gitmodulesStaged` and `archive`. Migration: null for all three is `.grants = .none`; otherwise `.grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } }`.
+- `archive.Options` with no `filters` took the configured ones; now it is said. Migration: `.grants = .{ .programs = programs, .hooks = null, .filters = .configured }`.
+- `transport.clone.Options.native_filters` is `filters`, a `transport.clone.FilterSource`. Migration: `.filters = .{ .loader = &loader }`; drop the field where it was null.
+- `filters` in the options of `submodule.StatusProbe`, `deinit`, `update` and `Mover`, `transport.receive_pack` and `http_backend`, and `receive_filters` of `transport.Options` and `transport.push`, are a `submodule.FilterSource`. Migration: null is `.configured`, the default; `&loader` is `.{ .loader = &loader }`.
+- `submodule.loadFilters` takes a `submodule.FilterSource` and returns null for `.none`. Migration: pass `.configured` for null, and unwrap the result.
+- `hooks` has no default in `transport.clone.Options`, `submodule.UpdateOptions`, `commit.stash.StoreOptions` and `DropOptions`, `commit.replay.UpdateOptions`, `maintenance.GcOptions` and `maintenance.RunOptions`. Migration: write `.hooks = null` to run none.
+- `rev_walk.bisect.RunOptions.programs` was not optional; `grants.programs` is, and `rev_walk.bisect.Error` gains `ProgramsNotGranted`. Migration: give `grants.programs`, and name the error in a switch.
 
 ### Added
 
@@ -70,6 +77,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.commit_graph.Graph.checkCommit` compares a row with its commit; `openSingle`, `readChain`, `openLayer`, `checkLayer` and `verifyLayer` read and check one file of a commit-graph.
 - `odb.rev_index.check` checks a reverse index against its pack's order.
 - `repo.pathspec`: `parse` and `Pathspec`, for `worktree.engine.AddOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk` and the other options that take a parsed pathspec.
+- `repo.Grants`: what an operation may run, `.none` for nothing.
+- `.configured` for an operation's filters: the drivers the repository's configuration names, loaded for the call.
+- `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
+
+(`repo.Filters` is already under Added with `loadWorktree`.)
 
 ### Changed
 

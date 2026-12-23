@@ -212,17 +212,17 @@ test "a patch with every kind of change applies as git applies it, to the workin
     try setupBase(&p, io);
     const patch = try makePatch(&p, io, &.{ "-M", "--binary" }, changeMany);
     defer gpa.free(patch);
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--cached"}, .{ .target = .cached, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--cached"}, .{ .target = .cached, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--check"}, .{ .check = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--check"}, .{ .check = true, .grants = .none });
     // applied, then taken back out with -R
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .filters = null, .programs = null });
-    try compare(&p, io, patch, &.{ "-R", "--index" }, .{ .target = .index, .reverse = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .grants = .none });
+    try compare(&p, io, patch, &.{ "-R", "--index" }, .{ .target = .index, .reverse = true, .grants = .none });
 }
 
 fn shiftA(p: *Pair, io: Io) !void {
@@ -244,23 +244,23 @@ test "a hunk that moved is found at its offset, and one whose context changed is
     defer gpa.free(patch);
 
     try shiftA(&p, io);
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
 
     // the second hunk's context is gone: refused whole, or rejected alone
     try reset(&p, io);
     const broken = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nLAMBDA\nMU\nnu\nXI\nomicron\npi\nrho\nsigma\ntau\nupsilon\n";
     try p.write(io, "a.txt", broken);
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, patch, &.{"--reject"}, .{ .reject = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
+    try compare(&p, io, patch, &.{"--reject"}, .{ .reject = true, .grants = .none });
 
     // with one line of context required, a reduced context still fits
     try reset(&p, io);
     const near = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\nmu\nnu\nxi\nomicron\nPI\nrho\nsigma\ntau\nupsilon\n";
     try p.write(io, "a.txt", near);
-    try compare(&p, io, patch, &.{"-C1"}, .{ .min_context = 1, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"-C1"}, .{ .min_context = 1, .grants = .none });
     try reset(&p, io);
     try p.write(io, "a.txt", near);
-    try compare(&p, io, patch, &.{"-C3"}, .{ .min_context = 3, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"-C3"}, .{ .min_context = 3, .grants = .none });
 }
 
 test "a patch that does not apply falls back to a three-way merge with git's stages and markers" {
@@ -274,16 +274,16 @@ test "a patch that does not apply falls back to a three-way merge with git's sta
     // ours changed the same line: a conflict
     try p.write(io, "a.txt", "alpha\nbeta\ngamma\nDelta-ours\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\nmu\nnu\nxi\nomicron\npi\nrho\nsigma\ntau\nupsilon\n");
     try p.both(io, &.{ "add", "a.txt" });
-    try compare(&p, io, patch, &.{"--3way"}, .{ .three_way = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--3way"}, .{ .three_way = true, .grants = .none });
     // ours changed a line the patch's context needs: merged cleanly
     try reset(&p, io);
     try p.write(io, "a.txt", "alpha\nbeta\nGAMMA\ndelta\nepsilon\nZETA\neta\ntheta\niota\nkappa\nlambda\nmu\nnu\nxi\nomicron\npi\nrho\nsigma\ntau\nupsilon\n");
     try p.both(io, &.{ "add", "a.txt" });
-    try compare(&p, io, patch, &.{"--3way"}, .{ .three_way = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--3way"}, .{ .three_way = true, .grants = .none });
     try reset(&p, io);
     try p.write(io, "a.txt", "alpha\nbeta\ngamma\nDelta-ours\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\nmu\nnu\nxi\nomicron\npi\nrho\nsigma\ntau\nupsilon\n");
     try p.both(io, &.{ "add", "a.txt" });
-    try compare(&p, io, patch, &.{ "--3way", "--theirs" }, .{ .three_way = true, .resolve = .theirs, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{ "--3way", "--theirs" }, .{ .three_way = true, .resolve = .theirs, .grants = .none });
 }
 
 test "whitespace errors are warned of, refused or fixed, and changed whitespace in the context is overlooked when asked" {
@@ -293,18 +293,18 @@ test "whitespace errors are warned of, refused or fixed, and changed whitespace 
     defer p.deinit();
     try setupBase(&p, io);
     const patch = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,5 @@\n one\n+trailing   \n+ \tspace before tab\n two\n three\n";
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--whitespace=fix"}, .{ .whitespace = .fix, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--whitespace=fix"}, .{ .whitespace = .fix, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--whitespace=error"}, .{ .whitespace = .@"error", .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--whitespace=error"}, .{ .whitespace = .@"error", .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--whitespace=nowarn"}, .{ .whitespace = .nowarn, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--whitespace=nowarn"}, .{ .whitespace = .nowarn, .grants = .none });
     // the file's context has different spacing from the patch's
     try reset(&p, io);
     try p.write(io, "b.txt", "one  \ntwo\nthree\n");
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, patch, &.{"--ignore-space-change"}, .{ .ignore_space_change = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
+    try compare(&p, io, patch, &.{"--ignore-space-change"}, .{ .ignore_space_change = true, .grants = .none });
 }
 
 test "traditional patches, strip counts, directories, limits and an empty input are read as git reads them" {
@@ -314,24 +314,24 @@ test "traditional patches, strip counts, directories, limits and an empty input 
     defer p.deinit();
     try setupBase(&p, io);
     const traditional = "--- b.txt.orig\t2024-01-01 00:00:00.000000000 +0000\n+++ b.txt\t2024-01-01 00:00:01.000000000 +0000\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
-    try compare(&p, io, traditional, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, traditional, &.{}, .{ .grants = .none });
     try reset(&p, io);
     const deep = "--- x/y/dir/c.txt\n+++ x/y/dir/c.txt\n@@ -1,2 +1,2 @@\n-c1\n+C1\n c2\n";
-    try compare(&p, io, deep, &.{"-p3"}, .{ .strip = 3, .filters = null, .programs = null });
+    try compare(&p, io, deep, &.{"-p3"}, .{ .strip = 3, .grants = .none });
     try reset(&p, io);
     const plain = "diff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -1,2 +1,2 @@\n-c1\n+C1\n c2\n";
-    try compare(&p, io, plain, &.{"--directory=dir"}, .{ .directory = "dir", .filters = null, .programs = null });
+    try compare(&p, io, plain, &.{"--directory=dir"}, .{ .directory = "dir", .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, plain, &.{ "--directory=dir", "--exclude=dir/*" }, .{ .directory = "dir", .limits = &.{.{ .pattern = "dir/*", .include = false }}, .filters = null, .programs = null });
+    try compare(&p, io, plain, &.{ "--directory=dir", "--exclude=dir/*" }, .{ .directory = "dir", .limits = &.{.{ .pattern = "dir/*", .include = false }}, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, "nothing here\n", &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, "nothing here\n", &.{"--allow-empty"}, .{ .allow_empty = true, .filters = null, .programs = null });
+    try compare(&p, io, "nothing here\n", &.{}, .{ .grants = .none });
+    try compare(&p, io, "nothing here\n", &.{"--allow-empty"}, .{ .allow_empty = true, .grants = .none });
     try reset(&p, io);
     const zero = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -2,0 +3 @@ two\n+inserted\n";
-    try compare(&p, io, zero, &.{"--unidiff-zero"}, .{ .unidiff_zero = true, .filters = null, .programs = null });
+    try compare(&p, io, zero, &.{"--unidiff-zero"}, .{ .unidiff_zero = true, .grants = .none });
     try reset(&p, io);
     const miscounted = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,9 +1,9 @@\n one\n-two\n+TWO\n three\n";
-    try compare(&p, io, miscounted, &.{"--recount"}, .{ .recount = true, .filters = null, .programs = null });
+    try compare(&p, io, miscounted, &.{"--recount"}, .{ .recount = true, .grants = .none });
 }
 
 test "an index line naming longer names than the repository's, and a quoted name holding a NUL, are read as git reads them" {
@@ -343,14 +343,14 @@ test "an index line naming longer names than the repository's, and a quoted name
     // 41 hex digits each side: past SHA-1's names, so git reads no index
     // line, and so no mode from it either.
     const long = "diff --git a/b.txt b/b.txt\nindex 11111111111111111111111111111111111111111..22222222222222222222222222222222222222222 100755\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
-    try compare(&p, io, long, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, long, &.{}, .{ .grants = .none });
     try reset(&p, io);
     // git keeps a name as a C string: `\000` inside the quotes ends it.
     const nul = "diff --git \"a/n\\000ul\" \"b/n\\000ul\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/n\\000ul\"\n@@ -0,0 +1 @@\n+x\n";
-    try compare(&p, io, nul, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, nul, &.{}, .{ .grants = .none });
     try reset(&p, io);
     const traditional_nul = "--- /dev/null\n+++ \"b/t\\000ail\"\n@@ -0,0 +1 @@\n+x\n";
-    try compare(&p, io, traditional_nul, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, traditional_nul, &.{}, .{ .grants = .none });
 }
 
 test "a corrupt patch is refused by name and changes nothing" {
@@ -359,9 +359,9 @@ test "a corrupt patch is refused by name and changes nothing" {
     var p = try Pair.init(gpa, io);
     defer p.deinit();
     try setupBase(&p, io);
-    try compare(&p, io, "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n", &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, "@@ -1 +1 @@\n-one\n+ONE\n", &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, "diff --git a/b.txt b/b.txt\nindex 1111111..2222222 100644\n", &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n", &.{}, .{ .grants = .none });
+    try compare(&p, io, "@@ -1 +1 @@\n-one\n+ONE\n", &.{}, .{ .grants = .none });
+    try compare(&p, io, "diff --git a/b.txt b/b.txt\nindex 1111111..2222222 100644\n", &.{}, .{ .grants = .none });
 }
 
 test "a hunk placed past what an int holds lands where git's lands it" {
@@ -377,16 +377,16 @@ test "a hunk placed past what an int holds lands where git's lands it" {
     for (positions) |at| {
         const forward = try gpa.print("diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +{s},3 @@\n one\n-two\n+TWO\n three\n", .{at});
         defer gpa.free(forward);
-        try compare(&p, io, forward, &.{}, .{ .filters = null, .programs = null });
+        try compare(&p, io, forward, &.{}, .{ .grants = .none });
         try reset(&p, io);
         const backward = try gpa.print("diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -{s},3 +1,3 @@\n one\n-TWO\n+two\n three\n", .{at});
         defer gpa.free(backward);
         try p.write(io, "b.txt", "one\nTWO\nthree\n");
-        try compare(&p, io, backward, &.{"-R"}, .{ .reverse = true, .filters = null, .programs = null });
+        try compare(&p, io, backward, &.{"-R"}, .{ .reverse = true, .grants = .none });
         try reset(&p, io);
     }
     // A literal stating more than any object may be is refused, not tried.
-    try compare(&p, io, "diff --git a/bin.dat b/bin.dat\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 8000000000\nzcmV?d00001\n\nliteral 0\nHcmV?d00001\n\n", &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, "diff --git a/bin.dat b/bin.dat\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 8000000000\nzcmV?d00001\n\nliteral 0\nHcmV?d00001\n\n", &.{}, .{ .grants = .none });
 }
 
 /// A random edit of `lines`: lines changed, removed and added.
@@ -465,16 +465,16 @@ fn corpus(first: u64, end: u64) !void {
         defer gpa.free(patch);
         try reset(&p, io);
         const variants = [_]struct { args: []const []const u8, options: apply_mod.Options, drift: bool }{
-            .{ .args = &.{}, .options = .{ .filters = null, .programs = null }, .drift = false },
-            .{ .args = &.{}, .options = .{ .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--reject"}, .options = .{ .reject = true, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--index"}, .options = .{ .target = .index, .filters = null, .programs = null }, .drift = false },
-            .{ .args = &.{"-C1"}, .options = .{ .min_context = 1, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--3way"}, .options = .{ .three_way = true, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--whitespace=fix"}, .options = .{ .whitespace = .fix, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--ignore-whitespace"}, .options = .{ .ignore_space_change = true, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{ "-R", "--reject" }, .options = .{ .reverse = true, .reject = true, .filters = null, .programs = null }, .drift = true },
-            .{ .args = &.{"--cached"}, .options = .{ .target = .cached, .filters = null, .programs = null }, .drift = true },
+            .{ .args = &.{}, .options = .{ .grants = .none }, .drift = false },
+            .{ .args = &.{}, .options = .{ .grants = .none }, .drift = true },
+            .{ .args = &.{"--reject"}, .options = .{ .reject = true, .grants = .none }, .drift = true },
+            .{ .args = &.{"--index"}, .options = .{ .target = .index, .grants = .none }, .drift = false },
+            .{ .args = &.{"-C1"}, .options = .{ .min_context = 1, .grants = .none }, .drift = true },
+            .{ .args = &.{"--3way"}, .options = .{ .three_way = true, .grants = .none }, .drift = true },
+            .{ .args = &.{"--whitespace=fix"}, .options = .{ .whitespace = .fix, .grants = .none }, .drift = true },
+            .{ .args = &.{"--ignore-whitespace"}, .options = .{ .ignore_space_change = true, .grants = .none }, .drift = true },
+            .{ .args = &.{ "-R", "--reject" }, .options = .{ .reverse = true, .reject = true, .grants = .none }, .drift = true },
+            .{ .args = &.{"--cached"}, .options = .{ .target = .cached, .grants = .none }, .drift = true },
         };
         for (variants) |v| {
             var args: std.ArrayList([]const u8) = .empty;
@@ -533,10 +533,10 @@ test "mode changes, symlinks and copies apply as git applies them" {
     const patch = try makePatch(&p, io, &.{ "-C", "--find-copies-harder" }, changeModesAndLinks);
     defer gpa.free(patch);
     try std.testing.expect(std.mem.find(u8, patch, "copy from a.txt") != null);
-    try compare(&p, io, patch, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{}, .{ .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .filters = null, .programs = null });
-    try compare(&p, io, patch, &.{ "-R", "--index" }, .{ .target = .index, .reverse = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .grants = .none });
+    try compare(&p, io, patch, &.{ "-R", "--index" }, .{ .target = .index, .reverse = true, .grants = .none });
 }
 
 /// Apply `patch` on both sides and require both to refuse it, both
@@ -556,7 +556,7 @@ fn expectBothRefuse(p: *Pair, io: Io, patch: []const u8) !void {
     }
     var repo = try Repository.open(gpa, io, p.ours.dir, .{});
     defer repo.deinit(io);
-    if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = null, .programs = null })) |outcome_const| {
+    if (apply_mod.apply(gpa, io, &repo, patch, .{ .grants = .none })) |outcome_const| {
         var outcome = outcome_const;
         outcome.deinit();
         std.debug.print("relic applied a patch git refuses ({s}):\n{s}\n", .{ captured.stderr, patch });
@@ -638,7 +638,7 @@ test "a patch that names an invalid path is refused as git refuses it" {
         try reset(&p, io);
     }
     // A `.gitmodules` that is a file is anyone's to add.
-    try compare(&p, io, "diff --git a/.gitmodules b/.gitmodules\nnew file mode 100644\n--- /dev/null\n+++ b/.gitmodules\n@@ -0,0 +1 @@\n+x\n", &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, "diff --git a/.gitmodules b/.gitmodules\nnew file mode 100644\n--- /dev/null\n+++ b/.gitmodules\n@@ -0,0 +1 @@\n+x\n", &.{}, .{ .grants = .none });
 }
 
 test "line endings, the whitespace attribute, intent to add, no-add and include are honoured as git honours them" {
@@ -655,26 +655,26 @@ test "line endings, the whitespace attribute, intent to add, no-add and include 
     try p.both(io, &.{ "tag", "base" });
     try p.both(io, &.{ "checkout", "-q", "--", "." });
     const crlf = "diff --git a/w.crlf b/w.crlf\n--- a/w.crlf\n+++ b/w.crlf\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
-    try compare(&p, io, crlf, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, crlf, &.{}, .{ .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, crlf, &.{"--index"}, .{ .target = .index, .filters = null, .programs = null });
+    try compare(&p, io, crlf, &.{"--index"}, .{ .target = .index, .grants = .none });
     try reset(&p, io);
     const loose = "diff --git a/x.loose b/x.loose\n--- a/x.loose\n+++ b/x.loose\n@@ -1,2 +1,3 @@\n a\n+trail   \n b\n";
-    try compare(&p, io, loose, &.{"--whitespace=error"}, .{ .whitespace = .@"error", .filters = null, .programs = null });
+    try compare(&p, io, loose, &.{"--whitespace=error"}, .{ .whitespace = .@"error", .grants = .none });
     try reset(&p, io);
     const create = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+new\n";
-    try compare(&p, io, create, &.{"-N"}, .{ .intent_to_add = true, .filters = null, .programs = null });
+    try compare(&p, io, create, &.{"-N"}, .{ .intent_to_add = true, .grants = .none });
     try reset(&p, io);
     const mixed = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n" ++ create;
-    try compare(&p, io, mixed, &.{"--no-add"}, .{ .no_add = true, .filters = null, .programs = null });
+    try compare(&p, io, mixed, &.{"--no-add"}, .{ .no_add = true, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, mixed, &.{"--include=n.*"}, .{ .limits = &.{.{ .pattern = "n.*", .include = true }}, .filters = null, .programs = null });
+    try compare(&p, io, mixed, &.{"--include=n.*"}, .{ .limits = &.{.{ .pattern = "n.*", .include = true }}, .grants = .none });
     try reset(&p, io);
     const no_eol = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n one\n two\n-three\n+three\n\\ No newline at end of file\n";
-    try compare(&p, io, no_eol, &.{}, .{ .filters = null, .programs = null });
-    try compare(&p, io, no_eol, &.{"-R"}, .{ .reverse = true, .filters = null, .programs = null });
+    try compare(&p, io, no_eol, &.{}, .{ .grants = .none });
+    try compare(&p, io, no_eol, &.{"-R"}, .{ .reverse = true, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, no_eol, &.{"--inaccurate-eof"}, .{ .inaccurate_eof = true, .filters = null, .programs = null });
+    try compare(&p, io, no_eol, &.{"--inaccurate-eof"}, .{ .inaccurate_eof = true, .grants = .none });
 }
 
 test "a patch's name reaches the working tree only as a checked path" {
@@ -691,7 +691,7 @@ test "a patch's name reaches the working tree only as a checked path" {
     const patch = "diff --git a/.git/victim b/.git/victim\ndeleted file mode 100644\n--- a/.git/victim\n+++ /dev/null\n@@ -1 +0,0 @@\n-kept\n";
     var repo = try Repository.open(gpa, io, p.ours.dir, .{});
     defer repo.deinit(io);
-    if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = null, .programs = null })) |outcome_const| {
+    if (apply_mod.apply(gpa, io, &repo, patch, .{ .grants = .none })) |outcome_const| {
         var outcome = outcome_const;
         outcome.deinit();
     } else |err| switch (err) {
@@ -742,14 +742,14 @@ test "a file with no room in the working tree refuses the patch before any file 
     try r.writeFile(io, "b.txt", "one\ntwo\nthree\nfour, uncommitted\n");
     try r.writeFile(io, "a/keep", "untracked\n");
     try r.writeFile(io, "a.file", "untracked\n");
-    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{ .filters = null, .programs = null }, "a", .already_in_worktree);
-    try expectRefused(io, &r, comptime creation("a.file/y") ++ change_b, .{ .filters = null, .programs = null }, "a.file/y", .already_in_worktree);
-    try expectRefused(io, &r, comptime creation("n") ++ creation("n/y") ++ change_b, .{ .filters = null, .programs = null }, "n", .already_in_worktree);
-    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{ .check = true, .filters = null, .programs = null }, "a", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{ .grants = .none }, "a", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("a.file/y") ++ change_b, .{ .grants = .none }, "a.file/y", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("n") ++ creation("n/y") ++ change_b, .{ .grants = .none }, "n", .already_in_worktree);
+    try expectRefused(io, &r, comptime creation("a") ++ change_b, .{ .check = true, .grants = .none }, "a", .already_in_worktree);
     // Under `reject` the file with no room is the one left out.
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    var outcome = try apply_mod.apply(gpa, io, &repo, comptime creation("a") ++ change_b, .{ .reject = true, .filters = null, .programs = null });
+    var outcome = try apply_mod.apply(gpa, io, &repo, comptime creation("a") ++ change_b, .{ .reject = true, .grants = .none });
     defer outcome.deinit();
     try expect.equal(apply_mod.File.Status.rejected, outcome.files[0].status);
     try expect.equal(apply_mod.File.Status.applied, outcome.files[1].status);
@@ -776,9 +776,9 @@ test "a file takes the place of a directory the patch empties, and a directory a
         "diff --git a/dir/d.txt b/dir/d.txt\ndeleted file mode 100644\n--- a/dir/d.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-d\n" ++
         "diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-one\n" ++
         comptime creation("dir") ++ creation("b.txt/in");
-    try compare(&p, io, swapped, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, swapped, &.{}, .{ .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, swapped, &.{"--index"}, .{ .target = .index, .filters = null, .programs = null });
+    try compare(&p, io, swapped, &.{"--index"}, .{ .target = .index, .grants = .none });
 }
 
 test "under reject a deletion with a hunk that finds no place leaves its file, and the rest of the patch applies" {
@@ -795,7 +795,7 @@ test "under reject a deletion with a hunk that finds no place leaves its file, a
     for ([_]bool{ false, true }) |reverse| {
         var repo = try Repository.open(gpa, io, r.dir, .{});
         defer repo.deinit(io);
-        var outcome = try apply_mod.apply(gpa, io, &repo, if (reverse) reversed_creation else deletion ++ change_b, .{ .reject = true, .reverse = reverse, .filters = null, .programs = null });
+        var outcome = try apply_mod.apply(gpa, io, &repo, if (reverse) reversed_creation else deletion ++ change_b, .{ .reject = true, .reverse = reverse, .grants = .none });
         defer outcome.deinit();
         try expect.equal(apply_mod.File.Status.rejected, outcome.files[0].status);
         const left = try r.readFile(io, "f");
@@ -826,9 +826,9 @@ test "context is trimmed only as far as the hunk's images hold it, whatever the 
         // The line to remove is no context, and is not trimmed as one.
         .{ .text = head ++ "@@ -1,2 +1,2 @@\n-x\n+y\n" ++ unheld, .min_context = 0 },
     };
-    for (hunks) |hunk| try expectRefused(io, &r, hunk.text, .{ .min_context = hunk.min_context, .filters = null, .programs = null }, "b.txt", .does_not_apply);
+    for (hunks) |hunk| try expectRefused(io, &r, hunk.text, .{ .min_context = hunk.min_context, .grants = .none }, "b.txt", .does_not_apply);
     // A hunk of context alone, which `recount` lets through.
-    try expectRefused(io, &r, head ++ "@@ -1,2 +1,2 @@\n p\n q\n", .{ .min_context = 1, .recount = true, .filters = null, .programs = null }, "b.txt", .does_not_apply);
+    try expectRefused(io, &r, head ++ "@@ -1,2 +1,2 @@\n p\n q\n", .{ .min_context = 1, .recount = true, .grants = .none }, "b.txt", .does_not_apply);
 }
 
 test "with the index a file past a symbolic link does not match its entry, and what the link holds stays" {
@@ -851,7 +851,7 @@ test "with the index a file past a symbolic link does not match its entry, and w
     for (patches) |patch| {
         const with_b = try std.mem.concat(gpa, u8, &.{ patch, change_b });
         defer gpa.free(with_b);
-        try expectRefused(io, &r, with_b, .{ .target = .index, .filters = null, .programs = null }, "data/f", .does_not_match_index);
+        try expectRefused(io, &r, with_b, .{ .target = .index, .grants = .none }, "data/f", .does_not_match_index);
         const outside = try r.readFile(io, ".git/outside/f");
         defer gpa.free(outside);
         try std.testing.expectEqualStrings("one\n", outside);
@@ -866,11 +866,11 @@ test "intent to add says nothing with the index as a target, as in git's apply" 
     try setupBase(&p, io);
     const patch = change_b ++ "diff --git a/run.sh b/run.sh\ndeleted file mode 100644\n--- a/run.sh\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-#!/bin/sh\n-echo hi\n" ++
         comptime creation("n.txt");
-    try compare(&p, io, patch, &.{ "--index", "-N" }, .{ .target = .index, .intent_to_add = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{ "--index", "-N" }, .{ .target = .index, .intent_to_add = true, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{ "--cached", "-N" }, .{ .target = .cached, .intent_to_add = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{ "--cached", "-N" }, .{ .target = .cached, .intent_to_add = true, .grants = .none });
     try reset(&p, io);
-    try compare(&p, io, patch, &.{ "--3way", "-N" }, .{ .three_way = true, .intent_to_add = true, .filters = null, .programs = null });
+    try compare(&p, io, patch, &.{ "--3way", "-N" }, .{ .three_way = true, .intent_to_add = true, .grants = .none });
 }
 
 test "a path outside the working tree refuses the patch with nothing written" {
@@ -882,7 +882,7 @@ test "a path outside the working tree refuses the patch with nothing written" {
     try r.exec(io, &.{ "add", "-A" });
     try r.exec(io, &.{ "commit", "-q", "-m", "base" });
     try r.writeFile(io, "b.txt", "one\ntwo\nthree\nfour, uncommitted\n");
-    try expectRefused(io, &r, comptime creation("../x") ++ change_b, .{ .filters = null, .programs = null }, "../x", .invalid_path);
+    try expectRefused(io, &r, comptime creation("../x") ++ change_b, .{ .grants = .none }, "../x", .invalid_path);
 }
 
 test "with a hunk or a file rejected the index stays as it was, as git's apply leaves it" {
@@ -896,8 +896,8 @@ test "with a hunk or a file rejected the index stays as it was, as git's apply l
     const patch = try std.mem.concat(gpa, u8, &.{ two_hunks, change_b, comptime creation("n.txt") });
     defer gpa.free(patch);
     const variants = [_]struct { args: []const []const u8, options: apply_mod.Options }{
-        .{ .args = &.{ "--index", "--reject" }, .options = .{ .target = .index, .reject = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "-N", "--reject" }, .options = .{ .intent_to_add = true, .reject = true, .filters = null, .programs = null } },
+        .{ .args = &.{ "--index", "--reject" }, .options = .{ .target = .index, .reject = true, .grants = .none } },
+        .{ .args = &.{ "-N", "--reject" }, .options = .{ .intent_to_add = true, .reject = true, .grants = .none } },
     };
     for (variants) |v| {
         // the second hunk's context is gone
@@ -921,7 +921,7 @@ test "with a hunk or a file rejected the index stays as it was, as git's apply l
     defer gpa.free(before);
     var repo = try Repository.open(gpa, io, p.ours.dir, .{});
     defer repo.deinit(io);
-    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .cached, .reject = true, .filters = null, .programs = null });
+    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .cached, .reject = true, .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(!outcome.clean());
     const after = try snapshot(gpa, io, &p.ours);
@@ -939,7 +939,7 @@ test "a file the patch creates and the index has is merged for the index alone, 
     try p.both(io, &.{ "commit", "-q", "-m", "base" });
     try p.both(io, &.{ "tag", "base" });
     const patch = comptime creation("new.txt");
-    const options: apply_mod.Options = .{ .target = .cached, .three_way = true, .filters = null, .programs = null };
+    const options: apply_mod.Options = .{ .target = .cached, .three_way = true, .grants = .none };
     try compare(&p, io, patch, &.{ "--cached", "--3way" }, options);
     try reset(&p, io);
     try p.write(io, "new.txt", "changed\n");
@@ -987,7 +987,7 @@ test "a three-way rename or copy onto a file no object holds is refused, and ont
     for ([_][]const u8{ renamed, copied }) |head| {
         const patch = try std.mem.concat(gpa, u8, &.{ head, body });
         defer gpa.free(patch);
-        const options: apply_mod.Options = .{ .three_way = true, .filters = null, .programs = null };
+        const options: apply_mod.Options = .{ .three_way = true, .grants = .none };
         // the index's own file, unchanged
         try p.write(io, "dir/moved.txt", "tracked\n");
         try p.both(io, &.{ "add", "-A" });
@@ -1031,7 +1031,7 @@ test "a three-way merge follows the merge and conflict-marker-size attributes as
     for (variants) |v| {
         for (names) |name| try p.write(io, name, "one\nours\nthree\n");
         try p.both(io, &.{ "add", "-A" });
-        try compare(&p, io, patch, v.args, .{ .three_way = true, .resolve = v.resolve, .filters = null, .programs = null });
+        try compare(&p, io, patch, v.args, .{ .three_way = true, .resolve = v.resolve, .grants = .none });
         try reset(&p, io);
     }
     // A driver that is a program is refused by name, with nothing written.
@@ -1043,7 +1043,7 @@ test "a three-way merge follows the merge and conflict-marker-size attributes as
     defer gpa.free(before);
     var repo = try Repository.open(gpa, io, p.ours.dir, .{});
     defer repo.deinit(io);
-    try expect.failure(error.UnsupportedMergeDriver, apply_mod.apply(gpa, io, &repo, patch, .{ .three_way = true, .filters = null, .programs = null }));
+    try expect.failure(error.UnsupportedMergeDriver, apply_mod.apply(gpa, io, &repo, patch, .{ .three_way = true, .grants = .none }));
     const after = try snapshot(gpa, io, &p.ours);
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
@@ -1065,7 +1065,7 @@ test "a patch with CRLF lines applies to a file in another encoding and to one w
     try p.both(io, &.{ "checkout", "-q", "--", "x.id" });
     const encoded = "diff --git a/x.rc b/x.rc\n--- a/x.rc\n+++ b/x.rc\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n";
     const named = "diff --git a/x.id b/x.id\n--- a/x.id\n+++ b/x.id\n@@ -1,3 +1,3 @@\n $Id$\r\n-two\r\n+TWO\r\n three\r\n";
-    try compare(&p, io, encoded ++ named, &.{}, .{ .filters = null, .programs = null });
+    try compare(&p, io, encoded ++ named, &.{}, .{ .grants = .none });
     const changed = try p.ours.readFile(io, "x.rc");
     defer gpa.free(changed);
     try std.testing.expectEqualStrings(comptime utf16("one\r\nTWO\r\nthree\r\n"), changed);
@@ -1105,7 +1105,7 @@ test "a file a required filter writes goes through it, and where it cannot run t
     defer drivers.deinit(io);
     const before = try snapshot(gpa, io, &p.ours);
     defer gpa.free(before);
-    for ([_]apply_mod.Options{ .{ .filters = null, .programs = null }, .{ .target = .index, .filters = null, .programs = null }, .{ .target = .index, .filters = &drivers, .programs = null } }) |options| {
+    for ([_]apply_mod.Options{ .{ .grants = .none }, .{ .target = .index, .grants = .none }, .{ .target = .index, .grants = .{ .programs = null, .hooks = null, .filters = .{ .drivers = &drivers } } } }) |options| {
         try expect.failure(error.UnsupportedAttribute, apply_mod.apply(gpa, io, &repo, patch, options));
         const after = try snapshot(gpa, io, &p.ours);
         defer gpa.free(after);
@@ -1114,7 +1114,7 @@ test "a file a required filter writes goes through it, and where it cannot run t
 
     try p.git.writeFile(io, ".git/relic-test.patch", patch);
     try p.git.exec(io, &.{ "apply", "--index", ".git/relic-test.patch" });
-    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .index, .filters = &drivers, .programs = .{ .environ = p.ours.environMap() } });
+    var outcome = try apply_mod.apply(gpa, io, &repo, patch, .{ .target = .index, .grants = .{ .programs = .{ .environ = p.ours.environMap() }, .hooks = null, .filters = .{ .drivers = &drivers } } });
     defer outcome.deinit();
     try std.testing.expect(outcome.clean());
     const theirs = try snapshot(gpa, io, &p.git);
@@ -1164,7 +1164,7 @@ test "a write that fails brings back every file the patch renamed or deleted, wi
         defer repo.deinit(io);
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
-        if (apply_mod.apply(gpa, io, &repo, patch, .{ .filters = &drivers, .programs = .{ .environ = r.environMap() }, .diagnostics = &diagnostic })) |applied| {
+        if (apply_mod.apply(gpa, io, &repo, patch, .{ .grants = .{ .programs = .{ .environ = r.environMap() }, .hooks = null, .filters = .{ .drivers = &drivers } }, .diagnostics = &diagnostic })) |applied| {
             var outcome = applied;
             outcome.deinit();
             return error.TestUnexpectedResult;

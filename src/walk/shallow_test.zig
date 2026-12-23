@@ -154,12 +154,12 @@ test "a shallow clone is the one git makes, cut by depth, by date and by ref, in
     var since_arg_buf: [64]u8 = undefined;
     const since_arg = try std.mem.print(&since_arg_buf, "--shallow-since={d}", .{since});
     const cases = [_]Case{
-        .{ .git_args = &.{"--depth=1"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 1 } },
-        .{ .git_args = &.{"--depth=3"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 3 } },
-        .{ .git_args = &.{ "--depth=2", "--no-single-branch" }, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2, .single_branch = false } },
-        .{ .git_args = &.{ "--depth=2", "--branch=side" }, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2, .branch = "side" } },
-        .{ .git_args = &.{since_arg}, .options = .{ .means = testnet.means(null), .who = test_who, .shallow_since = @import("../text.zig").date.timestamp(since) } },
-        .{ .git_args = &.{"--shallow-exclude=light"}, .options = .{ .means = testnet.means(null), .who = test_who, .shallow_exclude = &.{"light"} } },
+        .{ .git_args = &.{"--depth=1"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 1, .hooks = null } },
+        .{ .git_args = &.{"--depth=3"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 3, .hooks = null } },
+        .{ .git_args = &.{ "--depth=2", "--no-single-branch" }, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2, .single_branch = false, .hooks = null } },
+        .{ .git_args = &.{ "--depth=2", "--branch=side" }, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2, .branch = "side", .hooks = null } },
+        .{ .git_args = &.{since_arg}, .options = .{ .means = testnet.means(null), .who = test_who, .shallow_since = @import("../text.zig").date.timestamp(since), .hooks = null } },
+        .{ .git_args = &.{"--shallow-exclude=light"}, .options = .{ .means = testnet.means(null), .who = test_who, .shallow_exclude = &.{"light"}, .hooks = null } },
     };
     for ([_]bool{ true, false }) |v2| {
         const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .protocol_v2 = v2 });
@@ -284,7 +284,7 @@ test "a shallow clone over ssh is git's, and one from a path is a whole local cl
     defer twins.deinit(gpa, io);
     const out = try testremote.gitInputEnv(gpa, io, twins.tmp.dir, &env, &.{ "clone", "-q", "--depth=2", url, twins.git_path }, "", true);
     gpa.free(out);
-    var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{ .who = test_who, .depth = 2, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{ .who = test_who, .depth = 2, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .hooks = null });
     repo.deinit(io);
     try expectSameShallow(gpa, io, twins.by_git, twins.by_relic);
 
@@ -298,7 +298,7 @@ test "a shallow clone over ssh is git's, and one from a path is a whole local cl
     gpa.free(cloned);
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var plain = try clone_mod.clone(gpa, io, path, local.by_relic, .{ .means = testnet.means(null), .who = test_who, .depth = 1, .warnings = &warnings });
+    var plain = try clone_mod.clone(gpa, io, path, local.by_relic, .{ .means = testnet.means(null), .who = test_who, .depth = 1, .warnings = &warnings, .hooks = null });
     plain.deinit(io);
     try expectSameShallow(gpa, io, local.by_git, local.by_relic);
     try testing.expectEqualStrings("--depth", warnings.items.items[0].ignored_for_local);

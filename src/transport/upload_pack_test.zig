@@ -576,6 +576,7 @@ test "a date or an exclusion that leaves no commit to send is refused, as git's 
             .config = &config,
             .shallow_since = case.since,
             .shallow_exclude = case.exclude,
+            .hooks = null,
         }));
     };
 }
@@ -695,9 +696,9 @@ test "relic clones and fetches over file:// through its own upload-pack, and ign
 
     const Case = struct { git_args: []const []const u8, options: clone_mod.Options };
     for ([_]Case{
-        .{ .git_args = &.{"--depth=2"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2 } },
-        .{ .git_args = &.{"--filter=blob:none"}, .options = .{ .means = testnet.means(null), .who = test_who, .filter = "blob:none" } },
-        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .who = test_who } },
+        .{ .git_args = &.{"--depth=2"}, .options = .{ .means = testnet.means(null), .who = test_who, .depth = 2, .hooks = null } },
+        .{ .git_args = &.{"--filter=blob:none"}, .options = .{ .means = testnet.means(null), .who = test_who, .filter = "blob:none", .hooks = null } },
+        .{ .git_args = &.{}, .options = .{ .means = testnet.means(null), .who = test_who, .hooks = null } },
     }) |case| {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
@@ -736,7 +737,7 @@ test "relic clones and fetches over file:// through its own upload-pack, and ign
     defer tmp.cleanup();
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    var repo = try clone_mod.clone(gpa, io, bare, tmp.dir, .{ .means = testnet.means(null), .who = test_who, .depth = 1, .warnings = &warnings });
+    var repo = try clone_mod.clone(gpa, io, bare, tmp.dir, .{ .means = testnet.means(null), .who = test_who, .depth = 1, .warnings = &warnings, .hooks = null });
     repo.deinit(io);
     try expect.equal(@as(usize, 1), warnings.items.items.len);
     const text = try warnings.items.items[0].message(warnings.arena.allocator());
@@ -794,7 +795,7 @@ test "git and relic clone over HTTP from relic's upload-pack, one request at a t
         defer c.close(io);
         var config = try config_mod.Config.parseText(gpa, if (std.mem.eql(u8, version, "0")) "[protocol]\nversion = 0\n" else "", .command);
         defer config.deinit();
-        var options: clone_mod.Options = .{ .who = test_who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config };
+        var options: clone_mod.Options = .{ .who = test_who, .checkout = false, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null };
         for (extra) |arg| {
             if (std.mem.eql(u8, arg, "--depth=2")) options.depth = 2;
             if (std.mem.eql(u8, arg, "--filter=blob:none")) options.filter = "blob:none";

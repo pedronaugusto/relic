@@ -76,7 +76,7 @@ test "CVE-2019-1387, t7450-bad-git-dotfiles 'git dirs of sibling submodules must
     var repo = try repo_mod.Repository.open(gpa, io, c.dir, .{ .discover = false });
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &c };
-    if (submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .programs = null })) |_| {
+    if (submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .programs = null, .hooks = null })) |_| {
         return error.TestUnexpectedResult;
     } else |err| switch (err) {
         error.GitDirInsideGitDir, error.TransportFailed => {},

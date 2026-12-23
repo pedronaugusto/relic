@@ -43,7 +43,8 @@ const signing_mod = @import("../object/signing.zig");
 const hooks_mod = @import("../hooks.zig");
 const commit_hooks_mod = @import("../commit/commit_hooks.zig");
 const notes = @import("../commit/notes.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const strategy = @import("../merge/strategy.zig");
 const reset = @import("../worktree/reset.zig");
 const head_mod = @import("../repo/head.zig");
@@ -205,10 +206,12 @@ pub const Options = struct {
     /// The upstream as it was given, which `pre-rebase` is told. The full
     /// object name when `null`.
     upstream_name: ?[]const u8 = null,
-    /// The hooks to run, or `null` for none: `pre-rebase`, `post-checkout`
-    /// when `onto` is checked out, `prepare-commit-msg` and `post-commit`
-    /// around each commit, and `post-rewrite` at the end, as git runs them.
-    hooks: ?*hooks_mod.Runner = null,
+    /// The hooks git runs, `pre-rebase`, `post-checkout` when `onto` is
+    /// checked out, `prepare-commit-msg` and `post-commit` around each
+    /// commit, and `post-rewrite` at the end; the filters the merged files
+    /// go through, as `three_way.Options.grants` has them; and the
+    /// permission to run both and the `exec` lines.
+    grants: Grants,
     /// `false` skips `pre-rebase`: `--no-verify`.
     verify: bool = true,
     /// Whether and how the commits are signed: `-S`, `-S<key>`,
@@ -271,9 +274,6 @@ pub const Options = struct {
     /// `strategy.Settings.apply` reads them. Kept in `strategy_opts`
     /// between steps, with `strategy` naming ort as git's rebase does.
     strategy_options: []const []const u8 = &.{},
-    /// The filter drivers and relic's own LFS the merged files go through,
-    /// as `Repository.loadFilters` gives them: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers,
     /// `null` asks `merge.conflictStyle`.
     conflict_style: ?merge.ConflictStyle = null,
     /// `--exec`: commands to run after each commit.
@@ -285,8 +285,6 @@ pub const Options = struct {
     /// Stage what a recorded resolution resolves: `--rerere-autoupdate`,
     /// `--no-rerere-autoupdate`, or `rerere.autoUpdate` when `null`.
     rerere_autoupdate: ?bool = null,
-    /// The permission to run `exec` lines, and the filters' programs.
-    programs: ?program.Programs,
     /// Where what an `exec` line prints goes as it runs.
     exec_output: ExecOutput = .inherit,
     /// Where messages a person would edit go.
@@ -523,7 +521,7 @@ const Run = struct {
 
     /// How the index and the working tree are moved from commit to commit.
     fn moving(r: *const Run) three_way.Options {
-        return .{ .filters = r.options.filters, .programs = r.options.programs, .blocked = r.options.blocked };
+        return .{ .grants = r.options.grants, .blocked = r.options.blocked };
     }
 
     fn head(r: *Run) Error!head_mod.Head {
@@ -1211,16 +1209,15 @@ fn resolveTip(r: *Run) Error!Tip {
 pub const CleanOptions = struct {
     /// Where a refusal writes the path that caused it.
     blocked: ?*three_way.Blocked = null,
-    /// The filter drivers a changed file is read through and the permission
-    /// to run their programs, as `Options.filters` and `Options.programs`:
-    /// without them such a file is `error.UnsupportedAttribute` where its
-    /// filter is required, and is read unfiltered where it is not.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The filters a changed file is read through, as `Options.grants` has
+    /// them: without them such a file is `error.UnsupportedAttribute` where
+    /// its filter is required, and is read unfiltered where it is not. No
+    /// hook runs here.
+    grants: Grants,
 
     /// The ones a rebase was given.
     pub fn of(options: Options) CleanOptions {
-        return .{ .blocked = options.blocked, .filters = options.filters, .programs = options.programs };
+        return .{ .blocked = options.blocked, .grants = options.grants };
     }
 };
 
@@ -1245,13 +1242,13 @@ pub fn requireClean(gpa: Allocator, io: Io, repo: *Repository, options: CleanOpt
 /// `index`: the one status every check a rebase makes is read from.
 fn changesIn(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index, options: CleanOptions) Error!worktree.Status {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     return worktree.status(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{
         .rules = state.rules(),
         .head_tree = try repo.headTree(io),
         .untracked = .no,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     });
 }
 
@@ -1333,13 +1330,16 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: 
     if ((try inProgress(io, repo)) or try state_file.exists(io, repo.gitDirectory(), Backend.apply.dir())) return error.RebaseInProgress;
     r.backend = try backendOf(&r);
     if ((try merging.inProgress(io, repo)) or (try sequencer.inProgress(io, repo)) != null) return error.OperationInProgress;
-    if (options.exec.len != 0 and options.programs == null) return error.ExecNotPermitted;
+    if (options.exec.len != 0 and options.grants.programs == null) return error.ExecNotPermitted;
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    r.options.grants = held.grants();
 
     const tip = try resolveTip(&r);
     const onto = options.onto orelse upstream;
     const onto_name = options.onto_name orelse try r.hex(onto);
     if (options.autostash orelse configured_autostash) {
-        r.autostash = try stash.createAutostash(io, repo, autostashPlace(&r), .{ .who = options.who, .filters = options.filters, .programs = options.programs });
+        r.autostash = try stash.createAutostash(io, repo, autostashPlace(&r), .{ .who = options.who, .grants = r.options.grants });
     }
     if (r.backend == .apply) return startApply(&r, upstream, tip, onto, onto_name) catch |err| return failedStart(&r, err);
     const begun = begin(&r, upstream, tip, onto, onto_name) catch |err| return failedStart(&r, err);
@@ -1376,9 +1376,7 @@ fn restoreAutostash(r: *Run, apply: bool) Error!?stash.Restored {
     return stash.restoreAutostash(r.io, r.repo, autostashPlace(r), .{
         .who = r.options.who,
         .apply = apply,
-        .hooks = r.options.hooks,
-        .filters = r.options.filters,
-        .programs = r.options.programs,
+        .grants = r.options.grants,
     });
 }
 
@@ -1416,7 +1414,7 @@ fn prepare(r: *Run, upstream: Oid, tip: Tip, onto: Oid) Error!bool {
     }
 
     // `pre-rebase` may refuse, before anything is written.
-    if (options.hooks) |runner| {
+    if (options.grants.hooks) |runner| {
         if (options.verify) _ = try runner.preRebase(io, options.upstream_name orelse try r.hex(upstream), options.branch);
     }
 
@@ -1479,7 +1477,7 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
     try filterUpdateRefs(r, tip.head_name);
     // A sheet that runs a program is refused before anything moves, not
     // halfway through it.
-    if (options.programs == null) {
+    if (options.grants.programs == null) {
         for (r.items.items) |item| {
             if (item.command == .exec) return error.ExecNotPermitted;
         }
@@ -1671,7 +1669,7 @@ fn checkoutOnto(r: *Run, base: Oid, orig_head: Oid, onto_name: []const u8) Error
     try r.repo.refStore().root().write(r.repo.allocator(), r.io, .orig_head, orig_head);
     const log = try r.reflogMessage("start", try r.arena.print("checkout {s}", .{onto_name}));
     try head_mod.detach(r.io, r.repo, h.oid, base, .{ .who = r.options.who, .message = log });
-    if (r.options.hooks) |runner| _ = try runner.postCheckout(r.io, h.oid orelse Oid.zero(r.repo.objectFormat()), base, .branch);
+    if (r.options.grants.hooks) |runner| _ = try runner.postCheckout(r.io, h.oid orelse Oid.zero(r.repo.objectFormat()), base, .branch);
 }
 
 /// Switch to the branch being rebased when there is nothing else to do:
@@ -2076,8 +2074,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
             .algorithm = .histogram,
         },
         .strategy_options = r.options.strategy_options,
-        .filters = r.options.filters,
-        .programs = r.options.programs,
+        .grants = r.options.grants,
         .blocked = r.options.blocked,
     });
     defer outcome.deinit();
@@ -2088,7 +2085,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
     // A rebase takes care of the commit itself, so a conflict leaves no
     // `CHERRY_PICK_HEAD`, as git's leaves none. rerere runs on the stop.
     if (!outcome.isClean()) {
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .grants = r.options.grants });
         return .conflict;
     }
     if (command == .pick or command == .reword or command == .edit) {
@@ -2160,7 +2157,7 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
     // sign-off, unless `commit.cleanup` says otherwise; an edited message
     // is cleaned of comments as an editor's is.
     const cleanup = message.uncut(try message.sequencerCleanup(repo.configuration()) orelse message.sequencerDefault(r.options.signoff));
-    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.hooks, .verify = r.options.verify });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.grants.hooks, .verify = r.options.verify });
     // An edited message is `git commit -n -e`'s: its hooks see the author
     // and the editor the person has.
     var edit_env = try commit_hooks.env(arena, author);
@@ -2315,7 +2312,7 @@ fn reword(r: *Run, reflog_action: []const u8) Error!void {
     const current = try readSource(r, head.oid.?);
     // `git commit --amend` behind an editor: all four of its hooks, told
     // the commit it amends, with the author it keeps.
-    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, r.io, r.repo, .{ .runner = r.options.hooks, .verify = true });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, r.io, r.repo, .{ .runner = r.options.grants.hooks, .verify = true });
     var e = try commit_hooks.env(r.arena, current.commit.author);
     e.editor = true;
     if (commit_hooks.runner) |runner| _ = try runner.preCommit(r.io, e);
@@ -2537,7 +2534,7 @@ fn copyLines(r: *Run, out: *std.ArrayList(u8), text: []const u8, commented: bool
 /// `exec`: run the command line through `sh`, from the caller's
 /// environment; stop if it fails or leaves changes behind.
 fn doExec(r: *Run, command_line: []const u8) Error!?Outcome {
-    const programs = r.options.programs orelse return error.ExecNotPermitted;
+    const programs = r.options.grants.programs orelse return error.ExecNotPermitted;
     const wt = r.repo.workDirectory() orelse return error.BareRepository;
     var outcome = try program.run(r.gpa, r.io, programs, .{
         .argv = &.{command_line},
@@ -2614,7 +2611,7 @@ fn doReset(r: *Run, arg: []const u8) Error!void {
     var locked_index = try r.repo.lockIndex(r.io);
     defer locked_index.deinit(r.io);
     const index = &locked_index.index;
-    try reset.toTree(r.gpa, r.io, r.repo, .{ .index = index, .tree = try r.repo.commitTree(r.io, target), .mode = .merge, .blocked = r.options.blocked, .filters = r.options.filters, .programs = r.options.programs });
+    try reset.toTree(r.gpa, r.io, r.repo, .{ .index = index, .tree = try r.repo.commitTree(r.io, target), .mode = .merge, .blocked = r.options.blocked, .grants = r.options.grants });
     try locked_index.commit(r.io);
     var h = try r.head();
     defer h.deinit(r.gpa);
@@ -2863,8 +2860,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
             .algorithm = .histogram,
         },
         .strategy_options = r.options.strategy_options,
-        .filters = r.options.filters,
-        .programs = r.options.programs,
+        .grants = r.options.grants,
         .blocked = r.options.blocked,
     }) catch |err| {
         // As git's, a merge that never began leaves its heads and no
@@ -2879,7 +2875,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);
         for (copied) |*c| c.path = try r.arena.dupe(u8, c.path);
         r.conflicts = copied;
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = r.arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = r.arena, .autoupdate = r.options.rerere_autoupdate, .grants = r.options.grants });
         if (item.commit) |original| try errorWithPatch(r, original, false) else if (r.have_message and !(try r.hasState("message"))) try r.state("message", r.msg.items);
         _ = r.items.orderedRemove(0);
         return finishOutcome(r, .stopped, .conflict, item.commit);
@@ -2952,11 +2948,9 @@ fn mergeAsGitMerge(r: *Run, item: todo.Item, merge_heads: []const Oid, author: o
         .message = r.msg.items,
         .strategy_options = r.options.strategy_options,
         .conflict_style = r.options.conflict_style,
-        .filters = r.options.filters,
-        .programs = r.options.programs,
+        .grants = r.options.grants,
         .signing = r.options.signing,
         .diagnostics = r.options.diagnostics,
-        .hooks = r.options.hooks,
         .blocked = r.options.blocked,
         .rerere_autoupdate = r.options.rerere_autoupdate,
     });
@@ -3109,7 +3103,7 @@ fn tellRewritten(r: *Run, rewritten: []const Rewritten) Error!void {
             else => {},
         };
     }
-    if (r.options.hooks) |runner| {
+    if (r.options.grants.hooks) |runner| {
         if (try r.readState("rewritten-list")) |list| {
             if (list.len != 0) _ = try runner.run(io, "post-rewrite", .{ .args = &.{"rebase"}, .input = list });
         }
@@ -3208,9 +3202,7 @@ fn amOptions(r: *Run) Error!am.Options {
         .rebasing = true,
         .mboxrd = true,
         .reflog_action = try r.arena.print("{s} (pick)", .{r.action()}),
-        .filters = r.options.filters,
-        .programs = r.options.programs,
-        .hooks = r.options.hooks,
+        .grants = r.options.grants,
         .signing = r.options.signing,
         .signoff = r.options.signoff,
     };
@@ -3331,8 +3323,12 @@ fn loadBareRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Erro
 
 /// Continue the rebase that stopped, whoever stopped it: commit what is
 /// staged, as git does, and carry on down the sheet.
-pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostics);
+pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    diagnostic.reset(given.diagnostics);
+    var held: Granted = try .init(io, repo, given.grants);
+    defer held.deinit(io);
+    var options = given;
+    options.grants = held.grants();
     if ((try backendInProgress(io, repo)) == .apply) {
         var r = try loadBareRun(gpa, io, repo, options);
         errdefer freeRun(&r);
@@ -3444,7 +3440,7 @@ fn commitStagedChanges(r: *Run) Error!void {
     const proposed = (try r.readState("message")).?;
     // `git commit -n -e -F message`: only the message hooks around it, an
     // editor's as the person's editor left it.
-    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, io, repo, .{ .runner = r.options.hooks, .verify = false });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, io, repo, .{ .runner = r.options.grants.hooks, .verify = false });
     var hook_env: hooksEnv = null;
     var shown = proposed;
     if (commit_hooks.runner) |runner| {
@@ -3532,7 +3528,7 @@ fn amendFinalFixup(r: *Run, h: head_mod.Head, final: FinalFixup) Error!void {
     const head_oid = h.oid.?;
     const source = try readSource(r, head_oid);
     const author = source.commit.author;
-    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, io, repo, .{ .runner = r.options.hooks, .verify = false });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(r.arena, io, repo, .{ .runner = r.options.grants.hooks, .verify = false });
     var hook_env: hooksEnv = null;
     var shown = source.commit.message;
     if (commit_hooks.runner) |runner| {
@@ -3573,8 +3569,12 @@ const hooksEnv = ?hooks_mod.Runner.CommitEnv;
 
 /// Leave out the instruction that stopped, with whatever it changed, and
 /// carry on: `--skip`.
-pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostics);
+pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    diagnostic.reset(given.diagnostics);
+    var held: Granted = try .init(io, repo, given.grants);
+    defer held.deinit(io);
+    var options = given;
+    options.grants = held.grants();
     if ((try backendInProgress(io, repo)) == .apply) {
         var r = try loadBareRun(gpa, io, repo, options);
         errdefer freeRun(&r);
@@ -3583,7 +3583,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         try rerere.clear(gpa, io, repo);
         var locked_index = try repo.lockIndex(io);
         defer locked_index.deinit(io);
-        try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked, .filters = options.filters, .programs = options.programs });
+        try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
         try merging.removeMergeState(io, repo, options.who);
         return skipApply(&r);
@@ -3597,7 +3597,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
         var locked_index = try repo.lockIndex(io);
         defer locked_index.deinit(io);
         const index = &locked_index.index;
-        try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked, .filters = options.filters, .programs = options.programs });
+        try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
         try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head);
         try repo.refStore().root().delete(repo.allocator(), io, .revert_head);
@@ -3609,8 +3609,12 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
 /// Stop the rebase and put the branch, `HEAD`, the index and the working
 /// tree back where they were when it began: `--abort`. The autostash is
 /// then brought back: what became of it, or `null` when there was none.
-/// Of `options`, `who`, `hooks`, `filters` and `programs` are read.
-pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!?stash.Restored {
+/// Of `options`, `who` and `grants` are read.
+pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!?stash.Restored {
+    var held: Granted = try .init(io, repo, given.grants);
+    defer held.deinit(io);
+    var options = given;
+    options.grants = held.grants();
     const who = options.who;
     var r = try loadBareRun(gpa, io, repo, options);
     defer freeRun(&r);
@@ -3621,7 +3625,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, tip.orig_head), .mode = .hard, .blocked = null, .filters = options.filters, .programs = options.programs });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, tip.orig_head), .mode = .hard, .blocked = null, .grants = options.grants });
     try locked_index.commit(io);
     const target = tip.head_name orelse try r.hex(tip.orig_head);
     const log = try r.reflogMessage("abort", try r.arena.print("returning to {s}", .{target}));
@@ -3659,7 +3663,7 @@ fn resetBranch(r: *Run, branch: []const u8, orig_head: Oid, log: []const u8) Err
 /// Forget the rebase and leave `HEAD`, the index and the working tree as
 /// they are: `--quit`. The autostash goes on the stash list unapplied:
 /// `.stored`, or `null` when there was none. Of `options`, `who` and
-/// `hooks` are read.
+/// the hooks of `grants` are read.
 pub fn quit(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!?stash.Restored {
     var r = try loadBareRun(gpa, io, repo, options);
     defer freeRun(&r);

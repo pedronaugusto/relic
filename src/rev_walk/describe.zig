@@ -43,9 +43,8 @@ const walk_commit = @import("../walk/commit.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
 const glob_mod = @import("../text.zig").glob;
 const worktree = @import("../checkout/checkout.zig");
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
 const gitlink = @import("../discover.zig").gitlink;
-const program = @import("../process.zig").program;
 const warning = @import("../report.zig").warning;
 const sorting = @import("../sorting.zig");
 
@@ -94,12 +93,10 @@ pub const Options = struct {
     /// `HEAD` is not the commit recorded, its content is not looked at and
     /// no ignore setting is read.
     submodules: ?*worktree.SubmoduleProbe = null,
-    /// The filter drivers a file whose stat changed is compared through,
-    /// from `Repository.loadFilters`. Without them a file under a required
-    /// filter cannot be compared, and the others are taken as they are.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the programs `filters` names.
-    programs: ?program.Programs,
+    /// The filters a file whose stat changed is compared through. With none
+    /// a file under a required filter cannot be compared, and the others are
+    /// taken as they are. No hook runs here.
+    grants: Grants,
     /// Where git's warnings go: a tag whose object calls itself by another
     /// name.
     warnings: ?*warning.Warnings = null,
@@ -577,7 +574,7 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var index = try repo.openIndex(io);
     defer index.deinit();
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var submodules: Submodules = .init(gpa, wt, options.submodules);
     defer submodules.deinit();
@@ -586,7 +583,7 @@ fn isDirty(gpa: Allocator, io: Io, repo: *Repository, head_oid: Oid, options: Op
         .head_tree = try repo.commitTree(io, head_oid),
         .untracked = .no,
         .submodules = &submodules.interface,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     });
     defer status.deinit();
     const unreadable = submodules.unreadable orelse return !status.isClean();
@@ -1238,29 +1235,29 @@ test "describe names every commit as git describe does, under every option" {
 
     const Case = struct { args: []const []const u8, options: Options };
     const cases = [_]Case{
-        .{ .args = &.{}, .options = .{ .filters = null, .programs = null } },
-        .{ .args = &.{"--tags"}, .options = .{ .tags = true, .filters = null, .programs = null } },
-        .{ .args = &.{"--all"}, .options = .{ .all = true, .filters = null, .programs = null } },
-        .{ .args = &.{"--long"}, .options = .{ .long = true, .filters = null, .programs = null } },
-        .{ .args = &.{"--abbrev=0"}, .options = .{ .abbrev = 0, .filters = null, .programs = null } },
-        .{ .args = &.{"--abbrev=12"}, .options = .{ .abbrev = 12, .filters = null, .programs = null } },
-        .{ .args = &.{"--abbrev=2"}, .options = .{ .abbrev = 2, .filters = null, .programs = null } },
-        .{ .args = &.{"--candidates=1"}, .options = .{ .candidates = 1, .filters = null, .programs = null } },
-        .{ .args = &.{ "--candidates=2", "--tags" }, .options = .{ .candidates = 2, .tags = true, .filters = null, .programs = null } },
-        .{ .args = &.{"--exact-match"}, .options = .{ .candidates = 0, .filters = null, .programs = null } },
-        .{ .args = &.{ "--exact-match", "--tags" }, .options = .{ .candidates = 0, .tags = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--match", "v0*" }, .options = .{ .match = &.{"v0*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--exclude", "v1*", "--tags" }, .options = .{ .exclude = &.{"v1*"}, .tags = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--all", "--match", "s*" }, .options = .{ .all = true, .match = &.{"s*"}, .filters = null, .programs = null } },
-        .{ .args = &.{"--first-parent"}, .options = .{ .first_parent = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--first-parent", "--tags" }, .options = .{ .first_parent = true, .tags = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--match", "none*", "--always" }, .options = .{ .match = &.{"none*"}, .always = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--match", "none*" }, .options = .{ .match = &.{"none*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--long", "--abbrev=0" }, .options = .{ .long = true, .abbrev = 0, .filters = null, .programs = null } },
-        .{ .args = &.{"--contains"}, .options = .{ .contains = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--contains", "--all" }, .options = .{ .contains = true, .all = true, .filters = null, .programs = null } },
-        .{ .args = &.{ "--contains", "--match", "v0*" }, .options = .{ .contains = true, .match = &.{"v0*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--contains", "--always", "--exclude", "v*" }, .options = .{ .contains = true, .always = true, .exclude = &.{"v*"}, .filters = null, .programs = null } },
+        .{ .args = &.{}, .options = .{ .grants = .none } },
+        .{ .args = &.{"--tags"}, .options = .{ .tags = true, .grants = .none } },
+        .{ .args = &.{"--all"}, .options = .{ .all = true, .grants = .none } },
+        .{ .args = &.{"--long"}, .options = .{ .long = true, .grants = .none } },
+        .{ .args = &.{"--abbrev=0"}, .options = .{ .abbrev = 0, .grants = .none } },
+        .{ .args = &.{"--abbrev=12"}, .options = .{ .abbrev = 12, .grants = .none } },
+        .{ .args = &.{"--abbrev=2"}, .options = .{ .abbrev = 2, .grants = .none } },
+        .{ .args = &.{"--candidates=1"}, .options = .{ .candidates = 1, .grants = .none } },
+        .{ .args = &.{ "--candidates=2", "--tags" }, .options = .{ .candidates = 2, .tags = true, .grants = .none } },
+        .{ .args = &.{"--exact-match"}, .options = .{ .candidates = 0, .grants = .none } },
+        .{ .args = &.{ "--exact-match", "--tags" }, .options = .{ .candidates = 0, .tags = true, .grants = .none } },
+        .{ .args = &.{ "--match", "v0*" }, .options = .{ .match = &.{"v0*"}, .grants = .none } },
+        .{ .args = &.{ "--exclude", "v1*", "--tags" }, .options = .{ .exclude = &.{"v1*"}, .tags = true, .grants = .none } },
+        .{ .args = &.{ "--all", "--match", "s*" }, .options = .{ .all = true, .match = &.{"s*"}, .grants = .none } },
+        .{ .args = &.{"--first-parent"}, .options = .{ .first_parent = true, .grants = .none } },
+        .{ .args = &.{ "--first-parent", "--tags" }, .options = .{ .first_parent = true, .tags = true, .grants = .none } },
+        .{ .args = &.{ "--match", "none*", "--always" }, .options = .{ .match = &.{"none*"}, .always = true, .grants = .none } },
+        .{ .args = &.{ "--match", "none*" }, .options = .{ .match = &.{"none*"}, .grants = .none } },
+        .{ .args = &.{ "--long", "--abbrev=0" }, .options = .{ .long = true, .abbrev = 0, .grants = .none } },
+        .{ .args = &.{"--contains"}, .options = .{ .contains = true, .grants = .none } },
+        .{ .args = &.{ "--contains", "--all" }, .options = .{ .contains = true, .all = true, .grants = .none } },
+        .{ .args = &.{ "--contains", "--match", "v0*" }, .options = .{ .contains = true, .match = &.{"v0*"}, .grants = .none } },
+        .{ .args = &.{ "--contains", "--always", "--exclude", "v*" }, .options = .{ .contains = true, .always = true, .exclude = &.{"v*"}, .grants = .none } },
     };
     for (cases) |case| {
         for (f.commits.items) |c| {
@@ -1298,10 +1295,10 @@ test "describe's --match and --exclude cross a slash, as git's wildmatch without
     defer repo.deinit(io);
     const Case = struct { args: []const []const u8, rev: []const u8, options: Options };
     for ([_]Case{
-        .{ .args = &.{ "--match", "rel*" }, .rev = "HEAD", .options = .{ .match = &.{"rel*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .exclude = &.{"rel*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--contains", "--match", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .match = &.{"rel*"}, .filters = null, .programs = null } },
-        .{ .args = &.{ "--contains", "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .exclude = &.{"rel*"}, .filters = null, .programs = null } },
+        .{ .args = &.{ "--match", "rel*" }, .rev = "HEAD", .options = .{ .match = &.{"rel*"}, .grants = .none } },
+        .{ .args = &.{ "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .exclude = &.{"rel*"}, .grants = .none } },
+        .{ .args = &.{ "--contains", "--match", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .match = &.{"rel*"}, .grants = .none } },
+        .{ .args = &.{ "--contains", "--exclude", "rel*" }, .rev = "HEAD~1", .options = .{ .contains = true, .exclude = &.{"rel*"}, .grants = .none } },
     }) |case| {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
@@ -1337,7 +1334,7 @@ test "describe --all names a commit after a tag object under any ref, as git doe
         defer repo.deinit(io);
         const expected = try gitSays(gpa, io, &r, &.{ "describe", "--all", "HEAD" });
         defer gpa.free(expected);
-        const got = try relicSays(gpa, io, &repo, "HEAD", .{ .all = true, .filters = null, .programs = null });
+        const got = try relicSays(gpa, io, &repo, "HEAD", .{ .all = true, .grants = .none });
         defer gpa.free(got);
         try std.testing.expectEqualStrings(expected, got);
         try r.exec(io, &.{ "update-ref", "-d", ref });
@@ -1364,12 +1361,12 @@ test "describe --contains names a commit behind any number of merges" {
 
     var repo = try Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
-    const last = try describe(gpa, io, &repo, "last", .{ .contains = true, .filters = null, .programs = null });
+    const last = try describe(gpa, io, &repo, "last", .{ .contains = true, .grants = .none });
     defer gpa.free(last);
     try expect.equal("v1".len + merges * "^2".len, last.len);
     try std.testing.expect(std.mem.startsWith(u8, last, "v1^2^2"));
     try std.testing.expect(std.mem.endsWith(u8, last, "^2^2"));
-    const root = try describe(gpa, io, &repo, "last~1", .{ .contains = true, .filters = null, .programs = null });
+    const root = try describe(gpa, io, &repo, "last~1", .{ .contains = true, .grants = .none });
     defer gpa.free(root);
     try std.testing.expectEqualStrings("v1~1", root);
 }
@@ -1402,7 +1399,7 @@ test "describe --contains reads the commits from the tags down to the one asked 
             if (with_graph) try r.exec(io, &.{ "commit-graph", "write", "--reachable" });
             var repo = try Repository.open(gpa, faults.io(), r.dir, .{});
             defer repo.deinit(faults.io());
-            var d = try Describer.init(gpa, faults.io(), &repo, .{ .contains = true, .filters = null, .programs = null });
+            var d = try Describer.init(gpa, faults.io(), &repo, .{ .contains = true, .grants = .none });
             defer d.deinit();
             faults.reset();
             const name = try d.describe(faults.io(), oid);
@@ -1429,25 +1426,25 @@ test "describe names a blob after the first commit that holds it, and a dirty HE
         defer gpa.free(blob);
         const expected = try gitSays(gpa, io, &f.r, &.{ "describe", blob });
         defer gpa.free(expected);
-        const got = try relicSays(gpa, io, &repo, blob, .{ .filters = null, .programs = null });
+        const got = try relicSays(gpa, io, &repo, blob, .{ .grants = .none });
         defer gpa.free(got);
         try std.testing.expectEqualStrings(expected, got);
     }
     const tree = try f.r.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(tree);
-    try expect.failure(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{ .filters = null, .programs = null }));
+    try expect.failure(error.NotCommitOrBlob, describe(gpa, io, &repo, tree, .{ .grants = .none }));
 
     var warnings: warning.Warnings = .init(gpa);
     defer warnings.deinit();
-    const misnamed = try describe(gpa, io, &repo, f.commits.items[0][1], .{ .warnings = &warnings, .filters = null, .programs = null });
+    const misnamed = try describe(gpa, io, &repo, f.commits.items[0][1], .{ .warnings = &warnings, .grants = .none });
     defer gpa.free(misnamed);
     // `alias` names a tag object that calls itself `real`, on c1.
     try std.testing.expect(warnings.items.items.len == 1);
 
-    const clean = try head(gpa, io, &repo, .{ .dirty = "-dirty", .filters = null, .programs = null });
+    const clean = try head(gpa, io, &repo, .{ .dirty = "-dirty", .grants = .none });
     defer gpa.free(clean);
     try f.r.writeFile(io, "c7", "changed");
-    for ([_]Options{ .{ .dirty = "-dirty", .filters = null, .programs = null }, .{ .dirty = ".mod", .filters = null, .programs = null }, .{ .broken = "-broken", .filters = null, .programs = null } }, [_][]const []const u8{
+    for ([_]Options{ .{ .dirty = "-dirty", .grants = .none }, .{ .dirty = ".mod", .grants = .none }, .{ .broken = "-broken", .grants = .none } }, [_][]const []const u8{
         &.{ "describe", "--dirty" }, &.{ "describe", "--dirty=.mod" }, &.{ "describe", "--broken" },
     }) |options, args| {
         const expected = try gitSays(gpa, io, &f.r, args);

@@ -138,10 +138,10 @@ fn mergesName(m: commit_diff.Merges) []const u8 {
 fn ours(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case, given: commit_diff.Options, header: []const u8) ![]u8 {
     var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    var drivers: ?filter.Drivers = if (given.programs != null) try repo.loadFilters(io, .{}) else null;
+    var drivers: ?filter.Drivers = if (given.grants.programs != null) try repo.loadFilters(io, .{}) else null;
     defer if (drivers) |*d| d.deinit(io);
     var options = given;
-    if (drivers) |*d| options.filters = d;
+    if (drivers) |*d| options.grants.filters = .{ .drivers = d };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const commit = try oidOf(gpa, io, git, case.rev);
@@ -182,7 +182,7 @@ fn expectDiffTree(gpa: Allocator, io: Io, git: *testgit.Repo, case: Case) !void 
     const mine = try ours(gpa, io, git, case, .{ .tree = .{
         .renames = if (case.renames) .{} else null,
         .paths = if (spec) |*s| s else null,
-    }, .filters = null, .programs = case.programs }, "");
+    }, .grants = .{ .programs = case.programs, .hooks = null, .filters = .none } }, "");
     defer gpa.free(mine);
     std.testing.expectEqualStrings(theirs, mine) catch |err| {
         std.debug.print("case: {s} {s} root={} renames={} path={?s}\n", .{ case.rev, mergesName(case.merges), case.root, case.renames, case.path });
@@ -220,7 +220,7 @@ test "a commit's diff by every --diff-merges format is git diff-tree's, remerge 
     defer sink.deinit();
     for ([_][]const u8{ "main", "octopus" }) |rev| {
         const commit = try oidOf(gpa, io, &git, rev);
-        try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .filters = null, .programs = null }));
+        try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &sink.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .grants = .none }));
     }
 }
 
@@ -244,9 +244,9 @@ test "a merge a shallow repository ends at has no parents to be combined with or
     const commit = try oidOf(gpa, io, &git, "merged");
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .{ .combined = .{ .dense = false } } }, .{ .filters = null, .programs = null });
+    try commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .{ .combined = .{ .dense = false } } }, .{ .grants = .none });
     try std.testing.expectEqualStrings("", out.written());
-    try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .filters = null, .programs = null }));
+    try expect.failure(error.NotATwoParentMerge, commit_diff.write(gpa, io, &out.writer, .{ .repo = &repo, .commit = commit, .part = .remerge }, .{ .grants = .none }));
 }
 
 test "-m shows what log.diffMerges names, as git log -m -p writes it" {
@@ -273,8 +273,7 @@ test "-m shows what log.diffMerges names, as git log -m -p writes it" {
         const options: commit_diff.Options = .{
             .diff = try diff.configured(config, .{}),
             .tree = .{ .renames = (try diff.RenameSettings.read(config)).options() },
-            .filters = null,
-            .programs = null,
+            .grants = .none,
         };
         const merges = try commit_diff.configured(config);
         const body_text = try ours(gpa, io, &git, .{ .rev = "merged", .merges = merges }, options, "X\n\n");

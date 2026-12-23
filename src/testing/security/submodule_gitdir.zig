@@ -59,7 +59,7 @@ test "CVE-2019-1349, t7450-bad-git-dotfiles 'prevent git~1 squatting on Windows'
     defer repo.deinit(io);
     var t: hostile.GitClone = .{ .git = &c };
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null }));
+    try expect.failure(error.DirectoryNotEmpty, submodule.update(gpa, io, &repo, .{ .init = true, .transport = t.seam(), .refusal = &refusal, .programs = null, .hooks = null }));
     try std.testing.expectEqualStrings("d/a", refusal.path());
     try expect.equal(@as(u32, 0), t.clones);
     try expect.failure(error.FileNotFound, c.dir.access(io, "d/a/.git", .{}));

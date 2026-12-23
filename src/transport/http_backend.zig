@@ -84,7 +84,7 @@ pub const Options = struct {
     programs: ?program.Programs,
     /// `receive_pack.Options.filters`, whose default is the repository's own
     /// drivers.
-    filters: ?*const submodule.FilterLoader = null,
+    filters: submodule.FilterSource = .configured,
     caller: *Caller,
 };
 

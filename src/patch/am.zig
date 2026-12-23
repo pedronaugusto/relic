@@ -37,8 +37,8 @@ const repo_mod = @import("../repo/repo.zig");
 const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const head_mod = @import("../repo/head.zig");
 const message = @import("../object/message.zig");
 const mailinfo = @import("../mail/mail.zig");
@@ -151,14 +151,10 @@ pub const Options = struct {
     quiet: bool = false,
     /// What is passed to `apply`.
     apply: ApplyOptions = .{},
-    /// The filter drivers and relic's own LFS the mails' files are read and
-    /// written through, as `Repository.loadFilters` gives them. `null`
-    /// passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
-    /// The hooks; `null` runs none.
-    hooks: ?*hooks_mod.Runner = null,
+    /// The hooks, and the filters the mails' files are read and written
+    /// through. With none a required one is refused and any other passed
+    /// over.
+    grants: Grants,
     /// `--no-verify`: `applypatch-msg` and `pre-applypatch` are not run.
     verify: bool = true,
     /// Signing, `commit.gpgSign` deciding by default.
@@ -385,7 +381,7 @@ fn applyWords(a: Allocator, o: ApplyOptions) Allocator.Error![]const []const u8 
 
 /// `apply` options from `git apply` words, as `am` passes them.
 fn applyOptionsFrom(a: Allocator, words: []const []const u8) Error!apply_mod.Options {
-    var o: apply_mod.Options = .{ .target = .index, .filters = null, .programs = null };
+    var o: apply_mod.Options = .{ .target = .index, .grants = .none };
     var limits: std.ArrayList(apply_mod.Limit) = .empty;
     for (words) |w| {
         if (std.mem.startsWith(u8, w, "--whitespace=")) {
@@ -429,6 +425,9 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     defer mail_arena.deinit();
     const config = repo.configuration();
     var s: Session = .{ .gpa = gpa, .a = mail_arena.allocator(), .mail = &mail_arena, .kept = a, .io = io, .repo = repo, .options = options, .rebasing = options.rebasing };
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    s.options.grants = held.grants();
 
     const format: Format = if (options.mboxrd) .mboxrd else if (mailboxes.len == 0) .mbox else try detectFormat(mailboxes[0]);
 
@@ -737,7 +736,7 @@ fn absolutePath(s: *Session, name: []const u8) Error![]const u8 {
 }
 
 fn runHook(s: *Session, event: []const u8, args: []const []const u8) Error!bool {
-    const runner = s.options.hooks orelse return true;
+    const runner = s.options.grants.hooks orelse return true;
     const ran = try runner.run(s.io, event, .{ .args = args });
     return ran.failure == null;
 }
@@ -773,8 +772,7 @@ fn applyPatch(s: *Session, outcome_conflicts: *[]const []const u8) Error!Applied
         // apply's default under am is warn, as git apply's is
         break :blk null;
     };
-    options.filters = s.options.filters;
-    options.programs = s.options.programs;
+    options.grants = s.options.grants;
     if (apply_mod.apply(s.gpa, s.io, s.repo, patch, options)) |result| {
         var r = result;
         defer r.deinit();
@@ -904,8 +902,7 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
     var outcome = try three_way.apply(gpa, io, repo, .{ .index = current, .base = base_tree, .ours = our_tree, .theirs = their_tree }, .{
         .blob = .{ .algorithm = .histogram, .labels = .{ .ours = "HEAD", .base = "constructed fake ancestor", .theirs = label } },
         .directory_renames = .off,
-        .filters = s.options.filters,
-        .programs = s.options.programs,
+        .grants = s.options.grants,
     });
     defer outcome.deinit();
     try locked_current.commit(io);
@@ -913,7 +910,7 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
         // merge-ort's `merge_switch_to_result` records the conflicted
         // result; `am` never removes it.
         try repo.refStore().root().write(repo.allocator(), io, .auto_merge, outcome.auto_merge);
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null, .filters = s.options.filters, .programs = s.options.programs });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null, .grants = s.options.grants });
         var paths: std.ArrayList([]const u8) = .empty;
         for (outcome.conflicts) |c| try paths.append(s.kept, try s.kept.dupe(u8, c.path));
         conflicts.* = paths.items;
@@ -1112,7 +1109,7 @@ fn rewriteDone(s: *Session) Error!void {
         error.Canceled => return error.Canceled,
         else => {},
     };
-    if (s.options.hooks) |runner| _ = try runner.run(s.io, "post-rewrite", .{ .args = &.{"rebase"}, .input = text });
+    if (s.options.grants.hooks) |runner| _ = try runner.run(s.io, "post-rewrite", .{ .args = &.{"rebase"}, .input = text });
 }
 
 /// `git am --continue`: commit what the index holds for the patch the
@@ -1123,6 +1120,9 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     var mail_arena: std.heap.ArenaAllocator = .init(gpa);
     defer mail_arena.deinit();
     var s = try load(gpa, .{ .kept = &arena_instance, .mail = &mail_arena }, io, repo, options);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    s.options.grants = held.grants();
     if (s.msg == null or s.author_name == null) return error.MalformedState;
     var index = try repo.openIndex(io);
     defer index.deinit();
@@ -1130,7 +1130,7 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         if (!(options.allow_empty and try isEmptyOrMissing(&s, "patch"))) return error.NothingToCommit;
     }
     if (hasUnmerged(&index)) return error.UnmergedIndex;
-    var rr = try rerere.run(gpa, io, repo, &index, .{ .filters = options.filters, .programs = options.programs });
+    var rr = try rerere.run(gpa, io, repo, &index, .{ .grants = s.options.grants });
     rr.deinit();
     try doCommit(&s);
     try next(&s);
@@ -1146,6 +1146,9 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     var mail_arena: std.heap.ArenaAllocator = .init(gpa);
     defer mail_arena.deinit();
     var s = try load(gpa, .{ .kept = &arena_instance, .mail = &mail_arena }, io, repo, options);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    s.options.grants = held.grants();
     try rerere.clear(gpa, io, repo);
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
@@ -1153,7 +1156,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .filters = options.filters, .programs = options.programs });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .grants = s.options.grants });
     try locked_index.commit(io);
     // A skipped commit is rewritten as the commit it was skipped on.
     if (s.rebasing) try recordRewritten(&s, head.oid orelse return error.MalformedState);
@@ -1190,7 +1193,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    reset.toTree(gpa, io, repo, .{ .index = index, .tree = target_tree, .mode = .merge, .filters = options.filters, .programs = options.programs }) catch |err| switch (err) {
+    reset.toTree(gpa, io, repo, .{ .index = index, .tree = target_tree, .mode = .merge, .grants = options.grants }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten => return error.LocalChangesWouldBeOverwritten,
         else => |e| return e,
     };

@@ -14,8 +14,8 @@ const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const granted = @import("../repo/granted.zig");
 const fs = @import("../fs/fs.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const odb_mod = @import("../odb/odb.zig");
@@ -45,13 +45,10 @@ pub const Options = struct {
     /// looks for it. Without `programs` of its own it runs its filters with
     /// the ones below.
     submodules: submodule.StatusProbe.ProbeOptions = .{ .programs = null },
-    /// The filter drivers and relic's own LFS a file whose stat changed is
-    /// compared through, and `.gitmodules` staged through, as
-    /// `Repository.loadFilters` gives them. `null` passes every driver over
-    /// and refuses a required one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters a file whose stat changed is compared through, and
+    /// `.gitmodules` staged through. With none a required one is refused and
+    /// any other passed over. No hook runs here.
+    grants: Grants,
 };
 
 /// What `remove` did, or refused. Release it with `deinit`.
@@ -155,13 +152,13 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     outcome.sparse_only = try sparse_only.toOwnedSlice(arena);
     if (!seen_any) return outcome;
 
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var rules = state.rules();
     // `.gitmodules` is staged whether or not a rule ignores it.
     rules.ignore = null;
     for (picked.items) |p| if (p.gitlink) {
-        if (!try submodule.gitmodulesStaged(gpa, io, repo, index, .{ .filters = options.filters, .programs = options.programs })) return error.GitmodulesNotStaged;
+        if (!try submodule.gitmodulesStaged(gpa, io, repo, index, .{ .grants = .{ .programs = options.grants.programs, .hooks = null, .filters = granted.lent(rules.filters) } })) return error.GitmodulesNotStaged;
         break;
     };
 
@@ -181,7 +178,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
         if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) {
             var gitmodules = try pathspec_mod.parse(gpa, &.{".gitmodules"});
             defer gitmodules.deinit();
-            _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.programs, .paths = &gitmodules, .stage_deletions = false });
+            _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.grants.programs, .paths = &gitmodules, .stage_deletions = false });
         }
     };
     try locked.commit(io);
@@ -311,7 +308,7 @@ const LocalCheck = struct {
             .index = c.index,
             .entry = entry,
             .db = c.repo.objectDatabase(),
-            .programs = c.options.programs,
+            .programs = c.options.grants.programs,
         }, c.rules);
     }
 
@@ -323,7 +320,7 @@ const LocalCheck = struct {
         if (asked.* == null) {
             var options = c.options.submodules;
             options.for_removal = true;
-            options.programs = options.programs orelse c.options.programs;
+            options.programs = options.programs orelse c.options.grants.programs;
             asked.* = try submodule.StatusProbe.init(c.gpa, c.io, c.repo, c.index, options);
         }
         const state = try asked.*.?.probe().inspect(c.io, entry.path, entry.oid);

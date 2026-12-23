@@ -45,7 +45,7 @@ const attributes = @import("../patterns.zig").attributes;
 const driver_mod = @import("../diff/driver.zig");
 const convert = @import("../checkout/convert.zig");
 const input = @import("../checkout/input.zig");
-const content_filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const pretty = @import("../pretty/pretty.zig");
 const message = @import("../object/message.zig");
@@ -86,7 +86,7 @@ pub const Error = error{
     /// A compression level past 9 for a zip or for gzip made here: git's
     /// "Argument not supported for format".
     LevelNotSupported,
-    /// A tar filter's command is to run and no `Options.programs` was
+    /// A tar filter's command is to run and no `Options.grants.programs` was
     /// given to run it with.
     FilterNotRun,
     /// The filter's command failed: git's "'<command>' filter reported
@@ -195,15 +195,13 @@ pub const Options = struct {
     /// Minutes east of UTC that the zip's DOS times are written in: git
     /// writes the machine's local time.
     zip_offset_minutes: i32 = 0,
-    /// The programs filters run through, and the signature programs
-    /// `%G?` in an `export-subst` file asks of a signed commit. Without it
-    /// a filter is passed over, and a required one refuses the archive.
-    programs: ?program.Programs,
-    /// The filter drivers a file's `filter` attribute names, as
-    /// `Repository.loadFilters` gives them with a caller's own LFS. It has a
-    /// default because `null` passes nothing over: it takes the ones the
-    /// configuration defines, each a program.
-    filters: ?*const content_filter.Drivers = null,
+    /// The filters the archived files go through, git's being the ones the
+    /// configuration defines, and the permission to run their programs, a
+    /// tar filter's command, and the signature programs `%G?` in an
+    /// `export-subst` file asks of a signed commit. A filter that may not
+    /// run is passed over, and a required one refuses the archive. No hook
+    /// runs here.
+    grants: Grants,
     /// Where a tar filter's own diagnostics go; `null` is this process's
     /// standard error, as git's filter writes to git's.
     filter_messages: ?*Io.Writer = null,
@@ -868,7 +866,7 @@ const Walk = struct {
         if (wk.mailmap == null and hasPlaceholder(format, "ac", "NEL")) wk.mailmap = try mailmap_mod.Mailmap.load(wk.gpa, wk.io, wk.repo);
         if (wk.decorations == null and (hasPlaceholder(format, "", "dD") or std.mem.find(u8, format, "%(decorate") != null))
             wk.decorations = try pretty.Decorations.load(wk.gpa, wk.io, wk.repo, .{});
-        if (wk.signer == null and hasPlaceholder(format, "", "G")) if (wk.options.programs) |programs| {
+        if (wk.signer == null and hasPlaceholder(format, "", "G")) if (wk.options.grants.programs) |programs| {
             wk.signer = try signing.Signer.init(wk.gpa, wk.io, wk.repo.configuration(), wk.repo.topDirectory(), programs);
         };
         return .{
@@ -1134,7 +1132,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     // `attr.tree` has no say, and the working tree's as a checkin does.
     // Nothing is written into the repository, which may only be served.
     var state = try repo.loadWorktree(io, .{
-        .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .configured,
+        .filters = options.grants.filters,
         .attributes = .global,
     });
     defer state.deinit(io);
@@ -1152,7 +1150,7 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
         .kind = db.objectFormat(),
         .core = rules.core,
         .filters = rules.filters,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     });
     defer conv.deinit(io);
 
@@ -1258,7 +1256,7 @@ const Filter = struct {
     fn finish(f: *Filter, gpa: Allocator, io: Io, options: Options, w: *Io.Writer) Error!void {
         if (f.gzip != null) return f.gzip_writer.finish();
         const line = f.command orelse return;
-        const programs = options.programs orelse return error.FilterNotRun;
+        const programs = options.grants.programs orelse return error.FilterNotRun;
         var command: std.ArrayList(u8) = .empty;
         defer command.deinit(gpa);
         try command.appendSlice(gpa, line);

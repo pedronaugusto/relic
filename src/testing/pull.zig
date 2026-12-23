@@ -98,8 +98,8 @@ const Clones = struct {
             .autostash = given.autostash,
             .reflog_action = given.action,
             .fetch = .{ .means = .none, .who = who, .refspecs = given.refspecs },
-            .merge = .{ .who = who, .filters = null, .programs = null },
-            .rebasing = .{ .who = who, .filters = null, .programs = null },
+            .merge = .{ .who = who, .grants = .none },
+            .rebasing = .{ .who = who, .grants = .none },
         });
     }
 

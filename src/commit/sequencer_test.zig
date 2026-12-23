@@ -59,7 +59,7 @@ test "a sequence of picks holds its sheet once, not what is left of it at every 
     try pair.git.exec(io, &.{ "cherry-pick", "main..topic" });
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    var outcome = try sequencer.pick(gpa, io, &repo, commits.items, .{ .who = who, .filters = null, .programs = null });
+    var outcome = try sequencer.pick(gpa, io, &repo, commits.items, .{ .who = who, .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(outcome.stopped == null);
     try history.expectSameState(&pair, io, &.{ "sequencer/todo", "CHERRY_PICK_HEAD", "MERGE_MSG" }, &.{ "HEAD", "refs/heads/main" });

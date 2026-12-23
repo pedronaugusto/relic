@@ -2,8 +2,8 @@
 //!
 //! A hook is a program a person put in the repository, so running one is the
 //! caller's decision: an operation that could run a hook takes a
-//! `?*Runner`, and `null` runs nothing, which is what relic did before it ran
-//! anything. A `Runner` carries the permission (`program.Programs`), where
+//! `?*Runner`, most of them in `repo.Grants.hooks`, and `null` runs none.
+//! A `Runner` carries the permission (`program.Programs`), where
 //! the hooks are looked for, and where they run.
 //!
 //! git looks in `core.hooksPath` when it is set and in the shared `hooks/`

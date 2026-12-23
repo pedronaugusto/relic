@@ -42,8 +42,7 @@ const strategy = @import("strategy.zig");
 const convert = @import("../checkout/convert.zig");
 const attributes = @import("../patterns.zig").attributes;
 const sparse = @import("../patterns.zig").sparse;
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
 const diff = @import("../diff/diff.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
@@ -88,12 +87,10 @@ pub const Options = struct {
     blob: merge.BlobOptions = .{ .algorithm = .histogram },
     /// The `-X` words, in the order given: `strategy.Settings.apply`.
     strategy_options: []const []const u8 = &.{},
-    /// The filter drivers and relic's own LFS the merged files are written
-    /// through, and renormalized through, as `Repository.loadFilters` gives
-    /// them. `null` passes every driver over and refuses a required one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters the merged files are written through, and renormalized
+    /// through. With none a required one is refused and any other passed
+    /// over. No hook runs here.
+    grants: Grants,
     /// Where a refusal writes the path that caused it.
     blocked: ?*Blocked = null,
     /// Keep the inner merges' messages, as git does at
@@ -247,7 +244,7 @@ fn run(
     // it; without one, every entry is compared.
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
 
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var machinery: Machinery = undefined;
     try machinery.init(gpa, arena, io, repo, wt, .{ .rules = state.rules(), .options = options });
@@ -301,7 +298,7 @@ pub fn fastForward(
     if (repo.workDirectory() == null) return error.BareRepository;
     try readyIndex(io, repo.objectDatabase(), index, options.blocked);
     const exact = try indexDiffers(arena, io, repo.objectDatabase(), index, inputs.old) == null;
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     return carry(gpa, io, repo, index, &arena_instance, inputs.old, state.rules(), .{
         .tree = inputs.new,
@@ -333,7 +330,7 @@ pub fn applyOctopus(
     try readyIndex(io, db, index, options.blocked);
     const ours = try repo.commitTree(io, head);
     try requireIndexIs(arena, io, db, index, ours, options.blocked);
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var merged = try octopus.commits(gpa, io, db, .{ .head = head, .heads = heads }, .{ .conflict_style = options.blob.conflict_style });
     defer merged.deinit();
@@ -451,7 +448,7 @@ fn carry(
         .kind = db.objectFormat(),
         .core = rules.core,
         .filters = rules.filters,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     });
     defer conv.deinit(io);
     try verifyConversions(arena, &conv, &write_attrs, .{ .paths = writes.items, .desired = &desired }, options.blocked);
@@ -569,7 +566,7 @@ fn verifyCarry(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.Verif
         .obstructions = &obstructions,
         .untracked = !options.dry_run,
         .replaced = replaced,
-        .programs = options.programs,
+        .programs = options.grants.programs,
     }) catch |err| {
         if (obstructions.first()) |path| {
             if (options.blocked) |b| b.set(path);
@@ -900,7 +897,7 @@ fn inMemory(gpa: Allocator, io: Io, repo: *Repository, what: InMemory, options: 
     const arena = arena_instance.allocator();
     // No file of the working tree is compared or written, so the repository
     // may be a bare one that is only read.
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none, .attributes = .global });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters, .attributes = .global });
     defer state.deinit(io);
     var machinery: Machinery = undefined;
     try machinery.init(gpa, arena, io, repo, repo.workDirectory(), .{ .rules = state.rules(), .options = options });
@@ -953,7 +950,7 @@ const Machinery = struct {
             .kind = repo.objectFormat(),
             .core = rules.core,
             .filters = rules.filters,
-            .programs = options.programs,
+            .programs = options.grants.programs,
         });
         errdefer m.normalizer.deinit(io);
         m.submodules = if (wt) |dir| .{ .gpa = gpa, .io = io, .wt = .of(dir) } else null;
@@ -1181,7 +1178,7 @@ test "a merge replaces ignored files where it puts a directory or a file, and le
     defer gpa.free(head.name);
     const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(side.name);
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .filters = null, .programs = null });
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(outcome.isClean());
     try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
@@ -1224,7 +1221,7 @@ test "a merge changes a file that was only touched, its blob with CRLF endings u
     defer gpa.free(head.name);
     const side = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(side.name);
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .filters = null, .programs = null });
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = head.oid, .theirs = side.oid }, .{ .grants = .none });
     defer outcome.deinit();
     try std.testing.expect(outcome.isClean());
     var buf: [16]u8 = undefined;
@@ -1261,7 +1258,7 @@ test "a merge reads the trees it changes, not the whole tree" {
 
     // Every object is in the one pack, and every read of one asks it.
     const before = repo.objectDatabase().stats.pack_scans;
-    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = ours.oid, .theirs = theirs.oid }, .{ .filters = null, .programs = null });
+    var outcome = try applyCommits(gpa, io, &repo, .{ .index = &index, .ours = ours.oid, .theirs = theirs.oid }, .{ .grants = .none });
     defer outcome.deinit();
     const reads = repo.objectDatabase().stats.pack_scans - before;
     try std.testing.expect(outcome.isClean());
@@ -1292,9 +1289,9 @@ fn mergeSide(gpa: Allocator, io: Io, r: *@import("../testing/git.zig").Repo, for
     const theirs = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(theirs.name);
     var outcome = if (forward)
-        try fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = try repo.commitTree(io, ours.oid), .new = try repo.commitTree(io, theirs.oid) }, .{ .blocked = blocked, .filters = null, .programs = null })
+        try fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = try repo.commitTree(io, ours.oid), .new = try repo.commitTree(io, theirs.oid) }, .{ .blocked = blocked, .grants = .none })
     else
-        try applyCommits(gpa, io, &repo, .{ .index = &locked.index, .ours = ours.oid, .theirs = theirs.oid }, .{ .blocked = blocked, .filters = null, .programs = null });
+        try applyCommits(gpa, io, &repo, .{ .index = &locked.index, .ours = ours.oid, .theirs = theirs.oid }, .{ .blocked = blocked, .grants = .none });
     errdefer outcome.deinit();
     try locked.commit(io);
     return outcome;

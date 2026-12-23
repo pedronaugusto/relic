@@ -1117,7 +1117,7 @@ test "a proxy given to a fetch or a clone stands over the configuration's and no
     }
     var target = testing.tmpDir(.{ .iterate = true });
     defer target.cleanup();
-    var cloned = try clone_mod.clone(gpa, io, plain, target.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url } });
+    var cloned = try clone_mod.clone(gpa, io, plain, target.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .proxy = .{ .url = proxy_url }, .hooks = null });
     defer cloned.deinit(io);
     const seen = try proxy.take(gpa);
     defer gpa.free(seen);
@@ -2051,7 +2051,7 @@ test "clone fetch and push cross each SOCKS tunnel as git crosses it, and a fetc
             defer gpa.free(theirs);
             var ours = testing.tmpDir(.{ .iterate = true });
             defer ours.cleanup();
-            var repo = try clone_mod.clone(gpa, io, url, ours.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config });
+            var repo = try clone_mod.clone(gpa, io, url, ours.dir, .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &config, .hooks = null });
             defer repo.deinit(io);
             const our_log = try proxy.take(gpa);
             defer gpa.free(our_log);
@@ -2981,26 +2981,26 @@ const lender_ref = [_]clone_mod.Reference{.{ .path = "LENDER" }};
 
 test "a clone with --recurse-submodules is git's: every submodule, the pathspecs active, and shallow submodules" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{} } },
-        .{ .git_args = &.{"--recurse-submodules=lib"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{"lib"} } },
-        .{ .git_args = &.{ "--recurse-submodules", "--shallow-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .shallow_submodules = true } },
+        .{ .git_args = &.{"--recurse-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .hooks = null } },
+        .{ .git_args = &.{"--recurse-submodules=lib"}, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{"lib"}, .hooks = null } },
+        .{ .git_args = &.{ "--recurse-submodules", "--shallow-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .shallow_submodules = true, .hooks = null } },
     });
 }
 
 test "a clone with --recurse-submodules is git's: filtered submodules, by the option and by clone.filterSubmodules, refused alone, and the lenders' own lending to them" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{ "--recurse-submodules", "--filter=blob:none", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .filter_submodules = true } },
-        .{ .git_args = &.{ "-c", "clone.filterSubmodules=true", "--recurse-submodules", "--filter=blob:none" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none" }, .config = &.{.{ .name = "clone.filterSubmodules", .value = "true" }} },
-        .{ .git_args = &.{ "--recurse-submodules", "--reference", "LENDER" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .reference = &lender_ref }, .lender = true },
-        .{ .git_args = &.{ "--recurse-submodules", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter_submodules = true }, .refused = error.FilterSubmodulesAlone },
+        .{ .git_args = &.{ "--recurse-submodules", "--filter=blob:none", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .filter_submodules = true, .hooks = null } },
+        .{ .git_args = &.{ "-c", "clone.filterSubmodules=true", "--recurse-submodules", "--filter=blob:none" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter = "blob:none", .hooks = null }, .config = &.{.{ .name = "clone.filterSubmodules", .value = "true" }} },
+        .{ .git_args = &.{ "--recurse-submodules", "--reference", "LENDER" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .reference = &lender_ref, .hooks = null }, .lender = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--also-filter-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .filter_submodules = true, .hooks = null }, .refused = error.FilterSubmodulesAlone },
     });
 }
 
 test "a clone with --recurse-submodules is git's: submodules at their remote-tracking branches, with and without recursing, and cloned two at a time" {
     try expectRecursiveClones(&.{
-        .{ .git_args = &.{ "--recurse-submodules", "--remote-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .remote_submodules = true }, .advanced = true },
-        .{ .git_args = &.{"--remote-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .remote_submodules = true }, .advanced = true },
-        .{ .git_args = &.{ "--recurse-submodules", "--jobs", "2" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .submodule_jobs = 2 }, .advanced = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--remote-submodules" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .remote_submodules = true, .hooks = null }, .advanced = true },
+        .{ .git_args = &.{"--remote-submodules"}, .options = .{ .means = testnet.means(null), .who = test_who, .remote_submodules = true, .hooks = null }, .advanced = true },
+        .{ .git_args = &.{ "--recurse-submodules", "--jobs", "2" }, .options = .{ .means = testnet.means(null), .who = test_who, .recurse_submodules = &.{}, .submodule_jobs = 2, .hooks = null }, .advanced = true },
     });
 }
 
@@ -3064,7 +3064,8 @@ test "a clone with --recurse-submodules writes the submodules' files through the
             .recurse_submodules = &.{},
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .user_config = .{ .pairs = &pairs },
-            .native_filters = &filters.interface,
+            .filters = .{ .loader = &filters.interface },
+            .hooks = null,
         });
         repo.deinit(io);
         // The superproject, `lib`, and `inner` in both.
@@ -3078,6 +3079,29 @@ test "a clone with --recurse-submodules writes the submodules' files through the
                 try testing.expectEqualStrings("REFS/HEADS/MAIN", written);
             }
         }
+
+        // None run where the caller says so: a required one refuses.
+        try root.deleteTree(io, "by-none");
+        try root.createDirPath(io, "by-none");
+        var bare_of_filters = try root.openDir(io, "by-none", .{ .iterate = true });
+        defer bare_of_filters.close(io);
+        const unfiltered = clone_mod.clone(gpa, io, super_url, bare_of_filters, .{
+            .who = test_who,
+            .recurse_submodules = &.{},
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .user_config = .{ .pairs = &pairs },
+            .filters = .none,
+            .hooks = null,
+        });
+        if (std.mem.eql(u8, required, "true")) {
+            try expect.failure(error.UnsupportedAttribute, unfiltered);
+            continue;
+        }
+        var stored = try unfiltered;
+        stored.deinit(io);
+        const as_stored = try root.readFileAlloc(io, "by-none/lib/inner/README", gpa, .limited(1 << 10));
+        defer gpa.free(as_stored);
+        try testing.expectEqualStrings("refs/heads/main", as_stored);
     }
 }
 
@@ -3297,6 +3321,7 @@ fn expectRemoteUpdates(cases: []const RemoteUpdate) !void {
             .transport = t.transport(),
             .refusal = &refusal,
             .programs = null,
+            .hooks = null,
         });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, by_git);
@@ -3364,7 +3389,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     {
         var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
         defer repo.deinit(io);
-        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .programs = null }));
+        try expect.failure(error.InvalidFetchJobs, submodule.update(gpa, io, &repo, .{ .transport = t.transport(), .programs = null, .hooks = null }));
     }
     try world.git(gpa, io, "by-relic", &.{ "config", "--unset", "submodule.fetchJobs" });
 
@@ -3372,7 +3397,7 @@ test "submodules cloned several at once: one whose clone fails twice is named an
     var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
     defer repo.deinit(io);
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal, .programs = null }));
+    try expect.failure(error.TransportFailed, submodule.update(gpa, io, &repo, .{ .jobs = 2, .who = test_who, .transport = t.transport(), .refusal = &refusal, .programs = null, .hooks = null }));
     try testing.expectEqualStrings("vendor/inner", refusal.path());
     try testing.expectEqualStrings(missing, refusal.setting());
     var kept = t.take(io);
@@ -3420,7 +3445,7 @@ test "a submodule whose clone fails is cloned again after the others, as git's u
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
         var refusal: submodule.Refusal = .{};
-        const updated = submodule.update(gpa, io, &repo, .{ .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal, .programs = null });
+        const updated = submodule.update(gpa, io, &repo, .{ .recursive = true, .jobs = jobs, .who = test_who, .transport = t.transport(), .warnings = &warnings, .refusal = &refusal, .programs = null, .hooks = null });
         {
             var kept = t.take(io);
             kept.auth_failure.deinit();
@@ -3497,7 +3522,7 @@ test "an update goes on past submodules whose checkout git refuses and fails at 
     var failed: submodule.Failed = .init(gpa);
     defer failed.deinit();
     var refusal: submodule.Refusal = .{};
-    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal, .programs = null }));
+    try expect.failure(error.LocalModifications, submodule.update(gpa, io, &repo, .{ .recursive = true, .who = test_who, .transport = t.transport(), .failed = &failed, .refusal = &refusal, .programs = null, .hooks = null }));
     try testing.expectEqualStrings("lib/inner", refusal.path());
     try expect.equal(named.items.len, failed.items.items.len);
     for (named.items, failed.items.items) |path, failure| {
@@ -3567,8 +3592,8 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
             .mode = case.mode,
             .reflog_action = reflog_action,
             .fetch = .{ .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .recurse_submodules = case.recurse },
-            .merge = .{ .who = test_who, .filters = null, .programs = null },
-            .rebasing = .{ .who = test_who, .filters = null, .programs = null },
+            .merge = .{ .who = test_who, .grants = .none },
+            .rebasing = .{ .who = test_who, .grants = .none },
             .submodule_transport = t.transport(),
         });
         if (case.refused) |err| {

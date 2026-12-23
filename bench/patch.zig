@@ -20,7 +20,7 @@ const Context = struct {
 
     fn check(c: *Context, units: u64) !void {
         for (0..units) |_| {
-            var outcome = try relic.patch.apply.apply(c.gpa, c.io, c.repo, c.applying, .{ .check = true, .filters = null, .programs = null });
+            var outcome = try relic.patch.apply.apply(c.gpa, c.io, c.repo, c.applying, .{ .check = true, .grants = .none });
             defer outcome.deinit();
             if (outcome.files.len != files or !outcome.clean()) return error.WrongAnswer;
             c.checksum +%= outcome.files.len;

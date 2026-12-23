@@ -82,7 +82,7 @@ pub const Options = struct {
     /// `--skip-foreground-tasks`: no `pack-refs` and no `reflog expire`.
     skip_foreground_tasks: bool = false,
     /// The `pre-auto-gc` hook's runner; `null` runs none.
-    hooks: ?*hooks_mod.Runner = null,
+    hooks: ?*hooks_mod.Runner,
     /// What runs `gc.recentObjectsHook`.
     programs: ?program.Programs,
     /// How each pack is built.

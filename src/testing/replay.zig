@@ -140,7 +140,7 @@ test "replay --onto moves the branches the revisions name, and prints them under
             try pair.ours.setConfig(io, "replay.refAction", "print");
             const want = try pair.git.run(io, &.{ "replay", "--ref-action=print", "--onto", "main", "main..topic" });
             defer gpa.free(want);
-            var shown = try run(&pair, io, topic_range, .{ .who = who, .filters = null, .programs = null });
+            var shown = try run(&pair, io, topic_range, .{ .who = who, .grants = .none });
             defer shown.deinit();
             try std.testing.expect(!shown.updated);
             const got = try printed(gpa, shown.updates);
@@ -149,7 +149,7 @@ test "replay --onto moves the branches the revisions name, and prints them under
             try pair.ours.exec(io, &.{ "config", "--unset", "replay.refAction" });
 
             try pair.git.exec(io, &.{ "replay", "--onto", "main", "main..topic" });
-            var moved = try run(&pair, io, topic_range, .{ .who = who, .filters = null, .programs = null });
+            var moved = try run(&pair, io, topic_range, .{ .who = who, .grants = .none });
             defer moved.deinit();
             try std.testing.expect(moved.updated);
             try expectSame(&pair, io, &logs);
@@ -167,18 +167,18 @@ test "replay --onto --contained moves every branch on a commit replayed; --ref m
             defer pair.deinit();
 
             try pair.git.exec(io, &.{ "replay", "--onto", "main", "--ref", "refs/heads/new", "main..topic" });
-            var one = try run(&pair, io, topic_range, .{ .who = who, .ref = "refs/heads/new", .filters = null, .programs = null });
+            var one = try run(&pair, io, topic_range, .{ .who = who, .ref = "refs/heads/new", .grants = .none });
             defer one.deinit();
             try expectSame(&pair, io, &(logs ++ .{"refs/heads/new"}));
 
             // A base found by its message.
             try pair.git.exec(io, &.{ "replay", "--onto", ":/three", "--ref", "refs/heads/found", "main..topic" });
-            var found = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = ":/three" } } }, .{ .who = who, .ref = "refs/heads/found", .filters = null, .programs = null });
+            var found = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = ":/three" } } }, .{ .who = who, .ref = "refs/heads/found", .grants = .none });
             defer found.deinit();
             try expectSame(&pair, io, &(logs ++ .{"refs/heads/found"}));
 
             try pair.git.exec(io, &.{ "replay", "--onto", "main", "--contained", "main..topic" });
-            var all = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .filters = null, .programs = null });
+            var all = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .grants = .none });
             defer all.deinit();
             try expectSame(&pair, io, &logs);
         }
@@ -195,12 +195,12 @@ test "replay --advance and --revert move the branch they name" {
             defer pair.deinit();
 
             try pair.git.exec(io, &.{ "replay", "--advance", "main", "main..topic" });
-            var advanced = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main" } }, .{ .who = who, .filters = null, .programs = null });
+            var advanced = try run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main" } }, .{ .who = who, .grants = .none });
             defer advanced.deinit();
             try expectSame(&pair, io, &logs);
 
             try pair.git.exec(io, &.{ "replay", "--revert", "main", "main~2..main" });
-            var reverted = try run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~2"}, .target = .{ .revert = "main" } }, .{ .who = who, .filters = null, .programs = null });
+            var reverted = try run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~2"}, .target = .{ .revert = "main" } }, .{ .who = who, .grants = .none });
             defer reverted.deinit();
             try expectSame(&pair, io, &logs);
         }
@@ -240,7 +240,7 @@ test "replay logs the refs it moves where core.logAllRefUpdates and a bare repos
                 try expect.equal(case.bare, repo.isBare());
                 for (refs) |ref| {
                     try pair.git.exec(io, &.{ "replay", "--onto", "main", "--ref", ref, "main..topic" });
-                    var moved = try replay.replay(gpa, io, &repo, topic_range, .{ .who = who, .ref = ref, .filters = null, .programs = null });
+                    var moved = try replay.replay(gpa, io, &repo, topic_range, .{ .who = who, .ref = ref, .grants = .none });
                     defer moved.deinit();
                     try same(&pair, io, &.{ "rev-parse", ref });
                     var theirs = try pair.git.capture(io, &.{ "reflog", "exists", ref });
@@ -266,17 +266,17 @@ test "replay moves a detached HEAD, and drops a commit left empty unless asked t
 
             // `three again` makes main's change again: dropped.
             try pair.git.exec(io, &.{ "replay", "--onto", "main", "main..HEAD" });
-            var dropped = try run(&pair, io, .{ .include = &.{"HEAD"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .filters = null, .programs = null });
+            var dropped = try run(&pair, io, .{ .include = &.{"HEAD"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .grants = .none });
             defer dropped.deinit();
             try expectSame(&pair, io, &.{ "HEAD", "refs/heads/again" });
 
-            var stopped = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .abort, .filters = null, .programs = null });
+            var stopped = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .abort, .grants = .none });
             defer stopped.deinit();
             try expect.equal(replay.Stop.Why.became_empty, stopped.stopped.?.why);
             try expect.equal(@as(usize, 0), stopped.updates.len);
 
             try pair.ours.setConfig(io, "replay.refAction", "print");
-            var kept = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .keep, .filters = null, .programs = null });
+            var kept = try run(&pair, io, .{ .include = &.{"again"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .empty = .keep, .grants = .none });
             defer kept.deinit();
             try std.testing.expect(kept.stopped == null and !kept.updated);
             try std.testing.expectEqualStrings("refs/heads/again", kept.updates[0].ref);
@@ -294,7 +294,7 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
             defer pair.deinit();
 
             try gitMayFail(io, &pair.git, &.{ "replay", "--onto", "main", "main..topic" });
-            var conflicted = try run(&pair, io, topic_range, .{ .who = who, .filters = null, .programs = null });
+            var conflicted = try run(&pair, io, topic_range, .{ .who = who, .grants = .none });
             defer conflicted.deinit();
             try expect.equal(replay.Stop.Why.conflicted, conflicted.stopped.?.why);
             try std.testing.expect(!conflicted.updated);
@@ -305,16 +305,16 @@ test "replay stops at a conflict with nothing moved, and refuses what git refuse
             try expectSame(&pair, io, &logs);
 
             const onto: replay.Target = .{ .onto = .{ .revision = "main" } };
-            try expect.failure(error.NoCommitsToReplay, run(&pair, io, .{ .include = &.{}, .target = onto }, .{ .who = who, .filters = null, .programs = null }));
-            try expect.failure(error.NotAReference, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main~1" } }, .{ .who = who, .filters = null, .programs = null }));
-            try expect.failure(error.MultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "mid" }, .exclude = &.{"main"}, .target = .{ .revert = "main" } }, .{ .who = who, .filters = null, .programs = null }));
-            try expect.failure(error.RefWithMultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "again" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .ref = "refs/heads/x", .filters = null, .programs = null }));
-            try expect.failure(error.InvalidRefName, run(&pair, io, topic_range, .{ .who = who, .ref = "heads/x", .filters = null, .programs = null }));
-            try expect.failure(error.RefWithContained, run(&pair, io, .{ .include = &.{"topic"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .ref = "refs/heads/x", .filters = null, .programs = null }));
+            try expect.failure(error.NoCommitsToReplay, run(&pair, io, .{ .include = &.{}, .target = onto }, .{ .who = who, .grants = .none }));
+            try expect.failure(error.NotAReference, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .advance = "main~1" } }, .{ .who = who, .grants = .none }));
+            try expect.failure(error.MultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "mid" }, .exclude = &.{"main"}, .target = .{ .revert = "main" } }, .{ .who = who, .grants = .none }));
+            try expect.failure(error.RefWithMultipleRanges, run(&pair, io, .{ .include = &.{ "topic", "again" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .ref = "refs/heads/x", .grants = .none }));
+            try expect.failure(error.InvalidRefName, run(&pair, io, topic_range, .{ .who = who, .ref = "heads/x", .grants = .none }));
+            try expect.failure(error.RefWithContained, run(&pair, io, .{ .include = &.{"topic"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .ref = "refs/heads/x", .grants = .none }));
             for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "merge", "-q", "--no-edit", "mid" });
-            try expect.failure(error.MergeCommit, run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~1"}, .target = .{ .onto = .{ .revision = "main~1" } } }, .{ .who = who, .filters = null, .programs = null }));
+            try expect.failure(error.MergeCommit, run(&pair, io, .{ .include = &.{"main"}, .exclude = &.{"main~1"}, .target = .{ .onto = .{ .revision = "main~1" } } }, .{ .who = who, .grants = .none }));
             try pair.ours.setConfig(io, "replay.refAction", "move");
-            try expect.failure(error.InvalidRefAction, run(&pair, io, topic_range, .{ .who = who, .filters = null, .programs = null }));
+            try expect.failure(error.InvalidRefAction, run(&pair, io, topic_range, .{ .who = who, .grants = .none }));
             // git refuses each of these too.
             pair.git.report_failures = false;
             for ([_][]const []const u8{
@@ -337,9 +337,9 @@ test "replay --linearize drops the merges and lays the rest out in a line, its b
             try Pair.init(gpa, io, &pair, format, mergeScript);
             defer pair.deinit();
             const onto: replay.Target = .{ .onto = .{ .revision = "main" } };
-            try expect.failure(error.MergeCommit, run(&pair, io, topic_range, .{ .who = who, .filters = null, .programs = null }));
-            try expect.failure(error.LinearizeWithContained, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .linearize = true, .filters = null, .programs = null }));
-            try expect.failure(error.LinearizeWithMultipleBranches, run(&pair, io, .{ .include = &.{ "topic", "side" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .linearize = true, .filters = null, .programs = null }));
+            try expect.failure(error.MergeCommit, run(&pair, io, topic_range, .{ .who = who, .grants = .none }));
+            try expect.failure(error.LinearizeWithContained, run(&pair, io, .{ .include = &.{"topic"}, .exclude = &.{"main"}, .target = .{ .onto = .{ .revision = "main", .contained = true } } }, .{ .who = who, .linearize = true, .grants = .none }));
+            try expect.failure(error.LinearizeWithMultipleBranches, run(&pair, io, .{ .include = &.{ "topic", "side" }, .exclude = &.{"main"}, .target = onto }, .{ .who = who, .linearize = true, .grants = .none }));
             pair.git.report_failures = false;
             for ([_][]const []const u8{
                 &.{ "replay", "--onto", "main", "main..topic" },
@@ -349,7 +349,7 @@ test "replay --linearize drops the merges and lays the rest out in a line, its b
             pair.git.report_failures = true;
 
             try pair.git.exec(io, &.{ "replay", "--linearize", "--onto", "main", "main..topic" });
-            var moved = try run(&pair, io, topic_range, .{ .who = who, .linearize = true, .filters = null, .programs = null });
+            var moved = try run(&pair, io, topic_range, .{ .who = who, .linearize = true, .grants = .none });
             defer moved.deinit();
             try std.testing.expect(moved.updated);
             try expectSame(&pair, io, &.{ "HEAD", "refs/heads/main", "refs/heads/topic", "refs/heads/side" });
@@ -415,7 +415,7 @@ test "replay with merge.renormalize merges through the filters, as git 2.56.1's 
         var drivers = try repo.loadFilters(io, .{});
         defer drivers.deinit(io);
         const programs: program.Programs = .{ .environ = &pair.env };
-        var moved = try replay.replay(gpa, io, &repo, topic_range, .{ .who = who, .filters = &drivers, .programs = programs });
+        var moved = try replay.replay(gpa, io, &repo, topic_range, .{ .who = who, .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
         defer moved.deinit();
         try expect.equal(renormalize, moved.stopped == null);
         try expectSame(&pair, io, &.{ "HEAD", "refs/heads/main", "refs/heads/topic" });

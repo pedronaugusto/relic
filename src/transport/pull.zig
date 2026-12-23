@@ -46,6 +46,7 @@ const merging = @import("../commit/merging.zig");
 const rebase = @import("../rebase/rebase.zig");
 const fetch_mod = @import("fetch.zig");
 const submodule = @import("../submodule/submodule.zig");
+const Granted = @import("../repo/granted.zig").Granted;
 const sub_changes = @import("../submodule/changes.zig");
 
 const Oid = hash.Oid;
@@ -176,7 +177,14 @@ const Plan = struct {
 
 /// Fetch from `remote` -- a configured remote or a URL, or `null` for the
 /// current branch's -- and bring what was fetched into the current branch.
-pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, options: Options) Self.Error!Outcome {
+pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, given: Options) Self.Error!Outcome {
+    var merge_held: Granted = try .init(io, repo, given.merge.grants);
+    defer merge_held.deinit(io);
+    var rebase_held: Granted = try .init(io, repo, given.rebasing.grants);
+    defer rebase_held.deinit(io);
+    var options = given;
+    options.merge.grants = merge_held.grants();
+    options.rebasing.grants = rebase_held.grants();
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -222,7 +230,10 @@ pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, opti
         .who = options.merge.who,
         .transport = options.submodule_transport,
         .programs = options.fetch.means.programs,
-        .rebasing = options.rebasing,
+        // Each submodule's own filters where the pull's are the
+        // configuration's.
+        .rebasing = given.rebasing,
+        .hooks = null,
         .reflog_action = plan.reflog_action,
         .warnings = options.fetch.warnings,
     });
@@ -512,8 +523,7 @@ fn moveWorkTree(io: Io, repo: *Repository, old: ?Oid, new: Oid, options: merging
     defer locked.deinit(io);
     var moved = try three_way.fastForward(repo.allocator(), io, repo, .{ .index = &locked.index, .old = old, .new = new }, .{
         .blocked = options.blocked,
-        .filters = options.filters,
-        .programs = options.programs,
+        .grants = options.grants,
     });
     defer moved.deinit();
     try locked.commit(io);

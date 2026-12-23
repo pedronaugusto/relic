@@ -70,6 +70,7 @@ const maintenance = @import("../maintenance/run.zig");
 const checkout = @import("../checkout/checkout.zig");
 const three_way = @import("../merge/three_way.zig");
 const submodule = @import("../submodule/submodule.zig");
+const Filters = @import("../repo/grants.zig").Filters;
 const signing = @import("../object/signing.zig");
 const local = @import("local.zig");
 const input = @import("input.zig");
@@ -104,12 +105,11 @@ pub const Options = struct {
     /// without them would skip whatever they check, a file with a required
     /// filter refuses the update, and any other filter is passed over.
     programs: ?program.Programs,
-    /// What loads the filters the files of a checked-out branch are
-    /// compared and written through when a push moves it
-    /// (`receive.denyCurrentBranch=updateInstead`). It has a default
-    /// because `null` passes nothing over: it takes the drivers the
-    /// repository's configuration names, as git does.
-    filters: ?*const submodule.FilterLoader = null,
+    /// The filters the files of a checked-out branch are compared and
+    /// written through when a push moves it
+    /// (`receive.denyCurrentBranch=updateInstead`): by default the drivers
+    /// the repository's configuration names, as git does.
+    filters: submodule.FilterSource = .configured,
     /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` as the server was started with
     /// it, which a hook reading the quarantine is handed after the
     /// repository's own.
@@ -1732,7 +1732,8 @@ pub const Server = struct {
             error.Canceled => return error.Canceled,
             else => return "Up-to-date check failed",
         };
-        defer filters.deinit(s.io);
+        defer if (filters) |*f| f.deinit(s.io);
+        const through: Filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none;
 
         // `update-index -q --refresh`: the index's lock, and no conflict.
         var locked = repo.lockIndex(s.io) catch |err| switch (err) {
@@ -1755,7 +1756,7 @@ pub const Server = struct {
         // `diff-index --quiet --cached --ignore-submodules HEAD`.
         const changes = deploy: {
             const wt_dir = repo.workDirectory() orelse break :deploy error.BareRepository;
-            var state = repo.loadWorktree(s.io, .{ .filters = .{ .drivers = &filters.drivers } }) catch |err| break :deploy err;
+            var state = repo.loadWorktree(s.io, .{ .filters = through }) catch |err| break :deploy err;
             defer state.deinit(s.io);
             var rules = state.rules();
             // Only tracked files are looked at.
@@ -1789,8 +1790,7 @@ pub const Server = struct {
         const moved = move: {
             const new_tree = repo.commitTree(s.io, new) catch |err| break :move err;
             var outcome = three_way.fastForward(s.gpa, s.io, repo, .{ .index = index, .old = head_tree, .new = new_tree }, .{
-                .filters = &filters.drivers,
-                .programs = s.options.programs,
+                .grants = .{ .programs = s.options.programs, .hooks = null, .filters = through },
             }) catch |err| break :move err;
             outcome.deinit();
             locked.commit(s.io) catch |err| break :move err;

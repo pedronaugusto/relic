@@ -226,7 +226,7 @@ test "core.sharedRepository reaches the shallow file, MERGE_RR, and LFS objects 
 
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
-        var outcome = try relic.merge.rerere.run(gpa, io, &repo, &locked.index, .{ .filters = null, .programs = null });
+        var outcome = try relic.merge.rerere.run(gpa, io, &repo, &locked.index, .{ .grants = .none });
         outcome.deinit();
         try expect.equal(file_mode, try modeOf(io, git_dir, "MERGE_RR"));
 

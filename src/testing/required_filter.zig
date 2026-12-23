@@ -17,8 +17,11 @@ const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const index_mod = @import("../index/index.zig");
 const repo_mod = @import("../repo/repo.zig");
+const Grants = @import("../repo/grants.zig").Grants;
 const worktree = @import("../checkout/checkout.zig");
 const reset = @import("../worktree/reset.zig");
+const merging = @import("../commit/merging.zig");
+const sequencer = @import("../commit/sequencer.zig");
 const stash = @import("../commit/stash.zig");
 const three_way = @import("../merge/three_way.zig");
 const describe = @import("../rev_walk/describe.zig");
@@ -63,9 +66,9 @@ fn stateOf(gpa: Allocator, io: Io, git: *testgit.Repo) ![]u8 {
     defer gpa.free(entries);
     const refs = try git.run(io, &.{ "for-each-ref", "--format=%(refname) %(objectname)" });
     defer gpa.free(refs);
-    const file = try git.readFile(io, "a.up");
-    defer gpa.free(file);
-    return std.mem.concat(gpa, u8, &.{ entries, refs, file });
+    const file = try git.readOptional(io, "a.up");
+    defer if (file) |text| gpa.free(text);
+    return std.mem.concat(gpa, u8, &.{ entries, refs, file orelse "(gone)" });
 }
 
 const Operation = enum {
@@ -76,10 +79,16 @@ const Operation = enum {
     write_paths,
     fast_forward,
     reset,
+    reset_merge,
+    merge,
+    cherry_pick,
     stash,
+    stash_create,
+    autostash,
     remove,
     describe,
     apply,
+    require_clean,
     rebase,
     archive,
     snapshot,
@@ -89,12 +98,22 @@ const Operation = enum {
     fn takesIndex(o: Operation) bool {
         return switch (o) {
             .status, .compare, .add, .checkout, .write_paths, .fast_forward, .reset => true,
-            .stash, .remove, .describe, .apply, .rebase, .archive, .snapshot => false,
+            .reset_merge, .merge, .cherry_pick, .stash, .stash_create, .autostash, .remove, .describe, .apply, .require_clean, .rebase, .archive, .snapshot => false,
         };
     }
 
-    /// Run it with no filter, on `index` where it takes one.
-    fn run(o: Operation, gpa: Allocator, io: Io, repo: *repo_mod.Repository, index: *index_mod.Index, topic: hash.Oid) !void {
+    /// Whether the operation is told what it may run in a `Grants`. The rest
+    /// are the engine's, told their filters in their rules, and a snapshot.
+    fn takesGrants(o: Operation) bool {
+        return switch (o) {
+            .status, .compare, .add, .checkout, .write_paths, .snapshot => false,
+            .fast_forward, .reset, .reset_merge, .merge, .cherry_pick, .stash, .stash_create, .autostash, .remove, .describe, .apply, .require_clean, .rebase, .archive => true,
+        };
+    }
+
+    /// Run it with `grants`, or with no filter where it takes none, on
+    /// `index` where it takes one.
+    fn run(o: Operation, gpa: Allocator, io: Io, repo: *repo_mod.Repository, index: *index_mod.Index, topic: hash.Oid, grants: Grants) !void {
         const wt = repo.workDirectory().?;
         const db = repo.objectDatabase();
         const topic_tree = try repo.commitTree(io, topic);
@@ -116,25 +135,40 @@ const Operation = enum {
                 } }, .{ .rules = rules, .programs = null });
             },
             .fast_forward => {
-                var moved = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = try repo.headTree(io), .new = topic_tree }, .{ .filters = null, .programs = null });
+                var moved = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = try repo.headTree(io), .new = topic_tree }, .{ .grants = grants });
                 moved.deinit();
             },
-            .reset => try reset.toTree(gpa, io, repo, .{ .index = index, .tree = topic_tree, .mode = .merge, .filters = null, .programs = null }),
-            .stash => _ = try stash.push(io, repo, .{ .who = history.who, .filters = null, .programs = null }),
+            .reset => try reset.toTree(gpa, io, repo, .{ .index = index, .tree = topic_tree, .mode = .merge, .grants = grants }),
+            .reset_merge => try sequencer.resetMerge(gpa, io, repo, topic, .{ .who = history.who, .grants = grants }),
+            .merge => {
+                var merged = try merging.start(gpa, io, repo, try merging.resolve(gpa, io, repo, "topic"), .{ .who = history.who, .grants = grants });
+                merged.deinit();
+            },
+            .cherry_pick => {
+                var picked = try sequencer.pick(gpa, io, repo, &.{topic}, .{ .who = history.who, .allow_ff = true, .grants = grants });
+                picked.deinit();
+            },
+            .stash => _ = try stash.push(io, repo, .{ .who = history.who, .grants = grants }),
+            .stash_create => _ = try stash.create(io, repo, .{ .who = history.who, .grants = grants }),
+            .autostash => _ = try stash.createAutostash(io, repo, .{ .ref = .merge_autostash }, .{ .who = history.who, .grants = grants }),
             .remove => {
-                var gone = try remove.remove(gpa, io, repo, .{ .pathspecs = &.{"a.up"}, .filters = null, .programs = null });
+                var gone = try remove.remove(gpa, io, repo, .{ .pathspecs = &.{"a.up"}, .grants = grants });
                 gone.deinit();
             },
-            .describe => gpa.free(try describe.head(gpa, io, repo, .{ .always = true, .dirty = "-dirty", .filters = null, .programs = null })),
+            .describe => gpa.free(try describe.head(gpa, io, repo, .{ .always = true, .dirty = "-dirty", .grants = grants })),
             .apply => {
-                var applied = try apply.apply(gpa, io, repo, "diff --git a/a.up b/a.up\n--- a/a.up\n+++ b/a.up\n@@ -1 +1 @@\n-HELLO\n+THERE\n", .{ .filters = null, .programs = null });
+                var applied = try apply.apply(gpa, io, repo, "diff --git a/a.up b/a.up\n--- a/a.up\n+++ b/a.up\n@@ -1 +1 @@\n-HELLO\n+THERE\n", .{ .grants = grants });
                 applied.deinit();
             },
-            .rebase => try rebase.requireClean(gpa, io, repo, .{ .filters = null, .programs = null }),
+            .require_clean => try rebase.requireClean(gpa, io, repo, .{ .grants = grants }),
+            .rebase => {
+                var rebased = try rebase.start(gpa, io, repo, topic, .{ .who = history.who, .onto_name = "topic", .grants = grants });
+                rebased.deinit();
+            },
             .archive => {
                 var out: Io.Writer.Allocating = .init(gpa);
                 defer out.deinit();
-                try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = topic }, .{ .programs = null });
+                try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = topic }, .{ .grants = grants });
             },
             .snapshot => {
                 var private = testing.tmpDir(.{ .iterate = true });
@@ -155,29 +189,72 @@ test "a file under a required filter with no driver is refused by every command,
     const topic = try history.oidOf(gpa, io, &git, "topic");
     const before = try stateOf(gpa, io, &git);
     defer gpa.free(before);
-    for (std.enums.values(Operation)) |operation| for ([_]bool{ false, true }) |callers| {
+    // The drivers the configuration names, without the permission to start
+    // one, refuse as none do.
+    const without_programs: Grants = .{ .programs = null, .hooks = null, .filters = .configured };
+    for (std.enums.values(Operation)) |operation| for ([_]bool{ false, true }) |callers| for ([_]Grants{ .none, without_programs }) |grants| {
         if (callers and !operation.takesIndex()) continue;
-        errdefer std.debug.print("{t}, {s} index\n", .{ operation, if (callers) "a caller's" else "the repository's" });
+        if (grants.filters == .configured and !operation.takesGrants()) continue;
+        errdefer std.debug.print("{t}, {s} index, filters {t}\n", .{ operation, if (callers) "a caller's" else "the repository's", grants.filters });
         var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
         if (callers) {
             // Read apart from the lock and never written.
             var own = try repo.openIndex(io);
             defer own.deinit();
-            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &own, topic));
+            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &own, topic, grants));
         } else if (operation.takesIndex()) {
             var locked = try repo.lockIndex(io);
             defer locked.deinit(io);
-            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &locked.index, topic));
+            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &locked.index, topic, grants));
         } else {
             var unused: index_mod.Index = .initEmpty(gpa, repo.objectFormat());
             defer unused.deinit();
-            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &unused, topic));
+            try expect.failure(error.UnsupportedAttribute, operation.run(gpa, io, &repo, &unused, topic, grants));
         }
         const after = try stateOf(gpa, io, &git);
         defer gpa.free(after);
         try testing.expectEqualStrings(before, after);
     };
+}
+
+test "an operation told the configured filters runs what it runs with them lent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testgit.isolatedEnviron(gpa, testgit.no_home);
+    defer env.deinit();
+    const programs: program.Programs = .{ .environ = &env };
+    var base = try filtered(gpa, io, true);
+    defer base.deinit();
+    const topic = try history.oidOf(gpa, io, &base, "topic");
+    for (std.enums.values(Operation)) |operation| {
+        if (!operation.takesGrants()) continue;
+        errdefer std.debug.print("{t}\n", .{operation});
+        var left: [2][]u8 = undefined;
+        var made: usize = 0;
+        defer for (left[0..made]) |text| gpa.free(text);
+        for ([_]bool{ false, true }) |lends| {
+            var git = try testgit.Repo.copyOfUnrefreshed(gpa, io, &base);
+            defer git.deinit();
+            var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+            defer repo.deinit(io);
+            var drivers = try repo.loadFilters(io, .{});
+            defer drivers.deinit(io);
+            const grants: Grants = .{ .programs = programs, .hooks = null, .filters = if (lends) .{ .drivers = &drivers } else .configured };
+            if (operation.takesIndex()) {
+                var locked = try repo.lockIndex(io);
+                defer locked.deinit(io);
+                try operation.run(gpa, io, &repo, &locked.index, topic, grants);
+            } else {
+                var unused: index_mod.Index = .initEmpty(gpa, repo.objectFormat());
+                defer unused.deinit();
+                try operation.run(gpa, io, &repo, &unused, topic, grants);
+            }
+            left[made] = try stateOf(gpa, io, &git);
+            made += 1;
+        }
+        try testing.expectEqualStrings(left[1], left[0]);
+    }
 }
 
 test "a rebase asks a required filter before it calls the tree clean" {
@@ -197,11 +274,11 @@ test "a rebase asks a required filter before it calls the tree clean" {
         // Nothing runs: refused where the filter is required, and read as it
         // lies on the disk, which is not what is stored, where it is not.
         const alone = if (required) error.UnsupportedAttribute else error.DirtyWorktree;
-        try expect.failure(alone, rebase.requireClean(gpa, io, &repo, .{ .filters = null, .programs = null }));
+        try expect.failure(alone, rebase.requireClean(gpa, io, &repo, .{ .grants = .none }));
         // Asked, it says what git's says.
-        try rebase.requireClean(gpa, io, &repo, .{ .filters = &drivers, .programs = programs });
+        try rebase.requireClean(gpa, io, &repo, .{ .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
         try git.writeFile(io, "a.up", "other\n");
-        try expect.failure(error.DirtyWorktree, rebase.requireClean(gpa, io, &repo, .{ .filters = &drivers, .programs = programs }));
+        try expect.failure(error.DirtyWorktree, rebase.requireClean(gpa, io, &repo, .{ .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } }));
         const theirs = try git.run(io, &.{ "status", "--porcelain" });
         defer gpa.free(theirs);
         try testing.expectEqualStrings(" M a.up\n", theirs);

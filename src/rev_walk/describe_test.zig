@@ -74,7 +74,7 @@ fn plain(gpa: Allocator, io: Io, dir: Io.Dir, options: describe.Options) ![]u8 {
 }
 
 fn expectAgrees(gpa: Allocator, io: Io, f: *Fixture) !void {
-    for ([_][]const u8{ "--dirty", "--broken" }, [_]describe.Options{ .{ .dirty = "-dirty", .filters = null, .programs = null }, .{ .broken = "-broken", .filters = null, .programs = null } }) |flag, options| {
+    for ([_][]const u8{ "--dirty", "--broken" }, [_]describe.Options{ .{ .dirty = "-dirty", .grants = .none }, .{ .broken = "-broken", .grants = .none } }) |flag, options| {
         const expected = try f.theirs(io, flag);
         defer gpa.free(expected);
         const got = probed(gpa, io, f.super.dir, options) catch |err| switch (err) {
@@ -98,7 +98,7 @@ test "describe --dirty and --broken look inside a submodule as git's do" {
     try f.super.writeFile(io, "sub/new", "new\n");
     try expectAgrees(gpa, io, &f);
     try f.super.writeFile(io, "sub/l.txt", "changed\n");
-    const modified = try probed(gpa, io, f.super.dir, .{ .dirty = "-dirty", .filters = null, .programs = null });
+    const modified = try probed(gpa, io, f.super.dir, .{ .dirty = "-dirty", .grants = .none });
     defer gpa.free(modified);
     try std.testing.expectEqualStrings("v1-dirty", modified);
     try expectAgrees(gpa, io, &f);
@@ -123,10 +123,10 @@ test "describe --broken marks a submodule whose .git names no repository, and --
         try f.super.dir.deleteFile(io, "sub/.git");
         try f.super.writeFile(io, "sub/.git", text);
         try expectAgrees(gpa, io, &f);
-        const broken = try plain(gpa, io, f.super.dir, .{ .broken = "-broken", .filters = null, .programs = null });
+        const broken = try plain(gpa, io, f.super.dir, .{ .broken = "-broken", .grants = .none });
         defer gpa.free(broken);
         try std.testing.expectEqualStrings("v1-broken", broken);
-        try expect.failure(error.SubmoduleUnreadable, plain(gpa, io, f.super.dir, .{ .dirty = "-dirty", .filters = null, .programs = null }));
+        try expect.failure(error.SubmoduleUnreadable, plain(gpa, io, f.super.dir, .{ .dirty = "-dirty", .grants = .none }));
     }
     for ([_][]const u8{ "all", "dirty" }) |ignore| {
         try f.super.setConfig(io, "submodule.sub.ignore", ignore);
@@ -137,7 +137,7 @@ test "describe --broken marks a submodule whose .git names no repository, and --
     try expectAgrees(gpa, io, &f);
     try f.super.writeFile(io, "a", "changed\n");
     try expectAgrees(gpa, io, &f);
-    const dirty = try plain(gpa, io, f.super.dir, .{ .broken = "-broken", .filters = null, .programs = null });
+    const dirty = try plain(gpa, io, f.super.dir, .{ .broken = "-broken", .grants = .none });
     defer gpa.free(dirty);
     try std.testing.expectEqualStrings("v1-dirty", dirty);
 }

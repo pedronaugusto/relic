@@ -91,22 +91,22 @@ test "a commit is archived as git archives it: tar with every kind of entry, att
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     const head = try oidOf(gpa, io, &git, "HEAD");
-    try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "--prefix=pre/", "HEAD" }, head, .{ .prefix = "pre/", .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "--prefix=pre-", "HEAD" }, head, .{ .prefix = "pre-", .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "HEAD", "src", "bin" }, head, .{ .pathspecs = &.{ "src", "bin" }, .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "HEAD", "*.txt" }, head, .{ .pathspecs = &.{"*.txt"}, .programs = null });
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--prefix=pre/", "HEAD" }, head, .{ .prefix = "pre/", .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--prefix=pre-", "HEAD" }, head, .{ .prefix = "pre-", .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "HEAD", "src", "bin" }, head, .{ .pathspecs = &.{ "src", "bin" }, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "HEAD", "*.txt" }, head, .{ .pathspecs = &.{"*.txt"}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     // `--mtime` came in 2.42
-    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD" }, head, .{ .mtime = @import("../text.zig").date.timestamp(1600000000), .programs = null });
+    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD" }, head, .{ .mtime = @import("../text.zig").date.timestamp(1600000000), .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     const tree = try oidOf(gpa, io, &git, "HEAD^{tree}");
-    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD^{tree}" }, tree, .{ .mtime = @import("../text.zig").date.timestamp(1600000000), .programs = null });
+    try compare(gpa, io, &git, &repo, &.{ "--mtime=@1600000000", "HEAD^{tree}" }, tree, .{ .mtime = @import("../text.zig").date.timestamp(1600000000), .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     try git.setConfig(io, "tar.umask", "022");
     var again = try Repository.open(gpa, io, git.dir, .{});
     defer again.deinit(io);
-    try compare(gpa, io, &git, &again, &.{"HEAD"}, head, .{ .programs = null });
+    try compare(gpa, io, &git, &again, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.PathspecNoMatch, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = &.{"nowhere"}, .programs = null }));
+    try expect.failure(error.PathspecNoMatch, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = &.{"nowhere"}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "export-subst names people by the mailmap and commits by their refs, and tar.umask=user is the process's" {
@@ -137,24 +137,24 @@ test "export-subst names people by the mailmap and commits by their refs, and ta
     defer repo.deinit(io);
     const head = try oidOf(gpa, io, &git, "HEAD");
     const first = try oidOf(gpa, io, &git, "v1");
-    try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .programs = null });
-    try compare(gpa, io, &git, &repo, &.{"v1"}, first, .{ .programs = null });
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{"v1"}, first, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     // detached, HEAD stands alone
     try git.exec(io, &.{ "checkout", "-q", "--detach", "HEAD" });
     var detached = try Repository.open(gpa, io, git.dir, .{});
     defer detached.deinit(io);
-    try compare(gpa, io, &git, &detached, &.{"HEAD"}, head, .{ .programs = null });
+    try compare(gpa, io, &git, &detached, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     try git.setConfig(io, "tar.umask", "user");
     var user = try Repository.open(gpa, io, git.dir, .{});
     defer user.deinit(io);
-    try compare(gpa, io, &git, &user, &.{"HEAD"}, head, .{ .programs = null });
+    try compare(gpa, io, &git, &user, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     try git.setConfig(io, "tar.umask", "nonsense");
     var bad = try Repository.open(gpa, io, git.dir, .{});
     defer bad.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.InvalidTarUmask, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &bad, .treeish = head }, .{ .programs = null }));
+    try expect.failure(error.InvalidTarUmask, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &bad, .treeish = head }, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "a stored zip is git's byte for byte, and a deflated one holds the same files" {
@@ -166,16 +166,16 @@ test "a stored zip is git's byte for byte, and a deflated one holds the same fil
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
     const head = try oidOf(gpa, io, &git, "HEAD");
-    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "--prefix=p/", "HEAD", "src" }, head, .{ .format = .zip, .level = 0, .prefix = "p/", .pathspecs = &.{"src"}, .programs = null });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "--prefix=p/", "HEAD", "src" }, head, .{ .format = .zip, .level = 0, .prefix = "p/", .pathspecs = &.{"src"}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // deflated: every entry's name, attributes, CRC and size agree, and
     // ours inflates to the stored bytes
     const theirs = try git.run(io, &.{ "archive", "--format=zip", "HEAD" });
     defer gpa.free(theirs);
-    const mine = try ours(gpa, io, &repo, head, .{ .format = .zip, .programs = null });
+    const mine = try ours(gpa, io, &repo, head, .{ .format = .zip, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     defer gpa.free(mine);
-    const stored = try ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0, .programs = null });
+    const stored = try ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     defer gpa.free(stored);
     var a_entries = try centralDirectory(gpa, theirs);
     defer a_entries.deinit(gpa);
@@ -263,12 +263,12 @@ test "a commit dated before 1970 is archived as git archives it: a tar with git'
     defer repo.deinit(io);
     var hex: [hash.max_hex_len]u8 = undefined;
     if (builtin.target.os.tag != .windows) {
-        try compare(gpa, io, &git, &repo, &.{commit.hex(&hex)}, commit, .{ .programs = null });
+        try compare(gpa, io, &git, &repo, &.{commit.hex(&hex)}, commit, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     } else {
         // git for Windows casts the clamped time to a 32-bit `unsigned
         // long` in each header, where git elsewhere writes the ustar
         // maximum; the pax record is the same everywhere.
-        const tar = try ours(gpa, io, &repo, commit, .{ .programs = null });
+        const tar = try ours(gpa, io, &repo, commit, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
         defer gpa.free(tar);
         try std.testing.expect(std.mem.find(u8, tar, "30 mtime=18446744073709551611\n") != null);
     }
@@ -278,7 +278,7 @@ test "a commit dated before 1970 is archived as git archives it: a tar with git'
     if (builtin.target.os.tag != .windows) try std.testing.expect(zip.code != 0);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .programs = null }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "a zip of a commit whose time, in the zip's zone, is past what a timestamp or C's year holds is refused, not overflowed" {
@@ -299,8 +299,8 @@ test "a zip of a commit whose time, in the zip's zone, is past what a timestamp 
     defer repo.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .zip_offset_minutes = 60, .programs = null }));
-    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .programs = null }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .zip_offset_minutes = 60, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
+    try expect.failure(error.TimestampTooLarge, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = commit }, .{ .format = .zip, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "a tree deeper than sixty-four directories, and a zip of more entries than its end record counts, are git's byte for byte" {
@@ -322,7 +322,7 @@ test "a tree deeper than sixty-four directories, and a zip of more entries than 
     try git.exec(io, &.{ "commit", "-q", "-m", "deep" });
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try compare(gpa, io, &git, &repo, &.{"HEAD"}, try oidOf(gpa, io, &git, "HEAD"), .{ .programs = null });
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, try oidOf(gpa, io, &git, "HEAD"), .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // Seventy thousand entries: the end record holds 65535, and git adds
     // the zip64 end record and its locator.
@@ -338,7 +338,7 @@ test "a tree deeper than sixty-four directories, and a zip of more entries than 
     defer again.deinit(io);
     const theirs = try git.run(io, &.{ "archive", "--format=zip", "-0", "HEAD" });
     defer gpa.free(theirs);
-    const mine = try ours(fast, io, &again, try oidOf(gpa, io, &git, "HEAD"), .{ .format = .zip, .level = 0, .programs = null });
+    const mine = try ours(fast, io, &again, try oidOf(gpa, io, &git, "HEAD"), .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     defer fast.free(mine);
     try expect.equal(theirs.len, mine.len);
     try std.testing.expect(std.mem.eql(u8, theirs, mine));
@@ -369,14 +369,14 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     {
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
-        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .programs = null });
+        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     }
     // the driver named `default` is the one a path with no driver gets
     try git.setConfig(io, "diff.default.binary", "true");
     {
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
-        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .programs = null });
+        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     }
     // `auto` after a boolean leaves it to the bytes again: the last value
     // decides
@@ -384,7 +384,7 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     {
         var repo = try Repository.open(gpa, io, git.dir, .{});
         defer repo.deinit(io);
-        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .programs = null });
+        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     }
     // a value that is neither is refused, a good one after it or not, as
     // git dies on it
@@ -396,7 +396,7 @@ test "a zip marks an entry text or binary by its diff driver, as git's entry_is_
     try std.testing.expect(theirs.code != 0);
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try expect.failure(error.InvalidDriverBinary, ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0, .programs = null }));
+    try expect.failure(error.InvalidDriverBinary, ours(gpa, io, &repo, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "a file past core.bigFileThreshold is archived as git streams it: its blob as stored, read as it is written, a zip's entry deflated with a data descriptor" {
@@ -422,12 +422,12 @@ test "a file past core.bigFileThreshold is archived as git streams it: its blob 
     var repo = try Repository.open(gpa, io, git.dir, .{ .odb = .{ .max_object_bytes = .fromRaw(2048) } });
     defer repo.deinit(io);
     const head = try oidOf(gpa, io, &git, "HEAD");
-    try compare(gpa, io, &git, &repo, &.{ "--format=tar", "HEAD" }, head, .{ .format = .tar, .programs = null });
-    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .programs = null });
+    try compare(gpa, io, &git, &repo, &.{ "--format=tar", "HEAD" }, head, .{ .format = .tar, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     const theirs = try git.run(io, &.{ "archive", "--format=zip", "HEAD" });
     defer gpa.free(theirs);
-    const mine = try ours(gpa, io, &repo, head, .{ .format = .zip, .programs = null });
+    const mine = try ours(gpa, io, &repo, head, .{ .format = .zip, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     defer gpa.free(mine);
     var a_entries = try centralDirectory(gpa, theirs);
     defer a_entries.deinit(gpa);
@@ -472,17 +472,17 @@ test "a file's smudge filter is run as git archive runs it, and a required one t
     defer env.deinit();
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    try compare(gpa, io, &git, &repo, &.{"HEAD"}, optional, .{ .programs = .{ .environ = &env } });
-    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, optional, .{ .format = .zip, .level = 0, .programs = .{ .environ = &env } });
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, optional, .{ .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, optional, .{ .format = .zip, .level = 0, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .configured } });
 
     try git.writeFile(io, ".gitattributes", "*.up filter=must\n");
     try git.exec(io, &.{ "add", ".gitattributes" });
     try git.exec(io, &.{ "commit", "-q", "-m", "required" });
     const required = try oidOf(gpa, io, &git, "HEAD");
-    try compare(gpa, io, &git, &repo, &.{"HEAD"}, required, .{ .programs = .{ .environ = &env } });
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, required, .{ .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .configured } });
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try expect.failure(error.UnsupportedAttribute, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = required }, .{ .programs = null }));
+    try expect.failure(error.UnsupportedAttribute, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = required }, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 /// An allocator that knows the most it ever held at once.
@@ -551,7 +551,7 @@ test "an archive holds one converted file at a time, however many there are" {
     for ([_][]const []const u8{ &.{"one"}, &.{ "one", "two" } }, &most) |pathspecs, *m| {
         var held: Held = .{ .child = gpa };
         var out = Io.Writer.Discarding.init(&.{});
-        try archive_mod.archive(held.allocator(), io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = pathspecs, .programs = null });
+        try archive_mod.archive(held.allocator(), io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = pathspecs, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
         m.* = held.most;
     }
     try std.testing.expect(most[1] < most[0] + text.len);

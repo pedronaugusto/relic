@@ -54,6 +54,8 @@ const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const program = @import("../process.zig").program;
 const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
+const Through = @import("../repo/grants.zig").Filters;
 const pathspec_mod = @import("../patterns.zig").pathspec;
 const remote_mod = @import("../wire.zig").remote;
 const url_mod = @import("../wire.zig").url;
@@ -217,12 +219,25 @@ pub const FilterLoader = struct {
     }
 };
 
-/// The filters of `repo`, a repository an operation opened itself:
-/// `loader`'s, else the drivers its configuration names. What they borrow
-/// is in `arena`.
-pub fn loadFilters(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, loader: ?*const FilterLoader) Error!Filters {
-    const l = loader orelse return .{ .drivers = try repo.loadFilters(io, .{}) };
-    return l.load(gpa, io, repo, try defaultRemote(arena, io, repo));
+/// Which filters a repository an operation opens itself has.
+pub const FilterSource = union(enum) {
+    /// None. A path under a required one is refused; any other filter is
+    /// passed over.
+    none,
+    /// The drivers that repository's configuration names.
+    configured,
+    /// What this loads for it.
+    loader: *const FilterLoader,
+};
+
+/// The filters of `repo`, a repository an operation opened itself, as
+/// `source` says, or `null` for `.none`. What they borrow is in `arena`.
+pub fn loadFilters(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, source: FilterSource) Error!?Filters {
+    return switch (source) {
+        .none => null,
+        .configured => .{ .drivers = try repo.loadFilters(io, .{}) },
+        .loader => |loader| try loader.load(gpa, io, repo, try defaultRemote(arena, io, repo)),
+    };
 }
 
 /// Where a refusal says which submodule and which setting, without
@@ -853,11 +868,10 @@ pub const StatusProbe = struct {
         /// at any level, `ignore` included, and a submodule's directory that
         /// holds something but no repository has untracked content.
         for_removal: bool = false,
-        /// What loads each submodule's filters, which a file its stat does
-        /// not settle is compared through. It has a default because `null`
-        /// passes nothing over: it takes the drivers the submodule's own
-        /// configuration names.
-        filters: ?*const FilterLoader = null,
+        /// Each submodule's filters, which a file its stat does not settle
+        /// is compared through: by default the drivers its own configuration
+        /// names.
+        filters: FilterSource = .configured,
         /// The permission to run the filters' programs. `null` passes over
         /// those that are not required, and a required one is
         /// `error.SubmoduleUnreadable`.
@@ -1015,8 +1029,8 @@ fn inspectRepository(
     var index = try sub.openIndex(io);
     defer index.deinit();
     var filters = try loadFilters(arena, gpa, io, sub, options.filters);
-    defer filters.deinit(io);
-    var loaded = try sub.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+    defer if (filters) |*f| f.deinit(io);
+    var loaded = try sub.loadWorktree(io, .{ .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none });
     defer loaded.deinit(io);
 
     var child_options = options;
@@ -1215,9 +1229,8 @@ pub const DeinitOptions = struct {
     /// changes; `null` is the superproject's own `user_config`.
     open: ?Repository.OpenOptions = null,
     /// The filters local changes are looked for through, and the permission
-    /// to run their programs, as `StatusProbe.ProbeOptions` takes them: no
-    /// `filters` is the drivers each submodule's configuration names.
-    filters: ?*const FilterLoader = null,
+    /// to run their programs, as `StatusProbe.ProbeOptions` takes them.
+    filters: FilterSource = .configured,
     programs: ?program.Programs,
     refusal: ?*Refusal = null,
 };
@@ -1634,12 +1647,9 @@ fn relocate(
 
 /// What `gitmodulesStaged` reads the file through.
 pub const GitmodulesStagedOptions = struct {
-    /// The filter drivers and relic's own LFS, as `Repository.loadFilters`
-    /// gives them. `null` passes every driver over and refuses a required
-    /// one.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters. With none a required one is refused and any other passed
+    /// over. No hook runs here.
+    grants: Grants,
 };
 
 /// Whether `.gitmodules` in the working tree, read through its filters,
@@ -1649,9 +1659,9 @@ pub const GitmodulesStagedOptions = struct {
 pub fn gitmodulesStaged(gpa: Allocator, io: Io, repo: *Repository, index: *const Index, options: GitmodulesStagedOptions) Self.Error!bool {
     const wt = repo.workDirectory() orelse return true;
     const entry = index.find(".gitmodules") orelse return true;
-    var state = try repo.loadWorktree(io, .{ .filters = if (options.filters) |drivers| .{ .drivers = drivers } else .none });
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
-    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.programs }, state.rules());
+    return !try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = entry.*, .db = repo.objectDatabase(), .programs = options.grants.programs }, state.rules());
 }
 
 /// Take the `submodule.<name>` section whose path is `path` out of
@@ -1901,19 +1911,19 @@ pub const UpdateOptions = struct {
     /// command is `error.UpdateCommandRefused`, a required filter
     /// `error.UnsupportedAttribute`, and any other is passed over.
     programs: ?program.Programs,
-    /// What loads each submodule's filters. It has a default because `null`
-    /// passes nothing over: it takes the drivers the submodule's own
-    /// configuration names. A merge or a rebase given `filters` of its own
-    /// keeps them.
-    filters: ?*const FilterLoader = null,
+    /// Each submodule's filters: by default the drivers its own
+    /// configuration names. A merge or a rebase whose `grants` have filters
+    /// keeps its own.
+    filters: FilterSource = .configured,
     /// What a `merge` update merges the commit with, as git's `git merge
-    /// <commit>` inside the submodule. Without it one is
+    /// <commit>` inside the submodule: `programs` and `filters` its
+    /// `grants` leave out are the update's. Without it one is
     /// `error.UnsupportedUpdate`.
     merge: ?merging.Options = null,
     /// What a `rebase` update rebases the submodule's `HEAD` onto the
     /// commit with, as git's `git rebase <commit>` inside it: `onto` and
-    /// the names are the update's. Without it one is
-    /// `error.UnsupportedUpdate`.
+    /// the names are the update's, and so are `programs` and `filters` that
+    /// its `grants` leave out. Without it one is `error.UnsupportedUpdate`.
     rebasing: ?rebase_mod.Options = null,
     /// git's `GIT_REFLOG_ACTION`, which a pull hands the update it runs: a
     /// checkout's line in the submodule's `HEAD` log is these words alone,
@@ -1925,13 +1935,13 @@ pub const UpdateOptions = struct {
     /// `checkout`, `merge` and `rebase` run them inside the submodule: a
     /// checkout update runs `post-checkout` with the `HEAD` before it, the
     /// commit and `1`, and a merge or rebase update hands the runner to
-    /// the merge or the rebase as its `hooks`. A failed `post-checkout`
+    /// the merge or the rebase in its `grants`. A failed `post-checkout`
     /// leaves the submodule checked out and is `error.HookRejected`, with
     /// how it failed in `hook_failure`, as git's `checkout -q` fails the
     /// update with the hook's status. The caller of an operation on a
     /// repository hands it a `*hooks.Runner`; a submodule's repository is
     /// opened here, so the update makes each one's. `null` runs none.
-    hooks: ?hooks_mod.Options = null,
+    hooks: ?hooks_mod.Options,
     /// Filled in when a hook fails the update: see `hooks`.
     hook_failure: ?*hooks_mod.Failure = null,
     /// Where what git would print as a warning goes, as values: a
@@ -2135,8 +2145,8 @@ fn updateOne(
 
     if (current == null or !current.?.eql(target) or options.force) {
         var filters = try loadFilters(arena, gpa, io, &sub, options.filters);
-        defer filters.deinit(io);
-        const using: Using = .{ .hooks = hooks, .filters = &filters.drivers };
+        defer if (filters) |*f| f.deinit(io);
+        const using: Using = .{ .hooks = hooks, .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none };
         try ensureCommit(arena, gpa, io, repo, &sub, item.module, target, display, options);
         switch (strategy) {
             .checkout => {
@@ -2176,7 +2186,21 @@ fn updateOne(
 
 /// What a submodule is brought to its commit with: its own hooks and its
 /// own filters.
-const Using = struct { hooks: ?*hooks_mod.Runner, filters: *const filter.Drivers };
+const Using = struct {
+    hooks: ?*hooks_mod.Runner,
+    filters: Through,
+
+    /// What a merge or a rebase given `given` is granted in the submodule:
+    /// the submodule's own hooks where there are any, and its filters and
+    /// the update's `programs` where `given` has none.
+    fn over(using: Using, given: Grants, programs: ?program.Programs) Grants {
+        return .{
+            .programs = given.programs orelse programs,
+            .hooks = using.hooks orelse given.hooks,
+            .filters = if (given.filters == .none) using.filters else given.filters,
+        };
+    }
+};
 
 /// A submodule `update` brings to its commit, as its first pass over the
 /// list finds it.
@@ -2479,7 +2503,7 @@ fn checkoutCommit(
     var locked_index = try sub.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    var state = try sub.loadWorktree(io, .{ .filters = .{ .drivers = using.filters } });
+    var state = try sub.loadWorktree(io, .{ .filters = using.filters });
     defer state.deinit(io);
     const rules = state.rules();
 
@@ -2552,9 +2576,7 @@ fn checkoutCommit(
 fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, using: Using, options: UpdateOptions) Error!void {
     var given = options.merge orelse return refuse(options.refusal, display, "merge", error.UnsupportedUpdate);
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.hooks = using.hooks orelse given.hooks;
-    given.filters = given.filters orelse using.filters;
-    given.programs = given.programs orelse options.programs;
+    given.grants = using.over(given.grants, options.programs);
     var hex: [hash.max_hex_len]u8 = undefined;
     const name = try arena.dupe(u8, commit.hex(&hex));
     var outcome = try merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given);
@@ -2572,9 +2594,7 @@ fn rebaseOnto(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit
     given.upstream_name = null;
     given.branch = null;
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.hooks = using.hooks orelse given.hooks;
-    given.filters = given.filters orelse using.filters;
-    given.programs = given.programs orelse options.programs;
+    given.grants = using.over(given.grants, options.programs);
     var outcome = try rebase_mod.start(gpa, io, sub, commit, given);
     defer outcome.deinit();
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -2638,10 +2658,9 @@ pub const MoverOptions = struct {
     /// The permission to run the filters a submodule's files are written
     /// through. `null` passes over those that are not required.
     programs: ?program.Programs,
-    /// What loads each submodule's filters. It has a default because `null`
-    /// passes nothing over: it takes the drivers the submodule's own
+    /// Each submodule's filters: by default the drivers its own
     /// configuration names.
-    filters: ?*const FilterLoader = null,
+    filters: FilterSource = .configured,
     refusal: ?*Refusal = null,
 };
 
@@ -2823,9 +2842,10 @@ pub const Mover = struct {
             .depth = m.depth + 1,
         };
         var filters = try loadFilters(arena, m.gpa, io, sub, m.options.filters);
-        defer filters.deinit(io);
+        defer if (filters) |*f| f.deinit(io);
+        const through: Through = if (filters) |*f| .{ .drivers = &f.drivers } else .none;
         if (request.force) {
-            var state = try sub.loadWorktree(io, .{ .filters = .{ .drivers = &filters.drivers } });
+            var state = try sub.loadWorktree(io, .{ .filters = through });
             defer state.deinit(io);
             var rules = state.rules();
             rules.submodules = nested.submodules();
@@ -2842,8 +2862,7 @@ pub const Mover = struct {
             var outcome = three_way.fastForward(m.gpa, io, sub, .{ .index = index, .old = old_tree, .new = new_tree }, .{
                 .submodules = nested.submodules(),
                 .dry_run = request.dry_run,
-                .filters = &filters.drivers,
-                .programs = m.options.programs,
+                .grants = .{ .programs = m.options.programs, .hooks = null, .filters = through },
             }) catch |err| return m.passOn(&nested, err);
             outcome.deinit();
         }

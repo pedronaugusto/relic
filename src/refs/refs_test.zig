@@ -385,7 +385,7 @@ test "a commit is refused while a pick is stopped, in either ref format" {
 
             var repo = try Repository.open(gpa, io, r.dir, .{});
             defer repo.deinit(io);
-            try expect.failure(error.OperationInProgress, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "mine" }, .{ .filters = null, .programs = null }));
+            try expect.failure(error.OperationInProgress, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "mine" }, .{ .grants = .none }));
         }
     }.inFormat);
 }

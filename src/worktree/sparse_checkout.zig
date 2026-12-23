@@ -33,7 +33,7 @@ const sparse = @import("../patterns.zig").sparse;
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
 const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
 const order = @import("../text.zig").order;
 
 const Config = config_mod.Config;
@@ -73,14 +73,11 @@ pub const Options = struct {
     /// `--skip-checks`: take cone-mode paths as they are given, even ones
     /// that look like patterns or name a file.
     skip_checks: bool = false,
-    /// The filter drivers and relic's own LFS a file that comes back is
-    /// written through, and one that leaves is compared through, as
-    /// `Repository.loadFilters` gives them. `null` passes every driver over
-    /// and refuses a required one before any file is touched, with
-    /// `error.UnsupportedAttribute`.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// The filters a file that comes back is written through, and one that
+    /// leaves is compared through. With none a required one is refused
+    /// before any file is touched, with `error.UnsupportedAttribute`, and
+    /// any other passed over. No hook runs here.
+    grants: Grants,
     /// Where filters passed over or refused, and LFS files left as pointers,
     /// are reported.
     filter_report: ?*filter.Report = null,
@@ -89,10 +86,8 @@ pub const Options = struct {
 /// What `disable` brings the files back with. The other options of the
 /// command are not its.
 pub const DisableOptions = struct {
-    /// `Options.filters`, said and never left out: every file comes back.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
+    /// `Options.grants`: every file comes back.
+    grants: Grants,
     /// `Options.filter_report`.
     filter_report: ?*filter.Report = null,
 };
@@ -246,8 +241,7 @@ pub fn init(io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
 /// Where a file's required filter cannot run, the worktree stays sparse.
 pub fn disable(io: Io, repo: *Repository, options: DisableOptions) Self.Error!Outcome {
     var op = try Op.init(io, repo, .{
-        .filters = options.filters,
-        .programs = options.programs,
+        .grants = options.grants,
         .filter_report = options.filter_report,
     });
     defer op.deinit();
@@ -284,7 +278,7 @@ pub const Listing = struct {
 /// `git sparse-checkout list`. A worktree whose pattern file is missing
 /// lists nothing, which git reports with a warning rather than an error.
 pub fn list(io: Io, repo: *Repository) Self.Error!Listing {
-    var op = try Op.init(io, repo, .{ .filters = null, .programs = null });
+    var op = try Op.init(io, repo, .{ .grants = .none });
     defer op.deinit();
     if (!op.state.enabled) return error.NotSparse;
 
@@ -500,12 +494,12 @@ const Op = struct {
             unmarked = try sparse_index.clearSkipFromPresent(repo.allocator(), io, repo.workDirectory().?, index, repo.objectDatabase());
         }
 
-        var state = try repo.loadWorktree(io, .{ .filters = if (op.options.filters) |drivers| .{ .drivers = drivers } else .none });
+        var state = try repo.loadWorktree(io, .{ .filters = op.options.grants.filters });
         defer state.deinit(io);
 
         const update = try worktree.applySparse(repo.allocator(), io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .patterns = patterns }, .{
             .rules = state.rules(),
-            .programs = op.options.programs,
+            .programs = op.options.grants.programs,
             .filter_report = op.options.filter_report,
         });
 
@@ -799,7 +793,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try set(io, &repo, &.{ "A/B", "E", "./D/../g[1]//" }, .{ .skip_checks = true, .filters = null, .programs = null });
+        const out = try set(io, &repo, &.{ "A/B", "E", "./D/../g[1]//" }, .{ .skip_checks = true, .grants = .none });
         try std.testing.expect(out.index_written);
         try std.testing.expect(out.update.skipped > 0);
     }
@@ -812,7 +806,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try add(io, &repo, &.{ "D", "A/B/C" }, .{ .filters = null, .programs = null });
+        _ = try add(io, &repo, &.{ "D", "A/B/C" }, .{ .grants = .none });
     }
     try twin.expectSame(io);
 
@@ -820,7 +814,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{ "A/*.txt", "!A/B/", "/sp ace/" }, .{ .cone = false, .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{ "A/*.txt", "!A/B/", "/sp ace/" }, .{ .cone = false, .grants = .none });
     }
     try twin.expectSame(io);
 
@@ -828,7 +822,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try add(io, &repo, &.{"/top.txt"}, .{ .filters = null, .programs = null });
+        _ = try add(io, &repo, &.{"/top.txt"}, .{ .grants = .none });
     }
     try twin.expectSame(io);
 
@@ -836,7 +830,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try reapply(io, &repo, .{ .filters = null, .programs = null });
+        _ = try reapply(io, &repo, .{ .grants = .none });
     }
     try twin.expectSame(io);
 
@@ -844,7 +838,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try reapply(io, &repo, .{ .cone = true, .filters = null, .programs = null });
+        _ = try reapply(io, &repo, .{ .cone = true, .grants = .none });
     }
     try twin.expectSame(io);
 
@@ -852,7 +846,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try disable(io, &repo, .{ .filters = null, .programs = null });
+        const out = try disable(io, &repo, .{ .grants = .none });
         try std.testing.expect(out.update.restored > 0);
     }
     try twin.expectSame(io);
@@ -861,7 +855,7 @@ test "set, add, reapply and disable leave what git's own commands leave" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try init(io, &repo, .{ .sparse_index = false, .filters = null, .programs = null });
+        _ = try init(io, &repo, .{ .sparse_index = false, .grants = .none });
     }
     try twin.expectSame(io);
 }
@@ -899,7 +893,7 @@ test "reapply takes out an excluded file a checkout brought back, as git does" {
         {
             var repo = try twin.open(io);
             defer repo.deinit(io);
-            const out = try reapply(io, &repo, .{ .cone = case.cone, .sparse_index = case.sparse_index, .filters = null, .programs = null });
+            const out = try reapply(io, &repo, .{ .cone = case.cone, .sparse_index = case.sparse_index, .grants = .none });
             try expect.equal(@as(u32, 2), out.unmarked);
         }
         try twin.expectSame(io);
@@ -924,7 +918,7 @@ test "reapply without a pattern file keeps what git keeps: the root's files in c
         {
             var repo = try twin.open(io);
             defer repo.deinit(io);
-            _ = try reapply(io, &repo, .{ .filters = null, .programs = null });
+            _ = try reapply(io, &repo, .{ .grants = .none });
         }
         try twin.expectSame(io);
         const entries: []const []const u8 = &.{ "ls-files", "--sparse", "-t" };
@@ -955,7 +949,7 @@ test "a pattern file with CRLF lines or a byte order mark is read as git reads i
         {
             var repo = try twin.open(io);
             defer repo.deinit(io);
-            _ = try reapply(io, &repo, .{ .cone = std.mem.eql(u8, case.mode, "--cone"), .filters = null, .programs = null });
+            _ = try reapply(io, &repo, .{ .cone = std.mem.eql(u8, case.mode, "--cone"), .grants = .none });
             // what `list` says is what git's says: the cone's directories
             var listing = try list(io, &repo);
             defer listing.deinit();
@@ -983,7 +977,7 @@ test "a list is git's list, in both modes" {
         var repo = try twin.open(io);
         defer repo.deinit(io);
         try expect.failure(error.NotSparse, list(io, &repo));
-        _ = try set(io, &repo, &.{ "E/F", "A" }, .{ .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{ "E/F", "A" }, .{ .grants = .none });
         var listing = try list(io, &repo);
         defer listing.deinit();
         try std.testing.expect(listing.cone);
@@ -998,7 +992,7 @@ test "a list is git's list, in both modes" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{ "/*", "!D/" }, .{ .cone = false, .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{ "/*", "!D/" }, .{ .cone = false, .grants = .none });
         var listing = try list(io, &repo);
         defer listing.deinit();
         try std.testing.expect(!listing.cone);
@@ -1023,7 +1017,7 @@ test "a dirty file stays, and a file in the way is not written over" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try set(io, &repo, &.{"A"}, .{ .filters = null, .programs = null });
+        const out = try set(io, &repo, &.{"A"}, .{ .grants = .none });
         try expect.equal(@as(u32, 1), out.update.kept_dirty);
     }
     try twin.expectSame(io);
@@ -1035,7 +1029,7 @@ test "a dirty file stays, and a file in the way is not written over" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try add(io, &repo, &.{"E"}, .{ .filters = null, .programs = null });
+        const out = try add(io, &repo, &.{"E"}, .{ .grants = .none });
         try expect.equal(@as(u32, 1), out.unmarked);
         try expect.equal(@as(u32, 0), out.update.already_present);
     }
@@ -1051,13 +1045,13 @@ test "cone-mode paths that are patterns or files are refused unless checks are s
 
     var repo = try Repository.open(gpa, io, repo_git.dir, .{});
     defer repo.deinit(io);
-    try expect.failure(error.NotSparse, add(io, &repo, &.{"A"}, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PathIsAFile, set(io, &repo, &.{"top.txt"}, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"A*"}, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"/A"}, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"!A"}, .{ .filters = null, .programs = null }));
-    try expect.failure(error.PathOutsideWorktree, set(io, &repo, &.{"../A"}, .{ .filters = null, .programs = null }));
-    _ = try set(io, &repo, &.{"top.txt"}, .{ .skip_checks = true, .filters = null, .programs = null });
+    try expect.failure(error.NotSparse, add(io, &repo, &.{"A"}, .{ .grants = .none }));
+    try expect.failure(error.PathIsAFile, set(io, &repo, &.{"top.txt"}, .{ .grants = .none }));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"A*"}, .{ .grants = .none }));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"/A"}, .{ .grants = .none }));
+    try expect.failure(error.PatternNotADirectory, set(io, &repo, &.{"!A"}, .{ .grants = .none }));
+    try expect.failure(error.PathOutsideWorktree, set(io, &repo, &.{"../A"}, .{ .grants = .none }));
+    _ = try set(io, &repo, &.{"top.txt"}, .{ .skip_checks = true, .grants = .none });
     const text = try repo_git.readFile(io, ".git/info/sparse-checkout");
     defer gpa.free(text);
     try std.testing.expectEqualStrings("/*\n!/*/\n/top.txt/\n", text);
@@ -1075,7 +1069,7 @@ test "a branch with no commit gets the root-only patterns and no index" {
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        const out = try init(io, &repo, .{ .filters = null, .programs = null });
+        const out = try init(io, &repo, .{ .grants = .none });
         try std.testing.expect(!out.index_written);
     }
     try twin.expectSame(io);
@@ -1098,7 +1092,7 @@ test "a linked worktree gets its own patterns and its own configuration" {
         defer linked.close(io);
         var repo = try Repository.open(gpa, io, linked, .{});
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{"A"}, .{ .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{"A"}, .{ .grants = .none });
     }
     for ([_][]const u8{
         ".git/config",
@@ -1143,7 +1137,7 @@ test "a bare repository's core.bare moves where git moves it" {
         defer linked.close(io);
         var repo = try Repository.open(gpa, io, linked, .{});
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{}, .{ .cone = true, .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{}, .{ .cone = true, .grants = .none });
     }
     for ([_][]const u8{ "config", "config.worktree", "worktrees/linked/config.worktree" }) |path| {
         const a = try twin.theirs.readOptional(io, path);
@@ -1191,7 +1185,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{"A/B"}, .{ .sparse_index = true, .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{"A/B"}, .{ .sparse_index = true, .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
@@ -1201,7 +1195,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try add(io, &repo, &.{ "D", "E/F" }, .{ .filters = null, .programs = null });
+        _ = try add(io, &repo, &.{ "D", "E/F" }, .{ .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
@@ -1210,7 +1204,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try set(io, &repo, &.{"A"}, .{ .filters = null, .programs = null });
+        _ = try set(io, &repo, &.{"A"}, .{ .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
@@ -1219,7 +1213,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try reapply(io, &repo, .{ .sparse_index = false, .filters = null, .programs = null });
+        _ = try reapply(io, &repo, .{ .sparse_index = false, .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
@@ -1228,7 +1222,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try reapply(io, &repo, .{ .sparse_index = true, .filters = null, .programs = null });
+        _ = try reapply(io, &repo, .{ .sparse_index = true, .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
@@ -1237,7 +1231,7 @@ test "a sparse index is written where git writes one, and made full where git ma
     {
         var repo = try twin.open(io);
         defer repo.deinit(io);
-        _ = try disable(io, &repo, .{ .filters = null, .programs = null });
+        _ = try disable(io, &repo, .{ .grants = .none });
     }
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);

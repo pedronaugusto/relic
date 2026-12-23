@@ -264,10 +264,10 @@ pub const Options = struct {
     /// `warning.Warnings`.
     warnings: ?*warning.Warnings = null,
     progress: ?progress_mod.Progress = null,
-    /// What loads the filters of a repository on this machine whose
-    /// checked-out branch the push moves: `receive_pack.Options.filters`,
-    /// whose default is that repository's own drivers.
-    receive_filters: ?*const submodule.FilterLoader = null,
+    /// The filters of a repository on this machine whose checked-out branch
+    /// the push moves: `receive_pack.Options.filters`, whose default is that
+    /// repository's own drivers.
+    receive_filters: submodule.FilterSource = .configured,
     /// Whether the person named this remote themselves:
     /// `transport.Options.from_user`.
     /// A submodule's clone and fetch pass false, so a `.gitmodules` cannot

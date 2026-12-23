@@ -172,7 +172,7 @@ fn converse(gpa: Allocator, io: Io, repo: *repo_mod.Repository, in: *Io.Reader, 
         parsed.options.mtime = date.timestamp(secs);
     }
     parsed.options.now = options.now;
-    parsed.options.programs = options.programs;
+    parsed.options.grants.programs = options.programs;
     // A filter's words go on channel two, as git's archiver's own do.
     var said: Io.Writer.Allocating = .init(arena);
     parsed.options.filter_messages = &said.writer;
@@ -231,7 +231,7 @@ fn refuseText(out: *Io.Writer, text: []const u8) ServeError!Served {
 
 /// The arguments, as git's `parse_archive_args` takes a remote's.
 const Parsed = struct {
-    options: archive.Options = .{ .programs = null },
+    options: archive.Options = .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } },
     treeish: ?[]const u8 = null,
     mtime: ?[]const u8 = null,
     list: bool = false,

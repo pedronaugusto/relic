@@ -420,11 +420,10 @@ test "commit --trailer adds trailers as git commit does" {
     _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "subject\n\nbody\n" }, .{
         .trailers = &.{ "sign: Ann <ann@example.com>", "fix=12", "Acked-by: Bob" },
         .trailer_commands = .{ .programs = .{ .environ = &b.environ }, .cwd = .{ .dir = .of(b.git.dir) } },
-        .filters = null,
-        .programs = null,
+        .grants = .none,
     });
     const ours = try b.git.run(io, &.{ "log", "-1", "--format=%B" });
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
-    try expect.failure(error.InvalidTrailer, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "x\n" }, .{ .allow_empty = true, .trailers = &.{":no key"}, .filters = null, .programs = null }));
+    try expect.failure(error.InvalidTrailer, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "x\n" }, .{ .allow_empty = true, .trailers = &.{":no key"}, .grants = .none }));
 }

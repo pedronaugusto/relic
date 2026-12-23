@@ -209,8 +209,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
             .index = &locked.index,
             .tree = tree,
             .mode = .hard,
-            .filters = null,
-            .programs = null,
+            .grants = .none,
             .submodules = mover.submodules(),
             .obstructions = &obstructions,
         }) catch |err| switch (err) {
@@ -273,7 +272,7 @@ fn mergeReset(repo: *testgit.Repo, tree: hash.Oid) !void {
     var locked = try native.lockIndex(io);
     defer locked.deinit(io);
     var mover: submodule.Mover = .{ .gpa = gpa, .repo = &native, .index = &locked.index, .options = .{ .programs = null } };
-    try reset.toTree(gpa, io, &native, .{ .index = &locked.index, .tree = tree, .mode = .merge, .filters = null, .programs = null, .submodules = mover.submodules() });
+    try reset.toTree(gpa, io, &native, .{ .index = &locked.index, .tree = tree, .mode = .merge, .grants = .none, .submodules = mover.submodules() });
     try locked.commit(io);
 }
 

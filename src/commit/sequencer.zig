@@ -32,10 +32,9 @@ const three_way = @import("../merge/three_way.zig");
 const rev_walk = @import("../walk/walk.zig");
 const diff = @import("../diff/diff.zig");
 const signing_mod = @import("../object/signing.zig");
-const hooks_mod = @import("../hooks.zig");
 const commit_hooks_mod = @import("commit_hooks.zig");
-const program = @import("../process.zig").program;
-const filter = @import("../checkout/filter.zig");
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const reset = @import("../worktree/reset.zig");
 const head_mod = @import("../repo/head.zig");
 const ref_names = @import("../names.zig").ref;
@@ -172,15 +171,11 @@ pub const Options = struct {
     /// `-X`: the strategy options, in the order given, as
     /// `strategy.Settings.apply` reads them. Kept in `opts` between steps.
     strategy_options: []const []const u8 = &.{},
-    /// The filter drivers and relic's own LFS the merged files go through,
-    /// as `Repository.loadFilters` gives them: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers,
-    /// The permission to run the filters' programs.
-    programs: ?program.Programs,
-    /// The hooks to run, or `null` for none: `prepare-commit-msg` and
-    /// `post-commit` around each commit the sequence makes, and `git
-    /// commit`'s four when a stop is continued, as git runs them.
-    hooks: ?*hooks_mod.Runner = null,
+    /// The filters the merged files go through, as
+    /// `three_way.Options.grants` has them, and the hooks git runs:
+    /// `prepare-commit-msg` and `post-commit` around each commit the
+    /// sequence makes, and `git commit`'s four when a stop is continued.
+    grants: Grants,
     /// `false` skips `pre-commit` and `commit-msg` when a stop is committed:
     /// `--no-verify`.
     verify: bool = true,
@@ -542,7 +537,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
         const ff = if (parent) |p| (head.oid != null and p.eql(head.oid.?)) else head.oid == null;
         if (ff) {
             const their_tree = commit.tree;
-            var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .filters = r.options.filters, .programs = r.options.programs });
+            var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
             defer outcome.deinit();
             try locked_index.commit(io);
             const log = try arena.print("{s}: fast-forward", .{r.action.name()});
@@ -594,8 +589,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
             .algorithm = .histogram,
         },
         .strategy_options = r.options.strategy_options,
-        .filters = r.options.filters,
-        .programs = r.options.programs,
+        .grants = r.options.grants,
         .blocked = r.options.blocked,
     });
     defer outcome.deinit();
@@ -614,7 +608,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     if (!clean) {
         try updateAbortSafety(gpa, io, repo);
         // git runs rerere once the pick has stopped.
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .filters = r.options.filters, .programs = r.options.programs });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = arena, .autoupdate = r.options.rerere_autoupdate, .grants = r.options.grants });
         return .conflicted;
     }
 
@@ -692,7 +686,7 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         message.sequencerDefault(r.options.signoff or r.options.record_origin);
     // `try_to_commit`: `prepare-commit-msg` sees the message before it is
     // cleaned, in `COMMIT_EDITMSG`, when the hook is there at all.
-    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.hooks, .verify = r.options.verify });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.grants.hooks, .verify = r.options.verify });
     var text: []const u8 = msg;
     if (commit_hooks.exists(io, "prepare-commit-msg")) {
         try state_file.write(io, repo.gitDirectory(), "COMMIT_EDITMSG", text);
@@ -775,6 +769,9 @@ fn start(gpa: Allocator, io: Io, repo: *Repository, action: Action, commits: []c
     if ((try merging.inProgress(io, repo))) return error.MergeInProgress;
 
     var r = try newReplay(gpa, arena, io, repo, action, options);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    r.options.grants = held.grants();
 
     if (commits.len == 1 and !options.sequence) {
         const picked = try pickOne(&r, commits[0]);
@@ -953,7 +950,7 @@ fn commitStaged(r: *Replay) Error!Oid {
     var author = r.options.who;
     if (picked) |oid| author = (try readCommit(r, oid, .commit)).commit.author;
 
-    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.hooks, .verify = r.options.verify });
+    const commit_hooks = try commit_hooks_mod.Hooks.init(arena, io, repo, .{ .runner = r.options.grants.hooks, .verify = r.options.verify });
     commit_hooks.preCommit(arena, io, repo, .{ .author = author, .blocked = r.options.blocked }) catch |err| return unresolved(err);
     var locked_index = commit_hooks_mod.stagedIndex(io, repo, r.options.blocked) catch |err| return unresolved(err);
     defer locked_index.deinit(io);
@@ -1008,6 +1005,9 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     const action = (try inProgress(io, repo)) orelse return error.NoSequencerInProgress;
     var opts = options;
     try readOpts(gpa, arena, io, repo, &opts);
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
+    opts.grants = held.grants();
     var r = try newReplay(gpa, arena, io, repo, action, opts);
 
     if (!try state_file.exists(io, repo.gitDirectory(), todo_path)) {
@@ -1053,18 +1053,21 @@ fn requireIndexIsHead(r: *Replay) Error!void {
 }
 
 /// Leave out the pick that stopped and carry on with the rest.
-pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
-    diagnostic.reset(options.diagnostics);
+pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    diagnostic.reset(given.diagnostics);
     try initConfig(repo);
     const action = (try inProgress(io, repo)) orelse return error.NoSequencerInProgress;
     if (!(try repo.refStore().root().exists(repo.allocator(), io, action.headRef()))) {
         if (!try abortIsSafe(gpa, io, repo)) return error.NothingToSkip;
     }
+    var held: Granted = try .init(io, repo, given.grants);
+    defer held.deinit(io);
+    var options = given;
+    options.grants = held.grants();
     try resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), .{
         .who = options.who,
         .blocked = options.blocked,
-        .filters = options.filters,
-        .programs = options.programs,
+        .grants = options.grants,
     });
     if (!try state_file.exists(io, repo.gitDirectory(), seq_dir)) {
         const arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1126,10 +1129,9 @@ fn abortIsSafe(gpa: Allocator, io: Io, repo: *Repository) Error!bool {
 pub const ResetOptions = struct {
     who: object.Signature,
     blocked: ?*three_way.Blocked = null,
-    /// The filter drivers the files put back go through, and the permission
-    /// to run their programs: `reset.Options.filters`.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The filters the files put back go through, as `reset.Options.grants`
+    /// has them. No hook runs here.
+    grants: Grants,
 };
 
 /// `git reset --merge <commit>`, `HEAD` when `target` is `null`: the index
@@ -1152,7 +1154,7 @@ pub fn resetMerge(
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
-    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked, .filters = options.filters, .programs = options.programs });
+    try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked, .grants = options.grants });
     try locked_index.commit(io);
     try repo.refStore().root().write(repo.allocator(), io, .orig_head, current);
     var buf: ["reset: moving to ".len + hash.max_hex_len]u8 = undefined;
@@ -1181,7 +1183,7 @@ fn fuzzOpts(_: void, case: *shakedown.Case) anyerror!void {
     var input: [256]u8 = undefined;
     const text = input[0..shakedown.gen.intRange(case.source, usize, 0, input.len)];
     case.source.bytes(text);
-    var options: Options = .{ .who = undefined, .filters = null, .programs = null };
+    var options: Options = .{ .who = undefined, .grants = .none };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     parseOpts(std.testing.allocator, arena.allocator(), text, &options) catch |err| switch (err) {
@@ -1191,7 +1193,7 @@ fn fuzzOpts(_: void, case: *shakedown.Case) anyerror!void {
 }
 
 test "an opts file with a mainline past any parent number is malformed" {
-    var options: Options = .{ .who = undefined, .filters = null, .programs = null };
+    var options: Options = .{ .who = undefined, .grants = .none };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try expect.failure(error.MalformedState, parseOpts(std.testing.allocator, arena.allocator(), "[options]\n\tmainline = 99999999999\n", &options));
@@ -1215,7 +1217,7 @@ test "sequencer settings preserve allocation resource failures" {
         fn run(gpa: Allocator) !void {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            var options: Options = .{ .who = undefined, .filters = null, .programs = null };
+            var options: Options = .{ .who = undefined, .grants = .none };
             try parseOpts(gpa, arena.allocator(), "[options]\nsignoff = true\nmainline = 2\n", &options);
             try std.testing.expect(options.signoff);
         }
@@ -1264,7 +1266,7 @@ test "a reset to a SHA-256 commit records its whole name in the reflog" {
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
     const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1700000000, .offset_minutes = 0 };
-    try resetMerge(gpa, io, &repo, try Oid.parse(.sha256, hex), .{ .who = who, .filters = null, .programs = null });
+    try resetMerge(gpa, io, &repo, try Oid.parse(.sha256, hex), .{ .who = who, .grants = .none });
     const subject = try fixture.line(io, &.{ "reflog", "-1", "--format=%gs" });
     defer gpa.free(subject);
     const expected = try gpa.print("reset: moving to {s}", .{hex});

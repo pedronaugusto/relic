@@ -22,8 +22,8 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
-const filter = @import("../checkout/filter.zig");
-const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const Granted = @import("../repo/granted.zig").Granted;
 const hooks_mod = @import("../hooks.zig");
 const message = @import("../object/message.zig");
 const pretty = @import("../pretty/pretty.zig");
@@ -129,13 +129,10 @@ pub const Options = struct {
     /// --no-rebase-merges` lays them out; a ref at a merge moves to the
     /// commit made last before it.
     linearize: bool = false,
-    /// The `reference-transaction` hook, or `null` for none.
-    hooks: ?*hooks_mod.Runner = null,
-    /// The filter drivers a file is renormalized through where
-    /// `merge.renormalize` asks for it, and the permission to run their
-    /// programs: `three_way.Options.filters`.
-    filters: ?*const filter.Drivers,
-    programs: ?program.Programs,
+    /// The `reference-transaction` hook `replay` moves the refs with, and
+    /// the filters a file is renormalized through where `merge.renormalize`
+    /// asks for it, as `three_way.Options.grants` has them.
+    grants: Grants,
     diagnostics: ?*repo_mod.Diagnostic = null,
 };
 
@@ -198,7 +195,7 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
         },
     };
     defer gpa.free(log);
-    try updateRefs(io, repo, outcome.updates, .{ .who = options.who, .message = log, .hooks = options.hooks });
+    try updateRefs(io, repo, outcome.updates, .{ .who = options.who, .message = log, .hooks = options.grants.hooks });
     outcome.updated = true;
     return outcome;
 }
@@ -207,7 +204,8 @@ pub fn replay(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
 pub const UpdateOptions = struct {
     who: object.Signature,
     message: []const u8,
-    hooks: ?*hooks_mod.Runner = null,
+    /// The `reference-transaction` hook, or `null` for none.
+    hooks: ?*hooks_mod.Runner,
 };
 
 /// The refs moved in one transaction, each from the value it had when
@@ -232,7 +230,10 @@ pub fn plan(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options: 
     if (options.ref != null and inputs.target == .onto and inputs.target.onto.contained) return error.RefWithContained;
     if (options.linearize and inputs.target == .onto and inputs.target.onto.contained) return error.LinearizeWithContained;
 
+    var held: Granted = try .init(io, repo, options.grants);
+    defer held.deinit(io);
     var r: Run = .{ .gpa = gpa, .a = a, .io = io, .repo = repo, .options = options, .mode = if (inputs.target == .revert) .revert else .pick };
+    r.options.grants = held.grants();
     defer r.replayed.deinit(gpa);
     const setup = try r.setUp(inputs);
     var updates: std.ArrayList(Update) = .empty;
@@ -373,7 +374,7 @@ const Run = struct {
             .pick => .{ .base = base_tree, .ours = replayed_base_tree, .theirs = tree },
             // The diff reversed: the commit is the base, its parent theirs.
             .revert => .{ .base = tree, .ours = replayed_base_tree, .theirs = base_tree },
-        }, .{ .basic = true, .filters = r.options.filters, .programs = r.options.programs });
+        }, .{ .basic = true, .grants = r.options.grants });
         defer merged.deinit();
         if (!merged.isClean()) {
             r.stop = .{ .commit = oid, .why = .conflicted };
