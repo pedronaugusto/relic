@@ -54,6 +54,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.clone.Options.native_filters` is `filters`, a `transport.clone.FilterSource`. Migration: `.filters = .{ .loader = &loader }`; drop the field where it was null.
 - `filters` in the options of `submodule.StatusProbe`, `deinit`, `update` and `Mover`, `transport.receive_pack` and `http_backend`, and `receive_filters` of `transport.Options` and `transport.push`, are a `submodule.FilterSource`. Migration: null is `.configured`, the default; `&loader` is `.{ .loader = &loader }`.
 - `submodule.loadFilters` takes a `submodule.FilterSource` and returns null for `.none`. Migration: pass `.configured` for null, and unwrap the result.
+- `submodule.UpdateOptions.merge` and `rebasing` are `submodule.MergeOptions` and `RebaseOptions`: the operation's own fields but `onto`, `branch` and the names, with `grants` optional. Null, the default, is the update's own programs, hooks and filters; grants given are the whole answer, and `.none` runs nothing. Migration: leave `grants` out; `RebaseOptions.of(options)` takes a `rebase.Options`.
+- `worktree.remove.Options.submodules` is optional: null, the default, looks into submodules with the programs of `grants`, and options given are the whole answer. Migration: give `programs` in options of your own.
+- `transport.pull` updates submodules with what its merge or rebase is granted, not with `fetch.means.programs`. Migration: give `merge.grants` and `rebasing.grants` the programs, hooks and `.configured` filters the submodules may run.
 - `rev_walk.bisect.RunOptions.programs` was not optional; `grants.programs` is, and `rev_walk.bisect.Error` gains `ProgramsNotGranted`. Migration: give `grants.programs`, and name the error in a switch.
 - `repo.Repository.beginRefs` and `refs.Store.begin` take a `?*repo.hooks.Runner` last, and `refs.Transaction.hooks` and `refs.RootRefs.hooks` are set only through it. Migration: pass the runner you assigned to `hooks`, or `null`.
 - `refs.Store.deleteRefs`, `renameRef` and `copyRef` take `log` and `hooks` in one struct, and `refs.RootRefs.write` takes `oid` and `hooks` in one. `refs.Store.writeInitial` and `refs.RootRefs.delete` take a `?*repo.hooks.Runner` last. Migration: name the fields, and give the runner, or `null` to run no hook.
@@ -97,7 +100,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
 - `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
-- `transport.pull` updates submodules with the hooks its merge is given.
 
 ### Fixed
 

@@ -63,6 +63,9 @@ const promisors = @import("../wire.zig").promisors;
 const three_way = @import("../merge/three_way.zig");
 const branch_mod = @import("../commit/branch.zig");
 const merging = @import("../commit/merging.zig");
+const merge = @import("../merge/merge.zig");
+const message = @import("../object/message.zig");
+const signing_mod = @import("../object/signing.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
 const lent_runner = @import("lent_runner.zig");
 const hooks_mod = @import("../hooks.zig");
@@ -1869,6 +1872,91 @@ pub const FetchRequest = struct {
 /// Errors a `Transport` may give. Its own detail is its to keep.
 pub const TransportError = error{TransportFailed} || Allocator.Error || Io.Cancelable;
 
+/// How `update` merges inside a submodule: `commit.merging.Options`, which
+/// says what each field does, but for `grants`.
+pub const MergeOptions = struct {
+    who: object.Signature,
+    /// What may run. `null` is the update's own: `UpdateOptions.programs`,
+    /// and the submodule's hooks and filters as `UpdateOptions.hooks` and
+    /// `filters` have them. Grants given are the whole answer, and `.none`
+    /// runs nothing. Of a runner given, the permission and the options are
+    /// taken: the hooks run are the submodule's own.
+    grants: ?Grants = null,
+    author: ?object.Signature = null,
+    fast_forward: ?merging.FastForward = null,
+    commit: ?bool = null,
+    message: ?[]const u8 = null,
+    signoff: ?bool = null,
+    cleanup: ?message.Cleanup = null,
+    allow_unrelated_histories: ?bool = null,
+    conflict_style: ?merge.ConflictStyle = null,
+    strategy_options: []const []const u8 = &.{},
+    verify: ?bool = null,
+    signing: signing_mod.Request = .{ .programs = null },
+    diagnostics: ?*repo_mod.Diagnostic = null,
+    blocked: ?*three_way.Blocked = null,
+    rerere_autoupdate: ?bool = null,
+    inner_messages: bool = false,
+    autostash: ?bool = null,
+    verify_signatures: ?bool = null,
+    unverified: ?*merging.Unverified = null,
+    reflog_action: ?[]const u8 = null,
+};
+
+/// How `update` rebases inside a submodule: `commit.rebase.Options`, which
+/// says what each field does, but for `grants`. `onto`, `branch` and the
+/// names are the update's, and are not here.
+pub const RebaseOptions = struct {
+    who: object.Signature,
+    /// What may run, as `MergeOptions.grants` says: `null` is the update's
+    /// own, and `.none` runs nothing.
+    grants: ?Grants = null,
+    verify: bool = true,
+    signing: signing_mod.Request = .{ .programs = null },
+    diagnostics: ?*repo_mod.Diagnostic = null,
+    todo: ?[]const u8 = null,
+    interactive: bool = false,
+    autosquash: ?bool = null,
+    backend: ?rebase_mod.Backend = null,
+    fork_point: ?bool = null,
+    default_upstream: bool = false,
+    rebase_merges: ?rebase_mod.RebaseMerges = null,
+    update_refs: ?bool = null,
+    keep_empty: bool = true,
+    empty: ?rebase_mod.Empty = null,
+    reapply_cherry_picks: bool = false,
+    force: bool = false,
+    signoff: bool = false,
+    strategy_options: []const []const u8 = &.{},
+    conflict_style: ?merge.ConflictStyle = null,
+    exec: []const []const u8 = &.{},
+    reschedule_failed_exec: ?bool = null,
+    rerere_autoupdate: ?bool = null,
+    exec_output: rebase_mod.ExecOutput = .inherit,
+    messages: ?*rebase_mod.Messages = null,
+    blocked: ?*three_way.Blocked = null,
+    reflog_action: ?[]const u8 = null,
+    autostash: ?bool = null,
+
+    /// `options` for the same rebase inside a submodule, its `grants` said.
+    pub fn of(options: rebase_mod.Options) RebaseOptions {
+        var nested: RebaseOptions = .{ .who = options.who, .grants = options.grants };
+        inline for (@typeInfo(RebaseOptions).@"struct".field_names) |name| {
+            if (comptime !std.mem.eql(u8, name, "grants")) @field(nested, name) = @field(options, name);
+        }
+        return nested;
+    }
+};
+
+/// The operation's own options made of `nested`'s fields and `grants`.
+fn withGrants(comptime Options: type, nested: anytype, grants: Grants) Options {
+    var options: Options = .{ .who = nested.who, .grants = grants };
+    inline for (@typeInfo(@TypeOf(nested)).@"struct".field_names) |name| {
+        if (comptime !std.mem.eql(u8, name, "grants")) @field(options, name) = @field(nested, name);
+    }
+    return options;
+}
+
 /// How `update` behaves.
 pub const UpdateOptions = struct {
     /// Which submodules; see `list`.
@@ -1919,19 +2007,17 @@ pub const UpdateOptions = struct {
     /// `error.UnsupportedAttribute`, and any other is passed over.
     programs: ?program.Programs,
     /// Each submodule's filters: by default the drivers its own
-    /// configuration names. A merge or a rebase whose `grants` have filters
-    /// keeps its own.
+    /// configuration names. A merge or a rebase with `grants` of its own
+    /// goes by those.
     filters: FilterSource = .configured,
     /// What a `merge` update merges the commit with, as git's `git merge
-    /// <commit>` inside the submodule: `programs` and `filters` its
-    /// `grants` leave out are the update's. Without it one is
+    /// <commit>` inside the submodule. Without it one is
     /// `error.UnsupportedUpdate`.
-    merge: ?merging.Options = null,
+    merge: ?MergeOptions = null,
     /// What a `rebase` update rebases the submodule's `HEAD` onto the
-    /// commit with, as git's `git rebase <commit>` inside it: `onto` and
-    /// the names are the update's, and so are `programs` and `filters` that
-    /// its `grants` leave out. Without it one is `error.UnsupportedUpdate`.
-    rebasing: ?rebase_mod.Options = null,
+    /// commit with, as git's `git rebase <commit>` inside it. Without it
+    /// one is `error.UnsupportedUpdate`.
+    rebasing: ?RebaseOptions = null,
     /// git's `GIT_REFLOG_ACTION`, which a pull hands the update it runs: a
     /// checkout's line in the submodule's `HEAD` log is these words alone,
     /// where it says `checkout: moving from <a> to <b>`, and a merge's or a
@@ -1943,7 +2029,8 @@ pub const UpdateOptions = struct {
     /// the submodule: `reference-transaction` is told of each ref moved, a
     /// checkout update runs `post-checkout` with the `HEAD` before it, the
     /// commit and `1`, and a merge or rebase update hands the runner to
-    /// the merge or the rebase in its `grants`. A failed `post-checkout`
+    /// the merge or the rebase, unless that has `grants` of its own. A
+    /// failed `post-checkout`
     /// leaves the submodule checked out and is `error.HookRejected`, with
     /// how it failed in `hook_failure`, as git's `checkout -q` fails the
     /// update with the hook's status. The caller of an operation on a
@@ -2197,16 +2284,38 @@ fn updateOne(
 const Using = struct {
     hooks: ?*hooks_mod.Runner,
     filters: Through,
+};
 
-    /// What a merge or a rebase given `given` is granted in the submodule:
-    /// the submodule's own hooks where there are any, and its filters and
-    /// the update's `programs` where `given` has none.
-    fn over(using: Using, given: Grants, programs: ?program.Programs) Grants {
-        return .{
-            .programs = given.programs orelse programs,
-            .hooks = using.hooks orelse given.hooks,
-            .filters = if (given.filters == .none) using.filters else given.filters,
-        };
+/// What a merge or a rebase inside a submodule is granted. It must not move
+/// while what `grants` returns is in use.
+const NestedRun = struct {
+    said: Grants,
+    /// Made for the submodule where `said` was given a runner.
+    own: ?hooks_mod.Runner = null,
+
+    /// `given`, or where it is `null` the update's `programs` and what
+    /// `using` has.
+    fn init(io: Io, sub: *Repository, given: ?Grants, using: Using, programs: ?program.Programs) Error!NestedRun {
+        const said = given orelse return .{ .said = .{ .programs = programs, .hooks = using.hooks, .filters = using.filters } };
+        return .{ .said = said, .own = try lent_runner.ownRunner(io, sub, said.hooks) };
+    }
+
+    fn deinit(n: *NestedRun) void {
+        if (n.own) |*own| own.deinit();
+        n.* = undefined;
+    }
+
+    fn grants(n: *NestedRun) Grants {
+        var each = n.said;
+        if (n.own) |*own| each.hooks = own;
+        return each;
+    }
+
+    /// Hand the caller's runner what its hooks said and which one failed.
+    fn report(n: *NestedRun) Error!void {
+        const own = if (n.own) |*own| own else return;
+        n.said.hooks.?.failure = own.failure;
+        try lent_runner.takeOutput(&n.own, n.said.hooks);
     }
 };
 
@@ -2584,13 +2693,19 @@ fn checkoutCommit(
 /// `git merge <commit>` inside the submodule, with `UpdateOptions.merge`:
 /// the commit named by its full name, as git names it.
 fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, using: Using, options: UpdateOptions) Error!void {
-    var given = options.merge orelse return refuse(options.refusal, display, "merge", error.UnsupportedUpdate);
+    const asked = options.merge orelse return refuse(options.refusal, display, "merge", error.UnsupportedUpdate);
+    var allowed: NestedRun = try .init(io, sub, asked.grants, using, options.programs);
+    defer allowed.deinit();
+    var given = withGrants(merging.Options, asked, allowed.grants());
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.grants = using.over(given.grants, options.programs);
     var hex: [hash.max_hex_len]u8 = undefined;
     const name = try arena.dupe(u8, commit.hex(&hex));
-    var outcome = try merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given);
+    var outcome = merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given) catch |err| {
+        try allowed.report();
+        return err;
+    };
     defer outcome.deinit();
+    try allowed.report();
     if (outcome.result == .conflicted) return refuse(options.refusal, display, name, error.MergeStopped);
 }
 
@@ -2598,15 +2713,17 @@ fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commi
 /// `UpdateOptions.rebasing`: its `HEAD`, on a branch or detached, onto the
 /// commit, which is its upstream too.
 fn rebaseOnto(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit: Oid, display: []const u8, using: Using, options: UpdateOptions) Error!void {
-    var given = options.rebasing orelse return refuse(options.refusal, display, "rebase", error.UnsupportedUpdate);
-    given.onto = null;
-    given.onto_name = null;
-    given.upstream_name = null;
-    given.branch = null;
+    const asked = options.rebasing orelse return refuse(options.refusal, display, "rebase", error.UnsupportedUpdate);
+    var allowed: NestedRun = try .init(io, sub, asked.grants, using, options.programs);
+    defer allowed.deinit();
+    var given = withGrants(rebase_mod.Options, asked, allowed.grants());
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    given.grants = using.over(given.grants, options.programs);
-    var outcome = try rebase_mod.start(gpa, io, sub, commit, given);
+    var outcome = rebase_mod.start(gpa, io, sub, commit, given) catch |err| {
+        try allowed.report();
+        return err;
+    };
     defer outcome.deinit();
+    try allowed.report();
     var hex: [hash.max_hex_len]u8 = undefined;
     if (outcome.result == .stopped) return refuse(options.refusal, display, try arena.dupe(u8, commit.hex(&hex)), error.RebaseStopped);
 }

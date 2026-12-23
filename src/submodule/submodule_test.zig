@@ -25,6 +25,10 @@ const changes = @import("changes.zig");
 const gitmodules_mod = @import("../config/gitmodules.zig");
 const hooks_mod = @import("../hooks.zig");
 const program = @import("../process.zig").program;
+const Grants = @import("../repo/grants.zig").Grants;
+const merging = @import("../commit/merging.zig");
+const rebase_mod = @import("../rebase/rebase.zig");
+const pull = @import("../transport/pull.zig");
 const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -1377,6 +1381,161 @@ test "git 2.56, update --merge and --rebase merge the recorded commit into the s
     }
 }
 
+/// `path` with `bytes`, committed in `lib` upstream, and recorded by the
+/// superproject.
+fn recordUpstream(f: *Fixture, io: Io, path: []const u8, bytes: []const u8) !void {
+    try f.lib.writeFile(io, path, bytes);
+    try f.lib.exec(io, &.{ "add", "-A" });
+    try f.lib.exec(io, &.{ "commit", "-q", "-m", "upstream" });
+    var super_lib = f.super;
+    super_lib.dir = try f.super.dir.openDir(io, "vendor/lib", .{});
+    defer super_lib.dir.close(io);
+    try super_lib.exec(io, &.{ "pull", "-q", "--no-rebase", "origin" });
+    try f.super.exec(io, &.{ "commit", "-q", "-am", "record lib" });
+}
+
+/// The hooks `names` in the repository of the clone's submodule `lib`, each
+/// logging to `log`.
+fn logHooks(c: *Clone, gpa: Allocator, io: Io, log: []const u8, names: []const []const u8) !void {
+    var lib = c.git;
+    lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+    defer lib.dir.close(io);
+    const git_dir = try lib.line(io, &.{ "rev-parse", "--absolute-git-dir" });
+    defer gpa.free(git_dir);
+    var dir = try Io.Dir.cwd().openDir(io, git_dir, .{});
+    defer dir.close(io);
+    const data = try gpa.print("{s}\n", .{log});
+    defer gpa.free(data);
+    for (names) |name| {
+        const path = try gpa.print("hooks/{s}", .{name});
+        defer gpa.free(path);
+        try testgit.fixtureHook(gpa, io, dir, path, "log_run", data);
+    }
+}
+
+/// Whether a hook that logs to `name` in `dir` ran.
+fn hookRan(io: Io, dir: Io.Dir, name: []const u8) !bool {
+    dir.access(io, name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
+test "a merge and a rebase inside a submodule run the update's hooks when their grants are left out, their own when given, and none when granted none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Granted = enum { left_out, none, own };
+    for ([_]gitmodules_mod.Update{ .merge, .rebase }) |strategy| for (std.enums.values(Granted)) |granted| {
+        errdefer std.debug.print("{t}, {t}\n", .{ strategy, granted });
+        var f = try Fixture.init(gpa, io);
+        defer f.deinit();
+        var env = try testgit.datedEnv(gpa, who.when_secs);
+        defer env.deinit();
+        var c = try Clone.init(gpa, io, &f.super, true);
+        defer c.deinit(io);
+        try recordUpstream(&f, io, "u.txt", "upstream\n");
+        {
+            var lib = c.git;
+            lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+            defer lib.dir.close(io);
+            try lib.exec(io, &.{ "checkout", "-q", "-b", "work" });
+            try lib.writeFile(io, "l.txt", "local\n");
+            try lib.exec(io, &.{ "commit", "-q", "-am", "local" });
+            try lib.exec(io, &.{ "fetch", "-q", "origin" });
+        }
+        try c.git.exec(io, &.{ "pull", "-q", "--no-rebase", "--no-recurse-submodules", "origin" });
+        const top = try absolute(gpa, io, c.owner.dir);
+        defer gpa.free(top);
+        const log = try gpa.print("{s}/hook.log", .{top});
+        defer gpa.free(log);
+        // A merge runs the first, a rebase the second.
+        try logHooks(&c, gpa, io, log, &.{ "post-merge", "post-checkout" });
+
+        var repo = try c.open(gpa, io);
+        defer repo.deinit(io);
+        const programs: program.Programs = .{ .environ = &env };
+        // The superproject's: the submodule's hooks are to run.
+        var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+        defer runner.deinit();
+        const grants: ?Grants = switch (granted) {
+            .left_out => null,
+            .none => .none,
+            .own => .{ .programs = null, .hooks = &runner, .filters = .none },
+        };
+        const outcome = try submodule.update(gpa, io, &repo, .{
+            .strategy = strategy,
+            .who = who,
+            .merge = .{ .who = who, .grants = grants },
+            .rebasing = .{ .who = who, .grants = grants },
+            // The update's own are there but where the grants stand alone.
+            .programs = if (granted == .own) null else programs,
+            .hooks = if (granted == .own) null else .{ .output = .ignore },
+        });
+        try expect.equal(@as(u32, 1), outcome.updated);
+        try expect.equal(granted != .none, try hookRan(io, c.owner.dir, "hook.log"));
+    };
+}
+
+test "a merge's and a rebase's options inside a submodule have every field of the operation's own but what the update decides" {
+    const decided = [_][]const u8{ "onto", "onto_name", "branch", "upstream_name" };
+    inline for (.{ .{ merging.Options, submodule.MergeOptions }, .{ rebase_mod.Options, submodule.RebaseOptions } }) |pair| {
+        inline for (@typeInfo(pair[0]).@"struct".field_names) |name| {
+            const left_out = comptime for (decided) |one| {
+                if (std.mem.eql(u8, one, name)) break true;
+            } else false;
+            try expect.equal(!left_out, @hasField(pair[1], name));
+        }
+    }
+}
+
+test "a pull checks its submodules out with the hooks and the filters its merge was granted, whatever its fetch may run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]bool{ true, false }) |granted| {
+        errdefer std.debug.print("granted: {}\n", .{granted});
+        var f = try Fixture.init(gpa, io);
+        defer f.deinit();
+        var env = try testgit.datedEnv(gpa, who.when_secs);
+        defer env.deinit();
+        var c = try Clone.init(gpa, io, &f.super, true);
+        defer c.deinit(io);
+        try f.lib.writeFile(io, ".gitattributes", "u.txt filter=up\n");
+        try recordUpstream(&f, io, "u.txt", "upstream\n");
+        {
+            var lib = c.git;
+            lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+            defer lib.dir.close(io);
+            try lib.setConfig(io, "filter.up.smudge", "tr a-z A-Z");
+            try lib.exec(io, &.{ "fetch", "-q", "origin" });
+        }
+        try c.git.setConfig(io, "submodule.recurse", "true");
+        const top = try absolute(gpa, io, c.owner.dir);
+        defer gpa.free(top);
+        const log = try gpa.print("{s}/hook.log", .{top});
+        defer gpa.free(log);
+        try logHooks(&c, gpa, io, log, &.{"post-checkout"});
+
+        var repo = try c.open(gpa, io);
+        defer repo.deinit(io);
+        const programs: program.Programs = .{ .environ = &env };
+        var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+        defer runner.deinit();
+        const grants: Grants = if (granted) .{ .programs = programs, .hooks = &runner, .filters = .configured } else .none;
+        var outcome = try pull.pull(gpa, io, &repo, "origin", .{
+            .fetch = .{ .means = .{ .programs = programs, .network = null }, .hooks = null, .who = who },
+            .merge = .{ .who = who, .grants = grants },
+            .rebasing = .{ .who = who, .grants = grants },
+        });
+        defer outcome.deinit();
+        try expect.equal(@as(u32, 1), outcome.submodules.?.updated);
+        try expect.equal(granted, try hookRan(io, c.owner.dir, "hook.log"));
+        const file = try c.git.readFile(io, "vendor/lib/u.txt");
+        defer gpa.free(file);
+        try testing.expectEqualStrings(if (granted) "UPSTREAM\n" else "upstream\n", file);
+    }
+}
+
 test "git 2.56, an update runs each submodule's own post-checkout after its checkout and post-merge after its merge, and a failed post-checkout fails it" {
     // The hooks are shell scripts, run as files.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
@@ -1449,7 +1608,8 @@ test "git 2.56, an update runs each submodule's own post-checkout after its chec
         const updated = submodule.update(gpa, io, &repo, .{
             .strategy = case.strategy,
             .who = who,
-            .merge = .{ .who = who, .grants = .none },
+            // The update's own hooks run in its merge.
+            .merge = .{ .who = who },
             .programs = .{ .environ = &env },
             .hooks = .{ .output = .ignore },
             .hook_failure = &failure,

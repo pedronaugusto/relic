@@ -47,6 +47,7 @@ const rebase = @import("../rebase/rebase.zig");
 const fetch_mod = @import("fetch.zig");
 const submodule = @import("../submodule/submodule.zig");
 const Granted = @import("../repo/granted.zig").Granted;
+const Grants = @import("../repo/grants.zig").Grants;
 const sub_changes = @import("../submodule/changes.zig");
 
 const Oid = hash.Oid;
@@ -224,16 +225,19 @@ pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, give
     if (heads.len == 0) return noCandidates(plan, remote, options.fetch.refspecs);
     const reconciled = try reconcile(gpa, io, repo, .{ .plan = plan, .heads = heads, .current = current, .unborn = orig.oid == null, .forked = forked }, options);
     outcome.result = reconciled.result;
+    // Each submodule is checked out with what the merge or the rebase was
+    // granted, its own hooks and filters in place of the superproject's.
+    const ran: Grants = if (reconciled.rebasing) given.rebasing.grants else given.merge.grants;
     if (plan.submodules and reconciled.finished()) outcome.submodules = try submodule.update(gpa, io, repo, .{
         .recursive = true,
         .strategy = if (reconciled.rebasing) .rebase else .checkout,
         .who = options.merge.who,
         .transport = options.submodule_transport,
-        .programs = options.fetch.means.programs,
-        // Each submodule's own filters where the pull's are the
-        // configuration's.
-        .rebasing = given.rebasing,
-        .hooks = if (options.merge.grants.hooks) |runner| runner.options else null,
+        // A runner is its own permission, for the hooks alone.
+        .programs = ran.programs orelse if (ran.hooks) |runner| runner.programs else null,
+        .filters = if (ran.programs == null or ran.filters == .none) .none else .configured,
+        .rebasing = submodule.RebaseOptions.of(given.rebasing),
+        .hooks = if (ran.hooks) |runner| runner.options else null,
         .reflog_action = plan.reflog_action,
         .warnings = options.fetch.warnings,
     });

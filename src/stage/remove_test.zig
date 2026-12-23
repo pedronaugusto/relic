@@ -10,6 +10,7 @@ const repo_mod = @import("../repo/repo.zig");
 const remove_mod = @import("remove.zig");
 const fs = @import("../fs/fs.zig");
 const filter = @import("../checkout/filter.zig");
+const program = @import("../process.zig").program;
 const builtin = @import("builtin");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
@@ -350,6 +351,32 @@ fn nestedSubmodule() !testgit.Repo {
     try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "-a", "-m", "deep" });
     try repo.exec(io, &.{ "commit", "-q", "-a", "-m", "deep" });
     return repo;
+}
+
+test "rm compares a submodule's files through their filters when it may run them, and runs none for a probe or grants that allow none" {
+    var repo = try submodules(.none);
+    defer repo.deinit();
+    try repo.exec(io, &.{ "-C", "sub", "config", "filter.low.clean", "tr A-Z a-z" });
+    try repo.writeFile(io, "sub/.git/info/attributes", "s filter=low\n");
+    // What the index has, once through the filter.
+    try repo.writeFile(io, "sub/s", "S1\n");
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    const programs: program.Programs = .{ .environ = &environ };
+    const Asked = struct { options: remove_mod.Options, refused: bool };
+    for ([_]Asked{
+        .{ .options = .{ .pathspecs = &.{"sub"}, .dry_run = true, .grants = .{ .programs = programs, .hooks = null, .filters = .configured } }, .refused = false },
+        .{ .options = .{ .pathspecs = &.{"sub"}, .dry_run = true, .grants = .{ .programs = programs, .hooks = null, .filters = .none } }, .refused = true },
+        .{ .options = .{ .pathspecs = &.{"sub"}, .dry_run = true, .submodules = .{ .programs = null }, .grants = .{ .programs = programs, .hooks = null, .filters = .configured } }, .refused = true },
+        .{ .options = .{ .pathspecs = &.{"sub"}, .dry_run = true, .submodules = .{ .programs = programs }, .grants = .none }, .refused = false },
+    }, 0..) |asked, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var outcome = try remove_mod.remove(gpa, io, &native, asked.options);
+        defer outcome.deinit();
+        try expect.equal(asked.refused, outcome.refused());
+    }
 }
 
 test "rm refuses a change in a submodule's own submodule, and keeps that one's repository, as git's does" {

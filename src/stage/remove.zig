@@ -42,9 +42,10 @@ pub const Options = struct {
     sparse: bool = false,
     /// What looks into a submodule for what its removal would lose, always
     /// `for_removal`: no `ignore` and no setting leaves anything out, as git
-    /// looks for it. Without `programs` of its own it runs its filters with
-    /// the ones below.
-    submodules: submodule.StatusProbe.ProbeOptions = .{ .programs = null },
+    /// looks for it. `null` is the removal's own: the programs of `grants`,
+    /// and each submodule's configured filters unless `grants` have none.
+    /// Options given are the whole answer.
+    submodules: ?submodule.StatusProbe.ProbeOptions = null,
     /// The filters a file whose stat changed is compared through, and
     /// `.gitmodules` staged through. With none a required one is refused and
     /// any other passed over. No hook runs here.
@@ -163,7 +164,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     };
 
     if (wt) |work| {
-        if (!options.cached) try absorbIfNeeded(gpa, io, repo, work, picked.items, options.submodules.open);
+        if (!options.cached) try absorbIfNeeded(gpa, io, repo, work, picked.items, if (options.submodules) |given| given.open else null);
         if (!options.force) {
             const check: LocalCheck = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .index = index, .work = .of(work), .rules = rules, .options = &options };
             if (try check.run(picked.items, &outcome)) return outcome;
@@ -318,9 +319,11 @@ const LocalCheck = struct {
     fn submoduleChanged(c: *const LocalCheck, asked: *?submodule.StatusProbe, entry: index_mod.Entry, found: fs.Entry) Self.Error!bool {
         if (found.kind != .directory) return true;
         if (asked.* == null) {
-            var options = c.options.submodules;
+            var options: submodule.StatusProbe.ProbeOptions = c.options.submodules orelse .{
+                .programs = c.options.grants.programs,
+                .filters = if (c.options.grants.filters == .none) .none else .configured,
+            };
             options.for_removal = true;
-            options.programs = options.programs orelse c.options.grants.programs;
             asked.* = try submodule.StatusProbe.init(c.gpa, c.io, c.repo, c.index, options);
         }
         const state = try asked.*.?.probe().inspect(c.io, entry.path, entry.oid);
