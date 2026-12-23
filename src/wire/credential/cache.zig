@@ -100,26 +100,27 @@ pub const Request = struct {
 /// that is no `timeout=`, and its `credential_read` at a blank line or one
 /// with no `=`. A line counts once its newline has come.
 pub fn requestEnded(text: []const u8) bool {
-    return endedFrom(text, 0);
+    return endFrom(text, 0) != null;
 }
 
-/// `requestEnded` for `text` that starts at the request's line `first`.
-fn endedFrom(text: []const u8, first: usize) bool {
+/// Where the request that `text` holds from its line `first` on ends, past
+/// the line it ends with; `null` where it does not end in `text`.
+fn endFrom(text: []const u8, first: usize) ?usize {
     var rest = text;
     var index: usize = first;
     while (std.mem.findScalar(u8, rest, '\n')) |nl| : (index += 1) {
         const line = rest[0..nl];
         rest = rest[nl + 1 ..];
         switch (index) {
-            0 => if (!std.mem.startsWith(u8, line, "action=")) return true,
-            1 => if (!std.mem.startsWith(u8, line, "timeout=")) return true,
+            0 => if (!std.mem.startsWith(u8, line, "action=")) return text.len - rest.len,
+            1 => if (!std.mem.startsWith(u8, line, "timeout=")) return text.len - rest.len,
             else => {
                 const trimmed = std.mem.trimEnd(u8, line, "\r");
-                if (trimmed.len == 0 or std.mem.findScalar(u8, trimmed, '=') == null) return true;
+                if (trimmed.len == 0 or std.mem.findScalar(u8, trimmed, '=') == null) return text.len - rest.len;
             },
         }
     }
-    return false;
+    return null;
 }
 
 /// How a request went to the daemon (`writeRequest`).
@@ -138,11 +139,14 @@ pub const Sent = enum {
 /// and ends its request by its shutdown alone; a daemon that never saw that
 /// end read on as this read its answer, the two waiting on each other (a
 /// hardened-tsan gate of 9c2ce886 on macOS, git 2.56.1's daemon). Nothing
-/// goes past the end: a daemon stops reading there and closes, and a byte
-/// sent after it found the socket closed (relic 0.30.0's release run on
-/// Linux, a blank line after one).
+/// goes past the end, whatever the input holds there: a daemon stops reading
+/// at the end and closes, a byte sent after it can find the socket closed,
+/// and one the daemon leaves unread resets the connection as it closes, which
+/// on Windows takes away an answer the client has not read yet.
 pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!Sent {
-    const end: []const u8 = if (endedFrom(req.input, 2))
+    const ends = endFrom(req.input, 2);
+    const asked = req.input[0 .. ends orelse req.input.len];
+    const end: []const u8 = if (ends != null)
         ""
     else if (req.input.len == 0 or req.input[req.input.len - 1] == '\n')
         "\n"
@@ -154,7 +158,7 @@ pub fn writeRequest(io: Io, stream: Io.net.Stream, req: Request) Self.Error!Sent
     const sent: aegis.io.WriteEnd = .fromStream(&w);
     (write: {
         sent.writer().print("action={t}\ntimeout={d}\n", .{ req.action, req.timeout }) catch |e| break :write e;
-        sent.writer().writeAll(req.input) catch |e| break :write e;
+        sent.writer().writeAll(asked) catch |e| break :write e;
         sent.writer().writeAll(end) catch |e| break :write e;
         sent.writer().flush() catch |e| break :write e;
     }) catch |err| return switch (sent.settle(err)) {
@@ -257,6 +261,42 @@ test "a daemon gone before it answered is no answer, whether the read is reset o
         var answer = (try answered).?;
         defer answer.deinit(gpa);
         try std.testing.expectEqualStrings("", answer.expose());
+    }
+}
+
+/// A daemon that answers a client before it has read anything of it, and
+/// lets it go.
+fn answerFirst(server: *Io.net.Server, io: Io) anyerror!void {
+    const client = try server.accept(io);
+    defer client.close(io);
+    var w = client.writer(io, &.{});
+    try w.interface.writeAll("username=ada\n");
+}
+
+test "a daemon gone before all of a request went is read for the answer it left" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const socket = try Io.Dir.path.join(gpa, &.{ base, "sock" });
+    defer gpa.free(socket);
+    const address = try Io.net.UnixAddress.init(socket);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    // The client's first write fails, so nothing is left unread as the
+    // daemon closes, and its answer is there on every system.
+    for ([_]anyerror{ error.SocketUnconnected, error.ConnectionResetByPeer }) |failure| {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_write, .n = 1 } }, .fault = .{ .fail = failure }, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        var daemon = try io.concurrent(answerFirst, .{ &server, io });
+        const answered = request(gpa, faults.io(), socket, .{ .action = .get, .input = "protocol=https\nhost=example.com\n" });
+        try daemon.await(io);
+        var answer = (try answered).?;
+        defer answer.deinit(gpa);
+        try std.testing.expectEqualStrings("username=ada\n", answer.expose());
     }
 }
 

@@ -954,7 +954,7 @@ test "credential-cache's daemon lets a credential go when its time is up, and en
     try expect.equal(null, try ask(gpa, socket, .get, 0, held));
 }
 
-test "a daemon that answers and closes before the client has sent all it had is read for its answer, and the client sends nothing past a request's end" {
+test "the cache client sends nothing past its request's end, whatever its input holds there, and is answered" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -972,11 +972,10 @@ test "a daemon that answers and closes before the client has sent all it had is 
     })) orelse return error.TestDaemonNotListening;
     stored.deinit(gpa);
 
-    // The daemon stops reading at the blank line and answers, then closes
-    // with the rest unread: more than a socket holds on its way, so the
-    // client is still sending when the daemon closes (relic 0.30.0's
-    // release run, where one blank line too many met a daemon gone on
-    // Linux).
+    // The daemon stops reading at the blank line, answers and closes. Were
+    // the rest sent, more than a socket holds on its way, the daemon would
+    // close with it unread and reset the connection, which on Windows takes
+    // the answer away unread.
     const held = "protocol=https\nhost=example.com\n\n";
     const input = try gpa.alloc(u8, held.len + (768 << 10));
     defer gpa.free(input);

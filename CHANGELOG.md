@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A clone of a path on this machine syncs and shares its pack as its own configuration says. It followed the source's, so its refs could name a pack that was never synced.
+- The credential cache client sends nothing past the end of its request, so a daemon has nothing left unread as it closes, which on Windows could take its answer away.
 
 The rest hold where `core.fsync` covers both loose objects and references: `committed`, `added` or `all`. With `core.fsync` unset neither git nor relic syncs loose objects, and a power cut can still leave a ref, an index or an autostash naming an object that is gone.
 
