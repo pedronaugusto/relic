@@ -14,10 +14,10 @@
   "sdk_targets": [],
   "compile_timeout_minutes": 19,
   "legs_seconds": {
-    "ReleaseSafe": 199,
-    "ReleaseFast": 189,
-    "hardened": 288,
-    "coverage": 280
+    "ReleaseSafe": 268,
+    "ReleaseFast": 298,
+    "hardened": 610,
+    "coverage": 485
   },
   "compile_jobs": {
     "linux": {
@@ -42,7 +42,7 @@
     "tsan": 1,
     "freebsd": 2,
     "riscv64": 1,
-    "cross": 2
+    "cross": 1
   },
   "links_in_one_job": [
     "macos"
