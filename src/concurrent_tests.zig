@@ -79,6 +79,7 @@ test {
     _ = @import("transport/receive_pack.zig");
     _ = @import("transport/upload_pack.zig");
     _ = @import("wire/connection.zig");
+    _ = @import("wire/credential/cache.zig");
     _ = @import("wire/credential/cache/daemon.zig");
     _ = @import("wire/dumb_http.zig");
 }
