@@ -2,8 +2,9 @@
 //!
 //! Push the commits to start from, hide the ones whose ancestors are not
 //! wanted, and take commits out one at a time. Nothing here needs a
-//! commit-graph; a caller that has one hands it in and the answers do not
-//! change, which is what an accelerator must mean.
+//! commit-graph; where the database has one that may be believed, commits
+//! are read from it and the answers do not change, which is what an
+//! accelerator must mean.
 //!
 //! Neither a hidden commit nor an ancestry question walks the whole of
 //! history. A walk with hidden commits takes the pushed and the hidden
@@ -45,7 +46,10 @@ pub const Error = error{
     /// A tree a path limit is checked in nests deeper than
     /// `object.max_tree_depth`.
     TreeTooDeep,
-} || Allocator.Error || odb_mod.Error || object.ParseError || object.TreeParseError;
+} || Allocator.Error || odb_mod.Error || commit_graph.Graph.Error || object.ParseError || object.TreeParseError;
+
+/// Where a walk, or a question about ancestry, takes its commits from.
+pub const GraphUse = commit_mod.GraphUse;
 
 /// The order commits come out in.
 pub const Sort = enum {
@@ -100,11 +104,12 @@ pub const Walk = struct {
     /// A bound on how many commits will be loaded, so a hostile or
     /// enormous history cannot be walked without the caller asking for it.
     max_commits: usize = 1 << 22,
-    /// A commit-graph to take parents and times from, when the caller has
-    /// one open. A commit the graph does not hold is read from the object
-    /// database, so the answers do not depend on it — which is what an
-    /// accelerator has to mean.
-    graph: ?*const commit_graph.Graph = null,
+    /// Whether parents, times and trees may come from the database's
+    /// commit-graph (`Odb.commitGraph`). A commit the graph does not hold is
+    /// read from its object, so the order and the commits do not depend on
+    /// it; as in git, one the graph holds is walked though its object is
+    /// missing.
+    graph: GraphUse = .database,
     /// `--first-parent`: from a commit that is wanted, only its first parent
     /// is followed. What the hidden commits reach is still marked through
     /// every parent, as git marks it.
@@ -150,6 +155,8 @@ pub const Walk = struct {
     ordered: std.ArrayList(Commit) = .empty,
     position: usize = 0,
     prepared: bool = false,
+    /// What `prepare` opened to read the commits through.
+    reader: ?commit_mod.Reader = null,
     /// What is met and not taken yet, newest first.
     queue: Queue = .empty,
     seq: u64 = 0,
@@ -197,6 +204,7 @@ pub const Walk = struct {
         walk.queue.deinit(walk.gpa);
         walk.ordered.deinit(walk.gpa);
         walk.pending.deinit(walk.gpa);
+        if (walk.reader) |*reader| reader.deinit();
         walk.* = undefined;
     }
 
@@ -236,7 +244,7 @@ pub const Walk = struct {
     /// `repo_parse_commit`: the parents and the date.
     fn parse(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         if (n.parsed) return;
-        const followed = try commit_mod.read(walk.gpa, io, walk.db, n.oid, walk.graph);
+        const followed = try walk.reader.?.read(walk.gpa, io, n.oid);
         n.parents = followed.parents;
         n.time = followed.time;
         n.tree = followed.tree;
@@ -363,6 +371,9 @@ pub const Walk = struct {
         walk.queue.clearRetainingCapacity();
         walk.seq = 0;
         walk.taken = null;
+        if (walk.reader) |*reader| reader.deinit();
+        walk.reader = null;
+        walk.reader = try commit_mod.Reader.open(io, walk.db, walk.graph);
 
         var limited = false;
         for (walk.ancestry_path) |oid| (try walk.nodeOf(oid)).ancestry = true;
@@ -617,7 +628,9 @@ pub fn isAncestor(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Ancestry, op
     const descendant = inputs.descendant;
 
     if (ancestor.eql(descendant)) return true;
-    var painter: Painter = .{ .gpa = gpa, .io = io, .db = db, .virtuals = options.virtuals, .graph = options.graph };
+    var reader = try commit_mod.Reader.open(io, db, options.graph);
+    defer reader.deinit();
+    var painter: Painter = .{ .gpa = gpa, .io = io, .reader = &reader, .virtuals = options.virtuals };
     defer painter.deinit();
     var found: std.ArrayList(Oid) = .empty;
     defer found.deinit(gpa);
@@ -658,7 +671,9 @@ pub fn reachableSubset(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Subset,
     errdefer gpa.free(out);
     @memset(out, false);
     if (inputs.to.len == 0) return out;
-    var painter: Painter = .{ .gpa = gpa, .io = io, .db = db, .virtuals = options.virtuals, .graph = options.graph };
+    var reader = try commit_mod.Reader.open(io, db, options.graph);
+    defer reader.deinit();
+    var painter: Painter = .{ .gpa = gpa, .io = io, .reader = &reader, .virtuals = options.virtuals };
     defer painter.deinit();
     // Without generations every line is walked to its end.
     var min_generation: u64 = 0;
@@ -711,9 +726,9 @@ pub fn reachableSubset(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Subset,
 }
 
 pub const BaseOptions = struct {
-    /// Parents and dates from a commit-graph, for the commits it holds.
-    /// The answer does not change.
-    graph: ?*const commit_graph.Graph = null,
+    /// Whether parents and dates may come from the database's commit-graph,
+    /// for the commits it holds. The answer does not change.
+    graph: GraphUse = .database,
     /// Commits that exist only for the length of the computation.
     virtuals: []const Virtual = &.{},
 };
@@ -741,7 +756,9 @@ pub fn mergeBasesMany(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Many, op
         out[0] = a;
         return out;
     };
-    var painter: Painter = .{ .gpa = gpa, .io = io, .db = db, .virtuals = options.virtuals, .graph = options.graph };
+    var reader = try commit_mod.Reader.open(io, db, options.graph);
+    defer reader.deinit();
+    var painter: Painter = .{ .gpa = gpa, .io = io, .reader = &reader, .virtuals = options.virtuals };
     defer painter.deinit();
 
     var found: std.ArrayList(Oid) = .empty;
@@ -795,9 +812,8 @@ pub fn mergeBasesMany(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Many, op
 const Painter = struct {
     gpa: Allocator,
     io: Io,
-    db: *odb_mod.Odb,
+    reader: *const commit_mod.Reader,
     virtuals: []const Virtual = &.{},
-    graph: ?*const commit_graph.Graph = null,
     commits: std.AutoHashMapUnmanaged(OidKey, Loaded) = .empty,
     flags: std.AutoHashMapUnmanaged(OidKey, Flags) = .empty,
     /// How many entries in the queue are not stale, and how many of each
@@ -815,8 +831,7 @@ const Painter = struct {
     /// Whether the queue goes by generation first, as git's does when the
     /// graph carries corrected commit dates.
     fn byGeneration(p: *const Painter) bool {
-        const graph = p.graph orelse return false;
-        return graph.hasGenerations();
+        return p.reader.hasGenerations();
     }
 
     fn deinit(p: *Painter) void {
@@ -865,7 +880,7 @@ const Painter = struct {
             try p.commits.put(p.gpa, OidKey.of(oid), loaded);
             return loaded;
         }
-        const followed = try commit_mod.read(p.gpa, p.io, p.db, oid, p.graph);
+        const followed = try p.reader.read(p.gpa, p.io, oid);
         const loaded: Loaded = .{ .parents = followed.parents, .time = followed.time, .generation = followed.generation orelse infinity };
         errdefer p.gpa.free(loaded.parents);
         try p.commits.put(p.gpa, OidKey.of(oid), loaded);
@@ -1232,13 +1247,19 @@ const Branches = struct {
 fn expectWalkLikeRevList(gpa: Allocator, io: Io, repo: *testgit.Repo, db: *odb_mod.Odb, branches: *const Branches, args: []const []const u8) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.append(gpa, "rev-list");
+    // git's answer from the commits themselves, whatever graph is there.
+    try argv.appendSlice(gpa, &.{ "-c", "core.commitGraph=false", "rev-list" });
     try argv.appendSlice(gpa, args);
     const expected = try repo.run(io, argv.items);
     defer gpa.free(expected);
+    for (std.enums.values(GraphUse)) |graph| try expectWalkGives(gpa, io, db, branches, args, graph, expected);
+}
 
+/// The walk `args` ask for, its commits read as `graph` says, gives `expected`.
+fn expectWalkGives(gpa: Allocator, io: Io, db: *odb_mod.Odb, branches: *const Branches, args: []const []const u8, graph: GraphUse, expected: []const u8) !void {
     var walk: Walk = .init(gpa, db);
     defer walk.deinit();
+    walk.graph = graph;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--topo-order")) {
             walk.sort = .topological;
@@ -1285,7 +1306,7 @@ fn expectWalkLikeRevList(gpa: Allocator, io: Io, repo: *testgit.Repo, db: *odb_m
         try got.append(gpa, '\n');
     }
     std.testing.expectEqualStrings(expected, got.items) catch |err| {
-        std.log.err("rev-list {any} differs", .{args});
+        std.log.err("rev-list {any} differs, commits read from {t}", .{ args, graph });
         return err;
     };
 }
@@ -1338,6 +1359,10 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
     const imported = try repo.runInput(io, &.{ "fast-import", "--quiet" }, stream);
     gpa.free(imported);
 
+    // Every query below is asked of the objects and of a commit-graph with
+    // corrected dates.
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
@@ -1381,13 +1406,7 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
         if (known) try expectWalkLikeRevList(gpa, io, &repo, &db, &branches, q);
     }
 
-    // Merge bases and ancestry, read from the objects and from a
-    // commit-graph with corrected dates, against git's.
-    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
-    const objects = try git_dir.openDir(io, "objects", .{});
-    defer objects.close(io);
-    var graph = (try commit_graph.Graph.open(gpa, io, objects, .sha1)).?;
-    defer graph.deinit();
+    // Merge bases and ancestry, against git's.
     const names = [_][]const u8{ "b0", "b1", "b2", "b3", "b4", "b5" };
     for (names) |x| {
         for (names) |y| {
@@ -1401,8 +1420,8 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
             // git's answer, the same whichever way this package reads the
             // history.
             const ancestor = if (repo.exec(io, &.{ "merge-base", "--is-ancestor", x, y })) |_| true else |_| false;
-            for ([_]?*const commit_graph.Graph{ null, &graph }) |g| {
-                const bases = try mergeBases(gpa, io, &db, .{ .a = xo, .b = yo }, .{ .graph = g });
+            for (std.enums.values(GraphUse)) |graph| {
+                const bases = try mergeBases(gpa, io, &db, .{ .a = xo, .b = yo }, .{ .graph = graph });
                 defer gpa.free(bases);
                 var got: std.ArrayList(u8) = .empty;
                 defer got.deinit(gpa);
@@ -1412,8 +1431,96 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
                     try got.append(gpa, '\n');
                 }
                 try std.testing.expectEqualStrings(expected, got.items);
-                try expect.equal(ancestor, try isAncestor(gpa, io, &db, .{ .ancestor = xo, .descendant = yo }, .{ .graph = g }));
+                try expect.equal(ancestor, try isAncestor(gpa, io, &db, .{ .ancestor = xo, .descendant = yo }, .{ .graph = graph }));
             }
+        }
+    }
+}
+
+test "every walk and merge base answers the same with the graph and without it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    var prng: std.Random.DefaultPrng = .init(32);
+    // Few enough for each commit to be a file of its own.
+    const stream = try randomHistory(gpa, prng.random(), 40, 4);
+    defer gpa.free(stream);
+    gpa.free(try repo.runInput(io, &.{ "fast-import", "--quiet" }, stream));
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    var branches = try Branches.read(gpa, io, &repo);
+    defer branches.deinit(gpa);
+    const tips = branches.names.values();
+
+    for (std.enums.values(Sort)) |sort| for ([_]bool{ false, true }) |first_parent| for (tips) |tip| for (tips) |hidden| {
+        var with: Walk = .init(gpa, &db);
+        defer with.deinit();
+        var without: Walk = .init(gpa, &db);
+        defer without.deinit();
+        without.graph = .none;
+        for ([_]*Walk{ &with, &without }) |walk| {
+            walk.sort = sort;
+            walk.first_parent = first_parent;
+            try walk.push(tip);
+            // A tip with itself is its whole history.
+            if (!hidden.eql(tip)) try walk.hide(hidden);
+        }
+        while (try without.next(io)) |read| {
+            const given = (try with.next(io)) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(given.oid.eql(read.oid));
+            try std.testing.expect(given.tree.eql(read.tree));
+            try expect.equal(read.time, given.time);
+            try expect.equal(read.parents.len, given.parents.len);
+            for (read.parents, given.parents) |a, b| try std.testing.expect(a.eql(b));
+        }
+        try std.testing.expect(try with.next(io) == null);
+    };
+    for (tips) |a| {
+        for (tips) |b| {
+            const read = try mergeBases(gpa, io, &db, .{ .a = a, .b = b }, .{ .graph = .none });
+            defer gpa.free(read);
+            const given = try mergeBases(gpa, io, &db, .{ .a = a, .b = b }, .{});
+            defer gpa.free(given);
+            try expect.equal(read.len, given.len);
+            for (read, given) |x, y| try std.testing.expect(x.eql(y));
+            const pair: Ancestry = .{ .ancestor = a, .descendant = b };
+            try expect.equal(try isAncestor(gpa, io, &db, pair, .{ .graph = .none }), try isAncestor(gpa, io, &db, pair, .{}));
+        }
+        const read = try reachableSubset(gpa, io, &db, .{ .from = &.{a}, .to = tips }, .{ .graph = .none });
+        defer gpa.free(read);
+        const given = try reachableSubset(gpa, io, &db, .{ .from = &.{a}, .to = tips }, .{});
+        defer gpa.free(given);
+        try expect.equalSlices(bool, read, given);
+    }
+
+    // Which of the two was read shows once a commit's object is gone: git
+    // walks on through the graph, and `none` asks for the object.
+    const tip = branches.names.get("b0").?;
+    const missing = try repo.line(io, &.{ "rev-parse", "b0~1" });
+    defer gpa.free(missing);
+    var path_buf: [64]u8 = undefined;
+    try repo.dir.deleteFile(io, try std.mem.print(&path_buf, ".git/objects/{s}/{s}", .{ missing[0..2], missing[2..] }));
+    const counted = try repo.line(io, &.{ "rev-list", "--count", "b0" });
+    defer gpa.free(counted);
+    for (std.enums.values(GraphUse)) |graph| {
+        var walk: Walk = .init(gpa, &db);
+        defer walk.deinit();
+        walk.graph = graph;
+        try walk.push(tip);
+        const pair: Ancestry = .{ .ancestor = try Oid.parse(.sha1, missing), .descendant = tip };
+        switch (graph) {
+            .database => {
+                try expect.equal(decimal.digits(usize, counted).?, try walk.count(io));
+                try std.testing.expect(try isAncestor(gpa, io, &db, pair, .{ .graph = graph }));
+            },
+            .none => {
+                try expect.failure(error.ObjectNotFound, walk.count(io));
+                try expect.failure(error.ObjectNotFound, isAncestor(gpa, io, &db, pair, .{ .graph = graph }));
+            },
         }
     }
 }

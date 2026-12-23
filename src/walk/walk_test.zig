@@ -12,7 +12,6 @@ const hash = @import("../hash/hash.zig");
 const odb_mod = @import("../odb/odb.zig");
 const object = @import("../object/object.zig");
 const rev_walk = @import("walk.zig");
-const commit_graph = @import("../odb/commit_graph.zig");
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
 const cancel = @import("../testing/cancel.zig");
@@ -83,10 +82,6 @@ test "ancestry answers what git merge-base --is-ancestor answers, for every pair
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    const objects = try git_dir.openDir(io, "objects", .{ .iterate = true });
-    defer objects.close(io);
-    var graph = (try commit_graph.Graph.open(gpa, io, objects, .sha1)) orelse return error.SkipZigTest;
-    defer graph.deinit();
 
     repo.report_failures = false;
     var a_hex: [hash.max_hex_len]u8 = undefined;
@@ -96,8 +91,8 @@ test "ancestry answers what git merge-base --is-ancestor answers, for every pair
             gpa.free(out);
             break :blk true;
         } else |_| false;
-        try expect.equal(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{}));
-        try expect.equal(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{ .graph = &graph }));
+        for (std.enums.values(rev_walk.GraphUse)) |graph|
+            try expect.equal(theirs, try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = a, .descendant = d }, .{ .graph = graph }));
     };
 }
 

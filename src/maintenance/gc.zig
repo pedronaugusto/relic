@@ -340,9 +340,9 @@ const History = struct {
     db: *odb_mod.Odb,
     arena: std.heap.ArenaAllocator,
     commits: Oid.Map(?Parsed) = .empty,
-    graph: ?commit_graph.Graph = null,
-    /// Whether `graph` was looked for: only a log judged by reach needs it.
-    opened: bool = false,
+    /// What the commits are read through, once the first log judged by reach
+    /// needs one.
+    reader: ?walk_commit.Reader = null,
 
     const Parsed = struct { when: date.Expiry, parents: []const Oid };
 
@@ -351,7 +351,7 @@ const History = struct {
     }
 
     fn deinit(h: *History) void {
-        if (h.graph) |*graph| graph.deinit();
+        if (h.reader) |*reader| reader.deinit();
         h.arena.deinit();
     }
 
@@ -366,24 +366,17 @@ const History = struct {
 
     fn load(h: *History, io: Io, oid: Oid) Self.Error!?Parsed {
         const arena = h.arena.allocator();
-        if (try h.graphOf(io)) |graph| if (try walk_commit.fromGraph(arena, graph, oid)) |found|
+        if (h.reader == null) h.reader = try walk_commit.Reader.open(io, h.db, .database);
+        const reader = &h.reader.?;
+        if (try reader.fromGraph(arena, oid)) |found|
             return .{ .when = .fromRaw(found.time), .parents = found.parents };
         if (!try h.db.exists(io, oid)) return null;
         const gpa = h.arena.child_allocator;
-        const found = walk_commit.read(gpa, io, h.db, oid, null) catch |err| switch (err) {
+        const found = reader.read(gpa, io, oid) catch |err| switch (err) {
             error.NotACommit => return null,
             else => |e| return e,
         };
         defer gpa.free(found.parents);
         return .{ .when = .fromRaw(found.time), .parents = try arena.dupe(Oid, found.parents) };
-    }
-
-    /// The database's commit-graph, looked for once.
-    fn graphOf(h: *History, io: Io) Self.Error!?*const commit_graph.Graph {
-        if (!h.opened) {
-            h.graph = try h.db.commitGraph(io);
-            h.opened = true;
-        }
-        return if (h.graph) |*graph| graph else null;
     }
 };

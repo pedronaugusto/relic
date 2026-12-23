@@ -34,7 +34,6 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const walk_mod = @import("../walk/walk.zig");
-const commit_graph = @import("../odb/commit_graph.zig");
 const patterns = @import("../patterns.zig");
 const filter_spec = @import("../wire.zig").filter_spec;
 const rev_parse = @import("../repo/rev_parse.zig");
@@ -59,7 +58,7 @@ pub const Error = error{
     SparseBlobMissing,
     /// "sparse filter is not cone-mode compatible".
     SparseFilterNotCone,
-} || walk_mod.Error || rev_parse.Error || config_mod.ValueError || filter_spec.Error || commit_graph.Graph.Error || object.ParseError || object.TreeParseError;
+} || walk_mod.Error || rev_parse.Error || config_mod.ValueError || filter_spec.Error || object.ParseError || object.TreeParseError;
 
 /// Where the history starts and stops.
 pub const Inputs = struct {
@@ -249,8 +248,6 @@ pub const PathWalk = struct {
     /// The commit walk, the root trees from it, and the commits' batch.
     fn walkCommits(pw: *PathWalk, io: Io, repo: *Repository, inputs: Inputs, options: Options) Self.Error!void {
         const gpa = pw.gpa;
-        var graph = try pw.db.commitGraph(io);
-        defer if (graph) |*g| g.deinit();
         var w = walk_mod.Walk.init(gpa, pw.db);
         defer w.deinit();
         w.paths = options.paths;
@@ -259,7 +256,6 @@ pub const PathWalk = struct {
         w.max_age = options.max_age;
         w.min_age = options.min_age;
         w.max_age_as_filter = options.max_age_as_filter;
-        w.graph = if (graph) |*g| g else null;
         w.max_tree_depth = repo.settings().max_tree_depth;
         for (inputs.include) |oid| try w.push(oid);
         for (inputs.exclude) |oid| try w.hide(oid);

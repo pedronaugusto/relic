@@ -9,6 +9,7 @@ pub const path_walk = @import("rev_walk/path_walk.zig");
 pub const mailmap = @import("rev_walk/mailmap.zig");
 pub const shallow = @import("walk.zig").shallow;
 pub const Error = @import("walk/walk.zig").Error;
+pub const GraphUse = @import("walk/walk.zig").GraphUse;
 pub const Sort = @import("walk/walk.zig").Sort;
 pub const Commit = @import("walk/walk.zig").Commit;
 pub const Walk = @import("walk/walk.zig").Walk;

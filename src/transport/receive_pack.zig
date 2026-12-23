@@ -90,7 +90,7 @@ pub const Error = error{
     ObjectFormatMismatch,
     /// Writing to the client failed.
     WriteFailed,
-} || Io.Reader.Error || local.Error || quarantine_mod.Error || hooks.Error || hooks.InitError || config_mod.ValueError || Allocator.Error || Io.Cancelable;
+} || Io.Reader.Error || local.Error || rev_walk.Error || quarantine_mod.Error || hooks.Error || hooks.InitError || config_mod.ValueError || Allocator.Error || Io.Cancelable;
 
 /// How the server runs.
 pub const Options = struct {

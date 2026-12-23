@@ -10,14 +10,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `odb.Odb.commitGraph` is null in a shallow repository and with `core.commitGraph=false`, where only replace refs made it null. Migration: open the file with `odb.commit_graph.Graph.open` to read a graph that must not be believed.
 - `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
+- `rev_walk.Walk.graph` and `rev_walk.BaseOptions.graph` are a `rev_walk.GraphUse` and default to the database's commit-graph. Migration: delete the field and the graph opened for it; `.none` reads every commit from its object.
+- `rev_walk.Error`, and the error sets that hold it, have the errors of reading a commit-graph; `transport.bundle.CreateError` and `transport.receive_pack.Error` hold `rev_walk.Error`. Migration: add an `else` or the new names to a switch over them.
 
 ### Added
 
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
+- `rev_walk.GraphUse`.
 
 ### Changed
 
 - Reflog expiry reports a commit-graph file it may not read, as every other reader of one does.
+- Every history walk, merge base and ancestry question reads commits from the commit-graph where git would believe it. As in git, a commit the graph holds is walked though its object is missing.
 
 ### Fixed
 

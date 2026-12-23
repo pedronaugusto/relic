@@ -185,10 +185,8 @@ pub const Describer = struct {
     on_commit: ?Oid.Map(*Name) = null,
     /// Every commit a search has read, for the next.
     parsed: Oid.Map(Parsed) = .empty,
-    /// The commit-graph the searches read commits through, once the first
-    /// has looked for one.
-    graph: ?commit_graph.Graph = null,
-    graph_sought: bool = false,
+    /// What the searches read commits through, once the first has opened it.
+    reader: ?walk_commit.Reader = null,
 
     /// Read the refs the options allow.
     pub fn init(gpa: Allocator, io: Io, repo: *Repository, options_in: Options) Self.Error!Describer {
@@ -211,19 +209,16 @@ pub const Describer = struct {
     /// Release everything.
     pub fn deinit(d: *Describer) void {
         if (d.on_commit) |*m| m.deinit(d.gpa);
-        if (d.graph) |*g| g.deinit();
+        if (d.reader) |*reader| reader.deinit();
         d.parsed.deinit(d.gpa);
         d.names.deinit(d.gpa);
         d.arena.deinit();
         d.* = undefined;
     }
 
-    fn commitGraph(d: *Describer, io: Io) ErrorNamespace.Error!?*const commit_graph.Graph {
-        if (!d.graph_sought) {
-            d.graph = try d.repo.objectDatabase().commitGraph(io);
-            d.graph_sought = true;
-        }
-        return if (d.graph) |*g| g else null;
+    fn commitReader(d: *Describer, io: Io) ErrorNamespace.Error!*const walk_commit.Reader {
+        if (d.reader == null) d.reader = try walk_commit.Reader.open(io, d.repo.objectDatabase(), .database);
+        return &d.reader.?;
     }
 
     /// `get_name`, over every ref git's `for_each_ref` would hand it.
@@ -392,7 +387,7 @@ pub const Describer = struct {
         }
         if (d.options.candidates == 0) return error.NoExactMatch;
 
-        var walk: Walk = .{ .gpa = d.gpa, .repo = d.repo, .graph = try d.commitGraph(io), .parsed = &d.parsed, .arena = d.arena.allocator() };
+        var walk: Walk = .{ .gpa = d.gpa, .reader = try d.commitReader(io), .parsed = &d.parsed, .arena = d.arena.allocator() };
         defer walk.deinit();
         if (d.on_commit == null) {
             var map: Oid.Map(*Name) = .empty;
@@ -522,7 +517,7 @@ pub const Describer = struct {
 
     /// git's `name_rev` over the tip table, then `get_rev_name` for `cmit`.
     fn nameRev(d: *Describer, io: Io, cmit: Oid, out: *std.ArrayList(u8)) ErrorNamespace.Error!void {
-        var nr: NameRev = .{ .gpa = d.gpa, .arena = .init(d.gpa), .repo = d.repo, .graph = try d.commitGraph(io) };
+        var nr: NameRev = .{ .gpa = d.gpa, .arena = .init(d.gpa), .repo = d.repo, .reader = try d.commitReader(io) };
         defer nr.deinit();
         try nr.setCutoff(io, cmit);
         try nr.loadTips(io, d.options);
@@ -704,8 +699,7 @@ const Parsed = struct { parents: []const Oid, time: i64 };
 
 const Walk = struct {
     gpa: Allocator,
-    repo: *Repository,
-    graph: ?*const commit_graph.Graph,
+    reader: *const walk_commit.Reader,
     /// Commits read by earlier searches, and where new ones' parents go.
     parsed: *Oid.Map(Parsed),
     arena: Allocator,
@@ -743,7 +737,7 @@ const Walk = struct {
             const known = try w.parsed.getOrPut(w.gpa, oid);
             if (!known.found_existing) {
                 errdefer _ = w.parsed.remove(oid);
-                const followed = try walk_commit.read(w.gpa, io, w.repo.objectDatabase(), oid, w.graph);
+                const followed = try w.reader.read(w.gpa, io, oid);
                 defer w.gpa.free(followed.parents);
                 known.value_ptr.* = .{ .parents = try w.arena.dupe(Oid, followed.parents), .time = followed.time };
             }
@@ -833,7 +827,7 @@ const NameRev = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     repo: *Repository,
-    graph: ?*const commit_graph.Graph,
+    reader: *const walk_commit.Reader,
     names: Oid.Map(RevName) = .empty,
     commits: Oid.Map(walk_commit.Followed) = .empty,
     tips: std.ArrayList(Tip) = .empty,
@@ -910,7 +904,7 @@ const NameRev = struct {
         const slot = try nr.commits.getOrPut(nr.gpa, oid);
         if (!slot.found_existing) {
             errdefer _ = nr.commits.remove(oid);
-            slot.value_ptr.* = try walk_commit.read(nr.gpa, io, nr.repo.objectDatabase(), oid, nr.graph);
+            slot.value_ptr.* = try nr.reader.read(nr.gpa, io, oid);
         }
         return slot.value_ptr;
     }
@@ -921,7 +915,7 @@ const NameRev = struct {
         const asked = try nr.commit(io, cmit);
         if (!asked.in_graph) {
             nr.cutoff = asked.time -| 86400;
-        } else if (nr.graph.?.hasGenerations()) nr.least_generation = asked.generation;
+        } else if (nr.reader.hasGenerations()) nr.least_generation = asked.generation;
     }
 
     /// `commit_is_before_cutoff`. A commit past the graph has no generation

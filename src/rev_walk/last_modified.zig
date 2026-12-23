@@ -94,9 +94,9 @@ pub fn lastModified(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, o
     var walk_state: std.heap.ArenaAllocator = .init(gpa);
     defer walk_state.deinit();
     const a = walk_state.allocator();
-    var graph = try repo.objectDatabase().commitGraph(io);
-    defer if (graph) |*g| g.deinit();
-    var lm: LastModified = .{ .gpa = gpa, .kept = arena_state.allocator(), .a = a, .io = io, .repo = repo, .options = options, .graph = if (graph) |*g| g else null };
+    var reader = try walk_commit.Reader.open(io, repo.objectDatabase(), .database);
+    defer reader.deinit();
+    var lm: LastModified = .{ .gpa = gpa, .kept = arena_state.allocator(), .a = a, .io = io, .repo = repo, .options = options, .reader = &reader };
     defer lm.deinit();
     const target = try lm.commitOf(inputs.revision orelse "HEAD");
     var bottoms: std.ArrayList(*Node) = .empty;
@@ -150,7 +150,7 @@ const LastModified = struct {
     io: Io,
     repo: *Repository,
     options: Options,
-    graph: ?*const commit_graph.Graph,
+    reader: *const walk_commit.Reader,
     nodes: Oid.Map(*Node) = .empty,
     /// The paths not yet placed, with the version the commit has.
     open: std.StringHashMapUnmanaged(Path) = .empty,
@@ -173,7 +173,7 @@ const LastModified = struct {
         const entry = try lm.nodes.getOrPut(lm.gpa, oid);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = lm.nodes.remove(oid);
-        const followed = try walk_commit.read(lm.gpa, lm.io, lm.repo.objectDatabase(), oid, lm.graph);
+        const followed = try lm.reader.read(lm.gpa, lm.io, oid);
         defer lm.gpa.free(followed.parents);
         const n = try lm.a.create(Node);
         n.* = .{

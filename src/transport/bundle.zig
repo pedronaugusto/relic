@@ -465,9 +465,7 @@ pub const CreateError = error{
     SparseBlobMissing,
     /// Not a filter git reads.
     InvalidFilter,
-    NotACommit,
-    WalkTooLong,
-} || Allocator.Error || odb_mod.Error || object_walk.Error || rev_parse.Error || refs_mod.ReadError ||
+} || Allocator.Error || odb_mod.Error || object_walk.Error || rev_walk.Error || rev_parse.Error || refs_mod.ReadError ||
     object.ParseError || Io.Writer.Error || fs.LockError || fs.CommitError || repo_mod.Error;
 
 /// Where `create` writes a bundle: `path` under `dir`, a directory the

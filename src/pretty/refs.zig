@@ -43,7 +43,6 @@ const config_mod = @import("../config/config.zig");
 const color = @import("../config/color.zig");
 const rev_walk = @import("../walk/walk.zig");
 const walk_commit = @import("../walk/commit.zig");
-const commit_graph = @import("../odb/commit_graph.zig");
 const describe_mod = @import("../rev_walk/describe.zig");
 const mailmap_mod = @import("../rev_walk/mailmap.zig");
 const abbrev_mod = @import("../odb/abbrev.zig");
@@ -679,10 +678,9 @@ pub const Listing = struct {
     worktree_map: ?std.StringHashMapUnmanaged([]const u8) = null,
     describers: std.ArrayList(?*describe_mod.Describer) = .empty,
     commits: Oid.Map(CommitNode) = .empty,
-    /// The commit-graph every question about history reads through, once
-    /// the first has looked for one.
-    graph: ?commit_graph.Graph = null,
-    graph_sought: bool = false,
+    /// What the commits kept in `commits` are read through, once the first
+    /// has opened it.
+    reader: ?walk_commit.Reader = null,
     /// What the memoized walk has found of `contains` and of
     /// `no_contains`: git's two `contains_cache`s.
     contains_found: [2]Oid.Map(Reach) = .{ .empty, .empty },
@@ -697,7 +695,7 @@ pub const Listing = struct {
     /// Release everything.
     pub fn deinit(l: *Listing) void {
         if (l.mailmap) |*m| m.deinit();
-        if (l.graph) |*g| g.deinit();
+        if (l.reader) |*reader| reader.deinit();
         for (l.describers.items) |d| if (d) |describer| describer.deinit();
         l.arena.deinit();
         l.* = undefined;
@@ -945,7 +943,7 @@ pub const Listing = struct {
 
     fn containsAny(l: *Listing, commit: Oid, wanted: []const Oid) ErrorNamespace.Error!bool {
         for (wanted) |w| {
-            if (try rev_walk.isAncestor(l.gpa, l.io, l.repo.objectDatabase(), .{ .ancestor = w, .descendant = commit }, .{ .graph = try l.commitGraph() })) return true;
+            if (try rev_walk.isAncestor(l.gpa, l.io, l.repo.objectDatabase(), .{ .ancestor = w, .descendant = commit }, .{})) return true;
         }
         return false;
     }
@@ -961,7 +959,7 @@ pub const Listing = struct {
         const tips = try l.gpa.alloc(Oid, l.items.items.len);
         defer l.gpa.free(tips);
         for (l.items.items, tips) |item, *tip| tip.* = item.commit.?;
-        const reaches = try rev_walk.reachableSubset(l.gpa, l.io, db, .{ .from = bases, .to = tips, .missing = .refused }, .{ .graph = try l.commitGraph() });
+        const reaches = try rev_walk.reachableSubset(l.gpa, l.io, db, .{ .from = bases, .to = tips, .missing = .refused }, .{});
         defer l.gpa.free(reaches);
         var kept: usize = 0;
         for (l.items.items, reaches) |item, reached| {
@@ -1365,14 +1363,6 @@ pub const Listing = struct {
         return x.place < y.place;
     }
 
-    fn commitGraph(l: *Listing) ErrorNamespace.Error!?*const commit_graph.Graph {
-        if (!l.graph_sought) {
-            l.graph = try l.repo.objectDatabase().commitGraph(l.io);
-            l.graph_sought = true;
-        }
-        return if (l.graph) |*g| g else null;
-    }
-
     /// The commit `name` names, as git's `lookup_commit_reference_by_name`.
     fn commitByName(l: *Listing, name: []const u8) ErrorNamespace.Error!?Oid {
         const resolved = revparse_mod.resolve(l.gpa, l.io, l.repo.revisionSource(), name) catch |err| switch (err) {
@@ -1386,7 +1376,6 @@ pub const Listing = struct {
     fn countOnly(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error!usize {
         var walk = rev_walk.Walk.init(l.gpa, l.repo.objectDatabase());
         defer walk.deinit();
-        walk.graph = try l.commitGraph();
         try walk.push(tip);
         try walk.hide(base);
         return walk.count(l.io);
@@ -1461,7 +1450,8 @@ pub const Listing = struct {
 
     fn commitNode(l: *Listing, oid: Oid) ErrorNamespace.Error!CommitNode {
         if (l.commits.get(oid)) |node| return node;
-        const followed = try walk_commit.read(l.gpa, l.io, l.repo.objectDatabase(), oid, try l.commitGraph());
+        if (l.reader == null) l.reader = try walk_commit.Reader.open(l.io, l.repo.objectDatabase(), .database);
+        const followed = try l.reader.?.read(l.gpa, l.io, oid);
         defer l.gpa.free(followed.parents);
         const node: CommitNode = .{ .parents = try l.a().dupe(Oid, followed.parents), .date = followed.time };
         try l.commits.put(l.a(), oid, node);

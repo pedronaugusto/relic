@@ -1010,10 +1010,8 @@ test "a walk with the commit-graph answers what a walk without it answers" {
     defer git_dir.close(io);
     var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
     defer db.deinit(io);
-    const objects = try git_dir.openDir(io, "objects", .{ .iterate = true });
-    defer objects.close(io);
-    var graph = (try commitgraph_mod.Graph.open(gpa, io, objects, .sha1)) orelse return error.SkipZigTest;
-    defer graph.deinit();
+    var graph = (try db.commitGraph(io)).?;
+    graph.deinit();
 
     const head_text = try repo.line(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head_text);
@@ -1021,10 +1019,10 @@ test "a walk with the commit-graph answers what a walk without it answers" {
 
     var plain: rev_walk.Walk = .init(gpa, &db);
     defer plain.deinit();
+    plain.graph = .none;
     try plain.push(head);
     var accelerated: rev_walk.Walk = .init(gpa, &db);
     defer accelerated.deinit();
-    accelerated.graph = &graph;
     try accelerated.push(head);
 
     var hex: [hash.max_hex_len]u8 = undefined;
