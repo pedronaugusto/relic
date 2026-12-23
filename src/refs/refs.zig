@@ -2402,8 +2402,13 @@ pub const Transaction = struct {
     }
 
     /// Write every new value, and append a log line for each where the
-    /// policy asks for one. An error after installation begins may leave a
-    /// committed prefix; callers must reread every affected ref.
+    /// policy asks for one. After a power cut a reftable has the new values
+    /// once this has returned, where `core.fsync` covers references; a ref in
+    /// a file of its own may be the old one, since its bytes are synced and
+    /// its name is not, as git leaves it.
+    ///
+    /// An error after installation begins may leave a committed prefix;
+    /// callers must reread every affected ref.
     ///
     /// A deletion also removes the ref from `packed-refs`, because a packed
     /// entry left behind is a ref that comes back, and removes the ref's

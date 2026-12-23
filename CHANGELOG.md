@@ -15,7 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The rest hold where `core.fsync` covers both loose objects and references: `committed`, `added` or `all`. With `core.fsync` unset neither git nor relic syncs loose objects, and a power cut can still leave a ref, an index or an autostash naming an object that is gone.
 
-What names an object is now written after the object is durable, name and all. After a power cut one could be there without the other:
+What names an object is now written after the object is durable, name and all. After a power cut one could be there without the other. That is the order alone: a ref in a file of its own, or the index, may still be the old one, its new name not synced, as in git. In a reftable the new value stays.
 
 - A ref: a commit, merge, rebase, cherry-pick or tag could leave its ref at an object that was gone. `refs.Store.Options.objects` is what a store of your own syncs first.
 - The index: one a patch was applied to could name blobs that were gone.

@@ -185,6 +185,9 @@ that wrote them has returned:
 | A ref or `HEAD` in reftable | the new value |
 | A loose ref, `HEAD` as a file, an index entry | may be the old one if written last: the bytes are synced, the name is not, and git syncs no names |
 | A received pack | there; the ref that names it is as above |
+| An autostash | its file or its ref there; its objects as said above |
+
+Where a finished update must outlast a power cut, keep the refs in reftable.
 
 `core.fsync=none` promises none of this.
 
