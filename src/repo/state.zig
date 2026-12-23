@@ -214,7 +214,8 @@ test "an append writes only what it adds, and a failed one adds nothing" {
     try expect.equal(@as(u64, "last\n".len), io_mod.moved(faults, .fileWritePositional));
     // Whether the last line was whole, on the handle the write uses.
     try expect.equal(@as(u64, 1), io_mod.moved(faults, .fileReadPositional));
-    try expect.equal(@as(usize, 1), io_mod.opens(faults, "LOG"));
+    try expect.equal(@as(u64, 1), faults.count(.dirCreateFile));
+    try expect.equal(@as(u64, 0), faults.count(.dirOpenFile));
 
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 1 } }, .fault = .{ .fail = error.NoSpaceLeft } }};
     try faults.setPlan(&plan);
