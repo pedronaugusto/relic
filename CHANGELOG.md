@@ -102,6 +102,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
 - `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
+- For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 
 ### Fixed
 
@@ -219,7 +220,6 @@ Other declarations:
 - A write to an index that has no cache tree no longer adds an empty one, and a checkout and `worktree.resetIndex` keep the cache tree of directories they did not change.
 - uplink 0.12.2 (from 0.11.3) and cloak 0.25.3 (from 0.25.1). A push over TLS on a connection the server closed as idle goes again on a new one, and its pack is sent once.
 - For development, shakedown 0.8.2.
-- For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 
 ### Fixed
 
