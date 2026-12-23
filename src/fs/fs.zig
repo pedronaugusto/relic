@@ -1667,8 +1667,7 @@ pub const AppendLinesError = Io.File.LengthError || Io.File.ReadPositionalError 
 pub fn appendLines(io: Io, file: Io.File, lines: []const u8) AppendLinesError!void {
     const end = try file.length(io);
     var last: [1]u8 = undefined;
-    const read = if (end == 0) 0 else try file.readPositionalAll(io, &last, end - 1);
-    const newline = missingNewline(last[0..read]);
+    const newline = missingNewline(try input.lastByte(io, file, end, &last));
     var written: usize = 0;
     while (written < newline.len + lines.len) {
         const rest = [_][]const u8{ newline[@min(written, newline.len)..], lines[written -| newline.len..] };

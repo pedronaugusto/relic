@@ -1190,7 +1190,8 @@ pub fn writeConfiguredCommitGraph(gpa: Allocator, io: Io, repo: *repo_mod.Reposi
             var at = g.count;
             settings = while (at > g.base_count) {
                 at -= 1;
-                const filter = g.changedPaths(at) catch continue; // one that does not read is computed again
+                // glint-ignore: Z026 -- a filter that does not read is computed again
+                const filter = g.changedPaths(at) catch continue;
                 break if (filter) |f| f.settings else null;
             } else null;
         }

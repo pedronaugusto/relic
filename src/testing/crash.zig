@@ -494,17 +494,7 @@ pub const Case = struct {
                 const outcome = try push_mod.push(gpa, io, &repo, "./.git", .{ .refspecs = &.{try gpa.print("{f}:refs/tags/v1", .{tag})}, .hooks = null, .who = who, .means = .none });
                 if (!outcome.unpack_ok or outcome.anyRejected()) return error.NotPushed;
             },
-            .batch => {
-                // Two blobs, their tree and a commit: each object's bytes ordered
-                // before its name, and the names made durable before the ref.
-                const db = repo.objectDatabase();
-                if (db.settings().fsync.sync(.loose_object) != .batch) return error.NotBatched;
-                var tree: object.Tree.Builder = .init(gpa, .sha1);
-                try tree.add(.file, "a", try db.write(io, .blob, "thr\n"));
-                try tree.add(.file, "d", try db.write(io, .blob, "dee\n"));
-                const commit = try repo.writeCommit(io, .{ .tree = try db.write(io, .tree, try tree.build()), .parents = &.{try Oid.parse(.sha1, &c.seeds.first)}, .author = who, .committer = who, .message = moved }, .{});
-                try c.moveRef(io, &repo, "refs/heads/main", .{ .direct = commit });
-            },
+            .batch => try c.commitBatch(io, &repo),
             .pack_refs => try gc.packRefs(io, &repo, .{ .include = &.{"*"}, .hooks = null }),
             .reflog_expire => try gc.expireReflogs(gpa, io, &repo, .{ .clock = .{ .now = date.timestamp(testgit.fixture_date) }, .expire = date.expire_all }),
             .prune => _ = try prune.prune(gpa, io, &repo, .{ .programs = null }),
@@ -522,6 +512,19 @@ pub const Case = struct {
         }
         c.returned = true;
         repo.deinit(io);
+    }
+
+    /// Two blobs, their tree and a commit: each object's bytes ordered
+    /// before its name, and the names made durable before the ref.
+    fn commitBatch(c: *Case, io: Io, repo: *repo_mod.Repository) !void {
+        const gpa = c.arena.allocator();
+        const db = repo.objectDatabase();
+        if (db.settings().fsync.sync(.loose_object) != .batch) return error.NotBatched;
+        var tree: object.Tree.Builder = .init(gpa, .sha1);
+        try tree.add(.file, "a", try db.write(io, .blob, "thr\n"));
+        try tree.add(.file, "d", try db.write(io, .blob, "dee\n"));
+        const commit = try repo.writeCommit(io, .{ .tree = try db.write(io, .tree, try tree.build()), .parents = &.{try Oid.parse(.sha1, &c.seeds.first)}, .author = who, .committer = who, .message = moved }, .{});
+        try c.moveRef(io, repo, "refs/heads/main", .{ .direct = commit });
     }
 
     /// What `check` compares a state with besides the storage: whether the

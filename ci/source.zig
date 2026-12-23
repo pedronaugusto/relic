@@ -82,7 +82,7 @@ fn expectRootNames(root_name: []const u8, markers: []const []const u8, what: []c
         } else false;
         if (!marked) continue;
         if (std.mem.find(u8, named, try importOf(held, path)) != null) continue;
-        std.debug.print("src/{s} {s}: src/{s} has no {s}\n", .{ path, what, root_name, try importOf(held, path) });
+        std.log.err("src/{s} {s}: src/{s} has no {s}", .{ path, what, root_name, try importOf(held, path) });
         missing += 1;
     }
     // A named file's filter, `<name>.test.` (build.zig, `rootFilters`), takes the tests
@@ -91,7 +91,7 @@ fn expectRootNames(root_name: []const u8, markers: []const []const u8, what: []c
     for (files.items) |file| {
         if (std.mem.find(u8, named, try importOf(held, file.path)) == null) continue;
         for (files.items) |other| if (other.tests and other.dotted.len > file.dotted.len and std.mem.endsWith(u8, other.dotted, file.dotted)) {
-            std.debug.print("src/{s}: its tests answer the filter of src/{s}, which src/{s} names\n", .{ other.path, file.path, root_name });
+            std.log.err("src/{s}: its tests answer the filter of src/{s}, which src/{s} names", .{ other.path, file.path, root_name });
             taken += 1;
         };
     }

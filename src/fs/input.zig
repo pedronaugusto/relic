@@ -17,6 +17,13 @@ pub fn linkTarget(io: Io, dir: Io.Dir, sub_path: []const u8, buffer: *[Io.Dir.ma
     return buffer[0..try dir.readLink(io, sub_path, buffer)];
 }
 
+/// The last byte of `file`, `end` bytes long, in `last`; nothing where the
+/// file is empty or has shrunk.
+pub fn lastByte(io: Io, file: Io.File, end: u64, last: *[1]u8) Io.File.ReadPositionalError![]const u8 {
+    if (end == 0) return "";
+    return last[0..try file.readPositionalAll(io, last, end - 1)];
+}
+
 /// Errors from reading a file whose length is already known.
 pub const ReadSizedError = Io.File.OpenError || Io.File.ReadPositionalError ||
     aegis.own.ReadFileError || Allocator.Error;
