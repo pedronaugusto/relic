@@ -398,19 +398,20 @@ pub fn terms(gpa: Allocator, io: Io, repo: *Repository) Self.Error!?struct { bad
 // State.
 
 /// `bisect_clean_state`: every ref and file a bisection keeps, removed;
-/// `BISECT_START` last. The files go though the refs' deletion fails, a
-/// hook refusing it or a lock held, as git's do; the refs left are ones
-/// `reset` removes.
+/// `BISECT_START` last. The files go though a lock keeps the refs, as git's
+/// do, and `reset` removes the refs left. A hook that refuses the refs'
+/// deletion keeps the files too: git ends there.
 fn cleanState(c: *Ctx) Error!void {
     return cleanAs(c, .{ .hooks = c.options.grants.hooks });
 }
 
-/// `cleanState` as one pass of an undo. The first failure is returned once
-/// the rest is gone; a cancel ends it there.
+/// `cleanState` as one pass of an undo. A cancel and what git ends at, a
+/// hook's refusal or a hook it cannot run, end it there; any other failure,
+/// the first, is returned once the rest is gone.
 fn cleanAs(c: *Ctx, pass: undo.Pass) Error!void {
     var first: ?Error = null;
     removeRefs(c, pass) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.HookRejected, error.HookCommandMissing, error.HookNameIsAnEvent => |e| return e,
         else => |e| first = e,
     };
     for ([_][]const u8{ "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_RESET_WHEN_FOUND", "BISECT_START" }) |name| {
@@ -1066,8 +1067,8 @@ fn startLine(w: *std.Io.Writer, args: []const []const u8) std.Io.Writer.Error!vo
 /// A start that fails in choosing or checking out the commit to test first
 /// is taken back: its refs and files are removed though the task is
 /// canceled. The `reference-transaction` hook is told of that as git tells
-/// it, unless a cancel ends it, when the rest is removed without telling
-/// the hook.
+/// it, and where it refuses, the refs and the files stay, as git's do. Where
+/// a cancel ends that, the rest is removed without telling the hook.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, args: []const []const u8, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
@@ -1992,9 +1993,15 @@ test "a cancel at any step of taking back a bisect start leaves none of it, and 
                 try faults.setPlan(&plan);
                 faults.reset();
                 try takeBackStart(canceled, &t);
-                // One planned where cancels are blocked never lands.
                 const fired = faults.fired();
-                const lands = if (fired.len == 0) false else for (faults.trace().records()) |record| {
+                if (fired.len == 0) {
+                    // Past the undo's last step: the next call, this test's
+                    // own, would meet the cancel.
+                    try expectNoBisection(io, &t);
+                    break;
+                }
+                // One planned where cancels are blocked never lands.
+                const lands = for (faults.trace().records()) |record| {
                     if (record.step == fired[0].step) break switch (record.event.outcome) {
                         .err => |err| err == error.Canceled,
                         .ok => false,
@@ -2003,7 +2010,6 @@ test "a cancel at any step of taking back a bisect start leaves none of it, and 
                 const waits = if (canceled.checkCancel()) |_| false else |_| true;
                 try expect.equal(lands, waits);
                 try expectNoBisection(io, &t);
-                if (fired.len == 0) break;
                 landed += @intFromBool(lands);
             }
             // The refs' step and each of the files' was canceled.
@@ -2076,7 +2082,7 @@ test "taking back a canceled bisect start waits no longer than git's default for
     }.inFormat);
 }
 
-test "a hook that refuses a bisection's refs their deletion keeps the refs and not the files, as git's does" {
+test "a hook that refuses a bisection's refs their deletion keeps the refs and the files, as git's does" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
@@ -2113,7 +2119,9 @@ test "a hook that refuses a bisection's refs their deletion keeps the refs and n
                     // An undo's refusal is not what its start reports.
                     if ((err == error.HookRejected) != (command != .undo)) return err;
                 }
-                try expectNoFiles(io, &t);
+                for ([_][]const u8{ "BISECT_LOG", "BISECT_NAMES", "BISECT_START", "BISECT_TERMS" }) |name| {
+                    gpa.free((try state_file.read(gpa, io, t.repo.gitDirectory(), name)) orelse return error.TestUnexpectedResult);
+                }
                 try std.testing.expect(try t.repo.refStore().readOid(gpa, io, "refs/bisect/bad") != null);
                 try t.expectSameState(io);
             }
