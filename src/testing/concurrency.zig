@@ -41,7 +41,7 @@ const Holder = struct {
         var buf: [16]u8 = undefined;
         var reader = child.stdoutReader(io, &buf).?;
         _ = reader.interface.takeDelimiterExclusive('\n') catch {
-            _ = child.killWait(io, .fromRaw(0)) catch {};
+            _ = child.killWait(io, .zero) catch {};
             return error.HelperFailed;
         };
         return .{ .child = child };

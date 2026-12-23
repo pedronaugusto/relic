@@ -66,6 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `hooks` has no default in `submodule.UpdateOptions`, `MoverOptions`, `BranchOptions`, `CloneRequest` and `FetchRequest`. Migration: write `.hooks = null`; a `submodule.Transport` of your own passes the request's `hooks` on.
 - `commit.notes.Notes.commit`, `mergeCommit`, `mergeAbort` and `TextconvCaches.init`, `commit.sequencer.quit` and `commit.merging.removeMergeState` take a `?*repo.hooks.Runner` last. Migration: pass the runner, or `null`.
 - `transport.fetch.Error` and `transport.push.Error` hold `repo.hooks.InitError`. Migration: add its names to a switch without an `else`.
+- `relic_lfs.api.go_json` is gone, as strand's `json.Accept` is. Migration: read an answer with `relic_lfs.api.parseJson`.
 
 ### Added
 

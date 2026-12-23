@@ -808,25 +808,26 @@ pub const JsonFrom = enum { http, program };
 /// members passed over, a member given again merged into what the first
 /// left, names matched exactly and then by case folding, `null` keeping a
 /// value, integers only as written, and text that is not Unicode as U+FFFD.
-pub const go_json: strand.json.Accept = .{
+const go_json = strand.json.Reading(.{ .duplicates = .merge, .nulls = .keep });
+const go_options: go_json.ParseOptions = .{
     .ignore_unknown_fields = true,
-    .duplicates = .merge,
     .names = .fold_case,
-    .nulls = .keep,
     .integers = .digits,
     .invalid_unicode = .replace,
 };
 
 /// A JSON answer read into `T` as git-lfs's Go reads it into the matching Go
-/// type (`go_json`): an HTTP body as `lfshttp.DecodeJSON` reads it, the first
+/// type: unknown members passed over, a member given again merged into what
+/// the first left, names matched exactly and then by case folding, `null`
+/// keeping a value. An HTTP body as `lfshttp.DecodeJSON` reads it, the first
 /// value with whatever follows it left, or a program's answer as
 /// `json.Unmarshal` reads it, alone. The text is copied into `arena`, which
 /// the result's strings point into.
 pub fn parseJson(comptime T: type, arena: Allocator, text: Unparsed, from: JsonFrom) (Allocator.Error || error{MalformedResponse})!T {
     const owned = try arena.dupe(u8, text.readForParse());
     const read = switch (from) {
-        .http => if (strand.json.parsePrefixLeaky(T, arena, owned, go_json, .{})) |prefix| prefix.value else |err| err,
-        .program => strand.json.parseLeaky(T, arena, owned, go_json, .{}),
+        .http => if (go_json.parsePrefixLeaky(T, arena, owned, go_options)) |prefix| prefix.value else |err| err,
+        .program => go_json.parseLeaky(T, arena, owned, go_options),
     };
     return read catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -2011,7 +2012,7 @@ pub const Client = struct {
             ca_info orelse "",
             ca_path orelse "",
             verify,
-            if (timeouts.activity) |d| @as(i128, d.raw()) else -1,
+            if (timeouts.activity) |d| @as(i96, d.nanoseconds) else -1,
             if (cert_files) |f| f.cert else "",
             if (cert_files) |f| f.key orelse "" else "",
         });
@@ -2759,11 +2760,9 @@ fn timeoutsFor(settings: *const Settings, scratch: Allocator, url: url_mod.Url) 
     };
 }
 
-/// `n` seconds, above zero, as uplink's span; one past what it holds is the
-/// longest there is.
-fn seconds(n: i64) uplink.Duration {
-    const whole = std.math.cast(u64, n) orelse 0;
-    return aegis.units.Duration(.second, u64).fromRaw(whole).convert(.nanosecond, u64, .exact) catch .fromRaw(std.math.maxInt(u64));
+/// `n` seconds, none for a number below zero.
+fn seconds(n: i64) Io.Duration {
+    return .fromSeconds(@max(n, 0));
 }
 
 /// How long a `Retry-After` value asks to wait, as git-lfs reads it: whole
@@ -3139,7 +3138,7 @@ test "git-lfs's timeouts are read as git-lfs reads them: 30 seconds unless set, 
         const timeouts = try timeoutsFor(&t.settings, a, try url_mod.Url.parse(case.url));
         try testing.expectEqual(seconds(case.connect), timeouts.connect.?);
         try testing.expectEqual(seconds(case.handshake), timeouts.handshake.?);
-        if (case.activity) |secs| try testing.expectEqual(seconds(secs), timeouts.activity.?) else try testing.expectEqual(@as(?uplink.Duration, null), timeouts.activity);
+        if (case.activity) |secs| try testing.expectEqual(seconds(secs), timeouts.activity.?) else try testing.expectEqual(@as(?Io.Duration, null), timeouts.activity);
     }
 }
 

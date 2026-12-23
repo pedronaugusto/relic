@@ -908,7 +908,7 @@ const Context = struct {
             if (cp >= 0xd800 and cp <= 0xdfff) continue;
             const n = std.unicode.utf8Encode(cp, &in) catch continue;
             var w: Io.Writer = .fixed(&buf);
-            const standard = if (xg.encode(e, in[0..n], &w, .{ .mode = .fatal })) true else |_| false;
+            const standard = if (xg.encode(&w, e, in[0..n], .{ .mode = .fatal })) true else |_| false;
             if (!standard and !cx.map.encode.contains(in[0..n])) continue;
             const cps = try cx.a.dupe(u21, &.{cp});
             try keys.append(cx.a, .{ .cps = cps, .common = try cx.commonWrite(cps) });

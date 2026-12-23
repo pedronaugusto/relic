@@ -460,7 +460,7 @@ fn sameArchive(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, dir:
     try argv.append(gpa, "HEAD");
     var child = try testgit.spawn(gpa, io, .{ .argv = argv.items, .cwd = .{ .dir = dir }, .environ_map = env, .stdout = .pipe, .stderr = .inherit });
     defer child.deinit(io);
-    errdefer _ = child.killWait(io, .fromRaw(0)) catch {};
+    errdefer _ = child.killWait(io, .zero) catch {};
     var in_buffer: [64 << 10]u8 = undefined;
     var theirs = child.stdoutReader(io, &in_buffer).?;
     var out_buffer: [64 << 10]u8 = undefined;

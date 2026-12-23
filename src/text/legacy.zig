@@ -92,7 +92,7 @@ pub fn encodeAt(l: *const Legacy, cps: []const u21, i: *usize, out: *[4]u8) ?u8 
     var utf8: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &utf8) catch return null;
     var w: std.Io.Writer = .fixed(out);
-    xenoglyph.encoding.encode(l.encoding, utf8[0..n], &w, .{ .mode = .fatal }) catch return null;
+    xenoglyph.encoding.encode(&w, l.encoding, utf8[0..n], .{ .mode = .fatal }) catch return null;
     const bytes = w.buffered();
     var at: usize = 0;
     var back: [2]u21 = undefined;
@@ -109,7 +109,7 @@ fn standardAt(e: xenoglyph.encoding.Encoding, rest: []const u8, i: *usize, out: 
     var buf: [16]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     for (0..rest.len) |k| {
-        d.decode(rest[k .. k + 1], false, &w) catch return null;
+        d.decode(&w, rest[k .. k + 1], false) catch return null;
         const written = w.buffered();
         if (written.len == 0) continue;
         var count: u8 = 0;

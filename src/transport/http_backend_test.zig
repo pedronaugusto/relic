@@ -88,7 +88,7 @@ test "git clones, fetches and pushes over HTTP against relic's server, in v2 and
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
     var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
-    var server = uplink.Server.init(gpa, .{}, &served.answers);
+    var server = uplink.Server.init(gpa, &served.answers, .{});
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{ .reuse_address = true });
@@ -180,7 +180,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
     var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
-    var server = uplink.Server.init(gpa, .{ .h2c = .alongside_http1 }, &served.answers);
+    var server = uplink.Server.init(gpa, &served.answers, .{ .h2c = .alongside_http1 });
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{ .reuse_address = true });
@@ -286,7 +286,7 @@ test "a push whose pre-push hook outlasts the TLS server's idle connection sends
         errdefer std.debug.print("the push {s}\n", .{name});
         var caller: http_backend.Caller = .{ .vtable = &Served.calls };
         var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
-        var server = uplink.Server.init(gpa, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .literal("100ms") } }, &served.answers);
+        var server = uplink.Server.init(gpa, &served.answers, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .fromMilliseconds(100) } });
         defer server.deinit(io);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
         var listener = try address.listen(io, .{ .reuse_address = true });
@@ -376,7 +376,7 @@ test "git clones and fetches over the dumb protocol from relic's server, its pac
 
     var caller: http_backend.Caller = .{ .vtable = &Served.calls };
     var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
-    var server = uplink.Server.init(gpa, .{}, &served.answers);
+    var server = uplink.Server.init(gpa, &served.answers, .{});
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{ .reuse_address = true });

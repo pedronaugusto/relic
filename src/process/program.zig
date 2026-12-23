@@ -261,7 +261,7 @@ pub const Running = struct {
                 return;
             }
         }
-        if (running.child.killWait(io, .fromRaw(0))) |_| {} else |err| {
+        if (running.child.killWait(io, .zero)) |_| {} else |err| {
             running.kill_failure = err;
         }
     }
@@ -561,7 +561,7 @@ const SpawnHooks = struct {
     fn endChild(hook: *SpawnHook, io: Io, child: *Child) void {
         const self: *SpawnHooks = @fieldParentPtr("interface", hook);
         self.ended = true;
-        if (child.killWait(io, .fromRaw(0))) |_| {} else |err| {
+        if (child.killWait(io, .zero)) |_| {} else |err| {
             self.failure = err;
         }
     }

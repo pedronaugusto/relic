@@ -199,7 +199,7 @@ const World = struct {
             .caller = &w.policy.lfs,
             .git = &w.git_backend,
         });
-        w.http_server = uplink.Server.init(gpa, .{}, w.backend.handler());
+        w.http_server = uplink.Server.init(gpa, w.backend.handler(), .{});
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
         w.listener = try address.listen(w.io, .{ .reuse_address = true });
         w.task = try w.io.concurrent(runServer, .{ &w.http_server, w.io, &w.listener });
@@ -451,7 +451,7 @@ test "git-lfs moves objects through URLs S3-compatible storage signed for relic'
     const signer: sigv4.Signer = .{ .key = .{ .access_key = "AKIDLOCAL", .secret_key = "local/secret+key", .session_token = "session" }, .region = "local-1" };
     var fake: FakeS3 = .{ .gpa = gpa, .signer = signer };
     defer fake.deinit();
-    var storage = uplink.Server.init(gpa, .{}, &fake.answers);
+    var storage = uplink.Server.init(gpa, &fake.answers, .{});
     defer storage.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{ .reuse_address = true });

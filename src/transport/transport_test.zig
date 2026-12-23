@@ -1688,7 +1688,7 @@ test "an idle kept connection does not block another client" {
     defer gpa.free(first);
     const second = try server.url(gpa, "moved/second");
     defer gpa.free(second);
-    var idle: uplink.Client = .init(gpa, .{ .timeouts = .{ .activity = .literal("10s") }, .redirects = .none });
+    var idle: uplink.Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(10) }, .redirects = .none });
     defer idle.deinit(io);
     {
         var response = try idle.send(io, .{ .url = first });
@@ -1698,7 +1698,7 @@ test "an idle kept connection does not block another client" {
     }
     // The first client's connection stays pooled while the second makes a
     // request. Closing it before this request would hide a serialized server.
-    var active: uplink.Client = .init(gpa, .{ .timeouts = .{ .activity = .literal("10s") }, .redirects = .none });
+    var active: uplink.Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(10) }, .redirects = .none });
     defer active.deinit(io);
     {
         var response = try active.send(io, .{ .url = second });
@@ -1890,7 +1890,7 @@ test "a fetch cancelled while its ssh never answers stops and reaps the ssh" {
         fn terminate(hook: *program.SpawnHook, task_io: Io, child: *Child) void {
             const state: *Self = @fieldParentPtr("hook", hook);
             const tracked = state.child != null and state.child.?.processId() == child.processId();
-            _ = child.killWait(task_io, .fromRaw(0)) catch return;
+            _ = child.killWait(task_io, .zero) catch return;
             if (tracked) state.reaped = true;
         }
 

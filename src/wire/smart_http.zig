@@ -893,7 +893,7 @@ const Http = struct {
         // git's `get_curl_handle`: both above zero, or neither applies.
         if (settings.low_speed_limit > 0 and settings.low_speed_time.compare(.fromRaw(0)) == .gt) timeouts.low_speed = .{
             .bytes_per_second = std.math.cast(u32, settings.low_speed_limit) orelse std.math.maxInt(u32),
-            .window = settings.low_speed_time.convert(.nanosecond, u64, .exact) catch .fromRaw(std.math.maxInt(u64)),
+            .window = settings.low_speed_time.toIoDuration(),
         };
         h.common = .{
             .proxy = .none,

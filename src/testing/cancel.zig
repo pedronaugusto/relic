@@ -115,7 +115,6 @@ pub fn eachBackend(context: anytype, comptime body: fn (@TypeOf(context), Io) an
         else => |e| return e,
     };
     defer runtime.deinit();
-    try runtime.start();
     try body(context, runtime.io());
 }
 
