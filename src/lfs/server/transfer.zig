@@ -49,7 +49,8 @@ pub const Error = error{
 
 /// What `Caller.authorize` says of a request.
 pub const Verdict = union(enum) {
-    /// Go ahead, as this person, or as no one in particular.
+    /// Go ahead, as this person, or as no one in particular, who holds its
+    /// locks together with everyone else who is no one in particular.
     allow: ?[]const u8,
     /// No: 403.
     deny,
@@ -387,9 +388,8 @@ pub const Session = struct {
             try lines.append(arena, try arena.print("lock {s}", .{l.id}));
             try lines.append(arena, try arena.print("path {s} {s}", .{ l.id, l.path }));
             try lines.append(arena, try arena.print("locked-at {s} {s}", .{ l.id, try timeText(arena, l) }));
-            if (l.owner) |owner| try lines.append(arena, try arena.print("ownername {s} {s}", .{ l.id, owner }));
-            const ours = if (user.name) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
-            try lines.append(arena, try arena.print("owner {s} {s}", .{ l.id, if (ours) "ours" else "theirs" }));
+            try lines.append(arena, try arena.print("ownername {s} {s}", .{ l.id, l.owner orelse "" }));
+            try lines.append(arena, try arena.print("owner {s} {s}", .{ l.id, if (lock_store.isOwn(l, user.name)) "ours" else "theirs" }));
         }
         const args: []const []const u8 = if (page.next) |next_id| &.{try arena.print("next-cursor={s}", .{next_id})} else &.{};
         try s.status(200, args, lines.items);
@@ -402,8 +402,7 @@ pub const Session = struct {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return s.status(404, &.{}, &.{"no such lock"});
         const held = table.list[at];
-        const mine = if (user.name) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
-        if (!mine) {
+        if (!lock_store.isOwn(held, user.name)) {
             const force = if (req.arg("force")) |f| std.mem.eql(u8, f, "true") else false;
             if (!force) return s.status(403, &.{}, &.{"the lock is someone else's"});
             if (try s.allowed(.force_unlock) == null) return;
@@ -481,13 +480,14 @@ fn timeText(arena: Allocator, l: locks.Lock) Error![]const u8 {
 }
 
 /// A lock's arguments in an answer: `id=`, `path=`, `locked-at=` and
-/// `ownername=`.
+/// `ownername=`, all four of which a client requires. The name is empty for
+/// a lock taken by no one in particular.
 fn lockArgs(arena: Allocator, l: locks.Lock) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.append(arena, try arena.print("id={s}", .{l.id}));
     try out.append(arena, try arena.print("path={s}", .{l.path}));
     try out.append(arena, try arena.print("locked-at={s}", .{try timeText(arena, l)}));
-    if (l.owner) |owner| try out.append(arena, try arena.print("ownername={s}", .{owner}));
+    try out.append(arena, try arena.print("ownername={s}", .{l.owner orelse ""}));
     return out.items;
 }
 

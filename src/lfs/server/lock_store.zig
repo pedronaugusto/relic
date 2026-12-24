@@ -12,6 +12,7 @@ const Io = std.Io;
 const core = @import("relic_core");
 const fs = core.fs.engine;
 const locks = @import("../locks.zig");
+const go_text = @import("../go_text.zig");
 
 /// Errors from reading and replacing the locks.
 pub const Error = error{
@@ -67,6 +68,14 @@ pub const Table = struct {
         t.file.deinit(t.io);
     }
 };
+
+/// Whether the lock `l` is `who`'s own, by the name it was taken in. One
+/// taken by no one in particular belongs to whoever is no one in particular:
+/// where nobody is told apart, each may give back what any took.
+pub fn isOwn(l: locks.Lock, who: ?[]const u8) bool {
+    const owner = l.owner orelse return who == null;
+    return go_text.same(owner, who orelse return false);
+}
 
 /// The page of `list`, in the order of the locks' ids, that starts at the
 /// id `cursor` (the first lock without one), `limit` long, and the id the

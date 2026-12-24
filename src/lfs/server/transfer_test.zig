@@ -9,6 +9,7 @@ const repo_mod = core.repo;
 const pkt_line = core.codec.pkt_line;
 const server = @import("store.zig");
 const transfer = @import("transfer.zig");
+const locks = @import("../locks.zig");
 const serve = transfer.serve;
 const Caller = transfer.Caller;
 const Verdict = transfer.Verdict;
@@ -350,4 +351,88 @@ test "a lock on a path that is not UTF-8 is kept, found again, and given back" {
     try testing.expect(std.mem.find(u8, given, "status 4") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, "\nlock "));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, " b.bin\n"));
+}
+
+/// A bare repository `repo.git` and a store beside it, served to everyone
+/// alike: `authorize` names no one.
+const Open = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    objects: Io.Dir,
+    directory: server.Directory,
+    caller: Caller = .{ .vtable = &.{ .authorize = authorize, .now = now } },
+
+    fn authorize(_: *Caller, _: []const u8, _: server.Access) Verdict {
+        return .{ .allow = null };
+    }
+
+    fn now(_: *Caller) i64 {
+        return 1790244000;
+    }
+
+    fn init(o: *Open, gpa: std.mem.Allocator, io: Io, config: []const u8) !void {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "repo.git");
+        {
+            var repo_dir = try tmp.dir.openDir(io, "repo.git", .{});
+            defer repo_dir.close(io);
+            var made = try repo_mod.Repository.create(gpa, io, repo_dir, .{ .default_branch = "main", .bare = true });
+            made.deinit(io);
+            const written = try repo_dir.readFileAlloc(io, "config", gpa, .limited(1 << 16));
+            defer gpa.free(written);
+            const whole = try gpa.print("{s}{s}", .{ written, config });
+            defer gpa.free(whole);
+            try repo_dir.writeFile(io, .{ .sub_path = "config", .data = whole });
+        }
+        try tmp.dir.createDirPath(io, "objects");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(root);
+        const objects = try tmp.dir.openDir(io, "objects", .{});
+        o.* = .{ .tmp = tmp, .root = root, .objects = objects, .directory = .{ .dir = .of(objects) } };
+    }
+
+    fn deinit(o: *Open, gpa: std.mem.Allocator, io: Io) void {
+        o.objects.close(io);
+        gpa.free(o.root);
+        o.tmp.cleanup();
+    }
+
+    /// What one connection asking `requests` is answered, as `ask` gives it.
+    fn answers(o: *Open, gpa: std.mem.Allocator, io: Io, requests: []const []const []const u8) ![]u8 {
+        return ask(gpa, io, o.root, .{ .store = o.directory.store(), .caller = &o.caller }, requests);
+    }
+};
+
+test "a lock taken by no one in particular is listed so that a client reads it, and given back by another such" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+
+    const taken = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", "path=a.bin" }, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(taken);
+    try testing.expect(std.mem.find(u8, taken, "status 201\n") != null);
+    try testing.expect(std.mem.find(u8, taken, "\nownername=\n") != null);
+
+    // The listing's lines, read as a client reads them.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const from = std.mem.find(u8, taken, "--\nlock ").? + "--\n".len;
+    const to = std.mem.findPos(u8, taken, from, "==\n").?;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, taken[from .. to - 1], '\n');
+    while (it.next()) |line| try lines.append(arena, line);
+    const listed = try locks.parseSshLocks(arena, .init(lines.items));
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("a.bin", listed[0].lock.path);
+    try testing.expect(listed[0].who == .ours);
+
+    const unlock = try arena.print("unlock {s}", .{listed[0].lock.id});
+    const given = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{unlock}, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(given);
+    try testing.expect(std.mem.find(u8, given, "status 4") == null);
+    try testing.expect(std.mem.find(u8, given, "\nlock ") == null);
 }

@@ -80,8 +80,9 @@ pub const Link = server_store.Link;
 
 /// What `Caller.authorize` says of a request.
 pub const Verdict = union(enum) {
-    /// Go ahead, as this person, or as no one in particular. The name is
-    /// copied before the request goes on.
+    /// Go ahead, as this person, or as no one in particular, who holds its
+    /// locks together with everyone else who is no one in particular. The
+    /// name is copied before the request goes on.
     allow: ?[]const u8,
     /// Credentials are wanted: 401, with this as `LFS-Authenticate`, which
     /// is what git-lfs reads to ask its credential helpers (for example
@@ -552,8 +553,7 @@ const Call = struct {
         var ours: std.ArrayList(locks.Lock) = .empty;
         var theirs: std.ArrayList(locks.Lock) = .empty;
         for (page.locks) |l| {
-            const mine = if (c.user) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
-            try (if (mine) &ours else &theirs).append(c.arena, l);
+            try (if (lock_store.isOwn(l, c.user)) &ours else &theirs).append(c.arena, l);
         }
         var out: Io.Writer.Allocating = .init(c.arena);
         try c.written(locks.writeVerifyPage(&out.writer, ours.items, theirs.items, page.next));
@@ -572,8 +572,7 @@ const Call = struct {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return message(c.io, c.response, .not_found, "Lock not found");
         const held = table.list[at];
-        const mine = if (c.user) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
-        if (!mine) {
+        if (!lock_store.isOwn(held, c.user)) {
             if (!asked.force) return c.lockAnswer(.forbidden, held, "lock is owned by someone else");
             if (!try c.allowed(.force_unlock)) return;
         }

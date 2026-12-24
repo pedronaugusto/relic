@@ -164,6 +164,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An `Authorization` in `http.<url>.extraHeader` is what a Git LFS request goes with, and no helper is asked, as with git-lfs. With `lfs.<url>.access=basic` the request failed for want of a credential, or went with two.
 - A Git LFS redirect to `//host/path` goes to that host, and takes no `Authorization` with it.
 - A merge, pull, rebase, pick, reset, stash, `archive` and applied patch given `relic_lfs.filter` with a `fetch` download the Git LFS objects of the files they write, as git with git-lfs does; they wrote the pointer and said nothing. A merge, a pick and a reset fetch them all at once, before a file is touched, so a fetch that fails leaves everything as it was.
+- `relic_lfs.server.Transfer` names the owner of a lock taken by no one in particular (`allow = null`) as an empty `ownername`, which every client requires; it left the line out, and one such lock broke every listing. Such a lock is now `ours` to, and given back by, any other requester who is no one in particular, over HTTP as well.
 
 ## [0.31.1] - 2026-12-23
 
