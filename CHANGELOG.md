@@ -171,6 +171,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fetch, clone, push or remote archive between repositories on this machine reads the person's configuration (`transport.Options.config`) on the other side too, as git's `upload-pack` and `receive-pack` do: `safe.directory`, `receive.*`, `transfer.*`, `core.hooksPath` and filters. `updateInstead` on a linked working tree reads it as well.
 - A clone with `branch` naming a tag keeps `refs/tags/<name>` when `tags` is `false`, as `git clone --single-branch --no-tags --branch <tag>` does.
 - A clone at an annotated tag whose commit is no ref's own works over protocol v0. The commit was asked for by itself, which `upload-pack` refuses as "not our ref".
+- A clone by path from a shallow repository whose `.git` is a file, a submodule's say, or from a linked worktree of one, is shallow too, and `reject_shallow` refuses it. It came without the parents and without `.git/shallow`, which git then finds broken.
 
 ## [0.31.1] - 2026-12-23
 

@@ -47,6 +47,7 @@ const filter = @import("../checkout/filter.zig");
 const url_mod = @import("../wire.zig").url;
 const Means = @import("transport.zig").Means;
 const transport = @import("transport.zig");
+const local_mod = @import("local.zig");
 const object_walk = @import("../walk/object/walk.zig");
 const protocol = @import("../wire.zig").protocol;
 const credential = @import("../wire.zig").credential;
@@ -547,7 +548,7 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
         repo_made = true;
         runner = try hookRunner(gpa, io, &repo, settings, options);
     } else {
-        target = try localTarget(arena, io, url, reached, filter_spec != null, options);
+        target = try localTarget(arena, gpa, io, url, reached, filter_spec != null, settings, options);
         if (target.local_copy) {
             deepen = null;
             send_filter = null;
@@ -803,10 +804,10 @@ const Target = struct {
 /// what they decided besides — one branch, the promisor settings.
 /// `file://` goes through upload-pack. A path is recorded absolute, as git
 /// records it (`absolutePathAsGit`).
-fn localTarget(arena: Allocator, io: Io, url: []const u8, reached: []const u8, filtered: bool, options: Options) Error!Target {
+fn localTarget(arena: Allocator, gpa: Allocator, io: Io, url: []const u8, reached: []const u8, filtered: bool, settings: ?*const config_mod.Config, options: Options) Error!Target {
     const parsed = try url_mod.Url.parse(reached);
     var target: Target = .{ .recorded = url };
-    const shallow_source = parsed.scheme == .local and try isShallowSource(io, parsed.path);
+    const shallow_source = parsed.scheme == .local and try isShallowSource(gpa, io, reached, settings);
     if (shallow_source and options.reject_shallow.?) return error.ShallowSourceRefused;
     target.local_copy = parsed.scheme == .local and !shallow_source;
     if (target.local_copy) {
@@ -1304,21 +1305,19 @@ fn postCheckout(gpa: Allocator, io: Io, repo: *Repository, runner: *hooks_mod.Ru
     }
 }
 
-/// Whether the repository at `path` is shallow, which git clones through
-/// upload-pack even from a path.
-fn isShallowSource(io: Io, path: []const u8) Io.Dir.AccessError!bool {
-    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+/// Whether the repository at `location` is shallow, which git clones through
+/// upload-pack even from a path. Asked of the repository itself, opened as
+/// the clone will open it, so its `.git` may be a file naming the real one,
+/// or a linked worktree's. One that does not open is not shallow here: the
+/// clone's own open says what is wrong with it.
+fn isShallowSource(gpa: Allocator, io: Io, location: []const u8, settings: ?*const config_mod.Config) (Allocator.Error || Io.Cancelable)!bool {
+    var source = local_mod.Remote.open(gpa, io, location, local_mod.personsOptions(settings)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return false,
     };
-    defer dir.close(io);
-    for ([_][]const u8{ "shallow", ".git/shallow" }) |name| {
-        if (dir.access(io, name, .{})) |_| return true else |err| switch (err) {
-            error.FileNotFound => {},
-            else => |other| return other,
-        }
-    }
-    return false;
+    defer source.deinit(io);
+    return source.repo.objectDatabase().shallow.count() != 0;
 }
 
 /// What `oid` peels to; one that does not peel is taken as it is, for the
@@ -1944,6 +1943,46 @@ test "a clone over ssh and over HTTP is the clone git makes" {
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
     }
+}
+
+test "a clone by path from a shallow repository whose .git is a file is shallow too, and refused under reject_shallow, as git's is" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const from = try gpa.print("{s}/shallow", .{root_path});
+    defer gpa.free(from);
+    {
+        var source = try testremote.historyRepo(gpa, io, 3);
+        defer source.deinit();
+        const source_path = try testremote.absolutePath(gpa, io, source.dir);
+        defer gpa.free(source_path);
+        const url = try gpa.print("file://{s}", .{source_path});
+        defer gpa.free(url);
+        const git_dir = try gpa.print("{s}/elsewhere", .{root_path});
+        defer gpa.free(git_dir);
+        try source.exec(io, &.{ "clone", "-q", "--depth", "1", "--separate-git-dir", git_dir, url, from });
+    }
+    var by_git = try Twin.init(gpa, io);
+    defer by_git.deinit(gpa, io);
+    var by_relic = try Twin.init(gpa, io);
+    defer by_relic.deinit(gpa, io);
+    const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, &.{ "clone", "-q", from, by_git.path });
+    gpa.free(out);
+    const programs: Means = .{ .programs = .{ .environ = &env }, .network = null };
+    try expect.failure(error.ShallowSourceRefused, clone(gpa, io, from, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = programs, .reject_shallow = true }));
+    var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = programs });
+    repo.deinit(io);
+    try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
+    const theirs = try by_git.dir.borrow().*.readFileAlloc(io, ".git/shallow", gpa, .unlimited);
+    defer gpa.free(theirs);
+    const ours = try by_relic.dir.borrow().*.readFileAlloc(io, ".git/shallow", gpa, .unlimited);
+    defer gpa.free(ours);
+    try testing.expectEqualStrings(theirs, ours);
 }
 
 test "a clone at an annotated tag no branch holds asks a protocol v0 server for the tag alone, as git's does" {
