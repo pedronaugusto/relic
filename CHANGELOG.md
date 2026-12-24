@@ -160,6 +160,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - `commit.notes.merge` with `cat_sort_uniq`, and `commit.notes.copyForRewrite` under `notes.rewriteMode=cat_sort_uniq`, free the notes they read with the repository's allocator, where they freed them with the call's: an invalid free when the two differ.
+- `commit.notes.prune` keeps the notes on objects another process packed since the repository was opened, and asks a partial clone's promisor before it takes an object for gone, as `git notes prune` does. It dropped both.
 
 ## [0.31.1] - 2026-12-23
 

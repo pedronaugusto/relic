@@ -688,6 +688,14 @@ pub const Notes = struct {
 
     /// `prune_notes`: drop every note on an object the repository does not
     /// have. The objects pruned are returned, the caller's.
+    ///
+    /// An object counts as gone only once the packs were listed again, as
+    /// another process may have brought it, or packed it, since. In a
+    /// partial clone the promisor remote is asked for it through
+    /// `Odb.lazy`; where that fails nothing is pruned, as an object the
+    /// remote does not have and a remote not reached look the same. With no
+    /// `Odb.lazy` a promised object counts as gone, as git takes it under
+    /// `GIT_NO_LAZY_FETCH`.
     pub const PruneOptions = struct { dry_run: bool = false };
     pub fn prune(t: *Notes, gpa: Allocator, io: Io, options: Notes.PruneOptions) Self.Error![]Oid {
         const dry_run = options.dry_run;
@@ -697,15 +705,35 @@ pub const Notes = struct {
         errdefer gone.deinit(gpa);
         var i = all.len;
         // git collects them onto the front of a list.
+        const db = t.repo.objectDatabase();
         while (i > 0) {
             i -= 1;
-            if (try t.repo.objectDatabase().exists(io, all[i].object)) continue;
+            if (try db.exists(io, all[i].object)) continue;
             try gone.append(gpa, all[i].object);
+        }
+        if (gone.items.len != 0) {
+            try db.refresh(io);
+            try keepMissing(db, io, &gone);
+        }
+        if (gone.items.len != 0 and db.lazy != null) {
+            try db.fetchMissing(io, gone.items);
+            try keepMissing(db, io, &gone);
         }
         if (!dry_run) for (gone.items) |o| {
             _ = try t.remove(io, o);
         };
         return gone.toOwnedSlice(gpa);
+    }
+
+    /// Take from `oids` what `db` holds.
+    fn keepMissing(db: *odb_mod.Odb, io: Io, oids: *std.ArrayList(Oid)) ErrorNamespace.Error!void {
+        var kept: usize = 0;
+        for (oids.items) |oid| {
+            if (try db.exists(io, oid)) continue;
+            oids.items[kept] = oid;
+            kept += 1;
+        }
+        oids.shrinkRetainingCapacity(kept);
     }
 
     /// git's `combine_notes_*` into `cur`.
@@ -1237,7 +1265,8 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, objects: []const Oid, o
 }
 
 /// `git notes prune`: drop the notes on objects the repository does not
-/// have. The objects are returned, the caller's.
+/// have, as `Notes.prune` finds them. The objects are returned, the
+/// caller's.
 pub const PruneOptions = struct { ref: ?[]const u8 = null, who: object.Signature, dry_run: bool = false, hooks: ?*hooks_mod.Runner };
 pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) Self.Error![]Oid {
     const dry_run = options.dry_run;
@@ -2174,6 +2203,76 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
             }
         }
     }.inFormat);
+}
+
+test "prune keeps the notes on objects another process packed since the repository was opened, and drops those on objects that are gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        for (objects) |o| try r.exec(io, &.{ "notes", "add", "-m", "note", hexOf(o, &hex) });
+        // Two of them in a pack `repo` has not listed, and the last nowhere.
+        const packed_names = try gpa.print("{f}\n{f}\n", .{ objects[0], objects[1] });
+        defer gpa.free(packed_names);
+        gpa.free(try r.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, packed_names));
+        for (objects) |o| {
+            const name = hexOf(o, &hex);
+            const path = try gpa.print(".git/objects/{s}/{s}", .{ name[0..2], name[2..] });
+            defer gpa.free(path);
+            try r.dir.deleteFile(io, path);
+        }
+    }
+    const listed = try prune(gpa, io, &repo, .{ .who = fixture_who, .dry_run = true, .hooks = null });
+    defer gpa.free(listed);
+    try expect.equalSlices(Oid, &.{objects[2]}, listed);
+    try t.git.exec(io, &.{ "notes", "prune" });
+    const gone = try prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null });
+    defer gpa.free(gone);
+    try expect.equalSlices(Oid, &.{objects[2]}, gone);
+    try t.expectSameState(io, &.{"refs/notes/commits"});
+}
+
+test "prune asks a partial clone's promisor for an object before its note goes, and drops nothing where that fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = true });
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+
+    // A promisor that gives the blob `promised`, or nothing at all.
+    const Promisor = struct {
+        lazy: odb_mod.Odb.Lazy = .{ .vtable = &.{ .fetch = fetch } },
+        db: *odb_mod.Odb,
+        gives: bool,
+
+        fn fetch(lazy: *odb_mod.Odb.Lazy, i: Io, _: []const Oid) odb_mod.Odb.Lazy.FetchError!void {
+            const p: *@This() = @fieldParentPtr("lazy", lazy);
+            if (!p.gives) return error.PromisorFetchFailed;
+            _ = p.db.write(i, .blob, "promised\n") catch return error.PromisorFetchFailed;
+        }
+    };
+    const promised = hash.Hasher.object(.sha1, "blob", "promised\n");
+    _ = try add(gpa, io, &repo, promised, .{ .who = fixture_who, .contents = &.{.{ .text = "note" }}, .hooks = null });
+    const before = (try repo.refStore().readOid(gpa, io, default_ref)).?;
+
+    var promisor: Promisor = .{ .db = db, .gives = false };
+    db.lazy = &promisor.lazy;
+    defer db.lazy = null;
+    try expect.failure(error.PromisorFetchFailed, prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null }));
+    promisor.gives = true;
+    const gone = try prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null });
+    defer gpa.free(gone);
+    try expect.equal(0, gone.len);
+    try std.testing.expect((try repo.refStore().readOid(gpa, io, default_ref)).?.eql(before));
 }
 
 test "a note combined line by line is freed by the allocator that read it, in a merge and in a rewrite's copy" {
