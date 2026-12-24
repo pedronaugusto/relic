@@ -340,7 +340,7 @@ pub const Session = struct {
         if (!driver.required) return;
         if (s.options.programs == null) {
             _ = try s.passOver(path, driver, .needs_program, "");
-        } else if (driver.process == null and driver.smudge == null) {
+        } else if (driver.processCommand() == null and driver.fileCommand(.smudge) == null) {
             _ = try s.passOver(path, driver, .no_command, "");
         }
     }
@@ -469,14 +469,14 @@ pub const Session = struct {
 
     fn clean(s: *Session, a: Allocator, path: []const u8, driver: *const filter.Driver, bytes: []const u8) ErrorNamespace.Error!?[]const u8 {
         const programs = s.options.programs orelse return s.passOver(path, driver, .needs_program, "");
-        if (driver.process) |command| {
+        if (driver.processCommand()) |command| {
             return switch (try s.processRequest(a, path, driver, command, .clean, bytes, .{})) {
                 .content => |out| out,
                 .passed_over => null,
                 .delayed => unreachable,
             };
         }
-        const line = driver.clean orelse {
+        const line = driver.fileCommand(.clean) orelse {
             if (driver.required) return s.passOver(path, driver, .no_command, "");
             return null;
         };
@@ -497,14 +497,14 @@ pub const Session = struct {
     ) ErrorNamespace.Error!Smudged {
         const programs = s.options.programs orelse
             return .{ .bytes = (try s.passOver(path, driver, .needs_program, "")) orelse bytes };
-        if (driver.process) |command| {
+        if (driver.processCommand()) |command| {
             return switch (try s.processRequest(a, path, driver, command, .smudge, bytes, meta)) {
                 .content => |out| .{ .bytes = out },
                 .passed_over => .{ .bytes = bytes },
                 .delayed => .delayed,
             };
         }
-        const line = driver.smudge orelse {
+        const line = driver.fileCommand(.smudge) orelse {
             if (driver.required) _ = try s.passOver(path, driver, .no_command, "");
             return .{ .bytes = bytes };
         };

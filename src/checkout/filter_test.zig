@@ -610,3 +610,46 @@ test "a cancel that stops a read or write of a process filter's pipes is Cancele
     try testing_io.eachCallCanceled(gpa, io, &talk, .file_read_streaming);
     try testing_io.eachCallCanceled(gpa, io, &talk, .file_write_streaming);
 }
+
+test "a filter command set to nothing runs nothing, and a process set to nothing hides the others, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try environ(gpa);
+    defer env.deinit();
+    const upper = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
+    defer gpa.free(upper);
+    var twin = try Twin.init(gpa, io, &.{
+        .{ "filter.hidden.process", "" },
+        .{ "filter.hidden.clean", upper },
+        .{ "filter.hidden.smudge", upper },
+        .{ "filter.nothing.clean", "" },
+        .{ "filter.nothing.smudge", "" },
+        .{ "filter.again.clean", upper },
+    }, &.{
+        .{ ".gitattributes", "*.h filter=hidden\n*.n filter=nothing\n*.a filter=again\n" },
+        .{ "a.h", "Hello\n" },
+        .{ "a.n", "Hello\n" },
+        .{ "a.a", "Hello\n" },
+    });
+    defer twin.deinit();
+    try twin.theirs.exec(io, &.{ "add", "-A" });
+    const tree = try relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } });
+    try testing.expect(tree.eql(try treeOf(gpa, io, &twin.theirs)));
+    const blob = try twin.ours.run(io, &.{ "cat-file", "blob", ":a.h" });
+    defer gpa.free(blob);
+    try testing.expectEqualStrings("Hello\n", blob);
+    try emptyWorktree(io, twin.ours.dir);
+    try emptyWorktree(io, twin.theirs.dir);
+    _ = try relicCheckout(gpa, io, twin.ours.dir, tree, .{ .programs = .{ .environ = &env } });
+    try twin.theirs.exec(io, &.{ "checkout", "--", "." });
+    for ([_][]const u8{ "a.h", "a.n", "a.a" }) |path| try expectSameFile(gpa, io, &twin.ours, &twin.theirs, path);
+
+    // A required one with nothing to run fails, there as here.
+    for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| {
+        try r.setConfig(io, "filter.hidden.required", "true");
+        try r.writeFile(io, "b.h", "more\n");
+    }
+    twin.theirs.report_failures = false;
+    try expect.failure(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
+    try expect.failure(error.FilterFailed, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
+}

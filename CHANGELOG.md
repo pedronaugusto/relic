@@ -171,6 +171,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.update`, and a forced move of a submodule under `--recurse-submodules`, keep what the submodule's own sparse checkout leaves out of its working tree out of it, as git does. They wrote those files and took their `skip-worktree` marks away.
 - Under `core.ignoreCase` a checkout, merge, fast-forward, reset or restore goes over a commit that renames a file or a directory by case alone, as git does. Each was refused with `error.UntrackedWouldBeOverwritten` on macOS and Windows. A changed file is refused still.
 - A `filter.<driver>.process` that writes something other than pkt-lines is stopped at once. Staging, status and checkout waited for ever for one still writing, and `worktree.addAll` with `ignore_errors` could store one file's filtered content as another's. That is `error.FilterReply` under `ignore_errors` too, as `git add --ignore-errors` dies on it.
+- A filter command set to nothing in the configuration is told from one never set, as in git: an empty `filter.<driver>.process` hides `clean` and `smudge`, which run neither then, and `filter.lfs.smudge` and `filter.lfs.process` set to nothing leave every LFS pointer as it is instead of fetching the files.
 
 ## [0.31.1] - 2026-12-23
 
