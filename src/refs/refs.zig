@@ -1532,8 +1532,11 @@ pub const Store = struct {
     /// under its lock, as git does, beside any packed ref already there;
     /// a reftable writes them as one table. A name the store already has,
     /// loose or packed or in a table, is `RefAlreadyExists`, and a name
-    /// twice `DuplicateEdit`; either way nothing is written. Every name is
-    /// one the worktrees share.
+    /// twice `DuplicateEdit`; either way nothing is written. A name beside
+    /// one under it, `refs/heads/a` and `refs/heads/a/b`, is
+    /// `RefNameConflict` in a reftable, and `packed-refs` takes both, as
+    /// git's clone has it in each format. Every name is one the worktrees
+    /// share.
     ///
     /// `runner`'s `reference-transaction` is told `preparing` and
     /// `prepared`, and in the files format both again for the transaction

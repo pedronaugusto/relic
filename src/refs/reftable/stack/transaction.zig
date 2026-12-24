@@ -1340,8 +1340,23 @@ pub fn writeInitial(gpa: Allocator, io: Io, store: anytype, refs_in: anytype) re
     const arena = arena_instance.allocator();
     const update_index = try stack.nextUpdateIndex();
     const records = try arena.alloc(reftable.RefRecord, refs_in.len);
+    // git's `refs_verify_refnames_available`: no name stands beside one
+    // under it, of those written here or already in the stack.
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    try written.ensureTotalCapacity(arena, std.math.cast(u32, refs_in.len) orelse return error.OutOfMemory);
+    for (refs_in) |ref| written.putAssumeCapacity(ref.name, {});
+    var clear: std.StringHashMapUnmanaged(void) = .empty;
     for (refs_in, records) |ref, *record| {
         if (try stack.lookup(gpa, ref.name, .{ .out = arena })) |found| if (found.value != .deletion) return error.RefAlreadyExists;
+        var end: usize = 0;
+        while (std.mem.findScalarPos(u8, ref.name, end + 1, '/')) |slash| : (end = slash) {
+            const parent = ref.name[0..slash];
+            if ((try clear.getOrPut(arena, parent)).found_existing) continue;
+            if (written.contains(parent)) return error.RefNameConflict;
+            if (try stack.lookup(gpa, parent, .{ .out = arena })) |found| if (found.value != .deletion) return error.RefNameConflict;
+        }
+        const below = try arena.print("{s}/", .{ref.name});
+        if ((try stack.refsWithPrefix(gpa, below, .{ .arena = arena, .include_deletions = false })).len != 0) return error.RefNameConflict;
         record.* = .{ .name = ref.name, .update_index = update_index, .value = if (ref.peeled) |target|
             .{ .peeled = .{ .value = ref.oid, .target = target } }
         else
