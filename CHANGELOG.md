@@ -128,6 +128,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `pretty.log.writeEntry` with `show_signature` shows a good signature in the colour of one though its key has no trust or has expired, as `git log` does.
 - A cherry-pick, a rebase, `commit.replay` and `commit.history` copy the author's line as it stands, as git does. A commit whose author has no name was `error.InvalidSignature`, and quotes, commas and dots around a name were dropped.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.

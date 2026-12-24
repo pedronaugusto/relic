@@ -738,6 +738,73 @@ fn logSignatures(format: signing.Format) !void {
     }
 }
 
+/// A commit with `signature` in its header, that no key made: what a program
+/// says of it is the test's to choose. Its name, the caller's.
+fn commitSignedAs(repo: *testgit.Repo, io: Io, committer: []const u8, signature: []const u8) ![]u8 {
+    const gpa = repo.gpa;
+    const tree = try repo.line(io, &.{"write-tree"});
+    defer gpa.free(tree);
+    const folded = try std.mem.replaceOwned(u8, gpa, signature, "\n", "\n ");
+    defer gpa.free(folded);
+    const text = try gpa.print("tree {s}\nauthor A <a@b> 1 +0000\n{s}gpgsig {s}\n\nmsg\n", .{ tree, committer, folded });
+    defer gpa.free(text);
+    const out = try repo.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--literally", "--stdin" }, text);
+    defer gpa.free(out);
+    return gpa.dupe(u8, std.mem.trimEnd(u8, out, "\r\n"));
+}
+
+const committer_line = "committer C <c@d> 1700000000 +0000\n";
+const pgp_signature = "-----BEGIN PGP SIGNATURE-----\nU1NI\n-----END PGP SIGNATURE-----";
+const ssh_signature = "-----BEGIN SSH SIGNATURE-----\nU1NI\n-----END SSH SIGNATURE-----";
+
+/// `git log -1 --show-signature --color=always <rev>`, and the same from
+/// `pretty.log.writeEntry`.
+fn expectSameShown(k: *Keyed, io: Io, rev: []const u8) !void {
+    const gpa = k.gpa;
+    const theirs = try k.repo.run(io, &.{ "log", "-1", "--show-signature", "--pretty=medium", "--no-decorate", "--color=always", rev });
+    defer gpa.free(theirs);
+    var repo = try k.open(io);
+    defer repo.deinit(io);
+    var signer = try signing.Signer.init(gpa, io, repo.configuration(), repo.topDirectory(), k.programs());
+    defer signer.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const colors: pretty.Colors = .{};
+    var ours: Io.Writer.Allocating = .init(arena.allocator());
+    try pretty_log.writeEntry(arena.allocator(), io, &ours.writer, .{ .db = repo.objectDatabase(), .oid = try Oid.parse(.sha1, rev) }, .{
+        .context = .{ .signer = &signer, .colors = &colors },
+        .show_signature = true,
+        .expand_tabs = 8,
+    });
+    try testing.expectEqualStrings(theirs, ours.written());
+}
+
+test "a log shows a signature in the colour of a good one where git verify-commit would succeed, that of a key without trust or an expired one too" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var k = try Keyed.create(gpa, io, .ssh, &.{});
+    defer k.destroy(io);
+    const rev = try commitSignedAs(&k.repo, io, committer_line, pgp_signature);
+    defer gpa.free(rev);
+    const answers = try std.Io.Dir.path.join(gpa, &.{ k.home, if (builtin.target.os.tag == .windows) "gpg.exe" else "gpg" });
+    defer gpa.free(answers);
+    try k.config(io, "gpg.program", answers);
+    try testgit.fixtureHook(gpa, io, k.repo.dir, "keys/gpg", "gpg_answer", "");
+    const says = if (builtin.target.os.tag == .windows) "keys/gpg.exe.fixture" else "keys/gpg.fixture";
+    for ([_][]const u8{ "undefined", "marginal" }) |minimum| {
+        try k.config(io, "gpg.minTrustLevel", minimum);
+        for ([_][]const u8{ "GOODSIG", "EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG" }) |kind| {
+            for ([_][]const u8{ "UNDEFINED", "NEVER", "FULLY" }) |trust| {
+                const status = try gpa.print("gpg_answer\n\n[GNUPG:] {s} AAAA Ada <a@b>\n[GNUPG:] TRUST_{s} 0 pgp\n", .{ kind, trust });
+                defer gpa.free(status);
+                try k.repo.writeFile(io, says, status);
+                errdefer std.debug.print("{s}, trust {s}, at least {s}\n", .{ kind, trust, minimum });
+                try expectSameShown(k, io, rev);
+            }
+        }
+    }
+}
+
 test "a log's --show-signature lines are git log's, mergetags and all, for ssh signatures" {
     try logSignatures(.ssh);
 }

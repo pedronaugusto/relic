@@ -297,12 +297,6 @@ fn sigLines(w: *std.Io.Writer, good: bool, text: []const u8, ctx: Context) std.I
     }
 }
 
-/// git's `check_signature` passing: a good signature from a key trusted
-/// as far as `gpg.minTrustLevel` asks.
-fn passes(v: *const signing.Verdict, signer: *const signing.Signer) bool {
-    return v.accepted and v.result == .good and @backingInt(v.trust) >= @backingInt(signer.min_trust);
-}
-
 /// git's `show_signature`: nothing for a commit with no signature.
 fn showSignature(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, raw: []const u8, ctx: Context) (Self.Error || std.Io.Writer.Error)!void {
     const kind = db.objectFormat();
@@ -311,7 +305,7 @@ fn showSignature(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, raw:
     const signer = ctx.signer orelse return error.SignatureNeedsSigner;
     var verdict = try signing.verifyCommit(io, signer, kind, raw);
     defer verdict.deinit();
-    const ok = passes(&verdict, signer);
+    const ok = verdict.verified(signer.min_trust);
     try sigLines(w, ok, if (!ok and verdict.output.len == 0) "No signature\n" else verdict.output, ctx);
 }
 
@@ -340,7 +334,7 @@ fn showMergetags(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, comm
             const signer = ctx.signer orelse return error.SignatureNeedsSigner;
             var verdict = try signing.verifyTag(io, signer, kind, h.value);
             defer verdict.deinit();
-            ok = passes(&verdict, signer);
+            ok = verdict.verified(signer.min_trust);
             try message.appendSlice(a, if (verdict.output.len != 0) verdict.output else "No signature\n");
         }
         try sigLines(w, ok, message.items, ctx);

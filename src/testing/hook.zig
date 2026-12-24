@@ -87,6 +87,7 @@ const actions: std.StaticStringMap(Action) = .initComptime(.{
     .{ "commit_record", commitRecord },
     .{ "rewrite_log", rewriteLog },
     .{ "signing_wrapper", signingWrapper },
+    .{ "gpg_answer", gpgAnswer },
     .{ "history_record", historyRecord },
     .{ "context", context },
     .{ "block_on", blockOn },
@@ -323,6 +324,14 @@ fn signingWrapper(h: *const Hook) !u8 {
         .exited => |code| if (code != 0) std.process.exit(code),
         else => std.process.exit(255),
     }
+    return 0;
+}
+
+/// `gpg --verify`: the data as its status lines, and a line for a person.
+fn gpgAnswer(h: *const Hook) !u8 {
+    _ = try h.readStdin();
+    try h.stderr.writeAll("gpg: said so\n");
+    try h.stdout.writeAll(h.data);
     return 0;
 }
 
