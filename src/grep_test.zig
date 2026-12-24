@@ -148,6 +148,8 @@ test "git grep's output for patterns, options and sources comes out byte for byt
     try compare(gpa, io, &git, &repo, &.{ "--cached", "-n", "count" }, .{ .patterns = &.{"count"}, .line_number = true, .source = .index });
     try compare(gpa, io, &git, &repo, &.{ "-n", "count", "HEAD" }, .{ .patterns = &.{"count"}, .line_number = true, .source = .{ .tree = .{ .oid = head_oid, .name = "HEAD" } } });
     try compare(gpa, io, &git, &repo, &.{ "-l", "count", "HEAD", "--", "docs" }, .{ .patterns = &.{"count"}, .show = .files_with_matches, .pathspecs = &.{"docs"}, .source = .{ .tree = .{ .oid = head_oid, .name = "HEAD" } } });
+    // everything after a match, the most a caller can ask for
+    try compare(gpa, io, &git, &repo, &.{ "-A999999", "-n", "count" }, .{ .patterns = &.{"count"}, .line_number = true, .after = std.math.maxInt(usize) });
     // one task and many give the same output
     try compare(gpa, io, &git, &repo, &.{ "-n", "-C2", "a" }, .{ .patterns = &.{"a"}, .line_number = true, .before = 2, .after = 2, .threads = 1 });
     try compare(gpa, io, &git, &repo, &.{ "-n", "-C2", "a" }, .{ .patterns = &.{"a"}, .line_number = true, .before = 2, .after = 2, .threads = 4 });
@@ -747,4 +749,61 @@ test "grep --recurse-submodules searches submodules as git's does" {
     try git.setConfig(io, "submodule.sub.active", "false");
     _ = try repo.refreshConfig(io, .{});
     try compare(gpa, io, &git, &repo, &.{"1"}, .{ .patterns = &.{"1"} });
+}
+
+test "a grep into a submodule closes its repository wherever memory runs out" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try @import("submodule/move_test.zig").fixture(true);
+    defer git.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    // The testing allocator under it tells of a repository left open.
+    var failing: std.testing.FailingAllocator = .init(no_resize.allocator(), .{});
+    var allowed: usize = 0;
+    while (allowed < 100_000) : (allowed += 1) {
+        failing.has_induced_failure = false;
+        failing.fail_index = failing.alloc_index + allowed;
+        var out: Io.Writer.Discarding = .init(&.{});
+        const outcome = grep_mod.grep(failing.allocator(), io, &out.writer, &repo, .{ .patterns = &.{"1"}, .recurse_submodules = true, .source = .index, .threads = 1 }) catch |err| {
+            try expect.equal(@as(anyerror, error.OutOfMemory), err);
+            continue;
+        };
+        try std.testing.expect(outcome.matched);
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(allowed != 0);
+}
+
+test "grep.patternType names a syntax, or default, and any other value is refused as git refuses it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try fixture(io, &git);
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const pattern = "count|int";
+    for ([_][2][]const u8{
+        .{ "default", "false" },
+        .{ "default", "true" },
+        .{ "basic", "true" },
+        .{ "extended", "false" },
+        .{ "fixed", "true" },
+    }) |settings| {
+        try git.setConfig(io, "grep.patternType", settings[0]);
+        try git.setConfig(io, "grep.extendedRegexp", settings[1]);
+        _ = try repo.refreshConfig(io, .{});
+        try compare(gpa, io, &git, &repo, &.{ "-n", pattern }, .{ .patterns = &.{pattern}, .line_number = true });
+    }
+    for ([_][]const u8{ "ere", "Extended", "" }) |name| {
+        try git.setConfig(io, "grep.patternType", name);
+        _ = try repo.refreshConfig(io, .{});
+        var theirs = try git.capture(io, &.{ "grep", pattern });
+        defer theirs.deinit(gpa);
+        try expect.equal(128, theirs.code);
+        var out: Io.Writer.Discarding = .init(&.{});
+        try expect.failure(error.UnknownPatternType, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{pattern} }));
+    }
 }

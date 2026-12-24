@@ -72,6 +72,9 @@ pub const Error = error{
     InvalidFunctionPattern,
     /// No pattern was given.
     NoPattern,
+    /// A `grep.patternType` that is not `default`, `basic`, `extended`,
+    /// `fixed` or `perl`, which git dies on.
+    UnknownPatternType,
     /// A pattern with a NUL in it, which git takes only under `-P`.
     NulInPattern,
     /// The working tree was asked of a bare repository.
@@ -984,7 +987,7 @@ fn searchFile(s: *const Searcher, sc: *Scratch, fmt: *const Format, item: *const
                 peek_bol = peek.at;
                 if (peek.ends) show_function = false;
             }
-            if (show_function or (last_hit != 0 and lno <= last_hit + fmt.after)) {
+            if (show_function or (last_hit != 0 and lno - last_hit <= fmt.after)) {
                 try showLine(&st, line, lno, if (col) |c| c + 1 else 0, '-');
             }
         }
@@ -1036,8 +1039,9 @@ const Repos = struct {
 
     /// Each repository's attributes, where it has a working tree.
     fn loadAttrs(r: *Repos, a: Allocator, io: Io) Error!void {
+        try r.attrs.ensureUnusedCapacity(a, r.list.items.len);
         for (r.list.items) |repo| {
-            try r.attrs.append(a, if (repo.workDirectory() != null) try repo.loadAttrs(io) else null);
+            r.attrs.appendAssumeCapacity(if (repo.workDirectory() != null) try repo.loadAttrs(io) else null);
         }
     }
 
@@ -1178,10 +1182,12 @@ const Collector = struct {
         const r = c.repo(at);
         const module = modules.byPath(link.path) orelse return;
         if (!try submodule_mod.isActive(c.a, r, module.name, link.path)) return;
-        const opened = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, null)) orelse return;
+        // The list closes what it holds: its room is there before the
+        // repository is open.
         const sub = try c.a.create(Repository);
-        sub.* = opened;
-        try c.repos.list.append(c.a, sub);
+        try c.repos.list.ensureUnusedCapacity(c.a, 1);
+        sub.* = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, null)) orelse return;
+        c.repos.list.appendAssumeCapacity(sub);
         const inner: At = .{
             .owner = @intCast(c.repos.list.items.len - 1),
             .prefix = try std.mem.concat(c.a, u8, &.{ link.full, "/" }),
@@ -1309,15 +1315,13 @@ const task_output_bytes: usize = 1 << 20;
 
 /// The pattern syntax asked for, else the one `grep.patternType` (or the
 /// older `grep.extendedRegexp`) names, else basic.
-fn patternSyntax(repo: *Repository, options: Options) config_mod.ValueError!Syntax {
+fn patternSyntax(repo: *Repository, options: Options) (config_mod.ValueError || error{UnknownPatternType})!Syntax {
     if (options.syntax) |syntax| return syntax;
     const config = repo.configuration();
-    var syntax: Syntax = .basic;
-    if (try config.getBool("grep.extendedregexp", false)) syntax = .extended;
-    if (config.get("grep.patterntype")) |v| {
-        if (std.mem.eql(u8, v, "basic")) syntax = .basic else if (std.mem.eql(u8, v, "extended")) syntax = .extended else if (std.mem.eql(u8, v, "fixed")) syntax = .fixed else if (std.mem.eql(u8, v, "perl")) syntax = .perl;
-    }
-    return syntax;
+    const without_type: Syntax = if (try config.getBool("grep.extendedregexp", false)) .extended else .basic;
+    const name = config.get("grep.patterntype") orelse return without_type;
+    if (std.mem.eql(u8, name, "default")) return without_type;
+    return std.meta.stringToEnum(Syntax, name) orelse error.UnknownPatternType;
 }
 
 /// One batch of files read for the tasks: as many as fit the byte budget,

@@ -455,3 +455,54 @@ test "a walk in date order loads the commits it is asked for, and in the end tho
     bounded.max_commits = 1 << 22;
     try testing.expect((try bounded.next(io)).?.oid.eql(oids[length - 4]));
 }
+
+test "a hidden commit whose parent is not here hides what it can, as in git rev-list, and a wanted one is an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |name| try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", name });
+    // Two commits newer than all of main, the older one then gone, and a
+    // merge of the newer with main's second.
+    var env = try testgit.datedEnv(gpa, 1_900_000_000);
+    defer env.deinit();
+    repo.environ = &env;
+    const gone = try repo.line(io, &.{ "commit-tree", "-m", "gone", "HEAD^{tree}" });
+    defer gpa.free(gone);
+    const kept = try repo.line(io, &.{ "commit-tree", "-p", gone, "-m", "kept", "HEAD^{tree}" });
+    defer gpa.free(kept);
+    const merged = try repo.line(io, &.{ "commit-tree", "-p", gone, "-p", "HEAD~1", "-m", "merged", "HEAD^{tree}" });
+    defer gpa.free(merged);
+    const path = try gpa.print(".git/objects/{s}/{s}", .{ gone[0..2], gone[2..] });
+    defer gpa.free(path);
+    try repo.dir.deleteFile(io, path);
+
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+    const head = try repo.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    for ([_][]const u8{ kept, merged }) |hidden| for ([_]bool{ false, true }) |first_only| {
+        const theirs = try repo.run(io, if (first_only)
+            &.{ "rev-list", "--exclude-first-parent-only", head, "--not", hidden }
+        else
+            &.{ "rev-list", head, "--not", hidden });
+        defer gpa.free(theirs);
+        var walk: rev_walk.Walk = .init(gpa, &db);
+        defer walk.deinit();
+        walk.exclude_first_parent_only = first_only;
+        try walk.push(try hash.Oid.parse(.sha1, head));
+        try walk.hide(try hash.Oid.parse(.sha1, hidden));
+        var ours: std.ArrayList(u8) = .empty;
+        defer ours.deinit(gpa);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        while (try walk.next(io)) |commit| try ours.print(gpa, "{s}\n", .{commit.oid.hex(&hex)});
+        try testing.expectEqualStrings(theirs, ours.items);
+    };
+
+    var walk: rev_walk.Walk = .init(gpa, &db);
+    defer walk.deinit();
+    try walk.push(try hash.Oid.parse(.sha1, kept));
+    try expect.failure(error.ObjectNotFound, walk.next(io));
+}

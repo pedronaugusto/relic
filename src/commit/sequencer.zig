@@ -565,7 +565,6 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     var next_tree: ?Oid = null;
     var base_label: []const u8 = undefined;
     var next_label: []const u8 = undefined;
-    var author: ?object.Signature = null;
     switch (r.action) {
         .revert => {
             if (try repo.configuration().getBool("revert.reference", false)) return error.RevertReferenceNeedsEditor;
@@ -588,7 +587,6 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
                 var hex: [hash.max_hex_len]u8 = undefined;
                 try message.appendCherryPicked(arena, &msg, oid.hex(&hex), r.trailers);
             }
-            author = commit.author;
         },
     }
     if (r.options.signoff) try message.appendSignoff(arena, &msg, r.options.who, r.trailers);
@@ -628,7 +626,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
         return .conflicted;
     }
 
-    return finishPick(r, head, commit, outcome.tree.?, msg.items, author);
+    return finishPick(r, head, commit, outcome.tree.?, msg.items);
 }
 
 /// The parent a pick or revert is against: the `mainline` one of a merge,
@@ -662,7 +660,7 @@ fn noteConflicts(r: *Replay, msg: *std.ArrayList(u8), conflicts: []const three_w
 
 /// A clean pick's end: dropped or kept when it changes nothing, staged
 /// under `--no-commit`, or committed with `msg` through the commit hooks.
-fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid, msg: []const u8, author: ?object.Signature) Error!Picked {
+fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid, msg: []const u8) Error!Picked {
     const gpa = r.gpa;
     const io = r.io;
     const repo = r.repo;
@@ -714,7 +712,12 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
     const made = try repo.writeCommit(io, .{
         .tree = tree,
         .parents = if (head.oid) |h| &.{h} else &.{},
-        .author = author orelse r.options.who,
+        .author = switch (r.action) {
+            .pick => commit.author,
+            .revert => r.options.who,
+        },
+        // A pick's author is the commit's line as it stands.
+        .author_line = if (r.action == .pick) commit.author_line else null,
         .committer = r.options.who,
         .message = cleaned,
         .signing = r.options.signing,

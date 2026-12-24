@@ -829,6 +829,7 @@ fn verifySignatures(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository,
         defer repo.objectDatabase().allocator().free(found.bytes);
         var verdict = try signing_mod.verifyCommit(io, &signer, repo.objectFormat(), found.bytes);
         defer verdict.deinit();
+        if (verdict.unchecked) |err| return err;
         const by = verdict.signer orelse "";
         const refused: ?Error = switch (verdict.result) {
             // git calls both good here; only how far the key is trusted

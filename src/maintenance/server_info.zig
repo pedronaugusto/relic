@@ -59,7 +59,7 @@ fn infoRefs(gpa: Allocator, io: Io, repo: *Repository, out: *Io.Writer) Self.Err
         const oid = switch (entry.target) {
             .direct => |oid| oid,
             .symbolic => blk: {
-                const resolved = (try store.resolve(gpa, io, entry.name)) orelse continue;
+                const resolved = (try store.resolveUnbroken(gpa, io, entry.name)) orelse continue;
                 defer gpa.free(resolved.name);
                 break :blk resolved.oid;
             },

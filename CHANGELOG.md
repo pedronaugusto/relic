@@ -83,6 +83,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch.Error` and `transport.push.Error` hold `repo.hooks.InitError`. Migration: add its names to a switch without an `else`.
 - `relic_lfs.api.go_json` is gone, as strand's `json.Accept` is. Migration: read an answer with `relic_lfs.api.parseJson`.
 - `repo.state.append` and `repo.state.AppendError` may return `std.Io.File.ReadPositionalError`: the last byte of the log is read first. Migration: add its names to a switch without an `else`.
+- `commit.signing.Signer.verify`, `commit.signing.verifyCommit` and `commit.signing.verifyTag` answer a signature that could not be checked with a `Verdict` whose `unchecked` is the error they returned, and fail only with `UnknownSignature`, `OutOfMemory` and `Canceled`. Migration: `if (verdict.unchecked) |err| return err;` where you want the error.
+- `commit.signing.verifyTag` takes no hash kind. Migration: drop the argument.
+- `grep.Error` gains `UnknownPatternType`. Migration: add its name to a switch without an `else`.
 - Nothing is to do for these, unless you make the value yourself:
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
@@ -105,6 +108,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `refs.Store.resolveUnbroken`: `resolve`, with `null` too for a ref that is broken.
+- `commit.signing.Verdict.unchecked` and `commit.signing.Verdict.reached_program`: why a signature could not be checked, and whether its program was to be asked.
+- `object.Commit.author_line`, `object.Commit.Fields.author_line` and `repo.Repository.CommitRequest.author_line`: a commit's author line byte for byte, to write into another commit in place of `author`.
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
 - `rev_walk.GraphUse`.
 - `odb.Odb.peelTo` with `odb.PeelWant` and `odb.PeelError`: the object, the commit or the tree a tag chain ends at.
@@ -174,6 +180,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A history walk passes over a missing parent of a hidden commit, as `git rev-list` does, so a bundle, a patch series or a count that leaves such a commit out is made. It failed with `ObjectNotFound`.
+- `rev_walk.object.walk.countObjects` counts without a bitmap what it counts with one, and what `git rev-list --objects --count` does: a file at a second path that a directory of the hidden side holds is not new, nor is a tag named on the hidden side. `rev_walk.object.walk.missing` leaves out such a tag too.
+- A clone filtered by `tree:<depth>` whose commits are here already, from a `reference` repository, a bundle or a remote helper, is made: a tree the filter left out is the remote's to send. It failed with `MissingObject` and the destination was removed.
+- `bisect.run` tries its command on a good commit the first time it exits 126 or 127, whichever run that is, as git does. It did so on the first run alone, and a script missing from later commits made them bad.
+- `%(parent)` and `%(numparent)` in a ref listing show no parents for a commit at a shallow boundary, as git's `for-each-ref` and as `%P` do. They showed parents the repository does not have.
+- `pretty.refs.Listing.collect` may be called again: each call's reachability filters judge its own refs alone. A second call with `merged` reached for a commit the first had not looked up, and one with other `contains` answered from the first's.
+- A broken ref (an empty file, a chain that goes round, a target that is no ref's name) is left out of `pretty.Decorations.load`, of what `rev_walk.describe` names a commit after, of `%(HEAD)` in a ref listing, of a rebase's `update-ref` lines, of the tips of a commit-graph or bitmap and of `info/refs`, as git leaves it out. Each failed with `MalformedRef` or `SymbolicRefLoop`.
+- A mail's subject that starts with a great many colons, `Re:` or brackets is cleaned in one pass. Each was taken off by moving the rest of the subject.
+- A `grep.patternType` git does not know is `error.UnknownPatternType`, as git dies on it. It was taken for `basic`.
+- `grep` with `recurse_submodules` closes a submodule's repository when memory runs out right after it is opened. It stayed open.
+- `grep` takes any `after`, `maxInt(usize)` for everything after a match among them. The sum overflowed.
+- On Linux a file under `working-tree-encoding=UTF-16LE-BOM` with no byte order mark is read in the machine's byte order, as git reads it there. It was read big-endian and stored as other characters.
+- A date's `format:` takes the flags `-`, `_` and `0` before a conversion (`%-d`, `%_H`), as the C library does for git. It was written as it stands.
+- `commit.trailer.process` and `commit.trailer.amend`, and so a commit whose message is kept verbatim, put a trailer after a blank line where the text has no final newline, as `git interpret-trailers` and `git commit -m` do. It became the last line of the paragraph above.
+- An SSH signature verifies with OpenSSH older than 9.1, which does not take the UTC mark in `-Overify-time`, and where the object is dated at the epoch. Both were a bad signature.
+- A log, a ref listing or an archive goes on past a commit whose signature cannot be checked, for want of `gpg.ssh.allowedSignersFile`, of the program or of a committer to date it, and says of it what git says: `N`, `No signature`. It ended with an error.
+- `pretty.log.writeEntry` with `show_signature` shows a good signature in the colour of one though its key has no trust or has expired, as `git log` does.
+- A cherry-pick, a rebase, `commit.replay` and `commit.history` copy the author's line as it stands, as git does. A commit whose author has no name was `error.InvalidSignature`, and quotes, commas and dots around a name were dropped.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.

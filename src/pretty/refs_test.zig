@@ -417,6 +417,10 @@ test "every atom git offers for refs comes out as git's for-each-ref writes it" 
     if (builtin.target.os.tag != .windows) {
         try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%F %T %D %e %R %r %u %V %G %g %C %y %U %W %w %I %p %n %t)|%(creatordate:format-local:%c %x %X %h)"});
     }
+    // the flags that fill a number, which every C library but Microsoft's has
+    if (builtin.target.os.tag != .windows) {
+        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%-d %-m %-H %-M %-S %-I %-j %-e|%_d %_m %_H %_j|%0e %0d %-Od)"});
+    }
     // GNU's hours padded with a space, which glibc and Apple's C library have
     // and musl's has not: its strftime writes nothing for a conversion it
     // lacks, and git's for-each-ref, which takes nothing written as a buffer
@@ -984,4 +988,79 @@ test "--forked lists the branches git 2.56's does: an upstream named whole, by a
     try git.exec(io, &.{ "tag", "v1" });
     try expect.failure(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "v1" }));
     try expect.equal(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "v1"));
+}
+
+test "a listing goes on when the branch HEAD names is broken, as git's for-each-ref does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "branch", "side" });
+    try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(HEAD)|%(refname)"});
+    // empty, as a power loss leaves a file, and then going round
+    for ([_][]const u8{ "", "ref: refs/heads/main\n" }) |bytes| {
+        try git.writeFile(io, ".git/refs/heads/main", bytes);
+        try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(HEAD)|%(refname)"});
+    }
+}
+
+test "a listing collected twice holds what each filter lets through" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |name| {
+        try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", name });
+        try git.exec(io, &.{ "tag", name });
+    }
+    try git.exec(io, &.{ "branch", "old", "one" });
+    const two = try oidOf(gpa, io, &git, "two");
+    const three = try oidOf(gpa, io, &git, "three");
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+
+    // The branches, whichever they reach, and then the tags `two` reaches.
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .branches = true } },
+        .{ .kinds = .{ .tags = true }, .merged = &.{two} },
+    }, "refs/heads/main refs/heads/old refs/tags/one refs/tags/two ");
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .branches = true } },
+        .{ .kinds = .{ .tags = true }, .no_merged = &.{two} },
+    }, "refs/heads/main refs/heads/old refs/tags/three ");
+    // git tag --contains three, and then --contains two.
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .tags = true }, .contains = &.{three}, .tag_walk = true },
+        .{ .kinds = .{ .tags = true }, .contains = &.{two}, .tag_walk = true },
+    }, "refs/tags/three refs/tags/three refs/tags/two ");
+}
+
+fn expectCollected(gpa: Allocator, io: Io, repo: *Repository, filters: []const filter.Filter, expected: []const u8) !void {
+    var l = filter.Listing.init(gpa, io, repo, .{});
+    defer l.deinit();
+    for (filters) |each| try l.collect(each);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (l.items.items) |item| try names.print(gpa, "{s} ", .{item.name});
+    try std.testing.expectEqualStrings(expected, names.items);
+}
+
+test "a commit at a shallow boundary has no parents in a listing, as git's for-each-ref shows it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "beside" });
+    try git.exec(io, &.{ "checkout", "-q", "main" });
+    try git.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "merged", "side" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "annotated", "v1" });
+    const args = [_][]const u8{ "--sort=numparent", "--format=%(refname)|%(numparent)|%(parent)|%(*numparent)|%(*parent:short)" };
+    try compare(gpa, io, &git, .for_each_ref, &args);
+    const merged = try git.run(io, &.{ "rev-parse", "main" });
+    defer gpa.free(merged);
+    try git.writeFile(io, ".git/shallow", merged);
+    try compare(gpa, io, &git, .for_each_ref, &args);
 }

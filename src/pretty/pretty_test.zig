@@ -393,3 +393,48 @@ test "the parents of a commit at a shallow boundary are none in a log format, as
     try git.writeFile(io, ".git/shallow", merged);
     try sameLog(gpa, io, &git, &formats);
 }
+
+test "a ref that is broken decorates nothing, and the rest decorate as in git log" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try setup(io, &git);
+    const tip = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    // A symbolic ref to an empty file, two that go round, and one to a name
+    // no ref has.
+    try git.writeFile(io, ".git/refs/remotes/up/main", "");
+    try git.writeFile(io, ".git/refs/remotes/up/HEAD", "ref: refs/remotes/up/main\n");
+    try git.writeFile(io, ".git/refs/remotes/up/round", "ref: refs/remotes/up/about\n");
+    try git.writeFile(io, ".git/refs/remotes/up/about", "ref: refs/remotes/up/round\n");
+    try git.writeFile(io, ".git/refs/remotes/up/odd", "ref: refs/heads/no..name\n");
+    try sameDecorations(gpa, io, &git, tip);
+    // And then the branch HEAD is on, as a power loss leaves it.
+    try git.writeFile(io, ".git/refs/heads/main", "");
+    try sameDecorations(gpa, io, &git, tip);
+}
+
+/// `%H%d` for `tip` and what it reaches, relic's against git's.
+fn sameDecorations(gpa: std.mem.Allocator, io: Io, git: *testgit.Repo, tip: []const u8) !void {
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var decorations = try pretty.Decorations.load(gpa, io, &repo, .{});
+    defer decorations.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const listed = try git.run(io, &.{ "rev-list", tip });
+    defer gpa.free(listed);
+    const theirs = try git.run(io, &.{ "log", "--no-color", "--format=%H%d", tip });
+    defer gpa.free(theirs);
+    var ours: std.ArrayList(u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, listed, '\n');
+    while (lines.next()) |hex| {
+        var one: std.ArrayList(u8) = .empty;
+        try pretty.formatCommit(a, io, .{ .db = repo.objectDatabase(), .oid = try hash.Oid.parse(.sha1, hex), .format = "%H%d" }, &one, .{ .decorations = &decorations });
+        try ours.appendSlice(a, one.items);
+        try ours.append(a, '\n');
+    }
+    try std.testing.expectEqualStrings(theirs, ours.items);
+}

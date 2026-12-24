@@ -1211,11 +1211,19 @@ fn isoWeek(cal: Calendar) struct { year: i64, week: i64 } {
     return .{ .year = cal.year, .week = week };
 }
 
-/// `value` as C's `%0*d` writes it, `fmt` naming the width: a sign only where it is
-/// negative, where Zig's formatting signs any signed value it pads.
-fn writePadded(w: *std.Io.Writer, comptime fmt: []const u8, value: i64) std.Io.Writer.Error!void {
-    if (std.math.cast(u64, value)) |unsigned| return w.print(fmt, .{unsigned});
-    return w.print(fmt, .{value});
+/// What a number shorter than its conversion's width is filled with.
+const Pad = enum { zero, space, none };
+
+/// `value` as C's `%0*d`, `%*d` or `%d` writes it: a sign only where it is
+/// negative, where Zig's formatting signs any signed value it pads. No
+/// negative one here is shorter than its width.
+fn writePadded(w: *std.Io.Writer, value: i64, width: usize, pad: Pad) std.Io.Writer.Error!void {
+    const unsigned = std.math.cast(u64, value) orelse return w.print("{d}", .{value});
+    switch (pad) {
+        .zero => try w.print("{d:0>[1]}", .{ unsigned, width }),
+        .space => try w.print("{d: >[1]}", .{ unsigned, width }),
+        .none => try w.print("{d}", .{unsigned}),
+    }
 }
 
 /// C-library details the caller supplies to `strftime`.
@@ -1230,6 +1238,11 @@ const StrftimeContext = struct {
 /// git's `strbuf_addftime` over the C library's `strftime` in the C
 /// locale: `%z`, `%Z` and `%s` as git rewrites them, every other
 /// conversion the C library's, with machine details supplied in `context`.
+///
+/// `%-d`, `%_d` and `%0d` fill a number with nothing, spaces or zeros, a
+/// flag no standard has and glibc, musl and the BSDs' libraries all do.
+/// What only some of them have (`%P`, `%^a`, a width) is written as it
+/// stands.
 fn strftime(w: *std.Io.Writer, fmt: []const u8, secs: i64, cal: Calendar, tz: i32, context: StrftimeContext) std.Io.Writer.Error!void {
     var rest = fmt;
     while (rest.len != 0) {
@@ -1238,10 +1251,21 @@ fn strftime(w: *std.Io.Writer, fmt: []const u8, secs: i64, cal: Calendar, tz: i3
             rest = rest[1..];
             continue;
         }
-        // The conversion, after the E and O modifiers, which change nothing
-        // in the C locale.
-        const spec = if ((rest[1] == 'E' or rest[1] == 'O') and rest.len > 2) rest[0..3] else rest[0..2];
+        // The conversion, after a flag that says how to fill a number, and
+        // the E and O modifiers, which change nothing in the C locale.
+        var letter: usize = 1;
+        const pad: ?Pad = if (rest.len > 2) switch (rest[1]) {
+            '-' => .none,
+            '_' => .space,
+            '0' => .zero,
+            else => null,
+        } else null;
+        if (pad != null) letter += 1;
+        if ((rest[letter] == 'E' or rest[letter] == 'O') and letter + 1 < rest.len) letter += 1;
+        const spec = rest[0 .. letter + 1];
         rest = rest[spec.len..];
+        const zeros = pad orelse .zero;
+        const spaces = pad orelse .space;
         const year = cal.year;
         // A year before the first is written as 0 in four digits, and as its last two
         // digits, which `@mod` keeps from 0 to 99.
@@ -1256,43 +1280,64 @@ fn strftime(w: *std.Io.Writer, fmt: []const u8, secs: i64, cal: Calendar, tz: i3
             'b', 'h' => try w.writeAll(short_months[cal.month]),
             'B' => try w.writeAll(month_names[cal.month]),
             'c' => try w.print("{s} {s} {d: >2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{ short_weekdays[cal.weekday], short_months[cal.month], cal.day, cal.hour, cal.minute, cal.second, year }),
-            'C' => try writePadded(w, "{d:0>2}", @divFloor(year, 100)),
-            'd' => try w.print("{d:0>2}", .{cal.day}),
+            'C' => try writePadded(w, @divFloor(year, 100), 2, zeros),
+            'd' => try writePadded(w, cal.day, 2, zeros),
             'D' => try w.print("{d:0>2}/{d:0>2}/{d:0>2}", .{ cal.month + 1, cal.day, short_year }),
-            'e' => try w.print("{d: >2}", .{cal.day}),
+            'e' => try writePadded(w, cal.day, 2, spaces),
             'F' => try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ full_year, cal.month + 1, cal.day }),
-            'g' => try writePadded(w, "{d:0>2}", @mod(isoWeek(cal).year, 100)),
+            'g' => try writePadded(w, @mod(isoWeek(cal).year, 100), 2, zeros),
             'G' => try w.print("{d}", .{isoWeek(cal).year}),
-            'H' => try w.print("{d:0>2}", .{cal.hour}),
-            'I' => try w.print("{d:0>2}", .{hour12}),
-            'j' => try writePadded(w, "{d:0>3}", yday + 1),
-            'k' => try w.print("{d: >2}", .{cal.hour}),
-            'l' => try w.print("{d: >2}", .{hour12}),
-            'm' => try w.print("{d:0>2}", .{cal.month + 1}),
-            'M' => try w.print("{d:0>2}", .{cal.minute}),
+            'H' => try writePadded(w, cal.hour, 2, zeros),
+            'I' => try writePadded(w, hour12, 2, zeros),
+            'j' => try writePadded(w, yday + 1, 3, zeros),
+            'k' => try writePadded(w, cal.hour, 2, spaces),
+            'l' => try writePadded(w, hour12, 2, spaces),
+            'm' => try writePadded(w, @as(i64, cal.month) + 1, 2, zeros),
+            'M' => try writePadded(w, cal.minute, 2, zeros),
             'n' => try w.writeByte('\n'),
             'p' => try w.writeAll(if (cal.hour < 12) "AM" else "PM"),
             'r' => try w.print("{d:0>2}:{d:0>2}:{d:0>2} {s}", .{ hour12, cal.minute, cal.second, if (cal.hour < 12) "AM" else "PM" }),
             'R' => try w.print("{d:0>2}:{d:0>2}", .{ cal.hour, cal.minute }),
             's' => try w.print("{d}", .{secs}),
-            'S' => try w.print("{d:0>2}", .{cal.second}),
+            'S' => try writePadded(w, cal.second, 2, zeros),
             't' => try w.writeByte('\t'),
             'T', 'X' => try w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ cal.hour, cal.minute, cal.second }),
             'u' => try w.print("{d}", .{if (cal.weekday == 0) 7 else cal.weekday}),
-            'U' => try writePadded(w, "{d:0>2}", @divFloor(yday + 7 - cal.weekday, 7)),
-            'V' => try writePadded(w, "{d:0>2}", isoWeek(cal).week),
+            'U' => try writePadded(w, @divFloor(yday + 7 - cal.weekday, 7), 2, zeros),
+            'V' => try writePadded(w, isoWeek(cal).week, 2, zeros),
             'w' => try w.print("{d}", .{cal.weekday}),
-            'W' => try writePadded(w, "{d:0>2}", @divFloor(yday + 7 - @mod(@as(i64, cal.weekday) + 6, 7), 7)),
+            'W' => try writePadded(w, @divFloor(yday + 7 - @mod(@as(i64, cal.weekday) + 6, 7), 7), 2, zeros),
             'x' => {
                 try w.print("{d:0>2}/{d:0>2}/", .{ cal.month + 1, cal.day });
                 if (context.date_full_year) try w.print("{d:0>4}", .{full_year}) else try w.print("{d:0>2}", .{short_year});
             },
-            'y' => try w.print("{d:0>2}", .{short_year}),
+            'y' => try writePadded(w, short_year, 2, zeros),
             'Y' => try w.print("{d}", .{year}),
             'z' => try printTz(w, tz),
             'Z' => if (context.zone_name) |name| try w.writeAll(name),
-            else => try w.writeAll(spec[spec.len - 2 ..]),
+            else => try w.writeAll(spec),
         }
+    }
+}
+
+test "a flag fills a number with nothing, spaces or zeros, and what is no conversion stands as written" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // Sunday 2003-01-05 07:07:09 UTC, every number of it short.
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "%-d %b %Y %-m %-H:%-M:%-S %-I %-j %-U %-W %-V %-y %-e %-k", "5 Jan 2003 1 7:7:9 7 5 1 0 1 3 5 7" },
+        .{ "%_d|%_m|%_H|%_M|%_S|%_I|%_j|%_U|%_y", " 5| 1| 7| 7| 9| 7|  5| 1| 3" },
+        .{ "%0e|%0k|%0l|%0d|%0j", "05|07|07|05|005" },
+        .{ "%d|%e|%k|%l|%j|%U|%W", "05| 5| 7| 7|005|01|00" },
+        .{ "%-Od|%_a|%-Y|%-%", "5|Sun|2003|%" },
+        .{ "%q|%-q|%Eq|%-|%", "%q|%-q|%Eq|%-|%" },
+        .{ "%-", "%-" },
+    };
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        try show(&out.writer, 1_041_750_429, 0, .{ .kind = .strftime, .strftime = case[0] }, .{});
+        try std.testing.expectEqualStrings(case[1], out.written());
     }
 }
 

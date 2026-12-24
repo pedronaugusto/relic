@@ -113,6 +113,43 @@ test "a file copied out of a directory that did not change is missing only where
     }
 }
 
+test "objects are counted as git rev-list --objects --count counts them, with a bitmap and without" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, "dir/kept", "kept\n");
+    try repo.writeFile(io, "other/x", "x\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    // The file of a directory that does not change, at a second path.
+    try repo.writeFile(io, "other/copy", "kept\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+    try repo.exec(io, &.{ "tag", "-a", "-m", "annotated", "t" });
+    for (0..2) |round| {
+        // The second time a bitmap answers.
+        if (round == 1) try repo.exec(io, &.{ "repack", "-adbq" });
+        var opened = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer opened.deinit(io);
+        for ([_][2][]const u8{ .{ "main", "main~1" }, .{ "t", "t" }, .{ "t", "main" }, .{ "main", "t" }, .{ "t", "main~1" } }) |names| {
+            var ends: [2]Oid = undefined;
+            for (names, &ends) |name, *oid| {
+                const hex = try repo.line(io, &.{ "rev-parse", name });
+                defer gpa.free(hex);
+                oid.* = try Oid.parse(.sha1, hex);
+            }
+            const theirs = try repo.line(io, &.{ "rev-list", "--objects", "--count", names[0], "--not", names[1] });
+            defer gpa.free(theirs);
+            const ours = try object_walk.countObjects(gpa, io, opened.objectDatabase(), ends[0..1], ends[1..]);
+            expect.equal(try std.fmt.parseUnsigned(u64, theirs, 10), ours.total()) catch |err| {
+                std.debug.print("{s} --not {s}, round {d}\n", .{ names[0], names[1], round });
+                return err;
+            };
+        }
+    }
+}
+
 test "a commit missing below what is had is passed over, as git's rev-list passes it over, and one missing below what is wanted is an error" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -184,6 +221,16 @@ test "a tip with an object missing below it is refused, and names the object" {
     gone = head;
     try expect.failure(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{ head, blob }, .{ .promisor = true, .missing_out = &gone }));
     try testing.expect(gone.eql(blob));
+
+    // Nor is a tree it left out missing, as under a filter of trees.
+    const tree_hex = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree_hex);
+    const tree_path = try gpa.print(".git/objects/{s}/{s}", .{ tree_hex[0..2], tree_hex[2..] });
+    defer gpa.free(tree_path);
+    try repo.dir.deleteFile(io, tree_path);
+    try object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .promisor = true });
+    try expect.failure(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .missing_out = &gone }));
+    try testing.expect(gone.eql(try Oid.parse(.sha1, tree_hex)));
 }
 
 test "what the other side has may lack its past here, as git rev-list --objects lets it" {

@@ -1146,7 +1146,7 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
         const oid = switch (entry.target) {
             .direct => |oid| oid,
             .symbolic => blk: {
-                const resolved = (try repo.refStore().resolve(gpa, io, entry.name)) orelse continue;
+                const resolved = (try repo.refStore().resolveUnbroken(gpa, io, entry.name)) orelse continue;
                 defer gpa.free(resolved.name);
                 break :blk resolved.oid;
             },

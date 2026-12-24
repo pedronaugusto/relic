@@ -2261,6 +2261,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         .head = head,
         .tree = outcome.tree.?,
         .author = commit.author,
+        .author_line = commit.author_line,
         .source = msg_source,
         .allow_empty = allow_empty,
         .reflog_action = reflog_action,
@@ -2272,6 +2273,7 @@ const Applied = struct {
     head: head_mod.Head,
     tree: Oid,
     author: object.Signature,
+    author_line: ?[]const u8,
     source: MessageSource,
     allow_empty: bool,
     reflog_action: []const u8,
@@ -2303,7 +2305,16 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
         if (r.options.grants.hooks) |runner| try repo.refStore().root().write(repo.allocator(), io, .rebase_head, .{ .oid = item.commit.?, .hooks = runner });
         return .empty;
     }
-    const author = if (amending) (try readSource(r, head_oid)).commit.author else applied.author;
+    var author = applied.author;
+    var author_line = applied.author_line;
+    if (amending) {
+        const amended = (try readSource(r, head_oid)).commit;
+        author = amended.author;
+        author_line = amended.author_line;
+    }
+    // git's sequencer copies the author's line; `git commit`, which it runs
+    // for an edited message, makes one of what it reads there.
+    if (msg_source == .squash_edit) author_line = null;
 
     // `try_to_commit` cleans nothing but whitespace, and that only with a
     // sign-off, unless `commit.cleanup` says otherwise; an edited message
@@ -2355,6 +2366,7 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
         .tree = applied.tree,
         .parents = parents,
         .author = author,
+        .author_line = author_line,
         .committer = r.options.who,
         .message = final_text,
         .extra = extra,
@@ -2880,7 +2892,7 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, options: UpdateRefLines) Er
             const oid = switch (entry.target) {
                 .direct => |oid| oid,
                 .symbolic => blk: {
-                    const resolved = (try r.repo.refStore().resolve(r.gpa, r.io, entry.name)) orelse continue;
+                    const resolved = (try r.repo.refStore().resolveUnbroken(r.gpa, r.io, entry.name)) orelse continue;
                     r.gpa.free(resolved.name);
                     break :blk resolved.oid;
                 },

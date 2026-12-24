@@ -197,6 +197,52 @@ test "a partial clone is the one git makes, filtered by blob:none, blob:limit, t
     try testing.expectEqualStrings("--filter", warnings.items.items[0].ignored_for_local);
 }
 
+test "a clone without trees whose commits a lender has already is made, as git makes it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try served(gpa, io, root.dir);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    var twins = try Twins.init(gpa, io);
+    defer twins.deinit(gpa, io);
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const lender = try gpa.print("{s}/lender.git", .{root_path});
+    defer gpa.free(lender);
+    for ([_][]const []const u8{
+        &.{ "clone", "-q", "--bare", "--filter=tree:0", url, lender },
+        &.{ "clone", "-q", "--no-checkout", "--filter=tree:0", "--reference", lender, url, twins.git_path },
+    }) |args| gpa.free(try testremote.gitInputEnv(gpa, io, twins.tmp.dir, &env, args, "", true));
+    // Every commit asked for is the lender's: no pack comes, and the trees
+    // are not here.
+    var repo = try clone_mod.clone(gpa, io, url, twins.by_relic, .{
+        .hooks = null,
+        .who = test_who,
+        .filter = "tree:0",
+        .reference = &.{.{ .path = lender }},
+        .checkout = false,
+        .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+    });
+    repo.deinit(io);
+    for ([_][]const []const u8{
+        &.{ "config", "--get-regexp", "^(core\\.repositoryformatversion|remote\\.|extensions\\.)" },
+        &.{ "for-each-ref", "--format=%(refname) %(objectname) %(symref)" },
+        &.{ "rev-list", "--all" },
+    }) |args| {
+        const theirs = try git(gpa, io, twins.by_git, args);
+        defer gpa.free(theirs);
+        const ours = try git(gpa, io, twins.by_relic, args);
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+    }
+}
+
 test "git's partial clone is checked out by relic, which fetches what it reads from the promisor remote" {
     const gpa = testing.allocator;
     const io = testing.io;

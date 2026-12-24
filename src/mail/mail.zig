@@ -838,41 +838,32 @@ fn handleBody(s: *State, first_line: []const u8) Error!void {
 }
 
 /// git's `cleanup_subject`: `Re:`, `[...]` and leading whitespace and
-/// colons off the front.
-fn cleanupSubject(a: Allocator, subject_in: []const u8, keep_non_patch: bool) Allocator.Error![]const u8 {
-    var subject: std.ArrayList(u8) = .empty;
-    try subject.appendSlice(a, subject_in);
-    var at: usize = 0;
-    while (at < subject.items.len) {
-        switch (subject.items[at]) {
+/// colons off the front. The subject is read once, front to back, however
+/// many of them it starts with.
+fn cleanupSubject(a: Allocator, subject: []const u8, keep_non_patch: bool) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(a, subject.len);
+    var rest = subject;
+    while (rest.len > 0) {
+        switch (rest[0]) {
             'r', 'R' => {
-                if (subject.items.len <= at + 3) break;
-                if ((subject.items[at + 1] == 'e' or subject.items[at + 1] == 'E') and subject.items[at + 2] == ':') {
-                    subject.replaceRangeAssumeCapacity(at, 3, "");
-                    continue;
-                }
-                at += 1;
-                break;
+                if (rest.len <= 3 or (rest[1] != 'e' and rest[1] != 'E') or rest[2] != ':') break;
+                rest = rest[3..];
             },
-            ' ', '\t', ':' => {
-                _ = subject.orderedRemove(at);
-                continue;
-            },
+            ' ', '\t', ':' => rest = rest[1..],
             '[' => {
-                const close = std.mem.findScalarPos(u8, subject.items, at, ']') orelse break;
-                const remove = close - at + 1;
-                if (!keep_non_patch or (7 <= remove and std.mem.find(u8, subject.items[at .. at + remove], "PATCH") != null)) {
-                    subject.replaceRangeAssumeCapacity(at, remove, "");
-                } else {
-                    at += remove;
-                    if (at < subject.items.len and ctype.isSpace(subject.items[at])) at += 1;
+                const close = std.mem.findScalar(u8, rest, ']') orelse break;
+                var taken = close + 1;
+                if (keep_non_patch and (taken < 7 or std.mem.find(u8, rest[0..taken], "PATCH") == null)) {
+                    if (taken < rest.len and ctype.isSpace(rest[taken])) taken += 1;
+                    out.appendSliceAssumeCapacity(rest[0..taken]);
                 }
-                continue;
+                rest = rest[taken..];
             },
             else => break,
         }
     }
-    return trim(subject.items);
+    out.appendSliceAssumeCapacity(rest);
+    return trim(out.items);
 }
 
 fn handleFrom(s: *State, from: []const u8) Error!void {
@@ -1070,6 +1061,32 @@ test "a message comes apart into author, subject, date, message and patch" {
     try std.testing.expectEqualStrings("Author: J\xc3\xb6rg\nEmail: jorg@example.com\nSubject: fix the thing\nDate: Tue, 14 Nov 2023 22:13:20 +0000\n\n", got.info);
     try std.testing.expectEqualStrings("Body line.\n", got.message);
     try std.testing.expectEqualStrings("---\n a | 1 +\n\ndiff --git a/a b/a\n", got.patch);
+}
+
+test "a subject is cleaned as git mailinfo cleans it, in one pass over any number of prefixes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { subject: []const u8, cleaned: []const u8, kept: []const u8 };
+    for ([_]Case{
+        .{ .subject = "Re: [PATCH 1/2] one", .cleaned = "one", .kept = "one" },
+        .{ .subject = "[tree] [PATCH] : re:two", .cleaned = "two", .kept = "[tree] two" },
+        .{ .subject = "[a][b]  RE: three [c]", .cleaned = "three [c]", .kept = "[a][b] three [c]" },
+        .{ .subject = "[open four", .cleaned = "[open four", .kept = "[open four" },
+        .{ .subject = "Re:", .cleaned = "Re:", .kept = "Re:" },
+        .{ .subject = "Read me", .cleaned = "Read me", .kept = "Read me" },
+        .{ .subject = "[x] ", .cleaned = "", .kept = "[x]" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case.cleaned, try cleanupSubject(a, case.subject, false));
+        try std.testing.expectEqualStrings(case.kept, try cleanupSubject(a, case.subject, true));
+    }
+    // Moving the rest down for each prefix would take minutes here.
+    const prefixes = try a.alloc(u8, 4 << 20);
+    @memset(prefixes, ':');
+    try std.testing.expectEqualStrings("", try cleanupSubject(a, prefixes, false));
+    for (prefixes, 0..) |*c, i| c.* = if (i % 2 == 0) '[' else ']';
+    try std.testing.expectEqualStrings("", try cleanupSubject(a, prefixes, false));
+    try std.testing.expectEqualStrings(prefixes, try cleanupSubject(a, prefixes, true));
 }
 
 test "a message ending in a bare --- breaks to the patch there, as git's mailinfo does" {

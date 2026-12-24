@@ -147,13 +147,18 @@ pub fn missing(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, options: 
     var pending: std.ArrayList(Oid) = .empty;
     defer pending.deinit(gpa);
 
+    // The tags a had name goes through, had as it is.
+    var tags: std.ArrayList(Oid) = .empty;
+    defer tags.deinit(gpa);
     for (exclude) |tip| {
         if (!try db.exists(io, tip)) continue;
-        const reached = walk.peel(tip, null) catch |err| switch (err) {
+        tags.clearRetainingCapacity();
+        const reached: ?Walk.Peeled = walk.peel(tip, &tags) catch |err| switch (err) {
             // git passes over a tag that is had and whose target is not here.
-            error.ObjectNotFound => continue,
+            error.ObjectNotFound => null,
             else => |e| return e,
         };
+        for (tags.items) |tag| try walk.had.put(gpa, tag, {});
         const peeled = reached orelse continue;
         switch (peeled.type) {
             .commit => {
@@ -219,7 +224,7 @@ const Walk = struct {
     queue: std.PriorityQueue(Queued, void, Queued.newerFirst) = .empty,
     /// Commits in the queue that are still wanted.
     wanted_queued: usize = 0,
-    /// Trees and blobs the other side is known to have.
+    /// Tags, trees and blobs the other side is known to have.
     had: Oid.Set = .empty,
     /// Objects already listed, and those passed over as `absent`.
     added: Oid.Set = .empty,
@@ -250,14 +255,14 @@ const Walk = struct {
 
     /// Follow tags to what they name, noting each tag on the way; `null`
     /// where that is `absent`.
-    fn peel(w: *Walk, start: Oid, tags: ?*std.ArrayList(Oid)) Error!?Peeled {
+    fn peel(w: *Walk, start: Oid, tags: *std.ArrayList(Oid)) Error!?Peeled {
         var current = start;
         var depth: u8 = 0;
         while (depth < 16) : (depth += 1) {
             if (try w.absent(current)) return null;
             const header = try w.db.readHeader(w.io, current);
             if (header.type != .tag) return .{ .oid = current, .type = header.type };
-            if (tags) |list| try list.append(w.gpa, current);
+            try tags.append(w.gpa, current);
             const found = try w.db.read(w.io, current);
             defer w.db.allocator().free(found.bytes);
             var tag = try object.Tag.parse(w.gpa, w.db.objectFormat(), found.bytes);
@@ -558,10 +563,11 @@ const Walk = struct {
 pub const ConnectedOptions = struct {
     fresh: ?*const pack.Index = null,
     missing_out: ?*Oid = null,
-    /// The pack came from a partial clone's promisor remote, whose filter
-    /// left objects out on purpose: an object the pack's objects name and
-    /// the repository lacks is one the remote promises, as git's
-    /// `--exclude-promisor-objects` reads it.
+    /// The objects came from a partial clone's promisor remote, whose
+    /// filter left some out on purpose: a commit, tree or blob that is named
+    /// and that the repository lacks is one the remote promises, as git's
+    /// `--exclude-promisor-objects` reads it, and is not fetched to look.
+    /// A tip is never one.
     promisor: bool = false,
 };
 
@@ -622,13 +628,13 @@ pub fn checkConnected(gpa: Allocator, io: Io, db: *Odb, tips: []const Oid, optio
         const in_fresh = if (fresh) |index| (try index.find(oid)) != null else false;
         if (item.blob and in_fresh) continue;
         const walk_into = if (fresh == null) !item.blob else in_fresh;
-        if (!walk_into) {
+        if (!walk_into or (options.promisor and !in_fresh)) {
             if (!try db.exists(io, oid)) {
                 if (options.promisor) continue;
                 if (missing_out) |out| out.* = oid;
                 return error.MissingObject;
             }
-            continue;
+            if (!walk_into) continue;
         }
         const found = db.read(io, oid) catch |err| switch (err) {
             error.ObjectNotFound => {
@@ -723,7 +729,7 @@ pub fn countObjects(gpa: Allocator, io: Io, db: *Odb, include: []const Oid, excl
         db.stats.bitmap_hits += 1;
         return .{ .commits = bitmap.count(result.words, result.store.bitmap.types[0]), .trees = bitmap.count(result.words, result.store.bitmap.types[1]), .blobs = bitmap.count(result.words, result.store.bitmap.types[2]), .tags = bitmap.count(result.words, result.store.bitmap.types[3]) };
     }
-    var collected = try missing(gpa, io, db, include, .{ .exclude = exclude, .use_bitmaps = false });
+    var collected = try missing(gpa, io, db, include, .{ .exclude = exclude, .use_bitmaps = false, .whole_edges = true });
     defer collected.deinit();
     var counts: Counts = .{};
     for (collected.entries) |entry| switch ((try db.readHeader(io, entry.oid)).type) {

@@ -255,7 +255,7 @@ pub const Describer = struct {
             const oid = switch (entry.target) {
                 .direct => |o| o,
                 .symbolic => blk: {
-                    const resolved = (try store.resolve(d.gpa, io, refname)) orelse continue;
+                    const resolved = (try store.resolveUnbroken(d.gpa, io, refname)) orelse continue;
                     defer d.gpa.free(resolved.name);
                     break :blk resolved.oid;
                 },
@@ -949,7 +949,7 @@ const NameRev = struct {
             const oid = switch (entry.target) {
                 .direct => |o| o,
                 .symbolic => blk: {
-                    const resolved = (try store.resolve(nr.gpa, io, refname)) orelse continue;
+                    const resolved = (try store.resolveUnbroken(nr.gpa, io, refname)) orelse continue;
                     defer nr.gpa.free(resolved.name);
                     break :blk resolved.oid;
                 },
@@ -1338,6 +1338,40 @@ test "describe --all names a commit after a tag object under any ref, as git doe
         defer gpa.free(got);
         try std.testing.expectEqualStrings(expected, got);
         try r.exec(io, &.{ "update-ref", "-d", ref });
+    }
+}
+
+test "a ref that is broken names nothing, and describe names the commit after the others, as git does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "two" });
+    try r.exec(io, &.{ "tag", "-a", "-m", "one", "v1" });
+    const tip = try r.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    // A symbolic ref to an empty file, two that go round, and one to a name
+    // no ref has.
+    try r.writeFile(io, ".git/refs/tags/empty", "");
+    try r.writeFile(io, ".git/refs/tags/hollow", "ref: refs/tags/empty\n");
+    try r.writeFile(io, ".git/refs/tags/round", "ref: refs/tags/about\n");
+    try r.writeFile(io, ".git/refs/tags/about", "ref: refs/tags/round\n");
+    try r.writeFile(io, ".git/refs/tags/odd", "ref: refs/heads/no..name\n");
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const cases = [_]struct { args: []const []const u8, options: Options, named: []const u8 }{
+        .{ .args = &.{ "describe", tip }, .options = .{ .grants = .none }, .named = "v1\n" },
+        .{ .args = &.{ "describe", "--all", tip }, .options = .{ .all = true, .grants = .none }, .named = "tags/v1\n" },
+        .{ .args = &.{ "describe", "--contains", tip }, .options = .{ .contains = true, .grants = .none }, .named = "v1^0\n" },
+    };
+    for (cases) |case| {
+        const expected = try gitSays(gpa, io, &r, case.args);
+        defer gpa.free(expected);
+        try std.testing.expectEqualStrings(case.named, expected);
+        const got = try relicSays(gpa, io, &repo, tip, case.options);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(expected, got);
     }
 }
 

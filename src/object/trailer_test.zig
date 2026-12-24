@@ -111,12 +111,9 @@ const Fixture = struct {
         defer repo.deinit(io);
         const settings = try message.trailerSettings(arena, repo.configuration());
         const parsed = try parseArgs(arena, args);
-        var completed: std.ArrayList(u8) = .empty;
-        try completed.appendSlice(arena, input);
-        if (input.len != 0 and input[input.len - 1] != '\n') try completed.append(arena, '\n');
         var ours: std.Io.Writer.Allocating = .init(gpa);
         defer ours.deinit();
-        try trailer.process(gpa, io, &ours.writer, completed.items, .{ .settings = settings, .commands = .{ .programs = .{ .environ = &f.environ }, .cwd = .{ .dir = .of(f.git.dir) } }, .formatting = parsed.options, .new = parsed.new });
+        try trailer.process(gpa, io, &ours.writer, input, .{ .settings = settings, .commands = .{ .programs = .{ .environ = &f.environ }, .cwd = .{ .dir = .of(f.git.dir) } }, .formatting = parsed.options, .new = parsed.new });
         std.testing.expectEqualStrings(theirs, ours.written()) catch |err| {
             std.debug.print("interpret-trailers", .{});
             for (args) |arg| std.debug.print(" {s}", .{arg});
@@ -140,6 +137,8 @@ const inputs = [_][]const u8{
     "Fix: only a title\n",
     "subject\n\nbody\n\nAcked-by: Ann\nnot a trailer\nAcked-by: Ann\n",
     "subject\n\nsign: someone\nAck: x\n",
+    "subject\n\nbody",
+    "subject\n\nbody\n\nAcked-by: Ann <ann@example.com>",
 };
 
 const argument_sets = [_][]const []const u8{
@@ -425,5 +424,21 @@ test "commit --trailer adds trailers as git commit does" {
     const ours = try b.git.run(io, &.{ "log", "-1", "--format=%B" });
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(theirs, ours);
+    // A message kept as it is, its last line unfinished.
+    for ([_][]const u8{ "subject", "subject\n\nbody", "subject\n\nAcked-by: Ann" }) |text| {
+        try a.git.exec(io, &.{ "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", text, "--trailer", "Acked-by: Bob" });
+        const kept = try a.git.run(io, &.{ "log", "-1", "--format=%B" });
+        defer gpa.free(kept);
+        _ = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = text }, .{
+            .allow_empty = true,
+            .cleanup = .verbatim,
+            .trailers = &.{"Acked-by: Bob"},
+            .trailer_commands = .{ .programs = .{ .environ = &b.environ }, .cwd = .{ .dir = .of(b.git.dir) } },
+            .grants = .none,
+        });
+        const written = try b.git.run(io, &.{ "log", "-1", "--format=%B" });
+        defer gpa.free(written);
+        try std.testing.expectEqualStrings(kept, written);
+    }
     try expect.failure(error.InvalidTrailer, commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "x\n" }, .{ .allow_empty = true, .trailers = &.{":no key"}, .grants = .none }));
 }

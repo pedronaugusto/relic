@@ -75,6 +75,9 @@ pub const Error = error{
     NoSigningKey,
     /// SSH verification needs `gpg.ssh.allowedSignersFile`.
     AllowedSignersFileMissing,
+    /// A signed commit with no committer that reads, or a tag with no such
+    /// tagger, to say when it was signed: git checks no such signature.
+    UndatedSignature,
     /// A signature in none of the formats git knows.
     UnknownSignature,
     /// `ssh-keygen -lf` named no fingerprint for the SSH signing key, which
@@ -210,6 +213,16 @@ pub const Verdict = struct {
     /// principal the allowed signers name. A key the allowed signers do not
     /// name is `U` and not accepted, which is why git fails its check.
     accepted: bool = false,
+    /// Why the signature could not be checked, or not to the end: a missing
+    /// setting (`AllowedSignersFileMissing`), an object that does not say
+    /// when it was signed, a program that did not start. `result` is then
+    /// what git records for it, `N`, or `B` for an SSH signature once
+    /// `ssh-keygen` was to be asked, and `verified` is false.
+    unchecked: ?ErrorNamespace.Error = null,
+    /// Whether the signature came as far as the program that checks it,
+    /// started or not: a log's `--show-signature` says `No signature` of
+    /// one that did not.
+    reached_program: bool = false,
 
     /// Release the verdict.
     pub fn deinit(v: *Verdict) void {
@@ -502,9 +515,17 @@ pub const Signer = struct {
         }
     }
 
+    /// Errors from `verify`: a signature in no format git knows, which git
+    /// dies on. One that could not be checked is a verdict,
+    /// `Verdict.unchecked`.
+    pub const VerifyError = error{UnknownSignature} || Allocator.Error || Io.Cancelable;
+
     /// Check `signature` over `payload`. `signed_at` is the committer's or
     /// the tagger's time, which an SSH check holds the key's validity to.
-    pub fn verify(signer: *Signer, io: Io, payload: []const u8, signature: []const u8, signed_at: ?i64) Self.Error!Verdict {
+    ///
+    /// As in git, a check that cannot be made is an answer too, so one
+    /// commit does not end the log it is in: `Verdict.unchecked` says why.
+    pub fn verify(signer: *Signer, io: Io, payload: []const u8, signature: []const u8, signed_at: ?i64) VerifyError!Verdict {
         const format = Format.of(signature) orelse return error.UnknownSignature;
         var arena_instance: std.heap.ArenaAllocator = .init(signer.gpa);
         errdefer arena_instance.deinit();
@@ -513,10 +534,15 @@ pub const Signer = struct {
         // The program for the signature's own format, which need not be the
         // one this repository signs with.
         const program_name = signer.format_programs.get(format);
-        switch (format) {
-            .openpgp, .x509 => try signer.verifyGpg(arena, io, program_name, format, payload, signature, &verdict),
-            .ssh => try signer.verifySsh(arena, io, program_name, payload, signature, signed_at, &verdict),
-        }
+        const checked = switch (format) {
+            .openpgp, .x509 => signer.verifyGpg(arena, io, program_name, format, payload, signature, &verdict),
+            .ssh => signer.verifySsh(arena, io, program_name, payload, signature, signed_at, &verdict),
+        };
+        checked catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |e| verdict.unchecked = e,
+        };
         verdict.arena = arena_instance.state;
         return verdict;
     }
@@ -533,6 +559,7 @@ pub const Signer = struct {
     ) ErrorNamespace.Error!void {
         var sig_file = try TempFile.create(arena, io, signer.programs.environ, .{ .prefix = ".git_vtag_tmp" }, signature);
         defer sig_file.remove(io);
+        verdict.reached_program = true;
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(arena, program_name);
         if (format == .openpgp) try argv.append(arena, "--keyid-format=long");
@@ -562,17 +589,16 @@ pub const Signer = struct {
         const allowed = signer.allowed_signers orelse return error.AllowedSignersFileMissing;
         var sig_file = try TempFile.create(arena, io, signer.programs.environ, .{ .prefix = ".git_vtag_tmp" }, signature);
         defer sig_file.remove(io);
+        // From here on whatever is not `Good` is bad, as git has it, no
+        // `ssh-keygen` to ask included.
+        verdict.reached_program = true;
+        verdict.result = .bad;
+        verdict.trust = .never;
 
         // A key's validity window is compared with the time the object says
-        // it was signed. git writes that time in the local zone; it is
-        // written here in UTC, marked so, which names the same moment.
-        var time_arg: ?[]const u8 = null;
-        if (signed_at) |secs| time_arg = try verifyTime(arena, secs);
-
-        var find: std.ArrayList([]const u8) = .empty;
-        try find.appendSlice(arena, &.{ program_name, "-Y", "find-principals", "-f", allowed, "-s", sig_file.path });
-        if (time_arg) |t| try find.append(arena, t);
-        var principals = try program.run(signer.gpa, io, signer.programs, .{ .argv = find.items, .cwd = .{ .dir = signer.base } }, .{});
+        // it was signed.
+        var time: VerifyTime = try .init(arena, signed_at orelse 0);
+        var principals = try signer.askSshKeygen(arena, io, &.{ program_name, "-Y", "find-principals", "-f", allowed, "-s", sig_file.path }, &time, "");
         defer principals.deinit(signer.gpa);
 
         var output: std.ArrayList(u8) = .empty;
@@ -580,12 +606,7 @@ pub const Signer = struct {
         if (!principals.succeeded() or principals.stdout.len == 0) {
             // No principal in the allowed signers: check the signature
             // alone, which shows whose key it is, and fail it.
-            var check: std.ArrayList([]const u8) = .empty;
-            try check.appendSlice(arena, &.{ program_name, "-Y", "check-novalidate", "-n", "git", "-s", sig_file.path });
-            if (time_arg) |t| try check.append(arena, t);
-            var checked = try program.run(signer.gpa, io, signer.programs, .{ .argv = check.items, .cwd = .{ .dir = signer.base } }, .{
-                .input = payload,
-            });
+            var checked = try signer.askSshKeygen(arena, io, &.{ program_name, "-Y", "check-novalidate", "-n", "git", "-s", sig_file.path }, &time, payload);
             defer checked.deinit(signer.gpa);
             try output.appendSlice(arena, checked.stdout);
             try err_output.appendSlice(arena, checked.stderr);
@@ -596,7 +617,6 @@ pub const Signer = struct {
                 if (principal.len == 0) continue;
                 var check: std.ArrayList([]const u8) = .empty;
                 try check.appendSlice(arena, &.{ program_name, "-Y", "verify", "-n", "git", "-f", allowed, "-I", principal, "-s", sig_file.path });
-                if (time_arg) |t| try check.append(arena, t);
                 if (signer.revocation_file) |revoked| {
                     // Relative to where git runs, as git reads it.
                     if (signer.base.get().access(io, revoked, .{})) |_| {
@@ -606,9 +626,7 @@ pub const Signer = struct {
                         else => |other| return other,
                     }
                 }
-                var checked = try program.run(signer.gpa, io, signer.programs, .{ .argv = check.items, .cwd = .{ .dir = signer.base } }, .{
-                    .input = payload,
-                });
+                var checked = try signer.askSshKeygen(arena, io, check.items, &time, payload);
                 defer checked.deinit(signer.gpa);
                 output.clearRetainingCapacity();
                 err_output.clearRetainingCapacity();
@@ -627,25 +645,65 @@ pub const Signer = struct {
         verdict.status = verdict.output;
         parseSshOutput(verdict);
     }
+
+    /// Run `ssh-keygen` with `argv` and the time it checks against. Where it
+    /// does not take the time marked as UTC it is asked once more, and from
+    /// then on, with the time bare.
+    fn askSshKeygen(signer: *Signer, arena: Allocator, io: Io, argv: []const []const u8, time: *VerifyTime, input: []const u8) ErrorNamespace.Error!program.Outcome {
+        while (true) {
+            const timed: []const []const u8 = if (try time.option(arena)) |option| try std.mem.concat(arena, []const u8, &.{ argv, &.{option} }) else argv;
+            var outcome = try program.run(signer.gpa, io, signer.programs, .{
+                .argv = timed,
+                .cwd = .{ .dir = signer.base },
+                .set = time.environment(),
+            }, .{ .input = input });
+            if (time.digits == null or !time.marked or outcome.succeeded() or
+                std.mem.find(u8, outcome.stderr, "Invalid \"verify-time\" option") == null) return outcome;
+            outcome.deinit(signer.gpa);
+            time.marked = false;
+        }
+    }
 };
 
-/// `-Overify-time=YYYYMMDDHHMMSSZ` for a moment in seconds since the epoch,
-/// on the calendar relic shows every time on: a moment before the epoch is
-/// the epoch, as git's unsigned timestamp has none, and so is one with no
-/// calendar date, as git's `show_date` writes it.
-fn verifyTime(arena: Allocator, secs: i64) Allocator.Error![]const u8 {
-    const cal = date.calendarUtc(@max(secs, 0));
-    // From the epoch on, the year is never negative.
-    const year = std.math.cast(u64, cal.year) orelse aegis.assert.never("a year from 1970 on is not negative");
-    return arena.print("-Overify-time={d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
-        year,
-        @as(u8, cal.month) + 1,
-        cal.day,
-        cal.hour,
-        cal.minute,
-        cal.second,
-    });
-}
+/// The moment a signature was made, as `ssh-keygen` is told it.
+///
+/// git writes it in the machine's zone, which relic is not told, so it is
+/// written in UTC and marked so with a `Z`. OpenSSH takes that from 9.1 on;
+/// an older `ssh-keygen` refuses the option, and is given the same digits
+/// bare with UTC as its zone. It then reads a validity window in the
+/// allowed signers in UTC too.
+const VerifyTime = struct {
+    /// `YYYYMMDDHHMMSS`, or null for the epoch and what is before it, which
+    /// `ssh-keygen` takes for no time at all: git gives it none then.
+    digits: ?[]const u8,
+    marked: bool = true,
+
+    /// `secs` since the epoch on the calendar relic shows every time on. One
+    /// with no calendar date is the epoch, as git's `show_date` writes it.
+    fn init(arena: Allocator, secs: i64) Allocator.Error!VerifyTime {
+        if (secs <= 0) return .{ .digits = null };
+        const cal = date.calendarUtc(secs);
+        // From the epoch on, the year is never negative.
+        const year = std.math.cast(u64, cal.year) orelse aegis.assert.never("a year from 1970 on is not negative");
+        return .{ .digits = try arena.print("{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}", .{
+            year,
+            @as(u8, cal.month) + 1,
+            cal.day,
+            cal.hour,
+            cal.minute,
+            cal.second,
+        }) };
+    }
+
+    fn option(time: VerifyTime, arena: Allocator) Allocator.Error!?[]const u8 {
+        const digits = time.digits orelse return null;
+        return try arena.print("-Overify-time={s}{s}", .{ digits, if (time.marked) "Z" else "" });
+    }
+
+    fn environment(time: VerifyTime) []const program.Var {
+        return if (time.digits == null or time.marked) &.{} else &.{.{ .name = "TZ", .value = "UTC0" }};
+    }
+};
 
 /// Read gpg's status lines as git reads them: the one result line, the key
 /// and user id beside it, the fingerprints, and the trust. A second result
@@ -884,27 +942,33 @@ pub fn signTag(io: Io, signer: *Signer, kind: hash.Kind, fields: object.Tag.Fiel
 }
 
 /// Errors from `verifyCommit`.
-pub const VerifyCommitError = Error || object.ParseError;
+pub const VerifyCommitError = Signer.VerifyError;
 
 /// Check a commit's signature: `git verify-commit`, or `%G?` in a log.
 pub fn verifyCommit(io: Io, signer: *Signer, kind: hash.Kind, bytes: []const u8) VerifyCommitError!Verdict {
     var split = (try splitCommit(signer.gpa, kind, bytes)) orelse return .{ .gpa = signer.gpa, .arena = .{} };
     defer split.deinit(signer.gpa);
-    var parsed = try object.Commit.parse(signer.gpa, kind, bytes);
-    defer parsed.deinit();
-    return signer.verify(io, split.payload, split.signature, parsed.committer.when_secs);
+    return verifySigned(io, signer, split, "committer");
 }
 
 /// Errors from `verifyTag`.
-pub const VerifyTagError = Error || object.ParseError;
+pub const VerifyTagError = Signer.VerifyError;
 
 /// Check a tag's signature: `git verify-tag`.
-pub fn verifyTag(io: Io, signer: *Signer, kind: hash.Kind, bytes: []const u8) VerifyTagError!Verdict {
+pub fn verifyTag(io: Io, signer: *Signer, bytes: []const u8) VerifyTagError!Verdict {
     var split = (try splitTag(signer.gpa, bytes)) orelse return .{ .gpa = signer.gpa, .arena = .{} };
     defer split.deinit(signer.gpa);
-    var parsed = try object.Tag.parse(signer.gpa, kind, bytes);
-    defer parsed.deinit();
-    return signer.verify(io, split.payload, split.signature, if (parsed.tagger) |t| t.when_secs else null);
+    return verifySigned(io, signer, split, "tagger");
+}
+
+/// Check a commit's or a tag's signature, made when the ident of `header`
+/// says. As git's `parse_payload_metadata` has it, an object where that
+/// line is missing or no ident is not checked at all.
+fn verifySigned(io: Io, signer: *Signer, split: Signed, header: []const u8) Signer.VerifyError!Verdict {
+    const undated: Verdict = .{ .gpa = signer.gpa, .arena = .{}, .unchecked = error.UndatedSignature };
+    const line = object.findHeader(split.payload, 0, header) orelse return undated;
+    const ident = object.Signature.parse(split.payload[line.start..line.end]) catch return undated;
+    return signer.verify(io, split.payload, split.signature, ident.when_secs);
 }
 
 /// A literal SSH key in place of a file: `key::<key>`, or a line that
@@ -1130,24 +1194,32 @@ test "ssh-keygen's answer reads as git reads it" {
     try expect.equal(@as(u8, 'B'), bad.letter());
 }
 
-test "the verify time is the moment in UTC, marked so" {
-    const gpa = testing.allocator;
-    const text = try verifyTime(gpa, 1_700_000_000);
-    defer gpa.free(text);
-    try testing.expectEqualStrings("-Overify-time=20231114221320Z", text);
+test "the verify time is the moment in UTC, marked so, or bare with UTC as the program's zone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var time: VerifyTime = try .init(arena, 1_700_000_000);
+    try testing.expectEqualStrings("-Overify-time=20231114221320Z", (try time.option(arena)).?);
+    try expect.equal(@as(usize, 0), time.environment().len);
+    time.marked = false;
+    try testing.expectEqualStrings("-Overify-time=20231114221320", (try time.option(arena)).?);
+    try testing.expectEqualStrings("TZ", time.environment()[0].name);
 }
 
-test "a verify time before the epoch, or with no calendar date, is the epoch, and the last of year 9999 is itself" {
-    const gpa = testing.allocator;
-    for ([_]struct { i64, []const u8 }{
-        .{ -1, "-Overify-time=19700101000000Z" },
-        .{ std.math.maxInt(i64), "-Overify-time=19700101000000Z" },
-        .{ 253_402_300_799, "-Overify-time=99991231235959Z" },
-        .{ 253_402_300_800, "-Overify-time=100000101000000Z" },
+test "no verify time is given for the epoch or before it, one with no calendar date is the epoch, and the last of year 9999 is itself" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { i64, ?[]const u8 }{
+        .{ -1, null },
+        .{ 0, null },
+        .{ 1, "19700101000001" },
+        .{ std.math.maxInt(i64), "19700101000000" },
+        .{ 253_402_300_799, "99991231235959" },
+        .{ 253_402_300_800, "100000101000000" },
     }) |case| {
-        const text = try verifyTime(gpa, case[0]);
-        defer gpa.free(text);
-        try testing.expectEqualStrings(case[1], text);
+        const time: VerifyTime = try .init(arena, case[0]);
+        if (case[1]) |digits| try testing.expectEqualStrings(digits, time.digits.?) else try testing.expect(time.digits == null);
     }
 }
 

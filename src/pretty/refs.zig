@@ -711,10 +711,15 @@ pub const Listing = struct {
 
     /// Gather the refs `filter` lets through, in the order a ref iteration
     /// gives them: by name, a detached `HEAD` last. The reachability
-    /// filters are applied once every ref is in.
+    /// filters are applied once every ref is in. Collecting again adds the
+    /// refs the next filter lets through after those already held, which it
+    /// leaves as they are.
     pub fn collect(l: *Listing, filter: Filter) ErrorNamespace.Error!void {
         const gpa = l.gpa;
         const io = l.io;
+        const held = l.items.items.len;
+        // What the walk has found answers for one filter's commits.
+        for (&l.contains_found) |*found| found.clearRetainingCapacity();
         // Every ref is asked of the same globs, so they are compiled once.
         const patterns: Patterns = .{
             .include = try .compile(l.a(), filter, filter.patterns),
@@ -770,8 +775,8 @@ pub const Listing = struct {
                     try l.consider(filter, &patterns, "HEAD", target, null, false, false);
             }
         }
-        try l.reachFilter(filter.merged, true);
-        try l.reachFilter(filter.no_merged, false);
+        try l.reachFilter(held, filter.merged, true);
+        try l.reachFilter(held, filter.no_merged, false);
     }
 
     /// git's `apply_ref_filter` for one ref.
@@ -788,10 +793,7 @@ pub const Listing = struct {
                 // a symbolic ref that resolves nowhere is broken, and left
                 // out, one to a name the file system cannot hold among them;
                 // one that could not be read is an error
-                const resolved = (store.resolve(gpa, io, name) catch |err| switch (err) {
-                    error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName, error.NameTooLong, error.BadPathName => return,
-                    else => |e| return e,
-                }) orelse return;
+                const resolved = (try store.resolveUnbroken(gpa, io, name)) orelse return;
                 defer gpa.free(resolved.name);
                 oid = resolved.oid;
                 symref = try l.a().dupe(u8, to);
@@ -934,27 +936,28 @@ pub const Listing = struct {
         return false;
     }
 
-    /// git's `reach_filter`: keep the refs one of `bases` reaches, or
-    /// those none does.
-    fn reachFilter(l: *Listing, bases: []const Oid, include_reached: bool) ErrorNamespace.Error!void {
-        if (bases.len == 0 or l.items.items.len == 0) return;
+    /// git's `reach_filter`: of the refs after the first `held`, keep those
+    /// one of `bases` reaches, or those none does.
+    fn reachFilter(l: *Listing, held: usize, bases: []const Oid, include_reached: bool) ErrorNamespace.Error!void {
+        const items = l.items.items[held..];
+        if (bases.len == 0 or items.len == 0) return;
         const db = l.repo.objectDatabase();
         for (bases) |base| {
             if ((try db.readHeader(l.io, base)).type != .commit) return error.NotACommit;
         }
-        const tips = try l.gpa.alloc(Oid, l.items.items.len);
+        const tips = try l.gpa.alloc(Oid, items.len);
         defer l.gpa.free(tips);
-        for (l.items.items, tips) |item, *tip| tip.* = item.commit.?;
+        for (items, tips) |item, *tip| tip.* = item.commit.?;
         const reaches = try rev_walk.reachableSubset(l.gpa, l.io, db, .{ .from = bases, .to = tips, .missing = .refused }, .{});
         defer l.gpa.free(reaches);
         var kept: usize = 0;
-        for (l.items.items, reaches) |item, reached| {
+        for (items, reaches) |item, reached| {
             if (reached == include_reached) {
-                l.items.items[kept] = item;
+                items[kept] = item;
                 kept += 1;
             }
         }
-        l.items.shrinkRetainingCapacity(kept);
+        l.items.shrinkRetainingCapacity(held + kept);
     }
 
     // -- atoms ------------------------------------------------------------
@@ -1095,7 +1098,7 @@ pub const Listing = struct {
             else => {},
         }
         if (atom.kind == .HEAD) {
-            if (try l.repo.refStore().resolve(l.gpa, l.io, "HEAD")) |head| {
+            if (try l.repo.refStore().resolveUnbroken(l.gpa, l.io, "HEAD")) |head| {
                 defer l.gpa.free(head.name);
                 atom.head = try l.a().dupe(u8, head.name);
             } else {
@@ -1721,18 +1724,22 @@ pub const Listing = struct {
             .commit => switch (atom.kind) {
                 .tree => return .{ .s = try l.showOid(atom.oid, Oid.parse(l.repo.objectFormat(), headerValue(buf, "tree") orelse "") catch return .{}) },
                 .numparent, .parent => {
-                    var text: std.ArrayList(u8) = .empty;
-                    var count: u64 = 0;
+                    var named: std.ArrayList(Oid) = .empty;
+                    defer named.deinit(l.gpa);
                     var lines = std.mem.splitScalar(u8, headerBlock(buf), '\n');
                     while (lines.next()) |line| {
                         if (!std.mem.startsWith(u8, line, "parent ")) continue;
                         // A parent line that names no object is no parent.
                         const oid = (Oid.parse(l.repo.objectFormat(), line["parent ".len..]) catch null) orelse continue;
-                        if (count != 0) try text.append(ar, ' ');
-                        try text.appendSlice(ar, try l.showOid(atom.oid, oid));
-                        count += 1;
+                        try named.append(l.gpa, oid);
                     }
-                    if (atom.kind == .numparent) return .{ .s = try ar.print("{d}", .{count}), .num = count };
+                    const parents = walk_commit.parentsOf(l.repo.objectDatabase(), data.oid, named.items);
+                    if (atom.kind == .numparent) return .{ .s = try ar.print("{d}", .{parents.len}), .num = parents.len };
+                    var text: std.ArrayList(u8) = .empty;
+                    for (parents, 0..) |oid, i| {
+                        if (i != 0) try text.append(ar, ' ');
+                        try text.appendSlice(ar, try l.showOid(atom.oid, oid));
+                    }
                     return .{ .s = text.items };
                 },
                 .author, .authorname, .authoremail, .authordate => return l.person(atom, buf, "author"),
@@ -2010,15 +2017,9 @@ pub const Listing = struct {
     }
 
     fn refExists(l: *Listing, name: []const u8) ErrorNamespace.Error!bool {
-        const resolved = l.repo.refStore().resolve(l.gpa, l.io, name) catch |err| switch (err) {
-            error.InvalidRefName, error.MalformedRef, error.SymbolicRefLoop => return false,
-            else => |e| return e,
-        };
-        if (resolved) |r| {
-            l.gpa.free(r.name);
-            return true;
-        }
-        return false;
+        const resolved = (try l.repo.refStore().resolveUnbroken(l.gpa, l.io, name)) orelse return false;
+        l.gpa.free(resolved.name);
+        return true;
     }
 
     fn worktreePath(l: *Listing, name: []const u8) ErrorNamespace.Error![]const u8 {
