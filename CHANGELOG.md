@@ -98,6 +98,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
 - `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
 - `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
+- `refs.TransactionError` and the error set of every other write under a lock have `LockLost`: another process put a file of its own in the place of a lock file that this one holds without a descriptor, which stays, and nothing is replaced. Migration: add it to a switch without an `else`.
 
 ### Added
 
