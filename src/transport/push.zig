@@ -2695,6 +2695,40 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
     try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
 }
 
+test "a push with no permission to run programs is refused wherever the remote's hooks are: a relative core.hooksPath, or one the configuration declares" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.historyRepo(gpa, io, 2);
+    defer target.deinit();
+    const target_path = try testremote.absolutePath(gpa, io, target.dir);
+    defer gpa.free(target_path);
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    here.report_failures = false;
+    try here.addRemote(io, "origin", target_path);
+    try here.exec(io, &.{ "fetch", "-q", "origin" });
+    try here.exec(io, &.{ "checkout", "-q", "-b", "main", "origin/main" });
+    var repo = try Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+
+    // Taken from the git directory, where the receive hooks run.
+    try testgit.fixtureHook(gpa, io, target.dir, ".git/kept-hooks/pre-receive", "status", "1");
+    for ([_][]const [2][]const u8{
+        &.{.{ "core.hooksPath", "kept-hooks" }},
+        &.{ .{ "hook.policy.event", "pre-receive" }, .{ "hook.policy.command", "false" } },
+    }, 0..) |settings, n| {
+        for (settings) |setting| try target.setConfig(io, setting[0], setting[1]);
+        var name_buf: [32]u8 = undefined;
+        const refspec = try std.mem.print(&name_buf, "main:refs/heads/new-{d}", .{n});
+        try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", refspec }));
+        try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }));
+        try target.exec(io, &.{ "config", "--unset", settings[0][0] });
+    }
+    const refs = try target.run(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer gpa.free(refs);
+    try testing.expect(std.mem.find(u8, refs, "new-") == null);
+}
+
 test "a repository on this machine refuses a ref of one level under refs/ as receive-pack does" {
     const gpa = testing.allocator;
     const io = testing.io;

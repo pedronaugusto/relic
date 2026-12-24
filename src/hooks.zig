@@ -209,6 +209,104 @@ pub const Place = struct {
     work_dir: ?aegis.own.Unowned(Io.Dir),
 };
 
+/// Where a repository's hooks are, and which ones its configuration
+/// declares: the one reading of both, for a runner and for `anyOf`.
+const Found = struct {
+    /// `Runner.dir`.
+    dir: []const u8,
+    /// `Runner.cwd`.
+    cwd: []const u8,
+    configured: []const Configured,
+    disabled_events: []const []const u8,
+    event_jobs: []const EventJobs,
+
+    /// What it holds is `arena`'s.
+    fn read(arena: Allocator, io: Io, place: Place) Self.InitError!Found {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const top = (place.work_dir orelse place.git_dir).get();
+        const cwd = try arena.dupe(u8, try fs.realPath(io, top, &buf));
+
+        // Read as git's configset reads it: the last value alone.
+        const hooks_path = if (place.config.find("core.hookspath")) |entry|
+            try config_mod.pathSetting(arena, io, top, place.config.sources.home, entry.value)
+        else
+            null;
+        const dir: []const u8 = if (hooks_path) |configured|
+            // A relative `core.hooksPath` is taken from where the hooks run.
+            // An empty one stands for no directory, as in git, which then
+            // looks for `/<event>`: never the working tree, whose files are
+            // whoever's wrote them.
+            if (configured.len == 0 or std.Io.Dir.path.isAbsolute(configured))
+                configured
+            else
+                try std.mem.concat(arena, u8, &.{ cwd, "/", configured })
+        else blk: {
+            const common = try fs.realPath(io, place.common_dir.get(), &buf);
+            break :blk try std.mem.concat(arena, u8, &.{ common, "/hooks" });
+        };
+
+        var disabled_events: std.ArrayList([]const u8) = .empty;
+        var event_jobs: std.ArrayList(EventJobs) = .empty;
+        const configured = try readConfigured(arena, place.config, &disabled_events, &event_jobs);
+        return .{
+            .dir = dir,
+            .cwd = cwd,
+            .configured = configured,
+            .disabled_events = disabled_events.items,
+            .event_jobs = event_jobs.items,
+        };
+    }
+};
+
+/// The first of `names` that a hook of the repository at `place` would run
+/// for, a file or one the configuration declares, or `null`: what is asked
+/// of a repository whose hooks the caller gave no permission to run, before
+/// anything they might have refused. A `Runner` there finds the same ones.
+pub fn anyOf(gpa: Allocator, io: Io, place: Place, names: []const []const u8) Self.InitError!?[]const u8 {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const found: Found = try .read(arena_instance.allocator(), io, place);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (names) |name| {
+        if (declared(found.configured, found.disabled_events, name)) return name;
+        if (try findFile(found.dir, io, name, &path_buf) == .found) return name;
+    }
+    return null;
+}
+
+/// Whether a configured hook would run for `event`.
+fn declared(configured: []const Configured, disabled_events: []const []const u8, event: []const u8) bool {
+    for (disabled_events) |name| if (std.mem.eql(u8, name, event)) return false;
+    for (configured) |hook| if (std.mem.eql(u8, hook.event, event) and !hook.disabled) return true;
+    return false;
+}
+
+const Lookup = union(enum) { missing, not_executable, found: []const u8 };
+
+/// The file in the hooks' directory `dir` that git would run for `event`,
+/// its path in `buf`.
+fn findFile(dir: []const u8, io: Io, event: []const u8, buf: []u8) (error{NameTooLong} || Io.Cancelable)!Lookup {
+    const path = std.mem.print(buf, "{s}/{s}", .{ dir, event }) catch return error.NameTooLong;
+    if (builtin.target.os.tag == .windows) {
+        // Windows has no executable bit. git for Windows runs a file whose
+        // name ends in `.exe` or whose first two bytes are `#!`, and tries
+        // `<name>.exe` when `<name>` is not one of those.
+        if (try runsOnWindows(io, path)) return .{ .found = path };
+        const exe = std.mem.print(buf, "{s}/{s}.exe", .{ dir, event }) catch return error.NameTooLong;
+        Io.Dir.accessAbsolute(io, exe, .{}) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
+        return .{ .found = exe };
+    }
+    Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => {
+            Io.Dir.accessAbsolute(io, path, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .missing;
+            return .not_executable;
+        },
+        error.Canceled => return error.Canceled,
+        else => return .missing,
+    };
+    return .{ .found = path };
+}
+
 /// How a hook that failed ended.
 pub const Failure = struct {
     event_buf: [64]u8 = undefined,
@@ -336,45 +434,17 @@ pub const Runner = struct {
     ) Self.InitError!Runner {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_instance.deinit();
-        const arena = arena_instance.allocator();
-
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const top = (place.work_dir orelse place.git_dir).get();
-        const cwd = try arena.dupe(u8, try fs.realPath(io, top, &buf));
-
-        // Read as git's configset reads it: the last value alone.
-        const hooks_path = if (place.config.find("core.hookspath")) |entry|
-            try config_mod.pathSetting(arena, io, top, place.config.sources.home, entry.value)
-        else
-            null;
-        const dir: []const u8 = if (hooks_path) |configured|
-            // A relative `core.hooksPath` is taken from where the hooks run.
-            // An empty one stands for no directory, as in git, which then
-            // looks for `/<event>`: never the working tree, whose files are
-            // whoever's wrote them.
-            if (configured.len == 0 or std.Io.Dir.path.isAbsolute(configured))
-                configured
-            else
-                try std.mem.concat(arena, u8, &.{ cwd, "/", configured })
-        else blk: {
-            const common = try fs.realPath(io, place.common_dir.get(), &buf);
-            break :blk try std.mem.concat(arena, u8, &.{ common, "/hooks" });
-        };
-
-        var disabled_events: std.ArrayList([]const u8) = .empty;
-        var event_jobs: std.ArrayList(EventJobs) = .empty;
-        const configured = try readConfigured(arena, place.config, &disabled_events, &event_jobs);
-
+        const found: Found = try .read(arena_instance.allocator(), io, place);
         return .{
             .gpa = gpa,
             .programs = programs,
             .options = options,
-            .dir = dir,
-            .cwd = cwd,
-            .configured = configured,
-            .disabled_events = disabled_events.items,
+            .dir = found.dir,
+            .cwd = found.cwd,
+            .configured = found.configured,
+            .disabled_events = found.disabled_events,
             .jobs = jobsOf(place.config.get("hook.jobs")) orelse 1,
-            .event_jobs = event_jobs.items,
+            .event_jobs = found.event_jobs,
             .arena = arena_instance.state,
         };
     }
@@ -439,7 +509,7 @@ pub const Runner = struct {
 
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var lfs_native = false;
-        switch (try runner.findFile(io, event, &path_buf)) {
+        switch (try findFile(runner.dir, io, event, &path_buf)) {
             .missing => {},
             .not_executable => ran.passed_over = true,
             .found => |path| {
@@ -578,47 +648,17 @@ pub const Runner = struct {
 
     /// Whether any hook would run for `event`.
     pub fn exists(runner: *Runner, io: Io, event: []const u8) bool {
-        for (runner.configured) |hook| {
-            if (std.mem.eql(u8, hook.event, event) and !hook.disabled) {
-                for (runner.disabled_events) |name| {
-                    if (std.mem.eql(u8, name, event)) break;
-                } else return true;
-            }
-        }
+        if (declared(runner.configured, runner.disabled_events, event)) return true;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // A cancel, which this has no error to return, is put back for the
         // caller's next cancelation point.
-        return switch (runner.findFile(io, event, &path_buf) catch |err| {
+        return switch (findFile(runner.dir, io, event, &path_buf) catch |err| {
             if (err == error.Canceled) io.recancel();
             return false;
         }) {
             .found => true,
             else => false,
         };
-    }
-
-    const Lookup = union(enum) { missing, not_executable, found: []const u8 };
-
-    fn findFile(runner: *Runner, io: Io, event: []const u8, buf: []u8) (error{NameTooLong} || Io.Cancelable)!Lookup {
-        const path = std.mem.print(buf, "{s}/{s}", .{ runner.dir, event }) catch return error.NameTooLong;
-        if (builtin.target.os.tag == .windows) {
-            // Windows has no executable bit. git for Windows runs a file whose
-            // name ends in `.exe` or whose first two bytes are `#!`, and tries
-            // `<name>.exe` when `<name>` is not one of those.
-            if (try runsOnWindows(io, path)) return .{ .found = path };
-            const exe = std.mem.print(buf, "{s}/{s}.exe", .{ runner.dir, event }) catch return error.NameTooLong;
-            Io.Dir.accessAbsolute(io, exe, .{}) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
-            return .{ .found = exe };
-        }
-        Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => {
-                Io.Dir.accessAbsolute(io, path, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .missing;
-                return .not_executable;
-            },
-            error.Canceled => return error.Canceled,
-            else => return .missing,
-        };
-        return .{ .found = path };
     }
 
     /// Start `event`'s hook file for a conversation over its standard input
@@ -629,7 +669,7 @@ pub const Runner = struct {
     /// this process's own.
     pub fn start(runner: *Runner, io: Io, event: []const u8, request: Request, stderr: StartStderr) Self.Error!?program.Running {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = switch (try runner.findFile(io, event, &path_buf)) {
+        const path = switch (try findFile(runner.dir, io, event, &path_buf)) {
             .found => |path| path,
             .missing, .not_executable => return null,
         };

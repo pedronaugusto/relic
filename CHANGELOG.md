@@ -87,6 +87,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
 
 ### Added
 
@@ -114,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `repo.hooks.anyOf` says which of some events a repository has a hook for, a file or a configured one, with no permission to run one.
 
 ### Changed
 
@@ -162,6 +164,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does. An index that was none was freed twice.
 - A fetch over dumb HTTP checks loose commits, trees and tags with the same rules as a pack's, and the `.gitmodules` and `.gitattributes` trees name once every object is here. The first went unchecked, and a clone failed with `error.MalformedBlob` where such a file was in another pack than the tree that names it.
 - An empty `core.hooksPath` runs no hook, as in git. An executable at the top of the working tree named for one, `post-checkout` say, ran: on a clone, a file of the repository cloned.
+- A push to a repository on this machine without `means.programs` is refused (`error.RemoteHooksNotRun`) for a hook a relative or `~/` `core.hooksPath` holds, taken from the git directory, and for one `hook.<name>.event` declares. The push was applied and the hook never ran.
 
 ## [0.31.1] - 2026-12-23
 

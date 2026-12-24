@@ -327,15 +327,8 @@ pub const Server = struct {
         if (s.settings.cert_nonce_seed) |seed| s.nonce = try certNonce(gpa, s.kind(), options.service_dir, seed, options.who.when_secs);
         errdefer if (s.nonce) |n| gpa.free(n);
         if (options.programs) |programs| {
-            // The receive hooks run in the git directory, bare or not, as
-            // git runs them.
-            s.runner = try hooks.Runner.init(gpa, io, .{
-                .config = remote.repo.configuration(),
-                .git_dir = .of(remote.repo.gitDirectory()),
-                .common_dir = .of(remote.repo.commonDirectory()),
-                .work_dir = null,
-            }, programs, .{ .output = .capture });
-        } else try checkHooks(io, &remote.repo);
+            s.runner = try hooks.Runner.init(gpa, io, hooksPlace(&remote.repo), programs, .{ .output = .capture });
+        } else try checkHooks(gpa, io, &remote.repo);
         return s;
     }
 
@@ -2294,38 +2287,25 @@ fn writeError(err: (pkt_line.WriteError || Self.Error)) Error {
 }
 
 /// Refuse a repository that has a hook a push would run, when the caller
-/// gave no permission to run it.
-pub fn checkHooks(io: Io, repo: *repo_mod.Repository) local.Error!void {
-    const hooks_path = repo.configuration().get("core.hookspath");
-    var dir = (if (hooks_path) |path|
-        Io.Dir.cwd().openDir(io, path, .{})
-    else
-        repo.commonDirectory().openDir(io, "hooks", .{})) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return,
-    };
-    defer dir.close(io);
-    for ([_][]const u8{
+/// gave no permission to run it: a file where `core.hooksPath` or the
+/// repository keeps its hooks, or one `hook.<name>.event` declares, found
+/// as a server that may run them finds them.
+pub fn checkHooks(gpa: Allocator, io: Io, repo: *repo_mod.Repository) Self.Error!void {
+    if (try hooks.anyOf(gpa, io, hooksPlace(repo), &.{
         "pre-receive",  "update",           "post-receive",          "post-update",
         "proc-receive", "push-to-checkout", "reference-transaction",
-    }) |name| {
-        if (dir.statFile(io, name, .{})) |stat| {
-            if (stat.kind == .file and (builtin.target.os.tag == .windows or stat.permissions.toMode() & 0o111 != 0))
-                return error.RemoteHooksNotRun;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => |other| return other,
-        }
-        if (builtin.target.os.tag != .windows) continue;
-        var name_buf: [64]u8 = undefined;
-        const executable = std.mem.print(&name_buf, "{s}.exe", .{name}) catch aegis.assert.never("the longest hook name, reference-transaction, is 21 bytes, 25 with .exe");
-        const stat = dir.statFile(io, executable, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        if (stat.kind != .file) continue;
-        return error.RemoteHooksNotRun;
-    }
+    }) != null) return error.RemoteHooksNotRun;
+}
+
+/// The receive hooks run in the git directory, bare or not, as git runs
+/// them.
+fn hooksPlace(repo: *repo_mod.Repository) hooks.Place {
+    return .{
+        .config = repo.configuration(),
+        .git_dir = .of(repo.gitDirectory()),
+        .common_dir = .of(repo.commonDirectory()),
+        .work_dir = null,
+    };
 }
 
 /// A push to `remote`'s own receive-pack, in this process: the request
@@ -2502,7 +2482,7 @@ test "a cancel that lands in looking for a remote's hooks is returned, not taken
             l.repo = try .open(std.testing.allocator, std.testing.io, l.git.dir, .{});
         }
         pub fn run(l: *@This(), task_io: Io) !void {
-            try checkHooks(task_io, &l.repo);
+            try checkHooks(std.testing.allocator, task_io, &l.repo);
         }
         pub fn check(_: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(task_io, result, injected);
