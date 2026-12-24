@@ -184,16 +184,9 @@ fn appendHeadLog(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Error
 /// map and its strings are `arena`'s.
 pub fn checkedOutBranches(arena: Allocator, io: Io, repo: *Repository) CheckedOutError!std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const bare = try repo.configuration().getBool("core.bare", false);
-    if (!bare) main: {
-        var buf: [4096]u8 = undefined;
-        const common = fs.realPath(io, repo.commonDirectory(), &buf) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => break :main,
-        };
-        const main_path = if (std.mem.endsWith(u8, common, "/.git")) common[0 .. common.len - "/.git".len] else common;
-        try addWorktreeBranches(arena, io, repo, &map, repo.commonDirectory(), "main-worktree/HEAD", try arena.dupe(u8, main_path));
-    }
+    if (!repo.isMainBare()) if (try mainWorktreePath(arena, io, repo)) |main_path| {
+        try addWorktreeBranches(arena, io, repo, &map, repo.commonDirectory(), "main-worktree/HEAD", main_path);
+    };
     const listing = try worktrees.list(arena, io, repo.refStore());
     for (listing.entries) |entry| {
         const sub = try arena.print("worktrees/{s}", .{entry.name});
@@ -207,6 +200,19 @@ pub fn checkedOutBranches(arena: Allocator, io: Io, repo: *Repository) CheckedOu
     return map;
 }
 
+/// Where the main worktree is, whichever one `repo` was opened from, as
+/// git's `get_main_worktree` says it: the directory the common `.git` is in,
+/// or a common directory of another name itself. `null` when the common
+/// directory has no path. It is `arena`'s.
+pub fn mainWorktreePath(arena: Allocator, io: Io, repo: *const Repository) (Allocator.Error || Io.Cancelable)!?[]const u8 {
+    var buf: [4096]u8 = undefined;
+    const common = fs.realPath(io, repo.commonDirectory(), &buf) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    return try arena.dupe(u8, std.mem.cutSuffix(u8, common, "/.git") orelse common);
+}
+
 /// Errors from `checkedOutBranches`.
 pub const CheckedOutError = refs_mod.ReadError || worktrees.Error || aegis.own.ReadFileError || config_mod.ValueError;
 
@@ -215,16 +221,10 @@ pub const CheckedOutError = refs_mod.ReadError || worktrees.Error || aegis.own.R
 /// `git branch -d` reports apart from a branch held otherwise. The path is
 /// `arena`'s.
 pub fn bisectingBranch(arena: Allocator, io: Io, repo: *Repository, ref: []const u8) CheckedOutError!?[]const u8 {
-    const bare = try repo.configuration().getBool("core.bare", false);
-    if (!bare) main: {
+    if (!repo.isMainBare()) main: {
         const from = (try bisectedFrom(arena, io, repo, repo.commonDirectory())) orelse break :main;
         if (!std.mem.eql(u8, from, ref)) break :main;
-        var buf: [4096]u8 = undefined;
-        const common = fs.realPath(io, repo.commonDirectory(), &buf) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => break :main,
-        };
-        return try arena.dupe(u8, if (std.mem.endsWith(u8, common, "/.git")) common[0 .. common.len - "/.git".len] else common);
+        return try mainWorktreePath(arena, io, repo) orelse break :main;
     }
     const listing = try worktrees.list(arena, io, repo.refStore());
     for (listing.entries) |entry| {

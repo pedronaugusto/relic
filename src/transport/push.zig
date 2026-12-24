@@ -2691,6 +2691,42 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
     here.report_failures = false;
     try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", "main" }));
 
+    // The same through its git directory, whose working tree is beside it,
+    // and through another worktree of it.
+    try target.exec(io, &.{ "worktree", "add", "-q", "linked" });
+    for ([_][]const u8{ ".git", "linked" }) |sub_path| {
+        errdefer std.log.err("through {s}", .{sub_path});
+        const path = try gpa.print("{s}/{s}", .{ target_path, sub_path });
+        defer gpa.free(path);
+        try here.exec(io, &.{ "remote", "set-url", "origin", path });
+        var configured = try Repository.open(gpa, io, here.dir, .{});
+        defer configured.deinit(io);
+        const refspecs: []const []const u8 = &.{ "main", "main:refs/heads/linked" };
+        var refused = try push(gpa, io, &configured, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = refspecs });
+        defer refused.deinit();
+        for (refused.refs) |r| {
+            try expect.equal(RefResult.Status.rejected_by_remote, r.status);
+            try testing.expectEqualStrings("branch is currently checked out", r.message.?);
+        }
+        for (refspecs) |refspec| try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", refspec }));
+    }
+    // updateInstead brings that working tree along.
+    {
+        try target.setConfig(io, "receive.denyCurrentBranch", "updateInstead");
+        const path = try gpa.print("{s}/.git", .{target_path});
+        defer gpa.free(path);
+        try here.exec(io, &.{ "remote", "set-url", "origin", path });
+        var configured = try Repository.open(gpa, io, here.dir, .{});
+        defer configured.deinit(io);
+        var moved = try push(gpa, io, &configured, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"main"} });
+        defer moved.deinit();
+        try expect.equal(RefResult.Status.ok, moved.refs[0].status);
+        const brought = try target.readFile(io, "mine.txt");
+        defer gpa.free(brought);
+        try testing.expectEqualStrings("mine\n", brought);
+        try target.exec(io, &.{ "diff", "--quiet", "HEAD" });
+    }
+
     try testgit.fixtureHook(gpa, io, target.dir, ".git/hooks/pre-receive", "status", "0");
     try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
 }

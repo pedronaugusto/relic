@@ -654,6 +654,15 @@ fn openSubmodule(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, gi
     return Repository.open(gpa, io, dir, openOptions(repo, given));
 }
 
+/// Open the repository of a submodule of `repo` in its own directory
+/// `module_dir`, with no working tree: the `core.worktree` it carries names
+/// one that need not be there yet, or any more.
+fn openModule(gpa: Allocator, io: Io, repo: *const Repository, module_dir: Io.Dir, given: ?Repository.OpenOptions) Error!Repository {
+    var options = openOptions(repo, given);
+    options.core_worktree = .ignored;
+    return Repository.open(gpa, io, module_dir, options);
+}
+
 /// The repository of the submodule `name` at `path`, as git's
 /// `repo_submodule_init` finds it: the one its working tree's `.git`
 /// opens, else its repository in `modules`, which has no working tree;
@@ -674,7 +683,7 @@ pub fn openRepository(gpa: Allocator, io: Io, repo: *Repository, module: PathNam
     };
     defer dir.close(io);
     if (!try discover.directory.isGitDirectory(io, dir)) return null;
-    return try Repository.open(gpa, io, dir, openOptions(repo, options));
+    return try openModule(gpa, io, repo, dir, options);
 }
 
 /// A submodule's path and its name in `.gitmodules`.
@@ -2924,7 +2933,7 @@ pub const Mover = struct {
         defer module_dir.close(io);
         if (!try discover.directory.isGitDirectory(io, module_dir)) return refuse(m.options.refusal, target.display, target.where.path, error.NotCloned);
         if (request.dry_run) {
-            var sub = try Repository.open(m.gpa, io, module_dir, openOptions(m.repo, m.options.open));
+            var sub = try openModule(m.gpa, io, m.repo, module_dir, m.options.open);
             defer sub.deinit(io);
             const to = request.to orelse return;
             var hex: [hash.max_hex_len]u8 = undefined;

@@ -164,6 +164,17 @@ test "safe.bareRepository=explicit refuses a bare repository found by discovery,
     try std.testing.expect(!try gitUses(gpa, io, &home, bare, false, &.{}));
     try std.testing.expect(try gitUses(gpa, io, &home, bare, false, &.{"--git-dir=."}));
     try std.testing.expect(try relicUses(gpa, io, &home, bare, false, &.{}, true));
+    // nor again for a second handle on it
+    {
+        var named = try Repository.open(gpa, io, bare, .{
+            .explicit = true,
+            .user_config = .{ .global = .{ .dir = .of(home.tmp.dir), .sub_path = ".gitconfig" }, .home = home.path },
+        });
+        defer named.deinit(io);
+        var again = try named.openAgain(io);
+        defer again.deinit(io);
+        try std.testing.expect(again.isBare());
+    }
     var diagnostic = repo_mod.Diagnostic.init(gpa);
     defer diagnostic.deinit();
     try expect.failure(error.ImplicitBareRepository, Repository.open(gpa, io, bare, .{

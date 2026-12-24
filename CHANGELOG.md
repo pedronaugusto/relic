@@ -116,6 +116,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
 - `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
+- `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
 
 ### Changed
 
@@ -126,6 +127,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 - For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
+- `repo.Repository.workDirectory` is the directory `core.worktree` names when the repository's own configuration sets one, and `null` when it says `core.bare = true`, as git has it. Both were ignored: the directory holding `.git` was taken, and a checkout or a reset wrote there. A `core.worktree` that cannot be opened is the new `error.UnusableWorkTree`; `repo.Repository.OpenOptions.core_worktree` opens such a repository for its objects and refs.
+- `repo.Repository.isBare` is what `core.bare` said when the repository was opened, and whether there is a working tree only where that is not set: a `.git` opened as it is, with its working tree beside it, is not bare, and logs its refs as git does.
 
 ### Fixed
 
@@ -178,6 +181,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Store.expireLog` with `update_ref` leaves the ref as it is when the newest entry kept records its deletion, as git does; it wrote the all-zero name into it.
 - `refs.Transaction.EditOptions.message` reaches the logs of an edit that goes through a symbolic ref, which had the words of the whole transaction.
 - `refs.Store.writeInitial` into a reftable refuses a name beside one under it, `refs/heads/a` and `refs/heads/a/b`, with `RefNameConflict`, as git does cloning or migrating into one; `packed-refs` takes both, as git has it there.
+- A push to `<clone>/.git`, or to a linked worktree, is refused where it would move the branch the main working tree has checked out, and `receive.denyCurrentBranch=updateInstead` brings that tree along; the branch was moved under it.
+- `repo.Repository.openAgain`, and with it a fetch from several remotes at once, no longer checks `safe.bareRepository` a second time for a repository opened with `explicit`.
 
 ## [0.31.1] - 2026-12-23
 

@@ -62,6 +62,60 @@ pub fn read(gpa: Allocator, io: Io, common_dir: Io.Dir, diagnostic: ?*Diagnostic
     return parse(gpa, text, diagnostic);
 }
 
+/// What a repository's own configuration says of it for one of its
+/// worktrees: the format, and what `core.bare` and `core.worktree` say.
+pub const Layout = struct {
+    format: Format = .{},
+    /// `core.bare` for this worktree; `null` when it is not said.
+    bare: ?bool = null,
+    /// `core.bare` for the main worktree, whichever one this is; `null`
+    /// when it is not said.
+    main_bare: ?bool = null,
+    /// `core.worktree` as written, relative to the git directory; `null`
+    /// when it is not set.
+    work_tree: ?[]const u8 = null,
+
+    /// What `config` says, over what is known.
+    fn take(layout: *Layout, config: *const config_mod.Config, diagnostic: ?*Diagnostic) Self.Error!void {
+        layout.bare = if (config.find("core.bare") == null) layout.bare else config.getBool("core.bare", false) catch |err| {
+            if (err == error.NotABoolean) try diagnostic_mod.refuse(diagnostic, "core.bare");
+            return err;
+        };
+        // One with no `=` names no directory, as an empty one does: git
+        // dies on both.
+        if (config.find("core.worktree")) |entry| layout.work_tree = entry.value orelse "";
+    }
+
+    /// What the `config.worktree` in `git_dir` says, over what is known.
+    fn takeFile(layout: *Layout, arena: Allocator, io: Io, git_dir: Io.Dir, diagnostic: ?*Diagnostic) Self.ReadError!void {
+        const text = (try fs.readFileAlloc(arena, io, git_dir, "config.worktree", config_mod.max_file_bytes)) orelse return;
+        const config = try config_mod.Config.parseText(arena, text, .worktree);
+        try layout.take(&config, diagnostic);
+    }
+};
+
+/// Read `Layout` for the worktree whose git directory is `git_dir`, a linked
+/// one where `linked`, as git's `check_repository_format_gently` does:
+/// `config` in `common_dir`, then under `extensions.worktreeConfig` the
+/// worktree's own `config.worktree`. Without that extension a linked
+/// worktree is said nothing of: `core.bare` and `core.worktree` are the
+/// main one's. No include, no other level and no `-c` has a say. What is
+/// returned is `arena`'s, which holds the files read as well.
+pub fn readLayout(arena: Allocator, io: Io, common_dir: Io.Dir, git_dir: Io.Dir, linked: bool, diagnostic: ?*Diagnostic) Self.ReadError!Layout {
+    const text = (try fs.readFileAlloc(arena, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
+    const config = try config_mod.Config.parseText(arena, text, .local);
+    var main: Layout = .{ .format = try decide(&config, diagnostic) };
+    try main.take(&config, diagnostic);
+    var own: Layout = if (linked and !main.format.worktree_config) .{ .format = main.format } else main;
+    if (main.format.worktree_config) {
+        if (linked) try own.takeFile(arena, io, git_dir, diagnostic);
+        try main.takeFile(arena, io, common_dir, diagnostic);
+        if (!linked) own = main;
+    }
+    own.main_bare = main.bare;
+    return own;
+}
+
 /// Errors from `parse`.
 pub const ParseError = Self.Error || config_mod.ParseError;
 

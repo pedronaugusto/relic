@@ -102,6 +102,9 @@ pub const Error = error{
     /// A bare repository discovered where `safe.bareRepository` is
     /// `explicit`: git's "cannot use bare repository".
     ImplicitBareRepository,
+    /// `core.worktree` names a directory that cannot be opened: git's
+    /// "cannot chdir to". See `Repository.OpenOptions.core_worktree`.
+    UnusableWorkTree,
     /// `core.sharedRepository` is a mode that leaves the owner unable to
     /// read or write.
     InvalidSharedMode,
@@ -228,10 +231,14 @@ const Discovered = struct {
     common_dir: ?fs.OwnedDir,
     work_dir: ?fs.OwnedDir,
     git_dir_is: GitDirIs = .elsewhere,
+    /// Whether the repository and its main worktree are bare, where another
+    /// handle on it has settled that and where the working tree is; `null`
+    /// where its configuration is to say.
+    bareness: ?Bareness = null,
 
     /// Where the git directory was found, for the path git knows it by
     /// before any link is resolved.
-    const GitDirIs = enum {
+    const GitDirIs = union(enum) {
         /// The directory `open` was given.
         start,
         /// The `.git` in it.
@@ -241,6 +248,9 @@ const Discovered = struct {
         /// Named by a `.git` file, a bare one above the start, or one just
         /// made: known by its resolved path alone.
         elsewhere,
+        /// Known by this path to the handle this one is opened from, whose
+        /// it is.
+        at: []const u8,
     };
 
     fn close(d: *Discovered, io: Io) void {
@@ -249,6 +259,10 @@ const Discovered = struct {
         if (d.work_dir) |*work| work.deinit(io);
     }
 };
+
+/// Whether a repository is bare, for the worktree opened and for the main
+/// one.
+const Bareness = struct { own: bool, main: bool };
 
 /// Where `Repository.loadIgnore` reads its two levels, as absolute paths on
 /// the caller's `gpa`: what a caller watching for a rule to change watches
@@ -280,8 +294,10 @@ const RepositoryData = struct {
     /// `.git` of a linked worktree. `null` in a repository with no linked
     /// worktrees, where it is `git_dir`.
     common_dir: ?fs.OwnedDir,
-    /// The working tree, or `null` in a bare repository.
+    /// The working tree, or `null` where there is none.
     work_dir: ?fs.OwnedDir,
+    /// What `core.bare` said when the repository was opened.
+    bareness: Bareness = .{ .own = false, .main = false },
     /// Owned ref store, allocated by `finish`. Its format and cache are
     /// reached only through `refStore`.
     refs_state: *refs_mod.Store,
@@ -618,8 +634,9 @@ pub const Repository = struct {
         return repo.data().common_dir != null;
     }
 
-    /// The working tree, lent until this repository is deinitialized, or
-    /// `null` in a bare repository.
+    /// The working tree, lent until this repository is deinitialized: where
+    /// `core.worktree` says, else the directory `.git` is in. `null` in a
+    /// bare repository, and in one opened by its git directory alone.
     pub fn workDirectory(repo: *const Repository) ?Io.Dir {
         return if (repo.data().work_dir) |*work| work.borrow().* else null;
     }
@@ -655,20 +672,35 @@ pub const Repository = struct {
     /// working tree, or its git directory when it has none, with the same
     /// configuration files and values, home and object database settings,
     /// for work that runs beside this handle -- a fetch from several
-    /// remotes at once. Nothing is discovered or checked again. It borrows
+    /// remotes at once. Nothing is discovered or checked again: its
+    /// directories are this handle's, wherever they were found. It borrows
     /// what this handle keeps open, and must be deinited before it.
     pub fn openAgain(repo: *const Repository, io: Io) Self.Error!Repository {
-        const config = repo.configuration();
-        const given = config.context.git_dir_given;
-        return open(repo.data().gpa, io, repo.topDirectory(), .{
-            .discover = false,
-            .path = if (given) |path| if (repo.workDirectory() != null) std.mem.cutSuffix(u8, path, "/.git") else path else null,
-            .ownership = .trust,
+        var found = try repo.discoveredAgain(io);
+        return finish(repo.data().gpa, io, &found, .{
             .odb = repo.objectDatabase().settings(),
-            .user_config = config.sources,
+            .user_config = repo.configuration().sources,
             .replace_objects = repo.data().replace_objects,
             .replace_ref_base = repo.data().replace_ref_base,
         });
+    }
+
+    /// This handle's directories, each opened again, and what it has
+    /// settled of them.
+    fn discoveredAgain(repo: *const Repository, io: Io) ErrorNamespace.Error!Discovered {
+        const again: Io.Dir.OpenOptions = .{ .iterate = true };
+        var git_dir = fs.OwnedDir.init(try repo.gitDirectory().openDir(io, ".", again));
+        errdefer git_dir.deinit(io);
+        var common_dir: ?fs.OwnedDir = if (repo.isLinkedWorktree()) fs.OwnedDir.init(try repo.commonDirectory().openDir(io, ".", again)) else null;
+        errdefer if (common_dir) |*common| common.deinit(io);
+        const work_dir: ?fs.OwnedDir = if (repo.workDirectory()) |work| fs.OwnedDir.init(try work.openDir(io, ".", again)) else null;
+        return .{
+            .git_dir = git_dir.move(),
+            .common_dir = if (common_dir) |*common| common.move() else null,
+            .work_dir = work_dir,
+            .git_dir_is = if (repo.configuration().context.git_dir_given) |path| .{ .at = path } else .elsewhere,
+            .bareness = repo.data().bareness,
+        };
     }
 
     /// The per-worktree directory at `dir`, as `open` with `discover`
@@ -726,6 +758,9 @@ pub const Repository = struct {
         /// `--git-dir` name one: git checks neither `safe.bareRepository`
         /// nor ownership for it.
         explicit: bool = false,
+        /// What is made of `core.worktree`, which names the working tree of
+        /// a repository whose git directory is somewhere else.
+        core_worktree: CoreWorktree = .required,
         /// Absolute paths discovery does not walk up into, as git's
         /// `GIT_CEILING_DIRECTORIES`: the start is still looked at when it
         /// is one, and no directory at or above the nearest one above it
@@ -735,6 +770,22 @@ pub const Repository = struct {
         /// as git's `GIT_DISCOVERY_ACROSS_FILESYSTEM`; git stops there
         /// unless told.
         across_filesystems: bool = false,
+
+        /// How `core.worktree` is taken.
+        pub const CoreWorktree = enum {
+            /// The working tree is the directory it names, and one that
+            /// cannot be opened is `error.UnusableWorkTree`, as git dies
+            /// there.
+            required,
+            /// The working tree is the directory it names, and there is none
+            /// where that cannot be opened: what a server of the
+            /// repository's objects and refs asks for, as git's
+            /// `upload-pack` never goes there.
+            optional,
+            /// It is not looked at, for a repository read for its objects and
+            /// refs with a working tree nobody asked about.
+            ignored,
+        };
     };
 
     fn discover(gpa: Allocator, io: Io, start: Io.Dir, options: OpenOptions) ErrorNamespace.Error!Discovered {
@@ -965,6 +1016,42 @@ pub const Repository = struct {
         return fs.sameFile(io, a, ".", b, ".");
     }
 
+    /// Take the working tree `layout` names in place of the one found beside
+    /// the git directory, or none, and say whether that leaves the
+    /// repository bare: git's `setup_discovered_git_dir` and
+    /// `setup_explicit_git_dir`.
+    fn placeWorkTree(io: Io, owned: *RepositoryData, layout: repository_format.Layout, options: OpenOptions) ErrorNamespace.Error!Bareness {
+        const linked = owned.common_dir != null;
+        // Said to be bare, it has no working tree, `core.worktree` or not:
+        // git calls the two together an invalid configuration, and refuses
+        // what needs one.
+        const said_bare = layout.bare orelse false;
+        const named = if (said_bare or options.core_worktree == .ignored) null else layout.work_tree;
+        var chosen: ?fs.OwnedDir = null;
+        if (named) |path| chosen = openWorkTree(io, owned.git_dir.borrow().*, path) catch |err| switch (err) {
+            error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => |e| return e,
+            else => if (options.core_worktree == .optional) null else {
+                try refuseSetting(options.diagnostics, "core.worktree");
+                return error.UnusableWorkTree;
+            },
+        };
+        if (said_bare or named != null) {
+            if (owned.work_dir) |*found| found.deinit(io);
+            owned.work_dir = if (chosen) |*dir| dir.move() else null;
+        }
+        // With nothing said, one opened by its git directory alone is bare,
+        // unless its working tree is named; a linked worktree never is.
+        const own = layout.bare orelse (!linked and layout.work_tree == null and owned.work_dir == null);
+        return .{ .own = own, .main = if (linked) layout.main_bare orelse false else own };
+    }
+
+    /// The directory `core.worktree` names, from the git directory `git_dir`.
+    fn openWorkTree(io: Io, git_dir: Io.Dir, path: []const u8) Io.Dir.OpenError!fs.OwnedDir {
+        // No path is not the git directory itself.
+        if (path.len == 0) return error.FileNotFound;
+        return gitfile.open(io, git_dir, path, .{ .iterate = true });
+    }
+
     /// The repository `discovered` names, read. Its handles are taken
     /// whatever comes of it: held by the repository, or closed with the
     /// error.
@@ -997,14 +1084,14 @@ pub const Repository = struct {
         var path_buffer: [4096]u8 = undefined;
         const git_dir_path = try fs.realPath(io, repo.gitDirectory(), &path_buffer);
         var work_buffer: [4096]u8 = undefined;
-        const work_tree_path = if (repo.workDirectory()) |work| try fs.realPath(io, work, &work_buffer) else null;
         const windows = builtin.target.os.tag == .windows;
         const start_path: ?[]const u8 = if (options.path) |path| std.mem.trimEnd(u8, path, if (windows) "/\\" else "/") else null;
         const given: ?[]u8 = switch (discovered.git_dir_is) {
             .start => if (start_path) |path| try gpa.dupe(u8, path) else null,
-            .in_start => try gpa.print("{s}/.git", .{start_path orelse work_tree_path.?}),
-            .in_parent => try gpa.print("{s}/.git", .{work_tree_path.?}),
+            .in_start => try gpa.print("{s}/.git", .{start_path orelse try fs.realPath(io, repo.workDirectory().?, &work_buffer)}),
+            .in_parent => try gpa.print("{s}/.git", .{try fs.realPath(io, repo.workDirectory().?, &work_buffer)}),
             .elsewhere => null,
+            .at => |path| try gpa.dupe(u8, path),
         };
         defer if (given) |path| gpa.free(path);
         // git's `PWD` is `/`-separated on Windows too, as its patterns are.
@@ -1012,8 +1099,14 @@ pub const Repository = struct {
         // The format is the repository's own file's to say, read alone, as
         // git's `read_repository_format` reads it: no include, no other
         // file and no `-c` decides which hash a repository's objects are
-        // named with, or where its refs are kept.
-        const format = try repository_format.read(gpa, io, repo.commonDirectory(), options.diagnostics);
+        // named with, or where its refs are kept. The same holds of
+        // `core.bare` and `core.worktree`.
+        var layout_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer layout_arena.deinit();
+        const layout = try repository_format.readLayout(layout_arena.allocator(), io, repo.commonDirectory(), repo.gitDirectory(), repo.isLinkedWorktree(), options.diagnostics);
+        const format = layout.format;
+        owned.bareness = discovered.bareness orelse try placeWorkTree(io, owned, layout, options);
+        const work_tree_path = if (repo.workDirectory()) |work| try fs.realPath(io, work, &work_buffer) else null;
         const branch = try currentBranch(gpa, io, repo.gitDirectory(), repo.commonDirectory(), format);
         defer if (branch) |b| gpa.free(b);
         const sources = withLocal(options.user_config, .{ .dir = .of(repo.commonDirectory()), .sub_path = "config" });
@@ -1946,9 +2039,19 @@ pub const Repository = struct {
         return repo.data().submodule_path_config;
     }
 
-    /// Whether the repository has a working tree.
+    /// Whether the repository is bare, as its own `core.bare` said when it
+    /// was opened. Where that is not set, one opened by its git directory
+    /// alone is. One that is not bare may still have no `workDirectory`:
+    /// a `.git` opened as it is, whose working tree is beside it.
     pub fn isBare(repo: *const Repository) bool {
-        return repo.workDirectory() == null;
+        return repo.data().bareness.own;
+    }
+
+    /// Whether the main worktree is bare, whichever worktree this repository
+    /// was opened from: when it is not, the branch its `HEAD` is on is
+    /// checked out there.
+    pub fn isMainBare(repo: *const Repository) bool {
+        return repo.data().bareness.main;
     }
 
     /// The `core` settings that take part in line-ending conversion.

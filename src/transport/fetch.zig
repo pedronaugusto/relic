@@ -2380,17 +2380,14 @@ fn checkedOutBranches(arena: Allocator, gpa: Allocator, io: Io, repo: *Repositor
     var out: std.ArrayList([]const u8) = .empty;
     // The main working tree's `HEAD`, whichever worktree this repository
     // was opened from.
-    if (!repo.isBare() or repo.isLinkedWorktree()) {
-        const bare = try repo.configuration().getBool("core.bare", false);
-        if (!bare) {
-            if (try repo.refStore().read(gpa, io, "main-worktree/HEAD")) |head| switch (head) {
-                .symbolic => |target| {
-                    defer gpa.free(target);
-                    try out.append(arena, try arena.dupe(u8, target));
-                },
-                .direct => {},
-            };
-        }
+    if (!repo.isMainBare()) {
+        if (try repo.refStore().read(gpa, io, "main-worktree/HEAD")) |head| switch (head) {
+            .symbolic => |target| {
+                defer gpa.free(target);
+                try out.append(arena, try arena.dupe(u8, target));
+            },
+            .direct => {},
+        };
     }
     var listing = try repo.listWorktrees(io);
     defer listing.deinit();
