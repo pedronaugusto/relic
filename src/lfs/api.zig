@@ -518,7 +518,9 @@ fn newEndpoint(arena: Allocator, settings: *const Settings, operation: Operation
     const path = parsed.path;
     return .{
         .url = try arena.print("https://{s}/{s}", .{ parsed.host, path }),
-        .ssh = .{ .user_and_host = user_and_host, .port = port, .path = std.mem.trimStart(u8, path, "/")[0..] },
+        // As written, its slash too: `/srv/r.git` is not `srv/r.git`, which
+        // the server's shell looks for in the login directory.
+        .ssh = .{ .user_and_host = user_and_host, .port = port, .path = path },
         .original = raw,
     };
 }
@@ -2949,6 +2951,17 @@ test "the endpoint is found where git-lfs looks for it, in git-lfs's order" {
         const e = try findEndpoint(a, &t.settings, "origin", .download, .{});
         try testing.expectEqualStrings("host.example", e.ssh.?.user_and_host);
         try testing.expectEqualStrings("org/repo.git", e.ssh.?.path);
+    }
+    {
+        // `git lfs env` names both of these so, the two slashes included.
+        var t = try testSettings("[remote \"origin\"]\nurl = git@host.example:/srv/git/repo.git\n", null);
+        defer freeSettings(&t);
+        const e = try findEndpoint(a, &t.settings, "origin", .download, .{});
+        try testing.expectEqualStrings("https://host.example//srv/git/repo.git/info/lfs", e.url);
+        try testing.expectEqualStrings("/srv/git/repo.git", e.ssh.?.path);
+        const env: std.process.Environ.Map = .init(testing.allocator);
+        const inv = try sshArguments(a, &env, &t.settings, e.ssh.?, .download);
+        try testing.expectEqualStrings("git-lfs-authenticate /srv/git/repo.git download", inv.argv[inv.argv.len - 1]);
     }
     {
         var t = try testSettings("", null);
