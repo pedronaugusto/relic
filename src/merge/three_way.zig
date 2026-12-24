@@ -851,11 +851,12 @@ const SubmoduleOpener = struct {
     }
 
     /// A submodule that cannot be opened is one not checked out, as git's
-    /// `repo_submodule_init` failing says; a cancel is returned.
-    fn open(interface: *ort.Submodules, path: []const u8) Io.Cancelable!?ort.SubmoduleHistory {
+    /// `repo_submodule_init` failing says; a cancel is returned, and so is
+    /// running out of memory.
+    fn open(interface: *ort.Submodules, path: []const u8) ort.Submodules.OpenError!?ort.SubmoduleHistory {
         const s: *SubmoduleOpener = @fieldParentPtr("interface", interface);
         return s.openInner(path) catch |err| switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => null,
         };
     }
@@ -871,6 +872,7 @@ const SubmoduleOpener = struct {
             error.Canceled => return error.Canceled,
             else => return null,
         };
+        try s.opened.ensureUnusedCapacity(s.gpa, 1);
         const opened = try s.gpa.create(Opened);
         errdefer s.gpa.destroy(opened);
         opened.repo = try Repository.open(s.gpa, s.io, dir, .{});
@@ -887,13 +889,13 @@ const SubmoduleOpener = struct {
             const resolved = (try opened.repo.refStore().resolve(s.gpa, s.io, entry.name)) orelse continue;
             s.gpa.free(resolved.name);
             const peeled = opened.repo.objectDatabase().peelTo(s.io, resolved.oid, .any) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => continue,
             };
             try tips.append(s.gpa, peeled.?);
         }
         opened.tips = try tips.toOwnedSlice(s.gpa);
-        try s.opened.append(s.gpa, opened);
+        s.opened.appendAssumeCapacity(opened);
         return .{ .db = opened.repo.objectDatabase(), .tips = opened.tips };
     }
 };
@@ -1709,4 +1711,29 @@ test "a file put into a directory a merge empties for a file, once the merge has
         try r.dir.deleteFile(io, "x/new");
         try r.exec(io, &.{ "reset", "-q", "--hard" });
     }
+}
+
+test "a submodule that runs out of memory being opened is not one that is not checked out" {
+    const testgit = @import("../testing/git.zig");
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(std.testing.allocator, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "init", "-q", "sub" });
+    try git.writeFile(io, "sub/s", "s\n");
+    try git.exec(io, &.{ "-C", "sub", "add", "-A" });
+    try git.exec(io, &.{ "-C", "sub", "commit", "-q", "-m", "one" });
+    try git.exec(io, &.{ "-C", "sub", "branch", "other" });
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = at });
+        var opener: SubmoduleOpener = .{ .gpa = failing.allocator(), .io = io, .wt = .of(git.dir) };
+        defer opener.deinit();
+        if (opener.interface.open("sub")) |found| {
+            // An allocation it can do without may fail; the submodule is
+            // there all the same.
+            try expect.equal(3, found.?.tips.len);
+        } else |err| try expect.equal(error.OutOfMemory, err);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(at != 0);
 }

@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `worktree.linked.repair` takes `(gpa, io, common_dir, worktree.linked.RepairInputs)`. Migration: `repair(gpa, io, common_dir, .{ .name = name, .dest_dir = .of(dest_dir), .hide_dot_files = hide })`.
+- `merge.ort.Submodules.VTable.open` and `merge.ort.Submodules.open` return `merge.ort.Submodules.OpenError`, which has `OutOfMemory` beside `Canceled`. Migration: give your `open` that error set, and return `OutOfMemory` rather than `null`.
 
 ### Added
 
@@ -187,6 +188,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.status`, `addAll` and `list`, and `clean`, go as deep into a working tree as `core.maxTreeDepth` lets a tree be (2048), as git does. They were `error.TreeTooDeep` past 64 directories, `clean` past 256, over files a checkout had written.
 - `core.sharedRepository` reaches `rr-cache`, each conflict's directory in it and the recorded resolution, and the `info` directories `maintenance.updateServerInfo` makes, as in git. Another user of a shared repository could record no resolution there, and a merge that stopped on a new conflict returned an error once it had been written.
 - rerere drops the recorded conflict of a file whose markers it can no longer read, as git does. It kept the text before them as the conflict, which the next resolution was then paired with and tried on every later conflict of that name.
+- A merge that runs out of memory opening a submodule both sides moved is `error.OutOfMemory`. It took the submodule for one not checked out, reported a conflict where the gitlink could have moved forward, and could leak.
 
 ## [0.31.1] - 2026-12-23
 
