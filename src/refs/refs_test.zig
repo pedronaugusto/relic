@@ -15,6 +15,7 @@ const repo_mod = @import("../repo/repo.zig");
 const head_mod = @import("../repo/head.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const commit_mod = @import("../commit/commit.zig");
+const prune_mod = @import("../maintenance/prune.zig");
 const testgit = @import("../testing/git.zig");
 const io_mod = @import("../testing/io.zig");
 
@@ -708,3 +709,60 @@ const Holder = struct {
         holder.dir.writeFile(io, .{ .sub_path = holder.path, .data = "" }) catch |err| std.debug.panic("{s}: {t}", .{ holder.path, err });
     }
 };
+
+/// Another process packs every ref as the listing first looks into `refs`.
+const PackedAtWalk = shakedown.Layer(struct { other: *Repository, packed_up: bool = false }, .{ .dirOpenDir = packAtRefs });
+
+fn packAtRefs(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+    const l = PackedAtWalk.of(userdata);
+    if (!l.state.packed_up and std.mem.eql(u8, name, "refs")) {
+        l.state.packed_up = true;
+        const store = l.state.other.refStore();
+        store.pack(std.testing.allocator, l.base, .{ .objects = l.state.other.refObjects(), .hooks = null }) catch |err| std.debug.panic("the other process's pack: {t}", .{err});
+    }
+    return l.base.vtable.dirOpenDir(l.base.userdata, dir, name, options);
+}
+
+test "a ref being packed while the refs are listed is in the listing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    try r.exec(io, &.{ "tag", "old", "side" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var other = try Repository.open(gpa, io, r.dir, .{});
+    defer other.deinit(io);
+    var layer: PackedAtWalk = .init(io, .{ .other = &other });
+    var listing = try repo.refStore().list(gpa, layer.io(), "refs/");
+    defer listing.deinit();
+    try std.testing.expect(layer.state.packed_up);
+    try expect.equal(@as(usize, 3), listing.entries.len);
+    for ([_][]const u8{ "refs/heads/main", "refs/heads/side", "refs/tags/old" }, listing.entries) |want, got| {
+        try std.testing.expectEqualStrings(want, got.name);
+    }
+}
+
+test "a ref whose last component is @ is listed like any other, loose or packed, and a prune goes on" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    for ([_][]const u8{ "refs/tags/@", "refs/heads/topic/@" }) |name| try r.exec(io, &.{ "update-ref", name, "HEAD" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_]bool{ false, true }) |is_packed| {
+        errdefer std.debug.print("packed: {}\n", .{is_packed});
+        if (is_packed) try repo.refStore().pack(gpa, io, .{ .include = &.{"*"}, .objects = repo.refObjects(), .hooks = null });
+        var listing = try repo.refStore().list(gpa, io, "refs/");
+        defer listing.deinit();
+        try expect.equal(@as(usize, 0), listing.broken.len);
+        var ours: std.ArrayList(u8) = .empty;
+        defer ours.deinit(gpa);
+        for (listing.entries) |entry| try ours.print(gpa, "{s}\n", .{entry.name});
+        const theirs = try r.run(io, &.{ "for-each-ref", "--format=%(refname)" });
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings(theirs, ours.items);
+        _ = try prune_mod.prune(gpa, io, &repo, .{});
+    }
+}

@@ -101,6 +101,14 @@ fn passes(use: Use, raw: []const u8) bool {
     };
 }
 
+/// The last component of `name`: its file, for a caller that holds the
+/// directory the rest of it names. A file's name and not a ref's: `@` is no
+/// ref, and `refs/tags/@` is one.
+pub fn fileOf(name: Checked) Checked {
+    const slash = std.mem.findScalarLast(u8, name.bytes, '/') orelse return name;
+    return .{ .bytes = name.bytes[slash + 1 ..] };
+}
+
 /// A name written in the source, held to `use`'s rule as it compiles: one
 /// the rule refuses does not compile.
 pub fn literal(comptime raw: []const u8, comptime use: Use) Checked {

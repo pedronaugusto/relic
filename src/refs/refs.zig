@@ -495,6 +495,11 @@ pub const Store = struct {
         var entries: std.ArrayList(Named) = .empty;
         var broken: std.ArrayList(Broken) = .empty;
 
+        // The loose refs first: a pack puts a ref in `packed-refs` before it
+        // removes the ref's file, so one that is in neither for the length
+        // of this call was never there.
+        try store.walkLoose(arena, io, &entries, &broken, prefix);
+
         {
             var held = try store.acquirePacked(io);
             defer held.release(io);
@@ -515,8 +520,6 @@ pub const Store = struct {
                 });
             }
         }
-
-        try store.walkLoose(arena, io, &entries, &broken, prefix);
 
         try sorting.stable(Named, gpa, entries.items, {}, lessThanNamed);
         try sorting.stable(Broken, gpa, broken.items, {}, lessThanBroken);
@@ -653,17 +656,11 @@ pub const Store = struct {
                 continue;
             }
             if (!std.mem.startsWith(u8, child_path, prefix)) continue;
-            if (!isRefName(child_path)) {
-                try broken.append(arena, .{ .name = child_path, .why = badName(child_path) });
-                continue;
-            }
-            // The last component of a name `isRefName` takes, which the file
-            // is under `dir`.
-            const file = names.checked(entry.name, .ref) catch {
+            const ref = names.checked(child_path, .ref) catch {
                 try broken.append(arena, .{ .name = child_path, .why = badName(child_path) });
                 continue;
             };
-            const target = (store.readLooseAt(arena, io, dir, file) catch |err| switch (err) {
+            const target = (store.readLooseAt(arena, io, dir, names.fileOf(ref)) catch |err| switch (err) {
                 error.MalformedRef => {
                     try broken.append(arena, .{ .name = child_path, .why = .bad_content });
                     continue;

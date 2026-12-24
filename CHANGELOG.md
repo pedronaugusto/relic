@@ -173,6 +173,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `attr.tree` set, `worktree.addAll` and `worktree.status` take the attributes of that tree alone through the whole walk, as git does, and the same `WorktreeState` keeps them for the next call: `patterns.attributes.Attrs.addDirectory` reads no file and `popTo` drops no level then.
 - A walk reads the `.gitattributes` there are now: `patterns.attributes.Attrs.addDirectory` lets go of what a diff or a status with a file monitor had entered, which outranked an edited file, so an add could store a blob under the old rules.
 - A `.gitattributes`, an `info/attributes` or a `core.attributesFile` the process may not read counts as absent, as git counts it, where it failed the whole status, add or checkout.
+- `refs.Store.list` holds a ref another process packs while it lists: the loose refs are read before `packed-refs`, as git reads them, where a ref between the two was missing and `maintenance.prune` could take its objects.
+- A loose ref whose last component is `@`, such as `refs/tags/@`, is listed like any other, where it counted as broken and stopped every prune, repack and gc.
 
 ## [0.31.1] - 2026-12-23
 
