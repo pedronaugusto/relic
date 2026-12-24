@@ -87,6 +87,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `merge.three_way.staysOut` takes the `merge.three_way.LeftOut` of the repository, which has the field `strays`. Migration: pass what `LeftOut.read` gives.
 
 ### Added
 
@@ -118,6 +119,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
 - `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
 - `odb.Odb.replacementListing`: a number that changes when the replacements reads take do, for whoever keeps what it read.
+- `index.sparse.unmarksPresent`: whether an index is read here with `index.sparse.clearSkipFromPresent` run over it, as `core.sparseCheckout` and `sparse.expectFilesOutsideOfPatterns` say.
 
 ### Changed
 
@@ -188,6 +190,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `<name>^{object}` in a revision expression is refused where the object is not in the repository, as git refuses it; a whole object name came back unchecked.
 - Revision expressions find a ref's log as git does: `@{<n>}` and `@{<date>}` read `HEAD`'s own when it is detached, `<name>@{<n>}` passes over a ref of that name with no log for the next one with one, a symbolic ref without a log gives the log of the ref it ends at, and `<ref>@{0}` is what the ref holds when its log has no entry left. Each was `BadRevision`.
 - `:<path>` in a revision expression names a file under a directory that a sparse index holds as one entry, as git does; and `:<directory>/` names nothing there.
+- A reset, a stash and a merge leave a file outside the sparse patterns alone under `sparse.expectFilesOutsideOfPatterns`, as git does; `commit.reset.toTree`, and with it `rebase --abort` and `--skip`, wrote the committed bytes over it.
 
 ## [0.31.1] - 2026-12-23
 

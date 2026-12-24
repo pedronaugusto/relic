@@ -29,6 +29,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("index.zig");
 const sparse = @import("../patterns.zig").sparse;
+const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
 
 const Oid = hash.Oid;
@@ -108,11 +109,19 @@ pub fn expandPresent(gpa: Allocator, io: Io, wt: Io.Dir, index: *Index, db: *Odb
     return expandSelected(gpa, io, index, db, null, &present);
 }
 
+/// Whether an index is read in this worktree with `clearSkipFromPresent`
+/// run over it: in a sparse checkout, unless
+/// `sparse.expectFilesOutsideOfPatterns` says that a file the patterns leave
+/// out may well be on the disk, and is then none of git's concern.
+pub fn unmarksPresent(config: *const config_mod.Config) config_mod.ValueError!bool {
+    return try config.getBool("core.sparsecheckout", false) and !try config.getBool("sparse.expectfilesoutsideofpatterns", false);
+}
+
 /// Errors from `clearSkipFromPresent`.
 pub const ClearSkipFromPresentError = Error || fs.StatError;
 
 /// git's `clear_skip_worktree_from_present_files`, which runs on every
-/// index read in a sparse worktree: an entry marked `skip-worktree` whose
+/// index read where `unmarksPresent` says so: an entry marked `skip-worktree` whose
 /// path is on the disk anyway -- a checkout with
 /// `--ignore-skip-worktree-bits` brought it back -- loses the mark, so the
 /// update that follows takes the file out again if it is unchanged. A
