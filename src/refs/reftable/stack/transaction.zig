@@ -761,10 +761,12 @@ pub fn expireLog(
     var ref_records: [1]reftable.RefRecord = undefined;
     var ref_count: usize = 0;
     if (options.update_ref) if (last_kept) |at| {
-        // A symbolic ref is left as it is, as git leaves it.
+        // A symbolic ref is left as it is, as git leaves it, and so is any
+        // where the newest entry kept is of its deletion, which names no
+        // object.
         const current = try stack.lookup(gpa, name, .{ .out = arena });
         const direct = if (current) |r| r.value == .direct or r.value == .peeled else false;
-        if (direct) {
+        if (direct and !rewritten[at].value.update.new.isZero()) {
             ref_records[0] = .{ .name = name, .update_index = update_index, .value = .{ .direct = rewritten[at].value.update.new } };
             ref_count = 1;
         }
@@ -1021,10 +1023,16 @@ fn namesDurable(sync: fs.Sync) bool {
 /// reader sees half of it.
 fn writeTable(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, shared: fs.Shared, sync: fs.Sync) refs.TransactionError!void {
     var buffer: [16 * 1024]u8 = undefined;
-    var lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync, .sync_directory = namesDurable(sync), .follow_links = false });
-    defer lock.deinit(io);
-    try lock.writeAll(bytes);
-    try lock.commit(io);
+    var table = try openTable(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync });
+    defer table.deinit(io);
+    try table.writeAll(bytes);
+    try table.commit(io);
+}
+
+/// `<name>.lock` for a new table's bytes, which nothing takes for a table
+/// until its `commit` gives it the name.
+fn openTable(gpa: Allocator, io: Io, dir: Io.Dir, inputs: fs.LockFile.Inputs, how: struct { shared: fs.Shared, sync: fs.Sync }) fs.LockFile.OpenError!fs.LockFile {
+    return fs.LockFile.open(gpa, io, dir, inputs, .{ .shared = how.shared, .sync = how.sync, .sync_directory = namesDurable(how.sync), .follow_links = false });
 }
 
 //=========================================================================
@@ -1048,7 +1056,9 @@ pub const Compaction = enum {
 /// The stack's lock is then let go for the merge, so a writer is not kept
 /// waiting past its `reftable.lockTimeout` for it, and taken again to put
 /// the merged table in the place of the ones it replaces, wherever the
-/// stack has them by then.
+/// stack has them by then. Only under it does the merged table get a table's
+/// name: `clean`, another process's or git's, removes every table no list
+/// names.
 pub const CompactInputs = struct { kind: Kind, which: Compaction };
 
 pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, options: Options) refs.TransactionError!void {
@@ -1099,13 +1109,15 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     const merged_refs = try mergedRefs(gpa, arena, tables, "", !drop_deletions);
     const merged_logs = try allLogs(gpa, arena, tables, drop_deletions);
 
-    var new_name: ?[]const u8 = null;
     var name_buf: [64]u8 = undefined;
+    var table_buffer: [16 * 1024]u8 = undefined;
+    var new_table: ?fs.LockFile = null;
     // A merged table no list names goes. Once the list names it, it stays
     // whatever fails: the list may be in place and its directory's sync not.
-    defer if (new_name) |name| {
+    defer if (new_table) |*table| {
         const in_place = if (list_lock) |*lock| lock.finished else false;
-        if (!in_place) fs.removeLeftover(io, dir, name);
+        if (table.finished and !in_place) fs.removeLeftover(io, dir, table.target);
+        table.deinit(io);
     };
     if (merged_refs.len != 0 or merged_logs.len != 0) {
         const min = tables[0].updates.min;
@@ -1113,8 +1125,9 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
         const bytes = try reftable.write(gpa, kind, .{ .updates = .{ .min = min, .max = max }, .refs = merged_refs, .logs = merged_logs }, options.write);
         defer gpa.free(bytes);
         const name = tableName(io, &name_buf, min, max).bytes;
-        new_name = name;
-        try writeTable(gpa, io, dir, name, bytes, options.shared, options.fsync.sync(.reference));
+        new_table = try openTable(gpa, io, dir, .{ .sub_path = name, .buffer = &table_buffer }, .{ .shared = options.shared, .sync = options.fsync.sync(.reference) });
+        try new_table.?.writeAll(bytes);
+        try new_table.?.settle(io);
     }
 
     // The list again, as it is now: writers may have added tables, and the
@@ -1131,9 +1144,10 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     // a list without them is one this does not understand, and is left be.
     const offset = findRun(current.items, merged) orelse return error.LockHeld;
 
+    if (new_table) |*table| try table.commit(io);
     const w = &list_lock.?;
     for (current.items[0..offset]) |name| try w.print("{s}\n", .{name});
-    if (new_name) |name| try w.print("{s}\n", .{name});
+    if (new_table) |*table| try w.print("{s}\n", .{table.target});
     for (current.items[offset + merged.len ..]) |name| try w.print("{s}\n", .{name});
     try list_lock.?.commit(io);
 
@@ -1328,8 +1342,23 @@ pub fn writeInitial(gpa: Allocator, io: Io, store: anytype, refs_in: anytype) re
     const arena = arena_instance.allocator();
     const update_index = try stack.nextUpdateIndex();
     const records = try arena.alloc(reftable.RefRecord, refs_in.len);
+    // git's `refs_verify_refnames_available`: no name stands beside one
+    // under it, of those written here or already in the stack.
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    try written.ensureTotalCapacity(arena, std.math.cast(u32, refs_in.len) orelse return error.OutOfMemory);
+    for (refs_in) |ref| written.putAssumeCapacity(ref.name, {});
+    var clear: std.StringHashMapUnmanaged(void) = .empty;
     for (refs_in, records) |ref, *record| {
         if (try stack.lookup(gpa, ref.name, .{ .out = arena })) |found| if (found.value != .deletion) return error.RefAlreadyExists;
+        var end: usize = 0;
+        while (std.mem.findScalarPos(u8, ref.name, end + 1, '/')) |slash| : (end = slash) {
+            const parent = ref.name[0..slash];
+            if ((try clear.getOrPut(arena, parent)).found_existing) continue;
+            if (written.contains(parent)) return error.RefNameConflict;
+            if (try stack.lookup(gpa, parent, .{ .out = arena })) |found| if (found.value != .deletion) return error.RefNameConflict;
+        }
+        const below = try arena.print("{s}/", .{ref.name});
+        if ((try stack.refsWithPrefix(gpa, below, .{ .arena = arena, .include_deletions = false })).len != 0) return error.RefNameConflict;
         record.* = .{ .name = ref.name, .update_index = update_index, .value = if (ref.peeled) |target|
             .{ .peeled = .{ .value = ref.oid, .target = target } }
         else

@@ -328,18 +328,21 @@ pub const Table = struct {
             while (true) : (levels += 1) {
                 if (levels > 64) return error.CorruptBlock;
                 var block = (try t.loadBlock(gpa, at)) orelse return it;
-                defer block.deinit(gpa);
                 if (block.typ != @backingInt(BlockType.index)) {
+                    defer block.deinit(gpa);
                     if (block.typ != @backingInt(typ)) return error.CorruptBlock;
                     break;
                 }
                 var cursor: Iterator = .{ .gpa = gpa, .table = t, .typ = .index };
                 defer cursor.deinit();
                 cursor.hold(block, at);
-                defer cursor.block = null;
-                try cursor.seekInBlock(key);
-                const record = (try cursor.nextInBlock()) orelse return it;
-                at = record.index_offset;
+                // The top level is as many blocks as the writer left it, one
+                // after another: a key past the last of one is in the next.
+                at = while (true) {
+                    try cursor.seekInBlock(key);
+                    if (try cursor.nextInBlock()) |record| break record.index_offset;
+                    if (!try cursor.nextBlock()) return it;
+                };
             }
             try it.enter(at);
         } else {
@@ -505,14 +508,14 @@ pub const Table = struct {
         for ([_]BlockType{ .ref, .obj, .log }) |typ| {
             const at = t.sectionIndex(typ);
             if (at == 0) continue;
-            var block = (try t.loadBlock(gpa, at)) orelse return error.CorruptBlock;
-            defer block.deinit(gpa);
-            if (block.typ != @backingInt(BlockType.index)) return error.CorruptBlock;
             var it: Iterator = .{ .gpa = gpa, .table = t, .typ = .index };
             defer it.deinit();
-            it.hold(block, at);
-            defer it.block = null;
-            while (try it.nextInBlock()) |_| {}
+            try it.enter(at);
+            if (it.block == null) return error.CorruptBlock;
+            while (true) {
+                while (try it.nextInBlock()) |_| {}
+                if (!try it.nextBlock()) break;
+            }
         }
     }
 };
@@ -681,22 +684,26 @@ pub const Iterator = struct {
     /// this block or the next ones of the section.
     fn nextKey(it: *Iterator) Self.Error!?Raw {
         while (true) {
-            const block = if (it.block) |*b| b else return null;
+            if (it.block == null) return null;
             if (it.records.bufferedLen() != 0) {
                 const extra = try takeKey(it.gpa, &it.records, &it.key);
                 return .{ .key = it.key.items, .extra = extra };
             }
-            const next_at = try block.next(it.block_at);
-            const had = it.block_at;
-            var old = it.block.?;
-            it.block = null;
-            old.deinit(it.gpa);
-            try it.enter(next_at);
-            if (it.block == null or it.block_at == had) {
-                it.block = null;
-                return null;
-            }
+            if (!try it.nextBlock()) return null;
         }
+    }
+
+    /// Go on to the first record of the block after this one, or, where
+    /// that is not one of the walk's type or there is none, hold no block
+    /// and answer false. A block is never empty (`loadBlock`), so each one
+    /// is further on in the table.
+    fn nextBlock(it: *Iterator) ErrorNamespace.Error!bool {
+        var held = it.block orelse return false;
+        const next_at = try held.next(it.block_at);
+        it.block = null;
+        held.deinit(it.gpa);
+        try it.enter(next_at);
+        return it.block != null;
     }
 
     /// The next record's key and value type, the value checked and passed
@@ -828,7 +835,8 @@ pub fn logKey(gpa: Allocator, name: []const u8, update_index: u64) Allocator.Err
 // table, then padded to the block size -- except that the padding of the
 // block before the logs and of the last block before the footer is never
 // written. A section of more than three blocks gets an index, and an index
-// of more than three blocks gets an index of its own. The object index is
+// of more than three blocks gets an index of its own, unless that would be
+// hardly shorter (`finishSection`). The object index is
 // written only when the refs needed an index, which is git's rule for when
 // a table is big enough for it to pay.
 //=========================================================================
@@ -1116,7 +1124,12 @@ const Writer = struct {
     }
 
     /// Flush the section's last block and write its index, as many levels
-    /// of it as it takes to get down to three blocks.
+    /// of it as it takes to get down to three blocks. A level whose names
+    /// are too long to share a block has as many blocks as the one below,
+    /// and another above it would be no shorter: the first level that does
+    /// not halve the one below it is the top, however many blocks it has. A
+    /// reader walks the top level's blocks in order, git's too, which reads
+    /// such a table and never ends writing one.
     fn finishSection(w: *Writer) Error!void {
         const typ = (w.open orelse return).typ;
         const before = w.indexes.blocks;
@@ -1135,6 +1148,7 @@ const Writer = struct {
                 try w.addRecord(.index, entry.key, 0, varint.writeOffset(&buf, entry.offset));
             }
             try w.flushBlock();
+            if (w.index.items.len > (level.len + 1) / 2) break;
         }
         w.clearIndex();
         const s = w.stats(typ);
@@ -1430,6 +1444,88 @@ test "a table written is a table read, record for record" {
     try std.testing.expect((try logs_it.nextLog()).?.value == .deletion);
     try std.testing.expectEqualStrings("refs/heads/main", (try logs_it.nextLog()).?.name);
     try std.testing.expect(try logs_it.nextLog() == null);
+}
+
+/// How many blocks the top level of the index of `typ` has.
+fn topBlocks(gpa: Allocator, table: *const Table, typ: BlockType) !usize {
+    var cursor: Iterator = .{ .gpa = gpa, .table = table, .typ = .index };
+    defer cursor.deinit();
+    if (table.sectionIndex(typ) == 0) return 0;
+    try cursor.enter(table.sectionIndex(typ));
+    if (cursor.block == null) return 0;
+    var n: usize = 1;
+    while (try cursor.nextBlock()) n += 1;
+    return n;
+}
+
+test "a seek finds every ref and log, however many blocks the top of the index has" {
+    const gpa = std.testing.allocator;
+    var names: [600][32]u8 = undefined;
+    var refs: [600]RefRecord = undefined;
+    var logs: [600]LogRecord = undefined;
+    for (&names, &refs, &logs, 0..) |*buffer, *ref, *log, i| {
+        const name = try std.mem.print(buffer, "refs/heads/branch-{d:0>4}", .{i});
+        ref.* = .{ .name = name, .update_index = 1, .value = .{ .direct = oidOf(@truncate(i)) } };
+        log.* = .{ .name = name, .update_index = 1, .value = .{ .update = .{ .old = oidOf(0), .new = oidOf(@truncate(i)), .name = "a", .email = "a@b", .time = 1, .tz_offset = 0, .message = "m\n" } } };
+    }
+    // Tables with two and three blocks at the top, for each section.
+    var wide: [2]usize = .{ 0, 0 };
+    var count: usize = 8;
+    while (count <= refs.len) : (count += 37) {
+        const bytes = try write(gpa, .sha1, .{ .updates = .one(1), .refs = refs[0..count], .logs = logs[0..count] }, .{ .block_size = 256 });
+        defer gpa.free(bytes);
+        const table = try Table.parse(bytes, .sha1);
+        try table.verify(gpa);
+        for ([_]BlockType{ .ref, .log }, &wide) |typ, *n| n.* += @intFromBool(try topBlocks(gpa, &table, typ) > 1);
+        for (refs[0..count], 0..) |ref, i| {
+            var at = try table.seek(gpa, .ref, ref.name);
+            defer at.deinit();
+            try std.testing.expectEqualStrings(ref.name, (try at.nextRef() orelse return error.RefNotFound).name);
+            const key = try logKey(gpa, ref.name, 1);
+            defer gpa.free(key);
+            var entry = try table.seek(gpa, .log, key);
+            defer entry.deinit();
+            const found = try entry.nextLog() orelse return error.LogNotFound;
+            try std.testing.expect(found.value.update.new.eql(logs[i].value.update.new));
+        }
+        var past = try table.seek(gpa, .ref, "refs/heads/c");
+        defer past.deinit();
+        try std.testing.expect(try past.nextRef() == null);
+    }
+    try std.testing.expect(wide[0] != 0 and wide[1] != 0);
+}
+
+test "names too long to share an index block make a table, not an index without end" {
+    const gpa = std.testing.allocator;
+    // Long names that differ early, and a short one after them: each level
+    // would be one block shorter than the one below.
+    const long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    var names: [long.len][2100]u8 = undefined;
+    var refs: [long.len + 1]RefRecord = undefined;
+    for (&names, refs[0..long.len], 0..) |*name, *ref, i| {
+        name.* = @splat(long[i]);
+        ref.* = .{ .name = name, .update_index = 1, .value = .{ .direct = oidOf(@truncate(i)) } };
+    }
+    refs[long.len] = .{ .name = "zz", .update_index = 1, .value = .{ .direct = oidOf(1) } };
+    std.mem.sort(RefRecord, &refs, {}, struct {
+        fn lessThan(_: void, a: RefRecord, b: RefRecord) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+    // What a table of these takes, many times over, and no more.
+    const memory = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(memory);
+    var bounded: std.heap.FixedBufferAllocator = .init(memory);
+    const bytes = try write(bounded.allocator(), .sha1, .{ .updates = .one(1), .refs = &refs, .logs = &.{} }, .{});
+    try std.testing.expect(bytes.len < 3 * refs.len * 4096);
+    const table = try Table.parse(bytes, .sha1);
+    try table.verify(gpa);
+    try std.testing.expect(try topBlocks(gpa, &table, .ref) > 3);
+    for (refs) |ref| {
+        var at = try table.seek(gpa, .ref, ref.name);
+        defer at.deinit();
+        try std.testing.expectEqualStrings(ref.name, (try at.nextRef() orelse return error.RefNotFound).name);
+    }
 }
 
 test "a table read from its file a block at a time reads what its bytes read" {

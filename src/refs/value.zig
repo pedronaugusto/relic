@@ -472,7 +472,8 @@ pub const ExpireOptions = struct {
     /// chain once entries between them are gone.
     rewrite: bool = false,
     /// git's `--updateref`: the ref is set to the newest kept entry's
-    /// new value. A symbolic ref, or a log nothing of which is kept,
-    /// leaves the ref as it is.
+    /// new value. A symbolic ref, a log nothing of which is kept, or a
+    /// newest kept entry that is the ref's deletion leaves the ref as it
+    /// is.
     update_ref: bool = false,
 };

@@ -7,7 +7,8 @@
 //!   `refs/tags/`, `refs/heads/`, `refs/remotes/` and
 //!   `refs/remotes/<name>/HEAD` — and `@` for `HEAD`;
 //! - `<ref>@{<n>}`, the reflog's n-th entry back, `@{<n>}` the current
-//!   branch's; `@{-<n>}`, the n-th branch checked out before;
+//!   branch's, or `HEAD`'s own when it is on none; `@{-<n>}`, the n-th
+//!   branch checked out before;
 //!   `<branch>@{upstream}` (`@{u}`) and `<branch>@{push}`;
 //! - `<rev>^<n>`, `<rev>~<n>`, `<rev>^{<type>}`, `<rev>^{}` and
 //!   `<rev>^{/<regex>}`, and `:/<regex>` from every ref and `HEAD`, with
@@ -40,6 +41,7 @@ const object = @import("../object/object.zig");
 const config_mod = @import("../config/config.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const commit_cache = @import("cache.zig");
 const refs_mod = @import("../refs/refs.zig");
 const rev_walk = @import("../walk/walk.zig");
@@ -412,14 +414,36 @@ const Resolver = struct {
         return null;
     }
 
-    /// The full ref name `name` resolves to, by the same rules.
-    fn dwimName(r: *Resolver, name: []const u8) Error!?[]const u8 {
+    /// A ref whose log is read, and what the ref holds now.
+    const Logged = struct { name: []const u8, oid: Oid };
+
+    /// The ref whose log `<name>@{<n>}` reads, or `null` for none: git's
+    /// `repo_dwim_log`. The first of the rules' refs that has a log, or
+    /// that ends at one that has; a ref without one is passed over.
+    fn dwimLog(r: *Resolver, name: []const u8) Error!?Logged {
         const rules = ref_names.rev_parse_rules;
         inline for (rules) |rule| {
             const full = try r.a.print(rule, .{name});
-            if (try r.refMaybe(full) != null) return full;
+            if (try r.resolvedRef(full)) |got| {
+                defer r.gpa.free(got.name);
+                if (try r.hasLog(full)) return .{ .name = full, .oid = got.oid };
+                if (!std.mem.eql(u8, got.name, full) and try r.hasLog(got.name)) return .{ .name = try r.a.dupe(u8, got.name), .oid = got.oid };
+            }
         }
         return null;
+    }
+
+    /// The ref whose log `@{<n>}` reads, whether it has one or not: the
+    /// branch `HEAD` is on, or `HEAD` when it is detached. `null` when that
+    /// branch is not there yet.
+    fn currentLog(r: *Resolver) Error!?Logged {
+        const got = (try r.resolvedRef("HEAD")) orelse return null;
+        defer r.gpa.free(got.name);
+        return .{ .name = try r.a.dupe(u8, got.name), .oid = got.oid };
+    }
+
+    fn hasLog(r: *Resolver, full: []const u8) Error!bool {
+        return r.src.refs.logExists(r.gpa, r.io, full) catch |err| return revisionError(err);
     }
 
     fn refMaybe(r: *Resolver, full: []const u8) Error!?Oid {
@@ -500,17 +524,15 @@ const Resolver = struct {
             @intCast(@min(n, std.math.maxInt(i64))) // clamped to i64's range
         else
             null;
-        // `@{<n>}` with nothing before it is the current branch's reflog;
-        // before it `@`, `@{-<n>}`, `@{upstream}` and `@{push}` stand for a
+        // Before it `@`, `@{-<n>}`, `@{upstream}` and `@{push}` stand for a
         // ref, as git's `repo_dwim_log` puts one in their place.
-        const full = if (base.len == 0)
-            try r.currentBranchRef()
-        else
-            (try r.dwimName(try r.substituteBranch(base))) orelse return error.BadRevision;
-        var log = r.src.refs.readLog(r.src.gpa, r.io, full) catch |err| return revisionError(err);
+        const logged = (if (base.len == 0) try r.currentLog() else try r.dwimLog(try r.substituteBranch(base))) orelse return error.BadRevision;
+        var log = r.src.refs.readLog(r.src.gpa, r.io, logged.name) catch |err| return revisionError(err);
         defer log.deinit();
-        if (log.entries.len == 0) return error.BadRevision;
-        if (at_time) |time| return r.reflogAt(full, log.entries, time);
+        // With no entry, the newest state is what the ref holds, and there
+        // is none before it and none at a date.
+        if (log.entries.len == 0) return if (at_time == null and n == 0) logged.oid else error.BadRevision;
+        if (at_time) |time| return reflogAt(logged.oid, log.entries, time);
         if (n == 0) return log.entries[log.entries.len - 1].new;
         if (n > log.entries.len) return error.BadRevision;
         // What the entry replaced: nothing where it made the ref. Where older
@@ -536,7 +558,7 @@ const Resolver = struct {
     /// of all and not made at `time` exactly, it is what the ref holds now;
     /// where every entry is later, it is what the oldest one replaced, or
     /// what it made where it created the ref.
-    fn reflogAt(r: *Resolver, full: []const u8, entries: []const refs_mod.LogEntry, time: i64) Error!Oid {
+    fn reflogAt(now: Oid, entries: []const refs_mod.LogEntry, time: i64) Oid {
         var newer_old: ?Oid = null;
         var i = entries.len;
         while (i > 0) {
@@ -547,7 +569,7 @@ const Resolver = struct {
                     if (!old.isZero()) return entry.new;
                 }
                 if (entry.who.when_secs == time) return entry.new;
-                return (try r.refMaybe(full)) orelse entry.new;
+                return now;
             }
             newer_old = entry.old;
         }
@@ -727,6 +749,12 @@ const Resolver = struct {
             const commit = try r.peelTo(base, .commit);
             return r.oneline(what[1..], commit);
         }
+        if (std.mem.eql(u8, what, "object")) {
+            // Whatever it is, it is here: a whole name is one object's
+            // without that.
+            _ = try r.typeOf(base);
+            return base;
+        }
         const want: Want = if (std.mem.eql(u8, what, "commit"))
             .commit
         else if (std.mem.eql(u8, what, "tree"))
@@ -735,8 +763,6 @@ const Resolver = struct {
             .blob
         else if (std.mem.eql(u8, what, "tag"))
             .tag
-        else if (std.mem.eql(u8, what, "object"))
-            return base
         else
             return error.BadRevision;
         return r.peelTo(base, want);
@@ -801,9 +827,17 @@ const Resolver = struct {
         if (std.mem.startsWith(u8, path, "./") or std.mem.startsWith(u8, path, "../")) return error.RelativePathUnsupported;
         var index = index_mod.Index.read(r.gpa, r.io, r.src.index.git_dir.?.get(), "index", r.src.index) catch |err| return revisionError(err);
         defer index.deinit();
+        // A name that ends in a slash is a directory's, which an index holds
+        // only where it holds the whole of it as one entry.
+        if (path.len == 0 or path[path.len - 1] == '/') return error.BadRevision;
         for (index.entries.items) |entry| {
             if (entry.stage == stage and std.mem.eql(u8, entry.path, path)) return entry.oid;
         }
-        return error.BadRevision;
+        // A file under such an entry is one of the index's too, as git finds
+        // by expanding it, at stage 0.
+        if (stage != 0) return error.BadRevision;
+        const above = sparse_index.containing(&index, path) orelse return error.BadRevision;
+        const found = (r.src.odb.treeEntry(r.io, above.oid, path[above.path.len..]) catch |err| return revisionError(err)) orelse return error.BadRevision;
+        return if (found.mode == .tree) error.BadRevision else found.oid;
     }
 };

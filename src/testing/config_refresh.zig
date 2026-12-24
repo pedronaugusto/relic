@@ -113,6 +113,76 @@ test "a global file the caller named is read again, whether or not it was there 
     try expectValue(&repo, "user.email", null);
 }
 
+test "a global file this process may not read is no file, and one it includes is an error" {
+    // A mode that refuses reading is POSIX's, and refuses no one as root.
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const closed: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0));
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[user]\n\tname = Ada\n[include]\n\tpath = more\n" });
+    try home.dir.writeFile(io, .{ .sub_path = "xdg", .data = "[user]\n\temail = ada@example.com\n" });
+    try home.dir.setFilePermissions(io, ".gitconfig", closed, .{});
+    try home.dir.setFilePermissions(io, "xdg", closed, .{});
+    const user: @import("../config/config.zig").Sources = .{
+        .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
+        .xdg = .{ .dir = .of(home.dir), .sub_path = "xdg" },
+    };
+    var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false, .user_config = user });
+    defer repo.deinit(io);
+    try expectValue(&repo, "user.name", null);
+    try expectValue(&repo, "user.email", null);
+    try testing.expect(!try repo.refreshConfig(io, .{}));
+
+    try home.dir.setFilePermissions(io, ".gitconfig", .default_file, .{});
+    try testing.expect(try repo.refreshConfig(io, .{}));
+    try expectValue(&repo, "user.name", "Ada");
+    try home.dir.setFilePermissions(io, ".gitconfig", closed, .{});
+    try testing.expect(try repo.refreshConfig(io, .{}));
+    try expectValue(&repo, "user.name", null);
+    try home.dir.setFilePermissions(io, ".gitconfig", .default_file, .{});
+
+    // git: "fatal: unable to access '.../more': Permission denied".
+    try home.dir.writeFile(io, .{ .sub_path = "more", .data = "" });
+    try home.dir.setFilePermissions(io, "more", closed, .{});
+    try expect.failure(error.AccessDenied, repo.refreshConfig(io, .{}));
+}
+
+test "a configuration file of any size open reads is read again by a refresh" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    // One comment longer than any limit below `max_file_bytes` there was.
+    const comment = try gpa.alloc(u8, (16 << 20) + 4096);
+    defer gpa.free(comment);
+    @memset(comment, '#');
+    comment[comment.len - 1] = '\n';
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = comment });
+    try git.exec(io, &.{ "config", "user.name", "Ada" });
+    const own = try git.dir.readFileAlloc(io, ".git/config", gpa, .unlimited);
+    defer gpa.free(own);
+    const long = try std.mem.concat(gpa, u8, &.{ comment, own });
+    defer gpa.free(long);
+    try git.writeFile(io, ".git/config", long);
+    const read = try git.line(io, &.{ "config", "user.name" });
+    defer gpa.free(read);
+    try testing.expectEqualStrings("Ada", read);
+
+    var repo = try Repository.open(gpa, io, git.dir, .{
+        .discover = false,
+        .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" } },
+    });
+    defer repo.deinit(io);
+    try expectValue(&repo, "user.name", "Ada");
+    try testing.expect(!try repo.refreshConfig(io, .{}));
+}
+
 test "a configuration the repository can no longer be opened with is refused, and the one held is kept" {
     const gpa = testing.allocator;
     const io = testing.io;

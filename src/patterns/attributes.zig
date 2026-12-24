@@ -35,6 +35,18 @@ const sorting = @import("../sorting.zig");
 /// Errors from loading attributes.
 pub const Error = Allocator.Error || aegis.own.ReadFileError;
 
+/// A file read as absent, and why (`Attrs.skipped`).
+pub const Skipped = struct {
+    /// Borrowed from the attributes.
+    source: []const u8,
+    /// Closed to this process, a link that leads round to itself, or
+    /// `error.StreamTooLong` past `Attrs.max_file_size`.
+    reason: Reason,
+
+    /// What a file is passed over for.
+    pub const Reason = Self.Error || fs.StatError;
+};
+
 /// What one attribute is set to.
 pub const State = union(enum) {
     /// `attr` — set.
@@ -177,10 +189,13 @@ pub const Attrs = struct {
     /// has loaded any.
     entered_dir: std.ArrayList(u8) = .empty,
     entered_any: bool = false,
-    /// Every `.gitattributes` came from one tree, `attr.tree`'s: `enter`
-    /// reads no file, and a tree's own attributes are not added
-    /// (`addTreeAttributes`), as git reads none but that tree's.
+    /// Every `.gitattributes` came from one tree, `attr.tree`'s: `enter` and
+    /// `addDirectory` read no file, `popTo` takes none away, and a tree's
+    /// own attributes are not added (`addTreeAttributes`), as git reads none
+    /// but that tree's.
     from_tree: bool = false,
+    /// Private: what `skipped` gives, in `arena`, each source once.
+    skips: std.ArrayList(Skipped) = .empty,
 
     /// An `[attr]name …` line: a name that expands to a list of
     /// assignments.
@@ -275,6 +290,23 @@ pub const Attrs = struct {
         level.storage.promote(attrs.gpa).deinit();
     }
 
+    /// The files that are there and count as absent, for a caller to warn of
+    /// as git warns and goes on: each once, the first found first.
+    pub fn skipped(attrs: *const Attrs) []const Skipped {
+        return attrs.skips.items;
+    }
+
+    fn skip(attrs: *Attrs, source: []const u8, reason: Skipped.Reason) Allocator.Error!void {
+        for (attrs.skips.items) |*known| {
+            if (!std.mem.eql(u8, known.source, source)) continue;
+            known.reason = reason;
+            return;
+        }
+        const a = attrs.arena.allocator();
+        try attrs.skips.ensureUnusedCapacity(a, 1);
+        attrs.skips.appendAssumeCapacity(.{ .source = try a.dupe(u8, source), .reason = reason });
+    }
+
     /// Let the macro at `at` hold for its name, over one defined before it
     /// in a file no higher. `macros_by_name` has room for it.
     fn nameMacro(attrs: *Attrs, at: usize) void {
@@ -291,7 +323,8 @@ pub const Attrs = struct {
     /// cheapest over paths in sorted order: only the directories that
     /// differ from the last call's are read. A directory whose file the
     /// caller loaded itself is not read again. `leave` gives back what this
-    /// loaded.
+    /// loaded; until then a file read once is not read again, so a caller
+    /// that keeps `attrs` past an operation leaves before the next.
     pub fn enter(attrs: *Attrs, io: Io, wt: Io.Dir, path: []const u8) Self.Error!void {
         if (attrs.from_tree) return;
         const dir = std.Io.Dir.path.dirnamePosix(path) orelse "";
@@ -350,7 +383,7 @@ pub const Attrs = struct {
             if (level.precedence == depth + 1 and std.mem.eql(u8, level.base, base)) return;
         }
         const before = attrs.levels.items.len;
-        try attrs.addDirectory(io, wt, base, depth);
+        try attrs.loadDirectory(io, wt, base, depth);
         if (attrs.levels.items.len > before) attrs.levels.items[before].entered = true;
     }
 
@@ -363,7 +396,9 @@ pub const Attrs = struct {
     }
 
     /// Load `info/attributes` from the common directory, at the highest
-    /// precedence, and the global file at the lowest.
+    /// precedence, and the global file at the lowest. As with every file
+    /// here, one this process may not read counts as absent, as git counts
+    /// it, and `skipped` lists it.
     pub fn loadGlobal(
         attrs: *Attrs,
         io: Io,
@@ -379,11 +414,21 @@ pub const Attrs = struct {
         try attrs.addFileIfPresent(io, common_dir, "info/attributes", "", "info/attributes", info_precedence, .follow);
     }
 
-    /// Load `<base>/.gitattributes`, if it is there.
+    /// Load `<base>/.gitattributes`, if it is there, for a caller walking
+    /// the working tree, which gives it back with `popTo`. What `enter`
+    /// loaded for paths asked about before goes (`leave`): it may be older
+    /// than the files the walk reads. Nothing is read where every
+    /// `.gitattributes` came from one tree (`from_tree`).
     ///
     /// `depth` is how far `base` is below the root of the working tree;
     /// deeper wins, so the precedence rises with it.
     pub fn addDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) Self.Error!void {
+        if (attrs.from_tree) return;
+        attrs.leave();
+        try attrs.loadDirectory(io, wt, base, depth);
+    }
+
+    fn loadDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) ErrorNamespace.Error!void {
         if (base.len == 0) return attrs.addFileIfPresent(io, wt, ".gitattributes", base, ".gitattributes", depth + 1, .no_follow);
         const path = try attrs.gpa.print("{s}/.gitattributes", .{base});
         defer attrs.gpa.free(path);
@@ -415,14 +460,17 @@ pub const Attrs = struct {
         if (links == .no_follow) {
             const found = (fs.statAt(io, dir, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => return,
+                else => return attrs.skip(source, err),
             }) orelse return;
             if (found.kind != .file) return;
         }
         var storage: std.heap.ArenaAllocator = .init(attrs.gpa);
         errdefer storage.deinit();
         const read = fs.readFileAlloc(storage.allocator(), io, dir, path, max_file_size) catch |err| switch (err) {
-            error.StreamTooLong => null,
+            error.StreamTooLong, error.AccessDenied, error.PermissionDenied, error.SymLinkLoop => blk: {
+                try attrs.skip(source, err);
+                break :blk null;
+            },
             else => |e| return e,
         };
         const bytes = read orelse return storage.deinit();
@@ -526,8 +574,10 @@ pub const Attrs = struct {
 
     /// Drop every level whose precedence is at or above `precedence` and
     /// below `info_precedence`, which is what a walk does on its way back
-    /// out of a directory.
+    /// out of a directory. The levels of one tree (`from_tree`) stay: no
+    /// walk loaded them.
     pub fn popTo(attrs: *Attrs, precedence: u32) void {
+        if (attrs.from_tree) return;
         var i: usize = 0;
         while (i < attrs.levels.items.len) {
             const level = attrs.levels.items[i];
@@ -1408,6 +1458,54 @@ test "a level takes its macros and its storage with it, and a lookup keeps what 
                 try std.testing.expectEqualStrings(theirs, ours.items);
             }
         }
+    }
+}
+
+test "an attributes file closed to the process counts as absent, and is named once" {
+    // A mode that refuses reading is POSIX's, and refuses no one as root.
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    const testgit = @import("../testing/git.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try testgit.requireGit(gpa, io);
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const sources = [_][]const u8{ "own", ".git/info/attributes", ".gitattributes", "sub/.gitattributes" };
+    try repo.dir.createDirPath(io, ".git/info");
+    for (sources, 0..) |path, i| {
+        const text = try gpa.print("*.txt a{d}\n", .{i});
+        defer gpa.free(text);
+        try repo.writeFile(io, path, text);
+    }
+    try repo.setConfig(io, "core.attributesFile", "own");
+    var common = try repo.gitDir(io);
+    defer common.close(io);
+    for (sources) |path| {
+        errdefer std.debug.print("closed: {s}\n", .{path});
+        try repo.dir.setFilePermissions(io, path, @fromBackingInt(@as(std.posix.mode_t, 0)), .{});
+        defer repo.dir.setFilePermissions(io, path, .default_file, .{}) catch {};
+        // git warns "unable to access '<path>': Permission denied".
+        const theirs = try repo.run(io, &.{ "check-attr", "a0", "a1", "a2", "a3", "--", "sub/x.txt" });
+        defer gpa.free(theirs);
+        var attrs: Attrs = try .init(gpa, .{});
+        defer attrs.deinit();
+        try attrs.loadGlobal(io, common, "own", repo.dir);
+        try attrs.enter(io, repo.dir, "sub/x.txt");
+        // Read again, as each operation reads them, it is still one file.
+        try attrs.addDirectory(io, repo.dir, "", 0);
+        try attrs.addDirectory(io, repo.dir, "sub", 1);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const found = try attrs.lookup(arena.allocator(), "sub/x.txt", .file);
+        var ours: std.ArrayList(u8) = .empty;
+        defer ours.deinit(gpa);
+        for ([_][]const u8{ "a0", "a1", "a2", "a3" }) |name| {
+            try ours.print(gpa, "sub/x.txt: {s}: {s}\n", .{ name, if (found.isSet(name)) "set" else "unspecified" });
+        }
+        try std.testing.expectEqualStrings(theirs, ours.items);
+        try expect.equal(1, attrs.skipped().len);
+        try std.testing.expect(std.mem.endsWith(u8, path, attrs.skipped()[0].source));
+        try expect.equal(error.AccessDenied, attrs.skipped()[0].reason);
     }
 }
 

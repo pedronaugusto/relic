@@ -119,10 +119,11 @@ pub fn releasePending(io: Io, tx: *refs.Transaction) void {
 pub const Compaction = engine.Compaction;
 /// Compact the stack in `parent`'s `reftable` directory.
 ///
-/// The stack's lock is held throughout, and each table being merged is
-/// locked as git locks it, by `<table>.lock`; a table another process has
-/// locked -- a git compacting it already -- ends the run there, and only
-/// the newer tables past it are merged, as git's best-effort rule does.
+/// The stack's lock is held while the tables are chosen and while the merged
+/// one takes their place, and each table being merged is locked as git locks
+/// it, by `<table>.lock`; a table another process has locked -- a git
+/// compacting it already -- ends the run there, and only the newer tables
+/// past it are merged, as git's best-effort rule does.
 pub const CompactInputs = engine.CompactInputs;
 
 pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, options: Options) refs.TransactionError!void {

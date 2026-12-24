@@ -15,6 +15,7 @@ const Self = @This();
 
 const std = @import("std");
 const aegis = @import("aegis");
+const fs = @import("../../fs/fs.zig");
 const input = @import("../input.zig");
 const SecretBytes = aegis.SecretBytes;
 const reactor = @import("reactor");
@@ -71,19 +72,19 @@ pub const max_request = 1 << 20;
 pub fn defaultSocket(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) (Allocator.Error || Io.Cancelable)!?[]const u8 {
     const home = environ.get("HOME");
     if (home) |h| {
-        const old = try Io.Dir.path.join(arena, &.{ h, ".git-credential-cache" });
+        const old = try fs.beneath(arena, h, ".git-credential-cache");
         if (Io.Dir.cwd().statFile(io, old, .{})) |st| {
-            if (st.kind == .directory) return try Io.Dir.path.join(arena, &.{ old, "socket" });
+            if (st.kind == .directory) return try fs.beneath(arena, old, "socket");
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {},
         }
     }
     if (environ.get("XDG_CACHE_HOME")) |xdg| if (xdg.len != 0) {
-        return try Io.Dir.path.join(arena, &.{ xdg, "git", "credential", "socket" });
+        return try fs.beneath(arena, xdg, "git/credential/socket");
     };
     const h = home orelse return null;
-    return try Io.Dir.path.join(arena, &.{ h, ".cache", "git", "credential", "socket" });
+    return try fs.beneath(arena, h, ".cache/git/credential/socket");
 }
 
 /// What a client sends.

@@ -196,6 +196,8 @@ pub const Conversion = struct {
 /// configuration sets as any other's. The zero value has no attributes or
 /// configuration: every file is `default`'s, binary by its bytes.
 pub const Drivers = struct {
+    /// A path asked about leaves its directories entered (`Attrs.enter`)
+    /// for the next one.
     attrs: ?*attributes.Attrs = null,
     /// The working tree whose `.gitattributes` are read on the way down to
     /// a path, which its owner keeps open; `null` reads only what `attrs`

@@ -70,6 +70,9 @@ pub const Remote = struct {
         defer dir.close(io);
         var open_options = options;
         open_options.discover = false;
+        // Its objects and refs are there to be read whatever has become of
+        // its working tree.
+        open_options.core_worktree = .optional;
         const repo = repo_mod.Repository.open(gpa, io, dir, open_options) catch |err| switch (err) {
             error.NotARepository => return error.NotARepository,
             else => |e| return e,

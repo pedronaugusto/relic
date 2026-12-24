@@ -2939,6 +2939,108 @@ test "attr.tree reads the attributes from a tree in place of the working tree's,
     }
 }
 
+/// `git add -A` in a copy of `git`, and `addAll` in it with `state`: the
+/// blobs the two indexes name are the same.
+fn expectAddsAlike(gpa: std.mem.Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Repository, state: *repo_mod.Repository.WorktreeState) !void {
+    var theirs = try testgit.Repo.copyOfUnrefreshed(gpa, io, git);
+    defer theirs.deinit();
+    try theirs.exec(io, &.{ "add", "-A" });
+    {
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
+        try locked.commit(io);
+    }
+    const want = try theirs.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(want);
+    const got = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "with attr.tree an add and a status take that tree's attributes through the whole walk, and again after it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // The tree has attributes, or none at all, where the working tree has.
+    for ([_]bool{ true, false }) |named| {
+        errdefer std.debug.print("the tree has attributes: {}\n", .{named});
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        if (named) try git.writeFile(io, "sub/.gitattributes", "*.txt text\n");
+        try git.writeFile(io, "plain", "x\n");
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-qm", "one" });
+        try git.exec(io, &.{ "tag", "one" });
+        try git.setConfig(io, "attr.tree", "one");
+        try git.writeFile(io, ".gitattributes", "*.txt text\n");
+        try git.writeFile(io, "sub/.gitattributes", "*.txt -text\n");
+        for ([_][]const u8{ "a.txt", "a/x.txt", "sub/x.txt", "z/x.txt" }) |path| try git.writeFile(io, path, "one\r\ntwo\r\n");
+
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        try expectAddsAlike(gpa, io, &git, &repo, &state);
+        {
+            var index = try repo.openIndex(io);
+            defer index.deinit();
+            var result = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .programs = null });
+            defer result.deinit();
+            for (result.entries) |entry| try expect.equal(worktree.Change.unmodified, entry.unstaged);
+        }
+        // The same state serves the next one.
+        for ([_][]const u8{ "a.txt", "sub/x.txt" }) |path| try git.writeFile(io, path, "three\r\nfour\r\n");
+        try expectAddsAlike(gpa, io, &git, &repo, &state);
+    }
+}
+
+test "an add and a status read the .gitattributes there are now, not those a lookup before them entered" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, ".gitattributes", "* -text\n");
+    try git.writeFile(io, "sub/.gitattributes", "*.x -text\n");
+    try git.writeFile(io, "f", "one\r\n");
+    try git.writeFile(io, "sub/g.x", "one\r\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-qm", "one" });
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+
+    // As a diff's driver looks a path up, and leaves its directories in.
+    try state.attributes.enter(io, git.dir, "sub/g.x");
+    try git.writeFile(io, ".gitattributes", "* text=auto\n");
+    try git.writeFile(io, "sub/.gitattributes", "");
+    try git.writeFile(io, "f", "one\r\ntwo\r\n");
+    try git.writeFile(io, "sub/g.x", "one\r\ntwo\r\n");
+    try expectAddsAlike(gpa, io, &git, &repo, &state);
+
+    // A status that asks a file monitor goes path by path: nothing it
+    // entered stays for the next.
+    for ([_][]const u8{ "* -text\n", "* text=auto\n" }) |attributes_text| {
+        try git.writeFile(io, ".gitattributes", attributes_text);
+        // Written again, so its time says nothing and its content decides.
+        try git.writeFile(io, "f", "one\r\ntwo\r\n");
+        const theirs = try git.run(io, &.{ "status", "--porcelain", "--no-renames", "-uno" });
+        defer gpa.free(theirs);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        index.fsmonitor_token = try gpa.dupe(u8, "token");
+        index.fsmonitor_refreshed = true;
+        var result = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .untracked = .no, .programs = null });
+        defer result.deinit();
+        for (result.entries) |entry| {
+            if (!std.mem.eql(u8, entry.path, "f")) continue;
+            const git_says = std.mem.find(u8, theirs, "MM f\n") != null or std.mem.find(u8, theirs, " M f\n") != null;
+            try expect.equal(git_says, entry.unstaged == .modified);
+        }
+        try std.testing.expect(!state.attributes.entered_any);
+    }
+}
+
 test "attr.tree=HEAD gives a bare repository the attributes of its head, as git documents it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

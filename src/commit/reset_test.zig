@@ -412,6 +412,56 @@ test "a reset in a sparse checkout keeps what is outside the cone off the disk, 
     }
 }
 
+test "a reset and a merge leave a file outside the cone alone where such files are expected, as git's do" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "--no-sparse-index", "--sparse-index" }) |kind| {
+        errdefer std.log.err("with {s}", .{kind});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, coneScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "sparse-checkout", "set", "--cone", kind, "a" });
+            try r.exec(io, &.{ "config", "sparse.expectFilesOutsideOfPatterns", "true" });
+            // Both are marked: one `topic` changes, and one it adds.
+            try r.writeFile(io, "b/x", "mine\n");
+            try r.writeFile(io, "b/new", "mine too\n");
+            try r.writeFile(io, "a/f", "changed\n");
+        }
+        // What `git reset --hard` does to the index and the files.
+        try pair.git.exec(io, &.{ "read-tree", "-u", "--reset", "HEAD" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            try reset.toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = (try repo.headTree(io)).?, .mode = .hard, .grants = .none });
+            try locked.commit(io);
+        }
+        try history.expectSameState(&pair, io, &.{}, &main_logs);
+        try expectFile(io, &pair.ours, "b/x", "mine\n");
+
+        // A merge that changes both, stopped elsewhere, and its abort.
+        try stopMerge(&pair, io);
+        try history.expectSameState(&pair, io, &merge_state, &main_logs);
+        try expectFile(io, &pair.ours, "b/x", "mine\n");
+        try abortMerge(&pair, io);
+        try expectFile(io, &pair.ours, "b/x", "mine\n");
+
+        const topic = try pair.ours.line(io, &.{ "rev-parse", "topic" });
+        defer gpa.free(topic);
+        try pair.git.exec(io, &.{ "reset", "-q", "--merge", topic });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            try sequencer.resetMerge(gpa, io, &repo, try hash.Oid.parse(.sha1, topic), .{ .who = history.who, .grants = .none });
+        }
+        try history.expectSameState(&pair, io, &.{"ORIG_HEAD"}, &main_logs);
+        try expectFile(io, &pair.ours, "b/x", "mine\n");
+        try expectFile(io, &pair.ours, "b/new", "mine too\n");
+    }
+}
+
 /// How many paths a hard reset to `HEAD` stats with `files` tracked files,
 /// every one as the index has it.
 fn statsOfHardReset(gpa: std.mem.Allocator, io: Io, files: usize) !usize {

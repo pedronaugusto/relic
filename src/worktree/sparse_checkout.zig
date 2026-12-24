@@ -490,7 +490,7 @@ const Op = struct {
         defer locked.deinit(io);
         const index = &locked.index;
         var unmarked: u32 = 0;
-        if (op.state.enabled and !try repo.configuration().getBool("sparse.expectfilesoutsideofpatterns", false)) {
+        if (try sparse_index.unmarksPresent(repo.configuration())) {
             unmarked = try sparse_index.clearSkipFromPresent(repo.allocator(), io, repo.workDirectory().?, index, repo.objectDatabase());
         }
 

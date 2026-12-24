@@ -436,7 +436,7 @@ fn carry(
     for (changes) |path| {
         if (desired.get(path).? == null or changed.skipped.contains(path)) continue;
         if (index.find(path)) |entry| {
-            if (!conflicted.contains(path) and try staysOut(io, wt, entry.*)) continue;
+            if (!conflicted.contains(path) and try staysOut(io, wt, entry.*, &left_out)) continue;
         }
         try writes.append(arena, path);
     }
@@ -465,7 +465,7 @@ fn carry(
     };
 
     try replaced.remove(io, wt);
-    const outcome_removed = try removeGone(io, wt, index, changes, &desired, rules);
+    const outcome_removed = try removeGone(io, wt, index, .{ .changes = changes, .desired = &desired, .left_out = &left_out }, rules);
     var write_rules = rules;
     write_rules.attrs = &write_attrs;
     var stats: std.StringHashMapUnmanaged(fs.Stat) = .empty;
@@ -517,7 +517,9 @@ fn carry(
 const Changed = struct {
     /// All of them, sorted.
     paths: [][]const u8,
-    /// Those the working tree takes, with what the merged tree has there.
+    /// Those the working tree takes, with what the merged tree has there:
+    /// not a clean change to a file that may be on the disk whatever its
+    /// entry's mark says (`LeftOut.strays`).
     updates: Desired,
     /// Those new to the index that the sparse patterns leave out of the
     /// working tree. A conflict is brought in, because someone has to
@@ -528,9 +530,13 @@ const Changed = struct {
         var updates: Desired = .empty;
         var skipped: std.StringHashMapUnmanaged(void) = .empty;
         for (desired.keys(), desired.values()) |path, want| {
-            if (want != null and index.find(path) == null and !conflicted.contains(path) and left_out.names(path)) {
+            if (!conflicted.contains(path)) if (index.find(path)) |entry| {
+                if (entry.skip_worktree and left_out.strays) continue;
+            } else if (want != null and left_out.names(path)) {
                 try skipped.put(arena, path, {});
-            } else try updates.put(arena, path, want);
+                continue;
+            };
+            try updates.put(arena, path, want);
         }
         const paths = try arena.dupe([]const u8, desired.keys());
         order.bytes([]const u8, paths);
@@ -607,16 +613,17 @@ fn verifyConversions(
 /// Remove what the merge takes away, last path first, so that a directory
 /// the merge turns into a file is gone before the file is written. How
 /// many went.
-fn removeGone(io: Io, wt: Io.Dir, index: *const Index, changes: []const []const u8, desired: *const Desired, rules: worktree.Rules) Error!u32 {
+fn removeGone(io: Io, wt: Io.Dir, index: *const Index, inputs: struct { changes: []const []const u8, desired: *const Desired, left_out: *const LeftOut }, rules: worktree.Rules) Error!u32 {
+    const changes = inputs.changes;
     var removed: u32 = 0;
     var i = changes.len;
     while (i > 0) {
         i -= 1;
         const path = changes[i];
-        if (desired.get(path).? != null) continue;
+        if (inputs.desired.get(path).? != null) continue;
         // A path the merge removes is one ours, and so the index, has.
         const entry = index.find(path).?;
-        if (try staysOut(io, wt, entry.*)) continue;
+        if (try staysOut(io, wt, entry.*, inputs.left_out)) continue;
         if (entry.mode == .gitlink) {
             try worktree.removeGitlink(io, wt, path, rules);
             removed += 1;
@@ -666,6 +673,9 @@ pub const LeftOut = struct {
 
     /// `core.sparseCheckout`.
     enabled: bool = false,
+    /// `sparse.expectFilesOutsideOfPatterns` in a sparse checkout: a file on
+    /// the disk that its entry's mark says is not there is left alone.
+    strays: bool = false,
     /// `null` where nothing says which paths are out, and none is.
     patterns: ?sparse.Patterns = null,
 
@@ -673,7 +683,7 @@ pub const LeftOut = struct {
     pub fn read(gpa: Allocator, io: Io, repo: *Repository) ErrorNamespace.Error!LeftOut {
         const config = repo.configuration();
         if (!try config.getBool("core.sparsecheckout", false)) return .{};
-        return .{ .enabled = true, .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{
+        return .{ .enabled = true, .strays = !try sparse_index.unmarksPresent(config), .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{
             .case_fold = repo.settings().ignore_case,
             .cone = try config.getBool("core.sparsecheckoutcone", false),
         }) };
@@ -693,12 +703,13 @@ pub const LeftOut = struct {
 
 /// Whether `entry` is marked `skip-worktree` and a clean change to it
 /// leaves the working tree alone: it has no file there, or it is a
-/// submodule's. A file that is there, which the check found as the index
-/// has it, changes with the index, as git changes it. An abort puts back
-/// what a merge changed by the same rule.
-pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry) Error!bool {
+/// submodule's, or a file there is expected (`LeftOut.strays`). Any other
+/// that is there, which the check found as the index has it, changes with
+/// the index, as git changes it. An abort puts back what a merge changed by
+/// the same rule.
+pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry, left_out: *const LeftOut) Error!bool {
     if (!entry.skip_worktree) return false;
-    if (entry.mode == .gitlink) return true;
+    if (entry.mode == .gitlink or left_out.strays) return true;
     if (!try worktree.realLeadingPath(io, wt, entry.path)) return true;
     return try fs.statAt(io, wt, entry.path) == null;
 }

@@ -1284,6 +1284,8 @@ pub fn isBinary(bytes: []const u8) bool {
 /// `configured`, which is `core.whitespace` as `configured` reads it into
 /// `Options.whitespace_rule`.
 pub const WhitespaceRule = struct {
+    /// A path asked about leaves its directories entered (`Attrs.enter`)
+    /// for the next one.
     attrs: ?*attributes.Attrs = null,
     /// The working tree whose `.gitattributes` are read on the way down to
     /// a path, which its owner keeps open; `null` reads only what `attrs`

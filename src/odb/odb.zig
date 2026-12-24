@@ -233,6 +233,8 @@ pub const Odb = struct {
         /// Each replaced object and what is read for it, once `lister` has
         /// listed them.
         map: ?Oid.Map(Oid) = null,
+        /// How many times `lister` has listed them.
+        listings: u64 = 0,
 
         /// What lists them: a node its owner embeds, found again from the
         /// node by `@fieldParentPtr`.
@@ -278,6 +280,7 @@ pub const Odb = struct {
             errdefer map.deinit(gpa);
             try lister.list(io, gpa, &map);
             r.map = map;
+            r.listings += 1;
         }
         return if (r.map.?.count() == 0) null else &r.map.?;
     }
@@ -287,6 +290,13 @@ pub const Odb = struct {
     /// records are the replaced commits' own.
     pub fn replacing(odb: *Odb, io: Io) ErrorNamespace.Error!bool {
         return try odb.replaceMap(io) != null;
+    }
+
+    /// Which replacements reads take now, for whoever keeps what it read: a
+    /// number that is another one once they are listed again, and 0 while
+    /// reads take none.
+    pub fn replacementListing(odb: *Odb, io: Io) ErrorNamespace.Error!u64 {
+        return if (try odb.replacing(io)) odb.replacements.listings else 0;
     }
 
     fn receptionRead(source: *database.Source, io: Io, oid: Oid) policy_mod.Error!database.Read {

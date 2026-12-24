@@ -178,6 +178,13 @@ pub const Gitmodules = struct {
     /// configuration's.
     fetch_recurse: ?[]const u8 = null,
     fetch_jobs: ?[]const u8 = null,
+    /// Where in `submodules` each name and each path is, the path's last
+    /// claimant: whoever wrote the tree chose how many there are, so no
+    /// look-up reads the list.
+    by_name: Places = .empty,
+    by_path: Places = .empty,
+
+    const Places = std.StringHashMapUnmanaged(usize);
 
     /// No submodules at all, which is what a missing file reads as.
     pub fn empty(gpa: Allocator) Gitmodules {
@@ -196,6 +203,7 @@ pub const Gitmodules = struct {
         defer config.deinit();
 
         var submodules: std.ArrayList(Submodule) = .empty;
+        var by_name: Places = .empty;
         var refused: std.ArrayList(Refused) = .empty;
         var fetch_recurse: ?[]const u8 = null;
         var fetch_jobs: ?[]const u8 = null;
@@ -216,13 +224,12 @@ pub const Gitmodules = struct {
                 try refused.append(arena, .{ .name = name, .key = key, .value = value, .reason = .suspicious_name });
                 continue;
             }
-            const sub = blk: {
-                for (submodules.items) |*existing| {
-                    if (std.mem.eql(u8, existing.name, name)) break :blk existing;
-                }
+            const place = try by_name.getOrPut(arena, name);
+            if (!place.found_existing) {
+                place.value_ptr.* = submodules.items.len;
                 try submodules.append(arena, .{ .name = name });
-                break :blk &submodules.items[submodules.items.len - 1];
-            };
+            }
+            const sub = &submodules.items[place.value_ptr.*];
 
             if (std.mem.eql(u8, key, "path") or std.mem.eql(u8, key, "url")) {
                 const v = value orelse return error.MissingValue;
@@ -256,6 +263,12 @@ pub const Gitmodules = struct {
                 sub.fetch_recurse = try FetchRecurse.parse(value);
             }
         }
+        var by_path: Places = .empty;
+        for (submodules.items, 0..) |sub, i| {
+            const place = try by_path.getOrPut(arena, sub.path orelse continue);
+            if (place.found_existing and submodules.items[place.value_ptr.*].path_set_at > sub.path_set_at) continue;
+            place.value_ptr.* = i;
+        }
         return .{
             .gpa = gpa,
             .arena = arena_instance.state,
@@ -263,6 +276,8 @@ pub const Gitmodules = struct {
             .refused = refused.items,
             .fetch_recurse = fetch_recurse,
             .fetch_jobs = fetch_jobs,
+            .by_name = by_name,
+            .by_path = by_path,
         };
     }
 
@@ -275,22 +290,13 @@ pub const Gitmodules = struct {
 
     /// The submodule named `name`, or `null`.
     pub fn byName(g: *const Gitmodules, name: []const u8) ?*const Submodule {
-        for (g.submodules) |*sub| {
-            if (std.mem.eql(u8, sub.name, name)) return sub;
-        }
-        return null;
+        return &g.submodules[g.by_name.get(name) orelse return null];
     }
 
     /// The submodule whose `path` is `path`, or `null`. Where two claim it,
     /// the one that claimed it last.
     pub fn byPath(g: *const Gitmodules, path: []const u8) ?*const Submodule {
-        var found: ?*const Submodule = null;
-        for (g.submodules) |*sub| {
-            const p = sub.path orelse continue;
-            if (!std.mem.eql(u8, p, path)) continue;
-            if (found == null or sub.path_set_at > found.?.path_set_at) found = sub;
-        }
-        return found;
+        return &g.submodules[g.by_path.get(path) orelse return null];
     }
 };
 
@@ -502,6 +508,42 @@ test "two sections naming one path: the later claim owns it" {
     );
     defer g.deinit();
     try testing.expectEqualStrings("second", g.byPath("shared").?.name);
+}
+
+test "a hundred thousand submodules are read, and each is found, without reading the list for it" {
+    const gpa = testing.allocator;
+    const count = 100_000;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    // The lists read once for each name would keep this busy for minutes.
+    for (0..count) |i| try text.print(gpa, "[submodule \"n{d}\"]path=p{d}\n", .{ i, i });
+    var g = try Gitmodules.parse(gpa, text.items);
+    defer g.deinit();
+    try expect.equal(@as(usize, count), g.submodules.len);
+    for (g.submodules, 0..) |*sub, i| {
+        var buffer: [16]u8 = undefined;
+        try expect.equal(@as(?*const Submodule, sub), g.byPath(try std.mem.print(&buffer, "p{d}", .{i})));
+        try expect.equal(@as(?*const Submodule, sub), g.byName(try std.mem.print(&buffer, "n{d}", .{i})));
+    }
+}
+
+test "a path taken from a submodule by a later claim is the later one's, and one that moved away claims nothing" {
+    var g = try Gitmodules.parse(testing.allocator,
+        \\[submodule "first"]
+        \\    path = shared
+        \\[submodule "second"]
+        \\    path = shared
+        \\[submodule "first"]
+        \\    path = shared
+        \\[submodule "second"]
+        \\    path = own
+        \\    path = own-moved
+        \\
+    );
+    defer g.deinit();
+    try testing.expectEqualStrings("first", g.byPath("shared").?.name);
+    try testing.expectEqualStrings("second", g.byPath("own-moved").?.name);
+    try testing.expect(g.byPath("own") == null);
 }
 
 test "a quoted name's escapes are undone" {

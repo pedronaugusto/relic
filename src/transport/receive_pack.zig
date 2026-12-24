@@ -62,6 +62,7 @@ const hooks = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
+const repo_head = @import("../repo/head.zig");
 const decimal = @import("../text.zig").decimal;
 const abbrev = @import("../odb/abbrev.zig");
 const progress_mod = @import("../report.zig").progress;
@@ -1643,22 +1644,25 @@ pub const Server = struct {
     }
 
     /// A working tree with a branch checked out: its path and its git
-    /// directory, absolute, and whether it is a linked one.
-    const CheckedOut = struct { path: []const u8, git_dir: []const u8, linked: bool };
+    /// directory, absolute, and whether it is the one `remote` has open.
+    const CheckedOut = struct { path: []const u8, git_dir: []const u8, open: bool };
 
     /// The working tree of this repository that has the branch `name`
     /// checked out: git's `find_shared_symref` over its worktrees, the
-    /// main one first.
+    /// main one first, whichever of them or of their git directories the
+    /// push came to.
     fn checkedOut(s: *Server, arena: Allocator, name: []const u8) Self.Error!?CheckedOut {
         if (!std.mem.startsWith(u8, name, "refs/heads/")) return null;
-        if (!s.remote.repo.isBare()) {
-            if (try s.remote.repo.refStore().currentBranch(arena, s.io)) |branch| {
-                if (std.mem.eql(u8, branch, name["refs/heads/".len..])) return .{
-                    .path = try realPath(arena, s.io, s.remote.repo.topDirectory()),
-                    .git_dir = try realPath(arena, s.io, s.remote.repo.gitDirectory()),
-                    .linked = false,
-                };
-            }
+        const repo = &s.remote.repo;
+        if (!repo.isMainBare()) main: {
+            const head = try repo.refStore().read(arena, s.io, "main-worktree/HEAD") orelse break :main;
+            if (head != .symbolic or !std.mem.eql(u8, head.symbolic, name)) break :main;
+            const opened = if (repo.isLinkedWorktree()) null else repo.workDirectory();
+            return .{
+                .path = if (opened) |work| try realPath(arena, s.io, work) else try repo_head.mainWorktreePath(arena, s.io, repo) orelse return error.ProtocolError,
+                .git_dir = try realPath(arena, s.io, repo.commonDirectory()),
+                .open = opened != null,
+            };
         }
         var listing = s.remote.repo.listWorktrees(s.io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1673,7 +1677,7 @@ pub const Server = struct {
                 return .{
                     .path = try arena.dupe(u8, entry.path),
                     .git_dir = try Io.Dir.path.join(arena, &.{ common, "worktrees", entry.name }),
-                    .linked = true,
+                    .open = false,
                 };
             }
         }
@@ -1706,19 +1710,23 @@ pub const Server = struct {
     fn pushToDeploy(s: *Server, new: Oid, wt: CheckedOut) Self.Error!?[]const u8 {
         var opened: ?repo_mod.Repository = null;
         defer if (opened) |*r| r.deinit(s.io);
-        const repo: *repo_mod.Repository = if (wt.linked) blk: {
+        const repo: *repo_mod.Repository = if (wt.open) &s.remote.repo else blk: {
             var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return "Up-to-date check failed",
             };
             defer dir.close(s.io);
-            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{}) catch |err| switch (err) {
+            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{
+                .discover = false,
+                .ownership = .trust,
+                .user_config = s.remote.repo.configuration().sources,
+            }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => return "Up-to-date check failed",
             };
             break :blk &opened.?;
-        } else &s.remote.repo;
+        };
 
         // What is there is compared and what comes is written through the
         // filters of the repository checked out here.

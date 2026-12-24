@@ -495,6 +495,11 @@ pub const Store = struct {
         var entries: std.ArrayList(Named) = .empty;
         var broken: std.ArrayList(Broken) = .empty;
 
+        // The loose refs first: a pack puts a ref in `packed-refs` before it
+        // removes the ref's file, so one that is in neither for the length
+        // of this call was never there.
+        try store.walkLoose(arena, io, &entries, &broken, prefix);
+
         {
             var held = try store.acquirePacked(io);
             defer held.release(io);
@@ -515,8 +520,6 @@ pub const Store = struct {
                 });
             }
         }
-
-        try store.walkLoose(arena, io, &entries, &broken, prefix);
 
         try sorting.stable(Named, gpa, entries.items, {}, lessThanNamed);
         try sorting.stable(Broken, gpa, broken.items, {}, lessThanBroken);
@@ -653,17 +656,11 @@ pub const Store = struct {
                 continue;
             }
             if (!std.mem.startsWith(u8, child_path, prefix)) continue;
-            if (!isRefName(child_path)) {
-                try broken.append(arena, .{ .name = child_path, .why = badName(child_path) });
-                continue;
-            }
-            // The last component of a name `isRefName` takes, which the file
-            // is under `dir`.
-            const file = names.checked(entry.name, .ref) catch {
+            const ref = names.checked(child_path, .ref) catch {
                 try broken.append(arena, .{ .name = child_path, .why = badName(child_path) });
                 continue;
             };
-            const target = (store.readLooseAt(arena, io, dir, file) catch |err| switch (err) {
+            const target = (store.readLooseAt(arena, io, dir, names.fileOf(ref)) catch |err| switch (err) {
                 error.MalformedRef => {
                     try broken.append(arena, .{ .name = child_path, .why = .bad_content });
                     continue;
@@ -1217,6 +1214,9 @@ pub const Store = struct {
         const newest = try reflog.expire(gpa, io, dir, keeper, .{ .ref = name, .kind = store.objectFormat(), .shared = store.sharedPermissions(), .sync = store.referenceSync(), .rewrite = options.rewrite, .pid_file = store.locks().pid_file });
         if (!options.update_ref) return;
         const oid = newest orelse return;
+        // The newest entry kept is of the ref's deletion: git's
+        // `!is_null_oid(&cb.last_kept_oid)`.
+        if (oid.isZero()) return;
         if (try store.readLoose(gpa, io, ref)) |own| switch (own) {
             .direct => {},
             .symbolic => |target| {
@@ -1535,8 +1535,11 @@ pub const Store = struct {
     /// under its lock, as git does, beside any packed ref already there;
     /// a reftable writes them as one table. A name the store already has,
     /// loose or packed or in a table, is `RefAlreadyExists`, and a name
-    /// twice `DuplicateEdit`; either way nothing is written. Every name is
-    /// one the worktrees share.
+    /// twice `DuplicateEdit`; either way nothing is written. A name beside
+    /// one under it, `refs/heads/a` and `refs/heads/a/b`, is
+    /// `RefNameConflict` in a reftable, and `packed-refs` takes both, as
+    /// git's clone has it in each format. Every name is one the worktrees
+    /// share.
     ///
     /// `runner`'s `reference-transaction` is told `preparing` and
     /// `prepared`, and in the files format both again for the transaction
@@ -2494,11 +2497,15 @@ pub const Transaction = struct {
             try tx.reserve(chain.items.len - 1);
             const target_at = tx.edits.items.len;
             const final_name = try tx.ownName(final);
+            // Its words go with the edit, which every log line on the way
+            // takes them from.
+            tx.edits.items[i].message = null;
             tx.place(.{
                 .name = final_name.name,
                 .ref = final_name.ref,
                 .new = e.new,
                 .expected = e.expected,
+                .message = e.message,
                 .untold_old = e.untold_old,
                 .origin = i,
             });

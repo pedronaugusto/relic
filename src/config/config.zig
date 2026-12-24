@@ -293,7 +293,9 @@ pub const Sources = struct {
     /// The system file, if any.
     system: ?Path = null,
     /// `$XDG_CONFIG_HOME/git/config` (`~/.config/git/config`), if any: a
-    /// global file read before `global`, whose values win over it.
+    /// global file read before `global`, whose values win over it. Either of
+    /// the two that this process may not read counts as not there, as git
+    /// counts it; any other file, one they include among them, is an error.
     xdg: ?Path = null,
     /// The global file, if any: `~/.gitconfig`, or `GIT_CONFIG_GLOBAL`.
     global: ?Path = null,
@@ -314,6 +316,12 @@ pub const Sources = struct {
     /// such a path is refused and such a condition does not hold.
     /// `Locations.sources` fills it.
     home: ?[]const u8 = null,
+    /// The person's git directory, `$XDG_CONFIG_HOME/git` or
+    /// `~/.config/git`: where the `ignore` and `attributes` files stand
+    /// that a repository reads while `core.excludesFile` and
+    /// `core.attributesFile` name none (`Config.getPathOrDefault`). Without
+    /// it neither is read. `Locations.sources` fills it.
+    xdg_dir: ?[]const u8 = null,
 
     /// A name in full and its value; `null` is a bare name, which reads as
     /// true.
@@ -430,6 +438,9 @@ pub const Config = struct {
         sub_path: []const u8,
         /// A digest of what it held; `null` when it was not there.
         digest: ?Digest,
+        /// Whether a file closed to this process counts as not there: the
+        /// person's own two, and no other.
+        may_be_closed: bool = false,
 
         pub const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
@@ -470,8 +481,8 @@ pub const Config = struct {
         switch (plan) {
             .sources => |sources| {
                 if (sources.system) |p| _ = try config.addFile(io, p, .{ .level = .system });
-                if (sources.xdg) |p| _ = try config.addFile(io, p, .{ .level = .global });
-                if (sources.global) |p| _ = try config.addFile(io, p, .{ .level = .global });
+                if (sources.xdg) |p| _ = try config.addFile(io, p, .{ .level = .global, .may_be_closed = true });
+                if (sources.global) |p| _ = try config.addFile(io, p, .{ .level = .global, .may_be_closed = true });
                 if (sources.local) |p| _ = try config.addFile(io, p, .{ .level = .local, .writable = true });
                 if (sources.worktree) |p| _ = try config.addFile(io, p, .{ .level = .worktree, .writable = true });
                 if (sources.command.len != 0 or sources.pairs.len != 0) {
@@ -569,6 +580,7 @@ pub const Config = struct {
         for (paths) |maybe| {
             if (maybe) |path| config.gpa.free(path.sub_path);
         }
+        if (config.sources.xdg_dir) |dir| config.gpa.free(dir);
         for (config.sources.command) |value| config.gpa.free(value);
         config.gpa.free(config.sources.command);
         for (config.sources.pairs) |pair| {
@@ -627,6 +639,10 @@ pub const Config = struct {
                 const sub_path = try gpa.dupe(u8, path.sub_path);
                 @field(config.sources, field) = .{ .dir = path.dir, .sub_path = sub_path };
             }
+        }
+        if (sources.xdg_dir) |dir| {
+            const copy = try gpa.dupe(u8, dir);
+            config.sources.xdg_dir = copy;
         }
         // The temporary owns a copy until it is complete; after the block
         // returns, only Config.deinit owns it, even if the next copy fails.
@@ -698,7 +714,7 @@ pub const Config = struct {
         for (config.read.items) |read| {
             const sub_path = try gpa.dupe(u8, read.sub_path);
             errdefer gpa.free(sub_path);
-            try out.read.append(gpa, .{ .dir = read.dir, .sub_path = sub_path, .digest = read.digest });
+            try out.read.append(gpa, .{ .dir = read.dir, .sub_path = sub_path, .digest = read.digest, .may_be_closed = read.may_be_closed });
         }
         if (command.len != 0 or pairs.len != 0) {
             out.plan = .{ .sources = sources };
@@ -724,7 +740,7 @@ pub const Config = struct {
     /// the cheap part. Nothing is parsed and nothing is kept.
     pub fn isStale(config: *const Config, io: Io) IsStaleError!bool {
         for (config.read.items) |r| {
-            const now = try fs.readFileAlloc(config.gpa, io, r.dir.get(), r.sub_path, 1 << 24);
+            const now = try readSource(config.gpa, io, .{ .dir = r.dir, .sub_path = r.sub_path }, r.may_be_closed);
             defer if (now) |b| config.gpa.free(b);
             const was = r.digest orelse {
                 if (now != null) return true;
@@ -736,10 +752,23 @@ pub const Config = struct {
         return false;
     }
 
+    /// What the file at `path` holds, or `null` when it is not there; with
+    /// `may_be_closed`, one this process may not read is not there either,
+    /// as git's `ACCESS_EACCES_OK` has it.
+    fn readSource(gpa: Allocator, io: Io, path: Sources.Path, may_be_closed: bool) aegis.own.ReadFileError!?[]u8 {
+        return fs.readFileAlloc(gpa, io, path.dir.get(), path.sub_path, max_file_bytes) catch |err| {
+            if (err == error.AccessDenied and may_be_closed) return null;
+            return err;
+        };
+    }
+
     /// How `addFile` reads a file.
     const FileRole = struct {
         level: Level,
         writable: bool = false,
+        /// `Read.may_be_closed`: of the file itself, never of what it
+        /// includes.
+        may_be_closed: bool = false,
         depth: u8 = 0,
         /// Whether a line of another file brings it in.
         included: bool = false,
@@ -753,8 +782,8 @@ pub const Config = struct {
         const read = if (path.contents) |bytes|
             try config.gpa.dupe(u8, bytes)
         else
-            try fs.readFileAlloc(config.gpa, io, path.dir.get(), path.sub_path, max_file_bytes);
-        try config.remember(path, read);
+            try readSource(config.gpa, io, path, role.may_be_closed);
+        try config.remember(path, read, role.may_be_closed);
         const text = read orelse return null;
         const owned_path = config.gpa.dupe(u8, path.sub_path) catch |err| {
             config.gpa.free(text);
@@ -770,14 +799,14 @@ pub const Config = struct {
     }
 
     /// Keep what a read found, so `isStale` can ask again.
-    fn remember(config: *Config, path: Sources.Path, read: ?[]const u8) Allocator.Error!void {
+    fn remember(config: *Config, path: Sources.Path, read: ?[]const u8, may_be_closed: bool) Allocator.Error!void {
         errdefer if (read) |b| config.gpa.free(b);
         const sub_path = try config.gpa.dupe(u8, path.sub_path);
         errdefer config.gpa.free(sub_path);
         // A digest, not a second copy: an include named many times over is
         // held once, as the file it parsed to.
         const digest = if (read) |b| Read.digestOf(b) else null;
-        try config.read.append(config.gpa, .{ .dir = path.dir, .sub_path = sub_path, .digest = digest });
+        try config.read.append(config.gpa, .{ .dir = path.dir, .sub_path = sub_path, .digest = digest, .may_be_closed = may_be_closed });
     }
 
     /// `text` parsed as the next of `files`, its place returned. Nothing of
@@ -1310,6 +1339,22 @@ pub const Config = struct {
             found = path;
         }
         return found;
+    }
+
+    /// `getPath`, or `default_name` in `Sources.xdg_dir` where the setting
+    /// gives no path, as git's `xdg_config_home` stands in for
+    /// `core.excludesFile` (`ignore`) and `core.attributesFile`
+    /// (`attributes`). `null` for an empty setting, which names no file and
+    /// has no default stand in for it, and without an `xdg_dir`. The result
+    /// is the caller's.
+    pub fn getPathOrDefault(config: *const Config, gpa: Allocator, io: Io, base: Io.Dir, full_name: []const u8, default_name: []const u8) PathSettingError!?[]u8 {
+        if (try config.getPath(gpa, io, base, full_name)) |path| {
+            if (path.len != 0) return path;
+            gpa.free(path);
+            return null;
+        }
+        const dir = config.sources.xdg_dir orelse return null;
+        return try fs.beneath(gpa, dir, default_name);
     }
 
     /// Every subsection name under `section`, in order and without
@@ -2488,8 +2533,9 @@ pub const UnquoteError = Allocator.Error || ParseError;
 
 /// A value as git's `parse_value` reads it, from the text between the `=`
 /// and the line's end, ends already trimmed: quotes removed, the escapes
-/// `\n`, `\t`, `\b`, `\\` and `\"` applied, and a backslash before a
-/// line break joining the lines. Any other escape is
+/// `\n`, `\t`, `\b`, `\\` and `\"` applied, a backslash before a line
+/// break joining the lines, and the unquoted blanks before the value's
+/// first byte dropped. Any other escape is
 /// `error.MalformedValue`, as git refuses it. The result is the caller's.
 ///
 /// `get` hands back values read this way already; this is for text that
@@ -2526,6 +2572,9 @@ pub fn unquote(gpa: Allocator, raw: []const u8) UnquoteError![]u8 {
             out.writer.writeByte(escaped) catch return error.OutOfMemory;
             continue;
         }
+        // An unquoted blank before the value's first byte is none of it,
+        // past an empty pair of quotes or a line continued too.
+        if (!in_quotes and isValueSpace(c) and out.written().len == 0) continue;
         out.writer.writeByte(c) catch return error.OutOfMemory;
     }
     if (in_quotes) return error.MalformedValue;
@@ -3276,10 +3325,14 @@ test "a value reads as git reads it, carriage returns and all" {
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     const lines = [_][]const u8{
-        "\ty = p\rq\n",      "\ty = p\r",           "\ty = p\r \n",       "\ty = \rp\n",
-        "\ty = p\r\r\n",     "\ty = p \r q\n",      "\ty = p\t\n",        "\ty = p\rq # c\n",
-        "\ty = p\tq  r\n",   "\ty = \"q\r\" x\r\n", "\ty = a\\\r\nb\r\n", "\ty = a\\\nb\n",
-        "\ty = \" p \"\t\n", "\ty = p;q\n",         "\ty = \"p;q\"\n",    "\ty =\r\n",
+        "\ty = p\rq\n",        "\ty = p\r",           "\ty = p\r \n",         "\ty = \rp\n",
+        "\ty = p\r\r\n",       "\ty = p \r q\n",      "\ty = p\t\n",          "\ty = p\rq # c\n",
+        "\ty = p\tq  r\n",     "\ty = \"q\r\" x\r\n", "\ty = a\\\r\nb\r\n",   "\ty = a\\\nb\n",
+        "\ty = \" p \"\t\n",   "\ty = p;q\n",         "\ty = \"p;q\"\n",      "\ty =\r\n",
+        // Blanks before the value's first byte, whatever stands between.
+        "\ty = \\\n\t\tp q\n", "\ty = \\\r\n  p\r\n", "\ty = \"\"  p\n",      "\ty = \"\" \\\n p\n",
+        "\ty = \\\n \\\n p\n", "\ty = \\\n  \n",      "\ty = \"\" \"  p\"\n", "\ty = \\\n # c\n",
+        "\ty = a \\\n  b\n",   "\ty = a \"\" \n",
     };
     for (lines) |line| {
         const text = try gpa.print("[a]\n{s}", .{line});

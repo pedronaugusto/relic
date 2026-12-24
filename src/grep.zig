@@ -1133,9 +1133,7 @@ const Collector = struct {
     /// out and the working tree has anyway is a file like any other, the
     /// index made full where a directory it holds whole is there.
     fn unskipPresent(c: *const Collector, r: *Repository, idx: *index_mod.Index) Error!void {
-        const config = r.configuration();
-        if (!try config.getBool("core.sparsecheckout", false)) return;
-        if (try config.getBool("sparse.expectfilesoutsideofpatterns", false)) return;
+        if (!try sparse_index.unmarksPresent(r.configuration())) return;
         const wt = r.workDirectory() orelse return;
         _ = try sparse_index.clearSkipFromPresent(r.allocator(), c.io, wt, idx, r.objectDatabase());
     }

@@ -105,8 +105,9 @@ pub fn toTree(
     var left_out: LeftOut = try .read(gpa, io, repo);
     defer left_out.deinit();
     // As git reads the index: full, with no entry marked `skip-worktree` in
-    // a sparse checkout whose file is there after all.
-    if (left_out.enabled) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
+    // a sparse checkout whose file is there after all, unless such files are
+    // expected there: then they stay as they are, with their marks.
+    if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
     try sparse_index.expand(gpa, io, index, db, null);
     try readCurrent(arena, index, &plan.current);
     try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
@@ -196,7 +197,7 @@ const Plan = struct {
         /// is put back.
         fn staysOut(inputs: Inputs, io: Io, entry: index_mod.Entry) Error!bool {
             return switch (inputs.mode) {
-                .merge => three_way.staysOut(io, inputs.wt.get(), entry),
+                .merge => three_way.staysOut(io, inputs.wt.get(), entry, inputs.left_out),
                 .hard => entry.skip_worktree and inputs.left_out.enabled,
             };
         }

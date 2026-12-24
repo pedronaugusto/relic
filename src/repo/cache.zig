@@ -3,9 +3,11 @@
 //! store. `main~40` then costs forty lookups and not forty inflates, and
 //! a second expression walking the same commits reads none of them.
 //!
-//! An object never changes once written, so nothing here is ever stale and
-//! nothing is checked. What the cache answers is the commit object as
-//! written: grafts and the shallow boundary are for the walks to apply.
+//! An object never changes once written, so what is here goes stale only
+//! where a replace ref answers for a commit: the cache starts over when the
+//! database takes other replacements than it did, or none. What it answers
+//! is the commit object as the database reads it: grafts and the shallow
+//! boundary are for the walks to apply.
 //! It holds at most `capacity` commits and starts over when full, so a
 //! handle kept for days holds a bounded amount however much it walks.
 
@@ -52,6 +54,16 @@ pub const Cache = struct {
     const Held = struct {
         arena: std.heap.ArenaAllocator.State = .{},
         map: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, Entry) = .empty,
+        /// The replacements the commits were read under
+        /// (`Odb.replacementListing`).
+        replacements: u64 = 0,
+
+        fn startOver(h: *Held, gpa: Allocator) void {
+            h.map.clearRetainingCapacity();
+            var arena = h.arena.promote(gpa);
+            _ = arena.reset(.retain_capacity);
+            h.arena = arena.state;
+        }
     };
 
     pub fn deinit(c: *Cache, gpa: Allocator) void {
@@ -70,6 +82,11 @@ pub const Cache = struct {
         var guard = c.held.acquireUncancelable(io);
         defer guard.deinit(io);
         const h = guard.value();
+        const replacements = try db.replacementListing(io);
+        if (h.replacements != replacements) {
+            h.startOver(gpa);
+            h.replacements = replacements;
+        }
         const entry = h.map.get(oid.bytes) orelse try load(h, gpa, io, db, oid);
         return .{
             .tree = entry.tree,
@@ -83,12 +100,7 @@ pub const Cache = struct {
         if (found.type != .commit) return error.UnexpectedObjectType;
         var commit = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
         defer commit.deinit();
-        if (h.map.count() >= capacity) {
-            h.map.clearRetainingCapacity();
-            var arena = h.arena.promote(gpa);
-            _ = arena.reset(.retain_capacity);
-            h.arena = arena.state;
-        }
+        if (h.map.count() >= capacity) h.startOver(gpa);
         var arena = h.arena.promote(gpa);
         defer h.arena = arena.state;
         const entry: Entry = .{ .tree = commit.tree, .parents = try arena.allocator().dupe(Oid, commit.parents) };

@@ -90,6 +90,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `index.Index.removeSharedBefore` is gone. Migration: ask `index.Index.expiredShared` before the main file is written, and call its `remove` once the file is in place.
 - `odb.pack.default_max_chain_bytes`, `odb.pack.Pack.max_chain_bytes` and `odb.pack.Pack.OpenOptions.max_chain_bytes` are gone, as git has no such limit; `Pack.ReadOptions.max_bytes` bounds each delta, as it bounds each object. Migration: delete the line, or set `max_bytes`.
 - `odb.commit_graph.Graph.open`, `openUsable` and `openLayer` take every objects directory a layer may be in, the graph's own first, where they took that one. Migration: pass what `odb.Odb.objectsDirectories` gives, or `&.{dir}` for a directory without alternates.
+- `merge.three_way.staysOut` takes the `merge.three_way.LeftOut` of the repository, which has the field `strays`. Migration: pass what `LeftOut.read` gives.
+- `repo.Error` has `UnusableWorkTree`, for a `core.worktree` that cannot be opened. Migration: add it to a switch over the errors.
 
 ### Added
 
@@ -122,6 +124,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
 - `odb.Odb.holds`: whether the database holds an object, be it a copy known damaged, which `exists` counts for none.
 - `odb.Odb.objectsDirectories`, and `odb.commit_graph.Graph.lent`, a layer read from an alternate.
+- `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
+- `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
+- `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
+- `odb.Odb.replacementListing`: a number that changes when the replacements reads take do, for whoever keeps what it read.
+- `index.sparse.unmarksPresent`: whether an index is read here with `index.sparse.clearSkipFromPresent` run over it, as `core.sparseCheckout` and `sparse.expectFilesOutsideOfPatterns` say.
 
 ### Changed
 
@@ -133,6 +140,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 - For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
 - `repo.Repository.openIndex` and `openIndexAt` give the index as `core.splitIndex` has it, split or whole, as git reads one.
+- `repo.Repository.workDirectory` is the directory `core.worktree` names when the repository's own configuration sets one, and `null` when it says `core.bare = true`, as git has it. Both were ignored: the directory holding `.git` was taken, and a checkout or a reset wrote there. A `core.worktree` that cannot be opened is the new `error.UnusableWorkTree`; `repo.Repository.OpenOptions.core_worktree` opens such a repository for its objects and refs.
+- `repo.Repository.isBare` is what `core.bare` said when the repository was opened, and whether there is a working tree only where that is not set: a `.git` opened as it is, with its working tree beside it, is not bare, and logs its refs as git does.
 
 ### Fixed
 
@@ -201,6 +210,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
 - A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
 - Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
+- **Reftable: every ref and reflog could be lost.** A table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`. A `git pack-refs --auto` or `refs.Store.pack` beside it took the merged table for an old one and removed it, and the list then named a table that was gone.
+- **Reftable: refs and logs of a large table read as absent.** A table whose index ends in two or three blocks, one of some tens of thousands of refs, was looked up in the first of them alone: a ref past it was not found, its log neither, and creating it again went through.
+- A reftable takes refs whose names are too long for two to share a block. Four of them, from a remote for one, made the writer fill memory; `git` still does.
+- A configuration value that starts on a continued line, or after an empty pair of quotes, has no blanks before it, as git reads it.
+- A `.gitmodules` of many thousands of submodules is read, and a submodule found in it, in proportion to its size.
+- An empty `HOME` names the root of the file system, as git has it: `config.user.locate` looks for `/.config/git/config` and `/.gitconfig`, and the credential store and cache for their files there, where all of them took the ones in the current directory of the process.
+- A configuration file larger than 16 MiB is read wherever a configuration is: `Repository.refreshConfig`, the check of a repository's format, `maintenance.run.unregister` and `Repository.create` over one held it to 16 or 1 MiB, where `Config.open` reads up to `config.max_file_bytes`.
+- A `~/.gitconfig` or `~/.config/git/config` the process may not read counts as absent, as git counts it, and no longer fails every open with `AccessDenied`; a file one of them includes is still an error.
+- The person's `~/.config/git/ignore` and `~/.config/git/attributes` are read while `core.excludesFile` and `core.attributesFile` are unset, as git reads them, so an add, a status and a clean take the same files as git. `Repository.ignoreSources` names the ignore file too. They are found through `config.Sources.xdg_dir`.
+- With `attr.tree` set, `worktree.addAll` and `worktree.status` take the attributes of that tree alone through the whole walk, as git does, and the same `WorktreeState` keeps them for the next call: `patterns.attributes.Attrs.addDirectory` reads no file and `popTo` drops no level then.
+- A walk reads the `.gitattributes` there are now: `patterns.attributes.Attrs.addDirectory` lets go of what a diff or a status with a file monitor had entered, which outranked an edited file, so an add could store a blob under the old rules.
+- A `.gitattributes`, an `info/attributes` or a `core.attributesFile` the process may not read counts as absent, as git counts it, where it failed the whole status, add or checkout.
+- `refs.Store.list` holds a ref another process packs while it lists: the loose refs are read before `packed-refs`, as git reads them, where a ref between the two was missing and `maintenance.prune` could take its objects.
+- A loose ref whose last component is `@`, such as `refs/tags/@`, is listed like any other, where it counted as broken and stopped every prune, repack and gc.
+- `refs.Store.expireLog` with `update_ref` leaves the ref as it is when the newest entry kept records its deletion, as git does; it wrote the all-zero name into it.
+- `refs.Transaction.EditOptions.message` reaches the logs of an edit that goes through a symbolic ref, which had the words of the whole transaction.
+- `refs.Store.writeInitial` into a reftable refuses a name beside one under it, `refs/heads/a` and `refs/heads/a/b`, with `RefNameConflict`, as git does cloning or migrating into one; `packed-refs` takes both, as git has it there.
+- A push to `<clone>/.git`, or to a linked worktree, is refused where it would move the branch the main working tree has checked out, and `receive.denyCurrentBranch=updateInstead` brings that tree along; the branch was moved under it.
+- `repo.Repository.openAgain`, and with it a fetch from several remotes at once, no longer checks `safe.bareRepository` a second time for a repository opened with `explicit`.
+- `repo.Repository.commitTree`, `commitInfo`, `headTree` and revision expressions read a commit again after the replace refs change or `core.useReplaceRefs` does; they kept the replacement's tree and parents.
+- `<name>^{object}` in a revision expression is refused where the object is not in the repository, as git refuses it; a whole object name came back unchecked.
+- Revision expressions find a ref's log as git does: `@{<n>}` and `@{<date>}` read `HEAD`'s own when it is detached, `<name>@{<n>}` passes over a ref of that name with no log for the next one with one, a symbolic ref without a log gives the log of the ref it ends at, and `<ref>@{0}` is what the ref holds when its log has no entry left. Each was `BadRevision`.
+- `:<path>` in a revision expression names a file under a directory that a sparse index holds as one entry, as git does; and `:<directory>/` names nothing there.
+- A reset, a stash and a merge leave a file outside the sparse patterns alone under `sparse.expectFilesOutsideOfPatterns`, as git does; `commit.reset.toTree`, and with it `rebase --abort` and `--skip`, wrote the committed bytes over it.
 
 ## [0.31.1] - 2026-12-23
 

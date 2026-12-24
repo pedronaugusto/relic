@@ -125,6 +125,21 @@ fn expectAsGit(r: *testgit.Repo, repo: *Repository, expr: []const u8) !void {
     try testing.expectEqualStrings(theirs orelse "(refused)", if (ours) |oid| oid.hex(&hex) else "(refused)");
 }
 
+test "^{object} names an object that is here, as git has it: a whole name alone is none's to check" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try r.exec(io, &.{ "tag", "-a", "-m", "annotated", "v1" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const absent = "1234567890123456789012345678901234567890";
+    for ([_][]const u8{ absent, absent ++ "^{object}", absent ++ "^{object}^{}", "v1^{object}", "HEAD^{object}", "HEAD^{tree}^{object}" }) |expr| {
+        try expectAsGit(&r, &repo, expr);
+    }
+}
+
 test "a reflog's count ends where the ref was made: past it nothing is named, as git refuses it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -148,6 +163,51 @@ test "a reflog's count ends where the ref was made: past it nothing is named, as
     try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "three" });
     for ([_][]const u8{ "HEAD@{0}", "HEAD@{2}", "HEAD@{3}", "HEAD@{4}" }) |expr| try expectAsGit(&r, &repo, expr);
     try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD@{1}", .{}));
+}
+
+test "a ref's log is the first there is among the refs of its name, HEAD's own for @{n} when detached, and @{0} needs no entry, in both ref formats as git has it" {
+    try testgit.eachRefFormat(struct {
+        fn run(format: testgit.RefFormat) anyerror!void {
+            const gpa = testing.allocator;
+            const io = testing.io;
+            var r = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer r.deinit();
+            for (0..4) |_| try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "on main" });
+            // A tag is found before a branch, and has no log.
+            try r.exec(io, &.{ "tag", "v1", "HEAD~3" });
+            try r.exec(io, &.{ "branch", "v1", "HEAD~2" });
+            try r.exec(io, &.{ "update-ref", "refs/heads/v1", "HEAD~1" });
+            // One ref with a log of its own through another, one without.
+            try r.exec(io, &.{ "symbolic-ref", "refs/heads/logged", "refs/heads/v1" });
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "symbolic-ref", "refs/heads/alias", "refs/heads/v1" });
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "branch", "unlogged" });
+            const exprs = [_][]const u8{
+                "v1@{0}",       "v1@{1}",       "v1@{2}",        "tags/v1@{0}",   "heads/v1@{1}",
+                "logged@{0}",   "logged@{1}",   "alias@{0}",     "alias@{1}",     "alias@{2}",
+                "unlogged@{0}", "unlogged@{1}", "nowhere@{0}",   "@{0}",          "@{1}",
+                "@{3}",         "@{9}",         "HEAD@{0}",      "HEAD@{1}",      "main@{0}",
+                "main@{1}",     "@{u}",         "@{4000000000}", "@{1000000000}", "v1@{4000000000}",
+            };
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "checkout", "-q", "--detach" });
+            try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "on none" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "checkout", "-q", "unlogged" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/unborn" });
+            try expectEachAsGit(&r, &exprs);
+        }
+    }.run);
+}
+
+/// `expectAsGit` for each of `exprs`, in the repository as it is now.
+fn expectEachAsGit(r: *testgit.Repo, exprs: []const []const u8) !void {
+    const io = testing.io;
+    var repo = try Repository.open(testing.allocator, io, r.dir, .{});
+    defer repo.deinit(io);
+    for (exprs) |expr| try expectAsGit(r, &repo, expr);
 }
 
 test "a commit at a shallow repository's boundary has no parents to name, as in git" {
@@ -242,6 +302,25 @@ test ":/ searches from every ref and a detached HEAD, and from no other root ref
             for ([_][]const u8{ ":/again", ":/fix the parser", ":/abandoned" }) |expr| try expectAsGit(&r, &repo, expr);
         }
     }.run);
+}
+
+test ":<path> names a file under a directory a sparse index holds as one entry, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    for ([_][]const u8{ "top", "in/x", "out/x", "out/deep/y" }) |path| try r.writeFile(io, path, path);
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try r.exec(io, &.{ "sparse-checkout", "set", "--cone", "--sparse-index", "in" });
+    const listed_whole = try r.run(io, &.{ "ls-files", "--sparse" });
+    defer gpa.free(listed_whole);
+    try testing.expect(std.mem.find(u8, listed_whole, "out/\n") != null);
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_][]const u8{ ":top", ":in/x", ":out/x", ":0:out/x", ":out/deep/y", ":out", ":out/", ":out/deep", ":out/deep/", ":out/x/", ":out/none", ":out/x/under", ":1:out/x", ":" }) |expr| {
+        try expectAsGit(&r, &repo, expr);
+    }
 }
 
 test "an abbreviation several objects begin with is the one its place asks for, as git picks it" {

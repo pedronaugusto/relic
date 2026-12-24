@@ -368,7 +368,7 @@ const Ctx = struct {
         ctx.locked = try repo.lockIndex(ctx.io);
         errdefer ctx.locked.deinit(ctx.io);
         const db = repo.objectDatabase();
-        if (try repo.configuration().getBool("core.sparsecheckout", false)) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, ctx.io, ctx.wt.get(), &ctx.locked.index, db);
+        if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, ctx.io, ctx.wt.get(), &ctx.locked.index, db);
         try sparse_index.expand(ctx.gpa, ctx.io, &ctx.locked.index, db, null);
         ctx.holds_index = true;
     }
