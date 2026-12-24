@@ -173,6 +173,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A clone at an annotated tag whose commit is no ref's own works over protocol v0. The commit was asked for by itself, which `upload-pack` refuses as "not our ref".
 - A clone by path from a shallow repository whose `.git` is a file, a submodule's say, or from a linked worktree of one, is shallow too, and `reject_shallow` refuses it. It came without the parents and without `.git/shallow`, which git then finds broken.
 - A fetch that fails after `.git/shallow` was written leaves the open repository with the boundary the file holds. It went back to the old one, and the next fetch through the same handle could write that over the new.
+- `fetch` with `prune` leaves the local refs whose remote ref a negative refspec excludes, as git does. They were deleted with their logs.
 
 ## [0.31.1] - 2026-12-23
 

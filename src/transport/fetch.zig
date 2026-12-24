@@ -1488,7 +1488,8 @@ fn refuseCheckedOut(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository,
 const Stale = struct { name: []const u8, oid: Oid };
 
 /// The local refs `specs` keep whose remote ref the map no longer fetches:
-/// git's `get_stale_heads`. In `arena`.
+/// git's `get_stale_heads`. One whose remote ref a negative refspec leaves
+/// out is not this fetch's to judge, and stays. In `arena`.
 fn staleRefs(
     arena: Allocator,
     gpa: Allocator,
@@ -1510,6 +1511,7 @@ fn staleRefs(
         for (specs) |spec| {
             if (spec.negative) continue;
             const source = (try spec.mapDestination(arena, entry.name)) orelse continue;
+            if (refspec_mod.excluded(specs, source)) gone = false;
             matched = true;
             if (fetched_names.contains(source)) gone = false;
         }
@@ -3377,6 +3379,22 @@ test "a fetch that fails after it wrote the shallow boundary leaves the open rep
     defer gpa.free(at.name);
     try testing.expect(repo.objectDatabase().shallow.contains(at.oid));
     try here.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
+}
+
+test "a prune leaves the refs a negative refspec excludes, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 2);
+    defer twins.deinit(gpa);
+    for ([_][]const u8{ "a", "b", "c" }) |name| try twins.source.exec(io, &.{ "branch", name });
+    var first = try twins.fetchBoth(gpa, io, &.{ "origin", "refs/heads/*:refs/heads/kept/*" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"refs/heads/*:refs/heads/kept/*"} });
+    first.deinit();
+    try twins.source.exec(io, &.{ "branch", "-q", "-D", "a", "b" });
+    const specs = [_][]const u8{ "refs/heads/*:refs/heads/kept/*", "^refs/heads/b" };
+    var pruned = try twins.fetchBoth(gpa, io, &.{ "--prune", "origin", specs[0], specs[1] }, .{ .means = .none, .hooks = null, .who = test_who, .prune = true, .refspecs = &specs });
+    defer pruned.deinit();
+    try expect.equal(@as(usize, 1), pruned.pruned.len);
+    try testing.expectEqualStrings("refs/heads/kept/a", pruned.pruned[0]);
 }
 
 test "unshallowing a whole repository and a filtered fetch are refused by name" {
