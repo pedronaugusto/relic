@@ -2572,7 +2572,7 @@ pub fn checkout(
         }
     }
 
-    if (options.durability == .durable) try syncCheckout(arena, io, wt, &wanted, &removed_dirs);
+    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .removed = &removed_dirs });
 
     try index.recordTree(tree_oid);
     return outcome;
@@ -3106,24 +3106,35 @@ fn writeLink(io: Io, wt: Io.Dir, path: safe_path.Checked, target: []const u8, sy
     return true;
 }
 
+/// What a checkout syncs: the tree's paths and the directories it took
+/// files out of. `updates` is what it changed; a path not there it left as
+/// it was, and may not be on the disk. `null` is a forced checkout, which
+/// leaves every path there.
+const CheckedOut = struct {
+    wanted: *const std.StringHashMapUnmanaged(TreeEntry),
+    updates: ?*const std.array_hash_map.String(?TreeEntry),
+    removed: *const std.StringHashMapUnmanaged(safe_path.Checked),
+};
+
 // Sync existing paths too: a skipped write is not evidence of durability.
 // Symlink bytes live in their directory; gitlinks belong to another store.
-fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, wanted: *const std.StringHashMapUnmanaged(TreeEntry), removed: *const std.StringHashMapUnmanaged(safe_path.Checked)) Error!void {
+fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, result: CheckedOut) Error!void {
     var dirs: std.StringHashMap(bool) = .init(arena);
     try dirs.put(".", true);
     var files: std.ArrayList(fs.Named) = .empty;
-    var paths = wanted.iterator();
+    var paths = result.wanted.iterator();
     while (paths.next()) |entry| {
         const path = entry.key_ptr.*;
-        if (entry.value_ptr.mode != .gitlink) {
-            const st = (try fs.statAt(io, wt, path)) orelse return error.FileNotFound;
+        const written = if (result.updates) |updates| updates.contains(path) else true;
+        const found = try fs.statAt(io, wt, path);
+        if (found) |st| {
             if (st.kind == .file) try files.append(arena, .{ .dir = .of(wt), .sub_path = path });
-        }
-        try addSyncParents(&dirs, path, true);
+        } else if (written and entry.value_ptr.mode != .gitlink) return error.FileNotFound;
+        try addSyncParents(&dirs, path, written);
     }
     // Parents of removed files may now be absent; syncing their first
     // surviving ancestor makes the deletion durable.
-    var deleted = removed.keyIterator();
+    var deleted = result.removed.keyIterator();
     while (deleted.next()) |path| {
         const slot = try dirs.getOrPut(path.*);
         if (!slot.found_existing) slot.value_ptr.* = false;
@@ -3132,12 +3143,12 @@ fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, wanted: *const std.StringH
     var directories: std.ArrayList(fs.Named) = .empty;
     var names = dirs.iterator();
     while (names.next()) |entry| {
-        // A directory the checkout removed is not there to sync; one it
-        // wanted is, and its absence is the error.
-        if (!entry.value_ptr.*) wt.access(io, entry.key_ptr.*, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => |e| return e,
-        };
+        // A directory the checkout removed, or found gone, is not there to
+        // sync; one it wrote into is, and its absence is the error.
+        if (!entry.value_ptr.*) {
+            const found = try fs.statAt(io, wt, entry.key_ptr.*) orelse continue;
+            if (found.kind != .directory) continue;
+        }
         try directories.append(arena, .{ .dir = .of(wt), .sub_path = entry.key_ptr.* });
     }
     try fs.syncAll(arena, io, files.items, directories.items);

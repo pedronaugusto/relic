@@ -166,6 +166,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.remove.remove` without `sparse` leaves a file outside the sparse cone where it is when its entry has no `skip-worktree` mark, as `git rm` does.
 - `worktree.status`, `worktree.addAll` and `worktree.list` take a file, directory or submodule the disk spells in another case than the index for the index's own under `core.ignoreCase`, as git does. It was untracked and the entry deleted, and adding everything renamed it.
 - `worktree.engine.checkout` refuses a tree with a file it cannot convert, one under a required filter that may not run or in a `working-tree-encoding` it does not have, before it changes anything, and names the file in `refusal`. It stopped there with other files already deleted and written.
+- A `worktree.engine.checkout` with `durability` `.durable`, and `worktree.snapshot.Store.restore` from a durable store, succeed where a file the checkout keeps as it is is not on the disk. They wrote everything and then returned `error.FileNotFound`.
 
 ## [0.31.1] - 2026-12-23
 
