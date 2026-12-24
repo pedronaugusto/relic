@@ -26,6 +26,7 @@ const pack = @import("pack.zig");
 const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const sorting = @import("../sorting.zig");
+const c_quote = @import("../text.zig").c_quote;
 
 const Odb = odb_mod.Odb;
 
@@ -100,17 +101,31 @@ pub const Quarantine = struct {
     /// What a program reading the push sees as its objects, as git's
     /// `tmp_objdir_env`: `GIT_OBJECT_DIRECTORY` and `GIT_QUARANTINE_PATH`
     /// the quarantine, `GIT_ALTERNATE_OBJECT_DIRECTORIES` the repository's
-    /// own after any `inherited`. The values live in `arena`.
+    /// own after any `inherited`, which is as the variable held it. The
+    /// values live in `arena`.
     pub fn environment(q: *const Quarantine, arena: Allocator, inherited: ?[]const u8) Allocator.Error![3]Var {
+        const own = try listed(arena, q.objects_path);
         const alternates = if (inherited) |before|
-            try std.mem.concat(arena, u8, &.{ before, &.{std.Io.Dir.path.delimiter}, q.objects_path })
+            try std.mem.concat(arena, u8, &.{ before, &.{Io.Dir.path.delimiter}, own })
         else
-            q.objects_path;
+            own;
         return .{
             .{ .name = "GIT_ALTERNATE_OBJECT_DIRECTORIES", .value = alternates },
             .{ .name = "GIT_OBJECT_DIRECTORY", .value = q.path },
             .{ .name = "GIT_QUARANTINE_PATH", .value = q.path },
         };
+    }
+
+    /// `path` as `GIT_ALTERNATE_OBJECT_DIRECTORIES` lists it: in quotes
+    /// where the delimiter in it would end it, or a quote it begins with
+    /// would be read as one of these.
+    fn listed(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        if (!std.mem.startsWith(u8, path, "\"") and std.mem.findScalar(u8, path, Io.Dir.path.delimiter) == null) return path;
+        var out: Io.Writer.Allocating = .init(arena);
+        out.writer.writeByte('"') catch return error.OutOfMemory;
+        c_quote.writeBody(&out.writer, path, true) catch return error.OutOfMemory;
+        out.writer.writeByte('"') catch return error.OutOfMemory;
+        return out.toOwnedSlice();
     }
 
     /// One variable of `environment`.
@@ -294,6 +309,27 @@ test "what a quarantine held is durable under the repository's own names once it
         try expect.equal(case.syncs, seam.count(.sync_dir));
         try std.testing.expect(try main.exists(io, loose));
         try std.testing.expect(try main.exists(io, packed_name));
+    }
+}
+
+test "a repository's path is quoted among the alternates where the list would be read apart at it" {
+    const gpa = std.testing.allocator;
+    const delimiter = [_]u8{Io.Dir.path.delimiter};
+    const colon = "a" ++ delimiter ++ "b";
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const cases = [_][2][]const u8{
+        .{ "/srv/plain", "/srv/plain" },
+        .{ "/srv/in \"it", "/srv/in \"it" },
+        .{ "/srv/" ++ colon, "\"/srv/" ++ colon ++ "\"" },
+        .{ "/srv/\"" ++ colon ++ "\\", "\"/srv/\\\"" ++ colon ++ "\\\\\"" },
+        .{ "\"srv", "\"\\\"srv\"" },
+    };
+    for (cases) |case| {
+        const written = try Quarantine.listed(arena, case[0]);
+        try std.testing.expectEqualStrings(case[1], written);
+        if (written[0] == '"') try std.testing.expectEqualStrings(case[0], (try c_quote.unquote(arena, written)).?.name);
     }
 }
 

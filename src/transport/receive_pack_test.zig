@@ -485,6 +485,29 @@ test "what a pre-receive hook writes into the quarantine is kept with the push, 
     try p.gitBoth(&.{ "cat-file", "-e", std.mem.trimEnd(u8, listed, "\n") });
 }
 
+test "a pre-receive hook reads what a repository holds whose path has a colon in it, as under git's receive-pack" {
+    // Windows allows no such name.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, true, &.{});
+    defer p.deinit();
+    for ([_]*[]u8{ &p.theirs, &p.ours }, [_][]const u8{ "theirs", "ours" }, [_][]const u8{ "the:irs", "ou:rs" }) |path, was, name| {
+        try p.root.dir.rename(was, p.root.dir, name, io);
+        const parent = Io.Dir.path.dirname(path.*).?;
+        const moved = try gpa.print("{s}/{s}", .{ parent, name });
+        gpa.free(path.*);
+        path.* = moved;
+    }
+    try p.both(&.{"main~1:refs/heads/main"});
+    for ([_][]const u8{ p.theirs, p.ours }) |target| {
+        var dir = try Io.Dir.cwd().openDir(io, target, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "hooks/pre-receive", .data = "#!/bin/sh\nwhile read old new ref; do git cat-file -e \"$old\" || exit 1; echo \"has $old\" >>hook.log; done\n" });
+    }
+    try p.both(&.{"main:refs/heads/main"});
+}
+
 test "git pushes to relic's receive-pack as to its own: refs, refusals, hooks and their quarantine" {
     const gpa = testing.allocator;
     const io = testing.io;
