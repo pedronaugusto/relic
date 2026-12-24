@@ -9,143 +9,205 @@ const Suite = enum { whole, quick, arch };
 const RefFormats = enum { files, reftable, both };
 
 /// What a project that depends on relic builds: the `relic` module, on aegis,
-/// conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and ladar;
-/// `relic_lfs`, Git LFS, over strand; and `relic_net`, the network relic
-/// reaches remotes over, over uplink and cloak. All three are always
-/// there, and strand, uplink and cloak are lazy dependencies: what a
-/// program reaches is chosen where it calls relic, never by a build option.
-/// An operation that reaches a remote takes a `transport.Means`, whose
-/// `network` is `&relic_net.network` or `null`; a program that never names
-/// relic_net compiles neither uplink nor cloak. The tests, examples,
-/// benchmarks and gate are `dev`'s.
+/// conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and ladar. The
+/// modules over it are made when a build asks for them, each by a function
+/// named for it: `lfs`, Git LFS, over strand; and `net`, the network relic
+/// reaches remotes over, over uplink and cloak too. Those three are lazy
+/// dependencies the functions ask for, so a program on `relic` alone fetches
+/// none of them. relic has no build option: what a program reaches is chosen
+/// where it calls relic, an operation that reaches a remote taking a
+/// `transport.Means`, whose `network` is `&relic_net.network` or `null`. The
+/// tests, examples, benchmarks and gate are `dev`'s.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     //=====================================================================
-    // The modules. aegis owns its secrets; conduit runs programs and carries
+    // The module. aegis owns its secrets; conduit runs programs and carries
     // its platform linkage; command preparation and the permission to run
     // remain here. sweep matches git's globs, parallax diffs and merges
     // lines, warp compresses, airlock makes writes durable and xenoglyph
     // composes the names macOS hands back decomposed.
-    //
-    // HTTP and HTTPS, and a git daemon over TCP, take two more: uplink
-    // speaks HTTP and dials, and cloak holds the certificates, keys and
-    // trust TLS uses. Their engines are relic_net's `network`, the one name
-    // that reaches them: relic's core calls the network only through the
-    // `Means` an operation is given. Git LFS takes strand, which reads the
-    // JSON its servers and custom transfer agents send, within limits.
     //=====================================================================
 
-    // One core under all three: what `relic_lfs` and `relic_net` hand out
-    // is `relic`'s own type.
-    const core = coreModule(b, target, optimize, .{});
-    // Each module said in the literal form, its root a path, so what the
-    // package exports is read from this text (preflight's changelog check).
+    // Said in the literal form, its root a path, as `lfs`'s and `net`'s are,
+    // so what the package exports is read from this text (preflight's
+    // changelog check).
     _ = b.addModule("relic", .{
         .root_source_file = b.path("src/relic.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = rootImports(b, target, optimize, core, &.{}),
+        .imports = rootImports(b, target, optimize, coreModule(b, target, optimize)),
     });
-    const lfs = b.addModule("relic_lfs", .{
-        .root_source_file = b.path("src/lfs.zig"),
+}
+
+/// `relic_lfs`, Git LFS, of the relic instance `dep`: on that instance's
+/// `relic`, whose repositories it takes, for its target and in its mode. Made
+/// on the first ask and kept with the instance, so whatever asks one instance
+/// gets one module. Null until strand is fetched, which reads the JSON its
+/// servers and custom transfer agents send: return from `build`, and Zig
+/// fetches it and runs the build again.
+///
+///     const relic = b.dependency("relic", .{ .target = target, .optimize = optimize });
+///     const relic_lfs = @import("relic").lfs(relic) orelse return;
+///     program.root_module.addImport("relic_lfs", relic_lfs);
+///
+/// Its `server`, a handler for uplink's server, needs `net` asked for too.
+pub fn lfs(dep: *std.Build.Dependency) ?*std.Build.Module {
+    const d = dep.builder;
+    if (d.modules.get("relic_lfs")) |made| return made;
+    const relic = dep.module("relic");
+    const target = relic.resolved_target.?; // safe: `build` gives the module both
+    const optimize = relic.optimize.?;
+    const strand = lazyModule(d, "strand", target, optimize) orelse return null;
+    const module = d.addModule("relic_lfs", .{
+        .root_source_file = d.path("src/lfs.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = rootImports(b, target, optimize, core, &lfs_packages),
+        .imports = rootImports(d, target, optimize, coreOf(relic)),
     });
-    const net = b.addModule("relic_net", .{
-        .root_source_file = b.path("src/net.zig"),
+    module.addImport("strand", strand);
+    return module;
+}
+
+/// `relic_net`, the network relic reaches HTTP(S) and `git://` remotes over,
+/// of the relic instance `dep`: made and kept as `lfs` is, with the
+/// instance's `relic_lfs`, whose HTTP engine is its own too. Null until
+/// uplink, which speaks HTTP and dials, cloak, which holds the certificates,
+/// keys and trust TLS uses, and strand are fetched.
+///
+/// It gives the instance's core and `relic_lfs` uplink and cloak, which their
+/// engines are written over. Nothing but relic_net names those engines
+/// (`check-offline`), so a program without it compiles without them.
+pub fn net(dep: *std.Build.Dependency) ?*std.Build.Module {
+    const d = dep.builder;
+    if (d.modules.get("relic_net")) |made| return made;
+    const relic = dep.module("relic");
+    const target = relic.resolved_target.?; // safe: `build` gives the module both
+    const optimize = relic.optimize.?;
+    const core = coreOf(relic);
+    // Each package asked for before any is looked at: one pass marks them all.
+    const over_lfs = lfs(dep);
+    const engines = netPackages(d, target, optimize);
+    const lfs_module = over_lfs orelse return null;
+    const packages = engines orelse return null;
+    addImports(core.module, packages);
+    addImports(lfs_module, packages);
+    const module = d.addModule("relic_net", .{
+        .root_source_file = d.path("src/net.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = rootImports(b, target, optimize, core, &.{}),
+        .imports = rootImports(d, target, optimize, core),
     });
-    net.addImport("relic_lfs", lfs);
+    module.addImport("relic_lfs", lfs_module);
+    return module;
 }
 
 /// relic's core, from `p`, relic's own build, for `target` and `optimize`:
 /// every file but the public roots and LFS's, rooted at `src/core.zig`,
 /// made with `createModule` so that no consumer can name it. It imports
 /// aegis, conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and
-/// ladar, and uplink and cloak once the build has fetched them, or what
-/// `poison` puts in their place (`dev`'s proof that only relic_net reaches
-/// them).
-fn coreModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, poison: Poison) Core {
+/// ladar; uplink and cloak are `net`'s to give it.
+fn coreModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) Core {
     return .{
         .module = p.createModule(.{
             .root_source_file = p.path("src/core.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = moduleImports(p, target, optimize, poison, &.{}),
+            .imports = moduleImports(p, target, optimize),
         }),
-        .poison = poison,
         .readme = p.createModule(.{ .root_source_file = p.path("README.md") }),
     };
 }
 
 /// The core, and the modules the roots over it share with it: a file
-/// belongs to one module in a compilation.
+/// belongs to one module in a compilation, and what `relic_lfs` and
+/// `relic_net` hand out is `relic`'s own type.
 const Core = struct {
     module: *std.Build.Module,
-    /// What stands for uplink and cloak, where `dev` proves nothing
-    /// reaches them.
-    poison: Poison,
     /// `README.md`, whose module tables the public roots check.
     readme: *std.Build.Module,
 };
+
+/// The core beneath `relic`, a `relic` module `build` made.
+fn coreOf(relic: *std.Build.Module) Core {
+    return .{ .module = relic.import_table.get("relic_core").?, .readme = relic.import_table.get("README.md").? }; // safe: `rootImports` gave it both
+}
 
 /// The `relic` module over `core`, as `build` adds it, for the benchmarks
 /// and the network proof: `src/relic.zig`, which reaches every namespace
 /// through the core and checks the README's module table against the API
 /// as it compiles.
-fn relicModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core) std.Build.Module.CreateOptions {
-    return .{
+fn relicModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core) *std.Build.Module {
+    return p.createModule(.{
         .root_source_file = p.path("src/relic.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = rootImports(p, target, optimize, core, &.{}),
-    };
+        .imports = rootImports(p, target, optimize, core),
+    });
 }
 
-/// The `relic_lfs` module over `core` and strand, as `build` adds it, for
+/// The `relic_lfs` module over `core` and strand, as `lfs` makes it, for
 /// the benchmarks and the network proof: rooted at `src/lfs.zig`.
-fn lfsModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core) std.Build.Module.CreateOptions {
-    return .{
+fn lfsModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core) *std.Build.Module {
+    const module = p.createModule(.{
         .root_source_file = p.path("src/lfs.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = rootImports(p, target, optimize, core, &lfs_packages),
-    };
+        .imports = rootImports(p, target, optimize, core),
+    });
+    if (lazyModule(p, "strand", target, optimize)) |strand| module.addImport("strand", strand);
+    return module;
 }
 
-/// What a public root imports: the core's own imports and `extra`, the core
-/// itself as `relic_core`, and `README.md`, whose module table it checks
-/// against its API as it compiles.
-fn rootImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core, extra: []const []const u8) []const std.Build.Module.Import {
-    var imports: std.ArrayList(std.Build.Module.Import) = .empty;
-    imports.appendSlice(p.allocator, moduleImports(p, target, optimize, core.poison, extra)) catch @panic("out of memory");
-    imports.append(p.allocator, .{ .name = "relic_core", .module = core.module }) catch @panic("out of memory");
-    imports.append(p.allocator, .{ .name = "README.md", .module = core.readme }) catch @panic("out of memory");
-    return imports.items;
+/// The `relic_net` module over `core` and `lfs_module`, as `net` makes it,
+/// for its contract and the benchmarks: rooted at `src/net.zig`, both given
+/// uplink and cloak.
+fn netModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core, lfs_module: *std.Build.Module) *std.Build.Module {
+    for ([_]*std.Build.Module{ core.module, lfs_module }) |module| addImports(module, netPackages(p, target, optimize) orelse &.{});
+    const module = p.createModule(.{
+        .root_source_file = p.path("src/net.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = rootImports(p, target, optimize, core),
+    });
+    module.addImport("relic_lfs", lfs_module);
+    return module;
 }
 
-/// What the core imports, from `p`, relic's own build, for `target`
-/// and `optimize`: aegis, conduit, reactor, sweep, parallax, airlock, warp,
-/// xenoglyph and ladar; uplink and cloak, or `poison`'s in their place; and
-/// `extra`, each lazy package once the build has fetched it. A public root
-/// takes the same.
-fn moduleImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, poison: Poison, extra: []const []const u8) []const std.Build.Module.Import {
-    var imports: std.ArrayList(std.Build.Module.Import) = .empty;
-    for ([_][]const u8{ "aegis", "conduit", "reactor", "sweep", "parallax", "airlock", "warp", "xenoglyph", "ladar" }) |name| {
-        imports.append(p.allocator, .{ .name = name, .module = p.dependency(name, .{ .target = target, .optimize = optimize }).module(name) }) catch @panic("out of memory");
-    }
-    for ([_]struct { []const u8, ?*std.Build.Module }{ .{ "uplink", poison.uplink }, .{ "cloak", poison.cloak } }) |net| {
-        if (net[1] orelse lazyModule(p, net[0], target, optimize)) |m| imports.append(p.allocator, .{ .name = net[0], .module = m }) catch @panic("out of memory");
-    }
-    for (extra) |name| if (lazyModule(p, name, target, optimize)) |m| {
-        imports.append(p.allocator, .{ .name = name, .module = m }) catch @panic("out of memory");
-    };
-    return imports.items;
+/// What a public root imports: the core's own imports, the core itself as
+/// `relic_core`, and `README.md`, whose module table it checks against its
+/// API as it compiles.
+fn rootImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core) []const std.Build.Module.Import {
+    return std.mem.concat(p.allocator, std.Build.Module.Import, &.{ moduleImports(p, target, optimize), &.{
+        .{ .name = "relic_core", .module = core.module },
+        .{ .name = "README.md", .module = core.readme },
+    } }) catch @panic("out of memory");
+}
+
+/// What the core imports, from `p`, relic's own build, for `target` and
+/// `optimize`: the packages every project that depends on relic fetches. A
+/// public root takes the same.
+fn moduleImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) []const std.Build.Module.Import {
+    const names = [_][]const u8{ "aegis", "conduit", "reactor", "sweep", "parallax", "airlock", "warp", "xenoglyph", "ladar" };
+    const imports = p.allocator.alloc(std.Build.Module.Import, names.len) catch @panic("out of memory");
+    for (imports, names) |*import, name| import.* = .{ .name = name, .module = p.dependency(name, .{ .target = target, .optimize = optimize }).module(name) };
+    return imports;
+}
+
+/// uplink and cloak, what relic_net's engines are written over, or null until
+/// the build has fetched both.
+fn netPackages(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) ?[]const std.Build.Module.Import {
+    const uplink = lazyModule(p, "uplink", target, optimize);
+    const cloak = lazyModule(p, "cloak", target, optimize);
+    return p.allocator.dupe(std.Build.Module.Import, &.{
+        .{ .name = "uplink", .module = uplink orelse return null },
+        .{ .name = "cloak", .module = cloak orelse return null },
+    }) catch @panic("out of memory");
+}
+
+fn addImports(module: *std.Build.Module, imports: []const std.Build.Module.Import) void {
+    for (imports) |import| module.addImport(import.name, import.module);
 }
 
 /// relic's development: its tests, helpers, examples and benchmarks, under
@@ -157,6 +219,11 @@ pub fn dev(b: *std.Build, tools: type) void {
     const package = relicPackage(b, target, optimize);
     const p = package.builder;
     const module = package.module("relic");
+    // The modules a build asks for, asked before any is used: null until what
+    // each needs is fetched, when Zig configures again. relic_net gives
+    // relic_lfs the uplink its `server` takes.
+    const net_module = net(package);
+    const lfs_module = lfs(package);
     const airlock_dependency = p.dependency("airlock", .{ .target = target, .optimize = optimize });
     const conduit = p.dependency("conduit", .{ .target = target, .optimize = optimize }).module("conduit");
 
@@ -348,7 +415,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     const shakedown = b.dependency("shakedown", .{ .target = target, .optimize = optimize });
     filter_helper.root_module.addImport("relic", module);
     servers.root_module.addImport("relic", module);
-    servers.root_module.addImport("relic_lfs", package.module("relic_lfs"));
+    if (lfs_module) |made| servers.root_module.addImport("relic_lfs", made);
     servers.root_module.addImport("conduit", conduit);
     // The git the comparisons are held to, asked once before the tests run,
     // where they run.
@@ -395,8 +462,10 @@ pub fn dev(b: *std.Build, tools: type) void {
             .target = target,
             .optimize = optimize,
             // The imports of the modules a consumer gets.
-            .imports = moduleImports(p, target, optimize, .{}, &lfs_packages),
+            .imports = moduleImports(p, target, optimize),
         });
+        addImports(test_module, netPackages(p, target, optimize) orelse &.{});
+        if (lazyModule(p, "strand", target, optimize)) |strand| test_module.addImport("strand", strand);
         test_module.addImport("relic_core", test_module);
         test_module.addImport("README.md", p.createModule(.{ .root_source_file = p.path("README.md") }));
         test_module.addImport("airlock.testing", airlock_build.testing(airlock_dependency, shakedown.module("shakedown")));
@@ -462,15 +531,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     // relic_net's contract, its root's test: the relic tests import nothing
     // of relic_net, and a module's test blocks run only where it is the
     // root, so relic_net, as a consumer gets it, is the root of its own.
-    const net_core = coreModule(p, target, optimize, .{});
-    const net_module = p.createModule(.{
-        .root_source_file = p.path("src/net.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = rootImports(p, target, optimize, net_core, &.{}),
-    });
-    net_module.addImport("relic_lfs", p.createModule(lfsModule(p, target, optimize, net_core)));
-    const net_contract = b.addTest(.{ .name = "relic-net-contract", .root_module = net_module });
+    const net_core = coreModule(p, target, optimize);
+    const net_root = netModule(p, target, optimize, net_core, lfsModule(p, target, optimize, net_core));
+    const net_contract = b.addTest(.{ .name = "relic-net-contract", .root_module = net_root });
     test_step.dependOn(&b.addRunArtifact(net_contract).step);
 
     // Compiling without running: the step a cross-compilation check uses,
@@ -617,37 +680,39 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on relic as a fetch gives it: the three
-    // modules, over every package relic takes. Its program names the
-    // entry points that reach a remote, relic_lfs's, and relic_net's
-    // network put in a `Means`.
+    // A project that depends on relic as a fetch gives it, and calls neither
+    // `lfs` nor `net`: `relic` alone, over the packages every project fetches.
     preflight.addConsumerCheck(b, p, .{
         .package = "relic",
         .program = p.path("ci/consumer.zig"),
-        .modules = &.{ "relic", "relic_lfs", "relic_net" },
+        .modules = &.{"relic"},
     });
+    // One that calls both: its program names relic_lfs's entry points, and
+    // relic_net's network put in a `Means`. Compiled here over the modules the
+    // functions made, as part of `check`.
+    // A static library, not an object: an object must link cloak's assembly and
+    // its Zig into one, and Zig 0.17's COFF linker cannot, so a Windows target
+    // could not build it; an archive keeps them apart.
+    const all_modules = b.addLibrary(.{ .linkage = .static, .name = "relic-consumer-net", .root_module = b.createModule(.{
+        .root_source_file = p.path("ci/consumer_net.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    all_modules.root_module.addImport("relic", module);
+    if (lfs_module) |made| all_modules.root_module.addImport("relic_lfs", made);
+    if (net_module) |made| all_modules.root_module.addImport("relic_net", made);
+    check_step.dependOn(&all_modules.step);
     // Only relic_net reaches the network's engines. A program over `relic`
-    // alone, every public declaration referenced, compiles with uplink and
-    // cloak replaced by a module that stops any compilation reaching it;
-    // one over `relic_lfs` too, with relic's cloak replaced: its server's
-    // signatures name uplink's server, but its HTTP client, which needs
-    // cloak, is reached only through relic_net. Part of `check`.
-    //
-    // Each proof is a static library, not an object. uplink's server holds
-    // a cloak TLS session (src/server/Socket.zig), so the `relic_lfs` proof
-    // takes cloak, and with it cloak's assembly, beside its Zig. An object
-    // must link those into one, and Zig 0.17's COFF linker cannot, so a
-    // Windows target could not build it; an archive keeps them apart.
-    const poison = p.createModule(.{ .root_source_file = p.path("src/testing/poison.zig") });
+    // alone, and one over `relic_lfs` too, every public declaration
+    // referenced, compile with no uplink and no cloak, as a program that never
+    // calls `net` does: a name that reached either would not resolve. Part of
+    // `check`.
     const offline_step = b.step("check-offline", "Prove a program that names no relic_net compiles none of the network's engines");
-    for ([_]struct { []const u8, Poison, bool }{
-        .{ "src/testing/offline.zig", .{ .uplink = poison, .cloak = poison }, false },
-        .{ "src/testing/offline_lfs.zig", .{ .cloak = poison }, true },
-    }) |proof| {
-        const offline_core = coreModule(p, target, optimize, proof[1]);
+    for ([_]struct { []const u8, bool }{ .{ "src/testing/offline.zig", false }, .{ "src/testing/offline_lfs.zig", true } }) |proof| {
+        const offline_core = coreModule(p, target, optimize);
         const offline = p.createModule(.{ .root_source_file = p.path(proof[0]), .target = target, .optimize = optimize });
-        offline.addImport("relic", p.createModule(relicModule(p, target, optimize, offline_core)));
-        if (proof[2]) offline.addImport("relic_lfs", p.createModule(lfsModule(p, target, optimize, offline_core)));
+        offline.addImport("relic", relicModule(p, target, optimize, offline_core));
+        if (proof[1]) offline.addImport("relic_lfs", lfsModule(p, target, optimize, offline_core));
         const offline_check = b.addLibrary(.{ .linkage = .static, .name = std.Io.Dir.path.stem(proof[0]), .root_module = offline });
         offline_step.dependOn(&offline_check.step);
         check_step.dependOn(&offline_check.step);
@@ -688,15 +753,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     b.step("encodings-record", "Record Apple's libiconv as Git for Windows' is recorded, the record's own check (-- apple <record file>, on macOS)").dependOn(&record_iconv.step);
 }
 
-/// What stands for relic_net's packages, uplink (HTTP and TCP) and cloak
-/// (TLS's certificates, keys and trust), in a build that proves nothing
-/// reaches them: `null` for the package itself.
-const Poison = struct { uplink: ?*std.Build.Module = null, cloak: ?*std.Build.Module = null };
-/// What Git LFS's JSON is read with.
-const lfs_packages = [_][]const u8{"strand"};
-
-/// `name`'s module of the same name, or `null` until the build has fetched
-/// the package, when it asks again.
 /// tools/encodings.zig built for `target`.
 fn encodingsTool(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
     const xenoglyph = p.dependency("xenoglyph", .{ .target = target, .optimize = .safe }).module("xenoglyph");
@@ -718,6 +774,8 @@ fn encodingsTool(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget)
     }) });
 }
 
+/// The lazy package `name`'s module of the same name, or `null` until the
+/// build has fetched the package, when it asks again.
 fn lazyModule(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) ?*std.Build.Module {
     const dep = b.dependencyLazy(name, .{ .target = target, .optimize = optimize }) catch |err| switch (err) {
         error.LazyDependencyNeeded => return null,
@@ -883,19 +941,14 @@ fn BenchImports(comptime Imports: type) type {
 /// core beneath them, as a consumer gets them, and shakedown.
 fn benchImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) []const std.Build.Module.Import {
     const p = relicPackage(b, target, optimize).builder;
-    const core = coreModule(p, target, optimize, .{});
-    const module = b.createModule(.{ .root_source_file = p.path("src/benchmark.zig"), .target = target, .optimize = optimize, .imports = moduleImports(p, target, optimize, .{}, &.{}) });
+    const core = coreModule(p, target, optimize);
+    const lfs_module = lfsModule(p, target, optimize, core);
+    const net_module = netModule(p, target, optimize, core, lfs_module);
+    const module = b.createModule(.{ .root_source_file = p.path("src/benchmark.zig"), .target = target, .optimize = optimize, .imports = moduleImports(p, target, optimize) });
+    addImports(module, netPackages(p, target, optimize) orelse &.{});
     module.addImport("relic_core", core.module);
-    module.addImport("relic", p.createModule(relicModule(p, target, optimize, core)));
-    const lfs = p.createModule(lfsModule(p, target, optimize, core));
-    module.addImport("relic_lfs", lfs);
-    const net = p.createModule(.{
-        .root_source_file = p.path("src/net.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = rootImports(p, target, optimize, core, &.{}),
-    });
-    net.addImport("relic_lfs", lfs);
-    module.addImport("relic_net", net);
+    module.addImport("relic", relicModule(p, target, optimize, core));
+    module.addImport("relic_lfs", lfs_module);
+    module.addImport("relic_net", net_module);
     return b.allocator.dupe(std.Build.Module.Import, &.{.{ .name = "relic", .module = module }}) catch @panic("out of memory");
 }

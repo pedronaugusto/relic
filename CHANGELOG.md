@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- `relic_lfs` and `relic_net` are asked for in `build.zig`: `relic.lfs(dep)` and `relic.net(dep)`, null until what they need is fetched. A project on `relic` alone no longer fetches uplink, cloak and strand. Migration: `@import("relic").lfs(relic_dep) orelse return` for `relic_dep.module("relic_lfs")`, and `net` for `relic_net`; `relic_lfs.server` needs `net` too.
 - `odb.Odb.commitGraph` is null in a shallow repository and with `core.commitGraph=false`, where only replace refs made it null. Migration: open the file with `odb.commit_graph.Graph.open` to read a graph that must not be believed.
 - `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
 - `rev_walk.Walk.graph` and `rev_walk.BaseOptions.graph` are a `rev_walk.GraphUse` and default to the database's commit-graph. Migration: delete the field and the graph opened for it; `.none` reads every commit from its object.

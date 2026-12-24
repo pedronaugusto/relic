@@ -1,7 +1,7 @@
 //! `check-offline`, for `relic_lfs`: a program over relic and relic_lfs,
-//! every public declaration referenced, compiled with cloak replaced by
-//! `poison.zig`. It compiles only while nothing but relic_net reaches Git
-//! LFS's HTTP client. `server`, a handler for uplink's server, and
+//! every public declaration referenced, compiled with no uplink and no cloak to
+//! import, as a program that calls `lfs` and not `net` is. It compiles only
+//! while nothing but relic_net reaches Git LFS's HTTP client. `server`, a handler for uplink's server, and
 //! `api.engine`, relic_net's, are the names left out: a program that names
 //! either has chosen uplink.
 const relic = @import("relic");

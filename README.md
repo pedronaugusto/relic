@@ -19,11 +19,24 @@ zig fetch --save git+https://github.com/pedronaugusto/relic
 ```zig
 const relic_dep = b.dependency("relic", .{ .target = target, .optimize = optimize });
 exe.root_module.addImport("relic", relic_dep.module("relic"));
-// Git LFS, where the program uses it:
-exe.root_module.addImport("relic_lfs", relic_dep.module("relic_lfs"));
-// HTTP(S) and git:// remotes, where the program reaches them:
-exe.root_module.addImport("relic_net", relic_dep.module("relic_net"));
 ```
+
+Git LFS and the network are modules your `build.zig` asks for, where the
+program uses them:
+
+```zig
+const relic = @import("relic"); // relic's build.zig, at the top of yours
+
+// Git LFS:
+exe.root_module.addImport("relic_lfs", relic.lfs(relic_dep) orelse return);
+// HTTP(S) and git:// remotes, and Git LFS over HTTP(S):
+exe.root_module.addImport("relic_net", relic.net(relic_dep) orelse return);
+```
+
+Each returns null while a package it needs is not fetched yet, on the first
+build: return from `build`, and Zig fetches it and runs `build` again. A
+program that asks for neither fetches none of those packages. `relic_lfs.server`,
+a handler for uplink's server, needs `net` asked for too.
 
 relic has no build options. What a program reaches is chosen where it calls
 relic: every operation that reaches a remote (clone, fetch, push,
@@ -960,7 +973,8 @@ no C runtime. SHA-256 comes from `std.crypto`; SHA-1 is in the package.
 `relic_net` takes two more: [uplink](https://github.com/pedronaugusto/uplink) for HTTP and TCP and
 [cloak](https://github.com/pedronaugusto/cloak) for TLS's certificates, keys and trust. `relic_lfs`
 takes [strand](https://github.com/pedronaugusto/strand) for the JSON Git LFS's servers and custom agents send.
-All three are lazy dependencies, compiled only into a program that reaches them.
+All three are lazy dependencies: a project fetches strand when its `build.zig` calls `lfs`, and all three when it calls
+`net`.
 
 [preflight](https://github.com/pedronaugusto/preflight) supplies the build and CI gate, and
 [shakedown](https://github.com/pedronaugusto/shakedown) supplies the tests' clocks and fault plans. Both are dev dependencies, which [bay](https://github.com/pedronaugusto/bay) gives relic's own development and a project that depends on relic never sees.
