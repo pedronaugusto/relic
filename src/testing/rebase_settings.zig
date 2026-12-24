@@ -343,6 +343,47 @@ test "a commit a rebase drops as empty is not rewritten, so its note is not copi
     }.f);
 }
 
+/// `side`: `first` and a commit to fold into it, whose change `main` makes
+/// too with more beside it, so it is dropped as empty; then `second` and one
+/// to fold into it.
+fn emptiedChainScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try commitFile(io, repo, "x", "old\n");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try commitFile(io, repo, "f1", "first");
+    try commitFile(io, repo, "x", "new\n");
+    try repo.exec(io, &.{ "commit", "-q", "--amend", "-m", "fixup! first" });
+    try commitFile(io, repo, "f2", "second");
+    try repo.writeFile(io, "f2", "second, fixed");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "fixup! second" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "x", "new\n");
+    try repo.exec(io, &.{ "add", "x" });
+    try commitFile(io, repo, "y", "main makes the change and more\n");
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+}
+
+test "a fixup dropped as empty ends its chain, and the next chain's commit keeps its own message, as git's" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, emptiedChainScript);
+            defer pair.deinit();
+            try pair.git.exec(io, &.{ "rebase", "--autosquash", "main" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .autosquash = true, .upstream_name = "main", .onto_name = "main", .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(.done, outcome.result);
+            try expectSame(&pair, io);
+            const subject = try pair.ours.line(io, &.{ "log", "-1", "--format=%s" });
+            defer gpa.free(subject);
+            try std.testing.expectEqualStrings("second", subject);
+        }
+    }.f);
+}
+
 /// `side`: a commit, one to fold into it, one whose change to `f` meets
 /// `main`'s, and one more; `main` changes `f` its own way.
 fn chainScript(io: Io, repo: *testgit.Repo) anyerror!void {

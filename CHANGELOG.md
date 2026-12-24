@@ -172,6 +172,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
 - `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
+- `rebase.start` and `rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
 
 ## [0.31.1] - 2026-12-23
 

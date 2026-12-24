@@ -1915,7 +1915,10 @@ fn pickOne(r: *Run) Error!?Outcome {
     // A commit dropped became nothing, so nothing rewrote it and its notes
     // stay where they are; a chain it ended is done all the same.
     if (picked == .dropped) {
-        if (final_fixup) try flushRewritten(r);
+        if (final_fixup) {
+            try clearFixupChain(r);
+            try flushRewritten(r);
+        }
         return null;
     }
     if (item.command.isFixup()) {
