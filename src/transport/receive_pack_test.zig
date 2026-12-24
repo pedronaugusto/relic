@@ -380,14 +380,12 @@ const Pair = struct {
     }
 
     /// An SSH key the source signs with, made beside the repositories, and
-    /// the servers' allowed signers naming it when `known`. `false` when
-    /// `ssh-keygen` is not installed.
-    fn signWith(p: *Pair, name: []const u8, known: bool) !bool {
+    /// the servers' allowed signers naming it when `known`.
+    fn signWith(p: *Pair, name: []const u8, known: bool) !void {
         const dir = Io.Dir.path.dirname(p.ours).?;
         const key = try p.gpa.print("{s}/{s}", .{ dir, name });
         defer p.gpa.free(key);
-        var made = program.run(p.gpa, p.io, .{ .environ = &p.env }, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key } }, .{}) catch return false;
-        made.deinit(p.gpa);
+        p.gpa.free(try testgit.runSigner(p.gpa, p.io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key }, .environ_map = &p.env }));
         const public_path = try p.gpa.print("{s}.pub", .{key});
         defer p.gpa.free(public_path);
         const public = try Io.Dir.cwd().readFileAlloc(p.io, public_path, p.gpa, .limited(4096));
@@ -402,7 +400,6 @@ const Pair = struct {
         try p.source.setConfig(p.io, "gpg.format", "ssh");
         try p.source.setConfig(p.io, "user.signingKey", key);
         try p.gitBoth(&.{ "config", "gpg.ssh.allowedSignersFile", allowed });
-        return true;
     }
 
     /// `git status` and `git ls-files -s` alike in git's working tree at
@@ -715,14 +712,14 @@ test "a signed push's certificate is checked and handed to the receive hooks, as
         .{ "receive.advertisePushOptions", "true" },
     });
     defer p.deinit();
-    if (!try p.signWith("signer", true)) return error.SkipZigTest;
+    try p.signWith("signer", true);
     try p.both(&.{ "--signed", "main~1:refs/heads/main", "v1" });
     // Push options, which the certificate carries too; a deletion; a push
     // signed only because the server asks.
     try p.both(&.{ "--signed", "-o", "first", "-o", "second", "main:refs/heads/main", ":refs/tags/v1" });
     try p.both(&.{ "--signed=if-asked", "main:refs/heads/asked" });
     // A key the allowed signers do not name.
-    if (!try p.signWith("stranger", false)) return error.SkipZigTest;
+    try p.signWith("stranger", false);
     try p.both(&.{ "--signed", "main~1:refs/heads/stranger" });
 }
 
@@ -731,7 +728,7 @@ test "a server that asks for no certificate takes an unsigned push, and git refu
     const io = testing.io;
     var p = try Pair.init(gpa, io, true, &.{});
     defer p.deinit();
-    if (!try p.signWith("signer", true)) return error.SkipZigTest;
+    try p.signWith("signer", true);
     try p.both(&.{ "--signed=if-asked", "main:refs/heads/main" });
     try p.both(&.{ "--signed", "main:refs/heads/signed" });
 }

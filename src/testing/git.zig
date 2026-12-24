@@ -813,6 +813,25 @@ pub fn signersRequired() bool {
     return value.len > 0 and !std.mem.eql(u8, value, "0");
 }
 
+/// Run one of the programs `signersRequired` speaks of. One that is not
+/// installed is `error.SkipZigTest`, or `error.SignerMissing` where it has
+/// to be; one that fails is `error.ProgramFailed`, its words printed. The
+/// output is the caller's.
+pub fn runSigner(gpa: Allocator, io: Io, options: RunOptions) ![]u8 {
+    const result = run(gpa, io, options) catch |err| switch (err) {
+        error.FileNotFound => return if (signersRequired()) error.SignerMissing else error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer gpa.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code == 0) return result.stdout,
+        else => {},
+    }
+    std.debug.print("{s} failed:\n{s}\n", .{ options.argv[0], result.stderr });
+    gpa.free(result.stdout);
+    return error.ProgramFailed;
+}
+
 /// The git a test starts itself, with `std.process`: Zig looks a bare name
 /// up in this process's own `PATH`, never in the child's, so on a hosted
 /// job preflight's held git is named by its path (`PREFLIGHT_GIT`).
