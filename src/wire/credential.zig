@@ -1509,6 +1509,20 @@ test "a URL's parts are read as git's credential_from_url reads them" {
     try testing.expectEqualStrings("u", partial.username.?);
 }
 
+test "a URL's parts are read or let go, whichever allocation fails" {
+    const Read = struct {
+        fn run(gpa: Allocator) !void {
+            var parts = try UrlParts.read(gpa, "https://u:p%20q@h/org/repo%20x//", false);
+            defer parts.deinit(gpa);
+            try testing.expectEqualStrings("org/repo x", parts.path.?);
+        }
+    };
+    // An allocator that never resizes in place makes each shrink a copy,
+    // which can fail.
+    var no_resize = shakedown.alloc.NoResize.init(testing.allocator);
+    try testing.checkAllAllocationFailures(no_resize.allocator(), Read.run, .{});
+}
+
 test "a URL whose user decodes to a newline is refused before any helper is asked, as git refuses it" {
     var config = try config_mod.Config.parseText(testing.allocator, "[credential]\n\thelper = !cat >asked\n", .local);
     defer config.deinit();
