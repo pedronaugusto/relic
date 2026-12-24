@@ -775,3 +775,35 @@ test "a grep into a submodule closes its repository wherever memory runs out" {
     } else return error.TestUnexpectedResult;
     try std.testing.expect(allowed != 0);
 }
+
+test "grep.patternType names a syntax, or default, and any other value is refused as git refuses it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try fixture(io, &git);
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const pattern = "count|int";
+    for ([_][2][]const u8{
+        .{ "default", "false" },
+        .{ "default", "true" },
+        .{ "basic", "true" },
+        .{ "extended", "false" },
+        .{ "fixed", "true" },
+    }) |settings| {
+        try git.setConfig(io, "grep.patternType", settings[0]);
+        try git.setConfig(io, "grep.extendedRegexp", settings[1]);
+        _ = try repo.refreshConfig(io, .{});
+        try compare(gpa, io, &git, &repo, &.{ "-n", pattern }, .{ .patterns = &.{pattern}, .line_number = true });
+    }
+    for ([_][]const u8{ "ere", "Extended", "" }) |name| {
+        try git.setConfig(io, "grep.patternType", name);
+        _ = try repo.refreshConfig(io, .{});
+        var theirs = try git.capture(io, &.{ "grep", pattern });
+        defer theirs.deinit(gpa);
+        try expect.equal(128, theirs.code);
+        var out: Io.Writer.Discarding = .init(&.{});
+        try expect.failure(error.UnknownPatternType, grep_mod.grep(gpa, io, &out.writer, &repo, .{ .patterns = &.{pattern} }));
+    }
+}

@@ -72,6 +72,9 @@ pub const Error = error{
     InvalidFunctionPattern,
     /// No pattern was given.
     NoPattern,
+    /// A `grep.patternType` that is not `default`, `basic`, `extended`,
+    /// `fixed` or `perl`, which git dies on.
+    UnknownPatternType,
     /// A pattern with a NUL in it, which git takes only under `-P`.
     NulInPattern,
     /// The working tree was asked of a bare repository.
@@ -1321,15 +1324,13 @@ const task_output_bytes: usize = 1 << 20;
 
 /// The pattern syntax asked for, else the one `grep.patternType` (or the
 /// older `grep.extendedRegexp`) names, else basic.
-fn patternSyntax(repo: *Repository, options: Options) config_mod.ValueError!Syntax {
+fn patternSyntax(repo: *Repository, options: Options) (config_mod.ValueError || error{UnknownPatternType})!Syntax {
     if (options.syntax) |syntax| return syntax;
     const config = repo.configuration();
-    var syntax: Syntax = .basic;
-    if (try config.getBool("grep.extendedregexp", false)) syntax = .extended;
-    if (config.get("grep.patterntype")) |v| {
-        if (std.mem.eql(u8, v, "basic")) syntax = .basic else if (std.mem.eql(u8, v, "extended")) syntax = .extended else if (std.mem.eql(u8, v, "fixed")) syntax = .fixed else if (std.mem.eql(u8, v, "perl")) syntax = .perl;
-    }
-    return syntax;
+    const without_type: Syntax = if (try config.getBool("grep.extendedregexp", false)) .extended else .basic;
+    const name = config.get("grep.patterntype") orelse return without_type;
+    if (std.mem.eql(u8, name, "default")) return without_type;
+    return std.meta.stringToEnum(Syntax, name) orelse error.UnknownPatternType;
 }
 
 /// One batch of files read for the tasks: as many as fit the byte budget,
