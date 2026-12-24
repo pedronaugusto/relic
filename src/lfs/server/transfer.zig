@@ -7,8 +7,8 @@
 //! delimiter its lines or its data -- and each is answered with a status,
 //! its arguments, and after a delimiter its lines or its data. `batch`
 //! answers each object with the action the connection's operation takes on
-//! it: an upload of what the store lacks, a download of what it has, a
-//! `noop` otherwise. `get-object`, `put-object` and `verify-object` move
+//! it: an upload of what the store lacks, a download of what it has at the
+//! size asked for, a `noop` otherwise. `get-object`, `put-object` and `verify-object` move
 //! and check an object through the store, its bytes carried in packets as
 //! they come; an upload is kept only when its SHA-256 and length are the
 //! ones it was sent for. `lock`, `list-lock` and `unlock` take, list and
@@ -263,7 +263,13 @@ pub const Session = struct {
                 try lines.append(arena, try arena.print("{s} {s} noop", .{ oid, size_text }));
                 continue;
             }
-            const have = (try s.options.store.size(s.io, s.repository, oid[0..64])) != null;
+            // A file of another length than the object's is not the object:
+            // an upload replaces it.
+            const size = decimal.digits(u64, size_text) orelse {
+                try lines.append(arena, try arena.print("{s} {s} noop", .{ oid, size_text }));
+                continue;
+            };
+            const have = (try s.options.store.size(s.io, s.repository, oid[0..64])) == size;
             const action: ?[]const u8 = switch (s.operation) {
                 .upload => if (have) null else "upload",
                 .download => if (have) "download" else null,

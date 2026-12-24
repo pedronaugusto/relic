@@ -275,7 +275,12 @@ fn ask(gpa: std.mem.Allocator, io: Io, root: []const u8, options: transfer.Optio
         for (lines) |line| try pkt_line.print(&asked.writer, "{s}\n", .{line});
         try pkt_line.flush(&asked.writer);
     }
-    var in: Io.Reader = .fixed(asked.written());
+    return answerTo(gpa, io, root, options, asked.written());
+}
+
+/// `ask`, of a connection that sends `asked` as it is.
+fn answerTo(gpa: std.mem.Allocator, io: Io, root: []const u8, options: transfer.Options, asked: []const u8) ![]u8 {
+    var in: Io.Reader = .fixed(asked);
     var in_buffer: [pkt_line.max_line]u8 = undefined;
     var limited = in.limited(.unlimited, &in_buffer);
     var answered: Io.Writer.Allocating = .init(gpa);
@@ -402,6 +407,17 @@ const Open = struct {
     fn answers(o: *Open, gpa: std.mem.Allocator, io: Io, requests: []const []const []const u8) ![]u8 {
         return ask(gpa, io, o.root, .{ .store = o.directory.store(), .caller = &o.caller }, requests);
     }
+
+    /// What a batch of the one object `line` names is answered.
+    fn batched(o: *Open, gpa: std.mem.Allocator, io: Io, line: []const u8) ![]u8 {
+        var asked: Io.Writer.Allocating = .init(gpa);
+        defer asked.deinit();
+        try pkt_line.write(&asked.writer, "batch\n");
+        try pkt_line.delim(&asked.writer);
+        try pkt_line.print(&asked.writer, "{s}\n", .{line});
+        try pkt_line.flush(&asked.writer);
+        return answerTo(gpa, io, o.root, .{ .store = o.directory.store(), .caller = &o.caller }, asked.written());
+    }
 };
 
 test "a lock taken by no one in particular is listed so that a client reads it, and given back by another such" {
@@ -452,4 +468,37 @@ test "the locks of a repository a group shares are the group's to read and to ch
     try testing.expectEqual(@as(std.posix.mode_t, 0o770), directory.permissions.toMode() & 0o777);
     const list = try open.tmp.dir.statFile(io, "repo.git/lfs/locks.json", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o660), list.permissions.toMode() & 0o777);
+}
+
+test "an object the store holds cut short is asked for again, and replaced" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+    const content = "an object\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    const oid = std.fmt.bytesToHex(digest, .lower);
+    const store = open.directory.store();
+    var whole: Io.Reader = .fixed(content);
+    try store.vtable.write.?(store.context, io, "repo.git", &.{ .oid = oid, .size = content.len }, &whole);
+
+    const batch = try gpa.print("{s} {d}", .{ &oid, content.len });
+    defer gpa.free(batch);
+    const held = try open.batched(gpa, io, batch);
+    defer gpa.free(held);
+    try testing.expect(std.mem.find(u8, held, " noop\n") != null);
+
+    // The file cut short, as a crash may leave it.
+    const path = try gpa.print("repo.git/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
+    defer gpa.free(path);
+    try open.objects.deleteFile(io, path);
+    try open.objects.writeFile(io, .{ .sub_path = path, .data = "an " });
+    const short = try open.batched(gpa, io, batch);
+    defer gpa.free(short);
+    try testing.expect(std.mem.find(u8, short, " upload\n") != null);
+    var again: Io.Reader = .fixed(content);
+    try store.vtable.write.?(store.context, io, "repo.git", &.{ .oid = oid, .size = content.len }, &again);
+    try testing.expectEqual(@as(?u64, content.len), try store.size(io, "repo.git", &oid));
 }
