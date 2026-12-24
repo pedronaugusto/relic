@@ -374,6 +374,8 @@ fn spawnChild(gpa: Allocator, io: Io, programs: Programs, options: Child.SpawnOp
 /// that fails is `error.WriteFailed`, as every writer's is, and `finish`
 /// says why.
 pub const Fed = struct {
+    pub const Error = ErrorNamespace.Error;
+
     interface: Io.Writer,
     io: Io,
     gpa: Allocator,

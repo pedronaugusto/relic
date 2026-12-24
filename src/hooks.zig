@@ -43,7 +43,7 @@ const object = @import("object/object.zig");
 const config_mod = @import("config/config.zig");
 const program = @import("process.zig").program;
 const hook_input = @import("hooks/input.zig");
-const LockedAllocator = @import("odb/locked_allocator.zig").LockedAllocator;
+const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
 
 const Oid = hash.Oid;
 

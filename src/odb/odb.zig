@@ -172,7 +172,7 @@ fn appendAlternatePath(gpa: Allocator, out: *std.ArrayList(u8), path: []const u8
 
 const storage = @import("state.zig");
 const unsynced = @import("unsynced.zig");
-const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
+const LockedAllocator = @import("../locked_allocator.zig").LockedAllocator;
 const Source = storage.Source;
 const DeflateState = storage.DeflateState;
 

@@ -3121,7 +3121,7 @@ fn mergeAsGitMerge(r: *Run, item: todo.Item, merge_heads: []const Oid, author: o
     try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     const targets = try r.arena.alloc(merging.Target, merge_heads.len);
     for (merge_heads, targets) |oid, *target| target.* = .{ .oid = oid, .name = try r.hex(oid), .kind = .commit };
-    var outcome = try merging.startHeads(gpa, io, repo, targets, .{
+    var outcome = merging.startHeads(gpa, io, repo, targets, .{
         .who = r.options.who,
         .author = author,
         .fast_forward = .never,

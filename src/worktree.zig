@@ -56,6 +56,7 @@ pub const engine = struct {
     pub const LeftOut = @import("checkout/checkout.zig").LeftOut;
     pub const checkout = @import("checkout/checkout.zig").checkout;
     pub const realLeadingPath = @import("checkout/checkout.zig").realLeadingPath;
+    pub const staysOut = @import("checkout/checkout.zig").staysOut;
     pub const addTreeAttributes = @import("checkout/checkout.zig").addTreeAttributes;
     pub const PathWrite = @import("checkout/checkout.zig").PathWrite;
     pub const writePaths = @import("checkout/checkout.zig").writePaths;

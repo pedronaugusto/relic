@@ -793,7 +793,7 @@ test "a ref whose last component is @ is listed like any other, loose or packed,
         const theirs = try r.run(io, &.{ "for-each-ref", "--format=%(refname)" });
         defer gpa.free(theirs);
         try std.testing.expectEqualStrings(theirs, ours.items);
-        _ = try prune_mod.prune(gpa, io, &repo, .{});
+        _ = try prune_mod.prune(gpa, io, &repo, .{ .programs = null });
     }
 }
 

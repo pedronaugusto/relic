@@ -5493,7 +5493,7 @@ test "a merge verifying signatures takes a key nobody certified only where gpg.m
     defer gpa.free(dir);
     var gnupg: testgit.GnupgHome = try .init(gpa, io);
     defer gnupg.deinit(io);
-    if (!try makeSigningKey(&pair, io, dir, gnupg.environValue(), .openpgp)) return error.SkipZigTest;
+    try makeSigningKey(&pair, io, dir, gnupg.environValue(), .openpgp);
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
         try r.exec(io, &.{ "tag", "before" });
         try r.exec(io, &.{ "checkout", "-q", "-b", "signed", "clean" });

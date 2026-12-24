@@ -52,7 +52,7 @@ const progress_mod = @import("../report.zig").progress;
 const rev_index = @import("../odb/rev_index.zig");
 
 const connected = @import("connected.zig");
-const partial = @import("partial.zig");
+const promisors = @import("../wire.zig").promisors;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -417,7 +417,7 @@ pub fn unbundle(gpa: Allocator, io: Io, repo: *Repository, bundle: *File, option
     const strict: fsck.Rules = .{ .strict = true };
     return receive(gpa, io, repo.objectDatabase(), .{
         .bundle = bundle,
-        .known = .{ .refs = tips, .partial = partial.promisorRemote(repo.configuration()) != null },
+        .known = .{ .refs = tips, .partial = promisors.first(repo.configuration()) != null },
     }, .{
         .fix_thin = true,
         .fsck = if (options.check_objects) &strict else null,

@@ -4,6 +4,8 @@ const gantry = @import("gantry");
 pub const layers: []const gantry.rules.Layer = &.{
     // The one stable sort, std alone beneath it.
     .{ .name = "sorting", .patterns = &.{"src/sorting.zig"} },
+    // The allocator tasks share, std and aegis alone beneath it.
+    .{ .name = "locked allocator", .patterns = &.{"src/locked_allocator.zig"} },
     .{ .name = "text", .patterns = &.{ "src/text/**", "src/text.zig" } },
     .{ .name = "codec", .patterns = &.{ "src/codec/**", "src/codec.zig" } },
     .{ .name = "hash", .patterns = &.{"src/hash/**"} },

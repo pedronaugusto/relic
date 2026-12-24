@@ -116,6 +116,19 @@ pub const Info = struct {
     }
 };
 
+/// The remote a partial clone was promised its objects by: the first with
+/// `remote.<name>.promisor` true, or the one `extensions.partialClone`
+/// names, which is how git before 2.44 recorded it. `null` in a repository
+/// that is not a partial clone. The name borrows `config`.
+pub fn first(config: *const config_mod.Config) ?[]const u8 {
+    for (config.entries.items) |entry| {
+        if (!std.ascii.eqlIgnoreCase(entry.section, "remote") or entry.subsection.len == 0) continue;
+        if (!std.ascii.eqlIgnoreCase(entry.name, "promisor")) continue;
+        if (entry.value == null or (config_mod.parseBool(entry.value.?) catch false)) return entry.subsection;
+    }
+    return config.get("extensions.partialclone");
+}
+
 /// Every promisor remote of a repository configured with `config`, in the
 /// order git asks them: each remote with `remote.<name>.promisor` true or
 /// a `remote.<name>.partialclonefilter`, as the configuration first names
