@@ -136,6 +136,13 @@ pub const Change = struct {
         return c.old.?.path;
     }
 
+    /// Whether either side is a directory's own entry, as `TreeOptions.trees`
+    /// and `TreeOptions.max_depth` list them: git writes no patch and counts
+    /// no lines for one, only its `--raw` and `--summary` lines.
+    pub fn isDirectory(c: Change) bool {
+        return (c.old != null and c.old.?.mode.isTree()) or (c.new != null and c.new.?.mode.isTree());
+    }
+
     /// git's single letter for the status, for a caller that wants one.
     /// Presentation stays the caller's; this is only the letter.
     pub fn letter(c: Change) u8 {
@@ -1339,7 +1346,8 @@ pub const NumstatInputs = struct {
 };
 
 /// The counts for every change in a tree comparison, in the same order,
-/// as git's `--numstat` counts them (`builtin_diffstat`).
+/// as git's `--numstat` counts them (`builtin_diffstat`). A directory's
+/// (`Change.isDirectory`) has none, and git writes no line for it.
 ///
 /// The result is the caller's.
 pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) NumstatError![]NumStat {
@@ -1353,8 +1361,9 @@ pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) 
     var lookup: std.heap.ArenaAllocator = .init(gpa);
     defer lookup.deinit();
     for (inputs.changes, 0..) |change, i| {
-        // git's `builtin_diffstat` counts nothing for an unmerged path.
-        if (change.status == .unmerged) {
+        // git's `builtin_diffstat` counts nothing for an unmerged path, and
+        // `diff_flush_stat` nothing for a directory.
+        if (change.status == .unmerged or change.isDirectory()) {
             out[i] = .{ .plus = 0, .minus = 0, .binary = false };
             continue;
         }
@@ -1497,8 +1506,10 @@ pub const PathHeader = struct { path: []const u8, text: []const u8 };
 /// headers, as `git diff`, `git log -p` and `git format-patch` write a
 /// diff (git's `builtin_diff` for each file). A change between a file and
 /// a symbolic link or a gitlink is written as a deletion and a creation,
-/// as git's `run_diff` splits it. In colour, with `Options.color_moved`,
-/// the lines that moved are found over every file of the diff.
+/// as git's `run_diff` splits it, and a directory's (`Change.isDirectory`)
+/// is passed over, as `diff_flush_patch` passes it. In colour, with
+/// `Options.color_moved`, the lines that moved are found over every file of
+/// the diff.
 pub fn unified(
     gpa: Allocator,
     io: Io,
@@ -1532,6 +1543,7 @@ const UnifiedFile = struct {
             .change => |c| c,
             .headers_only => |path| return writeHeadersOnly(gpa, f.out, f.inputs.headers.?, path, options),
         };
+        if (change.isDirectory()) return;
         if (try externalCommand(gpa, io, f.inputs, change)) |command| {
             f.counter += 1;
             return writeExternal(gpa, io, f.inputs, .{ .command = command, .change = change, .counter = f.counter }, f.out, options);

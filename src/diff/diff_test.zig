@@ -1845,3 +1845,55 @@ test "a rename is scored with the carriage returns of a file its driver says is 
     // The attribute decided: the same file by its bytes is less alike.
     try std.testing.expect(scored[0] > scored[1]);
 }
+
+fn setupDirectories(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "d/x", "a\n");
+    try repo.writeFile(io, "e/x", "a\n");
+    try repo.writeFile(io, "t", "t\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try repo.writeFile(io, "d/x", "b\n");
+    try repo.exec(io, &.{ "rm", "-q", "-r", "e", "t" });
+    // A directory made a file, and a file a directory.
+    try repo.writeFile(io, "e", "f\n");
+    try repo.writeFile(io, "t/y", "x\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "two" });
+}
+
+test "a directory listed as a change has no patch and no line in a stat, as in git diff-tree's" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupDirectories, gpa, io);
+    defer pair.deinit(gpa, io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Case = struct { args: []const []const u8, options: diff.TreeOptions };
+    for ([_]Case{
+        .{ .args = &.{ "-r", "-t" }, .options = .{ .trees = true } },
+        .{ .args = &.{"--max-depth=0"}, .options = .{ .max_depth = 0 } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.args[0]});
+        var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, case.options);
+        defer changes.deinit();
+        const counts = try diff.numstat(a, io, .{ .db = &pair.db, .changes = changes.items }, .{});
+        var directories: usize = 0;
+        for (changes.items, counts) |change, count| if (change.isDirectory()) {
+            directories += 1;
+            try std.testing.expect(count.plus == 0 and count.minus == 0 and !count.binary);
+        };
+        try std.testing.expect(directories != 0);
+        for ([_][]const u8{ "-p", "--stat" }) |form| {
+            const args = try std.mem.concat(a, []const u8, &.{ &.{"diff-tree"}, case.args, &.{ form, "--no-color", pair.old_text, pair.new_text } });
+            const expected = try pair.repo.run(io, args);
+            defer gpa.free(expected);
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            if (std.mem.eql(u8, form, "-p")) {
+                try diff.unified(gpa, io, &out.writer, .{ .db = &pair.db, .changes = changes.items }, .{});
+            } else try stat.write(a, &out.writer, try stat.files(a, io, .{ .db = &pair.db, .changes = changes.items }, .{}), .{});
+            try std.testing.expectEqualStrings(expected, out.written());
+        }
+    }
+}

@@ -85,7 +85,8 @@ pub const Error = diff.NumstatError;
 /// `Subproject commit` line; for a file either side of which is binary,
 /// its sizes, none where the two sides are one object. Names are the
 /// changes' paths. A file modified in nothing the options look at, such as
-/// whitespace, is left out, as git leaves it out. The result is `a`'s.
+/// whitespace, is left out, as git leaves it out, and so is a directory's
+/// own change (`diff.Change.isDirectory`). The result is `a`'s.
 pub fn files(a: Allocator, io: Io, inputs: diff.NumstatInputs, options: diff.Options) Error![]File {
     const counts = try diff.numstat(a, io, inputs, options);
     defer a.free(counts);
@@ -93,6 +94,7 @@ pub fn files(a: Allocator, io: Io, inputs: diff.NumstatInputs, options: diff.Opt
     errdefer out.deinit(a);
     try out.ensureTotalCapacityPrecise(a, counts.len);
     for (inputs.changes, counts) |c, n| {
+        if (c.isDirectory()) continue;
         if (c.status == .modified and !n.binary and n.plus == 0 and n.minus == 0 and c.old.?.mode == c.new.?.mode) continue;
         const f = out.addOneAssumeCapacity();
         f.* = .{
