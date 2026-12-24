@@ -200,6 +200,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Several remotes fetched at once with `transport.fetch.Options.missing` set each name the missing object apart, and no longer write one place together.
 - In a partial clone a bundle whose prerequisite is here but reached by no ref is taken, as git takes it, where it was `error.PrerequisitesNotConnected` for the files the remote holds. A fetch from a bundle asks its prerequisites against every ref, whatever `negotiation_restrict` leaves.
 - A bundle names each prerequisite's subject in the log's encoding (`i18n.logOutputEncoding`, else `i18n.commitEncoding`, else UTF-8), as git does, where it wrote the commit's own bytes.
+- A push whose connection fails, or whose task is canceled, while its pack is read ends `transport.receive_pack.Server.serveRequest` with `error.ReadFailed`, as it does where the pack's header is, instead of a report of a bad pack and success.
 
 ## [0.31.1] - 2026-12-23
 

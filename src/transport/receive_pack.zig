@@ -503,6 +503,9 @@ pub const Server = struct {
             received = s.unpack(in, &q.?, &diagnostic, .{ .reporter = &s.end_of_input }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
+                // As for the pack's header: why is the reader's to say, a
+                // cancel or a lost connection, and nobody hears a report.
+                error.ReadFailed => return error.ReadFailed,
                 else => blk: {
                     // What git's fsck found, as its unpacker says it.
                     if (diagnostic.problem) |problem| if (diagnostic.oid) |oid| {
@@ -2645,7 +2648,7 @@ test "a push over a pipe is answered once its pack is in, the client's end still
     try std.testing.expect(try repo.objectDatabase().exists(io, try Oid.parse(.sha1, head)));
 }
 
-test "a read that fails where the pack's header is is returned for its reader's owner, not refused as a short pack" {
+test "a read that fails where the pack is is returned for its reader's owner, not refused as a short pack" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2675,9 +2678,16 @@ test "a read that fails where the pack's header is is returned for its reader's 
     defer commands.deinit();
     try pkt_line.print(&commands.writer, "{f} {f} refs/heads/main\x00report-status\n", .{ Oid.zero(.sha1), try Oid.parse(.sha1, "1111111111111111111111111111111111111111") });
     try pkt_line.flush(&commands.writer);
-    var buffer: [pkt_line.max_line]u8 = undefined;
-    var in: Then = .{ .rest = commands.written(), .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
-    var out: Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    try expect.failure(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
+    const before_pack = commands.written().len;
+    // One blob of three bytes, whose deflated bytes begin.
+    try commands.writer.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01" ++ "\x33\x78\x9c");
+    // Before the header, in it, after it and in the first object.
+    for ([_]usize{ 0, 4, 12, 13, 15 }) |came| {
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var in: Then = .{ .rest = commands.written()[0 .. before_pack + came], .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try expect.failure(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
+        try std.testing.expectEqualStrings("", out.written());
+    }
 }
