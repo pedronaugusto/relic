@@ -151,7 +151,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
 - `odb.Odb.holds`: whether the database holds an object, be it a copy known damaged, which `exists` counts for none.
 - `odb.Odb.objectsDirectories`, and `odb.commit_graph.Graph.lent`, a layer read from an alternate.
-- `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
+- `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.personalFile` gives the path of the person's ignore or attributes file: its setting's, or the default there.
 - `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
 - `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
 - `odb.Odb.replacementListing`: a number that changes when the replacements reads take do, for whoever keeps what it read.

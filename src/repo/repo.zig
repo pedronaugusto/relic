@@ -2210,7 +2210,7 @@ pub const Repository = struct {
     /// The file `core.excludesFile` names, or the person's `ignore`: the
     /// caller's, relative to `topDirectory`.
     fn excludesFile(repo: *const Repository, gpa: Allocator, io: Io) config_mod.PathSettingError!?[]u8 {
-        return repo.configuration().getPathOrDefault(gpa, io, repo.topDirectory(), "core.excludesfile", "ignore");
+        return repo.configuration().personalFile(gpa, io, repo.topDirectory(), .excludes);
     }
 
     /// Errors from naming one of the repository's files as a path.
@@ -2349,7 +2349,7 @@ pub const Repository = struct {
         const case_fold = repo.data().settings.ignore_case;
         var attrs = try attributes.Attrs.init(repo.data().gpa, .{ .case_fold = case_fold });
         errdefer attrs.deinit();
-        const file = try repo.configuration().getPathOrDefault(repo.data().gpa, io, repo.topDirectory(), "core.attributesfile", "attributes");
+        const file = try repo.configuration().personalFile(repo.data().gpa, io, repo.topDirectory(), .attributes);
         defer if (file) |p| repo.data().gpa.free(p);
         try attrs.loadGlobal(io, repo.commonDirectory(), file, repo.topDirectory());
         return attrs;

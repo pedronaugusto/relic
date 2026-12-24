@@ -319,7 +319,7 @@ pub const Sources = struct {
     /// The person's git directory, `$XDG_CONFIG_HOME/git` or
     /// `~/.config/git`: where the `ignore` and `attributes` files stand
     /// that a repository reads while `core.excludesFile` and
-    /// `core.attributesFile` name none (`Config.getPathOrDefault`). Without
+    /// `core.attributesFile` name none (`Config.personalFile`). Without
     /// it neither is read. `Locations.sources` fills it.
     xdg_dir: ?[]const u8 = null,
 
@@ -1341,13 +1341,24 @@ pub const Config = struct {
         return found;
     }
 
-    /// `getPath`, or `default_name` in `Sources.xdg_dir` where the setting
-    /// gives no path, as git's `xdg_config_home` stands in for
-    /// `core.excludesFile` (`ignore`) and `core.attributesFile`
-    /// (`attributes`). `null` for an empty setting, which names no file and
-    /// has no default stand in for it, and without an `xdg_dir`. The result
-    /// is the caller's.
-    pub fn getPathOrDefault(config: *const Config, gpa: Allocator, io: Io, base: Io.Dir, full_name: []const u8, default_name: []const u8) PathSettingError!?[]u8 {
+    /// A file of the person's own that a setting names, and that git looks
+    /// for in `Sources.xdg_dir` where the setting gives no path.
+    pub const PersonalFile = enum {
+        /// `core.excludesFile`, or `ignore`.
+        excludes,
+        /// `core.attributesFile`, or `attributes`.
+        attributes,
+    };
+
+    /// The path of `file`, as `getPath` gives its setting's, or its default,
+    /// as git's `xdg_config_home` does. `null` for an empty setting, which
+    /// names no file and has no default stand in for it, and without an
+    /// `xdg_dir`. The result is the caller's.
+    pub fn personalFile(config: *const Config, gpa: Allocator, io: Io, base: Io.Dir, file: PersonalFile) PathSettingError!?[]u8 {
+        const full_name, const default_name = switch (file) {
+            .excludes => .{ "core.excludesfile", "ignore" },
+            .attributes => .{ "core.attributesfile", "attributes" },
+        };
         if (try config.getPath(gpa, io, base, full_name)) |path| {
             if (path.len != 0) return path;
             gpa.free(path);
