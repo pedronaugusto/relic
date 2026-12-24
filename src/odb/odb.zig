@@ -217,6 +217,9 @@ pub const Odb = struct {
     /// What `index_pack` reads this database's objects through.
     reception: database.Source = .{ .vtable = &.{ .read = receptionRead, .header = receptionHeader, .exists = receptionExists, .bring = receptionBring, .same = receptionSame, .in_pack = receptionInPack, .loose_fans = receptionLooseFans, .loose_names = receptionLooseNames } },
 
+    /// Where a pack gets a delta's base whose entry in it is damaged.
+    elsewhere: pack.Pack.Elsewhere = .{ .vtable = &.{ .read = readElsewhere } },
+
     /// What reads take in place of what.
     pub const Replacements = struct {
         /// Lists the replacements at the first read that asks:
@@ -1089,18 +1092,28 @@ pub const Odb = struct {
     /// there whether or not a file holds it, as in git's. An object longer
     /// than `Options.max_object_bytes`, or a delta base on the way to it, is
     /// `error.ObjectTooLarge`: `stream` reads an object of any length.
+    ///
+    /// A pack's entry that is damaged is passed over, here and by every
+    /// later lookup, for another pack's or a loose one, and so is a damaged
+    /// base on the way to the object, as git reads on; what it failed as is
+    /// the error when there is no other copy.
     pub fn read(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!Read {
-        var location = try odb.find(io, oid);
-        switch (location) {
-            .empty_tree => return .{ .type = .tree, .bytes = try odb.backendData().gpa.alloc(u8, 0) },
-            .loose => |*file| {
-                defer file.deinit(io);
-                return odb.readLooseFile(io, file.borrow().*);
-            },
-            .in_pack => |at| {
-                const obj = try at.named.pack.readAt(io, at.offset, odb.packRead(at.named));
-                return .{ .type = obj.type, .bytes = obj.bytes };
-            },
+        while (true) {
+            var location = try odb.find(io, oid);
+            switch (location) {
+                .empty_tree => return .{ .type = .tree, .bytes = try odb.backendData().gpa.alloc(u8, 0) },
+                .loose => |*file| {
+                    defer file.deinit(io);
+                    return odb.readLooseFile(io, file.borrow().*);
+                },
+                .in_pack => |at| {
+                    const obj = at.named.pack.readAt(io, at.offset, odb.packRead(at.named)) catch |err| {
+                        try odb.passOver(at, err);
+                        continue;
+                    };
+                    return .{ .type = obj.type, .bytes = obj.bytes };
+                },
+            }
         }
     }
 
@@ -1120,25 +1133,31 @@ pub const Odb = struct {
     /// returned `bytes` are `buffer.items`, borrowed: valid until `buffer`
     /// is next read into, changed or freed. On an error `buffer`'s contents
     /// are unspecified, and it is still the caller's to reuse or free.
-    /// Looking up, re-scanning, asking a promisor and the length allowed are
-    /// as `read` has them. A packed whole object needs no other allocation
-    /// once `buffer` is large enough; a delta allocates its chain.
+    /// Looking up, re-scanning, asking a promisor, passing over a damaged
+    /// entry and the length allowed are as `read` has them. A packed whole
+    /// object needs no other allocation once `buffer` is large enough; a
+    /// delta allocates its chain.
     pub fn readInto(odb: *Odb, io: Io, oid: Oid, buffer: *std.ArrayList(u8)) ErrorNamespace.Error!Borrowed {
-        var location = try odb.find(io, oid);
-        switch (location) {
-            .empty_tree => {
-                buffer.clearRetainingCapacity();
-                return .{ .type = .tree, .bytes = buffer.items };
-            },
-            .loose => |*file| {
-                defer file.deinit(io);
-                const found = try odb.readLooseFrom(io, file.borrow().*, .{ .list = buffer });
-                return .{ .type = found.header.type, .bytes = buffer.items };
-            },
-            .in_pack => |at| {
-                const t = try at.named.pack.readAtInto(io, at.offset, buffer, odb.packRead(at.named));
-                return .{ .type = t, .bytes = buffer.items };
-            },
+        while (true) {
+            var location = try odb.find(io, oid);
+            switch (location) {
+                .empty_tree => {
+                    buffer.clearRetainingCapacity();
+                    return .{ .type = .tree, .bytes = buffer.items };
+                },
+                .loose => |*file| {
+                    defer file.deinit(io);
+                    const found = try odb.readLooseFrom(io, file.borrow().*, .{ .list = buffer });
+                    return .{ .type = found.header.type, .bytes = buffer.items };
+                },
+                .in_pack => |at| {
+                    const t = at.named.pack.readAtInto(io, at.offset, buffer, odb.packRead(at.named)) catch |err| {
+                        try odb.passOver(at, err);
+                        continue;
+                    };
+                    return .{ .type = t, .bytes = buffer.items };
+                },
+            }
         }
     }
 
@@ -1177,6 +1196,7 @@ pub const Odb = struct {
             /// A pack's whole entry, inflated from its data as it is read:
             /// from the mapping, or by positional reads of its own.
             entry: struct {
+                at: PackedObject,
                 mapped: bool,
                 file_reader: Io.File.Reader,
                 fixed: Io.Reader,
@@ -1233,8 +1253,15 @@ pub const Odb = struct {
             return n;
         }
 
+        /// A damaged entry of a pack is passed over by the next lookup; the
+        /// bytes this stream gave may be damaged too, and it does not go on
+        /// from another copy.
         fn fail(s: *Stream, e: ErrorNamespace.Error) error{ReadFailed} {
             s.failure = e;
+            if (s.source == .entry) {
+                const at = s.source.entry.at;
+                at.named.passOver(s.gpa, at.oid, e) catch return error.ReadFailed; // `failure` says it already
+            }
             return error.ReadFailed;
         }
 
@@ -1288,11 +1315,19 @@ pub const Odb = struct {
     /// (`error.ObjectTooLarge` past it), as git falls back to its in-core
     /// reader -- no pack relic or git writes deltifies a blob past
     /// `core.bigFileThreshold`. Looking up, re-scanning and asking a
-    /// promisor are as `read` does them. The stream is the caller's to
-    /// `close`.
+    /// promisor are as `read` does them, and an entry whose damage shows as
+    /// it is opened is passed over as `read` passes over one; damage met
+    /// later fails the stream, and the next one opened reads another copy.
+    /// The stream is the caller's to `close`.
     pub fn stream(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!*Stream {
-        var location = try odb.find(io, oid);
-        return odb.streamAt(io, &location);
+        while (true) {
+            var location = try odb.find(io, oid);
+            return odb.streamAt(io, &location) catch |err| {
+                if (location != .in_pack) return err;
+                try odb.passOver(location.in_pack, err);
+                continue;
+            };
+        }
     }
 
     /// An object read whole, or open for reading: `readOrStream`.
@@ -1310,8 +1345,22 @@ pub const Odb = struct {
     /// whatever its length, within `Options.max_object_bytes`, as `stream`
     /// makes one whole.
     pub fn readOrStream(odb: *Odb, io: Io, oid: Oid, limit: u64) ErrorNamespace.Error!ReadOrStream {
-        var location = try odb.find(io, oid);
-        switch (location) {
+        while (true) {
+            var location = try odb.find(io, oid);
+            if (location == .in_pack) {
+                const at = location.in_pack;
+                return odb.readOrStreamPacked(io, at, limit) catch |err| {
+                    try odb.passOver(at, err);
+                    continue;
+                };
+            }
+            return odb.readOrStreamAt(io, &location, limit);
+        }
+    }
+
+    /// `readOrStream` of the object at `location`, which it takes.
+    fn readOrStreamAt(odb: *Odb, io: Io, location: *Location, limit: u64) ErrorNamespace.Error!ReadOrStream {
+        switch (location.*) {
             .empty_tree => return .{ .whole = .{ .type = .tree, .bytes = try odb.backendData().gpa.alloc(u8, 0) } },
             .loose => |*file| {
                 var close = true;
@@ -1324,7 +1373,7 @@ pub const Odb = struct {
                     // The stream reads the file again from its start: the
                     // reads are positional. It takes the file.
                     close = false;
-                    return .{ .stream = try odb.streamAt(io, &location) };
+                    return .{ .stream = try odb.streamAt(io, location) };
                 }
                 const gpa = odb.backendData().gpa;
                 const bytes = try gpa.alloc(u8, try odb.wholeLength(inflating.header.size));
@@ -1332,13 +1381,18 @@ pub const Odb = struct {
                 try inflating.body(bytes);
                 return .{ .whole = .{ .type = inflating.header.type, .bytes = bytes } };
             },
-            .in_pack => |at| {
-                const entry = try at.named.pack.entryHeaderAt(io, at.offset);
-                if (entry.kind == .object and entry.size > limit) return .{ .stream = try odb.streamAt(io, &location) };
-                const obj = try at.named.pack.readAt(io, at.offset, odb.packRead(at.named));
-                return .{ .whole = .{ .type = obj.type, .bytes = obj.bytes } };
-            },
+            .in_pack => |at| return odb.readOrStreamPacked(io, at, limit),
         }
+    }
+
+    fn readOrStreamPacked(odb: *Odb, io: Io, at: PackedObject, limit: u64) ErrorNamespace.Error!ReadOrStream {
+        const entry = try at.named.pack.entryHeaderAt(io, at.offset);
+        if (entry.kind == .object and entry.size > limit) {
+            var location: Location = .{ .in_pack = at };
+            return .{ .stream = try odb.streamAt(io, &location) };
+        }
+        const obj = try at.named.pack.readAt(io, at.offset, odb.packRead(at.named));
+        return .{ .whole = .{ .type = obj.type, .bytes = obj.bytes } };
     }
 
     /// `stream` of the object at `location`, which it takes: a loose file
@@ -1380,6 +1434,7 @@ pub const Odb = struct {
                         s.size = entry.size;
                         s.source = .{ .entry = undefined };
                         const e = &s.source.entry;
+                        e.at = at;
                         e.mapped = p.memory != null;
                         const input: *Io.Reader = if (p.memory) |mem| blk: {
                             e.fixed = .fixed(pack.mappedFrom(mem, entry.data_at) orelse return error.TruncatedPack);
@@ -1413,28 +1468,97 @@ pub const Odb = struct {
     }
 
     /// How a pack is read for `read`, `readInto` and `stream`: through the
-    /// delta-base cache, nothing longer than `Options.max_object_bytes`.
+    /// delta-base cache, nothing longer than `Options.max_object_bytes`, a
+    /// damaged base from its other copies.
     fn packRead(odb: *Odb, named: *const storage.NamedPack) pack.Pack.ReadOptions {
         return .{
             .cache = &odb.backendData().cache,
             .pack_id = named.id,
             .max_bytes = odb.backendData().options.max_object_bytes.convert(u64).raw(),
+            .elsewhere = &odb.elsewhere,
         };
     }
+
+    /// How many damaged bases are read one for another before the first is
+    /// given up: two packs, each with the other's base damaged, name each
+    /// other's without end.
+    const max_elsewhere_depth = 8;
+
+    /// The object at `offset` in `p`, one of this database's packs, from
+    /// another copy of it: `Pack.Elsewhere`.
+    fn readElsewhere(from: *pack.Pack.Elsewhere, io: Io, p: *pack.Pack, offset: u64, err: pack.Error) pack.Error!pack.Object {
+        const odb: *Odb = @fieldParentPtr("elsewhere", from);
+        const named: *storage.NamedPack = @fieldParentPtr("pack", p); // only `packRead` names `elsewhere`, for a NamedPack's
+        const data = odb.backendData();
+        if (data.elsewhere_depth == max_elsewhere_depth) return err;
+        data.elsewhere_depth += 1;
+        defer data.elsewhere_depth -= 1;
+        // A base is the object of its name, whatever replaces it.
+        const followed = odb.pauseReplacements();
+        defer odb.resumeReplacements(followed);
+        const found = odb.readBesides(io, named, offset, err) catch |other| return switch (other) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            // What was wrong first is what is wrong.
+            else => err,
+        };
+        return .{ .type = found.type, .bytes = found.bytes };
+    }
+
+    /// The object at `offset` in `named`, where it failed as `err`, as
+    /// `read` finds it without that entry.
+    fn readBesides(odb: *Odb, io: Io, named: *storage.NamedPack, offset: u64, err: pack.Error) ErrorNamespace.Error!Read {
+        const gpa = odb.backendData().gpa;
+        const oid = (try named.nameAt(gpa, offset)) orelse return err;
+        try named.passOver(gpa, oid, err);
+        return odb.read(io, oid);
+    }
+
+    /// Look for the object at `at`, whose entry failed as `err`, elsewhere
+    /// from now on; or `err`, where that does not say it is damaged.
+    fn passOver(odb: *Odb, at: PackedObject, err: ErrorNamespace.Error) ErrorNamespace.Error!void {
+        return at.named.passOver(odb.backendData().gpa, at.oid, err);
+    }
+
+    /// Why no copy of `oid` is found: what its entry in a pack failed as,
+    /// when one did, and otherwise that there is none.
+    fn absence(odb: *const Odb, oid: Oid) ErrorNamespace.Error {
+        for (odb.backendData().sources.items) |source| {
+            for (source.packs.items) |named| {
+                if (named.damaged.get(oid)) |err| return err;
+            }
+        }
+        return error.ObjectNotFound;
+    }
+
+    /// Ask the promisor for `oid`, which no copy here gives; what a damaged
+    /// one failed as is the error where the promisor does not give it.
+    fn fetchAbsent(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!void {
+        odb.fetchMissing(io, &.{oid}) catch |err| switch (err) {
+            error.PromisorFetchFailed => return switch (odb.absence(oid)) {
+                error.ObjectNotFound => err,
+                else => |why| why,
+            },
+            else => |e| return e,
+        };
+    }
+
+    /// An object's entry in one of the packs.
+    const PackedObject = struct { named: *storage.NamedPack, offset: u64, oid: Oid };
 
     /// Where an object is, as `read`, `readInto` and `stream` open it.
     const Location = union(enum) {
         /// The empty tree, which no file need hold.
         empty_tree,
         /// In this pack, its entry at this offset.
-        in_pack: struct { named: *storage.NamedPack, offset: u64 },
+        in_pack: PackedObject,
         /// Loose, this file, open: the caller's.
         loose: fs.OwnedFile,
     };
 
     /// Where the object named `oid` is. On a miss the pack directories are
     /// scanned again once, and a promisor asked; then it is
-    /// `error.ObjectNotFound`.
+    /// `error.ObjectNotFound`, or what the damaged entry of it failed as.
     fn find(odb: *Odb, io: Io, name: Oid) ErrorNamespace.Error!Location {
         // git looks the empty tree up by the name asked for.
         if (odb.isEmptyTree(name)) return .empty_tree;
@@ -1443,10 +1567,10 @@ pub const Odb = struct {
         try odb.refresh(io);
         if (try odb.findOnce(io, oid)) |found| return found;
         if (odb.lazy != null) {
-            try odb.fetchMissing(io, &.{oid});
+            try odb.fetchAbsent(io, oid);
             if (try odb.findOnce(io, oid)) |found| return found;
         }
-        return error.ObjectNotFound;
+        return odb.absence(oid);
     }
 
     /// The packs first, then the loose objects, as git looks: a name is its
@@ -1456,7 +1580,7 @@ pub const Odb = struct {
     fn findOnce(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!?Location {
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            return .{ .in_pack = .{ .named = source.packs.items[located.at], .offset = located.offset } };
+            return .{ .in_pack = .{ .named = source.packs.items[located.at], .offset = located.offset, .oid = oid } };
         }
         return .{ .loose = (try odb.openLoose(io, oid)) orelse return null };
     }
@@ -1657,7 +1781,10 @@ pub const Odb = struct {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
             const named = source.packs.items[located.at];
             const gpa = odb.backendData().gpa;
-            const entry = try named.pack.entryHeaderAt(io, located.offset);
+            const entry = named.pack.entryHeaderAt(io, located.offset) catch |err| {
+                try named.passOver(gpa, oid, err);
+                return odb.placement(io, asked);
+            };
             const base: ?Oid = switch (entry.kind) {
                 .object => null,
                 .ofs_delta => |back| try named.nameAt(gpa, std.math.sub(u64, located.offset, back) catch return error.BadDeltaOffset),
@@ -1675,28 +1802,40 @@ pub const Odb = struct {
             };
             return .{ .disk_size = stat.size, .delta_base = null };
         }
-        return error.ObjectNotFound;
+        return odb.absence(oid);
     }
 
     /// The header of `oid` from the first pack that holds it, or `null`
-    /// when none does; no loose copy is looked for.
+    /// when none does; no loose copy is looked for, but where the entry or
+    /// one it stands on is damaged, the object is read for its header, as
+    /// `read` reads it.
     fn packedHeader(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!?object.Header {
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            const value = try source.packs.items[located.at].pack.headerAt(io, located.offset);
-            return value;
+            return source.packs.items[located.at].pack.headerAt(io, located.offset) catch |err| {
+                if (!pack.isDamage(err)) return err;
+                const followed = odb.pauseReplacements();
+                defer odb.resumeReplacements(followed);
+                const found = try odb.read(io, oid);
+                defer odb.backendData().gpa.free(found.bytes);
+                return .{ .type = found.type, .size = found.bytes.len };
+            };
         }
         return null;
     }
 
     /// Where `oid`'s whole object is in the first pack that holds it, for
-    /// `Pack.inflate`; `null` when no pack holds it or it is a delta
-    /// there, which `read` resolves.
+    /// `Pack.inflate`; `null` when no pack holds it, or it is a delta
+    /// there or damaged, which `read` sees to.
     fn locateWhole(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!?PackedAt {
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
-            const p = &source.packs.items[located.at].pack;
-            const entry = try p.entryHeaderAt(io, located.offset);
+            const named = source.packs.items[located.at];
+            const p = &named.pack;
+            const entry = p.entryHeaderAt(io, located.offset) catch |err| {
+                try named.passOver(odb.backendData().gpa, oid, err);
+                return null;
+            };
             return switch (entry.kind) {
                 .object => |t| .{ .pack = p, .type = t, .at = entry.data_at, .size = entry.size },
                 .ofs_delta, .ref_delta => null,
@@ -1723,10 +1862,10 @@ pub const Odb = struct {
         try odb.refresh(io);
         if (try odb.tryReadHeaderForPack(io, oid, cache_available)) |found| return found;
         if (odb.lazy != null) {
-            try odb.fetchMissing(io, &.{oid});
+            try odb.fetchAbsent(io, oid);
             if (try odb.tryReadHeaderForPack(io, oid, cache_available)) |found| return found;
         }
-        return error.ObjectNotFound;
+        return odb.absence(oid);
     }
 
     /// The packs first, then the loose objects, as `findOnce` looks: a
@@ -1858,7 +1997,7 @@ pub const Odb = struct {
         for (odb.backendData().sources.items) |source| {
             for (source.packs.items) |named| {
                 if (named.cruft) continue;
-                if ((try named.pack.index.find(oid)) == null) continue;
+                if ((try named.find(oid)) == null) continue;
                 if (!try odb.counts(io, source, named, counted)) continue;
                 var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
                 const name = companionName(&name_buf, named.name, ".pack") orelse continue;
@@ -2034,7 +2173,7 @@ pub const Odb = struct {
     fn existsOwnIn(odb: *Odb, io: Io, oid: Oid, counted: Counted) ErrorNamespace.Error!bool {
         const source = odb.writableSource();
         for (source.packs.items) |named| {
-            if ((try named.pack.index.find(oid)) == null) continue;
+            if ((try named.find(oid)) == null) continue;
             if (try odb.counts(io, source, named, counted)) return true;
         }
         return odb.isLooseOwn(io, oid);
@@ -2042,9 +2181,12 @@ pub const Odb = struct {
 
     /// `existsOwn` as of the last scan of the packs, so that a packed object
     /// costs no call to the disk: for a caller that has just scanned them
-    /// and asks of every object there is.
+    /// and asks of every object there is. One whose entry is damaged is held:
+    /// a caller that goes on to read it is told.
     pub fn holdsOwn(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
-        if ((try odb.writableSource().findPack(oid, &odb.stats)) != null) return true;
+        const source = odb.writableSource();
+        if ((try source.findPack(oid, &odb.stats)) != null) return true;
+        for (source.packs.items) |named| if (named.damaged.contains(oid)) return true;
         return odb.isLooseOwn(io, oid);
     }
 
@@ -3408,7 +3550,7 @@ pub const Odb = struct {
             const first = source.packs.items[located.at];
             if (try odb.counts(io, source, first, .staying)) return true;
             for (source.packs.items) |named| {
-                if (named == first or (try named.pack.index.find(oid)) == null) continue;
+                if (named == first or (try named.find(oid)) == null) continue;
                 if (try odb.counts(io, source, named, .staying)) return true;
             }
         }
@@ -3969,7 +4111,10 @@ pub const Odb = struct {
             // written from its object, as git reuses one only once it has
             // inflated it; nothing unchecked is copied.
             const crc = at.crc orelse continue;
-            const entry = try at.named.pack.entryHeaderAt(io, at.offset);
+            const entry = at.named.pack.entryHeaderAt(io, at.offset) catch |err| {
+                try at.named.passOver(gpa, item.oid, err);
+                continue;
+            };
             const order = try at.named.entryOrder(gpa);
             const end = order.endOf(at.offset);
             // An entry that does not end, or whose data does not start,
@@ -4030,7 +4175,7 @@ pub const Odb = struct {
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
             const named = source.packs.items[located.at];
-            const found = (try named.pack.index.find(oid)) orelse continue;
+            const found = (try named.find(oid)) orelse continue;
             return .{ .named = named, .offset = found.offset, .crc = found.crc };
         }
         return null;
@@ -5742,11 +5887,11 @@ const Build = struct {
                 .reference => .{ .ref_delta = b.ordered[r.base].oid },
                 .none => unreachable,
             };
-            b.offsets[pos] = try r.stored.copy(io, b.writer, item.oid, payload);
+            b.offsets[pos] = r.stored.copy(io, b.writer, item.oid, payload) catch |err| return b.failCopied(pos, r.stored, err);
             return;
         }
         if (b.storedWhole(pos, .{})) |st| {
-            b.offsets[pos] = try st.copy(io, b.writer, item.oid, .{ .object = item.type });
+            b.offsets[pos] = st.copy(io, b.writer, item.oid, .{ .object = item.type }) catch |err| return b.failCopied(pos, st, err);
             return;
         }
         const opened = try b.odb.stream(io, item.oid);
@@ -5756,6 +5901,26 @@ const Build = struct {
             else => |e| e,
         };
         b.offsets[pos] = added.offset;
+    }
+
+    /// `err`, met copying object `pos` from `st`: half of the entry is in
+    /// the pack being written, which fails, and the next one is written from
+    /// another copy.
+    fn failCopied(b: *Build, pos: usize, st: Stored, err: Error) Error {
+        st.named().passOver(b.gpa, b.ordered[pos].oid, err) catch |why| return why;
+        return err;
+    }
+
+    /// Write object `pos` whole from another copy than `st`, its entry in a
+    /// pack, which is not what the pack's index says it is: git's
+    /// `write_no_reuse_object`. On the calling task, as every read of the
+    /// database is.
+    fn writeElsewhere(b: *Build, io: Io, pos: usize, st: Stored) Error!void {
+        const item = &b.ordered[pos];
+        try st.named().passOver(b.gpa, item.oid, error.CorruptPackEntry);
+        const found = try b.odb.readForPack(io, item);
+        defer b.gpa.free(found.bytes);
+        b.offsets[pos] = try b.writer.add(item.oid, found.type, found.bytes);
     }
 
     fn reusedAt(b: *const Build, pos: usize) ?Reused {
@@ -5791,7 +5956,7 @@ const Build = struct {
         if (b.storedWhole(pos, choice)) |st| {
             const stored = try b.gpa.alloc(u8, st.len);
             defer b.gpa.free(stored);
-            try st.read(io, stored);
+            if (!try st.read(io, stored)) return b.writeElsewhere(io, pos, st);
             return b.writeStoredWhole(pos, t, bytes.len, st, stored);
         }
         const item = &b.ordered[pos];
@@ -5816,8 +5981,11 @@ const Build = struct {
                 item.cached = null;
                 const stored = try b.gpa.alloc(u8, r.stored.len);
                 defer b.gpa.free(stored);
-                try r.stored.read(io, stored);
-                try b.writeReused(pos, r, stored);
+                if (try r.stored.read(io, stored)) {
+                    try b.writeReused(pos, r, stored);
+                } else {
+                    try b.writeElsewhere(io, pos, r.stored);
+                }
                 continue;
             }
             const found = if (item.cached) |bytes| blk: {
@@ -5850,6 +6018,8 @@ const Build = struct {
         deflated: ?usize = null,
         /// The stored entry of a reused delta, read by a task.
         stored: []u8 = &.{},
+        /// Whether `stored` is not what the pack's index says it is.
+        damaged: bool = false,
 
         fn payload(p: *const Pending) []const u8 {
             return p.choice.delta orelse p.bytes.?;
@@ -6040,7 +6210,8 @@ const Build = struct {
         const p = &batch.pending.items[0];
         if (b.reusedAt(batch.start)) |r| {
             p.stored = try b.gpa.alloc(u8, r.stored.len);
-            return r.stored.read(io, p.stored);
+            p.damaged = !try r.stored.read(io, p.stored);
+            return;
         }
         const found = try b.odb.readForPack(io, &b.ordered[batch.start]);
         p.bytes = found.bytes;
@@ -6149,12 +6320,14 @@ const Build = struct {
                     // written whole as stored is read now.
                     const pos = c.deflating_start + d;
                     if (c.build.reusedAt(pos) != null) return;
-                    return c.build.storedWhole(pos, p.choice).?.read(task_io, p.stored);
+                    p.damaged = !try c.build.storedWhole(pos, p.choice).?.read(task_io, p.stored);
+                    return;
                 }
                 const at = d - c.deflates.len;
                 if (c.reads[at].stored.len != 0) {
                     const r = c.build.reusedAt(c.reading_start + at).?;
-                    return r.stored.read(task_io, c.reads[at].stored);
+                    c.reads[at].damaged = !try r.stored.read(task_io, c.reads[at].stored);
+                    return;
                 }
                 return c.read(task_io, worker, c.read_items[at].oid, &c.reads[at]);
             }
@@ -6231,7 +6404,9 @@ const Build = struct {
                 continue;
             }
             if (p.stored.len != 0) {
-                if (b.reusedAt(pos)) |r| {
+                if (p.damaged) {
+                    try b.writeElsewhere(io, pos, if (b.reusedAt(pos)) |r| r.stored else b.storedWhole(pos, p.choice).?);
+                } else if (b.reusedAt(pos)) |r| {
                     try b.writeReused(pos, r, p.stored);
                 } else {
                     try b.writeStoredWhole(pos, p.type, p.bytes.?.len, b.storedWhole(pos, p.choice).?, p.stored);
@@ -6386,10 +6561,20 @@ const Stored = struct {
     /// The entry's CRC, from the pack's index.
     crc: u32,
 
-    /// The entry, into `out`, `len` bytes, checked against its CRC.
-    fn read(st: Stored, io: Io, out: []u8) Error!void {
-        try st.pack.readStored(io, st.entry_at, out);
-        if (warp.Crc32.hash(out) != st.crc) return error.CorruptPackEntry;
+    /// The entry, into `out`, `len` bytes; whether it is all there and as
+    /// its CRC says.
+    fn read(st: Stored, io: Io, out: []u8) Error!bool {
+        st.pack.readStored(io, st.entry_at, out) catch |err| switch (err) {
+            error.TruncatedPack => return false,
+            else => |e| return e,
+        };
+        return warp.Crc32.hash(out) == st.crc;
+    }
+
+    /// The pack with its name and what is known of it: `planReuse` takes
+    /// entries of the database's own packs alone.
+    fn named(st: Stored) *storage.NamedPack {
+        return @fieldParentPtr("pack", st.pack);
     }
 
     /// The entry's zlib stream, from `entry`, the entry as `read` gives it.

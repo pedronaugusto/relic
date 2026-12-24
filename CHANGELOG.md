@@ -117,6 +117,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `index.Index.freshenShared`: the shared file of a split index dated now.
 - `repo.Repository.checkShallow`: whether `.git/shallow` is still as the repository read it.
+- `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
 
 ### Changed
 
@@ -184,6 +185,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
 - A `maintenance.repack` that drops old unreachable objects keeps those a commit made while it ran stands on, as git does. The refs were read a second time, and such a commit then counted as one the new pack held.
 - A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
+- An object whose entry in a pack is damaged is read from another pack or its loose file when one holds it, and a delta whose base is damaged from another copy of the base, as git reads them; `Odb.read`, `readInto`, `readHeader`, `readOrStream` and `stream` failed with the damage however many good copies there were, and so did a repack. Writing such an object writes it loose.
 
 ## [0.31.1] - 2026-12-23
 
