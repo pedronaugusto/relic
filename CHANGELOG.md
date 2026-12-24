@@ -161,6 +161,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - Git LFS over ssh asks a remote written `git@host:/srv/repo.git` for `/srv/repo.git`, as git and git-lfs do; it asked for `srv/repo.git`, below the login directory.
 - An `Authorization` in `http.<url>.extraHeader` is what a Git LFS request goes with, and no helper is asked, as with git-lfs. With `lfs.<url>.access=basic` the request failed for want of a credential, or went with two.
+- A Git LFS redirect to `//host/path` goes to that host, and takes no `Authorization` with it.
 
 ## [0.31.1] - 2026-12-23
 

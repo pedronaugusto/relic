@@ -2894,6 +2894,8 @@ pub fn joinUrl(a: Allocator, prefix: []const u8, suffix: []const u8) Allocator.E
 fn resolveLocation(a: Allocator, base: []const u8, location: []const u8) Error![]const u8 {
     if (UrlParts.parse(location) != null) return a.dupe(u8, location);
     const sep = std.mem.find(u8, base, "://") orelse return error.MalformedUrl;
+    // `//host/path` names another host, under the same scheme.
+    if (std.mem.startsWith(u8, location, "//")) return a.print("{s}:{s}", .{ base[0..sep], location });
     const origin_end = std.mem.findAnyPos(u8, base, sep + 3, "/?#") orelse base.len;
     if (location.len != 0 and location[0] == '/') return a.print("{s}{s}", .{ base[0..origin_end], location });
     const path_end = std.mem.findAnyPos(u8, base, origin_end, "?#") orelse base.len;
@@ -2979,6 +2981,20 @@ test "the endpoint is found where git-lfs looks for it, in git-lfs's order" {
         var t = try testSettings("", null);
         defer freeSettings(&t);
         try testing.expectError(error.LfsEndpointUnknown, findEndpoint(a, &t.settings, "origin", .download, .{}));
+    }
+}
+
+test "a redirect's Location is taken against the URL asked for" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "http://other.example/o", "http://other.example/o" },
+        .{ "//cdn.example/objects/ab?sig=1", "https://cdn.example/objects/ab?sig=1" },
+        .{ "/objects/ab", "https://lfs.example/objects/ab" },
+        .{ "ab", "https://lfs.example/x/ab" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], try resolveLocation(a, "https://lfs.example/x/y?z=/", case[0]));
     }
 }
 
