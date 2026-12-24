@@ -122,6 +122,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
+- For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
 
 ### Fixed
 

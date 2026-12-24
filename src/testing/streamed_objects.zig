@@ -3,8 +3,8 @@
 //! copies the entries its packs store in blocks and deflates the rest as it
 //! reads them, and index-pack names such an entry as it inflates it, both
 //! under an object cap and an allocator peak below the objects' size. One
-//! blob past 4 GiB goes through add, commit, push, clone, checkout, archive
-//! and fsck in relic and in git, in the nightly's own job.
+//! blob past 4 GiB goes through relic's add, commit, push, clone, checkout,
+//! archive and verify, held to git's, where the tests' run is told to.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -16,7 +16,6 @@ const testremote = @import("remote.zig");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
 const Counting = @import("shakedown").alloc.Counting;
-const repeat = @import("shakedown").corpus.repeat;
 const repo_mod = @import("../repo/repo.zig");
 const repack_mod = @import("../maintenance/repack.zig");
 const index_pack = @import("../odb/index_pack.zig");
@@ -29,13 +28,13 @@ const commit_mod = @import("../commit/commit.zig");
 const push_mod = @import("../transport/push.zig");
 const clone_mod = @import("../transport/clone.zig");
 const archive_mod = @import("../archive/archive.zig");
-const build_options = @import("build_options");
 
-/// Whether this build runs the blob past 4 GiB (`-Dlarge-objects`, the nightly's own job), read
-/// at run time: every build compiles that test, and only the nightly's runs it. Compiled in
-/// that job alone, it stopped compiling and no other build saw it (push and clone took
-/// `.programs` after both moved it into `.means`).
-var large_objects = build_options.large_objects;
+/// Whether this run takes the blob past 4 GiB: `-Dlarge-objects` hands the tests' run this name
+/// (`build.zig`). Every build compiles that test, and none compiles apart for it.
+fn largeObjects() bool {
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    return testgit.runGiven("RELIC_LARGE_OBJECTS", &path) != null;
+}
 
 /// How large each big object is: past the threshold and the cap below,
 /// and past what the allocator may hold at once.
@@ -363,9 +362,9 @@ test "git pushes objects past the threshold to relic's receive-pack and clones t
 /// blocks.
 const past_4gib: u64 = (4 << 30) + 1000;
 
-/// A blob made as it is read, never held: 64 KiB blocks of one line
-/// repeated, each opened by its number, so no two blocks are alike and the
-/// whole deflates to a few megabytes.
+/// A blob made as it is read, never held: 64 KiB blocks of zeros, each
+/// opened by its number, so no two blocks are alike, the whole deflates to a
+/// few megabytes, and a file of it is mostly holes (`writeMade`).
 const Made = struct {
     len: u64,
     at: u64 = 0,
@@ -373,8 +372,7 @@ const Made = struct {
 
     const block = 64 << 10;
     const head_len = "block 0000000000000000\n".len;
-    const line = "a line of the blob past 4 GiB, made as it is read, never held\n";
-    const body = repeat(line, block / line.len + 1);
+    const body: [block - head_len]u8 = @splat(0);
 
     fn init(len: u64, buffer: []u8) Made {
         return .{ .len = len, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
@@ -386,27 +384,47 @@ const Made = struct {
         const dest = limit.slice(try w.writableSliceGreedy(1));
         const offset: usize = @intCast(m.at % block);
         var head: [head_len]u8 = undefined;
-        const piece: []const u8 = if (offset < head_len)
-            (std.mem.print(&head, "block {x:0>16}\n", .{m.at / block}) catch unreachable)[offset..]
-        else
-            body[offset - head_len .. block - head_len];
+        const piece = if (offset < head_len) headOf(m.at / block, &head)[offset..] else body[offset - head_len ..];
         const n: usize = @intCast(@min(piece.len, dest.len, m.len - m.at));
         @memcpy(dest[0..n], piece[0..n]);
         w.advance(n);
         m.at += n;
         return n;
     }
+
+    fn headOf(number: u64, buffer: *[head_len]u8) []const u8 {
+        return std.mem.print(buffer, "block {x:0>16}\n", .{number}) catch unreachable;
+    }
 };
 
-/// Write the made blob to `path` in `dir` as it is made.
+/// Write the made blob to `path` in `dir`: its length set, and each block's
+/// head written. What reads the file reads every byte; the disk takes a page
+/// a block where the file system keeps holes.
 fn writeMade(io: Io, dir: Io.Dir, path: []const u8) !void {
     const file = try dir.createFile(io, path, .{});
     defer file.close(io);
-    var buffer: [64 << 10]u8 = undefined;
-    var out = file.writer(io, &buffer);
+    try file.setLength(io, past_4gib);
+    var at: u64 = 0;
+    while (at < past_4gib) : (at += Made.block) {
+        var head: [Made.head_len]u8 = undefined;
+        try file.writePositionalAll(io, Made.headOf(at / Made.block, &head), at);
+    }
+}
+
+/// Hold the file at `path` in `dir` to the made blob, byte for byte.
+fn expectMade(io: Io, dir: Io.Dir, path: []const u8) !void {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var in_buffer: [64 << 10]u8 = undefined;
+    var found = file.reader(io, &in_buffer);
+    var out_buffer: [64 << 10]u8 = undefined;
+    var same: Same = .init(&found.interface, &out_buffer);
+    errdefer std.debug.print("{s} and the blob made alike for {d} bytes\n", .{ path, same.at });
     var made: Made = .init(past_4gib, &.{});
-    _ = try made.interface.streamRemaining(&out.interface);
-    try out.interface.flush();
+    _ = try made.interface.streamRemaining(&same.interface);
+    try same.interface.flush();
+    try expect.equal(past_4gib, same.at);
+    try expect.failure(error.EndOfStream, found.interface.peekByte());
 }
 
 /// A writer that holds what is written to it against what `expected`
@@ -482,21 +500,33 @@ fn sshUrl(gpa: Allocator, path: []const u8) ![]u8 {
     return url;
 }
 
+/// Linux forgets the most this process has held resident, so what the tests
+/// before this one held is not taken for this one's. Elsewhere a peak of
+/// theirs stands, and `peakResident` tells only what goes past it.
+fn forgetPeakResident(io: Io) !void {
+    if (builtin.target.os.tag != .linux) return;
+    const file = try Io.Dir.cwd().openFile(io, "/proc/self/clear_refs", .{ .mode = .write_only });
+    defer file.close(io);
+    try file.writeStreamingAll(io, "5");
+}
+
 /// The most this process has held resident at once, in bytes.
 fn peakResident() u64 {
     const max: u64 = @intCast(std.posix.getrusage(std.posix.rusage.SELF).maxrss);
     return if (builtin.target.os.tag.isDarwin()) max else max * 1024;
 }
 
-/// What `git hash-object` names the file at `path` in `dir`.
-fn gitNames(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, dir: Io.Dir, path: []const u8) ![]u8 {
-    const out = try testremote.gitInputEnv(gpa, io, dir, env, &.{ "hash-object", path }, "", true);
-    defer gpa.free(out);
-    return gpa.dupe(u8, std.mem.trimEnd(u8, out, "\r\n"));
-}
-
-test "a blob past 4 GiB, made from a reader and never held, goes through add, commit, push, clone, checkout, archive and fsck in relic and in git" {
-    if (!large_objects) return error.SkipZigTest;
+// Each pass below reads all of the blob once, and is here for a length past
+// 32 bits that only a whole blob gives: the entry's header, the name's hash,
+// inflate's and deflate's totals, a file written, an archive's sizes. What
+// a pass over fewer bytes proves is proved elsewhere: the index's stat over
+// a sparse file (`fs.zig`), offsets past 2 GiB in a pack's index over made
+// entries (`odb/guarantees_test.zig`, `odb.zig`; this blob's packs are a few
+// megabytes), and git's fsck of what relic writes and receives in the tests
+// above.
+test "a blob past 4 GiB, never held, goes through relic's add, commit, push, clone, checkout, archive and verify as through git's" {
+    // It takes minutes and gigabytes of disk: `-Dlarge-objects` runs it.
+    if (!largeObjects()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var root = std.testing.tmpDir(.{ .iterate = true });
@@ -514,8 +544,11 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     // Anything relic read whole past the cap would fail.
     const odb_options: odb_mod.Options = .{ .max_object_bytes = .fromRaw(cap) };
     var hex: [40]u8 = undefined;
+    const measured = builtin.target.os.tag != .windows;
+    try forgetPeakResident(io);
+    const held_before = if (measured) peakResident() else 0;
 
-    // relic adds and commits it; git names it as relic stored it.
+    // relic adds and commits it.
     const target = try gpa.print("{s}/target.git", .{root_path});
     defer gpa.free(target);
     const target_url = try sshUrl(gpa, target);
@@ -525,8 +558,6 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     try ours.setConfig(io, "remote.origin.url", target_url);
     try ours.setConfig(io, "core.sshCommand", fake);
     try writeMade(io, ours.dir, "big.txt");
-    const blob = try ours.line(io, &.{ "hash-object", "big.txt" });
-    defer gpa.free(blob);
     var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{ .odb = odb_options });
     defer repo.deinit(io);
     {
@@ -539,15 +570,10 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
         try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
     }
     const made = try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "big\n" }, .{ .grants = .none });
-    const stored = try ours.line(io, &.{ "rev-parse", "HEAD:big.txt" });
-    defer gpa.free(stored);
-    try std.testing.expectEqualStrings(blob, stored);
-    var verified = try repo.objectDatabase().verify(io);
-    defer verified.deinit();
-    try expect.equal(@as(usize, 0), verified.findings.len);
 
-    // git adds and commits the same file: the same commit. Each working
-    // tree's copy goes once it is stored, so the disk holds one at a time.
+    // git adds and commits the same file: the same commit, and so the same
+    // name for the blob. Each working tree's copy goes once it is stored, so
+    // the disk holds one at a time.
     var theirs = try testgit.Repo.init(gpa, io, &.{});
     defer theirs.deinit();
     try Io.Dir.rename(ours.dir, "big.txt", theirs.dir, "big.txt", io);
@@ -558,30 +584,18 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     defer gpa.free(their_head);
     try std.testing.expectEqualStrings(their_head, made.commit.hex(&hex));
 
-    // relic pushes it to git's receive-pack; git checks it, clones it and
-    // checks it out, and archives it as relic does.
+    // relic pushes it to git's receive-pack, whose index-pack names it from
+    // its bytes, and which refuses a branch whose blob it does not have. git
+    // reads it there and archives it as relic does from the pack its add wrote.
     gpa.free(try testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "init", "-q", "--bare", "-b", "main", target }, "", true));
     var pushed = try push_mod.push(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .refspecs = &.{"main"} });
     pushed.deinit();
     var target_dir = try Io.Dir.cwd().openDir(io, target, .{});
     defer target_dir.close(io);
-    gpa.free(try testremote.gitInputEnv(gpa, io, target_dir, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
-    {
-        const url = try gpa.print("file://{s}", .{target});
-        defer gpa.free(url);
-        gpa.free(try testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, "by-git" }, "", true));
-        var by_git = try root.dir.openDir(io, "by-git", .{});
-        defer by_git.close(io);
-        const named = try gitNames(gpa, io, &env, by_git, "big.txt");
-        defer gpa.free(named);
-        try std.testing.expectEqualStrings(blob, named);
-    }
-    try root.dir.deleteTree(io, "by-git");
     try sameArchive(gpa, io, &env, target_dir, &.{"--format=tar"}, &repo, made.commit, .{ .format = .tar, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
-    // relic clones what git committed from git's upload-pack and checks it
-    // out; git checks what relic received and wrote, and relic archives it
-    // as git does.
+    // relic clones what git committed from git's upload-pack, checks it out,
+    // verifies what it received and archives it as git does.
     const their_path = try testremote.absolutePath(gpa, io, theirs.dir);
     defer gpa.free(their_path);
     const their_url = try sshUrl(gpa, their_path);
@@ -593,15 +607,12 @@ test "a blob past 4 GiB, made from a reader and never held, goes through add, co
     defer by_relic.close(io);
     var cloned = try clone_mod.clone(gpa, io, their_url, by_relic, .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &env }, .network = null }, .user_config = .{ .command = &.{ssh_setting} }, .odb = odb_options });
     defer cloned.deinit(io);
-    const named = try gitNames(gpa, io, &env, by_relic, "big.txt");
-    defer gpa.free(named);
-    try std.testing.expectEqualStrings(blob, named);
-    gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &env, &.{ "fsck", "--full", "--strict", "--no-dangling" }, "", true));
+    try expectMade(io, by_relic, "big.txt");
     var clone_verified = try cloned.objectDatabase().verify(io);
     defer clone_verified.deinit();
     try expect.equal(@as(usize, 0), clone_verified.findings.len);
     try sameArchive(gpa, io, &env, theirs.dir, &.{ "--format=zip", "-0" }, &cloned, made.commit, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
     // Through all of it this process held a small part of the blob.
-    if (builtin.target.os.tag != .windows) try std.testing.expect(peakResident() < past_4gib / 8);
+    if (measured) try std.testing.expect(peakResident() -| held_before < past_4gib / 8);
 }

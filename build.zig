@@ -299,13 +299,14 @@ pub fn dev(b: *std.Build, tools: type) void {
         "A git-lfs-transfer server program to prove the pure-ssh client against",
     ) orelse "");
     // The test of a blob past 4 GiB (designs/relic.md §10) takes minutes
-    // and gigabytes of disk: the release's source checks run it, nothing else.
+    // and gigabytes of disk, so one job of the release tier runs it, nothing
+    // else. The tests' run is told, not their compile: a build option made a
+    // second binary of the whole suite, 5 of that job's 7 to 9 minutes.
     const large_objects = b.option(
         bool,
         "large-objects",
-        "Run the test of a blob past 4 GiB, which takes minutes and gigabytes of disk",
+        "Run the test of a blob past 4 GiB (with -Doptimize=safe), which takes minutes and gigabytes of disk",
     ) orelse false;
-    build_options.addOption(bool, "large_objects", large_objects);
     // The ref formats the comparisons with git run in: both by default, and
     // a tier that leaves one to another tier says which it runs.
     const ref_formats = b.option(
@@ -449,6 +450,8 @@ pub fn dev(b: *std.Build, tools: type) void {
             concurrent_step.dependOn(&run_tests.step);
             continue;
         }
+        // Told by its presence: `--preflight-env` hands a path, and this one is nobody's.
+        if (large_objects) run_tests.addArg("--preflight-env=RELIC_LARGE_OBJECTS=.");
         suite_compiles[part] = tests;
         if (last_tests) |before| run_tests.step.dependOn(before);
         last_tests = &run_tests.step;
@@ -607,10 +610,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         // its own FreeBSD build the FreeBSD machine's, which has none.
         .vm_packages = &.{ "openssh-keygen", "gnupg" },
         .vm_trees = .{ .riscv64 = lfsTree(b, target, .riscv64), .freebsd = lfsTree(b, target, .freebsd) },
-        .test_timeout = if (large_objects) .{ .bound = .{
-            .limit = .fromSeconds(40 * 60),
-            .reason = "the blob past 4 GiB goes through relic and git several times over: minutes, and tens of them on a slow disk",
-        } } else .default,
         .bench = .{
             .programs = &.{ .{ .name = "relic-regressions", .source = "bench/regressions.zig" }, .{ .name = "relic-rows", .source = "bench/rows.zig" } },
             .imports = &BenchImports(preflight.Bench.Imports).hook,
