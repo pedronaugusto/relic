@@ -1391,14 +1391,7 @@ const Http = struct {
         if (carried) {
             // A conversation a helper said goes on (`continue=1`) asks it
             // again; any other credential is refused.
-            if (!h.credentials.multistage) {
-                h.credentials.reject(h.io, h.credentialOptions()) catch |err| switch (err) {
-                    // No program may be told of it, so none gave it.
-                    error.ProgramsNotGranted => {},
-                    else => return h.authFailed(err, .refused, refused),
-                };
-                return h.authFailed(error.AuthenticationFailed, .refused, refused);
-            }
+            if (!h.credentials.multistage) return h.credentialRefused(refused);
             h.credentials.nextRound();
         }
         if (attempts > 2) return h.authFailed(error.AuthenticationFailed, .refused, refused);
@@ -1410,6 +1403,17 @@ const Http = struct {
             }, refused);
         };
         if (!filled) return h.authFailed(error.AuthenticationFailed, .declined, refused);
+    }
+
+    /// The end of a conversation whose credential was refused: the helpers
+    /// are told, and it is not used again.
+    fn credentialRefused(h: *Http, refused: Refused) Error {
+        h.credentials.reject(h.io, h.credentialOptions()) catch |err| switch (err) {
+            // No program may be told of it, so none gave it.
+            error.ProgramsNotGranted => {},
+            else => return h.authFailed(err, .refused, refused),
+        };
+        return h.authFailed(error.AuthenticationFailed, .refused, refused);
     }
 
     /// A request succeeded: the helpers are told of the credential it
@@ -1618,10 +1622,15 @@ const Http = struct {
         const status = @backingInt(res.status);
         switch (res.status) {
             .ok => return,
-            .unauthorized, .forbidden => {
-                if (res.status == .unauthorized) try h.keepChallenges(&res.headers);
-                return h.authFailed(error.AuthenticationFailed, if (status == 403) .forbidden else .refused, .{ .asked = asked, .status = status, .said = try h.serverText(res) });
+            .unauthorized => {
+                // Of a streamed request, which cannot be sent again: git
+                // asks for no credential then, and refuses the one it sent.
+                try h.keepChallenges(&res.headers);
+                const refused: Refused = .{ .asked = asked, .status = status, .said = try h.serverText(res) };
+                if (h.credentials.authorization() != null and !h.credentials.multistage) return h.credentialRefused(refused);
+                return h.authFailed(error.AuthenticationFailed, .refused, refused);
             },
+            .forbidden => return h.authFailed(error.AuthenticationFailed, .forbidden, .{ .asked = asked, .status = status, .said = try h.serverText(res) }),
             .proxy_auth_required => return h.rejectProxy(),
             else => {
                 try h.tell(.{ .asked = asked, .status = status, .said = try h.serverText(res) });

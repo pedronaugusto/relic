@@ -316,3 +316,46 @@ test "a push asked for a credential before its pack is whole is sent again with 
     try expect.equal(@as(usize, 1), std.mem.count(u8, asked, "== store\n"));
     try testing.expect(std.mem.find(u8, asked, "== erase\n") == null);
 }
+
+test "a credential the pack itself is refused with is erased, as git erases it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const server = try Scripted.start(gpa, io, struct {
+        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
+            // The lone flush is taken with a credential, the push is not.
+            if (request.head.method == .POST and !carriesCredential(request)) return request.respond("", .{ .status = .unauthorized, .extra_headers = &.{basic_challenge} });
+            if (try beforePush(request)) return;
+            return s.answerEarly(request, 1 << 20, .unauthorized, &.{basic_challenge}, "");
+        }
+    }.answer);
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    var r = try toPush(gpa, io, 4 << 20, url);
+    defer r.deinit();
+    var tools = testing.tmpDir(.{});
+    defer tools.cleanup();
+    const helper = try testlfs.credentialHelper(gpa, io, tools.dir, "helper", "ada", "stale");
+    defer gpa.free(helper);
+    try r.setConfig(io, "credential.helper", helper);
+
+    var said = try r.capture(io, &.{ "push", "-q", "origin", "main" });
+    defer said.deinit(gpa);
+    try testing.expect(std.mem.find(u8, said.stderr, "RPC failed; HTTP 401") != null);
+    const theirs = try tools.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(theirs);
+    try tools.dir.deleteFile(io, "helper.log");
+
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var message: connection.Message = .{};
+    var failure: auth.Failure = .{};
+    defer failure.deinit();
+    try expect.failure(error.ConnectionFailed, push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(.{ .environ = r.environMap() }), .hooks = null, .who = test_who, .refspecs = &.{"main"}, .message = &message, .auth_failure = &failure }));
+    try testing.expectEqualStrings("RPC failed; HTTP 401", message.text());
+    try expect.equal(auth.Failure.Reason.refused, failure.reason);
+    const ours = try tools.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(ours);
+    try testing.expectEqualStrings(theirs, ours);
+    try testing.expect(std.mem.find(u8, ours, "== erase\n") != null);
+}
