@@ -727,6 +727,12 @@ const Resolver = struct {
             const commit = try r.peelTo(base, .commit);
             return r.oneline(what[1..], commit);
         }
+        if (std.mem.eql(u8, what, "object")) {
+            // Whatever it is, it is here: a whole name is one object's
+            // without that.
+            _ = try r.typeOf(base);
+            return base;
+        }
         const want: Want = if (std.mem.eql(u8, what, "commit"))
             .commit
         else if (std.mem.eql(u8, what, "tree"))
@@ -735,8 +741,6 @@ const Resolver = struct {
             .blob
         else if (std.mem.eql(u8, what, "tag"))
             .tag
-        else if (std.mem.eql(u8, what, "object"))
-            return base
         else
             return error.BadRevision;
         return r.peelTo(base, want);

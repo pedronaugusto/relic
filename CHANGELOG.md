@@ -185,6 +185,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push to `<clone>/.git`, or to a linked worktree, is refused where it would move the branch the main working tree has checked out, and `receive.denyCurrentBranch=updateInstead` brings that tree along; the branch was moved under it.
 - `repo.Repository.openAgain`, and with it a fetch from several remotes at once, no longer checks `safe.bareRepository` a second time for a repository opened with `explicit`.
 - `repo.Repository.commitTree`, `commitInfo`, `headTree` and revision expressions read a commit again after the replace refs change or `core.useReplaceRefs` does; they kept the replacement's tree and parents.
+- `<name>^{object}` in a revision expression is refused where the object is not in the repository, as git refuses it; a whole object name came back unchecked.
 
 ## [0.31.1] - 2026-12-23
 

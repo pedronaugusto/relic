@@ -125,6 +125,21 @@ fn expectAsGit(r: *testgit.Repo, repo: *Repository, expr: []const u8) !void {
     try testing.expectEqualStrings(theirs orelse "(refused)", if (ours) |oid| oid.hex(&hex) else "(refused)");
 }
 
+test "^{object} names an object that is here, as git has it: a whole name alone is none's to check" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try r.exec(io, &.{ "tag", "-a", "-m", "annotated", "v1" });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const absent = "1234567890123456789012345678901234567890";
+    for ([_][]const u8{ absent, absent ++ "^{object}", absent ++ "^{object}^{}", "v1^{object}", "HEAD^{object}", "HEAD^{tree}^{object}" }) |expr| {
+        try expectAsGit(&r, &repo, expr);
+    }
+}
+
 test "a reflog's count ends where the ref was made: past it nothing is named, as git refuses it" {
     const gpa = testing.allocator;
     const io = testing.io;
