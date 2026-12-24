@@ -139,6 +139,9 @@ pub const Fault = struct {
     cut: bool = false,
     /// A `Location` to answer with, for a redirect.
     location: ?[]const u8 = null,
+    /// For an upload: answer once this many bytes of the object came, and
+    /// read no more of it, the connection left open.
+    after: ?usize = null,
 
     pub const Route = enum { batch, download, upload, verify, locks };
 };
@@ -459,6 +462,17 @@ pub const Server = struct {
         return null;
     }
 
+    /// The next upload's fault, where it answers before the object is whole.
+    fn takeEarlyFault(s: *Server) ?Fault {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        for (s.faults.items, 0..) |f, i| {
+            if (f.route != .upload) continue;
+            return if (f.after == null) null else s.faults.orderedRemove(i);
+        }
+        return null;
+    }
+
     fn handle(s: *Server, stream: Io.net.Stream) !void {
         const io = s.io;
         const gpa = s.gpa;
@@ -487,6 +501,15 @@ pub const Server = struct {
         const path = target[0 .. question orelse target.len];
         const query = if (question) |q| target[q + 1 ..] else "";
 
+        if (method == .PUT) if (s.takeEarlyFault()) |f| {
+            var early_buffer: [4096]u8 = undefined;
+            const early = try request.readerExpectContinue(&early_buffer);
+            try early.discardAll(f.after.?);
+            try respondFault(&request, f);
+            // Until the server stops, or long enough that a client that goes
+            // on sending is seen to wait.
+            return io.sleep(.fromSeconds(10), .awake);
+        };
         var body: []const u8 = "";
         if (method == .POST or method == .PUT) {
             var body_buffer: [8192]u8 = undefined;

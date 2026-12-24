@@ -11,8 +11,16 @@ const expect = @import("shakedown").expect;
 const testing_io = @import("../testing/io.zig");
 const auth = @import("auth.zig");
 const connection = @import("connection.zig");
+const object = @import("../object/object.zig");
+const push_mod = @import("../transport/push.zig");
+const repo_mod = @import("../repo/repo.zig");
 const smart_http = @import("smart_http.zig");
+const testgit = @import("../testing/git.zig");
+const testlfs = @import("../testing/lfs.zig");
+const testnet = @import("../testing/net.zig");
 const url_mod = @import("url.zig");
+
+const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
 /// An HTTP/1.1 server on 127.0.0.1 that answers every request as `answer`
 /// does, each connection served on its own.
@@ -101,7 +109,61 @@ const Scripted = struct {
     }
 
     const poured_whole = 64 << 20;
+
+    /// Answer once `before` bytes of the request's body came, and read no
+    /// more of it: the connection stays open until the test ends, or for ten
+    /// seconds, so a client that goes on sending waits for all of them.
+    fn answerEarly(s: *Scripted, request: *std.http.Server.Request, before: usize, status: std.http.Status, headers: []const std.http.Header, text: []const u8) !void {
+        var buffer: [4096]u8 = undefined;
+        const body = try request.readerExpectContinue(&buffer);
+        try body.discardAll(before);
+        try request.respond(text, .{ .status = status, .keep_alive = false, .extra_headers = headers });
+        try s.io.sleep(.fromSeconds(10), .awake);
+        return error.AnsweredEarly;
+    }
 };
+
+/// Answer what a push asks a `git-receive-pack` of a repository with no refs
+/// before it sends anything to keep: its advertisement, and the lone flush
+/// that asks about a credential. False for the push itself, which is the
+/// test's to answer.
+fn beforePush(request: *std.http.Server.Request) !bool {
+    if (request.head.method == .GET) {
+        try request.respond("001f# service=git-receive-pack\n0000" ++
+            "004b0000000000000000000000000000000000000000 capabilities^{}\x00report-status\n0000", .{
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-git-receive-pack-advertisement" }},
+        });
+        return true;
+    }
+    if (request.head.content_length != 4) return false;
+    try request.respond("", .{ .extra_headers = &.{receive_pack_result} });
+    return true;
+}
+
+const receive_pack_result: std.http.Header = .{ .name = "Content-Type", .value = "application/x-git-receive-pack-result" };
+const basic_challenge: std.http.Header = .{ .name = "WWW-Authenticate", .value = "Basic realm=\"relic\"" };
+
+fn carriesCredential(request: *const std.http.Server.Request) bool {
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
+    return false;
+}
+
+/// A repository whose `main` holds `size` bytes that do not compress, its
+/// `origin` at `url`.
+fn toPush(gpa: Allocator, io: Io, size: usize, url: []const u8) !testgit.Repo {
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    errdefer r.deinit();
+    const noise = try gpa.alloc(u8, size);
+    defer gpa.free(noise);
+    var prng: std.Random.DefaultPrng = .init(size);
+    prng.random().bytes(noise);
+    try r.writeFile(io, "noise", noise);
+    try r.exec(io, &.{ "add", "noise" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "noise" });
+    try r.addRemote(io, "origin", url);
+    return r;
+}
 
 test "a transfer whose caller stops taking it ends at once, the rest of its body left unread" {
     const gpa = testing.allocator;
@@ -188,4 +250,112 @@ test "the words an HTTP server fails the first request with are the caller's to 
     defer out.deinit();
     try expect.failure(error.HttpStatus, smart_http.download(gpa, io, &out.writer, try url_mod.Url.parse(text), .{ .message = &message, .programs = null }));
     try testing.expectEqualStrings("HTTP 503", message.text());
+}
+
+test "a push the server refuses before the pack is whole ends with the server's status, as git's does, and its words" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const server = try Scripted.start(gpa, io, struct {
+        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
+            if (try beforePush(request)) return;
+            const told = std.mem.startsWith(u8, request.head.target, "/told.git/");
+            const plain: std.http.Header = .{ .name = "Content-Type", .value = "text/plain" };
+            return s.answerEarly(request, 1 << 20, .payload_too_large, &.{plain}, if (told) "the pack is over the limit\n" else "");
+        }
+    }.answer);
+    defer server.stop();
+    for ([_][2][]const u8{ .{ "untold.git", "RPC failed; HTTP 413" }, .{ "told.git", "RPC failed; HTTP 413: the pack is over the limit" } }) |case| {
+        const url = try server.url(gpa, case[0]);
+        defer gpa.free(url);
+        // Past `http.postBuffer`, so sent in chunks as it is made.
+        var r = try toPush(gpa, io, 4 << 20, url);
+        defer r.deinit();
+        var theirs = try r.capture(io, &.{ "push", "-q", "origin", "main" });
+        defer theirs.deinit(gpa);
+        try testing.expect(theirs.code != 0);
+        try testing.expect(std.mem.find(u8, theirs.stderr, "RPC failed; HTTP 413") != null);
+
+        var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        var message: connection.Message = .{};
+        try expect.failure(error.ConnectionFailed, push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(null), .hooks = null, .who = test_who, .refspecs = &.{"main"}, .message = &message }));
+        try testing.expectEqualStrings(case[1], message.text());
+    }
+}
+
+test "a push asked for a credential before its pack is whole is sent again with one, as git sends it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const server = try Scripted.start(gpa, io, struct {
+        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
+            if (try beforePush(request)) return;
+            if (!carriesCredential(request)) return s.answerEarly(request, 100 << 10, .unauthorized, &.{basic_challenge}, "");
+            return request.respond("000eunpack ok\n0017ok refs/heads/main\n0000", .{ .extra_headers = &.{receive_pack_result} });
+        }
+    }.answer);
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    // Within `http.postBuffer`, so sent whole, and past what is written with
+    // no look at the answer.
+    var r = try toPush(gpa, io, 700 << 10, url);
+    defer r.deinit();
+    var tools = testing.tmpDir(.{});
+    defer tools.cleanup();
+    const helper = try testlfs.credentialHelper(gpa, io, tools.dir, "helper", "ada", "secret");
+    defer gpa.free(helper);
+    try r.setConfig(io, "credential.helper", helper);
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var outcome = try push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(.{ .environ = r.environMap() }), .hooks = null, .who = test_who, .refspecs = &.{"main"} });
+    defer outcome.deinit();
+    try expect.equal(push_mod.RefResult.Status.ok, outcome.refs[0].status);
+    const asked = try tools.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(asked);
+    try expect.equal(@as(usize, 1), std.mem.count(u8, asked, "== get\n"));
+    try expect.equal(@as(usize, 1), std.mem.count(u8, asked, "== store\n"));
+    try testing.expect(std.mem.find(u8, asked, "== erase\n") == null);
+}
+
+test "a credential the pack itself is refused with is erased, as git erases it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const server = try Scripted.start(gpa, io, struct {
+        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
+            // The lone flush is taken with a credential, the push is not.
+            if (request.head.method == .POST and !carriesCredential(request)) return request.respond("", .{ .status = .unauthorized, .extra_headers = &.{basic_challenge} });
+            if (try beforePush(request)) return;
+            return s.answerEarly(request, 1 << 20, .unauthorized, &.{basic_challenge}, "");
+        }
+    }.answer);
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    var r = try toPush(gpa, io, 4 << 20, url);
+    defer r.deinit();
+    var tools = testing.tmpDir(.{});
+    defer tools.cleanup();
+    const helper = try testlfs.credentialHelper(gpa, io, tools.dir, "helper", "ada", "stale");
+    defer gpa.free(helper);
+    try r.setConfig(io, "credential.helper", helper);
+
+    var said = try r.capture(io, &.{ "push", "-q", "origin", "main" });
+    defer said.deinit(gpa);
+    try testing.expect(std.mem.find(u8, said.stderr, "RPC failed; HTTP 401") != null);
+    const theirs = try tools.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(theirs);
+    try tools.dir.deleteFile(io, "helper.log");
+
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var message: connection.Message = .{};
+    var failure: auth.Failure = .{};
+    defer failure.deinit();
+    try expect.failure(error.ConnectionFailed, push_mod.push(gpa, io, &repo, "origin", .{ .means = testnet.means(.{ .environ = r.environMap() }), .hooks = null, .who = test_who, .refspecs = &.{"main"}, .message = &message, .auth_failure = &failure }));
+    try testing.expectEqualStrings("RPC failed; HTTP 401", message.text());
+    try expect.equal(auth.Failure.Reason.refused, failure.reason);
+    const ours = try tools.dir.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(ours);
+    try testing.expectEqualStrings(theirs, ours);
+    try testing.expect(std.mem.find(u8, ours, "== erase\n") != null);
 }
