@@ -60,11 +60,21 @@ pub const PackNames = struct {
 
     /// The next name, without its extension, or `null` after the last.
     pub fn next(names: *PackNames) ?[]const u8 {
+        return withoutExtension(names.nextStored() orelse return null);
+    }
+
+    /// The next name as the file has it, which is how they are in order.
+    fn nextStored(names: *PackNames) ?[]const u8 {
         if (names.taken == names.count) return null;
-        var name = names.split.next() orelse return null;
+        const name = names.split.next() orelse return null;
         // What follows the last NUL is padding, never a name.
         if (names.split.index == null) return null;
         names.taken += 1;
+        return name;
+    }
+
+    fn withoutExtension(stored: []const u8) []const u8 {
+        var name = stored;
         if (std.mem.endsWith(u8, name, ".idx")) name = name[0 .. name.len - 4];
         if (std.mem.endsWith(u8, name, ".pack")) name = name[0 .. name.len - 5];
         return name;
@@ -232,13 +242,14 @@ pub const Index = struct {
     fn checkNames(index: *const Index, version: u8) Self.Error!void {
         var previous: ?[]const u8 = null;
         var names = index.packNames();
-        while (names.next()) |name| {
+        while (names.nextStored()) |stored| {
+            const name = PackNames.withoutExtension(stored);
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.CorruptMultiPackIndex;
             if (std.mem.findAny(u8, name, "/\\:") != null) return error.CorruptMultiPackIndex;
             if (version == 1) if (previous) |before| {
-                if (std.mem.order(u8, before, name) != .lt) return error.CorruptMultiPackIndex;
+                if (std.mem.order(u8, before, stored) != .lt) return error.CorruptMultiPackIndex;
             };
-            previous = name;
+            previous = stored;
         }
         if (names.taken != index.pack_count) return error.CorruptMultiPackIndex;
     }
@@ -334,6 +345,20 @@ test "without a LOFF chunk a 4-byte offset with its high bit set is that offset,
     try expect.equal(@as(?Rows, null), index.large);
     try expect.equal(@as(u64, 0x9000_0000), (try index.find(oid)).?.offset);
     try expect.equal(@as(?Located, null), try index.find(Oid.zero(.sha1)));
+}
+
+test "packs are in order by their file names, one the beginning of another's among them, as git writes and reads them" {
+    const gpa = std.testing.allocator;
+    const low = [_]WriteEntry{.{ .oid = try Oid.fromRaw(.sha1, &@as([20]u8, @splat(0x11))), .offset = 12 }};
+    const high = [_]WriteEntry{.{ .oid = try Oid.fromRaw(.sha1, &@as([20]u8, @splat(0xee))), .offset = 12 }};
+    const packs = [_]WritePack{ .{ .name = "big.idx", .mtime = 0, .entries = &low }, .{ .name = "big-2.idx", .mtime = 0, .entries = &high } };
+    var index = try Index.parse(gpa, .sha1, try encode(gpa, .sha1, &packs, .{}));
+    defer index.deinit();
+    // '-' is before '.', which a name without its extension ends before.
+    var names = index.packNames();
+    try std.testing.expectEqualStrings("big-2", names.next().?);
+    try std.testing.expectEqualStrings("big", names.next().?);
+    try expect.equal(@as(?[]const u8, null), names.next());
 }
 
 test "a position past a multi-pack index's tables is refused, not read past" {

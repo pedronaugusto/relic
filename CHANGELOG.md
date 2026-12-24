@@ -190,6 +190,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An object whose delta chain adds up to more than 1 GiB of deltas is read, where it was `DeltaChainTooDeep` though each object and delta was within the limits.
 - A pack whose `.keep` this user may not read, as the one another user of a shared repository holds, is kept, where `Odb.listPacks`, `prunePacked`, `repack` and `own` and every maintenance task failed with `AccessDenied`.
 - `maintenance.gc` and a fetch with `fetch.writeCommitGraph` write no commit-graph while `core.commitGraph` is false, as git writes none.
+- A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
 
 ## [0.31.1] - 2026-12-23
 
