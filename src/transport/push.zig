@@ -1475,6 +1475,8 @@ fn judge(
     }
     var forced = how.force;
     var reject: ?RefResult.Status = null;
+    // The first lease on the ref is the one that holds, as in git's
+    // `apply_cas`.
     for (how.leases) |lease| {
         if (!std.mem.eql(u8, lease.ref, result.remote_ref)) continue;
         const tracking = if (lease.expect == null) try trackingValue(gpa, io, repo, remote, result.remote_ref) else null;
@@ -1484,6 +1486,7 @@ fn judge(
         } else if (how.if_includes and tracking != null and !try includesRemote(gpa, io, repo, remote, result)) {
             reject = .rejected_remote_updated;
         } else forced = true;
+        break;
     }
     if (reject == null and !deletion and !result.old.isZero()) {
         if (std.mem.startsWith(u8, result.remote_ref, "refs/tags/")) {
@@ -2127,6 +2130,18 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     defer leased.deinit();
     try expect.equal(RefResult.Status.ok, leased.refs[0].status);
     try testing.expect(leased.refs[0].forced);
+
+    // Two leases on the ref: the first one is asked, and it is stale.
+    for ([_]Io.Dir{ work_git, work_relic }) |dir| try twins.git(dir, &.{ "commit", "-q", "--amend", "--allow-empty", "-m", "rewritten once more" });
+    var twice = try twins.pushBoth(&.{ "origin", "--force-with-lease=refs/heads/main:refs/tags/v1", "--force-with-lease=refs/heads/main", "main" }, .{
+        .means = .none,
+        .hooks = null,
+        .who = test_who,
+        .refspecs = &.{"main"},
+        .leases = &.{ .{ .ref = "refs/heads/main", .expect = try tagTarget(gpa, io, work_relic, "v1") }, .{ .ref = "refs/heads/main" } },
+    });
+    defer twice.deinit();
+    try expect.equal(RefResult.Status.rejected_stale, twice.refs[0].status);
 
     // Atomic: one refused, none applied.
     var atomic = try twins.pushBoth(&.{ "origin", "--atomic", "feature", "v2" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{ "feature", "v2" }, .atomic = true });

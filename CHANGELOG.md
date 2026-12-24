@@ -182,6 +182,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push refuses a short name that is both a branch and a tag, as its source, its destination or what it deletes (`error.AmbiguousRefspec`), as git does. It took the tag.
 - A push to a name the remote does not have, not under `refs/`, is refused (`error.DestinationNotFullRefname`) unless its source is a branch or a tag, as git refuses it. A detached `HEAD`, an object's name or a remote-tracking ref made a branch of it.
 - A `push.default` git does not know is refused (`error.InvalidPushDefault`), by a push and by a ref listing's `%(push)`, as git refuses it; its words are matched to the letter. A misspelled `nothing` pushed the current branch.
+- Of two leases on one ref the first decides, as in git. A second one the remote met forced the push past the first, which was stale.
 
 ## [0.31.1] - 2026-12-23
 
