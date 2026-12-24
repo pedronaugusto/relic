@@ -253,6 +253,12 @@ pub const Listing = struct {
     }
 };
 
+/// How many refs a transaction over loose files changes with each one's lock
+/// left open, two descriptors to a lock. A larger one closes every lock once
+/// the new value is in it, as git does. One this small, a branch and the
+/// `HEAD` on it, is spared the calls that find a closed lock again.
+pub const max_open_locks = 4;
+
 /// One ref's change.
 pub const Edit = struct {
     /// Owned by the transaction.

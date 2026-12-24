@@ -2018,7 +2018,9 @@ const config_mod = @import("../config/config.zig");
 /// nothing on the disk has changed. `commit` then installs each new value and
 /// appends each log line. Those renames and appends are separate filesystem
 /// operations, so a commit-time error is indeterminate and may have installed
-/// a prefix; reread the affected refs before retrying.
+/// a prefix; reread the affected refs before retrying. It holds a few
+/// descriptors however many refs it changes: when they are more than a few, a
+/// loose ref's lock is held by its file alone.
 ///
 /// An update or a deletion goes through a symbolic ref to the ref at the end
 /// of it, as git's does unless told `--no-deref`: moving `HEAD` while it
@@ -2263,7 +2265,13 @@ pub const Transaction = struct {
         // other edits once every lock is held: git's `refnames_to_check`.
         var to_check: std.ArrayList(usize) = .empty;
         defer to_check.deinit(tx.gpa);
-        for (0..tx.edits.items.len) |i| try tx.lockEdit(io, i, &to_check);
+        // What one of many refs holds open does not grow with it: each lock
+        // is closed as soon as its value is in it.
+        const closing = tx.edits.items.len > value_mod.max_open_locks;
+        for (0..tx.edits.items.len) |i| {
+            try tx.lockEdit(io, i, &to_check);
+            if (closing) if (tx.edits.items[i].lock) |*lock| try lock.close(io);
+        }
         for (to_check.items) |i| {
             const detail = try tx.conflict(io, i, .packed_only) orelse continue;
             defer tx.gpa.free(detail);

@@ -1,6 +1,6 @@
 //! Crashes during the writes a repository lives by (design §12c), on
-//! shakedown's simulated disk: a ref update, a transaction of several
-//! refs, a received pack and the ref
+//! shakedown's simulated disk: a ref update, a transaction of more refs
+//! than it keeps locks open for, a received pack and the ref
 //! that publishes it, an index write, a checkout, `pack-refs`,
 //! `reflog expire`, `prune` and `repack` (`-a -d`, `--cruft -d` and
 //! `--geometric=2 -d --write-midx`), the commit graph `gc` writes and
@@ -807,7 +807,7 @@ fn expectHeads(io: Io, git: *testgit.Repo, main: []const []const u8, next: []con
     }
 }
 
-/// What `many_refs` creates.
+/// What `many_refs` creates: enough that the files format closes their locks.
 const many_tags = [_][]const u8{ "refs/tags/t1", "refs/tags/t2", "refs/tags/t3", "refs/tags/t4", "refs/tags/t5" };
 
 /// The subject of what the run writes.

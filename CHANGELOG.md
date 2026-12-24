@@ -167,6 +167,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A transaction over loose refs holds a few files open however many refs it changes, as git's does. It held two for each, so a push, an atomic fetch or a deletion of some hundred refs failed with `ProcessFdQuotaExceeded`.
 - A ref's new value is synced before any ref of its transaction moves, as git syncs it. A sync that failed left the refs before it moved.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.

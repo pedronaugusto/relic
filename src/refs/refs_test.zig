@@ -900,16 +900,97 @@ test "a store's first refs hold no name beside one under it in a reftable, and d
     }.inFormat);
 }
 
+/// The descriptors a prepared transaction holds, at most, however many refs it
+/// changes: `packed-refs.lock` and its directory, and two to spare.
+const held_descriptors = 4;
+
 /// The `i`th of many branches, ten to a directory.
 fn branchName(buffer: *[64]u8, i: usize) ![]const u8 {
     return std.mem.print(buffer, "refs/heads/many/{d}/b{d}", .{ i / 10, i });
+}
+
+/// Every file under `dir` whose name ends in `.lock`.
+fn locksUnder(gpa: Allocator, io: Io, dir: Io.Dir) !usize {
+    var found: usize = 0;
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| found += @intFromBool(std.mem.endsWith(u8, entry.basename, ".lock"));
+    return found;
+}
+
+test "a transaction of hundreds of loose refs holds a few descriptors, whether it creates, moves or deletes them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const count = 300;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    const one = try oidOf(gpa, io, &r, "side");
+    const two = try oidOf(gpa, io, &r, "main");
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const git_dir = try r.gitDir(io);
+    defer git_dir.close(io);
+    for ([_]enum { create, move, delete }{ .create, .move, .delete }) |step| {
+        errdefer std.debug.print("{t}\n", .{step});
+        // Each deletion then has a line to take out of `packed-refs`, whose
+        // lock is held too.
+        if (step == .delete) try r.exec(io, &.{ "pack-refs", "--all" });
+        var tx = repo.beginRefs(null);
+        defer tx.deinit(io);
+        for (0..count) |i| {
+            var buffer: [64]u8 = undefined;
+            const name = try branchName(&buffer, i);
+            switch (step) {
+                .create => try tx.create(name, .{ .direct = one }),
+                .move => try tx.update(name, .{ .direct = two }, .{ .matches = one }),
+                .delete => try tx.delete(name, .{ .matches = two }),
+            }
+        }
+        const before = airlock_testing.openDescriptors();
+        try tx.prepare(io);
+        try std.testing.expect(airlock_testing.openDescriptors() <= before + held_descriptors);
+        // Held all the same.
+        try expect.equal(@as(usize, count) + @intFromBool(step == .delete), try locksUnder(gpa, io, git_dir));
+        try tx.commit(io, null);
+        try expect.equal(@as(usize, 0), try locksUnder(gpa, io, git_dir));
+
+        const listed = try r.run(io, &.{ "for-each-ref", "--format=%(objectname)", "refs/heads/many" });
+        defer gpa.free(listed);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const at = (if (step == .create) one else two).hex(&hex);
+        try expect.equal(@as(usize, if (step == .delete) 0 else count), std.mem.count(u8, listed, at));
+    }
+}
+
+test "an aborted transaction of hundreds of loose refs leaves none of them, no lock and no directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const count = 300;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store: refs.Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{});
+    defer store.deinit();
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    var tx = store.begin(gpa, null);
+    defer tx.deinit(io);
+    for (0..count) |i| {
+        var buffer: [64]u8 = undefined;
+        try tx.create(try branchName(&buffer, i), .{ .direct = one });
+    }
+    const before = airlock_testing.openDescriptors();
+    try tx.prepare(io);
+    try std.testing.expect(airlock_testing.openDescriptors() <= before + held_descriptors);
+    try expect.equal(@as(usize, count), try locksUnder(gpa, io, tmp.dir));
+    tx.abort(io);
+    try expect.equal(before, airlock_testing.openDescriptors());
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "refs/heads/many", .{}));
 }
 
 test "a new value that cannot be synced fails the transaction before any ref moves" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
-    // The last one's sync.
+    // Few enough that their locks stay open, and more; the last one's sync.
     for ([_]u32{ 2, 8 }) |count| {
         errdefer std.debug.print("{d} refs\n", .{count});
         var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -931,4 +1012,59 @@ test "a new value that cannot be synced fails the transaction before any ref mov
         // Neither a ref nor a lock.
         try expect.failure(error.FileNotFound, tmp.dir.access(io, "refs/heads/many", .{}));
     }
+}
+
+test "a cancel at any step of a transaction whose locks are closed leaves no lock, and moves no ref before all are ready" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Move = struct {
+        const count = 6;
+        one: Oid,
+        two: Oid,
+        /// Made for each run, so none starts from what another left.
+        tmp: std.testing.TmpDir = undefined,
+        store: refs.Store = undefined,
+        prepared: bool = false,
+
+        fn change(m: *@This(), task_io: Io, new: Oid, expected: refs.Expected) !void {
+            var tx = m.store.begin(std.testing.allocator, null);
+            defer tx.deinit(task_io);
+            for (0..count) |i| {
+                var buffer: [64]u8 = undefined;
+                try tx.update(try branchName(&buffer, i), .{ .direct = new }, expected);
+            }
+            const before = airlock_testing.openDescriptors();
+            try tx.prepare(task_io);
+            m.prepared = true;
+            try std.testing.expect(airlock_testing.openDescriptors() <= before + held_descriptors);
+            try tx.commit(task_io, null);
+        }
+        pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
+            m.tmp = std.testing.tmpDir(.{ .iterate = true });
+            errdefer m.tmp.cleanup();
+            m.store = try .init(std.testing.allocator, .sha1, m.tmp.dir, m.tmp.dir, .{});
+            errdefer m.store.deinit();
+            try m.change(std.testing.io, m.one, .must_not_exist);
+            m.prepared = false;
+        }
+        pub fn run(m: *@This(), task_io: Io) !void {
+            try m.change(task_io, m.two, .{ .matches = m.one });
+        }
+        pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(task_io, result, injected);
+            try expect.equal(@as(usize, 0), try locksUnder(std.testing.allocator, std.testing.io, m.tmp.dir));
+            const done = if (result) |_| true else |_| false;
+            for (0..count) |i| {
+                var buffer: [64]u8 = undefined;
+                const found = (try m.store.readOid(std.testing.allocator, std.testing.io, try branchName(&buffer, i))) orelse return error.TestExpectedEqual;
+                if (found.eql(m.two)) try std.testing.expect(m.prepared) else try std.testing.expect(found.eql(m.one) and !done);
+            }
+        }
+        pub fn tearDown(m: *@This()) void {
+            m.store.deinit();
+            m.tmp.cleanup();
+        }
+    };
+    var move: Move = .{ .one = try Oid.parse(.sha1, &@as([40]u8, @splat('1'))), .two = try Oid.parse(.sha1, &@as([40]u8, @splat('2'))) };
+    try io_mod.everyCancel(gpa, io, &move);
 }
