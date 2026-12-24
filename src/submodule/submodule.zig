@@ -38,7 +38,6 @@ const gitfile = @import("../discover.zig").gitfile;
 
 const std = @import("std");
 const aegis = @import("aegis");
-const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -557,37 +556,6 @@ fn setCoreWorktree(io: Io, repo: *const Repository, dir: Io.Dir, value: ?[]const
 // Layout
 //=========================================================================
 
-/// `target` relative to the directory `base`, both absolute and
-/// `/`-separated: `../` for each component of `base` below what the two
-/// share, then the rest of `target`. Two paths on different drives have
-/// nothing in common and the absolute path is the answer, as it is for git.
-fn relativePath(arena: Allocator, target: []const u8, base: []const u8) Allocator.Error![]const u8 {
-    var t = std.mem.tokenizeScalar(u8, target, '/');
-    var b = std.mem.tokenizeScalar(u8, base, '/');
-    var t_parts: std.ArrayList([]const u8) = .empty;
-    var b_parts: std.ArrayList([]const u8) = .empty;
-    while (t.next()) |part| try t_parts.append(arena, part);
-    while (b.next()) |part| try b_parts.append(arena, part);
-    var common: usize = 0;
-    while (common < t_parts.items.len and common < b_parts.items.len) : (common += 1) {
-        const same = if (builtin.target.os.tag == .windows)
-            std.ascii.eqlIgnoreCase(t_parts.items[common], b_parts.items[common])
-        else
-            std.mem.eql(u8, t_parts.items[common], b_parts.items[common]);
-        if (!same) break;
-    }
-    if (common == 0 and builtin.target.os.tag == .windows) return target;
-    var out: std.ArrayList(u8) = .empty;
-    for (b_parts.items[common..]) |_| try out.appendSlice(arena, "../");
-    for (t_parts.items[common..], 0..) |part, i| {
-        if (i > 0) try out.append(arena, '/');
-        try out.appendSlice(arena, part);
-    }
-    if (out.items.len == 0) return "./";
-    if (out.items[out.items.len - 1] == '/') out.items.len -= 1;
-    return out.items;
-}
-
 /// Point a working tree and a git directory at each other, the way git's
 /// `connect_work_tree_and_git_dir` does: `gitdir: <relative>` in the
 /// working tree's `.git` file, and `core.worktree` relative the other way.
@@ -600,11 +568,11 @@ fn connect(
     git_dir: Io.Dir,
     git_dir_abs: []const u8,
 ) Error!void {
-    const to_git_dir = try relativePath(arena, git_dir_abs, work_abs);
+    const to_git_dir = try gitfile.relativePath(arena, git_dir_abs, work_abs);
     // `gitfile.target` refuses a `.git` file with no path in it.
     aegis.assert.invariant(to_git_dir.len != 0, "the work tree and its git directory are two directories, so one is a path from the other");
     try gitfile.write(io, work, to_git_dir, repo.settings().hide_dot_files);
-    try setCoreWorktree(io, repo, git_dir, try relativePath(arena, work_abs, git_dir_abs));
+    try setCoreWorktree(io, repo, git_dir, try gitfile.relativePath(arena, work_abs, git_dir_abs));
 }
 
 /// Refuse a path that must never become a filesystem path, and one with a
@@ -2582,7 +2550,7 @@ fn correctCoreWorktree(arena: Allocator, gpa: Allocator, io: Io, repo: *const Re
     if (config.get("core.worktree") == null) return;
     var work = try wt.openDir(io, path, .{});
     defer work.close(io);
-    const wanted = try relativePath(arena, try fs.realPathAlloc(arena, io, work, "."), try fs.realPathAlloc(arena, io, found.gitDirectory(), "."));
+    const wanted = try gitfile.relativePath(arena, try fs.realPathAlloc(arena, io, work, "."), try fs.realPathAlloc(arena, io, found.gitDirectory(), "."));
     const now = try configString(arena, &config, "core.worktree");
     if (now != null and std.mem.eql(u8, now.?, wanted)) return;
     try setCoreWorktree(io, repo, found.commonDirectory(), wanted);

@@ -2816,6 +2816,25 @@ pub const Repository = struct {
         return worktrees.list(repo.data().gpa, io, repo.refStore());
     }
 
+    /// Whether a linked worktree's paths are written relative, as
+    /// `worktree.useRelativePaths` says (git's default: no), for
+    /// `relative_paths` in what `worktree.add`, `move` and `repair` are
+    /// given. Where they are, `extensions.relativeWorktrees` is set before
+    /// one is written, in a repository of format version 1, as git sets it:
+    /// a git that reads only absolute ones then refuses the repository. An
+    /// extension relic does not know is refused, not taken into version 1.
+    pub fn useRelativeWorktreePaths(repo: *Repository, io: Io) (WriteConfigError || config_mod.ValueError)!bool {
+        const config = repo.configuration();
+        if (!try config.getBool("worktree.userelativepaths", false)) return false;
+        const settled = try config.getInt(c_int, "core.repositoryformatversion", 0) == 1 and
+            try config.getBool("extensions.relativeworktrees", false);
+        if (!settled) _ = try repo.writeConfig(io, .local, &.{
+            .{ .set = .{ .name = "core.repositoryformatversion", .value = "1" } },
+            .{ .set = .{ .name = "extensions.relativeWorktrees", .value = "true" } },
+        }, .{});
+        return true;
+    }
+
     /// git's `worktree prune`: the administrative directories that hold no
     /// worktree go, but for any with a `locked` file, as `options` asks;
     /// `core.ignoreCase` in place of `options.ignore_case`.

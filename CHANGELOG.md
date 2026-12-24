@@ -87,6 +87,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `worktree.linked.repair` takes `(gpa, io, common_dir, worktree.linked.RepairInputs)`. Migration: `repair(gpa, io, common_dir, .{ .name = name, .dest_dir = .of(dest_dir), .hide_dot_files = hide })`.
 
 ### Added
 
@@ -116,6 +117,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `worktree.sparse_checkout.unmarkPresent`: in a sparse checkout, the entries whose file is on the disk after all lose their `skip-worktree` mark, as git reads an index.
 - `worktree.engine.CheckoutOptions.left_out`: a checkout in a sparse checkout, which leaves the files out that `skip-worktree` and the patterns do. `merge.three_way.LeftOut.forCheckout` gives it for a repository.
+- `worktree.useRelativePaths`: `repo.Repository.useRelativeWorktreePaths` says what it asks for and sets `extensions.relativeWorktrees` as git does, and `relative_paths` in `worktree.linked.AddOptions`, `worktree.linked.MoveInputs` and `worktree.linked.RepairInputs` writes a worktree's two paths relative. A worktree git had made relative was made absolute by a move or a repair.
 
 ### Changed
 
@@ -175,9 +177,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A merge that renormalizes gives a filter with only a `clean` the text with the line endings its blob has, as git's does. It was given CRLF under `eol=crlf`, and a filter that looks at a line's end made another blob of it, or a conflict.
 - A checkout under a filter that delays its files looks up each one the filter names instead of scanning all of them for it, so many thousands take no longer each than a few do.
 - A file monitor whose question was canceled or failed is asked again by the next status of the same `Index`. It was taken as asked, and files changed since were reported as unchanged.
-- A cancel or a failure in the middle of `worktrees.move` leaves the worktree whole at the old place or at the new one. It could leave `worktrees/<id>/gitdir` at the old place, or empty, and the next prune then took the index, `HEAD` and `HEAD`'s log of a worktree in use. A `locked` file stands while the files move, so a prune running beside keeps it too.
-- One linked worktree whose `gitdir` file cannot be read, or is longer than a path can be, is left out of `worktrees.list`, as git leaves it out. The whole listing failed, and with it `commit.branch.delete`, `rename` and whatever else asks which branches are checked out.
-- `worktrees.remove` that was canceled can be asked again and finishes. It deleted the worktree's `.git` file among the first files, and every later call was then `error.CorruptWorktree`, with `force` too.
+- A cancel or a failure in the middle of `worktree.linked.move` leaves the worktree whole at the old place or at the new one. It could leave `worktrees/<id>/gitdir` at the old place, or empty, and the next prune then took the index, `HEAD` and `HEAD`'s log of a worktree in use. A `locked` file stands while the files move, so a prune running beside keeps it too.
+- One linked worktree whose `gitdir` file cannot be read, or is longer than a path can be, is left out of `worktree.linked.list`, as git leaves it out. The whole listing failed, and with it `commit.branch.delete`, `rename` and whatever else asks which branches are checked out.
+- `worktree.linked.remove` that was canceled can be asked again and finishes. It deleted the worktree's `.git` file among the first files, and every later call was then `error.CorruptWorktree`, with `force` too.
 
 ## [0.31.1] - 2026-12-23
 

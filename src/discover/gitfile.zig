@@ -5,6 +5,7 @@
 
 const ErrorNamespace = @This();
 
+const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
@@ -67,9 +68,41 @@ pub fn write(io: Io, dir: Io.Dir, path: []const u8, hide: fs.HideDotFiles) Write
     fs.hideIfAsked(io, dir, ".git", hide);
 }
 
+/// `to` relative to the directory `base`, both absolute and
+/// `/`-separated: `../` for each component of `base` below what the two
+/// share, then the rest of `to`. Two paths on different drives have
+/// nothing in common and the absolute path is the answer, as it is for git.
+pub fn relativePath(arena: Allocator, to: []const u8, base: []const u8) Allocator.Error![]const u8 {
+    var t = std.mem.tokenizeScalar(u8, to, '/');
+    var b = std.mem.tokenizeScalar(u8, base, '/');
+    var t_parts: std.ArrayList([]const u8) = .empty;
+    var b_parts: std.ArrayList([]const u8) = .empty;
+    while (t.next()) |part| try t_parts.append(arena, part);
+    while (b.next()) |part| try b_parts.append(arena, part);
+    var common: usize = 0;
+    while (common < t_parts.items.len and common < b_parts.items.len) : (common += 1) {
+        const same = if (builtin.target.os.tag == .windows)
+            std.ascii.eqlIgnoreCase(t_parts.items[common], b_parts.items[common])
+        else
+            std.mem.eql(u8, t_parts.items[common], b_parts.items[common]);
+        if (!same) break;
+    }
+    if (common == 0 and builtin.target.os.tag == .windows) return to;
+    var out: std.ArrayList(u8) = .empty;
+    for (b_parts.items[common..]) |_| try out.appendSlice(arena, "../");
+    for (t_parts.items[common..], 0..) |part, i| {
+        if (i > 0) try out.append(arena, '/');
+        try out.appendSlice(arena, part);
+    }
+    if (out.items.len == 0) return "./";
+    if (out.items[out.items.len - 1] == '/') out.items.len -= 1;
+    return out.items;
+}
+
 /// The directory `path` names, opened: absolute, as git writes it for a
 /// linked worktree, or relative to `dir`, the directory the `.git` file is
-/// in, as it writes it for a submodule.
+/// in, as it writes it for a submodule and under
+/// `worktree.useRelativePaths`.
 pub fn open(io: Io, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!fs.OwnedDir {
     return fs.OwnedDir.init(try if (std.Io.Dir.path.isAbsolute(path)) Io.Dir.openDirAbsolute(io, path, options) else dir.openDir(io, path, options));
 }
@@ -102,4 +135,16 @@ test "a .git file is read as git reads it" {
     const written = (try read(gpa, io, tmp.dir, ".git")).?;
     defer gpa.free(written);
     try testing.expectEqualStrings("elsewhere/.git", written);
+}
+
+test "a path from one directory to another goes up by what they do not share" {
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    for ([_][3][]const u8{
+        .{ "/r/main/.git/worktrees/x", "/r/x", "../main/.git/worktrees/x" },
+        .{ "/r/x/.git", "/r/main/.git/worktrees/x", "../../../../x/.git" },
+        .{ "/r/a", "/r/a/b", ".." },
+        .{ "/r/a", "/r/a", "./" },
+    }) |case| try std.testing.expectEqualStrings(case[2], try relativePath(arena, case[0], case[1]));
 }

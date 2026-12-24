@@ -442,3 +442,75 @@ test "a removal that is canceled can be asked again and finishes" {
     var r: Remove = .{ .linked = .{ .repo = &repo, .parent = tmp.dir } };
     try testing_io.everyCancel(gpa, io, &r);
 }
+
+test "worktree.useRelativePaths makes a worktree's paths relative when it is added, moved and repaired, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ours = try testgit.Repo.init(gpa, io, &.{});
+    defer ours.deinit();
+    var theirs = try testgit.Repo.init(gpa, io, &.{});
+    defer theirs.deinit();
+    for ([_]*testgit.Repo{ &ours, &theirs }) |r| {
+        try r.writeFile(io, "a", "a\n");
+        try r.writeFile(io, "sub/b", "b\n");
+        try r.exec(io, &.{ "add", "-A" });
+        try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+        try r.exec(io, &.{ "branch", "side" });
+        try r.setConfig(io, "worktree.useRelativePaths", "true");
+    }
+    const Same = struct {
+        fn files(a: *testgit.Repo, b: *testgit.Repo, work: []const u8) !void {
+            const g = std.testing.allocator;
+            const real = std.testing.io;
+            const dot_git = try std.mem.concat(g, u8, &.{ work, "/.git" });
+            defer g.free(dot_git);
+            for ([_][]const u8{ dot_git, ".git/worktrees/linked/gitdir" }) |path| {
+                const mine = try a.readFile(real, path);
+                defer g.free(mine);
+                const gits = try b.readFile(real, path);
+                defer g.free(gits);
+                try std.testing.expectEqualStrings(gits, mine);
+            }
+            for ([_][]const u8{ "core.repositoryformatversion", "extensions.relativeWorktrees" }) |key| {
+                const mine = try a.line(real, &.{ "config", key });
+                defer g.free(mine);
+                const gits = try b.line(real, &.{ "config", key });
+                defer g.free(gits);
+                try std.testing.expectEqualStrings(gits, mine);
+            }
+            // git finds the repository from it.
+            const top = try a.line(real, &.{ "-C", work, "rev-parse", "--abbrev-ref", "HEAD" });
+            defer g.free(top);
+            try std.testing.expectEqualStrings("side", top);
+        }
+    };
+    var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer repo.deinit(io);
+    try std.testing.expect(try repo.useRelativeWorktreePaths(io));
+
+    try theirs.exec(io, &.{ "worktree", "add", "-q", "linked", "side" });
+    {
+        try ours.dir.createDirPath(io, "linked");
+        var dest = try ours.dir.openDir(io, "linked", .{ .iterate = true });
+        defer dest.close(io);
+        var added = try worktrees.add(gpa, io, repo.refStore(), .{ .name = "linked", .dest_dir = .of(dest) }, .{ .branch = "side", .relative_paths = true });
+        added.admin_dir.deinit(io);
+        added.work_dir.deinit(io);
+        gpa.free(added.name);
+    }
+    try Same.files(&ours, &theirs, "linked");
+
+    var parent = try ours.dir.openDir(io, "sub", .{});
+    defer parent.close(io);
+    try theirs.exec(io, &.{ "worktree", "move", "linked", "sub/moved" });
+    try worktrees.move(gpa, io, repo.commonDirectory(), .{ .name = "linked", .new_parent = .of(parent), .new_name = "moved", .relative_paths = true });
+    try Same.files(&ours, &theirs, "sub/moved");
+
+    // Moved by hand, and repaired.
+    for ([_]*testgit.Repo{ &ours, &theirs }) |r| try r.dir.rename("sub/moved", r.dir, "back", io);
+    try theirs.exec(io, &.{ "worktree", "repair", "back" });
+    var back = try ours.dir.openDir(io, "back", .{});
+    defer back.close(io);
+    try worktrees.repair(gpa, io, repo.commonDirectory(), .{ .name = "linked", .dest_dir = .of(back), .relative_paths = true });
+    try Same.files(&ours, &theirs, "back");
+}
