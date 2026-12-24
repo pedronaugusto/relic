@@ -1070,7 +1070,8 @@ pub const Session = struct {
 
     /// Ask for one field. With the caller's leave, the person's askpass
     /// first — `GIT_ASKPASS`, then `core.askPass`, then `SSH_ASKPASS`, as
-    /// git's `git_prompt` — and then the caller's own prompt.
+    /// git's `git_prompt` — and then, where it could not be run or failed,
+    /// the caller's own prompt.
     /// The answer is `s.gpa`'s, wiped when it is let go.
     fn ask(s: *Session, io: Io, opts: Options, field: Field, prompt: []const u8) ErrorNamespace.Error!?SecretBytes {
         const p = opts.prompt orelse return error.CredentialsUnavailable;
@@ -1105,11 +1106,17 @@ pub const Session = struct {
         const line = command orelse return null;
         if (line.len == 0) return null;
         const programs = opts.programs orelse return error.ProgramsNotGranted;
-        s.prompted = true;
-        var answer = try runSecret(s.gpa, io, programs, .{
+        var answer = runSecret(s.gpa, io, programs, .{
             .argv = &.{ line, prompt },
             .stderr = .inherit,
-        }, .{ .output = .limited(64 * 1024) });
+        }, .{ .output = .limited(64 * 1024) }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // One that is gone, or cannot be run, answers nothing, as one
+            // that fails: git's `do_askpass`.
+            else => return null,
+        };
+        s.prompted = true;
         if (!answer.succeeded()) {
             answer.stdout.deinit(s.gpa);
             return null;

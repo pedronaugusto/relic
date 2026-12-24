@@ -191,6 +191,46 @@ test "askpass is the first of GIT_ASKPASS, core.askPass and SSH_ASKPASS that is 
     }
 }
 
+test "an askpass that cannot be started leaves the question to the caller's prompt, as git's goes on to the terminal" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+    const Asker = struct {
+        fn ask(_: *credential.Asker, field: credential.Field, _: []const u8, answer: *Io.Writer) credential.Asker.Error!bool {
+            try answer.writeAll(if (field == .username) "ada" else "asked");
+            return true;
+        }
+    };
+    const gone = try gpa.print("{s}/gone/askpass", .{fx.home});
+    defer gpa.free(gone);
+    // Not there, and a directory.
+    for ([_][]const u8{ gone, fx.home }) |askpass| {
+        try fx.env.put("GIT_ASKPASS", askpass);
+        // git, with no terminal to turn to, says it wanted one.
+        var git = try program.run(gpa, io, .{ .environ = &fx.env }, .{
+            .argv = &.{ testgit.program(), "credential", "fill" },
+            .cwd = .{ .dir = .of(fx.tmp.dir) },
+            .stderr = .capture,
+        }, .{ .input = "url=https://example.com/r\n", .output = .limited(1 << 20) });
+        defer git.deinit(gpa);
+        try testing.expect(std.mem.find(u8, git.stderr, "terminal prompts disabled") != null);
+
+        var asker: credential.Asker = .{ .vtable = &.{ .ask = Asker.ask } };
+        var session: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://example.com/r") };
+        defer session.deinit();
+        const programs: program.Programs = .{ .environ = &fx.env };
+        try testing.expect(try session.fill(io, .{ .programs = programs, .prompt = .{ .askpass = true, .asker = &asker } }));
+        try testing.expectEqualStrings("ada", session.username.?);
+        try testing.expectEqualStrings("asked", session.password.?.expose());
+        // With nobody else to ask there is no credential.
+        var alone: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://example.com/r") };
+        defer alone.deinit();
+        try expect.failure(error.CredentialsUnavailable, alone.fill(io, .{ .programs = programs, .prompt = .{ .askpass = true } }));
+        try testing.expect(!alone.prompted);
+    }
+}
+
 /// A home, two helpers and an askpass, each a copy of the lfs test tool.
 const Fixture = struct {
     gpa: Allocator,

@@ -209,6 +209,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A malformed `uploadpackfilter.*` value is refused when a server starts (`transport.upload_pack.Server.init`), as git's upload-pack dies on it, where it was passed over and the filter it was to refuse was served; `uploadpackfilter.tree.maxDepth` takes `k`, `m` and `g`.
 - `transport.connection.Process.finish` closes the program's output before it waits, as `diagnose` and `deinit` do; a program still writing held it for good.
 - A `transport.credential.Session` filled again after a helper answered with a `url` that cannot be read, or after its own parts could not be read for want of memory, asks again; it unwrapped a protocol it did not have. One made of lines that name no protocol or host is `error.CredentialIncomplete`, as git refuses to work with it.
+- An askpass program that is gone or cannot be started leaves the question to the caller's `transport.credential.Asker`, as git goes on to the terminal, where the whole fill failed with `error.FileNotFound`, and over HTTP with `error.AuthenticationFailed`.
 
 ## [0.31.1] - 2026-12-23
 
