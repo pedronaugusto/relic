@@ -205,7 +205,7 @@ fn move(repo: *testgit.Repo, case: Case) !bool {
             defer loaded.deinit(io);
             var rules = loaded.rules();
             rules.submodules = mover.submodules();
-            _ = worktree.checkout(gpa, io, native.workDirectory().?, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = tree }, .{
+            _ = worktree.checkout(gpa, io, native.workDirectory().?, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{
                 .rules = rules,
                 .obstructions = &obstructions,
                 .programs = null,

@@ -341,8 +341,40 @@ pub const AddErrorReport = struct {
 };
 
 pub const Inputs = struct { index: *Index, db: *Odb };
-pub const CheckoutInputs = struct { index: *Index, db: *Odb, tree: Oid };
-pub const PathInputs = struct { index: *Index, db: *Odb, writes: []const PathWrite };
+pub const CheckoutInputs = struct { index: *Index, db: *Odb, tree: Oid, mode: CheckoutMode };
+
+/// What a checkout does with what is staged and with the files' own changes.
+/// The first two refuse, before anything is touched, a checkout that would
+/// lose a file's own changes or an untracked file, with every such path in
+/// `CheckoutOptions.obstructions`; a file the tree does not change keeps its
+/// changes.
+pub const CheckoutMode = union(enum) {
+    /// `git checkout <branch>`, `read-tree -m -u <old> <new>`: a move from
+    /// the tree the index and the working tree stand on, `HEAD`'s; `null` is
+    /// the empty tree, an unborn branch's or that of a clone nothing was
+    /// checked out in. What is staged otherwise than
+    /// that tree has it stays where the two trees agree, and is
+    /// `error.LocalChangesWouldBeOverwritten` where they do not, unless it
+    /// is what the new tree has. `merge.three_way.fastForward` makes the
+    /// same move with a repository's own settings.
+    switch_from: ?Oid,
+    /// `read-tree -m -u <tree>`: the index becomes the tree, and whatever
+    /// is staged goes, its content with it where nothing else names it. Only
+    /// a file that is not as the index has it is refused.
+    replace_staged,
+    /// `git checkout -f`, `read-tree --reset -u <tree>`: files with changes
+    /// of their own are rewritten, and an untracked file gives way where the
+    /// tree puts one.
+    force,
+};
+
+pub const PathInputs = struct {
+    index: *Index,
+    db: *Odb,
+    writes: []const PathWrite,
+    /// Whether a file or a link gives way where a path needs a directory.
+    force: bool = false,
+};
 /// The index, what an update does to it, and the objects the index names,
 /// for what `CompareInputs.db` says of them.
 pub const VerifyInputs = struct { index: *const Index, updates: *const std.array_hash_map.String(?TreeEntry), db: ?*Odb = null };
@@ -2469,13 +2501,6 @@ pub const CheckoutOptions = struct {
     /// before success. Off by default; this costs opens and storage barriers.
     durability: fs.Durability = .none,
     rules: Rules,
-    /// `true` is `read-tree --reset -u`: rewrite files with changes of
-    /// their own and replace untracked files where the tree puts one. The
-    /// default is `read-tree -m -u`, as `git checkout` is: a checkout that
-    /// would lose either is refused before anything is touched, with every
-    /// such path in `obstructions`, and a file the tree does not change
-    /// keeps its local changes. A caller that means to discard work says so.
-    force: bool = false,
     /// Where a refusal lists the paths that caused it, and a checkout that
     /// went through those it left despite the sparse patterns.
     obstructions: ?*Obstructions = null,
@@ -2501,13 +2526,13 @@ pub const CheckoutOptions = struct {
     workers: usize = 0,
 };
 
-/// `read-tree --reset -u`: make the working tree and the index match `tree`.
+/// Bring the working tree and the index to `tree`, as `mode` says.
 ///
 /// Files the index has and the tree does not are removed; files whose
-/// content or mode differ are rewritten; untracked and ignored files are
-/// left exactly as they are. Nothing about `HEAD` moves: a caller that wants
-/// a branch moved does that with a ref transaction, which is a separate
-/// decision from what is on the disk.
+/// content or mode differ are rewritten; untracked and ignored files that
+/// are in no path's way are left exactly as they are. Nothing about `HEAD`
+/// moves: a caller that wants a branch moved does that with a ref
+/// transaction, which is a separate decision from what is on the disk.
 ///
 /// The `.gitattributes` files the tree carries are the ones the files are
 /// written by, for as long as the call lasts, as they are in git: a
@@ -2524,6 +2549,7 @@ pub fn checkout(
     const index = inputs.index;
     const db = inputs.db;
     const tree_oid = inputs.tree;
+    const force = inputs.mode == .force;
     var outcome: CheckoutOutcome = .{};
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
@@ -2532,7 +2558,11 @@ pub fn checkout(
     // Every path of the tree gets an entry of its own, so a sparse index is
     // made full first, which is what this leaves behind anyway.
     try sparse_index.expand(gpa, io, index, db, null);
-    var wanted = try flatten(arena, io, db, tree_oid);
+    if (!force) for (index.entries.items) |entry| {
+        if (entry.stage != 0) return error.UnmergedIndex;
+    };
+    const goal = try goalOf(arena, io, inputs, options.obstructions);
+    var wanted = goal.wanted;
 
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(wt),
@@ -2552,18 +2582,15 @@ pub fn checkout(
     // its entries change, once the files are written.
     var staying: std.ArrayList(index_mod.Entry) = .empty;
     const paths = if (options.left_out) |left_out|
-        try takeLeftOut(arena, io, wt, .{ .index = index, .wanted = &wanted, .left_out = left_out, .force = options.force }, every_path, &staying)
+        try takeLeftOut(arena, io, wt, .{ .index = index, .wanted = &wanted, .left_out = left_out, .force = force }, every_path, &staying)
     else
         every_path;
     for (staying.items) |entry| _ = updates.swapRemove(entry.path);
     const inputs_checked: VerifyInputs = .{ .index = index, .updates = &updates, .db = db };
     var replaced: Replaced = .init(arena);
-    if (options.force) {
+    if (force) {
         try verifyForced(gpa, io, wt, inputs_checked, .{ .paths = paths, .wanted = &wanted }, options, &replaced);
     } else {
-        for (index.entries.items) |entry| {
-            if (entry.stage != 0) return error.UnmergedIndex;
-        }
         try verifyUpdates(gpa, io, wt, inputs_checked, .{
             .rules = options.rules,
             .obstructions = options.obstructions,
@@ -2590,6 +2617,7 @@ pub fn checkout(
         .conv = &conv,
         .tree_oid = tree_oid,
         .wanted = &wanted,
+        .force = force,
         .options = options,
         .outcome = &outcome,
     };
@@ -2608,25 +2636,130 @@ pub fn checkout(
 
     // Write what the tree has, in path order.
     if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
-    try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
+    try removeEmptiedDirectories(io, wt, index, paths, &wanted, force);
     try changes.settle(writing.run(paths));
     try index.addMany(staying.items);
     outcome.native_fallbacks = conv.fallbackCount();
 
-    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .staying = staying.items, .removed = &removed_dirs });
+    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (force) null else &updates, .staying = staying.items, .removed = &removed_dirs });
 
     if (options.left_out) |left_out| if (left_out.patterns) |patterns| {
         try followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, options);
     };
-    try index.recordTree(tree_oid);
+    if (goal.exact) try index.recordTree(tree_oid) else index.dropResolveUndo();
     return outcome;
+}
+
+/// What the index is to hold after a checkout, and whether that is the tree
+/// and nothing else.
+const Goal = struct { wanted: std.StringHashMapUnmanaged(TreeEntry), exact: bool };
+
+/// What `inputs.mode` makes of the tree and the index. What is staged in a
+/// switch's way goes into `obstructions`.
+fn goalOf(arena: Allocator, io: Io, inputs: CheckoutInputs, obstructions: ?*Obstructions) Error!Goal {
+    const index = inputs.index;
+    var new = try flatten(arena, io, inputs.db, inputs.tree);
+    const from = switch (inputs.mode) {
+        .switch_from => |tree| tree,
+        .replace_staged, .force => return .{ .wanted = new, .exact = true },
+    };
+    var old: std.StringHashMapUnmanaged(TreeEntry) = if (from) |tree| try flatten(arena, io, inputs.db, tree) else .empty;
+    var changes: std.ArrayList(TreeChange) = .empty;
+    var it = new.iterator();
+    while (it.next()) |item| {
+        const had = old.get(item.key_ptr.*);
+        if (had) |entry| if (sameTreeEntry(entry, item.value_ptr.*)) continue;
+        try changes.append(arena, .{ .path = item.key_ptr.*, .old = had, .new = item.value_ptr.* });
+    }
+    it = old.iterator();
+    while (it.next()) |item| {
+        if (!new.contains(item.key_ptr.*)) try changes.append(arena, .{ .path = item.key_ptr.*, .old = item.value_ptr.*, .new = null });
+    }
+    const move = try twoWay(arena, index, changes.items);
+    if (move.staged.count() != 0) {
+        if (obstructions) |out| {
+            for (move.staged.keys()) |path| {
+                try out.changed.ensureUnusedCapacity(out.gpa, 1);
+                out.changed.appendAssumeCapacity(try out.gpa.dupe(u8, path));
+            }
+            order.bytes([]u8, out.changed.items);
+        }
+        return error.LocalChangesWouldBeOverwritten;
+    }
+
+    var wanted: std.StringHashMapUnmanaged(TreeEntry) = .empty;
+    var exact = true;
+    for (index.entries.items) |entry| {
+        const want: ?TreeEntry = move.updates.get(entry.path) orelse staged: {
+            const same = if (new.get(entry.path)) |there| sameTreeEntry(there, .{ .mode = entry.mode, .oid = entry.oid }) else false;
+            if (!same or entry.intent_to_add) exact = false;
+            break :staged .{ .mode = entry.mode, .oid = entry.oid };
+        };
+        if (want) |there| try wanted.put(arena, try arena.dupe(u8, entry.path), there);
+    }
+    for (move.updates.keys(), move.updates.values()) |path, want| if (want) |there| try wanted.put(arena, path, there);
+    return .{ .wanted = wanted, .exact = exact and wanted.count() == new.count() };
+}
+
+fn sameTreeEntry(a: TreeEntry, b: TreeEntry) bool {
+    return a.mode == b.mode and a.oid.eql(b.oid);
+}
+
+/// A path two trees differ at, with what each has there.
+pub const TreeChange = struct { path: []const u8, old: ?TreeEntry, new: ?TreeEntry };
+
+/// What a move from one tree to another does to an index.
+pub const TwoWay = struct {
+    /// Each path that changes, with what the new tree has there, or `null`.
+    updates: std.array_hash_map.String(?TreeEntry) = .empty,
+    /// The paths in the move's way: staged as neither tree has them, or
+    /// where the new tree needs a directory, or below one of its files.
+    /// With any there the move is not made.
+    staged: std.array_hash_map.String(void) = .empty,
+
+    /// The entry at `path` has no room: it is in the way unless it goes.
+    fn leave(move: *TwoWay, arena: Allocator, path: []const u8) Allocator.Error!void {
+        if (move.updates.get(path)) |want| if (want == null) return;
+        try move.staged.put(arena, try arena.dupe(u8, path), {});
+    }
+};
+
+/// git's `twoway_merge` over `changes`, each path two trees differ at: one
+/// the index has as the old tree does moves, and one it has as the new tree
+/// does is left. What is staged where the new tree has no room for it is in
+/// the way too: git drops that without a word.
+pub fn twoWay(arena: Allocator, index: *const Index, changes: []const TreeChange) Allocator.Error!TwoWay {
+    var move: TwoWay = .{};
+    for (changes) |change| {
+        const current = index.find(change.path);
+        if (isTreeEntry(current, change.new)) continue;
+        if (isTreeEntry(current, change.old)) {
+            try move.updates.put(arena, change.path, change.new);
+        } else try move.staged.put(arena, change.path, {});
+    }
+    for (move.updates.keys(), move.updates.values()) |path, want| {
+        if (want == null) continue;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+            if (index.find(path[0..slash])) |entry| try move.leave(arena, entry.path);
+        }
+        for (index.under(path)) |entry| try move.leave(arena, entry.path);
+    }
+    return move;
+}
+
+/// git's `same`: both absent, or both there with one mode and object.
+fn isTreeEntry(current: ?*const index_mod.Entry, tree: ?TreeEntry) bool {
+    const c = current orelse return tree == null;
+    const t = tree orelse return false;
+    return c.mode == t.mode and c.oid.eql(t.oid);
 }
 
 const LeavingOut = struct {
     index: *const Index,
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
     left_out: LeftOut,
-    /// `CheckoutOptions.force`, which writes a marked path the patterns
+    /// `CheckoutMode.force`, which writes a marked path the patterns
     /// include over whatever stands there.
     force: bool,
 };
@@ -2908,6 +3041,7 @@ const CheckoutWrite = struct {
     conv: *convert.Session,
     tree_oid: Oid,
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
+    force: bool,
     options: CheckoutOptions,
     outcome: *CheckoutOutcome,
 
@@ -2975,7 +3109,7 @@ const CheckoutWrite = struct {
                 continue;
             }
             if (checked.dirname()) |parent| {
-                try leading.make(c.io, c.wt.get(), parent, c.options.force, c.options.refusal);
+                try leading.make(c.io, c.wt.get(), parent, c.force, c.options.refusal);
             }
             try c.one(batch, &leading, checked, want);
             // The moves of submodules read it from the disk or the index.
@@ -2989,7 +3123,7 @@ const CheckoutWrite = struct {
     /// Whether `path` is left as it is: kept with its local changes, or,
     /// with `force`, a file whose stat says it is the one the index has.
     fn unchanged(c: *const CheckoutWrite, path: []const u8, want: TreeEntry) Error!bool {
-        if (keeps(c.index, path, want, c.options.force)) return true;
+        if (keeps(c.index, path, want, c.force)) return true;
         // A forced checkout moves every submodule to its commit, as git's
         // `oneway_merge` updates every gitlink under `--recurse-submodules`.
         if (want.mode == .gitlink and c.options.rules.submodules != null) return false;
@@ -3005,7 +3139,7 @@ const CheckoutWrite = struct {
         const path = checked.bytes;
         switch (want.mode) {
             .gitlink => {
-                try writeGitlink(c.gpa, c.io, c.wt.get(), leading, .{ .path = checked, .oid = want.oid, .rules = c.options.rules, .force = c.options.force, .refusal = c.options.refusal });
+                try writeGitlink(c.gpa, c.io, c.wt.get(), leading, .{ .path = checked, .oid = want.oid, .rules = c.options.rules, .force = c.force, .refusal = c.options.refusal });
                 c.outcome.gitlinks += 1;
             },
             .symlink => {
@@ -3718,6 +3852,7 @@ fn writePathsWhere(
         .changes = &changes,
         .db = db,
         .conv = &conv,
+        .force = inputs.force,
         .options = options,
         .outcome = &outcome,
         .landed = landed,
@@ -3745,6 +3880,8 @@ const PathsWrite = struct {
     changes: *IndexChanges,
     db: *Odb,
     conv: *convert.Session,
+    /// `PathInputs.force`.
+    force: bool,
     options: CheckoutOptions,
     outcome: *CheckoutOutcome,
     landed: ?[]Landed,
@@ -3762,7 +3899,7 @@ const PathsWrite = struct {
         for (writes, checked, 0..) |w, path, i| {
             try io.checkCancel();
             const want = w.blob orelse continue;
-            if (path.dirname()) |parent| try leading.make(io, wt, parent, options.force, options.refusal);
+            if (path.dirname()) |parent| try leading.make(io, wt, parent, p.force, options.refusal);
             if (try fs.statAt(io, wt, path.bytes)) |found| {
                 if (p.landed) |landed| {
                     landed[i] = .occupied;
@@ -3774,7 +3911,7 @@ const PathsWrite = struct {
             }
             switch (want.mode) {
                 .gitlink => {
-                    try writeGitlink(p.gpa, io, wt, &leading, .{ .path = path, .oid = want.oid, .rules = options.rules, .force = options.force, .refusal = options.refusal });
+                    try writeGitlink(p.gpa, io, wt, &leading, .{ .path = path, .oid = want.oid, .rules = options.rules, .force = p.force, .refusal = options.refusal });
                     p.outcome.gitlinks += 1;
                 },
                 .symlink => {
@@ -5096,7 +5233,6 @@ const SparseUpdate = struct {
         for (absent.items) |entry| try writes.append(u.arena, .{ .path = entry.path, .blob = .{ .mode = entry.mode, .oid = entry.oid }, .index = false });
 
         var options = u.options;
-        options.force = false;
         // A submodule's commit is in its own repository: its directory comes
         // back empty.
         options.rules.submodules = null;

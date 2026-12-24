@@ -127,7 +127,7 @@ const Operation = enum {
             },
             .compare => _ = try worktree.differsFromIndex(gpa, io, wt, .{ .index = index, .entry = index.find("a.up").?.*, .db = db, .programs = null }, rules),
             .add => _ = try worktree.addAll(gpa, io, wt, .{ .index = index, .db = db }, .{ .rules = rules, .programs = null }),
-            .checkout => _ = try worktree.checkout(gpa, io, wt, .{ .index = index, .db = db, .tree = topic_tree }, .{ .rules = rules, .programs = null }),
+            .checkout => _ = try worktree.checkout(gpa, io, wt, .{ .index = index, .db = db, .tree = topic_tree, .mode = .replace_staged }, .{ .rules = rules, .programs = null }),
             .write_paths => {
                 const entry = index.find("a.up").?.*;
                 _ = try worktree.writePaths(gpa, io, wt, .{ .index = index, .db = db, .writes = &.{

@@ -127,12 +127,14 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
     try relic.diff.unified(gpa, io, &patch.writer, .{ .db = repo.objectDatabase(), .changes = changes.items[0..1] }, .{});
     std.debug.assert(std.mem.startsWith(u8, patch.written(), "diff --git a/src/main.zig b/src/main.zig\n"));
 
-    // Put the first tree back: files the tree lacks go, changed ones are
-    // rewritten, and untracked and ignored files are left alone. With no
-    // ignore rules, an ignored file in the way is refused like any other.
+    // Put the first tree back, in place of what is staged: files the tree
+    // lacks go, changed ones are rewritten, and untracked and ignored files are
+    // left alone. `.{ .switch_from = head_tree }` keeps what is staged, as a
+    // switch to another branch does. With no ignore rules, an ignored file in
+    // the way is refused like any other.
     var careful = rules;
     careful.ignore = null;
-    const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = careful, .programs = null });
+    const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{ .rules = careful, .programs = null });
     std.debug.assert(restored.written == 1);
 
     // A blob of any length is read as it is stored, as `git cat-file`

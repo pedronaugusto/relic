@@ -195,7 +195,7 @@ test "CVE-2021-21300, t0021-conversion 'delayed checkout with case-collision don
             defer index.deinit();
             // Refused, or written with the delayed file kept inside: what
             // must never be is a file in `target-dir`.
-            if (worktree.checkout(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = try hash.Oid.parse(.sha1, tree_text) }, .{
+            if (worktree.checkout(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = try hash.Oid.parse(.sha1, tree_text), .mode = .replace_staged }, .{
                 .rules = rules,
                 .programs = .{ .environ = &env },
             })) |_| {} else |_| {}
@@ -241,7 +241,7 @@ test "CVE-2021-21300 by named paths: writePaths writes no delayed file through a
         const result = worktree.writePaths(gpa, io, git.dir, .{ .index = &index, .db = db, .writes = &.{
             .{ .path = names.file, .blob = .{ .mode = .exec, .oid = try db.write(io, .blob, "payload\n") } },
             .{ .path = names.link, .blob = .{ .mode = .symlink, .oid = try db.write(io, .blob, "target-dir") } },
-        } }, .{ .rules = rules, .force = force, .programs = .{ .environ = &env } });
+        }, .force = force }, .{ .rules = rules, .programs = .{ .environ = &env } });
         try expect.failure(error.FileNotFound, git.dir.access(io, "target-dir/z", .{}));
         if (folds) {
             try expect.failure(error.UnsafePath, result);
@@ -462,7 +462,7 @@ test "CVE-2024-32002, t7423-submodule-symlinks 'git submodule update must not cr
     var rules = h.worktreeRules();
     rules.ignore_case = true;
     var why: worktree.Refusal = .{};
-    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree }, .{ .rules = rules, .refusal = &why, .programs = null }));
+    try expect.failure(error.UnsafePath, worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = tree, .mode = .replace_staged }, .{ .rules = rules, .refusal = &why, .programs = null }));
     try expect.equal(path_mod.Reason.path_collision, why.reason.?);
     try expect.failure(error.FileNotFound, h.git_dir.access(io, "modules/x", .{}));
 }

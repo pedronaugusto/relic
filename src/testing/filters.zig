@@ -72,7 +72,7 @@ pub fn relicCheckout(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, tree: Oid, run
     const rules = state.rules();
     var index = index_mod.Index.initEmpty(gpa, repo.objectFormat());
     defer index.deinit();
-    const outcome = try worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{
+    const outcome = try worktree.checkout(gpa, io, dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{
         .rules = rules,
         .programs = run.programs,
         .filter_report = run.report,

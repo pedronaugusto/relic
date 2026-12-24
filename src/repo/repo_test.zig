@@ -389,7 +389,7 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
         try std.testing.expect(linked.isLinkedWorktree());
         var linked_index = try linked.openIndex(io);
         defer linked_index.deinit();
-        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
+        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         try linked_index.write(io, linked.gitDirectory(), "index", .{ .lock = linked.indexLock() });
     }
     var buf: [64]u8 = undefined;
@@ -2445,7 +2445,7 @@ test "core.ignoreStat marks what an add and a write take the stat of, as git's d
                         _ = try worktree.writePaths(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .writes = &.{.{
                             .path = "a",
                             .blob = .{ .mode = entry.mode, .oid = entry.oid },
-                        }} }, .{ .rules = rules, .force = true, .programs = null });
+                        }}, .force = true }, .{ .rules = rules, .programs = null });
                     },
                 }
                 try locked.commit(io);

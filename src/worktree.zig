@@ -53,6 +53,7 @@ pub const engine = struct {
     pub const CheckoutOutcome = @import("checkout/checkout.zig").CheckoutOutcome;
     pub const Refusal = @import("checkout/checkout.zig").Refusal;
     pub const CheckoutOptions = @import("checkout/checkout.zig").CheckoutOptions;
+    pub const CheckoutMode = @import("checkout/checkout.zig").CheckoutMode;
     pub const LeftOut = @import("checkout/checkout.zig").LeftOut;
     pub const checkout = @import("checkout/checkout.zig").checkout;
     pub const realLeadingPath = @import("checkout/checkout.zig").realLeadingPath;

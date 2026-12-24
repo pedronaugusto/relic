@@ -392,14 +392,6 @@ const Ctx = struct {
         return .{ .rules = rules, .programs = ctx.grants.programs };
     }
 
-    /// How a stash's files go back: as `reset --hard` writes them, since
-    /// what the working tree gives up is in the stash just written.
-    fn resetOptions(ctx: *const Ctx) worktree.CheckoutOptions {
-        var options = ctx.checkoutOptions();
-        options.force = true;
-        return options;
-    }
-
     fn deinit(ctx: *Ctx) void {
         if (ctx.streamed) |open| ctx.repo.objectDatabase().abortPack(ctx.io, open);
         ctx.conv.deinit(ctx.io);
@@ -947,7 +939,9 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
         };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
-    _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items }, ctx.resetOptions());
+    // As `reset --hard` writes them: what the working tree gives up is in
+    // the stash just written.
+    _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items, .force = true }, ctx.checkoutOptions());
 }
 
 /// What was staged back over `HEAD`, in the index and the working tree, as
@@ -961,7 +955,7 @@ fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
     var attrs = try ctx.repo.loadAttrs(io);
     defer attrs.deinit();
     try worktree.addTreeAttributes(ctx.arena, io, db, &attrs, &index_map);
-    var checkout_options = ctx.resetOptions();
+    var checkout_options = ctx.checkoutOptions();
     checkout_options.rules.attrs = &attrs;
 
     var keep: std.array_hash_map.String(void) = .empty;
@@ -979,7 +973,7 @@ fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
         };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
-    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = index, .db = db, .writes = writes.items }, checkout_options);
+    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = index, .db = db, .writes = writes.items, .force = true }, checkout_options);
 }
 
 /// Take a submodule out of the index, and its directory with it unless it

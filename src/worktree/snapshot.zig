@@ -71,8 +71,10 @@ pub const RestoreOptions = struct {
     /// The tree previously written to this destination. Its paths absent
     /// from the new snapshot are removed. With null, other paths remain.
     from: ?Snapshot = null,
-    /// Checkout's overwrite policy, conversion rules and diagnostics.
-    /// By default a file already in the way is refused.
+    /// Write over a file already in the way, which is refused otherwise:
+    /// `worktree.CheckoutMode.force`.
+    force: bool = false,
+    /// Checkout's conversion rules and diagnostics.
     checkout: worktree.CheckoutOptions,
 };
 
@@ -238,7 +240,9 @@ pub const Store = struct {
         if (store.durability == .durable) checkout.durability = .durable;
         checkout.rules.ignore = null;
         if (checkout.rules.attrs == null) checkout.rules.attrs = &attrs;
-        return worktree.checkout(store.gpa, io, wt, .{ .index = &staged, .db = &store.db, .tree = snapshot.tree }, checkout);
+        // The index was made here, and stages nothing that could be lost.
+        const mode: worktree.CheckoutMode = if (options.force) .force else .replace_staged;
+        return worktree.checkout(store.gpa, io, wt, .{ .index = &staged, .db = &store.db, .tree = snapshot.tree, .mode = mode }, checkout);
     }
 
     /// Compare snapshot trees; null names an empty tree. The returned

@@ -66,7 +66,7 @@ pub const Harness = struct {
     /// it, or `null` when it was written.
     pub fn checkout(h: *Harness, gpa: Allocator, io: Io, root: Oid) !?path_mod.Reason {
         var refusal: worktree.Refusal = .{};
-        _ = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = root }, .{
+        _ = worktree.checkout(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db, .tree = root, .mode = .replace_staged }, .{
             .rules = h.worktreeRules(),
             .refusal = &refusal,
             .programs = null,
