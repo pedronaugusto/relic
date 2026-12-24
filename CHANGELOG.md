@@ -119,6 +119,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `patch.am.Options.rerere_autoupdate`: `git am --rerere-autoupdate` and `--no-rerere-autoupdate`, remembered by a stopped session as git remembers it.
+- `diff.textconv.Textconv.dir`: where the `textconv` programs run. Give it `repo.topDirectory()` to run them where git does, so that a command such as `./tools/words.sh` is found.
 
 ### Changed
 
@@ -186,6 +187,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.rebase.Options.rerere_autoupdate` counts with the apply backend too; there only `rerere.autoUpdate` decided whether a resolution rerere knew was staged.
 - `commit.merging.start` and `commit.merging.verify`, verifying signatures: a good signature by a key nobody certified, or by an SSH key the allowed signers do not name, is `error.UntrustedSignature`, where it was `error.MissingSignature`. The OpenPGP key's is taken where `gpg.minTrustLevel` is `undefined` or `never`, as git takes it.
 - Scoring a rename holds a few megabytes at most beyond the blob. It held sixteen bytes and more for every line, gigabytes for a large blob of short lines.
+- `submodule.DiffWriter` runs a submodule's `textconv` and external diff programs at the top of the submodule, and gives an external diff files as a checkout writes them.
 
 ## [0.31.1] - 2026-12-23
 

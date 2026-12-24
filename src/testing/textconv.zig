@@ -194,3 +194,26 @@ test "a textconv that fails is error.TextconvFailed, where git diff dies" {
     const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env } };
     try expect.failure(error.TextconvFailed, ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc }));
 }
+
+test "a textconv program runs in the directory it is given, where git runs it: the top of the working tree" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.setConfig(io, "diff.top.textconv", "cat .git/heading");
+        try r.writeFile(io, ".git/info/attributes", "* diff=top\n");
+        try r.writeFile(io, ".git/heading", "read from the top\n");
+    }
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.ours.dir), .config = repo.configuration() };
+    const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env }, .dir = .of(repo.topDirectory()) };
+    try expectSamePatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc });
+    const text = try ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "read from the top") != null);
+}
