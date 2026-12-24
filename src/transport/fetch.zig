@@ -932,7 +932,11 @@ fn bringObjects(
         .update_shallow = b.options.update_shallow,
     });
 
-    if (boundary_change.moved) try repo.writeShallow(io);
+    if (boundary_change.moved) {
+        try repo.writeShallow(io);
+        // `.git/shallow` says it now, whatever becomes of the refs.
+        boundary_change.keep(gpa);
+    }
     return .{ .packs = .{ .{ .name = fetched.pack, .objects = fetched.objects, .keep = fetched.keep }, tag_pack }, .uri_packs = fetched.uri_packs, .uri_gpa = fetched.uri_gpa, .backfill = backfill };
 }
 
@@ -1135,7 +1139,8 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, repo: *Repository, remote_name: []c
 }
 
 /// The shallow boundary across a fetch: the one before it, put back if
-/// the fetch fails, and the remote's roots the fetch did not ask for.
+/// the fetch fails before `.git/shallow` is written, and the remote's roots
+/// the fetch did not ask for.
 const BoundaryChange = struct {
     old: Oid.Set,
     /// Whether `repo.objectDatabase().shallow` is a new set, `old` kept beside it.
@@ -1168,6 +1173,15 @@ const BoundaryChange = struct {
         }
         repo.objectDatabase().shallow = try shallow_mod.apply(gpa, &b.old, info.shallow.items, info.unshallow.items);
         b.moved = true;
+    }
+
+    /// The new boundary is written: a later failure leaves it, as it leaves
+    /// the file, which every walk and the next write go by.
+    fn keep(b: *BoundaryChange, gpa: Allocator) void {
+        assert.invariant(b.moved, "only a boundary that moved is written");
+        b.old.deinit(gpa);
+        b.old = .empty;
+        b.moved = false;
     }
 
     /// Put the old boundary back, after a failure.
@@ -3325,6 +3339,44 @@ test "fetch.fsckObjects and fetch.fsck.* refuse and allow what they do for git f
         else => {},
     };
     try testing.expect(said);
+}
+
+test "a fetch that fails after it wrote the shallow boundary leaves the open repository holding what the file holds" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    const url = try gpa.print("file://{s}", .{source_path});
+    defer gpa.free(url);
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    try here.addRemote(io, "origin", url);
+    try here.exec(io, &.{ "fetch", "-q", "--depth=1", "origin", "refs/heads/main:refs/remotes/origin/main" });
+    try testremote.addCommits(gpa, io, &source, 3, 1);
+
+    var repo = try Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+    // The last thing a fetch writes, in the way.
+    try here.dir.deleteFile(io, ".git/FETCH_HEAD");
+    try here.dir.createDirPath(io, ".git/FETCH_HEAD");
+    if (fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .depth = 1 })) |made| {
+        var outcome = made;
+        outcome.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    const written = try here.readFile(io, ".git/shallow");
+    defer gpa.free(written);
+    try expect.equal(std.mem.count(u8, written, "\n"), @as(usize, repo.objectDatabase().shallow.count()));
+    var lines = std.mem.tokenizeScalar(u8, written, '\n');
+    while (lines.next()) |line| try testing.expect(repo.objectDatabase().shallow.contains(try Oid.parse(.sha1, line)));
+    // The boundary the ref written stands on is among them.
+    const at = (try repo.refStore().resolve(gpa, io, "refs/remotes/origin/main")).?;
+    defer gpa.free(at.name);
+    try testing.expect(repo.objectDatabase().shallow.contains(at.oid));
+    try here.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
 }
 
 test "unshallowing a whole repository and a filtered fetch are refused by name" {
