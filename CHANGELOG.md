@@ -132,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `bisect.run` tries its command on a good commit the first time it exits 126 or 127, whichever run that is, as git does. It did so on the first run alone, and a script missing from later commits made them bad.
 - `%(parent)` and `%(numparent)` in a ref listing show no parents for a commit at a shallow boundary, as git's `for-each-ref` and as `%P` do. They showed parents the repository does not have.
 - `pretty.refs.Listing.collect` may be called again: each call's reachability filters judge its own refs alone. A second call with `merged` reached for a commit the first had not looked up, and one with other `contains` answered from the first's.
 - A broken ref (an empty file, a chain that goes round, a target that is no ref's name) is left out of `pretty.Decorations.load`, of `%(HEAD)` in a ref listing, of a rebase's `update-ref` lines, of the tips of a commit-graph or bitmap and of `info/refs`, as git leaves it out. Each failed with `MalformedRef` or `SymbolicRefLoop`.

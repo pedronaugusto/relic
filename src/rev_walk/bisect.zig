@@ -1413,16 +1413,17 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
     var command: std.Io.Writer.Allocating = .init(c.a);
     quote.sqArgv(&command.writer, argv) catch return error.OutOfMemory;
     const line = std.mem.trimStart(u8, command.written(), " \t\n\r");
-    var first = true;
+    var believed = false;
     while (true) {
         const code = try runCommand(&c, line, programs);
-        if (first and (code == 126 or code == 127)) {
+        if (!believed and (code == 126 or code == 127)) {
             // The shell's own codes for a command it could not run: tried
-            // on a good commit before they are believed.
+            // on a good commit before they are believed, the first time
+            // either comes, whichever run that is.
             const verified = try verifyGood(&c, t, line, programs);
             if (verified < 0 or verified >= 128 or verified == code) return error.RunFailed;
+            believed = true;
         }
-        first = false;
         if (code < 0 or code >= 128) return error.RunFailed;
         const new_state = if (code == 125) "skip" else if (code == 0) t.good else t.bad;
         const before = c.out.items.len;
@@ -1917,6 +1918,26 @@ test "bisect run tests each commit with the command, as git's does" {
             try expectReport(&t, io, &.{ "run", "sh", "-c", script }, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none } }));
         }
     }.inFormat);
+}
+
+test "a command that comes to be missing in a later run of bisect run is tried on a good commit, as git tries it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 0);
+    defer t.deinit(io);
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
+    // The first commits tested answer for themselves; the early ones, the
+    // good one among them, as a shell with no such command does.
+    const script = "n=$(cat n); [ $n -ge 4 ] && exit 1; exit 127";
+    try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~15" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~15" }, test_options));
+    var theirs = try t.git.capture(io, &.{ "bisect", "run", "sh", "-c", script });
+    defer theirs.deinit(gpa);
+    try expect.equal(1, theirs.code);
+    try std.testing.expect(std.mem.find(u8, theirs.stdout, "\nrunning 'sh' '-c'") != null);
+    try expect.failure(error.RunFailed, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none } }));
+    try t.expectSameState(io);
 }
 
 test "bisect refuses what git refuses" {
