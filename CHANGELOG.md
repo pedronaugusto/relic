@@ -208,6 +208,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push with a lease through a remote helper's `push` tells the helper what the lease expects (`option cas <ref>:<oid>`), as git does, so a helper that knows the option refuses a ref that moved since it was listed.
 - A malformed `uploadpackfilter.*` value is refused when a server starts (`transport.upload_pack.Server.init`), as git's upload-pack dies on it, where it was passed over and the filter it was to refuse was served; `uploadpackfilter.tree.maxDepth` takes `k`, `m` and `g`.
 - `transport.connection.Process.finish` closes the program's output before it waits, as `diagnose` and `deinit` do; a program still writing held it for good.
+- A `transport.credential.Session` filled again after a helper answered with a `url` that cannot be read, or after its own parts could not be read for want of memory, asks again; it unwrapped a protocol it did not have. One made of lines that name no protocol or host is `error.CredentialIncomplete`, as git refuses to work with it.
 
 ## [0.31.1] - 2026-12-23
 
