@@ -114,6 +114,19 @@ semantics, ownership and allocation failures. Benchmarks live in bench and compi
 in CI; timing is measured separately in ReleaseFast with interleaved comparisons
 against the previous main. CI owns platform and complete-suite verification.
 
+A generated comparison (src/testing/compare.zig) holds the operations that
+write the working tree, the index and the refs to git's own. A repository is
+drawn, for each of six paths what HEAD, the other branch, the index and the
+disk have there, with the settings they are read by, and made twice; git runs
+an operation in one and relic in the other, and both are read by git after.
+Bytes, modes, index entries, refs, logs, operation state and success against
+refusal agree, or the difference is one of a short list the README states.
+One rule asks git nothing: no content disappears without force, so each
+content there before is in a file after, or in an object something still
+names. The same rule holds with git repacking and moving refs between two
+calls on an open repository, and with a fault or a cancel at a step of the
+operation, after which a retry, an abort or a hard reset goes through.
+
 Working-tree merges group the index with their tree or commit inputs; the
 index remains borrowed and the caller owns publication. Reset groups its target
 index/tree and overwrite policy in Options. Neither operation moves HEAD;

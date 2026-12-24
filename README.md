@@ -991,6 +991,7 @@ bay test -Dtest-filter=hooks --test-timeout 60s   # run matching tests while dev
 bay examples      # the examples on their own
 bay check         # compile everything, including the tests, run nothing
 bay check-imports # named source layers and dependency owners
+bay test -Dlong-comparison -Dtest-filter=testing.compare --test-timeout 30m   # hundreds of cases a test of the generated comparison with git
 bay test --fuzz   # the fuzz tests, until stopped
 bay docs -- usage --check   # the Usage block against the example
 ```
@@ -1035,7 +1036,9 @@ and fetched from; a bisection step by step, its state files, refs, logs and
 checkouts, through skips, `--first-parent`, pathspecs, replay and `run`; LFS transfers and locks against git-lfs on a local server; a pack
 this wrote against `git verify-pack -v` and `git index-pack --verify`, with
 and without deltas and with either delta kind; the reachable object set
-against `git rev-list --objects --all`; a repository whose loose objects have
+against `git rev-list --objects --all`; drawn repositories, each operation on
+the working tree run by git in one twin and by relic in the other, and what is
+left of both (`SHAKEDOWN_SEED` and `SHAKEDOWN_CASES` set what is drawn); a repository whose loose objects have
 all moved into a pack read back object for object; and `git fsck` silent about
 everything written.
 
