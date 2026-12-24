@@ -2244,3 +2244,71 @@ test "the submodules a history moves are found reading each tree once, in memory
     }
     try expect.equal(kept[0], kept[1]);
 }
+
+/// `worktree.addAll` of everything, read as the tree it makes, against
+/// `git add -A` after it, and `worktree.list` against `git ls-files`.
+fn expectAddAgrees(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
+    var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    {
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, state.rules());
+        defer listing.deinit();
+        const ours = try std.mem.join(gpa, "\n", listing.untracked());
+        defer gpa.free(ours);
+        const theirs = try git.run(io, &.{ "ls-files", "--others", "--exclude-standard" });
+        defer gpa.free(theirs);
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, theirs, "\n"), ours);
+    }
+    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
+    const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
+    try git.exec(io, &.{ "add", "-A" });
+    const theirs = try git.line(io, &.{"write-tree"});
+    defer gpa.free(theirs);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    if (std.mem.eql(u8, theirs, tree.hex(&hex))) return;
+    const ours = try git.run(io, &.{ "ls-tree", "-r", tree.hex(&hex) });
+    defer gpa.free(ours);
+    const listed = try git.run(io, &.{ "ls-tree", "-r", theirs });
+    defer gpa.free(listed);
+    try testing.expectEqualStrings(listed, ours);
+}
+
+test "status, add and list take what the disk spells in another case for the index's under core.ignoreCase, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Where the filesystem tells the cases apart, the index's names are gone
+    // and the disk's are the index's still, for git as here.
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "core.ignorecase", "true");
+    try git.writeFile(io, "README.md", "readme\n");
+    try git.writeFile(io, "Kept", "kept\n");
+    try git.writeFile(io, "Src/a.c", "int a;\n");
+    try git.writeFile(io, "Src/Deep/b.c", "int b;\n");
+    try git.writeFile(io, "Src/.gitattributes", "*.c text\n");
+    try git.writeFile(io, "Sub/s", "in a repository of its own\n");
+    try git.exec(io, &.{ "init", "-q", "Sub" });
+    try git.exec(io, &.{ "-C", "Sub", "add", "s" });
+    try git.exec(io, &.{ "-C", "Sub", "commit", "-q", "-m", "s" });
+    try git.exec(io, &.{ "-c", "advice.addEmbeddedRepo=false", "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][2][]const u8{ .{ "README.md", "readme.md" }, .{ "Kept", "kept" }, .{ "Src/Deep", "Src/deep" }, .{ "Src", "src" }, .{ "Sub", "sub" } }) |names| {
+        try git.dir.rename(names[0], git.dir, names[1], io);
+    }
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+
+    try git.writeFile(io, "readme.md", "edited\n");
+    try git.writeFile(io, "src/new.c", "untracked\n");
+    try git.writeFile(io, "src/deep/more/new.c", "untracked\n");
+    try git.writeFile(io, "other/new.c", "untracked\n");
+    try git.exec(io, &.{ "-C", "sub", "commit", "-q", "--allow-empty", "-m", "moved" });
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+    // The same content as stored, through the attributes beside it.
+    try git.writeFile(io, "src/a.c", "int a;\r\n");
+    try expectAddAgrees(gpa, io, &git);
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+}

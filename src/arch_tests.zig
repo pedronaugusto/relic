@@ -75,6 +75,7 @@ test {
     _ = @import("hash/sha1dc.zig");
     _ = @import("hooks.zig");
     _ = @import("index/index.zig");
+    _ = @import("index/folded_names.zig");
     _ = @import("index/untracked.zig");
     _ = @import("lfs/mime_sniff.zig");
     _ = @import("lfs/server.zig");

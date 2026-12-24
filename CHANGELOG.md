@@ -164,6 +164,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.reset.toTree` and `commit.stash` leave the `skip-worktree` marks alone under `sparse.expectFilesOutsideOfPatterns`, as git does.
 - `worktree.remove.remove` takes exclusions as `git rm` does: with other pathspecs it was always `error.PathspecUnmatched`, and where each pathspec was an exclusion a safe build panicked.
 - `worktree.remove.remove` without `sparse` leaves a file outside the sparse cone where it is when its entry has no `skip-worktree` mark, as `git rm` does.
+- `worktree.status`, `worktree.addAll` and `worktree.list` take a file, directory or submodule the disk spells in another case than the index for the index's own under `core.ignoreCase`, as git does. It was untracked and the entry deleted, and adding everything renamed it.
 
 ## [0.31.1] - 2026-12-23
 

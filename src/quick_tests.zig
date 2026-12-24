@@ -125,6 +125,7 @@ test {
 }
 
 test {
+    _ = @import("index/folded_names.zig");
     _ = @import("index/untracked.zig");
     _ = @import("refs/packed.zig");
 }
