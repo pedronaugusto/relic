@@ -1952,6 +1952,16 @@ fn failedPick(r: *Run, item: todo.Item, err: Error) Error {
     return err;
 }
 
+/// Put a pick or a merge in the index. A cancel waits until it is there
+/// and known to be: taken in between, it would go back on the sheet as if
+/// nothing of it were.
+fn putIndex(r: *Run, locked: *Repository.LockedIndex) Error!void {
+    const protection = r.io.swapCancelProtection(.blocked);
+    defer _ = r.io.swapCancelProtection(protection);
+    try locked.commit(r.io);
+    r.reached = .applied;
+}
+
 /// `error_failed_squash`: the chain's message becomes the one to go on
 /// with.
 fn failedSquash(r: *Run) Error!void {
@@ -2171,8 +2181,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         try writeAuthorScript(r, commit.author);
         var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = commit.tree }, r.moving());
         outcome.deinit();
-        try locked_index.commit(io);
-        r.reached = .applied;
+        try putIndex(r, &locked_index);
         try head_mod.advance(io, repo, head, source.oid, .{ .who = r.options.who, .message = "rebase: fast-forward", .hooks = r.options.grants.hooks });
         r.reached = .committed;
         if (command == .reword) try reword(r, reflog_action);
@@ -2208,8 +2217,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         .blocked = r.options.blocked,
     });
     defer outcome.deinit();
-    try locked_index.commit(io);
-    r.reached = .applied;
+    try putIndex(r, &locked_index);
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) try noteConflicts(r, outcome.conflicts);
     try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", r.msg.items);
@@ -3028,8 +3036,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
         return err;
     };
     defer outcome.deinit();
-    try locked_index.commit(io);
-    r.reached = .applied;
+    try putIndex(r, &locked_index);
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);

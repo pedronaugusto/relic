@@ -191,6 +191,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.DiffWriter` runs a submodule's `textconv` and external diff programs at the top of the submodule, and gives an external diff files as a checkout writes them.
 - `commit.branch.create` takes `<a>...<b>` as its start, the merge base of the two, as `git branch` does; it was `error.NotAValidObjectName`.
 - `commit.sequencer.pick` with `allow_ff` refuses with `error.DirtyIndex` when anything is staged, before `HEAD` moves, as `git cherry-pick --ff` does. It moved the branch and left the change staged, or stopped halfway through a sequence.
+- A `commit.sequencer.pick` or `commit.sequencer.revert` that conflicts and is canceled is in progress once its conflicts are in the index, so `abort`, `skip` and `proceed` find it; a fast-forwarding one moves the index and `HEAD` both, or neither.
 
 ## [0.31.1] - 2026-12-23
 

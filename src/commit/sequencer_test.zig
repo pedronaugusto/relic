@@ -1,12 +1,16 @@
 //! What a sequence of picks costs, and that it is git's all the same.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const history = @import("../testing/history.zig");
 const testgit = @import("../testing/git.zig");
+const testing_io = @import("../testing/io.zig");
+const fs = @import("../fs/fs.zig");
+const Repository = @import("../repo/repo.zig").Repository;
 const sequencer = @import("sequencer.zig");
 const three_way = @import("../merge/three_way.zig");
 
@@ -105,4 +109,78 @@ test "a pick that could fast-forward is refused with anything staged, as git's i
         try std.testing.expectEqualStrings("notes.txt", blocked.path());
         try history.expectSameState(&pair, io, &.{ "sequencer/todo", "sequencer/head", "sequencer/abort-safety", "sequencer/opts", "CHERRY_PICK_HEAD", "MERGE_MSG" }, &.{ "HEAD", "refs/heads/main" });
     }
+}
+
+test "a conflicted pick or revert canceled anywhere has no conflict in the index that abort does not know of" {
+    const gpa = std.testing.allocator;
+    const Sweep = struct {
+        source: testgit.Repo,
+        commit: Oid,
+        reverts: bool,
+        copy: ?testgit.Repo = null,
+
+        pub fn setUp(s: *@This(), _: *shakedown.FaultIo) !void {
+            const io = std.testing.io;
+            s.copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, &s.source);
+            // One time for each run, the index after its files.
+            const at: Io.Timestamp = .{ .nanoseconds = @as(i96, testgit.fixture_date) * std.time.ns_per_s };
+            try fs.setTimestamps(io, s.copy.?.dir, "f", .{ .modify_timestamp = .{ .new = at } });
+            try fs.setTimestamps(io, s.copy.?.dir, ".git/index", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = at.nanoseconds + 10 * std.time.ns_per_s } } });
+        }
+        pub fn tearDown(s: *@This()) void {
+            if (s.copy) |*c| c.deinit();
+            s.copy = null;
+        }
+        pub fn run(s: *@This(), io: Io) !void {
+            var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
+            defer repo.deinit(io);
+            var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
+            _ = try repo.timestampResolution(unwritable.io());
+            const options: sequencer.Options = .{ .who = who, .grants = .none };
+            var outcome = try (if (s.reverts) sequencer.revert(gpa, io, &repo, &.{s.commit}, options) else sequencer.pick(gpa, io, &repo, &.{s.commit}, options));
+            defer outcome.deinit();
+            try expect.equal(sequencer.Stop.conflict, outcome.stopped.?);
+        }
+        pub fn check(s: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const io = std.testing.io;
+            var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
+            defer repo.deinit(io);
+            const unmerged = blk: {
+                var index = try repo.openIndex(io);
+                defer index.deinit();
+                for (index.entries.items) |entry| if (entry.stage != 0) break :blk true;
+                break :blk false;
+            };
+            if (unmerged) {
+                try expect.equal(@as(?sequencer.Action, if (s.reverts) .revert else .pick), try sequencer.inProgress(io, &repo));
+                try sequencer.abort(gpa, io, &repo, .{ .who = who, .grants = .none });
+                const left = try s.copy.?.run(io, &.{ "status", "--porcelain" });
+                defer gpa.free(left);
+                try std.testing.expectEqualStrings("", left);
+            }
+            try testing_io.cancelKept(run_io, result, injected);
+        }
+    };
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, struct {
+        fn script(i: Io, repo: *testgit.Repo) anyerror!void {
+            for ([_][]const u8{ "base", "first", "second" }) |text| {
+                try repo.writeFile(i, "f", text);
+                try repo.exec(i, &.{ "add", "f" });
+                try repo.exec(i, &.{ "commit", "-q", "-m", text });
+            }
+            try repo.exec(i, &.{ "branch", "topic" });
+            try repo.exec(i, &.{ "reset", "-q", "--hard", "HEAD~2" });
+            try repo.exec(i, &.{ "checkout", "-q", "topic" });
+        }
+    }.script);
+    defer pair.deinit();
+    // `first` taken back from under `second`.
+    var revert: Sweep = .{ .source = pair.ours, .commit = try history.oidOf(gpa, io, &pair.ours, "topic~1"), .reverts = true };
+    try testing_io.everyCancel(gpa, io, &revert);
+    // `second` on `base`, without `first`.
+    try pair.ours.exec(io, &.{ "checkout", "-q", "main" });
+    var pick: Sweep = .{ .source = pair.ours, .commit = try history.oidOf(gpa, io, &pair.ours, "topic"), .reverts = false };
+    try testing_io.everyCancel(gpa, io, &pick);
 }
