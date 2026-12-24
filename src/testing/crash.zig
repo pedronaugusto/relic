@@ -566,7 +566,9 @@ pub const Case = struct {
     /// locks the crashed run held.
     pub fn recover(c: *Case, io: Io, _: std.mem.Allocator) !void {
         _ = c;
-        try removeLocks(io, Io.Dir.cwd());
+        const dir = try openRoot(io);
+        defer dir.close(io);
+        try removeLocks(io, dir);
     }
 
     /// `recovery` is the recovery's own allocator, whose blocks are freed
@@ -574,7 +576,11 @@ pub const Case = struct {
     pub fn check(c: *Case, io: Io, recovery: std.mem.Allocator) !void {
         // A state is its files, their bytes and their times: one seen
         // before is checked already.
-        var image = try Image.read(c.gpa, io, Io.Dir.cwd());
+        var image = image: {
+            const dir = try openRoot(io);
+            defer dir.close(io);
+            break :image try Image.read(c.gpa, io, dir);
+        };
         const slot = try c.states.getOrPut(c.gpa, image.digest());
         const returned = c.promised() != 0;
         if (slot.found_existing) {
@@ -835,6 +841,11 @@ fn expectRefs(io: Io, git: *testgit.Repo, returned: bool, wanted: []const Wanted
 fn expectOneOf(value: []const u8, allowed: []const []const u8) !void {
     for (allowed) |a| if (std.mem.eql(u8, value, a)) return;
     return error.UnexpectedValue;
+}
+
+/// The simulated disk's root, opened to be listed: `Dir.cwd()` itself is not.
+fn openRoot(io: Io) Io.Dir.OpenError!Io.Dir {
+    return Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
 }
 
 /// Remove every `*.lock` file under `dir`.
