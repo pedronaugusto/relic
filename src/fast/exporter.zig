@@ -384,11 +384,12 @@ const Exporter = struct {
         // `collectTips` left them by name.
         if (std.sort.binarySearch(Named, ex.extra_refs.items, refname, Named.order)) |i| _ = ex.extra_refs.orderedRemove(i);
         const mark = try ex.markNext(oid, .commit);
-        var reencoded: ?[]const u8 = null;
+        var reencoded: ?[]u8 = null;
+        defer if (reencoded) |utf8| ex.gpa.free(utf8);
         if (encoding) |e| switch (ex.options.reencode) {
             .abort => return error.EncodedCommit,
             .no => {},
-            .yes => reencoded = try text_encoding.reencode(ex.arena(), message, "UTF-8", e),
+            .yes => reencoded = try text_encoding.reencode(ex.gpa, message, "UTF-8", e),
         };
         if (parents.len == 0) try ex.w.print("reset {s}\n", .{refname});
         try ex.w.print("commit {s}\nmark :{d}\n", .{ refname, mark });
