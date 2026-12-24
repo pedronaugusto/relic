@@ -603,7 +603,10 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
     try fit(r.arena, st, id.variant);
     if (try readWorktree(r, path)) |bytes| {
         const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
-        try r.writeFile(try r.pathOf(id, "preimage"), n.text);
+        const preimage = try r.pathOf(id, "preimage");
+        // Markers that say no conflict have no preimage: what comes before
+        // them would pass for one. git's `handle_file` takes the file away.
+        if (n.conflicts < 0) try r.removeFile(preimage) else try r.writeFile(preimage, n.text);
     }
     if (st.items[@intCast(id.variant)] & has_postimage != 0) {
         try r.removeFile(try r.pathOf(id, "postimage"));

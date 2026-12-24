@@ -186,6 +186,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.deinit` with `force` keeps a submodule's own `.git` directory that no repository opens in, its `HEAD` cut short by a crash say: `error.NotARepository` before any submodule is touched, as git dies there. It deleted the directory with its whole history. `submodule.absorbGitDirs` and a removal of the submodule refuse it too, and leave it where it is.
 - `worktree.engine.status`, `addAll` and `list`, and `clean`, go as deep into a working tree as `core.maxTreeDepth` lets a tree be (2048), as git does. They were `error.TreeTooDeep` past 64 directories, `clean` past 256, over files a checkout had written.
 - `core.sharedRepository` reaches `rr-cache`, each conflict's directory in it and the recorded resolution, and the `info` directories `maintenance.updateServerInfo` makes, as in git. Another user of a shared repository could record no resolution there, and a merge that stopped on a new conflict returned an error once it had been written.
+- rerere drops the recorded conflict of a file whose markers it can no longer read, as git does. It kept the text before them as the conflict, which the next resolution was then paired with and tried on every later conflict of that name.
 
 ## [0.31.1] - 2026-12-23
 

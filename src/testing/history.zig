@@ -3623,6 +3623,33 @@ test "rerere takes down a conflict, records its resolution and replays it, as gi
     }.inFormat);
 }
 
+test "rerere drops the preimage of a file whose markers it cannot read, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, divergedScript);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.configure(io, &.{.{ .set = .{ .name = "rerere.enabled", .value = "true" } }});
+        try gitMayFail(io, r, &.{ "merge", "topic" });
+    }
+    // A marker left over, then the file put right.
+    for ([_][]const u8{ "top\n<<<<<<< HEAD\nmine\n", "top\nmine\n" }) |text| {
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.writeFile(io, "f", text);
+            try r.exec(io, &.{ "add", "f" });
+        }
+        try pair.git.exec(io, &.{"rerere"});
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        var outcome = try rerere.run(gpa, io, &repo, &locked.index, .{ .grants = .none });
+        outcome.deinit();
+        try expectSameRerere(&pair, io);
+    }
+}
+
 test "a commit takes away what a squashed merge left and records how its conflicts were resolved, as git commit does" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
