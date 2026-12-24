@@ -305,6 +305,37 @@ test "a repack removes no pack for the sake of one a fetch or a push under way h
     try expectBlobs(&repo, contents[0..2]);
 }
 
+test "a pack whose .keep may not be read is kept, and stops nothing, as git only looks for the file" {
+    // Windows has no mode that keeps a file's own user from reading it.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    // Root reads everything.
+    if ((@import("../fs/platform.zig").effectiveUid() orelse 0) == 0) return error.SkipZigTest;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const contents = [_][]const u8{ "in the kept pack\n", "in the other\n" };
+    const base = try packBlobs(&repo, contents[0..1]);
+    defer gpa.free(base);
+    gpa.free(try packBlobs(&repo, contents[1..2]));
+    var dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    const marker = try gpa.print("{s}.keep", .{base});
+    defer gpa.free(marker);
+    try dir.writeFile(io, .{ .sub_path = marker, .data = "" });
+    try dir.setFilePermissions(io, marker, .fromMode(0), .{});
+
+    var db = try openDatabase(&repo);
+    defer db.deinit(io);
+    const listed = try db.listPacks(gpa, io, .own);
+    defer gpa.free(listed);
+    try expect.equal(@as(usize, 2), listed.len);
+    for (listed) |each| try expect.equal(std.mem.eql(u8, each.name, base), each.kept);
+    _ = try db.prunePacked(io, false);
+    _ = try db.repack(io, .{ .remove_packs = true });
+    try dir.access(io, marker, .{});
+    try repo.exec(io, &.{ "repack", "-adq" });
+    try expectBlobs(&repo, contents[0..1]);
+}
+
 test "a repack removes only packs it collected, one that came since the database last looked among them" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();

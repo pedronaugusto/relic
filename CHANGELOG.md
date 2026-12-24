@@ -188,6 +188,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
 - An object whose entry in a pack is damaged is read from another pack or its loose file when one holds it, and a delta whose base is damaged from another copy of the base, as git reads them; `Odb.read`, `readInto`, `readHeader`, `readOrStream` and `stream` failed with the damage however many good copies there were, and so did a repack. Writing such an object writes it loose.
 - An object whose delta chain adds up to more than 1 GiB of deltas is read, where it was `DeltaChainTooDeep` though each object and delta was within the limits.
+- A pack whose `.keep` this user may not read, as the one another user of a shared repository holds, is kept, where `Odb.listPacks`, `prunePacked`, `repack` and `own` and every maintenance task failed with `AccessDenied`.
 
 ## [0.31.1] - 2026-12-23
 
