@@ -778,6 +778,32 @@ test "a commit-graph that cannot be looked at is not read again until it can" {
     try testing.expect(try db.commitGraphStatus(read_io) == .used);
 }
 
+test "the pack directory a pack of the loose objects makes is durable before they go" {
+    // How many directories were synced, the pack directory there and not.
+    var synced: [2]u32 = undefined;
+    for (&synced, [_]bool{ true, false }) |*count, there| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        const seam = try airlock_testing.Seam.create(gpa, io, .{});
+        defer seam.destroy();
+        const text = "loose until now\n";
+        if (!there) try git_dir.deleteTree(io, "objects/pack");
+        {
+            var db = try Odb.open(gpa, seam.io(), git_dir, .sha1, .{});
+            defer db.deinit(seam.io());
+            _ = try db.write(io, .blob, text);
+            seam.reset();
+            const report = try db.packLoose(seam.io(), .{});
+            try expect.equal(@as(u32, 1), report.loose_removed);
+            count.* = seam.count(.sync_dir);
+        }
+        try expectBlobs(&repo, &.{text});
+    }
+    try testing.expect(synced[1] > synced[0]);
+}
+
 test "a pack goes only after the loose objects that replace it are durable" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();

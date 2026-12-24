@@ -4968,16 +4968,10 @@ pub const Odb = struct {
     fn packCollected(odb: *Odb, io: Io, entries: []const PackEntry, options: RepackOptions) ErrorNamespace.Error!RepackReport {
         if (entries.len == 0) return .{};
         const source = odb.writableSource();
-        if (source.directory().createDir(io, "pack", .default_dir)) |_| {
-            try fs.adjustShared(io, source.directory(), "pack", odb.backendData().options.shared);
-        } else |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        }
-        var pack_dir = try source.directory().openDir(io, "pack", .{ .iterate = true });
-        defer pack_dir.close(io);
+        var pack_dir = try odb.openPackDirectory(io);
+        defer pack_dir.deinit(io);
 
-        const written = try odb.writePack(io, pack_dir, entries, options.pack);
+        const written = try odb.writePack(io, pack_dir.borrow().*, entries, options.pack);
 
         // The new pack has to be readable here before anything is taken
         // away, because it is this database that will be asked for those

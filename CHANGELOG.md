@@ -196,6 +196,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
 - A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
 - `Odb.makeDurable` syncs the loose copy of an object whose only pack a fetch or push under way holds, not that pack, which may be unpacked and deleted next.
+- `Odb.packLoose` in a repository without `objects/pack` makes that directory durable before the loose objects go.
 
 ## [0.31.1] - 2026-12-23
 
