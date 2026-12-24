@@ -85,18 +85,15 @@ pub const Daemon = struct {
     pub fn listen(gpa: Allocator, io: Io, socket_path: []const u8) ListenError!Daemon {
         if (!Io.Dir.path.isAbsolute(socket_path)) return error.SocketPathNotAbsolute;
         const dir = Io.Dir.path.dirname(socket_path) orelse return error.SocketPathNotAbsolute;
-        if (Io.Dir.cwd().statFile(io, dir, .{})) |st| {
-            if (owner_only and st.permissions.toMode() & 0o077 != 0) return error.SocketDirectoryTooOpen;
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                if (Io.Dir.path.dirname(dir)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
-                Io.Dir.cwd().createDir(io, dir, private_dir) catch |e| switch (e) {
-                    error.PathAlreadyExists => {},
-                    error.Canceled => return error.Canceled,
-                    else => return error.CacheSocketUnbound,
-                };
-            },
-            else => |e| return e,
+        if (!try heldPrivate(io, dir)) {
+            if (Io.Dir.path.dirname(dir)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
+            Io.Dir.cwd().createDir(io, dir, private_dir) catch |e| switch (e) {
+                // Made since, by another daemon or by anyone: what is there
+                // is judged as if it had been there all along.
+                error.PathAlreadyExists => if (!try heldPrivate(io, dir)) return error.CacheSocketUnbound,
+                error.Canceled => return error.Canceled,
+                else => return error.CacheSocketUnbound,
+            };
         }
         removeSocket(io, socket_path);
         const address = Io.net.UnixAddress.init(socket_path) catch return error.CacheSocketUnbound;
@@ -107,6 +104,17 @@ pub const Daemon = struct {
         errdefer server.deinit(io);
         const path = try gpa.dupe(u8, socket_path);
         return .{ .gpa = gpa, .io = io, .server = .init(server), .socket_path = path };
+    }
+
+    /// Whether the socket's directory is there, refused when anyone but its
+    /// owner can use it.
+    fn heldPrivate(io: Io, dir: []const u8) ListenError!bool {
+        const st = Io.Dir.cwd().statFile(io, dir, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => |e| return e,
+        };
+        if (owner_only and st.permissions.toMode() & 0o077 != 0) return error.SocketDirectoryTooOpen;
+        return true;
     }
 
     /// The socket removed and closed, where `run` has not ended and done it
@@ -721,6 +729,52 @@ test "a request that ends itself is served while its client's sending side stays
     var d: Daemon = .{ .gpa = gpa, .io = io, .server = undefined, .socket_path = &.{} };
     defer d.entries.deinit(gpa);
     try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(served));
+}
+
+/// An `Io` in which a socket's directory is made, open to everyone or to its
+/// owner alone, just after it was found missing.
+const MadeSince = struct {
+    mode: Io.File.Permissions,
+    done: bool = false,
+
+    const Layer = shakedown.Layer(MadeSince, .{ .dirStatFile = statFile });
+
+    fn statFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+        const l = Layer.of(userdata);
+        return dir.statFile(l.base, path, options) catch |err| {
+            if (err == error.FileNotFound and !l.state.done and std.mem.eql(u8, Io.Dir.path.basename(path), "run")) {
+                l.state.done = true;
+                dir.createDir(l.base, path, .default_dir) catch return error.Unexpected;
+                dir.setFilePermissions(l.base, path, l.state.mode, .{}) catch return error.Unexpected;
+            }
+            return err;
+        };
+    }
+};
+
+test "a socket's directory made by another between the look and the making is judged as one that was there" {
+    if (!owner_only) return error.SkipZigTest; // no mode to judge
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { std.posix.mode_t, bool }{ .{ 0o777, false }, .{ 0o700, true } }) |case| {
+        const mode, const taken = case;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const socket = try Io.Dir.path.join(gpa, &.{ base, "run", "sock" });
+        defer gpa.free(socket);
+        var layer: MadeSince.Layer = .init(io, .{ .mode = .fromMode(mode) });
+        if (Daemon.listen(gpa, layer.io(), socket)) |listening| {
+            var d = listening;
+            d.deinit();
+            try std.testing.expect(taken);
+        } else |err| {
+            try std.testing.expect(!taken);
+            try std.testing.expect(err == error.SocketDirectoryTooOpen);
+        }
+        try std.testing.expect(layer.state.done);
+    }
 }
 
 test "a cancel that lands in making the socket's directory is returned, not taken for a socket unbound" {
