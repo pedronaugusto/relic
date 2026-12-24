@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
 - `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
+- `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
 
 ### Changed
 
@@ -175,6 +176,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.locks` names the ref git-lfs names when `Options.ref` is null: `branch.<name>.merge` where `push.default` has the branch push there, and `HEAD` when it is detached. Each now shows the locks the other listed.
 - Git LFS locks taken, given back or listed at the same time, by several tasks or processes, are all kept in the lock cache; the last to write lost the others', and a file whose lock was held was made read-only.
 - Over git-lfs-transfer, a connection started in place of one that broke is closed as soon as it breaks too; each kept its ssh process and pipes until the client closed.
+- `relic_lfs.api.Client.message` keeps the status and the start of a reason too long for it; a long refusal over git-lfs-transfer, or of any request, left only what was asked.
 
 ## [0.31.1] - 2026-12-23
 

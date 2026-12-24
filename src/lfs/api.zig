@@ -1127,9 +1127,23 @@ pub const Client = struct {
         @memcpy(said.buf[0..said.len], text[0..said.len]);
     }
 
+    /// Keep `fmt` written with `args` as what `message` says: as much of it
+    /// as there is room for, so one that ends in a long reason still says
+    /// what comes before.
+    pub fn say(c: *Client, io: Io, comptime fmt: []const u8, args: anytype) void {
+        var guard = c.said.acquireUncancelable(io);
+        defer guard.deinit(io);
+        const said = guard.value();
+        var w: Io.Writer = .fixed(&said.buf);
+        w.print(fmt, args) catch |err| switch (err) {
+            // Full: what fits is kept.
+            error.WriteFailed => {},
+        };
+        said.len = w.end;
+    }
+
     fn fail(c: *Client, comptime fmt: []const u8, io: Io, args: anytype, err: ErrorNamespace.Error) ErrorNamespace.Error {
-        var buf: [512]u8 = undefined;
-        c.setMessage(io, std.mem.print(&buf, fmt, args) catch fmt);
+        c.say(io, fmt, args);
         return err;
     }
 
@@ -2298,13 +2312,12 @@ pub const Client = struct {
             else => Unparsed.init(""),
         };
         const reason = if (isJsonType(ex.header("content-type") orelse "")) parseJson(Reason, ex.arena.allocator(), body, .http) catch Reason{} else Reason{};
-        var buf: [512]u8 = undefined;
-        c.setMessage(io, std.mem.print(&buf, "{s}: HTTP {d}{s}{s}", .{
+        c.say(io, "{s}: HTTP {d}{s}{s}", .{
             what,
             @backingInt(status),
             if (reason.message.len != 0) ": " else "",
             reason.message,
-        }) catch what);
+        });
         return reason.message;
     }
 };
@@ -2481,8 +2494,7 @@ pub const Exchange = struct {
     pub fn readJson(ex: *Exchange, io: Io, limit: usize) Self.Error!Unparsed {
         const content_type = ex.header("content-type") orelse "";
         if (!isJsonType(content_type)) {
-            var buf: [512]u8 = undefined;
-            ex.client.setMessage(io, std.mem.print(&buf, "Expected JSON type, got: \"{f}\"", .{std.zig.fmtString(content_type)}) catch "Expected JSON type");
+            ex.client.say(io, "Expected JSON type, got: \"{f}\"", .{std.zig.fmtString(content_type)});
             return error.MalformedResponse;
         }
         return ex.readAll(io, limit);

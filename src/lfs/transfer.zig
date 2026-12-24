@@ -1916,11 +1916,10 @@ fn sshBatch(a: Allocator, io: Io, server: *lfsapi.Server, t: *lfsssh.Transfer, o
     conn.sendLines(io, "batch", args.items, lines.items) catch |err| return sshBatchFailed(io, server, err, "");
     const status = conn.readAnswer(a, io) catch |err| return sshBatchFailed(io, server, err, "");
     if (status.code != 200) {
-        var buf: [512]u8 = undefined;
-        server.client.setMessage(io, std.mem.print(&buf, "batch response: status {d} from server ({s})", .{
+        server.client.say(io, "batch response: status {d} from server ({s})", .{
             status.code,
             status.message() orelse "no message provided",
-        }) catch "batch response");
+        });
         return error.LfsBatchFailed;
     }
     if (status.arg("hash-algo")) |algo| {
@@ -1986,8 +1985,7 @@ fn sshBatchFailed(io: Io, server: *lfsapi.Server, err: lfsssh.Error, said: []con
         error.Canceled => return error.Canceled,
         else => {},
     }
-    var buf: [512]u8 = undefined;
-    server.client.setMessage(io, std.mem.print(&buf, "batch request: {s}{s}{s}", .{ @errorName(err), if (said.len != 0) ": " else "", said }) catch "batch request");
+    server.client.say(io, "batch request: {s}{s}{s}", .{ @errorName(err), if (said.len != 0) ": " else "", said });
     return error.LfsBatchFailed;
 }
 

@@ -778,13 +778,12 @@ fn sshFailed(io: Io, server: *lfsapi.Server, status: lfsssh.Status, what: []cons
 
 /// Leave what the server said about a refused `what` as the client's message.
 fn sshSay(io: Io, server: *lfsapi.Server, status: lfsssh.Status, what: []const u8) void {
-    var buf: [512]u8 = undefined;
-    server.client.setMessage(io, std.mem.print(&buf, "{s}: status {d}{s}{s}", .{
+    server.client.say(io, "{s}: status {d}{s}{s}", .{
         what,
         status.code,
         if (status.message() != null) ": " else "",
         status.message() orelse "",
-    }) catch what);
+    });
 }
 
 /// The lock an answer's `id`, `path`, `locked-at` and `ownername`

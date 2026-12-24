@@ -505,6 +505,26 @@ test "a first connection that breaks again and again holds the files of two, how
     }
 }
 
+test "a batch refused with a reason longer than a message says its status and the start of the reason" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("--refuse-batch=600");
+    defer s.deinit();
+    var d = try s.repo("ours", &.{.{ "a.bin", "refused\n" }});
+    defer d.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    const server = try t.openServer(s.fx, &repo);
+    defer server.deinit(io);
+    const object: lfstransfer.Object = .{ .oid = testlfs.sha256Hex("refused\n"), .size = "refused\n".len };
+    var outcome = try lfstransfer.upload(io, server, &.{object}, .{});
+    defer outcome.deinit();
+    const said = try server.client.message(io, gpa);
+    defer gpa.free(said);
+    try testing.expect(std.mem.startsWith(u8, said, "batch response: status 403 from server (rrrr"));
+    try testing.expect(std.mem.startsWith(u8, outcome.results[0].message.?, "batch response: status 403 from server (rrrr"));
+}
+
 test "an answer with more arguments or lines than a client keeps ends the conversation" {
     const gpa = testing.allocator;
     const io = testing.io;
