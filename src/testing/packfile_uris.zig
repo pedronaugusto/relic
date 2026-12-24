@@ -531,10 +531,13 @@ test "packfile URIs from relic's upload-pack: git's clone is named the packs git
             gpa.free(try testremote.gitInputEnv(gpa, io, out.dir, &env, args.items, "", true));
             const traced = try Io.Dir.cwd().readFileAlloc(io, trace, gpa, .unlimited);
             defer gpa.free(traced);
-            const section = try uriSection(gpa, traced);
-            errdefer gpa.free(section);
-            hooked[kept] = .{ try root.dir.readFileAlloc(io, "args", gpa, .unlimited), section };
-            kept += 1;
+            {
+                const section = try uriSection(gpa, traced);
+                errdefer gpa.free(section);
+                hooked[kept] = .{ try root.dir.readFileAlloc(io, "args", gpa, .unlimited), section };
+                // The outer `defer` frees both from here.
+                kept += 1;
+            }
             const packs = try packsOf(gpa, io, try std.Io.Dir.path.join(arena, &.{ outside, name }));
             defer gpa.free(packs);
             try testing.expect(std.mem.find(u8, packs, uri_pack) != null);
