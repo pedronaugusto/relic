@@ -165,6 +165,10 @@ pub const Outcome = struct {
     messages: []const ort.Message = &.{},
     /// Whether rename processing came out clean: `ort.Result.renames_clean`.
     renames_clean: bool = true,
+    /// In a sparse checkout, the paths left otherwise than the patterns say,
+    /// sorted: git's "not up to date and were left despite sparse patterns".
+    /// `worktree.engine.followPatterns` says which.
+    despite_patterns: []const []const u8 = &.{},
 
     /// Whether the merge is clean: every path reconciled, and no rename
     /// conflict that leaves none conflicted.
@@ -438,6 +442,9 @@ fn carry(
     rules.submodules = options.submodules;
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
+    // As git reads the index: a file on the disk that its mark says is not
+    // there is a file like any other.
+    if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
     var desired = try desiredChanges(gpa, arena, io, db, index, .{ .ours = ours, .merged = merged }, options.blocked);
     const messages = try ort.dupeMessages(arena, merged.messages);
     // A conflict's stages, by path.
@@ -533,6 +540,17 @@ fn carry(
     // The merge's index is `unpack_trees`' result in git, which remembers
     // no resolutions.
     index.dropResolveUndo();
+    var despite: []const []const u8 = &.{};
+    if (left_out.patterns) |*patterns| {
+        var left: worktree.Obstructions = .init(gpa);
+        defer left.deinit();
+        try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
+            .rules = write_rules,
+            .programs = options.grants.programs,
+            .obstructions = &left,
+        });
+        despite = try dupePaths(arena, left.despite_patterns.items);
+    }
     try db.syncBatch(io);
 
     return .{
@@ -545,7 +563,15 @@ fn carry(
         .removed = outcome_removed,
         .messages = messages,
         .renames_clean = merged.renames_clean,
+        .despite_patterns = despite,
     };
+}
+
+/// `paths` in `arena`, for an outcome that outlives the merge's.
+pub fn dupePaths(arena: Allocator, paths: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, paths.len);
+    for (paths, out) |path, *to| to.* = try arena.dupe(u8, path);
+    return out;
 }
 
 /// The paths a merge changes, and which of them the working tree takes.

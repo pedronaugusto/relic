@@ -21,11 +21,6 @@ pub const Fault = struct {
 };
 
 pub const all = [_]Fault{
-    .{ .id = "relic-1-1", .what = "a rename that changes only case is refused where the disk folds case", .meets = caseRename },
-    .{ .id = "relic-17-2", .what = "a fast-forward stops half way at a staged file where a directory goes", .meets = stagedFileAbove },
-    .{ .id = "relic-17-1", .what = "a conflict that keeps our side of a file the sparse checkout leaves out writes no file", .meets = conflictWithoutFile },
-    .{ .id = "relic-53-2", .what = "a reset and a stash read no sparse.expectFilesOutsideOfPatterns", .meets = expectedFilesReset },
-    .{ .id = "late-3", .what = "a move to another tree does not take the files the sparse patterns leave out away again", .meets = patternsNotApplied },
     .{ .id = "late-4", .what = "a stash brought back leaves the index with a file and a directory of one name", .meets = fileAndDirectory },
     .{ .id = "late-5", .what = "a path restored to what the index has loses its assume-unchanged mark", .meets = markLost },
 };
@@ -34,46 +29,6 @@ pub const all = [_]Fault{
 pub fn found(met: Met, failure: anyerror) ?*const Fault {
     for (&all) |*fault| if (fault.meets(met, failure)) return fault;
     return null;
-}
-
-fn caseRename(met: Met, failure: anyerror) bool {
-    if (!on_purpose.folds or !met.state.settings.case_rename) return false;
-    return failure == error.EndsOtherThanGit and refusedWith(met, error.UntrackedWouldBeOverwritten);
-}
-
-fn stagedFileAbove(met: Met, failure: anyerror) bool {
-    if (failure != error.EndsOtherThanGit) return false;
-    return (met.op == .change or met.op == .merge) and refusedWith(met, error.NotDir);
-}
-
-fn refusedWith(met: Met, err: anyerror) bool {
-    const why = met.why orelse return false;
-    return met.relic == .refused and why == err;
-}
-
-fn conflictWithoutFile(met: Met, failure: anyerror) bool {
-    if (failure != error.LeavesOtherThanGit or met.relic != .stopped) return false;
-    for (met.theirs.staged) |entry| {
-        if (entry.stage != 0 and met.state.leavesOut(entry.path)) return onlyOutside(met);
-    }
-    return false;
-}
-
-fn expectedFilesReset(met: Met, failure: anyerror) bool {
-    if (met.state.settings.sparse != .cone_expecting_files) return false;
-    if (failure != error.LeavesOtherThanGit and failure != error.ContentLost) return false;
-    return switch (met.op) {
-        .change, .reset, .merge, .pick, .revert, .rebase, .stash_push, .stash_pop, .abort => onlyOutside(met),
-        else => false,
-    };
-}
-
-fn patternsNotApplied(met: Met, failure: anyerror) bool {
-    if (met.state.settings.sparse == .none or failure != error.LeavesOtherThanGit) return false;
-    return switch (met.op) {
-        .change, .reset, .merge, .pick, .revert, .rebase, .stash_push, .stash_pop, .abort => onlyOutside(met),
-        else => false,
-    };
 }
 
 /// The stash is popped, or an autostash brought back: at the end of the
@@ -123,28 +78,6 @@ fn hasUnmarked(lines: []const []const u8, marked: []const u8) bool {
 fn hasMarked(lines: []const []const u8, unmarked: []const u8) bool {
     for (lines) |line| if (line[0] == 'h' and std.mem.eql(u8, line[1..], unmarked[1..])) return true;
     return false;
-}
-
-/// Whether git and relic left the same but for files, and entries of the
-/// index, that the sparse patterns leave out.
-fn onlyOutside(met: Met) bool {
-    for (std.enums.values(lefts.Part)) |part| {
-        const theirs = met.theirs.parts.get(part);
-        const ours = met.ours.parts.get(part);
-        if (!areOutside(met.state, part, theirs, ours) or !areOutside(met.state, part, ours, theirs)) return false;
-    }
-    return true;
-}
-
-/// Whether each line of `lines` that `others` has not is about a path the
-/// patterns leave out.
-fn areOutside(state: *const drawn.State, part: lefts.Part, lines: []const []const u8, others: []const []const u8) bool {
-    for (lines) |line| {
-        if (lefts.has(others, line)) continue;
-        const path = lefts.pathOf(part, line) orelse return false;
-        if (!state.leavesOut(path)) return false;
-    }
-    return true;
 }
 
 test "a stash brought back with a file beside its directory is late-4, and one that leaves another file is not" {

@@ -1064,6 +1064,82 @@ test "a stash takes the file standing where HEAD has a submodule, staged or not,
     }
 }
 
+test "a stash brought back applies the sparse patterns to every path but its own, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct {
+        name: []const u8,
+        /// Written, and staged where `staged` says so, before the stash.
+        path: []const u8,
+        staged: bool = false,
+        /// What `out/x.txt` holds in the working tree the stash comes back to.
+        there: ?[]const u8 = null,
+        index: bool = false,
+        /// Whether `out/x.txt` is among the paths left despite the patterns.
+        named: bool = false,
+    };
+    for ([_]Case{
+        .{ .name = "its own file outside, changed", .path = "out/x.txt" },
+        .{ .name = "its own file outside, staged", .path = "out/x.txt", .staged = true },
+        .{ .name = "its own file outside, staged again", .path = "out/x.txt", .staged = true, .index = true },
+        .{ .name = "a new file outside", .path = "out/new.txt", .staged = true },
+        .{ .name = "a new file outside, staged again", .path = "out/new.txt", .staged = true, .index = true },
+        .{ .name = "another's file outside", .path = "a.txt", .there = "x\n" },
+        .{ .name = "another's file outside, changed", .path = "a.txt", .there = "mine\n", .named = true },
+        .{ .name = "another's file outside, changed, with the index", .path = "a.txt", .staged = true, .there = "mine\n", .index = true, .named = true },
+    }) |case| for ([_][]const u8{ "--no-sparse-index", "--sparse-index" }) |kind| {
+        errdefer std.debug.print("{s}, {s}\n", .{ case.name, kind });
+        var twin = try Twin.create(gpa, io, .files);
+        defer twin.destroy(gpa);
+        for ([_][]const u8{ "a.txt", "dir/c.txt", "out/x.txt" }) |path| try twin.write(io, path, "x\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        try twin.both(io, &.{ "sparse-checkout", "set", "--cone", kind, "dir" });
+        try twin.write(io, case.path, "stashed\n");
+        if (case.staged) try twin.both(io, &.{ "add", "--sparse", case.path });
+        try twin.both(io, &.{ "stash", "push", "-q" });
+        if (case.there) |bytes| try twin.write(io, "out/x.txt", bytes);
+
+        try twin.git.exec(io, if (case.index) &.{ "stash", "pop", "-q", "--index" } else &.{ "stash", "pop", "-q" });
+        var repo = try twin.open(gpa, io);
+        defer repo.deinit(io);
+        var applied = try stash.pop(io, &repo, 0, .{ .index = case.index, .grants = .none });
+        defer applied.deinit();
+        try twin.expectSame(io, &.{ "ls-files", "-v", "-s" });
+        try twin.expectSameState(io, &.{ "a.txt", "out/x.txt", "out/new.txt" });
+        try expect.equal(@as(usize, @intFromBool(case.named)), applied.despite_patterns.len);
+        if (case.named) try testing.expectEqualStrings("out/x.txt", applied.despite_patterns[0]);
+    };
+}
+
+test "a stash brought back with its index keeps a file outside the sparse patterns that holds more than was staged" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture = try testgit.Repo.init(gpa, io, &.{});
+    defer fixture.deinit();
+    for ([_][]const u8{ "dir/c.txt", "out/x.txt" }) |path| try fixture.writeFile(io, path, "x\n");
+    try fixture.exec(io, &.{ "add", "." });
+    try fixture.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try fixture.exec(io, &.{ "sparse-checkout", "set", "--cone", "dir" });
+    try fixture.writeFile(io, "out/x.txt", "staged\n");
+    try fixture.exec(io, &.{ "add", "--sparse", "out/x.txt" });
+    // git takes this file off the disk again, and with the stash dropped it
+    // is gone.
+    try fixture.writeFile(io, "out/x.txt", "not staged\n");
+    try fixture.exec(io, &.{ "stash", "push", "-q" });
+    var repo = try Repository.open(gpa, io, fixture.dir, .{});
+    defer repo.deinit(io);
+    var applied = try stash.pop(io, &repo, 0, .{ .index = true, .grants = .none });
+    defer applied.deinit();
+    const kept = try fixture.readFile(io, "out/x.txt");
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("not staged\n", kept);
+    const staged = try fixture.run(io, &.{ "show", ":out/x.txt" });
+    defer gpa.free(staged);
+    try testing.expectEqualStrings("staged\n", staged);
+    try expect.equal(@as(usize, 1), applied.despite_patterns.len);
+}
+
 test "a file marked skip-worktree by hand is left alone by a stash, and taken where what is staged goes back" {
     const gpa = testing.allocator;
     const io = testing.io;

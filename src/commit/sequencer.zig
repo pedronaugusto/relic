@@ -226,6 +226,9 @@ pub const Outcome = struct {
     conflicts: []const three_way.Conflict = &.{},
     /// The commits made, in order.
     made: []const Oid = &.{},
+    /// In a sparse checkout, the paths the last commit applied left otherwise
+    /// than the patterns say: `three_way.Outcome.despite_patterns`.
+    despite_patterns: []const []const u8 = &.{},
 
     /// Release the outcome.
     pub fn deinit(o: *Outcome) void {
@@ -468,6 +471,7 @@ const Replay = struct {
     abbrev_len: usize,
     made: std.ArrayList(Oid) = .empty,
     conflicts: []const three_way.Conflict = &.{},
+    despite_patterns: []const []const u8 = &.{},
 
     fn short(r: *Replay, oid: Oid) Error![]const u8 {
         var buf: [hash.max_hex_len]u8 = undefined;
@@ -541,6 +545,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
             const their_tree = commit.tree;
             var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
             defer outcome.deinit();
+            r.despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns);
             try locked_index.commit(io);
             const log = try arena.print("{s}: fast-forward", .{r.action.name()});
             try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
@@ -595,6 +600,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
         .blocked = r.options.blocked,
     });
     defer outcome.deinit();
+    r.despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns);
     try locked_index.commit(io);
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
 
@@ -833,6 +839,7 @@ fn finishOutcome(r: *Replay, arena_instance: *std.heap.ArenaAllocator, picked: P
         .stopped_at = if (stopped != null) at else null,
         .conflicts = if (stopped == .conflict) r.conflicts else &.{},
         .made = r.made.items,
+        .despite_patterns = r.despite_patterns,
     };
 }
 

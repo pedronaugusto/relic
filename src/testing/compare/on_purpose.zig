@@ -83,6 +83,12 @@ pub const all = [_]Difference{
         .readme = "**A stash is refused where it would lose an untracked file.**",
         .meets = untrackedInTheWay,
     },
+    .{
+        .name = "a move to another tree is refused where a staged file has no room beside its files",
+        .why = "git makes the move and drops what was staged, and its file with it",
+        .readme = "**A switch, a merge or a fast-forward is refused where a staged file has no room beside the files it brings.**",
+        .meets = stagedInTheWay,
+    },
 };
 
 /// The difference `met` is, or null for one nobody chose.
@@ -169,6 +175,23 @@ fn untrackedInTheWay(met: Met) bool {
             if (met.theirs.fileAt(file.path)) |after| if (std.mem.eql(u8, after.name, file.name)) continue;
         }
         return true;
+    }
+    return false;
+}
+
+/// Whether relic refused for a staged path that git dropped, one above or
+/// below a file of the other branch.
+fn stagedInTheWay(met: Met) bool {
+    if (met.op != .change and met.op != .merge) return false;
+    if (met.git == .refused or met.relic != .refused) return false;
+    if ((met.why orelse return false) != error.DirtyIndex) return false;
+    for (met.before.staged) |entry| {
+        if (entry.stage != 0 or met.theirs.entryAt(entry.path) != null) continue;
+        for (drawn.places) |place| {
+            var buffer: [drawn.max_file_path]u8 = undefined;
+            const file = met.state.filePath(place, .target, &buffer) orelse continue;
+            if (isAboveOrBelow(entry.path, file)) return true;
+        }
     }
     return false;
 }
@@ -296,6 +319,33 @@ test "a stash refused for an untracked file where HEAD has one is meant, and for
     met.op = plain_stash;
     met.before = &beside;
     try testing.expect(!untrackedInTheWay(met));
+}
+
+test "a switch refused for a staged file above one it brings is meant, and for one git keeps or beside it is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var state: drawn.State = .plain;
+    state.drawn[@backingInt(drawn.Place.turning)] = .{ .head = .absent, .target = .directory, .index = .{ .other = .two } };
+    const staged: lefts.Staged = .{ .path = "e", .name = "own", .stage = 0, .submodule = false };
+    const brought: lefts.Staged = .{ .path = "e/f", .name = "theirs", .stage = 0, .submodule = false };
+    const before = try lefts.made(arena, &.{}, &.{staged});
+    const after = try lefts.made(arena, &.{.{ .path = "e/f", .area = .tree, .name = "theirs" }}, &.{brought});
+    var met = metWith(.{ .change = .{ .force = false } }, &before, .done, .refused);
+    met.state = &state;
+    met.theirs = &after;
+    met.why = error.DirtyIndex;
+    try testing.expect(stagedInTheWay(met));
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(!stagedInTheWay(met));
+    met.why = error.DirtyIndex;
+    met.theirs = &before;
+    try testing.expect(!stagedInTheWay(met));
+    // Staged where nothing of the other branch goes.
+    const beside = try lefts.made(arena, &.{}, &.{.{ .path = "n", .name = "own", .stage = 0, .submodule = false }});
+    met.theirs = &after;
+    met.before = &beside;
+    try testing.expect(!stagedInTheWay(met));
 }
 
 test "a difference where git lost a file is relic's keeping it only at that file or as a refusal to write over one" {

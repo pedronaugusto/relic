@@ -232,6 +232,10 @@ pub const Applied = struct {
     /// Whether the merge's rename processing came out clean:
     /// `merge.Result.renames_clean`.
     renames_clean: bool = true,
+    /// In a sparse checkout, the paths left otherwise than the patterns say,
+    /// as `three_way.Outcome.despite_patterns` has them. The stash's own
+    /// files are not among them: they come back wherever they are.
+    despite_patterns: []const []const u8 = &.{},
 
     /// Whether the merge was clean: every path merged, and no rename
     /// conflict that leaves none conflicted.
@@ -1090,6 +1094,10 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     } else {
         try unstageUnlessNew(&ctx, &current_map);
     }
+    // What is not staged as it was stashed is on the disk alone, and stays
+    // there; anything else is git's index after a merge or a reset.
+    const unstaged = result.isClean() and !applied_index;
+    const despite = try followPatterns(&ctx, result_alloc, if (unstaged) &plan.updates else null);
 
     _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.untracked.items }, checkout_options);
     try ctx.locked.commit(io);
@@ -1100,7 +1108,23 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
         .conflicts = conflicts.items,
         .index_restored = applied_index,
         .renames_clean = result.renames_clean,
+        .despite_patterns = despite,
     };
+}
+
+/// The sparse patterns applied to the index and the working tree a stash was
+/// brought back to, but not to the paths of `except`. The paths left despite
+/// them, in `out`.
+fn followPatterns(ctx: *Ctx, out: Allocator, except: ?*const losses.Updates) Error![]const []const u8 {
+    var left_out: three_way.LeftOut = try .read(ctx.gpa, ctx.io, ctx.repo);
+    defer left_out.deinit();
+    const patterns = if (left_out.patterns) |*p| p else return &.{};
+    var left: worktree.Obstructions = .init(ctx.gpa);
+    defer left.deinit();
+    var options = ctx.checkoutOptions();
+    options.obstructions = &left;
+    try worktree.followPatterns(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .patterns = patterns, .except = except }, options);
+    return three_way.dupePaths(out, left.despite_patterns.items);
 }
 
 /// The stash merged onto the tree the index holds, as git's
