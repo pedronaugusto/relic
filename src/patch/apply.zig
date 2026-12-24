@@ -659,7 +659,6 @@ fn writeAll(st: *State, list: []const *Entry) Error![][]const u8 {
     var conflicted: std.ArrayList([]const u8) = .empty;
     try writeOutResults(st, list, &conflicted);
     order.bytes([]const u8, conflicted.items);
-    if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
     if (conflicted.items.len != 0 and !st.cached and st.index != null) {
         _ = try rerere.afterStop(st.gpa, st.io, st.repo, .{ .arena = st.a, .grants = st.options.grants });
     }
@@ -2295,7 +2294,12 @@ fn verifyConversions(st: *State, list: []const *Entry) Error!void {
 /// brings them back.
 fn writeOutResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
     try moveResults(st, list, conflicted);
+    // The files are the patch's by now: a cancel comes too late to leave old
+    // ones standing aside, or the index behind them.
+    const protection = st.io.swapCancelProtection(.blocked);
+    defer _ = st.io.swapCancelProtection(protection);
     if (!st.cached) try dropAside(st);
+    if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
 }
 
 fn moveResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
