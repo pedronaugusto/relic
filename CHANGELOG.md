@@ -120,6 +120,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.local.personsOptions` gives what a repository on this machine is opened with on behalf of another: the person's system and global files, without the values given for one command.
 - `transport.remote.pushDefault` reads `push.default`, the one reading of it.
 - `commit.branch.configuredRebase` and `commit.branch.AutoRebase`: `branch.autoSetupRebase` as the configuration says it.
+- `transport.filter_spec.written`: `sendForm` of a filter already read; `transport.filter_spec.max_nesting`.
 
 ### Changed
 
@@ -188,6 +189,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push with `dry_run`, `set_upstream` and `recurse_submodules = .only` writes no branch configuration.
 - A push is held to `receive.denyCurrentBranch` for the main working tree when the repository is reached at its `.git` or through a linked worktree too, where the branch moved under the working tree; `updateInstead` brings that tree along. A branch a worktree is rebasing or bisecting counts as checked out, as in git, and a push whose worktrees cannot be read is refused.
 - A push whose pack holds something is refused, with git's "missing necessary objects", when a ref would name history that is not whole: a tip or a parent that was already here but that no ref reaches -- what a refused push or a prune cut short leaves -- was taken for whole.
+- A request to `transport.upload_pack` names one filter, as git holds it to ("multiple filter-specs cannot be combined"), and `transport.filter_spec.parse` reads a `combine:` at most `max_nesting` (32) deep, where one 64 KB line could cost hundreds of megabytes and be sent again and again. A filter is read once.
 
 ## [0.31.1] - 2026-12-23
 

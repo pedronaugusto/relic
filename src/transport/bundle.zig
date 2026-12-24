@@ -508,7 +508,7 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
         };
         var sparse_seen = false;
         filter = try walkFilter(a, io, repo, spec, .{ .clock = request.clock }, &sparse_seen);
-        filter_text = try filter_spec.sendForm(a, text);
+        filter_text = try filter_spec.written(a, spec, text);
     }
     const min: Version = if (kind != .sha1 or request.filter != null) .v3 else .v2;
     const version = request.version orelse min;

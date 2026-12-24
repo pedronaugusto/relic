@@ -481,6 +481,47 @@ test "a v2 command with no arguments needs no delimiter before its flush, as git
     }
 }
 
+test "a request names one filter, as git's upload-pack holds it to, and a filter nested without end is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    gpa.free(try testremote.gitInput(gpa, io, Io.Dir.cwd(), &.{ "--git-dir", bare, "config", "uploadpack.allowFilter", "true" }, ""));
+    const tip = try revParse(gpa, io, bare, "main");
+    defer gpa.free(tip);
+    // Each level decodes all that is below it.
+    const levels = 6000;
+    var nested: std.ArrayList(u8) = .empty;
+    defer nested.deinit(gpa);
+    try nested.appendSlice(gpa, "filter ");
+    for (0..levels) |_| try nested.appendSlice(gpa, "combine:");
+    try nested.appendSlice(gpa, "blob%");
+    for (1..levels) |_| try nested.appendSlice(gpa, "25");
+    try nested.appendSlice(gpa, "3anone");
+    for ([_]protocol.Version{ .v2, .v0 }) |version| {
+        const twice: []const []const u8 = &.{ "filter blob:none", "filter blob:none" };
+        for ([_]struct { lines: []const []const u8, taken: bool, asks_git: bool = true }{
+            .{ .lines = twice[0..1], .taken = true },
+            .{ .lines = twice, .taken = false },
+            // git reads any depth.
+            .{ .lines = &.{nested.items}, .taken = false, .asks_git = false },
+        }) |case| {
+            var text: Io.Writer.Allocating = .init(gpa);
+            defer text.deinit();
+            try fetchRequest(&text.writer, version, tip, " side-band-64k filter", case.lines);
+            const request: Request = .{ .remote_path = bare, .version = version, .text = text.written() };
+            if (case.asks_git) {
+                if (case.taken) gpa.free(try request.theirs(gpa, io)) else try expect.failure(error.GitFailed, request.theirs(gpa, io));
+            }
+            var out: Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            if (case.taken) try request.ours(gpa, io, &out.writer) else try expect.failure(error.FilterRefused, request.ours(gpa, io, &out.writer));
+        }
+    }
+}
+
 test "a v0 client that asks for no side band is sent the pack as it is, as git's upload-pack sends it" {
     const gpa = testing.allocator;
     const io = testing.io;
