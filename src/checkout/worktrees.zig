@@ -67,7 +67,7 @@ pub const Error = error{
     Io.Dir.DeleteTreeError || Io.Dir.RenameError || Io.Dir.WriteFileError ||
     Io.File.OpenError || Io.Writer.Error || Io.File.SyncError ||
     Io.Dir.Iterator.Error || Io.Dir.RealPathError || refs_mod.ReadError ||
-    refs_mod.TransactionError || refs_mod.CreateError;
+    refs_mod.TransactionError || refs_mod.CreateError || fs.AtomicWriteError;
 
 /// One registered worktree.
 pub const Entry = struct {
@@ -472,7 +472,8 @@ fn writeLine(io: Io, dir: Io.Dir, name: []const u8, text: []const u8) Error!void
     if (std.mem.findScalar(u8, text, '\n') != null) return error.InvalidWorktreeName;
     var buf: [4300]u8 = undefined;
     const line = std.mem.print(&buf, "{s}\n", .{text}) catch return error.InvalidWorktreeName;
-    try dir.writeFile(io, .{ .sub_path = name, .data = line });
+    // Whole or not at all: a prune takes a worktree whose `gitdir` is empty.
+    try fs.atomicWrite(io, dir, name, line, .{ .prefix = "tmp_" });
 }
 
 /// How `remove` behaves.
@@ -773,20 +774,36 @@ pub fn repair(
     defer worktrees_dir.close(io);
     var admin = worktrees_dir.openDir(io, name, .{}) catch |err| return notFound(err);
     defer admin.close(io);
+    try connect(io, admin, dest_dir, hide);
+}
 
-    var abs_buf: [4096]u8 = undefined;
-    const dest_abs = try fs.realPath(io, dest_dir, &abs_buf);
+/// Write the two paths of the worktree of `admin`, whose working tree is
+/// `work`. `gitdir` is written last, whole: until then it says what it did.
+fn connect(io: Io, admin: Io.Dir, work: Io.Dir, hide: fs.HideDotFiles) Self.Error!void {
+    var admin_buf: [4096]u8 = undefined;
+    const admin_abs = try fs.realPath(io, admin, &admin_buf);
+    var work_buf: [4096]u8 = undefined;
+    const work_abs = try fs.realPath(io, work, &work_buf);
     var gitdir_buf: [4200]u8 = undefined;
-    const gitfile_path = std.mem.print(&gitdir_buf, "{s}/.git", .{dest_abs}) catch
+    const gitfile_path = std.mem.print(&gitdir_buf, "{s}/.git", .{work_abs}) catch
         return error.InvalidWorktreeName;
+    // A cancel between the two waits: a `.git` file cut short is no
+    // worktree's.
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try gitfile.write(io, work, admin_abs, hide);
     try writeLine(io, admin, "gitdir", gitfile_path);
-
-    var admin_abs_buf: [4096]u8 = undefined;
-    const admin_abs = try fs.realPath(io, admin, &admin_abs_buf);
-    try gitfile.write(io, dest_dir, admin_abs, hide);
 }
 
 /// Move a worktree's files to `new_dest` and repair the two paths.
+///
+/// The worktree is whole at the old place or at the new one: a cancel that
+/// lands once the files move waits, and where the paths cannot be written
+/// the files go back. A `locked` file stands in the administrative
+/// directory meanwhile, so that no prune takes a worktree whose `gitdir`
+/// names the place it has left; one that was there already is
+/// `error.WorktreeLocked`. It stays where the files could not go back.
 ///
 /// One with submodules is `error.WorktreeHasSubmodules`, as git refuses it.
 /// The move itself is a rename, so it fails across filesystems rather than
@@ -828,12 +845,32 @@ pub fn move(
     // paths this does not rewrite.
     if (try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
 
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const held = admin.createFile(io, "locked", .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.WorktreeLocked,
+        else => |e| return e,
+    };
+    held.close(io);
+    var settled = true;
+    defer if (settled) fs.removeLeftover(io, admin, "locked");
+
     const cwd: Io.Dir = .cwd();
     try cwd.rename(named.work, new_parent, new_name, io);
+    connectAt(io, admin, new_parent, new_name, inputs.hide_dot_files) catch |failed| {
+        new_parent.rename(new_name, cwd, named.work, io) catch {
+            settled = false;
+        };
+        return failed;
+    };
+}
 
-    var moved = try new_parent.openDir(io, new_name, .{ .iterate = true });
-    defer moved.close(io);
-    try repair(io, common_dir, name, moved, inputs.hide_dot_files);
+/// `connect` for the working tree `parent/name`.
+fn connectAt(io: Io, admin: Io.Dir, parent: Io.Dir, name: []const u8, hide: fs.HideDotFiles) Self.Error!void {
+    var work = try parent.openDir(io, name, .{});
+    defer work.close(io);
+    try connect(io, admin, work, hide);
 }
 
 test "every entry point refuses a worktree id that is not one name under worktrees/" {
