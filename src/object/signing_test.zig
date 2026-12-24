@@ -512,6 +512,39 @@ test "a signature verifies through its own format's program, a relative revocati
     try testing.expect(std.mem.count(u8, log, "used\n") >= 3);
 }
 
+test "an ssh signature verifies with an ssh-keygen that takes no zone in its verify time, and at the epoch, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var k = try Keyed.create(gpa, io, .ssh, &.{});
+    defer k.destroy(io);
+    try k.makeKey(io);
+    try k.repo.writeFile(io, "a.txt", "a\n");
+    try k.repo.exec(io, &.{ "add", "a.txt" });
+    try k.repo.exec(io, &.{ "-c", "commit.gpgSign=true", "commit", "-q", "-m", "signed" });
+    try k.repo.exec(io, &.{ "branch", "dated" });
+    try k.environ.put("GIT_COMMITTER_DATE", "@0 +0000");
+    try k.repo.exec(io, &.{ "-c", "commit.gpgSign=true", "commit", "-q", "--allow-empty", "-m", "at the epoch" });
+
+    try testgit.fixtureHook(gpa, io, k.repo.dir, "keys/old/keygen", "signing_wrapper", "before 9.1");
+    const wrapper = try std.Io.Dir.path.join(gpa, &.{ k.home, "old", if (builtin.target.os.tag == .windows) "keygen.exe" else "keygen" });
+    defer gpa.free(wrapper);
+    for ([_]bool{ false, true }) |old| {
+        if (old) try k.config(io, "gpg.ssh.program", wrapper);
+        for ([_][]const u8{ "dated", "HEAD" }) |rev| {
+            var verdict = try verifyHere(k, io, rev, false);
+            defer verdict.deinit();
+            errdefer std.debug.print("{s}, old {}: {s}\n", .{ rev, old, verdict.output });
+            try expect.equal(try k.letter(io, rev), verdict.letter());
+            try expect.equal(@as(u8, 'G'), verdict.letter());
+            try testing.expect(verdict.verified(.undefined));
+        }
+    }
+    // The wrapper was asked: git's runs and relic's, one of them twice.
+    const log = try k.repo.readFile(io, "keys/old/log");
+    defer gpa.free(log);
+    try testing.expect(std.mem.count(u8, log, "used\n") >= 9);
+}
+
 test "history writes leave signing refusals in caller-owned diagnostics" {
     const gpa = testing.allocator;
     const io = testing.io;

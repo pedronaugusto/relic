@@ -314,6 +314,17 @@ fn signingWrapper(h: *const Hook) !u8 {
     const parent = std.Io.Dir.path.dirname(h.args[0]) orelse return error.InvalidFixture;
     const log = try std.Io.Dir.path.join(h.arena, &.{ parent, "log" });
     try appendFile(h.io, log, "used\n");
+    // As OpenSSH before 9.1 reads a verify time: 8, 12 or 14 digits, in the
+    // machine's zone, and never the epoch.
+    if (std.mem.eql(u8, h.data, "before 9.1")) for (h.args[1..]) |argument| {
+        const prefix = "-Overify-time=";
+        if (!std.mem.startsWith(u8, argument, prefix)) continue;
+        const digits = argument[prefix.len..];
+        const known = digits.len == 8 or digits.len == 12 or digits.len == 14;
+        if (known and !std.mem.eql(u8, digits, "19700101000000")) continue;
+        try h.stderr.writeAll("Invalid \"verify-time\" option\n");
+        return 255;
+    };
     var command: std.ArrayList([]const u8) = .empty;
     try command.append(h.arena, try testprogram.path(h.arena, h.io, h.environ, "ssh-keygen"));
     try command.appendSlice(h.arena, h.args[1..]);
