@@ -257,8 +257,9 @@ const Discovered = struct {
 pub const IgnoreSources = struct {
     pub const Error = ErrorNamespace.Error;
 
-    /// `core.excludesFile`, a relative one taken from the process's
-    /// current directory as `loadIgnore` reads it; `null` when unset.
+    /// `core.excludesFile`, a relative one taken from the repository's top
+    /// as `loadIgnore` reads it, or `ignore` in the person's git directory
+    /// (`config.Sources.xdg_dir`) while it is unset; `null` without either.
     excludes_file: ?[]u8,
     /// `info/exclude` in the common directory.
     info_exclude: []u8,
@@ -2107,10 +2108,16 @@ pub const Repository = struct {
     pub fn loadIgnore(repo: *Repository, io: Io) Self.Error!ignore.Stack {
         var rules = ignore.init(repo.data().gpa, .{ .case_fold = repo.data().settings.ignore_case });
         errdefer rules.deinit();
-        const excludes = try repo.configuration().getPath(repo.data().gpa, io, repo.topDirectory(), "core.excludesfile");
+        const excludes = try repo.excludesFile(repo.data().gpa, io);
         defer if (excludes) |p| repo.data().gpa.free(p);
         try ignore.loadGlobal(&rules, io, repo.commonDirectory(), excludes, repo.topDirectory());
         return rules;
+    }
+
+    /// The file `core.excludesFile` names, or the person's `ignore`: the
+    /// caller's, relative to `topDirectory`.
+    fn excludesFile(repo: *const Repository, gpa: Allocator, io: Io) config_mod.PathSettingError!?[]u8 {
+        return repo.configuration().getPathOrDefault(gpa, io, repo.topDirectory(), "core.excludesfile", "ignore");
     }
 
     /// Errors from naming one of the repository's files as a path.
@@ -2123,7 +2130,7 @@ pub const Repository = struct {
         defer gpa.free(common);
         const info_exclude = try std.Io.Dir.path.join(gpa, &.{ common, "info", "exclude" });
         errdefer gpa.free(info_exclude);
-        const configured = try repo.configuration().getPath(gpa, io, repo.topDirectory(), "core.excludesfile");
+        const configured = try repo.excludesFile(gpa, io);
         defer if (configured) |path| gpa.free(path);
         const excludes_file: ?[]u8 = if (configured) |path| blk: {
             if (std.Io.Dir.path.isAbsolute(path)) break :blk try gpa.dupe(u8, path);
@@ -2242,14 +2249,14 @@ pub const Repository = struct {
         }
     }
 
-    /// `core.attributesFile` and `info/attributes`, which git reads in every
-    /// direction: for a caller that brings a tree's own files, as `git
-    /// archive` reads them.
+    /// `core.attributesFile`, or the person's `attributes` while it is unset,
+    /// and `info/attributes`, which git reads in every direction: for a
+    /// caller that brings a tree's own files, as `git archive` reads them.
     pub fn loadGlobalAttrs(repo: *Repository, io: Io) Self.Error!attributes.Attrs {
         const case_fold = repo.data().settings.ignore_case;
         var attrs = try attributes.Attrs.init(repo.data().gpa, .{ .case_fold = case_fold });
         errdefer attrs.deinit();
-        const file = try repo.configuration().getPath(repo.data().gpa, io, repo.topDirectory(), "core.attributesfile");
+        const file = try repo.configuration().getPathOrDefault(repo.data().gpa, io, repo.topDirectory(), "core.attributesfile", "attributes");
         defer if (file) |p| repo.data().gpa.free(p);
         try attrs.loadGlobal(io, repo.commonDirectory(), file, repo.topDirectory());
         return attrs;

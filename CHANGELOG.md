@@ -114,6 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
 
 ### Changed
 
@@ -167,6 +168,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An empty `HOME` names the root of the file system, as git has it: `config.user.locate` looks for `/.config/git/config` and `/.gitconfig`, and the credential store and cache for their files there, where all of them took the ones in the current directory of the process.
 - A configuration file larger than 16 MiB is read wherever a configuration is: `Repository.refreshConfig`, the check of a repository's format, `maintenance.run.unregister` and `Repository.create` over one held it to 16 or 1 MiB, where `Config.open` reads up to `config.max_file_bytes`.
 - A `~/.gitconfig` or `~/.config/git/config` the process may not read counts as absent, as git counts it, and no longer fails every open with `AccessDenied`; a file one of them includes is still an error.
+- The person's `~/.config/git/ignore` and `~/.config/git/attributes` are read while `core.excludesFile` and `core.attributesFile` are unset, as git reads them, so an add, a status and a clean take the same files as git. `Repository.ignoreSources` names the ignore file too. They are found through `config.Sources.xdg_dir`.
 
 ## [0.31.1] - 2026-12-23
 

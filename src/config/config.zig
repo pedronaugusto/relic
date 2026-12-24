@@ -316,6 +316,12 @@ pub const Sources = struct {
     /// such a path is refused and such a condition does not hold.
     /// `Locations.sources` fills it.
     home: ?[]const u8 = null,
+    /// The person's git directory, `$XDG_CONFIG_HOME/git` or
+    /// `~/.config/git`: where the `ignore` and `attributes` files stand
+    /// that a repository reads while `core.excludesFile` and
+    /// `core.attributesFile` name none (`Config.getPathOrDefault`). Without
+    /// it neither is read. `Locations.sources` fills it.
+    xdg_dir: ?[]const u8 = null,
 
     /// A name in full and its value; `null` is a bare name, which reads as
     /// true.
@@ -574,6 +580,7 @@ pub const Config = struct {
         for (paths) |maybe| {
             if (maybe) |path| config.gpa.free(path.sub_path);
         }
+        if (config.sources.xdg_dir) |dir| config.gpa.free(dir);
         for (config.sources.command) |value| config.gpa.free(value);
         config.gpa.free(config.sources.command);
         for (config.sources.pairs) |pair| {
@@ -632,6 +639,10 @@ pub const Config = struct {
                 const sub_path = try gpa.dupe(u8, path.sub_path);
                 @field(config.sources, field) = .{ .dir = path.dir, .sub_path = sub_path };
             }
+        }
+        if (sources.xdg_dir) |dir| {
+            const copy = try gpa.dupe(u8, dir);
+            config.sources.xdg_dir = copy;
         }
         // The temporary owns a copy until it is complete; after the block
         // returns, only Config.deinit owns it, even if the next copy fails.
@@ -1328,6 +1339,22 @@ pub const Config = struct {
             found = path;
         }
         return found;
+    }
+
+    /// `getPath`, or `default_name` in `Sources.xdg_dir` where the setting
+    /// gives no path, as git's `xdg_config_home` stands in for
+    /// `core.excludesFile` (`ignore`) and `core.attributesFile`
+    /// (`attributes`). `null` for an empty setting, which names no file and
+    /// has no default stand in for it, and without an `xdg_dir`. The result
+    /// is the caller's.
+    pub fn getPathOrDefault(config: *const Config, gpa: Allocator, io: Io, base: Io.Dir, full_name: []const u8, default_name: []const u8) PathSettingError!?[]u8 {
+        if (try config.getPath(gpa, io, base, full_name)) |path| {
+            if (path.len != 0) return path;
+            gpa.free(path);
+            return null;
+        }
+        const dir = config.sources.xdg_dir orelse return null;
+        return try fs.beneath(gpa, dir, default_name);
     }
 
     /// Every subsection name under `section`, in order and without

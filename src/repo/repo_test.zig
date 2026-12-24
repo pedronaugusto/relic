@@ -3,6 +3,7 @@
 
 const builtin = @import("builtin");
 const config_mod = @import("../config/config.zig");
+const user_config = @import("../config/user_config.zig");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const fs_mod = @import("../fs/fs.zig");
@@ -1475,6 +1476,80 @@ test "the ignore sources and the index are named where git reads them, in a link
     var sources = try repo.ignoreSources(gpa, io);
     defer sources.deinit(gpa);
     try std.testing.expect(sources.excludes_file == null);
+}
+
+test "the person's own ignore and attributes files are read while no setting names others, as git reads them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a.secret", "x\n");
+    try git.writeFile(io, "a.other", "x\n");
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.createDirPath(io, ".config/git");
+    try home.dir.writeFile(io, .{ .sub_path = ".config/git/ignore", .data = "*.secret\n" });
+    try home.dir.writeFile(io, .{ .sub_path = ".config/git/attributes", .data = "*.secret from=person\n" });
+    try home.dir.createDirPath(io, "elsewhere/git");
+    try home.dir.writeFile(io, .{ .sub_path = "elsewhere/git/ignore", .data = "*.other\n" });
+    try git.writeFile(io, ".git/named", "*.other\n");
+    try git.writeFile(io, ".git/named-attributes", "*.secret from=setting\n");
+    const home_path = try home.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home_path);
+    var env = try testgit.isolatedEnviron(gpa, home_path);
+    defer env.deinit();
+
+    const cases = [_]struct { name: ?[]const u8 = null, value: []const u8 = "", xdg: bool = false }{
+        .{},
+        .{ .xdg = true },
+        .{ .name = "core.excludesFile", .value = "" },
+        .{ .name = "core.excludesFile", .value = ".git/named" },
+        .{ .name = "core.excludesFile", .value = ":(optional).git/none" },
+        .{ .name = "core.attributesFile", .value = "" },
+        .{ .name = "core.attributesFile", .value = ".git/named-attributes" },
+        .{ .name = "core.attributesFile", .value = ":(optional).git/none" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}={s} xdg {}\n", .{ case.name orelse "nothing", case.value, case.xdg });
+        if (case.name) |name| try git.setConfig(io, name, case.value);
+        defer if (case.name) |name| git.exec(io, &.{ "config", "--unset", name }) catch {};
+        _ = env.swapRemove("XDG_CONFIG_HOME");
+        if (case.xdg) {
+            const elsewhere = try std.Io.Dir.path.join(gpa, &.{ home_path, "elsewhere" });
+            defer gpa.free(elsewhere);
+            try env.put("XDG_CONFIG_HOME", elsewhere);
+        }
+        var locations = try user_config.locate(gpa, io, &env, null);
+        defer locations.deinit();
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{ .discover = false, .user_config = locations.sources() });
+        defer repo.deinit(io);
+        var rules = try repo.loadIgnore(io);
+        defer rules.deinit();
+        var attrs = try repo.loadAttrs(io);
+        defer attrs.deinit();
+        for ([_][]const u8{ "a.secret", "a.other" }) |path| {
+            const ignored = try testgit.run(gpa, io, .{ .argv = &.{ testgit.program(), "check-ignore", "-q", path }, .cwd = .{ .dir = git.dir }, .environ_map = &env });
+            defer gpa.free(ignored.stdout);
+            defer gpa.free(ignored.stderr);
+            try expect.equal(ignored.term == .exited and ignored.term.exited == 0, rules.matchPath(path, .file).excluded);
+        }
+        const said = try testgit.run(gpa, io, .{ .argv = &.{ testgit.program(), "check-attr", "from", "a.secret" }, .cwd = .{ .dir = git.dir }, .environ_map = &env });
+        defer gpa.free(said.stdout);
+        defer gpa.free(said.stderr);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const ours = try attrs.lookup(arena.allocator(), "a.secret", .file);
+        const line = try arena.allocator().print("a.secret: from: {s}\n", .{ours.value("from") orelse "unspecified"});
+        try std.testing.expectEqualStrings(said.stdout, line);
+
+        // What names the sources names the file those rules came from.
+        var sources = try repo.ignoreSources(gpa, io);
+        defer sources.deinit(gpa);
+        const is_set = case.name != null and std.mem.eql(u8, case.name.?, "core.excludesFile") and !std.mem.startsWith(u8, case.value, ":(");
+        if (is_set and case.value.len == 0) {
+            try std.testing.expect(sources.excludes_file == null);
+        } else try expect.equal(!is_set, std.mem.endsWith(u8, sources.excludes_file.?, "git/ignore"));
+    }
 }
 
 test "the git directory of a working tree is found without opening the repository, through a .git file too" {

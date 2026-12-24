@@ -316,7 +316,7 @@ pub const Options = struct {
 
 fn hasUserConfig(options: Options) bool {
     const user = options.user_config;
-    return user.system != null or user.xdg != null or user.global != null or user.command.len != 0 or user.pairs.len != 0 or user.home != null;
+    return user.system != null or user.xdg != null or user.global != null or user.command.len != 0 or user.pairs.len != 0 or user.home != null or user.xdg_dir != null;
 }
 
 fn rewriteUrl(arena: Allocator, settings: ?*const config_mod.Config, url: []const u8) Error!?[]const u8 {

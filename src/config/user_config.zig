@@ -64,6 +64,9 @@ pub const Locations = struct {
     xdg: ?[]const u8 = null,
     /// The home directory, for `~/` in a value and an `includeIf`.
     home: ?[]const u8 = null,
+    /// `$XDG_CONFIG_HOME/git`, or `~/.config/git`: `config.Sources.xdg_dir`.
+    /// `GIT_CONFIG_GLOBAL` says nothing of it.
+    xdg_dir: ?[]const u8 = null,
     /// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, then what
     /// `GIT_CONFIG_PARAMETERS` holds, for `Sources.pairs`.
     pairs: []const config_mod.Sources.Pair = &.{},
@@ -97,6 +100,7 @@ pub const Locations = struct {
             .global = if (l.globalFile()) |p| .{ .dir = .of(cwd), .sub_path = p } else null,
             .pairs = l.pairs,
             .home = l.home,
+            .xdg_dir = l.xdg_dir,
         };
     }
 };
@@ -134,23 +138,26 @@ pub fn locate(gpa: Allocator, io: Io, environ: *const Environ.Map, programs: ?pr
         if (!try exists(io, path)) l.system = null;
     }
 
+    // An empty one is as good as unset, git's `xdg_config_home`.
+    const config_home = environ.get("XDG_CONFIG_HOME") orelse "";
+    if (config_home.len != 0) {
+        l.xdg_dir = try fs.beneath(arena, config_home, "git");
+    } else if (l.home) |home| {
+        l.xdg_dir = try fs.beneath(arena, home, ".config/git");
+    }
+
     // The global files.
     var global: std.ArrayList([]const u8) = .empty;
     if (environ.get("GIT_CONFIG_GLOBAL")) |path| {
         if (path.len != 0 and try exists(io, path)) try global.append(arena, try arena.dupe(u8, path));
     } else {
-        // An empty one is as good as unset, git's `xdg_config_home`.
-        const base = environ.get("XDG_CONFIG_HOME") orelse "";
-        const xdg: ?[]const u8 = if (base.len != 0)
-            try fs.beneath(arena, base, "git/config")
-        else if (l.home) |home|
-            try fs.beneath(arena, home, ".config/git/config")
-        else
-            null;
-        if (xdg) |path| if (try exists(io, path)) {
-            try global.append(arena, path);
-            l.xdg = path;
-        };
+        if (l.xdg_dir) |dir| {
+            const path = try fs.beneath(arena, dir, "config");
+            if (try exists(io, path)) {
+                try global.append(arena, path);
+                l.xdg = path;
+            }
+        }
         if (l.home) |home| {
             const path = try fs.beneath(arena, home, ".gitconfig");
             if (try exists(io, path)) try global.append(arena, path);
@@ -304,6 +311,9 @@ test "the files are the ones git names, found from the person's environment" {
     try testing.expectEqualStrings(l.global[0], l.xdg.?);
     try testing.expectEqualStrings(l.global[1], l.globalFile().?);
     try testing.expectEqualStrings(home_path, l.sources().home.?);
+    const xdg_dir = try std.Io.Dir.path.join(gpa, &.{ home_path, ".config", "git" });
+    defer gpa.free(xdg_dir);
+    try expectSameTestPath(gpa, l.sources().xdg_dir.?, xdg_dir);
 
     // git itself names the same files, in the same order.
     var outcome = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = &.{ "git", "var", "GIT_CONFIG_GLOBAL" }, .cwd = .{ .dir = .of(home.dir) } }, .{});
