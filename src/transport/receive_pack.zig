@@ -77,6 +77,8 @@ const input = @import("input.zig");
 const in_process = @import("in_process.zig");
 const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
+const fs = @import("../fs/fs.zig");
+const head_mod = @import("../repo/head.zig");
 
 const Oid = hash.Oid;
 const Connection = connection.Connection;
@@ -1182,7 +1184,15 @@ pub const Server = struct {
             try s.rpError("refusing to update funny ref '{s}' remotely", .{name});
             return "funny refname";
         }
-        const checked_out = try s.checkedOut(arena, name);
+        const checked_out = s.checkedOut(arena, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // Not known to be free of a working tree is not moved.
+            else => |e| {
+                try s.rpError("cannot tell whether {s} is checked out: {s}", .{ name, @errorName(e) });
+                return "cannot read the worktrees";
+            },
+        };
         // `updateInstead` waits for every other check to pass first.
         var update_worktree: ?CheckedOut = null;
         if (checked_out) |wt| switch (s.settings.deny_current_branch) {
@@ -1635,42 +1645,93 @@ pub const Server = struct {
         return .broken;
     }
 
-    /// A working tree with a branch checked out: its path and its git
-    /// directory, absolute, and whether it is a linked one.
-    const CheckedOut = struct { path: []const u8, git_dir: []const u8, linked: bool };
+    /// A working tree that holds a branch: its path and its git directory,
+    /// absolute.
+    const CheckedOut = struct { path: []const u8, git_dir: []const u8 };
 
-    /// The working tree of this repository that has the branch `name`
-    /// checked out: git's `find_shared_symref` over its worktrees, the
-    /// main one first.
-    fn checkedOut(s: *Server, arena: Allocator, name: []const u8) Self.Error!?CheckedOut {
+    /// The working tree of this repository that holds the branch `name`:
+    /// git's `find_shared_symref` over its worktrees, the main one first,
+    /// whichever of them -- or the `.git` itself -- this server was opened
+    /// at. One holds the branch its `HEAD` names, and with `HEAD` detached
+    /// the branch a rebase or a bisection there will come back to.
+    fn checkedOut(s: *Server, arena: Allocator, name: []const u8) !?CheckedOut {
         if (!std.mem.startsWith(u8, name, "refs/heads/")) return null;
-        if (!s.remote.repo.isBare()) {
-            if (try s.remote.repo.refStore().currentBranch(arena, s.io)) |branch| {
-                if (std.mem.eql(u8, branch, name["refs/heads/".len..])) return .{
-                    .path = try realPath(arena, s.io, s.remote.repo.topDirectory()),
-                    .git_dir = try realPath(arena, s.io, s.remote.repo.gitDirectory()),
-                    .linked = false,
-                };
-            }
+        const repo = &s.remote.repo;
+        const common = try fs.realPathAlloc(arena, s.io, repo.commonDirectory(), ".");
+        if (try s.mainWorktree(arena, common)) |path| {
+            if (try s.holds(arena, repo.commonDirectory(), "main-worktree/HEAD", name)) return .{ .path = path, .git_dir = common };
         }
-        var listing = s.remote.repo.listWorktrees(s.io) catch |err| switch (err) {
+        var listing = try repo.listWorktrees(s.io);
+        defer listing.deinit();
+        for (listing.entries) |entry| {
+            const sub = try arena.print("worktrees/{s}", .{entry.name});
+            var admin = repo.commonDirectory().openDir(s.io, sub, .{}) catch |err| switch (err) {
+                // Pruned since it was listed.
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            defer admin.close(s.io);
+            if (!try s.holds(arena, admin, try arena.print("{s}/HEAD", .{sub}), name)) continue;
+            return .{
+                .path = try arena.dupe(u8, entry.path),
+                .git_dir = try arena.print("{s}/{s}", .{ common, sub }),
+            };
+        }
+        return null;
+    }
+
+    /// Where the main working tree is, `common` being the common directory:
+    /// its path without the `/.git`, or `null` in a bare repository. As in
+    /// git `core.bare` says which it is, for a server opened at the `.git`
+    /// directory has no working tree of its own; where nothing says, a
+    /// directory named `.git` has one around it.
+    fn mainWorktree(s: *Server, arena: Allocator, common: []const u8) !?[]const u8 {
+        const repo = &s.remote.repo;
+        const around = std.mem.endsWith(u8, common, "/.git");
+        if (try repo.configuration().getBool("core.bare", !around and repo.isBare())) return null;
+        if (!repo.isLinkedWorktree()) if (repo.workDirectory()) |dir| return try fs.realPathAlloc(arena, s.io, dir, ".");
+        return if (around) common[0 .. common.len - "/.git".len] else common;
+    }
+
+    /// Whether the worktree whose `HEAD` is the ref `head`, and whose
+    /// administrative directory is `dir`, holds the branch `name`.
+    fn holds(s: *Server, arena: Allocator, dir: Io.Dir, head: []const u8, name: []const u8) !bool {
+        const repo = &s.remote.repo;
+        const value = repo.refStore().read(arena, s.io, head) catch |err| switch (err) {
+            // A `HEAD` that is no ref: nothing is checked out there.
+            error.MalformedRef, error.InvalidRefName => null,
+            else => |e| return e,
+        };
+        switch (value orelse return false) {
+            .symbolic => |target| return std.mem.eql(u8, target, name),
+            .direct => {
+                const busy = try head_mod.busyIn(arena, s.io, repo, dir);
+                for ([_]?[]const u8{ busy.rebasing, busy.bisecting }) |branch| {
+                    if (branch) |held| if (std.mem.eql(u8, held, name)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    /// The repository opened at the working tree `wt`: this server's own
+    /// where it was opened there, else one opened into `opened`, under the
+    /// configuration this server was opened with. `null` when there is none
+    /// to be had: no working tree there, or one not to be trusted.
+    fn openedAt(s: *Server, arena: Allocator, wt: CheckedOut, opened: *?repo_mod.Repository) Self.Error!?*repo_mod.Repository {
+        const own = &s.remote.repo;
+        if (own.workDirectory() != null and std.mem.eql(u8, wt.git_dir, try realPath(arena, s.io, own.gitDirectory()))) return own;
+        var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
+        defer dir.close(s.io);
+        opened.* = repo_mod.Repository.open(s.gpa, s.io, dir, .{ .user_config = own.configuration().sources, .discover = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return null,
         };
-        defer listing.deinit();
-        for (listing.entries) |entry| {
-            const branch = entry.branch orelse continue;
-            if (std.mem.eql(u8, branch, name) or std.mem.eql(u8, branch, name["refs/heads/".len..])) {
-                const common = try realPath(arena, s.io, s.remote.repo.commonDirectory());
-                return .{
-                    .path = try arena.dupe(u8, entry.path),
-                    .git_dir = try Io.Dir.path.join(arena, &.{ common, "worktrees", entry.name }),
-                    .linked = true,
-                };
-            }
-        }
-        return null;
+        return if (opened.*.?.workDirectory() != null) &opened.*.? else null;
     }
 
     /// git's `update_worktree`, for `receive.denyCurrentBranch=updateInstead`:
@@ -1680,46 +1741,31 @@ pub const Server = struct {
     /// and otherwise as git's `push_to_deploy` brings it. The refusal, or
     /// `null`.
     fn updateWorktree(s: *Server, new: Oid, wt: CheckedOut) Self.Error!?[]const u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened: ?repo_mod.Repository = null;
+        defer if (opened) |*r| r.deinit(s.io);
+        const repo = (try s.openedAt(arena, wt, &opened)) orelse return "Up-to-date check failed";
         if (s.runner) |*runner| if (runner.exists(s.io, "push-to-checkout")) {
             var hex: [hash.max_hex_len]u8 = undefined;
-            const set = [_]program.Var{ .{ .name = "GIT_DIR", .value = wt.git_dir }, .{ .name = "GIT_WORK_TREE", .value = wt.path } };
+            const set = [_]program.Var{ .{ .name = "GIT_DIR", .value = wt.git_dir }, .{ .name = "GIT_WORK_TREE", .value = try realPath(arena, s.io, repo.topDirectory()) } };
             const ran = try runner.run(s.io, "push-to-checkout", .{ .args = &.{new.hex(&hex)}, .set = &set, .jobs = 1 });
             // Not on the side band: git runs this hook without it.
             defer runner.captured.clearRetainingCapacity();
             try s.diagnostics(runner.captured.items);
             return if (ran.succeeded()) null else "push-to-checkout hook declined";
         };
-        return s.pushToDeploy(new, wt);
+        return s.pushToDeploy(arena, repo, new);
     }
 
     /// git's `push_to_deploy`: the working tree updated to `new` only when
     /// nothing in it differs from `HEAD`, untracked files and submodules
     /// aside, and nothing untracked is in the way; each step refused in
     /// git's words.
-    fn pushToDeploy(s: *Server, new: Oid, wt: CheckedOut) Self.Error!?[]const u8 {
-        var opened: ?repo_mod.Repository = null;
-        defer if (opened) |*r| r.deinit(s.io);
-        const repo: *repo_mod.Repository = if (wt.linked) blk: {
-            var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return "Up-to-date check failed",
-            };
-            defer dir.close(s.io);
-            // Under the configuration this server was opened with: another
-            // working tree of the same repository.
-            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{ .user_config = s.remote.repo.configuration().sources, .discover = false }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                else => return "Up-to-date check failed",
-            };
-            break :blk &opened.?;
-        } else &s.remote.repo;
-
+    fn pushToDeploy(s: *Server, arena: Allocator, repo: *repo_mod.Repository, new: Oid) Self.Error!?[]const u8 {
         // What is there is compared and what comes is written through the
         // filters of the repository checked out here.
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         var filters = submodule.loadFilters(arena, s.gpa, s.io, repo, s.options.filters) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -2130,14 +2176,14 @@ fn readPushOptions(arena: Allocator, in: *Io.Reader, out: *std.ArrayList([]const
     }
 }
 
-/// The absolute path of `dir`, in `arena`.
+/// The absolute path of `dir`, as git writes one, in `arena`.
 fn realPath(arena: Allocator, io: Io, dir: Io.Dir) Self.Error![]const u8 {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const len = dir.realPath(io, &buf) catch |err| switch (err) {
+    const path = fs.realPath(io, dir, &buf) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.ProtocolError,
     };
-    return arena.dupe(u8, buf[0..len]);
+    return arena.dupe(u8, path);
 }
 
 /// git's `prepare_push_cert_nonce`: `<stamp>-<hmac>`, the HMAC in the

@@ -240,10 +240,19 @@ const Pair = struct {
 
     /// The same push to both, held to the same outcome.
     fn both(p: *Pair, args: []const []const u8) !void {
-        const theirs = try p.push(p.theirs, false, args);
+        return p.bothAt("", args);
+    }
+
+    /// `both`, each repository reached at `<path><suffix>`.
+    fn bothAt(p: *Pair, suffix: []const u8, args: []const []const u8) !void {
+        const their_path = try std.mem.concat(p.gpa, u8, &.{ p.theirs, suffix });
+        defer p.gpa.free(their_path);
+        const our_path = try std.mem.concat(p.gpa, u8, &.{ p.ours, suffix });
+        defer p.gpa.free(our_path);
+        const theirs = try p.push(their_path, false, args);
         defer p.gpa.free(theirs.report);
         defer p.gpa.free(theirs.remote_lines);
-        const ours = try p.push(p.ours, true, args);
+        const ours = try p.push(our_path, true, args);
         defer p.gpa.free(ours.report);
         defer p.gpa.free(ours.remote_lines);
         testing.expectEqualStrings(theirs.report, ours.report) catch |err| {
@@ -786,6 +795,51 @@ test "denyCurrentBranch=updateInstead brings the working tree along with its bra
     try p.both(&.{"main:refs/heads/side"});
     try p.expectSameWorktrees("-linked");
     try p.both(&.{":refs/heads/side"});
+}
+
+test "a branch a working tree holds is guarded whichever way the repository is reached, as git's receive-pack guards it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, false, &.{});
+    defer p.deinit();
+    try p.both(&.{"main~2:refs/heads/start"});
+    try p.gitBothAt("", &.{ "checkout", "-q", "-b", "main", "start" });
+    for ([_][]const u8{ p.theirs, p.ours }) |target| {
+        var dir = try Io.Dir.cwd().openDir(io, target, .{});
+        defer dir.close(io);
+        const linked = try gpa.print("{s}-linked", .{target});
+        defer gpa.free(linked);
+        try p.git(dir, &.{ "worktree", "add", "-q", "-b", "side", linked, "main" });
+    }
+    // Through `.git`, through the linked working tree, and each other's
+    // branch from there.
+    for ([_][]const u8{ "/.git", "-linked", "" }) |way| for ([_][]const u8{ "main:refs/heads/main", "main:refs/heads/side" }) |spec| {
+        try p.bothAt(way, &.{spec});
+    };
+    try p.expectSameWorktrees("");
+    // A rebase stopped there still holds its branch, and so does a
+    // bisection.
+    try p.gitBothAt("", &.{ "checkout", "-q", "-b", "stopped", "main" });
+    try p.gitBothAt("", &.{ "commit", "-q", "--allow-empty", "-m", "stopped" });
+    const editor: []const u8 = "GIT_SEQUENCE_EDITOR";
+    try p.env.put(editor, "echo break >");
+    try p.gitBothAt("", &.{ "rebase", "-q", "-i", "main" });
+    _ = p.env.swapRemove(editor);
+    try p.bothAt("", &.{"+main:refs/heads/stopped"});
+    try p.gitBothAt("", &.{ "rebase", "--abort" });
+    try p.gitBothAt("", &.{ "bisect", "start" });
+    try p.gitBothAt("", &.{ "checkout", "-q", "--detach" });
+    try p.bothAt("/.git", &.{"+main:refs/heads/stopped"});
+    try p.gitBothAt("", &.{ "bisect", "reset" });
+    try p.gitBothAt("", &.{ "checkout", "-q", "main" });
+    // updateInstead brings the tree along that holds the branch.
+    try p.gitBoth(&.{ "config", "receive.denyCurrentBranch", "updateInstead" });
+    try p.bothAt("/.git", &.{"main~1:refs/heads/main"});
+    try p.expectSameWorktrees("");
+    try p.bothAt("-linked", &.{"main:refs/heads/main"});
+    try p.expectSameWorktrees("");
+    try p.bothAt("", &.{"main:refs/heads/side"});
+    try p.expectSameWorktrees("-linked");
 }
 
 test "denyCurrentBranch=updateInstead compares and writes the working tree through its filters, as git does" {

@@ -186,6 +186,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Of two leases on one ref the first decides, as in git. A second one the remote met forced the push past the first, which was stale.
 - A push the remote took is an outcome even when the upstream asked for with `set_upstream` cannot be written: `RefResult.upstream_failed` says why, and the other push URLs are pushed. A `branch.autoSetupRebase` git does not know is refused before anything is sent.
 - A push with `dry_run`, `set_upstream` and `recurse_submodules = .only` writes no branch configuration.
+- A push is held to `receive.denyCurrentBranch` for the main working tree when the repository is reached at its `.git` or through a linked worktree too, where the branch moved under the working tree; `updateInstead` brings that tree along. A branch a worktree is rebasing or bisecting counts as checked out, as in git, and a push whose worktrees cannot be read is refused.
 
 ## [0.31.1] - 2026-12-23
 
