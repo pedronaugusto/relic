@@ -166,6 +166,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.gitmodules` of many thousands of submodules is read, and a submodule found in it, in proportion to its size.
 - An empty `HOME` names the root of the file system, as git has it: `config.user.locate` looks for `/.config/git/config` and `/.gitconfig`, and the credential store and cache for their files there, where all of them took the ones in the current directory of the process.
 - A configuration file larger than 16 MiB is read wherever a configuration is: `Repository.refreshConfig`, the check of a repository's format, `maintenance.run.unregister` and `Repository.create` over one held it to 16 or 1 MiB, where `Config.open` reads up to `config.max_file_bytes`.
+- A `~/.gitconfig` or `~/.config/git/config` the process may not read counts as absent, as git counts it, and no longer fails every open with `AccessDenied`; a file one of them includes is still an error.
 
 ## [0.31.1] - 2026-12-23
 

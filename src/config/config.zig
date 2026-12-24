@@ -293,7 +293,9 @@ pub const Sources = struct {
     /// The system file, if any.
     system: ?Path = null,
     /// `$XDG_CONFIG_HOME/git/config` (`~/.config/git/config`), if any: a
-    /// global file read before `global`, whose values win over it.
+    /// global file read before `global`, whose values win over it. Either of
+    /// the two that this process may not read counts as not there, as git
+    /// counts it; any other file, one they include among them, is an error.
     xdg: ?Path = null,
     /// The global file, if any: `~/.gitconfig`, or `GIT_CONFIG_GLOBAL`.
     global: ?Path = null,
@@ -430,6 +432,9 @@ pub const Config = struct {
         sub_path: []const u8,
         /// A digest of what it held; `null` when it was not there.
         digest: ?Digest,
+        /// Whether a file closed to this process counts as not there: the
+        /// person's own two, and no other.
+        may_be_closed: bool = false,
 
         pub const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
@@ -470,8 +475,8 @@ pub const Config = struct {
         switch (plan) {
             .sources => |sources| {
                 if (sources.system) |p| _ = try config.addFile(io, p, .{ .level = .system });
-                if (sources.xdg) |p| _ = try config.addFile(io, p, .{ .level = .global });
-                if (sources.global) |p| _ = try config.addFile(io, p, .{ .level = .global });
+                if (sources.xdg) |p| _ = try config.addFile(io, p, .{ .level = .global, .may_be_closed = true });
+                if (sources.global) |p| _ = try config.addFile(io, p, .{ .level = .global, .may_be_closed = true });
                 if (sources.local) |p| _ = try config.addFile(io, p, .{ .level = .local, .writable = true });
                 if (sources.worktree) |p| _ = try config.addFile(io, p, .{ .level = .worktree, .writable = true });
                 if (sources.command.len != 0 or sources.pairs.len != 0) {
@@ -698,7 +703,7 @@ pub const Config = struct {
         for (config.read.items) |read| {
             const sub_path = try gpa.dupe(u8, read.sub_path);
             errdefer gpa.free(sub_path);
-            try out.read.append(gpa, .{ .dir = read.dir, .sub_path = sub_path, .digest = read.digest });
+            try out.read.append(gpa, .{ .dir = read.dir, .sub_path = sub_path, .digest = read.digest, .may_be_closed = read.may_be_closed });
         }
         if (command.len != 0 or pairs.len != 0) {
             out.plan = .{ .sources = sources };
@@ -724,7 +729,7 @@ pub const Config = struct {
     /// the cheap part. Nothing is parsed and nothing is kept.
     pub fn isStale(config: *const Config, io: Io) IsStaleError!bool {
         for (config.read.items) |r| {
-            const now = try fs.readFileAlloc(config.gpa, io, r.dir.get(), r.sub_path, max_file_bytes);
+            const now = try readSource(config.gpa, io, .{ .dir = r.dir, .sub_path = r.sub_path }, r.may_be_closed);
             defer if (now) |b| config.gpa.free(b);
             const was = r.digest orelse {
                 if (now != null) return true;
@@ -736,10 +741,23 @@ pub const Config = struct {
         return false;
     }
 
+    /// What the file at `path` holds, or `null` when it is not there; with
+    /// `may_be_closed`, one this process may not read is not there either,
+    /// as git's `ACCESS_EACCES_OK` has it.
+    fn readSource(gpa: Allocator, io: Io, path: Sources.Path, may_be_closed: bool) aegis.own.ReadFileError!?[]u8 {
+        return fs.readFileAlloc(gpa, io, path.dir.get(), path.sub_path, max_file_bytes) catch |err| {
+            if (err == error.AccessDenied and may_be_closed) return null;
+            return err;
+        };
+    }
+
     /// How `addFile` reads a file.
     const FileRole = struct {
         level: Level,
         writable: bool = false,
+        /// `Read.may_be_closed`: of the file itself, never of what it
+        /// includes.
+        may_be_closed: bool = false,
         depth: u8 = 0,
         /// Whether a line of another file brings it in.
         included: bool = false,
@@ -753,8 +771,8 @@ pub const Config = struct {
         const read = if (path.contents) |bytes|
             try config.gpa.dupe(u8, bytes)
         else
-            try fs.readFileAlloc(config.gpa, io, path.dir.get(), path.sub_path, max_file_bytes);
-        try config.remember(path, read);
+            try readSource(config.gpa, io, path, role.may_be_closed);
+        try config.remember(path, read, role.may_be_closed);
         const text = read orelse return null;
         const owned_path = config.gpa.dupe(u8, path.sub_path) catch |err| {
             config.gpa.free(text);
@@ -770,14 +788,14 @@ pub const Config = struct {
     }
 
     /// Keep what a read found, so `isStale` can ask again.
-    fn remember(config: *Config, path: Sources.Path, read: ?[]const u8) Allocator.Error!void {
+    fn remember(config: *Config, path: Sources.Path, read: ?[]const u8, may_be_closed: bool) Allocator.Error!void {
         errdefer if (read) |b| config.gpa.free(b);
         const sub_path = try config.gpa.dupe(u8, path.sub_path);
         errdefer config.gpa.free(sub_path);
         // A digest, not a second copy: an include named many times over is
         // held once, as the file it parsed to.
         const digest = if (read) |b| Read.digestOf(b) else null;
-        try config.read.append(config.gpa, .{ .dir = path.dir, .sub_path = sub_path, .digest = digest });
+        try config.read.append(config.gpa, .{ .dir = path.dir, .sub_path = sub_path, .digest = digest, .may_be_closed = may_be_closed });
     }
 
     /// `text` parsed as the next of `files`, its place returned. Nothing of

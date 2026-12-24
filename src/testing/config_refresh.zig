@@ -113,6 +113,44 @@ test "a global file the caller named is read again, whether or not it was there 
     try expectValue(&repo, "user.email", null);
 }
 
+test "a global file this process may not read is no file, and one it includes is an error" {
+    // A mode that refuses reading is POSIX's, and refuses no one as root.
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const closed: Io.File.Permissions = @fromBackingInt(@as(std.posix.mode_t, 0));
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[user]\n\tname = Ada\n[include]\n\tpath = more\n" });
+    try home.dir.writeFile(io, .{ .sub_path = "xdg", .data = "[user]\n\temail = ada@example.com\n" });
+    try home.dir.setFilePermissions(io, ".gitconfig", closed, .{});
+    try home.dir.setFilePermissions(io, "xdg", closed, .{});
+    const user: @import("../config/config.zig").Sources = .{
+        .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
+        .xdg = .{ .dir = .of(home.dir), .sub_path = "xdg" },
+    };
+    var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false, .user_config = user });
+    defer repo.deinit(io);
+    try expectValue(&repo, "user.name", null);
+    try expectValue(&repo, "user.email", null);
+    try testing.expect(!try repo.refreshConfig(io, .{}));
+
+    try home.dir.setFilePermissions(io, ".gitconfig", .default_file, .{});
+    try testing.expect(try repo.refreshConfig(io, .{}));
+    try expectValue(&repo, "user.name", "Ada");
+    try home.dir.setFilePermissions(io, ".gitconfig", closed, .{});
+    try testing.expect(try repo.refreshConfig(io, .{}));
+    try expectValue(&repo, "user.name", null);
+    try home.dir.setFilePermissions(io, ".gitconfig", .default_file, .{});
+
+    // git: "fatal: unable to access '.../more': Permission denied".
+    try home.dir.writeFile(io, .{ .sub_path = "more", .data = "" });
+    try home.dir.setFilePermissions(io, "more", closed, .{});
+    try expect.failure(error.AccessDenied, repo.refreshConfig(io, .{}));
+}
+
 test "a configuration file of any size open reads is read again by a refresh" {
     const gpa = testing.allocator;
     const io = testing.io;
