@@ -1561,9 +1561,25 @@ fn writeBasicState(r: *Run, tip: Tip, onto: Oid) Error!void {
 /// as `read_oneliner` takes it, the names as `get_oid_hex` reads them, a
 /// value either does not know passed over as git passes it over.
 fn readBasicState(r: *Run) Error!Tip {
+    const tip = try readTip(r);
+    try readReplayOptions(r);
+    return tip;
+}
+
+/// What is being rebased, which is all that finishing or giving up asks
+/// of the state: `head-name` and `orig-head`.
+fn readTip(r: *Run) Error!Tip {
     const head_name = state_file.oneliner((try r.readState("head-name")) orelse return error.MalformedState);
     // git always writes `orig-head`; an older one wrote `head`.
     const orig = (try r.readState("orig-head")) orelse (try r.readState("head")) orelse return error.MalformedState;
+    return .{
+        .head_name = if (std.mem.startsWith(u8, head_name, "refs/")) head_name else null,
+        .orig_head = state_file.oidHex(r.repo.objectFormat(), state_file.oneliner(orig)) orelse return error.MalformedState,
+    };
+}
+
+/// How the commits left are replayed.
+fn readReplayOptions(r: *Run) Error!void {
     if ((try r.hasState("signoff"))) {
         r.options.signoff = true;
         r.allow_ff = false;
@@ -1610,10 +1626,6 @@ fn readBasicState(r: *Run) Error!Tip {
             }
         }
     }
-    return .{
-        .head_name = if (std.mem.startsWith(u8, head_name, "refs/")) head_name else null,
-        .orig_head = state_file.oidHex(r.repo.objectFormat(), state_file.oneliner(orig)) orelse return error.MalformedState,
-    };
 }
 
 fn ontoOf(r: *Run) Error!Oid {
@@ -3112,7 +3124,7 @@ fn parseRewritten(r: *Run, text: []const u8) Error![]Rewritten {
 /// does what is left of it once the cause is dealt with, and `abort` puts
 /// the rebased branch back; a ref already moved stays, as git's does.
 fn finish(r: *Run) Error!Outcome {
-    const tip = try readBasicState(r);
+    const tip = try readTip(r);
     const onto = try ontoOf(r);
     try returnToBranch(r, tip, onto, try r.headOid());
     try flushRewritten(r);
@@ -3667,8 +3679,8 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Err
     const who = options.who;
     var r = try loadBareRun(gpa, io, repo, options);
     defer freeRun(&r);
+    const tip = try readTip(&r);
     try rerere.clear(gpa, io, repo);
-    const tip = try readBasicState(&r);
     var h = try r.head();
     defer h.deinit(gpa);
     var locked_index = try repo.lockIndex(io);

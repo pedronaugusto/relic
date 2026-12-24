@@ -462,3 +462,31 @@ test "a fixup or squash that fails and is skipped leaves the chain as git 2.56's
         try expectSame(&pair, io);
     }
 }
+
+test "a rebase git runs with a strategy relic has not is given up all the same, back to where it began" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, chainScript);
+    defer pair.deinit();
+    const picks = try chainSheet(gpa, io, &pair.git, &.{.{ "pick", "side~3" }});
+    defer gpa.free(picks);
+    const sheet = try std.mem.concat(gpa, u8, &.{ picks, "break\n" });
+    defer gpa.free(sheet);
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try history.gitRebaseInteractive(io, r, sheet, &.{ "-s", "ours", "main" });
+        const named = try r.readFile(io, ".git/rebase-merge/strategy");
+        defer gpa.free(named);
+        try std.testing.expectEqualStrings("ours\n", named);
+    }
+    try pair.git.exec(io, &.{ "rebase", "--abort" });
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        // Going on would replay commits with it, and is still refused.
+        try expect.failure(error.UnsupportedStrategy, rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none }));
+        try expect.equal(null, try rebase.abort(gpa, io, &repo, .{ .who = who, .grants = .none }));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+    }
+    try expectSame(&pair, io);
+}

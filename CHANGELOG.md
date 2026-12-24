@@ -173,6 +173,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
 - `rebase.start` and `rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
+- `rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
 
 ## [0.31.1] - 2026-12-23
 
