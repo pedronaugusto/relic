@@ -160,6 +160,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - Git LFS over ssh asks a remote written `git@host:/srv/repo.git` for `/srv/repo.git`, as git and git-lfs do; it asked for `srv/repo.git`, below the login directory.
+- An `Authorization` in `http.<url>.extraHeader` is what a Git LFS request goes with, and no helper is asked, as with git-lfs. With `lfs.<url>.access=basic` the request failed for want of a credential, or went with two.
 
 ## [0.31.1] - 2026-12-23
 

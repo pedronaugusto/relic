@@ -902,6 +902,66 @@ test "a .netrc in the home directory is used before any helper, as git-lfs uses 
     try testing.expectEqualStrings(theirs, ours);
 }
 
+test "an Authorization from http.<url>.extraHeader is the only one sent, and no helper is asked, as with git-lfs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{
+        .users = &.{.{ .name = "ada", .password = "secret" }},
+        .tokens = &.{.{ .token = "t0ken", .user = "bob" }},
+    });
+    defer fx.deinit();
+    const content = try noise(gpa, 12 * 1024, 14);
+    defer gpa.free(content);
+    const oid = testlfs.sha256Hex(content);
+    try fx.server.putObject(&oid, content);
+    const site = try fx.server.url(gpa, "");
+    defer gpa.free(site);
+    const header_key = try gpa.print("http.{s}.extraHeader", .{site});
+    defer gpa.free(header_key);
+    const access_key = try gpa.print("lfs.{s}repo.git/info/lfs.access", .{site});
+    defer gpa.free(access_key);
+    var files: [2]Io.Dir = undefined;
+    for ([_][]const u8{ "by-git", "by-relic" }, &files) |name, *d| {
+        const helper = try testlfs.credentialHelper(gpa, io, fx.tools, name, "ada", "wrong");
+        defer gpa.free(helper);
+        d.* = try committed(fx, name, helper, &.{.{ "a.bin", content }});
+        try emptyStore(fx, d.*);
+        try fx.config(d.*, header_key, "Authorization: Basic YWRhOnNlY3JldA==");
+        try fx.config(d.*, access_key, "basic");
+    }
+    defer for (files) |d| d.close(io);
+
+    // The server refuses a request with two of them.
+    try fx.gitIn(files[0], &.{ "lfs", "fetch" });
+    var repo = try repo_mod.Repository.open(gpa, io, files[1], .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+    defer fetched.deinit();
+    try expectNoFailures(&fetched);
+    for ([_][]const u8{ "by-git.log", "by-relic.log" }) |log| {
+        try expect.failure(error.FileNotFound, fx.tools.access(io, log, .{}));
+    }
+
+    // One the server handed over for the request comes before it.
+    const route = try gpa.print("repo.git/info/lfs/objects/{s}", .{&oid});
+    defer gpa.free(route);
+    const object_url = try fx.server.url(gpa, route);
+    defer gpa.free(object_url);
+    fx.server.clearLog();
+    const ex = try server.client.send(io, .{
+        .method = .GET,
+        .url = object_url,
+        .headers = &.{.{ .name = "Authorization", .value = "RemoteAuth t0ken" }},
+    });
+    defer ex.deinit(io);
+    try expect.equal(http.Status.ok, ex.status());
+    const asked = try fx.server.requests(gpa);
+    defer gpa.free(asked);
+    try testing.expect(std.mem.endsWith(u8, asked, " bob\n"));
+}
+
 test "a download that breaks off goes on from where it stopped, as git-lfs's does, and the name is checked over the whole" {
     const gpa = testing.allocator;
     const io = testing.io;

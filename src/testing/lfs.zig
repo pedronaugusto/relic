@@ -502,6 +502,12 @@ pub const Server = struct {
         const prefix = path[0 .. lfs_at.? + "/info/lfs".len];
         const route = path[prefix.len..];
 
+        // As a hosting service answers a request with two of them.
+        if (headers.authorizations > 1) return request.respond("{\"message\":\"Duplicate header: Authorization\"}", .{
+            .status = .bad_request,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }},
+        });
         const user = s.authenticate(headers.authorization);
         if (headers.range) |r| {
             const logged = try arena.print("{s} range={s}", .{ user orelse "?", r });
@@ -879,6 +885,8 @@ pub const Server = struct {
 /// The request headers the LFS server reads, copied out of the head.
 const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
+    /// How many `Authorization` headers there are.
+    authorizations: usize = 0,
     content_type: ?[]const u8 = null,
     git_protocol: ?[]const u8 = null,
     range: ?[]const u8 = null,
@@ -893,7 +901,10 @@ const RequestHeaders = struct {
             if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) headers.transfer_encoding = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "content-length")) headers.content_length = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) headers.accept_encoding = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) headers.authorization = try arena.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                headers.authorization = try arena.dupe(u8, h.value);
+                headers.authorizations += 1;
+            }
             if (std.ascii.eqlIgnoreCase(h.name, "content-type")) headers.content_type = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "git-protocol")) headers.git_protocol = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "range")) headers.range = try arena.dupe(u8, h.value);
