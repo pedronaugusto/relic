@@ -761,10 +761,12 @@ pub fn expireLog(
     var ref_records: [1]reftable.RefRecord = undefined;
     var ref_count: usize = 0;
     if (options.update_ref) if (last_kept) |at| {
-        // A symbolic ref is left as it is, as git leaves it.
+        // A symbolic ref is left as it is, as git leaves it, and so is any
+        // where the newest entry kept is of its deletion, which names no
+        // object.
         const current = try stack.lookup(gpa, name, .{ .out = arena });
         const direct = if (current) |r| r.value == .direct or r.value == .peeled else false;
-        if (direct) {
+        if (direct and !rewritten[at].value.update.new.isZero()) {
             ref_records[0] = .{ .name = name, .update_index = update_index, .value = .{ .direct = rewritten[at].value.update.new } };
             ref_count = 1;
         }

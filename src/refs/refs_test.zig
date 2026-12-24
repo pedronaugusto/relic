@@ -766,3 +766,106 @@ test "a ref whose last component is @ is listed like any other, loose or packed,
         _ = try prune_mod.prune(gpa, io, &repo, .{});
     }
 }
+
+/// Drops the newest entry of a log `expireLog` walks: `git reflog delete
+/// <ref>@{0}`.
+const DropNewest = struct {
+    pub fn keep(_: *const DropNewest, _: refs.LogEntry, nth: usize) Io.Cancelable!bool {
+        return nth != 0;
+    }
+};
+
+test "an expiry that leaves a ref's deletion the newest entry leaves the ref as it is, as git does" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var r = try twoCommits(gpa, io, format);
+            defer r.deinit();
+            // HEAD's log gains the branch's deletion, then the checkout.
+            try r.exec(io, &.{ "update-ref", "-d", "refs/heads/main" });
+            try r.exec(io, &.{ "checkout", "-q", "-f", "--detach", "side" });
+            var theirs = try testgit.Repo.copyOf(gpa, io, &r);
+            defer theirs.deinit();
+            try theirs.exec(io, &.{ "reflog", "delete", "--updateref", "HEAD@{0}" });
+
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            const drop: DropNewest = .{};
+            try repo.refStore().expireLog(gpa, io, &drop, .{ .name = "HEAD", .update_ref = true });
+            for ([_][]const []const u8{ &.{ "rev-parse", "HEAD" }, &.{ "reflog", "show", "--format=%H %gs", "HEAD" } }) |args| {
+                const want = try theirs.run(io, args);
+                defer gpa.free(want);
+                const got = try r.run(io, args);
+                defer gpa.free(got);
+                try std.testing.expectEqualStrings(want, got);
+            }
+            var log = try repo.refStore().readLog(gpa, io, "HEAD");
+            defer log.deinit();
+            try std.testing.expect(log.entries[log.entries.len - 1].new.isZero());
+        }
+    }.inFormat);
+}
+
+test "an edit's own words go with it through a symbolic ref, into every log on the way" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var r = try twoCommits(gpa, io, format);
+            defer r.deinit();
+            const side = try oidOf(gpa, io, &r, "side");
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            var tx = repo.beginRefs(null);
+            defer tx.deinit(io);
+            try tx.change("HEAD", .{ .direct = side }, .any, .{ .message = "mine" });
+            try tx.commit(io, .{ .who = who, .message = "the transaction's" });
+            for ([_][]const u8{ "HEAD", "refs/heads/main" }) |name| {
+                const said = try r.line(io, &.{ "reflog", "show", "-1", "--format=%H %gs", name });
+                defer gpa.free(said);
+                var hex: [hash.max_hex_len]u8 = undefined;
+                const want = try gpa.print("{s} mine", .{side.hex(&hex)});
+                defer gpa.free(want);
+                try std.testing.expectEqualStrings(want, said);
+            }
+        }
+    }.inFormat);
+}
+
+test "a store's first refs hold no name beside one under it in a reftable, and do in packed-refs, as a git clone has it" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var r = try twoCommits(gpa, io, format);
+            defer r.deinit();
+            const tip = try oidOf(gpa, io, &r, "main");
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            const store = repo.refStore();
+            // `a-x` sorts between the two. git, cloning into a reftable:
+            // "cannot process 'a' and 'a/b' at the same time".
+            const both = [_]refs.Store.Initial{
+                .{ .name = "refs/remotes/origin/a", .oid = tip },
+                .{ .name = "refs/remotes/origin/a-x", .oid = tip },
+                .{ .name = "refs/remotes/origin/a/b", .oid = tip },
+            };
+            if (format == .files) {
+                try store.writeInitial(gpa, io, &both, null);
+                var listing = try store.list(gpa, io, "refs/remotes/");
+                defer listing.deinit();
+                try expect.equal(both.len, listing.entries.len);
+                return;
+            }
+            try expect.failure(error.RefNameConflict, store.writeInitial(gpa, io, &both, null));
+            // Nor beside one the store has, above it or under it.
+            try expect.failure(error.RefNameConflict, store.writeInitial(gpa, io, &.{.{ .name = "refs/heads/main/x", .oid = tip }}, null));
+            try store.writeInitial(gpa, io, both[2..], null);
+            try expect.failure(error.RefNameConflict, store.writeInitial(gpa, io, both[0..1], null));
+            var listing = try store.list(gpa, io, "refs/remotes/");
+            defer listing.deinit();
+            try expect.equal(@as(usize, 1), listing.entries.len);
+        }
+    }.inFormat);
+}

@@ -1214,6 +1214,9 @@ pub const Store = struct {
         const newest = try reflog.expire(gpa, io, dir, keeper, .{ .ref = name, .kind = store.objectFormat(), .shared = store.sharedPermissions(), .sync = store.referenceSync(), .rewrite = options.rewrite, .pid_file = store.locks().pid_file });
         if (!options.update_ref) return;
         const oid = newest orelse return;
+        // The newest entry kept is of the ref's deletion: git's
+        // `!is_null_oid(&cb.last_kept_oid)`.
+        if (oid.isZero()) return;
         if (try store.readLoose(gpa, io, ref)) |own| switch (own) {
             .direct => {},
             .symbolic => |target| {

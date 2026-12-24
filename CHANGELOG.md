@@ -175,6 +175,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.gitattributes`, an `info/attributes` or a `core.attributesFile` the process may not read counts as absent, as git counts it, where it failed the whole status, add or checkout.
 - `refs.Store.list` holds a ref another process packs while it lists: the loose refs are read before `packed-refs`, as git reads them, where a ref between the two was missing and `maintenance.prune` could take its objects.
 - A loose ref whose last component is `@`, such as `refs/tags/@`, is listed like any other, where it counted as broken and stopped every prune, repack and gc.
+- `refs.Store.expireLog` with `update_ref` leaves the ref as it is when the newest entry kept records its deletion, as git does; it wrote the all-zero name into it.
+- `refs.Transaction.EditOptions.message` reaches the logs of an edit that goes through a symbolic ref, which had the words of the whole transaction.
+- `refs.Store.writeInitial` into a reftable refuses a name beside one under it, `refs/heads/a` and `refs/heads/a/b`, with `RefNameConflict`, as git does cloning or migrating into one; `packed-refs` takes both, as git has it there.
 
 ## [0.31.1] - 2026-12-23
 
