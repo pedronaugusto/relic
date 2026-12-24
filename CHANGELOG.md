@@ -89,6 +89,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `commit.rebase.start` and `commit.rebase.plan` refuse an `exec` command that is empty or has a line break in it, as git does: `error.InvalidExecCommand`, before anything is written. Migration: give each line a command of its own, and name the error in a `switch` without an `else`.
   - The sets that gain it: `commit.rebase.Error`, `submodule.Error`, `transport.pull.Error`.
+- `commit.rebase.start` with a `branch` another worktree has checked out, rebases or bisects is `error.BranchCheckedOut`, the worktree's path in `commit.rebase.Options.blocked`, as git refuses it; the branch was moved under that worktree. Migration: rebase it from there, and name the error in a `switch` without an `else`.
+  - The sets that gain it: `commit.rebase.Error`, `transport.pull.Error`.
 
 ### Added
 

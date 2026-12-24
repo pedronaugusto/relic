@@ -15,6 +15,7 @@ const history = @import("history.zig");
 const rebase = @import("../rebase/rebase.zig");
 const program = @import("../process.zig").program;
 const Grants = @import("../repo/grants.zig").Grants;
+const Repository = @import("../repo/repo.zig").Repository;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -614,4 +615,51 @@ test "what rebase.instructionFormat puts on lines of its own are lines of the sh
     defer repo.deinit(io);
     try expect.failure(error.InvalidTodoLine, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .grants = .none }));
     try std.testing.expect(!try rebase.inProgress(io, &repo));
+}
+
+test "a branch another worktree has checked out, or is rebasing, is not rebased from here, as git refuses it" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, settingsScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "worktree", "add", "-q", "wt", "part" });
+            const main = try history.oidOf(gpa, io, &pair.ours, "main");
+            const part = try history.oidOf(gpa, io, &pair.ours, "part");
+            var options: rebase.Options = .{ .who = who, .onto_name = "main", .branch = "part", .grants = .none };
+            for ([_]bool{ false, true }) |rebasing| {
+                // Its `HEAD` is then detached, and only its state names it.
+                if (rebasing) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                    try history.gitMayFail(io, r, &.{ "-C", "wt", "rebase", "--exec", "false", "main" });
+                };
+                for ([_]?rebase.Backend{ null, .apply }) |backend| {
+                    options.backend = backend;
+                    pair.git.report_failures = false;
+                    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "rebase", if (backend == null) "--merge" else "--apply", "main", "part" }));
+                    pair.git.report_failures = true;
+                    var repo = try pair.open(io);
+                    defer repo.deinit(io);
+                    try expect.failure(error.BranchCheckedOut, rebase.start(gpa, io, &repo, main, options));
+                    try std.testing.expect(!try rebase.inProgress(io, &repo));
+                }
+                try std.testing.expect(part.eql(try history.oidOf(gpa, io, &pair.ours, "part")));
+            }
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "-C", "wt", "rebase", "--abort" });
+
+            // The worktree that has it rebases it.
+            options.backend = null;
+            try pair.git.exec(io, &.{ "-C", "wt", "rebase", "main", "part" });
+            const at = try pair.ours.dir.openDir(io, "wt", .{});
+            defer at.close(io);
+            var repo = try Repository.open(gpa, io, at, .{});
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, main, options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            const theirs = try history.oidOf(gpa, io, &pair.git, "part");
+            try std.testing.expect(theirs.eql(try history.oidOf(gpa, io, &pair.ours, "part")));
+        }
+    }.f);
 }

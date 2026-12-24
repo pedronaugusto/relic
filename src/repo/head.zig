@@ -239,6 +239,57 @@ pub fn bisectingBranch(arena: Allocator, io: Io, repo: *Repository, ref: []const
     return null;
 }
 
+/// Where another worktree than this repository's own is that has `ref`, a
+/// branch's full name, checked out, or that rebases or bisects it with its
+/// `HEAD` detached; `null` when none does: git's `die_if_checked_out`,
+/// which a command that moves its own `HEAD` to a branch asks. The path is
+/// `arena`'s, and empty where it cannot be found out.
+pub fn usedElsewhere(arena: Allocator, io: Io, repo: *Repository, ref: []const u8) CheckedOutError!?[]const u8 {
+    const common = repo.commonDirectory();
+    const own = repo.gitDirectory();
+    if (!try repo.configuration().getBool("core.bare", false) and !try fs.sameFile(io, common, ".", own, ".")) {
+        if (try holds(arena, io, repo, .{ .dir = common, .head = "main-worktree/HEAD" }, ref)) {
+            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            const path = fs.realPath(io, common, &buf) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return "",
+            };
+            return try arena.dupe(u8, if (std.mem.endsWith(u8, path, "/.git")) path[0 .. path.len - "/.git".len] else path);
+        }
+    }
+    const listing = try worktrees.list(arena, io, repo.refStore());
+    for (listing.entries) |entry| {
+        const sub = try arena.print("worktrees/{s}", .{entry.name});
+        var admin = common.openDir(io, sub, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        defer admin.close(io);
+        if (try fs.sameFile(io, admin, ".", own, ".")) continue;
+        if (try holds(arena, io, repo, .{ .dir = admin, .head = try arena.print("{s}/HEAD", .{sub}) }, ref)) return try arena.dupe(u8, entry.path);
+    }
+    return null;
+}
+
+/// A worktree's administrative directory, and its `HEAD` as the ref store
+/// names it from here.
+const Held = struct { dir: Io.Dir, head: []const u8 };
+
+/// git's `is_shared_symref`, for a branch.
+fn holds(arena: Allocator, io: Io, repo: *Repository, wt: Held, ref: []const u8) CheckedOutError!bool {
+    const value = repo.refStore().read(arena, io, wt.head) catch |err| switch (err) {
+        error.MalformedRef => return false,
+        else => |e| return e,
+    } orelse return false;
+    switch (value) {
+        .symbolic => |target| return std.mem.eql(u8, target, ref),
+        .direct => {},
+    }
+    const busy = try busyIn(arena, io, repo, wt.dir);
+    for ([_]?[]const u8{ busy.rebasing, busy.bisecting }) |name| if (name) |n| if (std.mem.eql(u8, n, ref)) return true;
+    return false;
+}
+
 /// What an operation in progress in a worktree is on, as git's
 /// `is_worktree_being_rebased` and `is_worktree_being_bisected` read it
 /// for `git branch -m`: full branch names, `arena`'s.

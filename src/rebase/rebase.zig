@@ -125,6 +125,10 @@ pub const Error = error{
     UnsupportedStrategy,
     /// The branch given does not name a branch or a commit.
     NotACommit,
+    /// The branch given is checked out in another worktree, or rebased or
+    /// bisected there: "'<name>' is already used by worktree at '<path>'",
+    /// the path in `Options.blocked`.
+    BranchCheckedOut,
     /// `rebase.rebaseMerges` is neither a boolean nor a mode git knows:
     /// "Unknown rebase-merges mode".
     InvalidRebaseMergesSetting,
@@ -1236,6 +1240,11 @@ fn resolveTip(r: *Run) Error!Tip {
         const full = try r.arena.print("refs/heads/{s}", .{name});
         if (try r.repo.refStore().resolve(r.gpa, r.io, full)) |resolved| {
             defer r.gpa.free(resolved.name);
+            // It moves as the rebase ends, under whatever stands on it.
+            if (try head_mod.usedElsewhere(r.arena, r.io, r.repo, full)) |where| {
+                if (r.options.blocked) |b| b.set(where);
+                return error.BranchCheckedOut;
+            }
             return .{ .head_name = full, .orig_head = resolved.oid };
         }
         var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io, .shared = .commit };
