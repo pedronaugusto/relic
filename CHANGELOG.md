@@ -176,6 +176,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A checkout under a filter that delays its files looks up each one the filter names instead of scanning all of them for it, so many thousands take no longer each than a few do.
 - A file monitor whose question was canceled or failed is asked again by the next status of the same `Index`. It was taken as asked, and files changed since were reported as unchanged.
 - A cancel or a failure in the middle of `worktrees.move` leaves the worktree whole at the old place or at the new one. It could leave `worktrees/<id>/gitdir` at the old place, or empty, and the next prune then took the index, `HEAD` and `HEAD`'s log of a worktree in use. A `locked` file stands while the files move, so a prune running beside keeps it too.
+- One linked worktree whose `gitdir` file cannot be read, or is longer than a path can be, is left out of `worktrees.list`, as git leaves it out. The whole listing failed, and with it `commit.branch.delete`, `rename` and whatever else asks which branches are checked out.
 
 ## [0.31.1] - 2026-12-23
 

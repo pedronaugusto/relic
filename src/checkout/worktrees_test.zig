@@ -9,6 +9,7 @@ const expect = @import("shakedown").expect;
 const testgit = @import("../testing/git.zig");
 const testing_io = @import("../testing/io.zig");
 const remove_test = @import("../stage/remove_test.zig");
+const branch = @import("../commit/branch.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktrees = @import("worktrees.zig");
 const prune = worktrees.prune;
@@ -376,4 +377,31 @@ test "a move whose paths cannot be written puts the files back" {
     defer listing.deinit();
     try std.testing.expect(!listing.find("x").?.prunable and !listing.find("x").?.locked);
     try worktrees.remove(gpa, io, repo.commonDirectory(), "x", .{});
+}
+
+test "a worktree whose gitdir file cannot be read is left out of the list, and the others are in it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "a", "a\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][]const u8{ "one", "two", "three" }) |name| try git.exec(io, &.{ "worktree", "add", "-q", name });
+    try git.exec(io, &.{ "branch", "other" });
+    // Longer than any path, and than what is read of the file.
+    const long = try gpa.alloc(u8, (1 << 20) + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try git.writeFile(io, ".git/worktrees/two/gitdir", long);
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var listing = try repo.listWorktrees(io);
+    defer listing.deinit();
+    try expect.equal(2, listing.entries.len);
+    try std.testing.expect(listing.find("one") != null and listing.find("three") != null);
+    // What asks which branches are checked out goes on for the others.
+    var gone = try branch.delete(gpa, io, &repo, .{ .names = &.{"other"} }, .{ .force = true, .hooks = null });
+    defer gone.deinit();
+    try expect.equal(1, gone.deleted.len);
 }

@@ -129,7 +129,9 @@ pub const Listing = struct {
 /// `worktrees/<name>/HEAD`.
 ///
 /// The main working tree is not one of these: it has no administrative
-/// directory, and a caller that wants it in a list adds it.
+/// directory, and a caller that wants it in a list adds it. One whose
+/// `gitdir` file cannot be read is left out, as in git's list: where its
+/// working tree is, nothing says.
 pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!Listing {
     const common_dir = refs.commonDir();
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -159,7 +161,10 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
         };
         defer admin.close(io);
 
-        const named = try namedTree(arena, io, admin) orelse continue;
+        const named = (namedTree(arena, io, admin) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory, error.SystemResources => |e| return e,
+            else => continue,
+        }) orelse continue;
 
         // A worktree whose `.git` file is gone is one git prunes: the
         // directory it pointed at has been deleted by hand. One that cannot
