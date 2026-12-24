@@ -1017,10 +1017,16 @@ fn namesDurable(sync: fs.Sync) bool {
 /// reader sees half of it.
 fn writeTable(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, shared: fs.Shared, sync: fs.Sync) refs.TransactionError!void {
     var buffer: [16 * 1024]u8 = undefined;
-    var lock = try fs.LockFile.open(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync, .sync_directory = namesDurable(sync), .follow_links = false });
-    defer lock.deinit(io);
-    try lock.writeAll(bytes);
-    try lock.commit(io);
+    var table = try openTable(gpa, io, dir, .{ .sub_path = name, .buffer = &buffer }, .{ .shared = shared, .sync = sync });
+    defer table.deinit(io);
+    try table.writeAll(bytes);
+    try table.commit(io);
+}
+
+/// `<name>.lock` for a new table's bytes, which nothing takes for a table
+/// until its `commit` gives it the name.
+fn openTable(gpa: Allocator, io: Io, dir: Io.Dir, inputs: fs.LockFile.Inputs, how: struct { shared: fs.Shared, sync: fs.Sync }) fs.LockFile.OpenError!fs.LockFile {
+    return fs.LockFile.open(gpa, io, dir, inputs, .{ .shared = how.shared, .sync = how.sync, .sync_directory = namesDurable(how.sync), .follow_links = false });
 }
 
 //=========================================================================
@@ -1044,7 +1050,9 @@ pub const Compaction = enum {
 /// The stack's lock is then let go for the merge, so a writer is not kept
 /// waiting past its `reftable.lockTimeout` for it, and taken again to put
 /// the merged table in the place of the ones it replaces, wherever the
-/// stack has them by then.
+/// stack has them by then. Only under it does the merged table get a table's
+/// name: `clean`, another process's or git's, removes every table no list
+/// names.
 pub const CompactInputs = struct { kind: Kind, which: Compaction };
 
 pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, options: Options) refs.TransactionError!void {
@@ -1095,13 +1103,15 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     const merged_refs = try mergedRefs(gpa, arena, tables, "", !drop_deletions);
     const merged_logs = try allLogs(gpa, arena, tables, drop_deletions);
 
-    var new_name: ?[]const u8 = null;
     var name_buf: [64]u8 = undefined;
+    var table_buffer: [16 * 1024]u8 = undefined;
+    var new_table: ?fs.LockFile = null;
     // A merged table no list names goes. Once the list names it, it stays
     // whatever fails: the list may be in place and its directory's sync not.
-    defer if (new_name) |name| {
+    defer if (new_table) |*table| {
         const in_place = if (list_lock) |*lock| lock.finished else false;
-        if (!in_place) fs.removeLeftover(io, dir, name);
+        if (table.finished and !in_place) fs.removeLeftover(io, dir, table.target);
+        table.deinit(io);
     };
     if (merged_refs.len != 0 or merged_logs.len != 0) {
         const min = tables[0].updates.min;
@@ -1109,8 +1119,14 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
         const bytes = try reftable.write(gpa, kind, .{ .updates = .{ .min = min, .max = max }, .refs = merged_refs, .logs = merged_logs }, options.write);
         defer gpa.free(bytes);
         const name = tableName(io, &name_buf, min, max).bytes;
-        new_name = name;
-        try writeTable(gpa, io, dir, name, bytes, options.shared, options.fsync.sync(.reference));
+        new_table = try openTable(gpa, io, dir, .{ .sub_path = name, .buffer = &table_buffer }, .{ .shared = options.shared, .sync = options.fsync.sync(.reference) });
+        const table = &new_table.?;
+        try table.writeAll(bytes);
+        // Synced here, so that the list's lock is held for its rename and
+        // not for its sync.
+        table.writer().flush() catch |err| return table.failure(err);
+        try fs.syncFile(io, table.lock.file(), .{ .policy = table.sync });
+        table.sync = .none;
     }
 
     // The list again, as it is now: writers may have added tables, and the
@@ -1127,9 +1143,10 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     // a list without them is one this does not understand, and is left be.
     const offset = findRun(current.items, merged) orelse return error.LockHeld;
 
+    if (new_table) |*table| try table.commit(io);
     const w = &list_lock.?;
     for (current.items[0..offset]) |name| try w.print("{s}\n", .{name});
-    if (new_name) |name| try w.print("{s}\n", .{name});
+    if (new_table) |*table| try w.print("{s}\n", .{table.target});
     for (current.items[offset + merged.len ..]) |name| try w.print("{s}\n", .{name});
     try list_lock.?.commit(io);
 

@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: the checksum of its shared file is always taken, and the file is named by it.
 - `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk, as `git mv --sparse` does.
 - A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does.
+- Reftable: a table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`, so a `git pack-refs --auto` or a `refs.Store.pack` beside it leaves it alone.
 
 ## [0.31.1] - 2026-12-23
 
