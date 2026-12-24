@@ -302,7 +302,8 @@ pub const Options = struct {
     /// the changes in the index and the working tree are put aside in
     /// `rebase-merge/autostash` as the rebase starts, and brought back when
     /// it finishes, is aborted, or fails to begin. `Outcome.autostash` and
-    /// `Outcome.restored`.
+    /// `Outcome.restored`; where it fails to begin, `stash.list` says
+    /// whether the stash was kept, as `stash.Restored` has it.
     autostash: ?bool = null,
 };
 

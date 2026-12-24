@@ -365,7 +365,9 @@ pub const Options = struct {
     /// `--autostash`, `--no-autostash`, or `merge.autoStash` when `null`:
     /// the changes in the index and the working tree are put aside before
     /// the merge and brought back at its end, or, when it stops, once it is
-    /// concluded or aborted. `Outcome.autostash` and `Outcome.restored`.
+    /// concluded or aborted. `Outcome.autostash` and `Outcome.restored`. A
+    /// merge that fails brings them back too, and `stash.list` then says
+    /// whether the stash was kept, as `stash.Restored` has it.
     autostash: ?bool = null,
     /// `--verify-signatures`, `--no-verify-signatures`, or
     /// `merge.verifySignatures` when `null`: every commit merged must carry

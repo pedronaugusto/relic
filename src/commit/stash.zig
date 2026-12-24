@@ -1625,6 +1625,10 @@ fn forgetAutostash(io: Io, repo: *Repository, place: Autostash, forgotten: Forgo
 pub const Restored = enum {
     /// It applied cleanly and is gone: "Applied autostash."
     applied,
+    /// It applied cleanly, and is on the list as `stash@{0}` too: what was
+    /// staged is not staged again, and holds a content that no file it
+    /// brought back has, nor `HEAD`'s tree. git drops that content.
+    applied_and_stored,
     /// Applying it conflicted or was refused, so it is on the list as
     /// `stash@{0}`, with whatever conflicts it left in the index and the
     /// working tree: "Your local changes are stashed, however applying them
@@ -1652,8 +1656,9 @@ pub const RestoreOptions = struct {
 /// Bring back the autostash kept at `place`, and forget the place: git's
 /// `apply_autostash`. It is applied as `apply` applies a stash, `--index`
 /// as `stash.index` says; where that conflicts or is refused, or `apply`
-/// is off, it goes on the list with the message `autostash`. `null` when
-/// there is none.
+/// is off, it goes on the list with the message `autostash`, and so it does
+/// where only its index has a content: `Restored.applied_and_stored`. `null`
+/// when there is none.
 pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: RestoreOptions) Self.Error!?Restored {
     const gpa = repo.allocator();
     const commit: Oid = switch (place) {
@@ -1676,15 +1681,15 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
 /// Bring back an autostash already taken from where it was kept, by its
 /// name, as `restoreAutostash` does: git's `apply_autostash_oid`.
 pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
-    const restored: Restored = if (!options.apply) .stored else if (try applyAutostash(io, repo, commit, options)) .applied else .conflicted;
+    const restored: Restored = if (options.apply) try applyAutostash(io, repo, commit, options) else .stored;
     if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.grants.hooks });
     return restored;
 }
 
-/// Whether the autostash applied cleanly. A refusal is as much a failure
-/// as a conflict: git's `git stash apply` exits non-zero for either, and
-/// the stash is kept.
-fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!bool {
+/// Apply the autostash, and say whether it may go. A refusal is as much a
+/// failure as a conflict: git's `git stash apply` exits non-zero for either,
+/// and the stash is kept.
+fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!Restored {
     const stash = try inspect(io, repo, commit);
     var applied = applyEntry(io, repo, stash, .{ .grants = options.grants }) catch |err| switch (err) {
         error.UnmergedIndex,
@@ -1696,9 +1701,36 @@ fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOption
         error.InvalidConflictStyle,
         error.InvalidMergeSetting,
         error.UnknownDiffAlgorithm,
-        => return false,
+        => return .conflicted,
         else => |e| return e,
     };
     defer applied.deinit();
-    return applied.isClean();
+    if (!applied.isClean()) return .conflicted;
+    if (applied.index_restored) return .applied;
+    return if (try hasOnlyStaged(io, repo, stash)) .applied_and_stored else .applied;
+}
+
+/// Whether the index `stash` recorded has a content that neither a file it
+/// recorded nor `HEAD`'s tree has. A submodule's commit is no content of
+/// this repository.
+fn hasOnlyStaged(io: Io, repo: *Repository, stash: Stash) Error!bool {
+    if (stash.index_tree.eql(stash.base_tree)) return false;
+    const db = repo.objectDatabase();
+    var arena_instance: std.heap.ArenaAllocator = .init(repo.allocator());
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var staged = try diff.tree(repo.allocator(), io, db, .{ .old = stash.tree, .new = stash.index_tree }, .{});
+    defer staged.deinit();
+    var only: Oid.Set = .empty;
+    for (staged.items) |change| {
+        const entry = change.new orelse continue;
+        if (entry.mode != .gitlink) try only.put(arena, entry.oid, {});
+    }
+    for ([_]?Oid{ stash.tree, try repo.headTree(io) }) |tree| {
+        if (only.count() == 0) return false;
+        const held = try worktree.flatten(arena, io, db, tree orelse continue);
+        var it = held.valueIterator();
+        while (it.next()) |entry| _ = only.remove(entry.oid);
+    }
+    return only.count() != 0;
 }

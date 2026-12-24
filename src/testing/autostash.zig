@@ -205,6 +205,101 @@ test "an autostash with a file staged where a directory was, and the other way r
     }
 }
 
+/// Nothing is on `ours`' list but an autostash whose index has `staged` at
+/// `b`; it is dropped, so that the list is as git left its own.
+fn expectKeptOnce(io: Io, ours: *testgit.Repo, staged: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const listed = try ours.run(io, &.{ "stash", "list", "--format=%gs" });
+    defer gpa.free(listed);
+    try std.testing.expectEqualStrings("autostash\n", listed);
+    const held = try ours.run(io, &.{ "show", "stash@{0}^2:b" });
+    defer gpa.free(held);
+    try std.testing.expectEqualStrings(staged, held);
+    try ours.exec(io, &.{ "stash", "drop", "-q" });
+}
+
+test "an autostash whose index has a content nothing else has comes back as git's does and stays on the list, and any other goes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const End = enum { merged, forwarded, refused, aborted, squashed, rebased };
+    const Work = struct { staged: []const u8, file: ?[]const u8, kept: bool };
+    for (std.enums.values(End)) |end| for ([_]Work{
+        .{ .staged = "staged\n", .file = "mine\n", .kept = true },
+        .{ .staged = "staged\n", .file = "b\n", .kept = true },
+        .{ .staged = "staged\n", .file = null, .kept = true },
+        .{ .staged = "staged\n", .file = "staged\n", .kept = false },
+        .{ .staged = "b\n", .file = "mine\n", .kept = false },
+        // `HEAD` has it, in `c`.
+        .{ .staged = "main\n", .file = "mine\n", .kept = false },
+    }) |work| {
+        if (end == .forwarded and std.mem.eql(u8, work.staged, "main\n")) continue;
+        errdefer std.debug.print("{t}: {s} staged, {s} in the file\n", .{ end, work.staged, work.file orelse "(gone)" });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        const target = if (end == .aborted) "clash" else "topic";
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            if (end == .forwarded) try r.exec(io, &.{ "checkout", "-q", "behind" });
+            if (end == .rebased) try r.exec(io, &.{ "checkout", "-q", "topic" });
+            if (end == .refused) {
+                // Not the stash's, and in the merge's way.
+                try r.exec(io, &.{ "checkout", "-q", "topic" });
+                try r.writeFile(io, "n", "topic\n");
+                try r.exec(io, &.{ "add", "n" });
+                try r.exec(io, &.{ "commit", "-q", "-m", "topic n" });
+                try r.exec(io, &.{ "checkout", "-q", "main" });
+                try r.writeFile(io, "n", "untracked\n");
+            }
+            try r.writeFile(io, "b", work.staged);
+            try r.exec(io, &.{ "add", "b" });
+            if (work.file) |bytes| try r.writeFile(io, "b", bytes) else try r.dir.deleteFile(io, "b");
+        }
+
+        const options: merging.Options = .{ .who = who, .autostash = true, .grants = .none };
+        const restored: ?stash.Restored = switch (end) {
+            .merged, .forwarded => done: {
+                try pair.git.exec(io, &.{ "merge", "--autostash", "--no-edit", target });
+                var outcome = try mergeHere(&pair, io, target, options);
+                defer outcome.deinit();
+                break :done outcome.restored.?;
+            },
+            .refused => done: {
+                try gitMayFail(io, &pair.git, &.{ "merge", "--autostash", "--no-edit", target });
+                try expect.failure(error.UntrackedWouldBeOverwritten, mergeHere(&pair, io, target, options));
+                break :done null;
+            },
+            .aborted => done: {
+                try gitMayFail(io, &pair.git, &.{ "merge", "--autostash", "--no-edit", target });
+                var outcome = try mergeHere(&pair, io, target, options);
+                defer outcome.deinit();
+                try expect.equal(merging.Outcome.Result.conflicted, outcome.result);
+                try pair.git.exec(io, &.{ "merge", "--abort" });
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                break :done (try merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none })).?;
+            },
+            .squashed => done: {
+                try both(&pair, io, &.{ "merge", "-q", "--squash", "--autostash", target });
+                try pair.git.exec(io, &.{ "commit", "-q", "-m", "squashed" });
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                break :done (try commit_mod.commit(io, &repo, .{ .author = who, .committer = who, .message = "squashed" }, .{ .grants = .none })).restored.?;
+            },
+            .rebased => done: {
+                try pair.git.exec(io, &.{ "rebase", "--autostash", "main" });
+                var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .grants = .none });
+                defer outcome.deinit();
+                break :done outcome.restored.?;
+            },
+        };
+        if (restored) |what| try expect.equal(if (work.kept) stash.Restored.applied_and_stored else .applied, what);
+        if (work.kept) try expectKeptOnce(io, &pair.ours, work.staged);
+        // Before it refuses, git writes `ORIG_HEAD`.
+        const state: []const []const u8 = if (end == .refused) &.{"MERGE_AUTOSTASH"} else &(merge_state ++ .{"SQUASH_MSG"});
+        try expectSameState(&pair, io, state, &.{ "HEAD", "refs/heads/main", "refs/stash" });
+    };
+}
+
 test "a stopped merge keeps its autostash in MERGE_AUTOSTASH until either side commits or aborts it" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {

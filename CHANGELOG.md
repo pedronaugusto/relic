@@ -97,6 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
 - `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
+- `commit.stash.Restored` has `applied_and_stored`: an autostash whose index has a content that no file it brought back has, nor `HEAD`, stays on the stash list after it applied, where git drops that content. Migration: add it to a switch, and tell the person the stash is still there.
 - `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
 
 ### Added
