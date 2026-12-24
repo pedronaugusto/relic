@@ -537,39 +537,61 @@ fn directorySyncs(seam: *airlock_testing.Seam, n: u32) u32 {
     return n + if (builtin.target.os.tag == .linux) seam.count(.getfl) else 0;
 }
 
-test "an object whose write a cancel ends once it is in place is synced with the rest" {
-    const bytes = "in place\n";
+test "an object in place is synced with the rest, whichever call a cancel lands in as it is written" {
     for ([_]bool{ false, true }) |streamed| {
-        var repo = try testgit.Repo.init(gpa, io, &.{});
-        defer repo.deinit();
-        const git_dir = try repo.gitDir(io);
-        defer git_dir.close(io);
-        const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all, .track_paths = false });
-        defer faults.deinit();
-        const seam = try airlock_testing.Seam.over(gpa, faults, .{});
-        defer seam.destroy();
-        const seam_io = seam.io();
-        var db = try Odb.open(gpa, seam_io, git_dir, .sha1, .{
-            .fsync = .{ .components = .initOne(.loose_object), .method = .batch },
-        });
-        defer db.deinit(seam_io);
-        // The temporary file's removal, once the object is linked to it.
-        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 1 } }, .fault = .cancel, .times = 1 }};
-        try faults.setPlan(&plan);
-        if (streamed) {
-            var stream: odb_mod.ObjectStream = undefined;
-            try db.writeStream(seam_io, .blob, bytes.len, &stream);
-            defer stream.deinit(seam_io);
-            try stream.write(bytes);
-            try expect.failure(error.Canceled, stream.finish(seam_io));
-        } else try expect.failure(error.Canceled, db.write(seam_io, .blob, bytes));
-        try faults.setPlan(&.{});
-        try testing.expect(try db.exists(seam_io, blobName(bytes)));
+        var step: u32 = 1;
+        while (try cancelsWrite(streamed, step)) step += 1;
+        // The write has calls for a cancel to end it at.
+        try testing.expect(step > 1);
+    }
+}
 
+/// Whether a cancel at the write's call number `step` ends it. The object it left in place, or
+/// wrote, is synced by `Odb.syncBatch` with its two directories.
+fn cancelsWrite(streamed: bool, step: u32) !bool {
+    const bytes = "in place\n";
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all, .track_paths = false });
+    defer faults.deinit();
+    const seam = try airlock_testing.Seam.over(gpa, faults, .{});
+    defer seam.destroy();
+    const seam_io = seam.io();
+    var db = try Odb.open(gpa, seam_io, git_dir, .sha1, .{
+        .fsync = .{ .components = .initOne(.loose_object), .method = .batch },
+    });
+    defer db.deinit(seam_io);
+    errdefer std.debug.print("streamed {}, a cancel at call {d}\n", .{ streamed, step });
+
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .n = step } }, .fault = .cancel, .times = 1 }};
+    try faults.setPlan(&plan);
+    const canceled = if (writeInPlace(&db, seam_io, streamed, bytes)) |_| false else |err| switch (err) {
+        error.Canceled => true,
+        else => |e| return e,
+    };
+    const landed = faults.fired().len != 0;
+    try faults.setPlan(&.{});
+    if (!canceled) try testing.expect(try db.exists(io, blobName(bytes)));
+    if (try db.exists(io, blobName(bytes))) {
         seam.reset();
         try db.syncBatch(seam_io);
         try expect.equal(directorySyncs(seam, 2), seam.count(.sync_dir));
     }
+    return canceled or landed;
+}
+
+fn writeInPlace(db: *Odb, on: std.Io, streamed: bool, bytes: []const u8) !void {
+    if (!streamed) {
+        _ = try db.write(on, .blob, bytes);
+        return;
+    }
+    var stream: odb_mod.ObjectStream = undefined;
+    try db.writeStream(on, .blob, bytes.len, &stream);
+    defer stream.deinit(on);
+    try stream.write(bytes);
+    _ = try stream.finish(on);
 }
 
 test "an object found where another writer put it is synced as one written, and so is a directory it made" {
