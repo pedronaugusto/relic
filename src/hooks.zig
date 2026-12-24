@@ -349,7 +349,10 @@ pub const Runner = struct {
             null;
         const dir: []const u8 = if (hooks_path) |configured|
             // A relative `core.hooksPath` is taken from where the hooks run.
-            if (std.Io.Dir.path.isAbsolute(configured))
+            // An empty one stands for no directory, as in git, which then
+            // looks for `/<event>`: never the working tree, whose files are
+            // whoever's wrote them.
+            if (configured.len == 0 or std.Io.Dir.path.isAbsolute(configured))
                 configured
             else
                 try std.mem.concat(arena, u8, &.{ cwd, "/", configured })
@@ -1296,6 +1299,30 @@ test "core.hooksPath moves the hooks, relative to where they run" {
     defer opened.runner.deinit();
     _ = try opened.runner.postMerge(io, .{ .squash = false });
     try testing.expectEqualStrings("moved\n", opened.runner.captured.items);
+}
+
+test "an empty core.hooksPath runs no hook, not even an executable at the top of the working tree named for one, as git runs none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    repo.defaults = &testgit.settings_with_hooks;
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    for ([_][]const u8{ "post-checkout", ".git/hooks/post-checkout" }) |path| try testgit.fixtureHook(gpa, io, repo.dir, path, "text", "ran\n");
+    try repo.exec(io, &.{ "-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "one" });
+    const git_said = try gitStderr(gpa, io, &repo, &.{ "-c", "core.hooksPath=", "checkout", "-q", "-b", "other" });
+    defer gpa.free(git_said);
+    try testing.expectEqualStrings("", git_said);
+
+    var opened = try openRunner(gpa, io, &repo, &environ, "[core]\n\thooksPath =\n");
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    const ran = try opened.runner.postCheckout(io, .zero(.sha1), .zero(.sha1), .branch);
+    try expect.equal(@as(u32, 0), ran.count);
+    try testing.expectEqualStrings("", opened.runner.captured.items);
+    try testing.expect(!opened.runner.exists(io, "post-checkout"));
 }
 
 test "configured hooks run first, in the order last named, through the shell" {
