@@ -248,6 +248,46 @@ test "mv moves across the sparse cone only when asked, as git's does" {
     try compare(&theirs, &ours, 100, .{ .args = &.{ "--sparse", "keep/k.txt", "out/" }, .options = .{ .sources = &.{"keep/k.txt"}, .destination = "out/", .sparse = true, .filters = null, .programs = null } });
 }
 
+test "mv takes a file outside the sparse cone that is on the disk after all with what it holds, as git's does" {
+    const Moved = struct { args: []const []const u8, sources: []const []const u8, to: []const u8 };
+    for ([_]Moved{
+        .{ .args = &.{ "--sparse", "out", "keep/" }, .sources = &.{"out"}, .to = "keep/out/o.txt" },
+        .{ .args = &.{ "--sparse", "out/o.txt", "keep/" }, .sources = &.{"out/o.txt"}, .to = "keep/o.txt" },
+    }, 0..) |moved, n| {
+        var theirs = try remove_test.sparse();
+        defer theirs.deinit();
+        var ours = try remove_test.sparse();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try repo.writeFile(io, "out/o.txt", "mine\n");
+        try compare(&theirs, &ours, n, .{ .args = moved.args, .options = .{ .sources = moved.sources, .destination = "keep/", .sparse = true, .filters = null, .programs = null } });
+        var marks: [2][]u8 = undefined;
+        for ([_]*testgit.Repo{ &theirs, &ours }, &marks) |repo, *mark| {
+            const text = try repo.readFile(io, moved.to);
+            defer gpa.free(text);
+            try std.testing.expectEqualStrings("mine\n", text);
+            // The marks as written: without the setting git takes the mark
+            // from a file that is there as it reads the index.
+            mark.* = try repo.run(io, &.{ "-c", "sparse.expectFilesOutsideOfPatterns=true", "ls-files", "-t" });
+        }
+        defer for (marks) |mark| gpa.free(mark);
+        try std.testing.expectEqualStrings(marks[0], marks[1]);
+    }
+
+    // Where such files are expected the mark stays, and the file is still
+    // what it was: git moves it and then dies on it.
+    var ours = try remove_test.sparse();
+    defer ours.deinit();
+    try ours.setConfig(io, "sparse.expectFilesOutsideOfPatterns", "true");
+    try ours.writeFile(io, "out/o.txt", "mine\n");
+    var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+    defer native.deinit(io);
+    var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"out"}, .destination = "keep/", .sparse = true, .filters = null, .programs = null });
+    defer outcome.deinit();
+    const text = try ours.readFile(io, "keep/out/o.txt");
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("mine\n", text);
+}
+
 /// `fixture` under `core.ignoreCase`, with an untracked file in `dir`, and
 /// `DIR` there as `dir` itself or, where the filesystem tells them apart,
 /// beside it.

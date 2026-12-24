@@ -191,9 +191,13 @@ pub fn move(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
 
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
+    const settings = try sparse_checkout.settings(io, repo);
+    // As git reads the index: a file outside the cone that is on the disk
+    // after all is one like any other, and moves with what it holds.
+    if (settings.enabled and !try repo.configuration().getBool("sparse.expectfilesoutsideofpatterns", false))
+        _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, &locked.index, repo.objectDatabase());
     try sparse_index.expand(gpa, io, &locked.index, repo.objectDatabase(), null);
 
-    const settings = try sparse_checkout.settings(io, repo);
     var cone_patterns: ?sparse.Patterns = if (settings.enabled)
         try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{ .case_fold = ignore_case, .cone = settings.cone })
     else
@@ -443,12 +447,17 @@ const Mover = struct {
         try m.src_for_dst.put(m.arena, dst, {});
         m.items.items[i].mode.working_directory = true;
         const dst_slash = try addSlash(m.arena, dst);
-        for (range) |entry| try m.items.append(m.arena, .{
-            .source = try m.arena.dupe(u8, entry.path),
-            .destination = try std.mem.concat(m.arena, u8, &.{ dst_slash, entry.path[src.len + 1 ..] }),
-            .mode = .{ .move_via_parent_dir = true, .sparse = entry.skip_worktree, .index = !entry.skip_worktree },
-            .dir = src,
-        });
+        for (range) |entry| {
+            // One marked out of the working tree whose file is there all the
+            // same goes along with it, as one named by itself does.
+            const absent = entry.skip_worktree and try lstat(m.io, m.wt.get(), entry.path) == null;
+            try m.items.append(m.arena, .{
+                .source = try m.arena.dupe(u8, entry.path),
+                .destination = try std.mem.concat(m.arena, u8, &.{ dst_slash, entry.path[src.len + 1 ..] }),
+                .mode = .{ .move_via_parent_dir = true, .sparse = absent, .index = !absent },
+                .dir = src,
+            });
+        }
         return .keep;
     }
 
@@ -657,14 +666,16 @@ const Mover = struct {
         const entry = index.find(dst) orelse unreachable;
         // git's `refresh_cache_entry`: the stat the rename gave the file,
         // when its content is still what the entry says.
-        if (try lstat(io, wt, dst)) |found| {
+        const at_dst = try lstat(io, wt, dst);
+        if (at_dst) |found| {
             if (!try m.changed(entry.*, rules)) entry.stat = found.stat;
         }
         if (!m.options.sparse or !m.cone_mode) return;
         if (item.mode.sparse and m.cone.includes(dst, false)) {
-            // From outside the cone into it.
+            // From outside the cone into it. What was put there since the
+            // look stays, as a change to the entry.
             entry.skip_worktree = false;
-            try m.coming.append(m.arena, .{ .path = dst, .blob = .{ .mode = entry.mode, .oid = entry.oid } });
+            if (at_dst == null or m.options.force) try m.coming.append(m.arena, .{ .path = dst, .blob = .{ .mode = entry.mode, .oid = entry.oid } });
         } else if ((m.dst_mode.skip_worktree_dir or m.dst_mode.sparse) and !item.mode.sparse and !m.cone.includes(dst, false)) {
             // From inside the cone out of it: a clean file goes, a dirty
             // one moves and stays, and so does one written since it was
