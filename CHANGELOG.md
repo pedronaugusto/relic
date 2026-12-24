@@ -206,6 +206,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A remote helper that fails after its first `refspec` line and before it is ready no longer leaks the list of them.
 - A push through a remote helper that the remote took is returned as done when a private ref could not be moved -- its lock held, or refused by a `reference-transaction` hook -- with the warning `private_ref_not_moved`, and the refs after it follow; it was returned as an error, the remote's report lost.
 - A push with a lease through a remote helper's `push` tells the helper what the lease expects (`option cas <ref>:<oid>`), as git does, so a helper that knows the option refuses a ref that moved since it was listed.
+- A malformed `uploadpackfilter.*` value is refused when a server starts (`transport.upload_pack.Server.init`), as git's upload-pack dies on it, where it was passed over and the filter it was to refuse was served; `uploadpackfilter.tree.maxDepth` takes `k`, `m` and `g`.
 
 ## [0.31.1] - 2026-12-23
 

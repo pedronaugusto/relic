@@ -917,7 +917,7 @@ test "uploadpack.allowRefInWant and uploadpackfilter.* are held to as git's uplo
         .{ "uploadpack.allowFilter", "true" },
         .{ "uploadpackfilter.allow", "false" },
         .{ "uploadpackfilter.blob:none.allow", "true" },
-        .{ "uploadpackfilter.tree.maxDepth", "1" },
+        .{ "uploadpackfilter.tree.maxDepth", "1k" },
     };
     for (settings) |kv| gpa.free(try git(gpa, io, served_dir, &env, &.{ "config", kv[0], kv[1] }));
     // A clone by ref name, with filters the settings allow and refuse.
@@ -925,7 +925,8 @@ test "uploadpack.allowRefInWant and uploadpackfilter.* are held to as git's uplo
         &.{},
         &.{"--filter=blob:none"},
         &.{"--filter=tree:1"},
-        &.{"--filter=tree:2"},
+        &.{"--filter=tree:1024"},
+        &.{"--filter=tree:1025"},
         &.{"--filter=blob:limit=1k"},
         &.{"--filter=combine:blob:none+tree:1"},
     };
