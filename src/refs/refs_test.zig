@@ -4,6 +4,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
+const airlock_testing = @import("airlock.testing");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -897,4 +898,37 @@ test "a store's first refs hold no name beside one under it in a reftable, and d
             try expect.equal(@as(usize, 1), listing.entries.len);
         }
     }.inFormat);
+}
+
+/// The `i`th of many branches, ten to a directory.
+fn branchName(buffer: *[64]u8, i: usize) ![]const u8 {
+    return std.mem.print(buffer, "refs/heads/many/{d}/b{d}", .{ i / 10, i });
+}
+
+test "a new value that cannot be synced fails the transaction before any ref moves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    // The last one's sync.
+    for ([_]u32{ 2, 8 }) |count| {
+        errdefer std.debug.print("{d} refs\n", .{count});
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const seam = try airlock_testing.Seam.create(gpa, io, .{ .plan = &.{airlock_testing.fail(airlock_testing.data_sync, count, airlock_testing.io_error)} });
+        defer seam.destroy();
+        var store: refs.Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{});
+        defer store.deinit();
+        var tx = store.begin(gpa, null);
+        defer tx.deinit(seam.io());
+        for (0..count) |i| {
+            var buffer: [64]u8 = undefined;
+            try tx.create(try branchName(&buffer, i), .{ .direct = one });
+        }
+        const before = airlock_testing.openDescriptors();
+        try expect.failure(error.InputOutput, tx.prepare(seam.io()));
+        try expect.equal(count, seam.count(airlock_testing.data_sync));
+        try expect.equal(before, airlock_testing.openDescriptors());
+        // Neither a ref nor a lock.
+        try expect.failure(error.FileNotFound, tmp.dir.access(io, "refs/heads/many", .{}));
+    }
 }

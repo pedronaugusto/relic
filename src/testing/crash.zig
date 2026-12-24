@@ -1,5 +1,6 @@
 //! Crashes during the writes a repository lives by (design §12c), on
-//! shakedown's simulated disk: a ref update, a received pack and the ref
+//! shakedown's simulated disk: a ref update, a transaction of several
+//! refs, a received pack and the ref
 //! that publishes it, an index write, a checkout, `pack-refs`,
 //! `reflog expire`, `prune` and `repack` (`-a -d`, `--cruft -d` and
 //! `--geometric=2 -d --write-midx`), the commit graph `gc` writes and
@@ -75,7 +76,7 @@ const granularity: Io.Duration = .fromSeconds(1);
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
 
-const Kind = enum { ref_update, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried, found, push_here, batch };
+const Kind = enum { ref_update, many_refs, pack_receive, index_write, checkout, pack_refs, reflog_expire, prune, repack, repack_cruft, repack_geometric, commit_graph, loose_objects, incremental_repack, commit, merge, rebase, cherry_pick, tag, fetch, apply_index, autostash, autostash_ref, retried, found, push_here, batch };
 
 /// A directory tree held in memory: what is put on the simulated disk
 /// before a run, and what a crash state holds.
@@ -312,6 +313,9 @@ pub const Case = struct {
     states: std.array_hash_map.Auto([32]u8, State) = .empty,
     /// Whether the run has returned: what it made durable is owed from then.
     returned: bool = false,
+    /// Whether the transaction of `many_refs` is prepared: every new value is
+    /// whole in its lock from then.
+    prepared: bool = false,
     /// What relic allocates in a run: a crash abandons the run's task
     /// without its defers, so the run's memory is freed with this.
     arena: std.heap.ArenaAllocator,
@@ -342,6 +346,7 @@ pub const Case = struct {
 
     pub fn setUp(c: *Case, sim: *shakedown.Sim) !void {
         c.returned = false;
+        c.prepared = false;
         const fs = sim.fs();
         const image = c.seed();
         for (image.dirs.items) |d| try fs.mkdir(d);
@@ -403,6 +408,14 @@ pub const Case = struct {
         var repo = try c.open(io);
         switch (c.kind) {
             .ref_update => try c.moveRef(io, &repo, "refs/heads/main", .{ .direct = try Oid.parse(.sha1, &c.seeds.second) }),
+            .many_refs => {
+                var tx = repo.beginRefs(null);
+                defer tx.deinit(io);
+                for (many_tags) |name| try tx.create(name, .{ .direct = try Oid.parse(.sha1, &c.seeds.second) });
+                try tx.prepare(io);
+                c.prepared = true;
+                try tx.commit(io, .{ .who = who, .message = "crash" });
+            },
             .pack_receive => {
                 var reader: Io.Reader = .fixed(c.seeds.pack);
                 var received = try repo.objectDatabase().receivePack(io, &reader, .{});
@@ -528,10 +541,16 @@ pub const Case = struct {
     }
 
     /// What `check` compares a state with besides the storage: whether the
-    /// run had returned, where it makes durable what it did. A state right
-    /// while the run was under way is judged again there.
+    /// run had returned, where it makes durable what it did, and whether its
+    /// locks hold whole values. A state right while the run was under way is
+    /// judged again there.
     pub fn promised(c: *const Case) u64 {
-        return @intFromBool(c.returned and c.durable());
+        return @as(u64, @intFromBool(c.owed())) | @as(u64, @intFromBool(c.prepared)) << 1;
+    }
+
+    /// Whether what the run did is to be there after a crash now.
+    fn owed(c: *const Case) bool {
+        return c.returned and c.durable();
     }
 
     /// Whether what the run did outlasts a crash once it has returned.
@@ -543,7 +562,7 @@ pub const Case = struct {
             // transaction syncs the same directory, and so makes up for a
             // sync the transaction left out: the case whose tables are
             // `kept` is the one that holds the transaction to its own.
-            .ref_update, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .found, .push_here, .fetch, .batch => c.format == .reftable,
+            .ref_update, .many_refs, .pack_receive, .commit, .merge, .rebase, .cherry_pick, .tag, .retried, .found, .push_here, .fetch, .batch => c.format == .reftable,
             .checkout, .autostash, .autostash_ref => true,
             // The index's name is not synced, as git leaves it.
             .index_write, .apply_index => false,
@@ -563,11 +582,22 @@ pub const Case = struct {
     }
 
     /// What a person does after a crash before git runs again: removes the
-    /// locks the crashed run held.
+    /// locks the crashed run held. A prepared transaction's hold their
+    /// values: whatever is renamed next is whole.
     pub fn recover(c: *Case, io: Io, _: std.mem.Allocator) !void {
-        _ = c;
         const dir = try openRoot(io);
         defer dir.close(io);
+        if (c.prepared) for (many_tags) |name| {
+            var path: [64]u8 = undefined;
+            var buffer: [64]u8 = undefined;
+            const held = dir.readFile(io, try std.mem.print(&path, ".git/{s}.lock", .{name}), &buffer) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            if (held.len == c.seeds.second.len + 1 and std.mem.startsWith(u8, held, &c.seeds.second) and held[held.len - 1] == '\n') continue;
+            std.debug.print("{s}.lock of a prepared transaction holds '{s}'\n", .{ name, held });
+            return error.TornLock;
+        };
         try removeLocks(io, dir);
     }
 
@@ -582,7 +612,7 @@ pub const Case = struct {
             break :image try Image.read(c.gpa, io, dir);
         };
         const slot = try c.states.getOrPut(c.gpa, image.digest());
-        const returned = c.promised() != 0;
+        const returned = c.owed();
         if (slot.found_existing) {
             // git, which has not looked yet, holds it to the most.
             slot.value_ptr.returned = slot.value_ptr.returned or returned;
@@ -681,6 +711,13 @@ pub const Case = struct {
             .ref_update => {
                 try expectHeads(io, git, if (returned) &.{second} else &.{ first, second }, &.{second});
             },
+            .many_refs => {
+                var wanted: [2 + many_tags.len]Wanted = undefined;
+                wanted[0] = .{ .name = "refs/heads/main", .old = first };
+                wanted[1] = .{ .name = "refs/heads/next", .old = second };
+                for (many_tags, wanted[2..]) |name, *want| want.* = .{ .name = name, .subject = "second" };
+                try expectRefs(io, git, returned, &wanted);
+            },
             // The ref where it was, or at an object git reads and that is
             // the run's. A rebase and a pick keep the message they replay.
             .commit, .batch => try expectRefs(io, git, returned, &.{ .{ .name = "refs/heads/main", .old = first, .subject = moved }, .{ .name = "refs/heads/next", .old = second } }),
@@ -769,6 +806,9 @@ fn expectHeads(io: Io, git: *testgit.Repo, main: []const []const u8, next: []con
         };
     }
 }
+
+/// What `many_refs` creates.
+const many_tags = [_][]const u8{ "refs/tags/t1", "refs/tags/t2", "refs/tags/t3", "refs/tags/t4", "refs/tags/t5" };
 
 /// The subject of what the run writes.
 const moved = "moved";
@@ -899,7 +939,7 @@ fn everyCrash(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shak
         // among the first: what a merge leaves unsynced in the working tree
         // and `.git` multiplies the states after those.
         .max_states = switch (kind) {
-            .merge, .rebase, .cherry_pick, .fetch, .commit, .autostash, .autostash_ref, .push_here => 64,
+            .merge, .rebase, .cherry_pick, .fetch, .commit, .autostash, .autostash_ref, .push_here, .many_refs => 64,
             else => 256,
         },
         .max_steps = 1_000_000,
@@ -972,6 +1012,10 @@ test "every crash: a ref update, reftable" {
 
 test "every crash: a ref update whose tables no merge follows, reftable" {
     try inFormatWith(.ref_update, .reftable, .kept, .{});
+}
+
+test "every crash: a transaction of many refs, files" {
+    try inFormat(.many_refs, .files);
 }
 
 test "every crash: a received pack and the ref that publishes it, files" {
