@@ -309,6 +309,29 @@ test "history drop takes a commit out, its descendants replayed onto its parent 
     }.f);
 }
 
+test "history drop of the tip moving HEAD alone leaves the dropped change staged, as git 2.56's" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]bool{ false, true }) |detached| {
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, script);
+                defer pair.deinit();
+                if (detached) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "--detach" });
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                try pair.git.exec(io, &.{ "history", "drop", "--update-refs=head", "HEAD" });
+                var dropped = try rewrite.drop(gpa, io, &repo, .{ .commit = "HEAD" }, .{ .who = who, .update_refs = .head, .grants = .none });
+                defer dropped.deinit();
+                try std.testing.expect(dropped.updated);
+                try expectSame(&pair, io);
+                try same(&pair, io, &.{ "status", "--porcelain=v1", "--untracked-files=all" });
+            }
+        }
+    }.f);
+}
+
 /// `main`: a filtered file as its filter stores it, `two` changing it,
 /// `three`.
 fn filteredScript(io: Io, repo: *testgit.Repo) anyerror!void {
