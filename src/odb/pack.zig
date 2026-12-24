@@ -2155,6 +2155,7 @@ pub const WriteOptions = struct {
     shared: fs.Shared = .umask,
     /// A cruft pack's object times: `pack-<name>.mtimes` is written beside
     /// it from them (`odb.mtimes`), as git's `pack-objects --cruft` does.
+    /// Without them an `.mtimes` that is there under the pack's name goes.
     /// Borrowed until `finish`.
     mtimes: ?*const Oid.Map(u32) = null,
     /// The files' names before `-<name>`: git's `pack-objects <base>`,
@@ -2929,11 +2930,17 @@ pub const Writer = struct {
             const rev_name = fileName(&rev_name_buf, w.options.prefix, text, ".rev");
             try fs.rename(io, w.dir.get(), t, rev_name);
         }
+        // One already there under this name is of a cruft pack of the same
+        // entries, which this pack no longer is: its times would let
+        // objects go that were wanted again.
+        var mtimes_name_buf: [file_name_len]u8 = undefined;
+        const mtimes_name = fileName(&mtimes_name_buf, w.options.prefix, text, ".mtimes");
         if (mtimes_temp) |t| {
-            var mtimes_name_buf: [file_name_len]u8 = undefined;
-            const mtimes_name = fileName(&mtimes_name_buf, w.options.prefix, text, ".mtimes");
             try fs.rename(io, w.dir.get(), t, mtimes_name);
-        }
+        } else w.dir.get().deleteFile(io, mtimes_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
         try fs.rename(io, w.dir.get(), idx_temp, idx_name);
         try syncNames(io, w.dir.get(), w.options.fsync);
 

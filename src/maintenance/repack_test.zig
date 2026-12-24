@@ -342,6 +342,45 @@ test "repack keeps, loosens, packs and drops what git's does, in both ref format
     try testgit.eachRefFormat(loosenedModesInFormat);
 }
 
+test "a pack with a cruft pack's name is no cruft pack when what it holds is reached again" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    // One object, so that its pack has one name whichever repack makes it.
+    const only = try blob(&repo, "let go and wanted again\n");
+    defer gpa.free(only);
+    const options: repack_mod.Options = .{ .mode = .cruft, .delete = true, .programs = null };
+    try repackNatively(&repo, options);
+    try expect.equal(@as(usize, 1), try countCruft(&repo));
+    var git = try testgit.Repo.copyOf(gpa, io, &repo);
+    defer git.deinit();
+
+    for ([_]*testgit.Repo{ &repo, &git }) |r| try r.exec(io, &.{ "update-ref", "refs/tags/wanted", only });
+    try repackNatively(&repo, options);
+    try git.exec(io, &.{ "repack", "-q", "-d", "--cruft" });
+    for ([_]*testgit.Repo{ &repo, &git }) |r| {
+        try expect.equal(@as(usize, 0), try countCruft(r));
+        try r.exec(io, &.{ "cat-file", "-e", only });
+    }
+}
+
+fn repackNatively(repo: *testgit.Repo, options: repack_mod.Options) !void {
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = try repack_mod.repack(gpa, io, &native, options);
+}
+
+/// How many cruft packs `repo` has.
+fn countCruft(repo: *testgit.Repo) !usize {
+    var dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".mtimes")) count += 1;
+    }
+    return count;
+}
+
 fn hook(repo: *testgit.Repo, now: i64) !void {
     _ = now;
     const old = try repo.line(io, &.{ "rev-parse", "--verify", "HEAD" });

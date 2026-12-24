@@ -197,6 +197,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
 - `Odb.makeDurable` syncs the loose copy of an object whose only pack a fetch or push under way holds, not that pack, which may be unpacked and deleted next.
 - `Odb.packLoose` in a repository without `objects/pack` makes that directory durable before the loose objects go.
+- A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
 
 ## [0.31.1] - 2026-12-23
 
