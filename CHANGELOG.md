@@ -195,6 +195,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A clone with a depth and a `reference` that holds the tips already is shallow, as in git: it asks the server where to cut, where it asked for nothing and showed the whole history.
 - A repository on this machine is found by its name without the `.git` it ends in, by `transport.local.Remote.open` and so by a fetch, a push, a clone and `transport.http_backend`, as git finds `/srv/project.git` at `/srv/project`.
 - The refs of the repositories an alternate borrows from itself are offered as `.have` and to a fetch's negotiation, and those an alternate hides, as git offers them; an alternate whose refs cannot be read offers none, where every fetch, and a clone with it as `reference`, failed.
+- Several remotes fetched at once with `transport.fetch.Options.missing` set each name the missing object apart, and no longer write one place together.
 
 ## [0.31.1] - 2026-12-23
 

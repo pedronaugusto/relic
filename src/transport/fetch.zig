@@ -3272,6 +3272,21 @@ test "the branch a working tree has checked out is not fetched into" {
     try expect.failure(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
 }
 
+test "fetches beside each other each name a missing object of their own" {
+    const gpa = testing.allocator;
+    var named: Oid = .zero(.sha1);
+    const options: Options = .{ .means = .none, .hooks = null, .who = test_who, .missing = &named };
+    var beside: [3]Apart = .{ .{}, .{}, .{} };
+    defer for (&beside) |*a| a.deinit();
+    const one = try beside[0].options(gpa, options);
+    const other = try beside[1].options(gpa, options);
+    try testing.expect(one.missing.? != other.missing.? and one.missing.? != &named and other.missing.? != &named);
+    const lost = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    one.missing.?.* = lost;
+    for (&beside) |*a| try a.merge(options);
+    try expect.equal(lost, named);
+}
+
 test "a boundary no memory is left for stays the one that was there" {
     const gpa = testing.allocator;
     const io = testing.io;
