@@ -29,6 +29,7 @@ const Grants = @import("../repo/grants.zig").Grants;
 const merging = @import("../commit/merging.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
 const pull = @import("../transport/pull.zig");
+const remove = @import("../stage/remove.zig");
 const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -2350,5 +2351,46 @@ test "update keeps out of a submodule's working tree what its sparse checkout le
             try expect.failure(error.FileNotFound, ours.git.dir.access(io, path, .{}));
         }
         try expectContent(gpa, io, ours.git.dir, "vendor/lib/in/kept", "new\n");
+    }
+}
+
+test "a submodule's .git directory that no repository opens in is kept by deinit and rm, forced too, as git keeps it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    const lib_url = try absolute(gpa, io, f.lib.dir);
+    defer gpa.free(lib_url);
+    for ([_][]const u8{ "HEAD", "refs" }) |damaged| {
+        var ours = try Clone.init(gpa, io, &f.super, false);
+        defer ours.deinit(io);
+        var theirs = try Clone.init(gpa, io, &f.super, false);
+        defer theirs.deinit(io);
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.dir.deleteDir(io, "vendor/lib");
+            try g.exec(io, &.{ "clone", "-q", lib_url, "vendor/lib" });
+            try g.exec(io, &.{ "submodule", "init", "-q" });
+            const path = try std.mem.concat(gpa, u8, &.{ "vendor/lib/.git/", damaged });
+            defer gpa.free(path);
+            try g.dir.deleteTree(io, path);
+            if (std.mem.eql(u8, damaged, "HEAD")) try g.writeFile(io, path, "");
+        }
+        var repo = try ours.open(gpa, io);
+        defer repo.deinit(io);
+        var refusal: submodule.Refusal = .{};
+        try expect.failure(error.NotARepository, submodule.deinit(gpa, io, &repo, .{ .force = true, .refusal = &refusal, .programs = null }));
+        try testing.expectEqualStrings("vendor/lib", refusal.path());
+        try expect.failure(error.NotARepository, remove.remove(gpa, io, &repo, .{ .pathspecs = &.{"vendor/lib"}, .force = true, .grants = .none }));
+        theirs.git.report_failures = false;
+        try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" }));
+        try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "rm", "-q", "-f", "vendor/lib" }));
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.dir.access(io, "vendor/lib/.git/objects", .{});
+            try expect.failure(error.FileNotFound, g.dir.access(io, ".git/modules/vendor/lib", .{}));
+            const staged = try g.line(io, &.{ "ls-files", "-s", "vendor/lib" });
+            defer gpa.free(staged);
+            try testing.expect(std.mem.startsWith(u8, staged, "160000 "));
+        }
+        try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
     }
 }

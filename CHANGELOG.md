@@ -183,6 +183,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.linked.remove` that was canceled can be asked again and finishes. It deleted the worktree's `.git` file among the first files, and every later call was then `error.CorruptWorktree`, with `force` too.
 - A fast-forward that needs a directory where a file is staged, or a file where files under it are, is `error.DirtyIndex` naming the staged one, before anything moves. It failed half way with `error.NotDir`, files already removed and rewritten, or left both in the index. git makes that move and drops the staged file; relic does not.
 - In a sparse checkout a conflict that keeps our version (they deleted what we changed, or both changed a binary file) writes the file into the working tree, as git does. It was in conflict with no file, and the next `git add -A` or `commit -a` recorded our change as a deletion.
+- `submodule.deinit` with `force` keeps a submodule's own `.git` directory that no repository opens in, its `HEAD` cut short by a crash say: `error.NotARepository` before any submodule is touched, as git dies there. It deleted the directory with its whole history. `submodule.absorbGitDirs` and a removal of the submodule refuse it too, and leave it where it is.
 
 ## [0.31.1] - 2026-12-23
 

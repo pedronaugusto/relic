@@ -1232,7 +1232,9 @@ pub const DeinitOutcome = struct {
 /// submodule is asked before anything is moved or removed, so a refusal
 /// leaves them all as they were. A `.git` directory inside a working tree
 /// that goes is moved into `modules/` first, as `absorbGitDirs` moves it,
-/// with those of the submodules inside.
+/// with those of the submodules inside. One no repository opens in, its
+/// `HEAD` damaged say, is `error.NotARepository`, `force` or not: it may be
+/// all there is of the history, and git stops there too.
 pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions) Self.Error!DeinitOutcome {
     var outcome: DeinitOutcome = .{};
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1249,6 +1251,7 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
     for (listing.entries) |entry| {
         if (entry.module == null) continue;
         try validatePath(io, wt, entry.path, entry.path, options.refusal, repo.settings().protect);
+        _ = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = entry.path }, options.refusal);
         if (options.force) continue;
         const on_disk = try fs.statAt(io, wt, entry.path);
         if (on_disk == null or on_disk.?.kind != .directory) continue;
@@ -1266,10 +1269,9 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
         const module = entry.module orelse continue;
         const on_disk = try fs.statAt(io, wt, entry.path);
         if (on_disk != null and on_disk.?.kind == .directory) {
-            const git_entry = try fs.statAt(io, wt, try arena.print("{s}/.git", .{entry.path}));
-            const in_place = git_entry != null and git_entry.?.kind == .directory;
+            const in_place = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = entry.path }, options.refusal);
             // `git rm -n` moves the ones nested in an absorbed submodule too.
-            if ((in_place or !options.force) and try gitlink.isRepository(gpa, io, wt, entry.path)) {
+            if (in_place or (!options.force and try gitlink.isRepository(gpa, io, wt, entry.path))) {
                 const absorbed = try absorbGitDirs(gpa, io, repo, .{ .paths = &.{entry.path}, .open = options.open, .refusal = options.refusal });
                 outcome.absorbed += absorbed.moved;
             }
@@ -1555,6 +1557,7 @@ fn absorbIn(
         const git_entry = (try fs.statAt(io, wt, dot_git)) orelse continue;
 
         if (git_entry.kind == .directory) {
+            _ = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = display }, options.refusal);
             const module = entry.module orelse return refuse(options.refusal, display, "", error.NoSubmoduleMapping);
             try relocate(arena, io, repo, module, entry.path, display, options.refusal);
             outcome.moved += 1;
@@ -1582,6 +1585,21 @@ fn absorbIn(
         defer sub.deinit(io);
         try absorbIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome);
     }
+}
+
+/// A submodule's path in its superproject, and as a refusal names it.
+const Place = struct { path: []const u8, display: []const u8 };
+
+/// Whether the submodule's `.git` is a directory: its repository, in place.
+/// One no repository opens in is refused rather than moved or removed, as
+/// git dies there with the directory as it was.
+fn inPlace(gpa: Allocator, io: Io, wt: Io.Dir, at: Place, refusal: ?*Refusal) Error!bool {
+    const dot_git = try std.mem.concat(gpa, u8, &.{ at.path, "/.git" });
+    defer gpa.free(dot_git);
+    const found = try fs.statAt(io, wt, dot_git) orelse return false;
+    if (found.kind != .directory) return false;
+    if (!try gitlink.isRepository(gpa, io, wt, at.path)) return refuse(refusal, at.display, "", error.NotARepository);
+    return true;
 }
 
 /// Move `<path>/.git` to `modules/<name>` and connect the two.
