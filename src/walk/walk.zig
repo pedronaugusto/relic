@@ -291,7 +291,16 @@ pub const Walk = struct {
             if (n.uninteresting) p.uninteresting = true;
             // git passes its flag to the parents of a commit it keeps.
             if (n.ancestry and !n.uninteresting) p.ancestry = true;
-            try walk.parse(io, p);
+            walk.parse(io, p) catch |err| switch (err) {
+                // git's `process_parents` passes over a parent that is not
+                // here below a hidden commit: nothing there is wanted.
+                error.ObjectNotFound => {
+                    if (!n.uninteresting) return err;
+                    if (walk.exclude_first_parent_only) break;
+                    continue;
+                },
+                else => |e| return e,
+            };
             if (n.uninteresting and p.parents.len != 0) try walk.markParentsUninteresting(p);
             try walk.enqueue(p);
             if (walk.first_parent and !n.uninteresting) break;

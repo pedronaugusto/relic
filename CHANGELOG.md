@@ -132,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A history walk passes over a missing parent of a hidden commit, as `git rev-list` does, so a bundle, a patch series or a count that leaves such a commit out is made. It failed with `ObjectNotFound`.
 - `rev_walk.object.walk.countObjects` counts without a bitmap what it counts with one, and what `git rev-list --objects --count` does: a file at a second path that a directory of the hidden side holds is not new, nor is a tag named on the hidden side. `rev_walk.object.walk.missing` leaves out such a tag too.
 - A clone filtered by `tree:<depth>` whose commits are here already, from a `reference` repository, a bundle or a remote helper, is made: a tree the filter left out is the remote's to send. It failed with `MissingObject` and the destination was removed.
 - `bisect.run` tries its command on a good commit the first time it exits 126 or 127, whichever run that is, as git does. It did so on the first run alone, and a script missing from later commits made them bad.
