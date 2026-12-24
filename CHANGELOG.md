@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A mail's subject that starts with a great many colons, `Re:` or brackets is cleaned in one pass. Each was taken off by moving the rest of the subject.
 - A `grep.patternType` git does not know is `error.UnknownPatternType`, as git dies on it. It was taken for `basic`.
 - `grep` with `recurse_submodules` closes a submodule's repository when memory runs out right after it is opened. It stayed open.
 - `grep` takes any `after`, `maxInt(usize)` for everything after a match among them. The sum overflowed.
