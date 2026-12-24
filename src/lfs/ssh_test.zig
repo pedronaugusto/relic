@@ -730,11 +730,20 @@ test "cached SSH lock connection refuses pipe failure and cancellation without r
         const path = "lfs/cache/locks/refs/heads/main/remote";
         const previous = "[{\"id\":\"old\",\"path\":\"old.bin\"}]\n";
         try repo.commonDirectory().writeFile(io, .{ .sub_path = path, .data = previous });
-        const plan = [_]shakedown.FaultIo.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = case.call, .n = 1 } }, .fault = .{ .fail = case.fault } }};
+        // The cache is read before the connection is.
+        const cache_calls = blk: {
+            const counted = try shakedown.FaultIo.init(gpa, io, .{});
+            defer counted.deinit();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            _ = try lfslocks.Cache.read(arena.allocator(), counted.io(), server.store(), "refs/heads/main");
+            break :blk counted.count(case.call);
+        };
+        const plan = [_]shakedown.FaultIo.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = case.call, .n = @intCast(cache_calls + 1) } }, .fault = .{ .fail = case.fault } }};
         const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
         defer faults.deinit();
         try expect.failure(case.expected, lfslocks.list(faults.io(), server, &repo, .{}, .{ .ref = "refs/heads/main" }));
-        try testing.expect(faults.count(case.call) > 0);
+        try testing.expect(faults.count(case.call) > cache_calls);
         const after = try repo.commonDirectory().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(after);
         try testing.expectEqualStrings(previous, after);

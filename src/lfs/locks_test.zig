@@ -743,3 +743,57 @@ test "a lock names the branch the current one pushes to, as git-lfs names it" {
     listed.deinit();
     try repo.commonDirectory().access(io, caches ++ "/HEAD/remote", .{});
 }
+
+test "a lock taken while another writer has the cache is kept beside that writer's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+    defer repo.deinit(io);
+    const server = try pair.open(&repo);
+    defer server.deinit(io);
+    const common = repo.commonDirectory();
+
+    // Another process has taken y.bin and is about to say so.
+    try common.createDirPath(io, "lfs/cache/locks/refs/heads/main");
+    var other = try fs.LockFile.open(gpa, io, common, .{ .sub_path = "lfs/cache/locks", .buffer = &.{} }, .{ .sync = .none });
+    var other_held = true;
+    defer if (other_held) other.deinit(io);
+    const Taking = struct {
+        fn run(a: Allocator, task_io: Io, s: *lfsapi.Server, r: *repo_mod.Repository) lfslocks.Error!lfslocks.Acquired {
+            return lfslocks.lock(a, task_io, s, r, .{ .path = "x.bin" });
+        }
+    };
+    var taking = try io.concurrent(Taking.run, .{ arena, io, server, &repo });
+    var awaited = false;
+    defer if (!awaited) {
+        if (taking.cancel(io)) |_| {} else |_| {}
+    };
+    // Once the server has given x.bin the cache is all that is left to do.
+    for (0..2000) |_| {
+        const listing = try fx.server.lockListing(gpa);
+        defer gpa.free(listing);
+        if (std.mem.find(u8, listing, "x.bin ada\n") != null) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestUnexpectedResult;
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try common.writeFile(io, .{
+        .sub_path = "lfs/cache/locks/refs/heads/main/taken",
+        .data = "[{\"id\":\"y\",\"path\":\"y.bin\",\"locked_at\":\"2026-09-24T10:00:00Z\"}]\n",
+    });
+    other.deinit(io);
+    other_held = false;
+    const taken = taking.await(io);
+    awaited = true;
+    try testing.expect((try taken) == .locked);
+
+    var table = try lfslocks.Table.cached(gpa, io, server.store(), "refs/heads/main");
+    defer table.deinit();
+    try testing.expect(table.find("x.bin") != null);
+    try testing.expect(table.find("y.bin") != null);
+}
