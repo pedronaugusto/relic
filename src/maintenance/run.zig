@@ -601,7 +601,7 @@ pub fn register(gpa: Allocator, io: Io, repo: *Repository, options: RegisterOpti
 pub fn unregister(gpa: Allocator, io: Io, repo: *Repository, options: RegisterOptions) Self.RegisterError!void {
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try maintenancePath(io, repo, &path_buf);
-    const text = (try fs.readFileAlloc(gpa, io, options.dir.get(), options.sub_path, 1 << 24)) orelse "";
+    const text = (try fs.readFileAlloc(gpa, io, options.dir.get(), options.sub_path, config_mod.max_file_bytes)) orelse "";
     defer if (text.len != 0) gpa.free(text);
     var file = try config_mod.Config.parseText(gpa, text, .global);
     defer file.deinit();

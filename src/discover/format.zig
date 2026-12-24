@@ -53,14 +53,11 @@ pub const Error = error{
 /// Errors from reading the format of a repository on the disk.
 pub const ReadError = Error || config_mod.ParseError || aegis.own.ReadFileError;
 
-/// The largest repository configuration read for its format.
-const max_config_bytes = 1 << 24;
-
 /// Read `config` in `common_dir`, the repository's own and nothing it
 /// includes, and decide the format from it. A repository with no
 /// `config` is a version 0 repository with SHA-1 names and loose refs.
 pub fn read(gpa: Allocator, io: Io, common_dir: Io.Dir, diagnostic: ?*Diagnostic) Self.ReadError!Format {
-    const text = (try fs.readFileAlloc(gpa, io, common_dir, "config", max_config_bytes)) orelse return .{};
+    const text = (try fs.readFileAlloc(gpa, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
     defer gpa.free(text);
     return parse(gpa, text, diagnostic);
 }

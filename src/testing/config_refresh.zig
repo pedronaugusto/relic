@@ -113,6 +113,38 @@ test "a global file the caller named is read again, whether or not it was there 
     try expectValue(&repo, "user.email", null);
 }
 
+test "a configuration file of any size open reads is read again by a refresh" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    // One comment longer than any limit below `max_file_bytes` there was.
+    const comment = try gpa.alloc(u8, (16 << 20) + 4096);
+    defer gpa.free(comment);
+    @memset(comment, '#');
+    comment[comment.len - 1] = '\n';
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = comment });
+    try git.exec(io, &.{ "config", "user.name", "Ada" });
+    const own = try git.dir.readFileAlloc(io, ".git/config", gpa, .unlimited);
+    defer gpa.free(own);
+    const long = try std.mem.concat(gpa, u8, &.{ comment, own });
+    defer gpa.free(long);
+    try git.writeFile(io, ".git/config", long);
+    const read = try git.line(io, &.{ "config", "user.name" });
+    defer gpa.free(read);
+    try testing.expectEqualStrings("Ada", read);
+
+    var repo = try Repository.open(gpa, io, git.dir, .{
+        .discover = false,
+        .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" } },
+    });
+    defer repo.deinit(io);
+    try expectValue(&repo, "user.name", "Ada");
+    try testing.expect(!try repo.refreshConfig(io, .{}));
+}
+
 test "a configuration the repository can no longer be opened with is refused, and the one held is kept" {
     const gpa = testing.allocator;
     const io = testing.io;

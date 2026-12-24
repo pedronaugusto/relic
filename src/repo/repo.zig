@@ -1412,7 +1412,7 @@ pub const Repository = struct {
                 defer from.close(io);
                 try copyTemplate(gpa, io, from, git_dir, shared);
             }
-            if (try fs.readFileAlloc(gpa, io, git_dir, "config", 1 << 20)) |text| {
+            if (try fs.readFileAlloc(gpa, io, git_dir, "config", config_mod.max_file_bytes)) |text| {
                 defer gpa.free(text);
                 var template_config = try config_mod.Config.parseText(gpa, text, .local);
                 defer template_config.deinit();
@@ -1562,7 +1562,7 @@ pub const Repository = struct {
     /// none. A template that is not is neither copied nor read: its
     /// configuration is not the new repository's.
     pub fn templateUsable(gpa: Allocator, io: Io, template: Io.Dir) ErrorNamespace.Error!bool {
-        const text = (try fs.readFileAlloc(gpa, io, template, "config", 1 << 20)) orelse return true;
+        const text = (try fs.readFileAlloc(gpa, io, template, "config", config_mod.max_file_bytes)) orelse return true;
         defer gpa.free(text);
         var config = config_mod.Config.parseText(gpa, text, .local) catch return false;
         defer config.deinit();

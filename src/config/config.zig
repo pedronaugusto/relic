@@ -724,7 +724,7 @@ pub const Config = struct {
     /// the cheap part. Nothing is parsed and nothing is kept.
     pub fn isStale(config: *const Config, io: Io) IsStaleError!bool {
         for (config.read.items) |r| {
-            const now = try fs.readFileAlloc(config.gpa, io, r.dir.get(), r.sub_path, 1 << 24);
+            const now = try fs.readFileAlloc(config.gpa, io, r.dir.get(), r.sub_path, max_file_bytes);
             defer if (now) |b| config.gpa.free(b);
             const was = r.digest orelse {
                 if (now != null) return true;
