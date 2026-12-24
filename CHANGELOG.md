@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: the checksum of its shared file is always taken, and the file is named by it.
+
 ## [0.31.1] - 2026-12-23
 
 ### Fixed
