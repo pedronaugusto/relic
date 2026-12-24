@@ -697,3 +697,49 @@ test "taking a lock leaves what is cached of other people's, and is no listing b
     try expect.equal(@as(?bool, false), table.find("y.bin").?.ours);
     try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
 }
+
+test "a lock names the branch the current one pushes to, as git-lfs names it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    try fx.gitIn(pair.ours, &.{ "remote", "add", "other", "https://example.invalid/other.git" });
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "-b", "work", "origin/main" });
+    const Case = struct { settings: []const [2][]const u8, ref: []const u8 };
+    const cases = [_]Case{
+        .{ .settings = &.{}, .ref = "refs/heads/main" },
+        .{ .settings = &.{.{ "push.default", "upstream" }}, .ref = "refs/heads/main" },
+        .{ .settings = &.{.{ "push.default", "current" }}, .ref = "refs/heads/work" },
+        // Under simple only the branch's own remote has a branch it tracks.
+        .{ .settings = &.{ .{ "push.default", "simple" }, .{ "branch.work.remote", "other" } }, .ref = "refs/heads/work" },
+        .{ .settings = &.{.{ "push.default", "tracking" }}, .ref = "refs/heads/main" },
+    };
+    const caches = "lfs/cache/locks";
+    for (cases) |case| {
+        for (case.settings) |setting| try fx.gitIn(pair.ours, &.{ "config", setting[0], setting[1] });
+        const cached = try gpa.print("{s}/{s}/remote", .{ caches, case.ref });
+        defer gpa.free(cached);
+        var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+        defer repo.deinit(io);
+        const common = repo.commonDirectory();
+        // Each keeps its listing under the ref it named.
+        try common.deleteTree(io, caches);
+        try fx.gitIn(pair.ours, &.{ "lfs", "locks", "--remote", "origin" });
+        try common.access(io, cached, .{});
+        try common.deleteTree(io, caches);
+        const server = try pair.open(&repo);
+        defer server.deinit(io);
+        var listed = try lfslocks.list(io, server, &repo, .{}, .{});
+        listed.deinit();
+        try common.access(io, cached, .{});
+    }
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "--detach" });
+    var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+    defer repo.deinit(io);
+    const server = try pair.open(&repo);
+    defer server.deinit(io);
+    var listed = try lfslocks.list(io, server, &repo, .{}, .{});
+    listed.deinit();
+    try repo.commonDirectory().access(io, caches ++ "/HEAD/remote", .{});
+}

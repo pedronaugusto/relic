@@ -2722,7 +2722,7 @@ pub const Server = struct {
     }
 };
 
-/// Errors from `downloadRef`.
+/// Errors from `downloadRef` and `lockRef`.
 pub const DownloadRefError = Error || refs_mod.ReadError;
 
 /// The ref git-lfs names in every download's batch, whatever the download
@@ -2739,6 +2739,27 @@ pub fn downloadRef(gpa: Allocator, io: Io, repo: *repo_mod.Repository, settings:
     const key = try a.print("branch.{s}.merge", .{head.name["refs/heads/".len..]});
     if (try settings.get(a, key)) |merge| return gpa.dupe(u8, merge);
     return gpa.dupe(u8, head.name);
+}
+
+/// The ref git-lfs names when it takes, lists or gives back a lock at
+/// `remote`: the one a push of the branch `HEAD` is on goes to there. Under
+/// `push.default` `upstream` or `tracking` that is `branch.<name>.merge`,
+/// and under `simple`, the default, too when `remote` is the branch's own;
+/// otherwise, and where there is no such setting, it is the branch. `HEAD`
+/// when it is detached. The result is in `arena`.
+pub fn lockRef(arena: Allocator, io: Io, repo: *repo_mod.Repository, settings: *const Settings, remote: []const u8) DownloadRefError![]const u8 {
+    const branch = (try repo.refStore().currentBranch(arena, io)) orelse return "HEAD";
+    const local = try arena.print("refs/heads/{s}", .{branch});
+    const default = (try settings.get(arena, "push.default")) orelse "simple";
+    const tracks = if (std.mem.eql(u8, default, "upstream") or std.mem.eql(u8, default, "tracking"))
+        true
+    else if (std.mem.eql(u8, default, "simple"))
+        std.mem.eql(u8, (try settings.get(arena, try arena.print("branch.{s}.remote", .{branch}))) orelse "", remote)
+    else
+        false;
+    if (!tracks) return local;
+    const merge = (try settings.get(arena, try arena.print("branch.{s}.merge", .{branch}))) orelse return local;
+    return if (merge.len != 0) merge else local;
 }
 
 fn expandHome(arena: Allocator, path: []const u8, environ: ?*const std.process.Environ.Map) Allocator.Error![]const u8 {

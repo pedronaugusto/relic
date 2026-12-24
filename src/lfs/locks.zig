@@ -372,7 +372,8 @@ pub const Options = struct {
     /// Break a lock owned by someone else during unlock.
     force: bool = false,
     /// The ref the lock is for, as git-lfs names it: `refs/heads/main`.
-    /// `null` takes the branch `HEAD` is on, or none when it is on none.
+    /// `null` takes the one git-lfs would: the branch at the remote that the
+    /// current one pushes to, or `HEAD` when it is detached.
     ref: ?[]const u8 = null,
 };
 
@@ -413,14 +414,10 @@ pub const Listing = struct {
     }
 };
 
-/// The ref a lock request names: the caller's, else the branch `HEAD` is
-/// on, which is where git-lfs's `git lfs lock` takes it from when the
-/// branch pushes to a branch of its own name.
-fn refFor(arena: Allocator, io: Io, repo: *Repository, options: Options) Error!?[]const u8 {
-    if (options.ref) |r| return r;
-    const branch = (try repo.refStore().currentBranch(arena, io)) orelse return null;
-    const ref = try arena.print("refs/heads/{s}", .{branch});
-    return ref;
+/// The ref a lock request to `server` names: the caller's, else git-lfs's,
+/// `lfsapi.lockRef`.
+fn refFor(arena: Allocator, io: Io, server: *const lfsapi.Server, repo: *Repository, options: Options) Error![]const u8 {
+    return options.ref orelse lfsapi.lockRef(arena, io, repo, &server.settings, server.remote);
 }
 
 fn writeRef(s: *std.json.Stringify, ref: ?[]const u8) Io.Writer.Error!void {
@@ -440,7 +437,7 @@ pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
     const path = with.path;
     const options = with.request;
     try checkPath(path);
-    const ref = try refFor(arena, io, repo, options);
+    const ref = try refFor(arena, io, server, repo, options);
     if (try server.client.sshTransfer(io, .upload)) |t| {
         const acquired = try sshLock(arena, io, server, t, path, ref);
         switch (acquired) {
@@ -502,7 +499,7 @@ pub fn unlock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repositor
 
 /// `unlock`, for the lock on `asked` when the caller named the path.
 fn unlockAsked(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, id: []const u8, asked: ?[]const u8, force: bool, options: Options) Self.Error!Lock {
-    const ref = try refFor(arena, io, repo, options);
+    const ref = try refFor(arena, io, server, repo, options);
     if (try server.client.sshTransfer(io, .upload)) |t| {
         const released = try sshUnlock(arena, io, server, t, id, ref);
         try gaveBack(arena, io, server, repo, released, asked, id);
@@ -621,7 +618,7 @@ pub fn list(io: Io, server: *lfsapi.Server, repo: *Repository, filter: Filter, o
     var out: Listing = .{ .arena = .init(server.gpa), .locks = &.{} };
     errdefer out.arena.deinit();
     const arena = out.arena.allocator();
-    const ref = try refFor(arena, io, repo, options);
+    const ref = try refFor(arena, io, server, repo, options);
     var locks: std.ArrayList(Lock) = .empty;
     var cursor: ?[]const u8 = null;
     var pages: Pagination = .{};
@@ -692,7 +689,7 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
     var out: Verified = .{ .arena = .init(server.gpa), .ours = &.{}, .theirs = &.{} };
     errdefer out.arena.deinit();
     const arena = out.arena.allocator();
-    const ref = try refFor(arena, io, repo, options);
+    const ref = try refFor(arena, io, server, repo, options);
     var ours: std.ArrayList(Lock) = .empty;
     var theirs: std.ArrayList(Lock) = .empty;
     var cursor: ?[]const u8 = null;
@@ -1306,7 +1303,11 @@ pub fn fixWriteFlags(gpa: Allocator, io: Io, repo: *Repository, fix: Fix) Self.E
     const arena = arena_state.allocator();
     var store_settings = try lfs.Lfs.load(gpa, &settings, .{ .common_dir = .of(repo.commonDirectory()), .shared = repo.sharedPermissions() });
     defer store_settings.deinit();
-    const ref = try refFor(arena, io, repo, fix.request);
+    const ref = fix.request.ref orelse blk: {
+        const branch = try repo.refStore().currentBranch(arena, io);
+        const remote = try lfsapi.defaultRemote(arena, &settings, branch, .upload);
+        break :blk try lfsapi.lockRef(arena, io, repo, &settings, remote);
+    };
     const holding: Holding = try .load(arena, io, &store_settings.store, ref);
     var lockables = try Lockables.load(io, repo);
     defer lockables.deinit();

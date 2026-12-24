@@ -116,6 +116,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
+- `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
 
 ### Changed
 
@@ -170,6 +171,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.server.Transfer` asks for an object again when the store holds it at another length, as the HTTP API did; the push succeeded and left the damaged file.
 - `relic_lfs.server` refuses a lock on a path longer than 4096 bytes, and one more lock than its list can hold; a path over 64 KiB ended every listing over ssh, and a list past 64 MiB could not be read again.
 - An empty `lfs.storage`, or one with no value, is git-lfs's default store, `.git/lfs`; objects were looked for, and written, at the root of the file system.
+- `relic_lfs.locks` names the ref git-lfs names when `Options.ref` is null: `branch.<name>.merge` where `push.default` has the branch push there, and `HEAD` when it is detached. Each now shows the locks the other listed.
 
 ## [0.31.1] - 2026-12-23
 
