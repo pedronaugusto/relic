@@ -211,6 +211,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `transport.credential.Session` filled again after a helper answered with a `url` that cannot be read, or after its own parts could not be read for want of memory, asks again; it unwrapped a protocol it did not have. One made of lines that name no protocol or host is `error.CredentialIncomplete`, as git refuses to work with it.
 - An askpass program that is gone or cannot be started leaves the question to the caller's `transport.credential.Asker`, as git goes on to the terminal, where the whole fill failed with `error.FileNotFound`, and over HTTP with `error.AuthenticationFailed`.
 - The credential cache daemon looks at its socket's directory again when another made it first, and refuses one that is open to others (`error.SocketDirectoryTooOpen`), where it took any.
+- `transport.fetch.negotiateOnly`, and a push under `push.negotiate`, return `error.RemoteError` with the server's words when it gives up among its acknowledgments, as a fetch does, where they returned `error.ProtocolError` with none.
 
 ## [0.31.1] - 2026-12-23
 
