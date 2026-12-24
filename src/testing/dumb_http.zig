@@ -517,6 +517,66 @@ test "dumb HTTP: a listed pack whose index is gone or is none, and a listing or 
     }
 }
 
+test "dumb HTTP: a .gitattributes or .gitmodules in another pack than the tree that names it, or loose, clones as git's dumb client clones it, and is checked once it is here" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    try source.writeFile(io, ".gitattributes", "*.txt text\n");
+    try source.writeFile(io, ".gitmodules", "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n");
+    try source.exec(io, &.{ "add", "." });
+    try source.exec(io, &.{ "commit", "-q", "-m", "named" });
+    const two = try s.publish(io, &source, "two.git");
+    _ = try s.git(io, &.{ "-C", two, "repack", "-a", "-d", "-q" });
+    const loose = try publishLoose(s, io, &source, "loose.git");
+    try testremote.addCommits(gpa, io, &source, 10, 1);
+    for ([_][]const u8{ two, loose }) |served| {
+        try source.exec(io, &.{ "push", "-q", served, "HEAD:main" });
+        // The new objects alone go to a pack, whose trees name the blobs.
+        const new = try s.git(io, &.{ "-C", served, "rev-list", "--objects", "--no-object-names", "main", "^main~1" });
+        _ = try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "pack-objects", "-q", try std.Io.Dir.path.join(s.arena(), &.{ served, "objects", "pack", "pack" }) }, new, true);
+        _ = try s.git(io, &.{ "-C", served, "prune-packed", "-q" });
+        _ = try s.git(io, &.{ "-C", served, "update-server-info" });
+    }
+    for ([_][]const u8{ "two.git", "loose.git" }) |name| {
+        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .hooks = null, .who = who });
+        try expectSameClone(s, io, made.theirs, made.ours, false);
+    }
+}
+
+test "dumb HTTP: what comes loose is checked as a pack's objects are: a tree with a .git entry and a .gitmodules whose URL is an option are refused, and refused again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    for ([_]struct { name: []const u8, entry: []const u8, text: []const u8, refused: anyerror }{
+        .{ .name = "dotgit.git", .entry = ".git", .text = "x\n", .refused = error.MalformedTree },
+        .{ .name = "modules.git", .entry = ".gitmodules", .text = "[submodule \"lib\"]\n\tpath = lib\n\turl = -u./x\n", .refused = error.MalformedBlob },
+    }) |case| {
+        const served = try publishLoose(s, io, &source, case.name);
+        const blob = std.mem.trimEnd(u8, try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "hash-object", "-w", "--stdin" }, case.text, true), "\n");
+        const tree = std.mem.trimEnd(u8, try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "mktree" }, try s.arena().print("100644 blob {s}\t{s}\n", .{ blob, case.entry }), true), "\n");
+        const commit = std.mem.trimEnd(u8, try s.git(io, &.{ "-C", served, "commit-tree", "-m", "odd", "-p", "main", tree }), "\n");
+        _ = try s.git(io, &.{ "-C", served, "update-ref", "refs/heads/main", commit });
+
+        const made = try s.target(io, case.name);
+        var dir = made.dir;
+        defer dir.close(io);
+        _ = try s.git(io, &.{ "init", "-q", "--initial-branch=main", made.path });
+        _ = try s.git(io, &.{ "-C", made.path, "remote", "add", "origin", try s.url(case.name) });
+        for (0..2) |_| {
+            var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+            defer repo.deinit(io);
+            try expect.failure(case.refused, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+            try testing.expectEqualStrings("", try s.git(io, &.{ "-C", made.path, "for-each-ref" }));
+        }
+    }
+}
+
 test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as git's dumb client asks for them" {
     const gpa = testing.allocator;
     const io = testing.io;

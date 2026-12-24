@@ -160,6 +160,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does. An index that was none was freed twice.
+- A fetch over dumb HTTP checks loose commits, trees and tags with the same rules as a pack's, and the `.gitmodules` and `.gitattributes` trees name once every object is here. The first went unchecked, and a clone failed with `error.MalformedBlob` where such a file was in another pack than the tree that names it.
 
 ## [0.31.1] - 2026-12-23
 

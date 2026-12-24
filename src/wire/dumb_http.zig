@@ -12,9 +12,13 @@
 //! that, or on any other failure, the pack `objects/info/packs` names that
 //! holds it is downloaded and indexed, at the repository and then at each
 //! alternate. An index that cannot be had or read is passed over, and a
-//! listing or a pack that cannot leaves the object to the next place.
-//! Nothing is pushed and no depth is taken, as git's dumb
-//! transport neither pushes (git does over WebDAV) nor deepens.
+//! listing or a pack that cannot leaves the object to the next place. What
+//! a fetch receives is checked as every fetch's is, though git's dumb
+//! client checks none of it: each commit, tree and tag before it is kept,
+//! and the `.gitmodules` and `.gitattributes` trees name once everything is
+//! here, since another pack may bring them. Nothing is pushed and no depth
+//! is taken, as git's dumb transport neither pushes (git does over WebDAV)
+//! nor deepens.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +31,7 @@ const policy = @import("policy.zig");
 const url_mod = @import("url.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
+const fsck = @import("../object/fsck.zig");
 const odb_mod = @import("../odb/odb.zig");
 const pack = @import("../odb/pack.zig");
 const index_pack = @import("../odb/index_pack.zig");
@@ -245,14 +250,28 @@ pub const Remote = struct {
 
     /// Bring every object `wants` reaches that `db` lacks, short of what
     /// `tips` — the local refs — reach, as git's walker does.
+    ///
+    /// The blobs trees name as `.gitmodules` and `.gitattributes` are checked
+    /// once the walk is over, unless `receive.found` takes them.
     pub fn fetch(r: *Remote, io: Io, db: *odb_mod.Odb, wants: []const Oid, tips: []const Oid, receive: index_pack.Options) Self.Error!Fetched {
-        var walk: Walk = .{ .r = r, .io = io, .db = db, .receive = receive };
+        var found: fsck.Found = .{};
+        defer found.deinit(db.allocator());
+        var receiving = receive;
+        if (receive.fsck != null and receive.found == null) receiving.found = &found;
+        var walk: Walk = .{ .r = r, .io = io, .db = db, .receive = receiving };
         defer walk.deinit();
         // What the walk never came to.
         defer r.early.clear(io);
         for (tips) |tip| try walk.markComplete(tip);
         for (wants) |want| try walk.process(want);
         try walk.loop();
+        if (receive.fsck) |rules| try index_pack.checkFound(r.gpa, io, db, &found, .{
+            .rules = rules,
+            .promised = receive.promised,
+            .warnings = receive.warnings,
+            .diagnostics = receive.diagnostics,
+            .max_object_bytes = receive.max_object_bytes,
+        });
         return walk.fetched;
     }
 };
@@ -523,6 +542,10 @@ const Walk = struct {
                 for (rev_walk.parentsOf(w.db, oid, commit.parents)) |parent| try w.process(parent);
             },
             .tree => {
+                // Whatever brought it: a fetch refused for a blob a tree
+                // names leaves the tree here, and the next is refused too.
+                // The tree was checked as it came.
+                if (w.receive.fsck) |rules| _ = try fsck.inspect(w.db.allocator(), rules, .{ .kind = w.r.kind, .oid = oid, .type = .tree, .bytes = found.bytes }, .{ .found = w.receive.found });
                 var it = object.Tree.parse(w.r.kind, found.bytes).iterate();
                 while (try it.next()) |entry| {
                     // A submodule's commit is not the superproject's.
@@ -613,7 +636,7 @@ fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: inde
         defer lane.end(io);
         switch (taken.answer) {
             .ok => if (lane.early.body(io, &lane.buffer)) |body| {
-                if (try writeLoose(io, db, oid, body) == .written) {
+                if (try writeLoose(io, db, oid, body, receive) == .written) {
                     fetched.loose += 1;
                     return;
                 }
@@ -642,7 +665,7 @@ fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: inde
             continue;
         };
         // Inflated and named as it is written, git's `http_object_request`.
-        switch (try writeLoose(io, db, oid, body)) {
+        switch (try writeLoose(io, db, oid, body, receive)) {
             .written => {
                 fetched.loose += 1;
                 return;
@@ -692,8 +715,9 @@ fn loosePath(buf: *LoosePath, oid: Oid) []const u8 {
 
 /// A loose object's file, `body`, inflated and written as `oid`. A read
 /// that fails is a corrupt object, unless the body's end settles it as a
-/// cancel.
-fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd) Self.Error!Loose {
+/// cancel. A commit, a tree or a tag is checked with `receive`'s rules
+/// before it is written.
+fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd, receive: index_pack.Options) Self.Error!Loose {
     var window: [(1 << 15) + 4096]u8 = undefined;
     var inflate = warp.Inflate.Reader.init(body.reader(), &window, .{}) catch aegis.assert.never("zlib's default window, and the buffer holds it and a read");
     const in = &inflate.interface;
@@ -715,6 +739,32 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd) Self.E
     const parsed = object.parseHeader(header_buf[0..header_len]) catch return .corrupt;
     const t = parsed.header.type;
     const size = parsed.header.size;
+    var held: std.ArrayList(u8) = .empty;
+    defer held.deinit(db.allocator());
+    var checked: Io.Reader = undefined;
+    const content = if (t == .blob or receive.fsck == null) in else whole: {
+        if (size > receive.max_object_bytes.raw()) return refuse(receive, error.ObjectTooLarge, oid, null);
+        const len = std.math.cast(usize, size) orelse return refuse(receive, error.ObjectTooLarge, oid, null);
+        in.appendRemaining(db.allocator(), &held, .limited(len +| 1)) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.StreamTooLong => .corrupt,
+            error.ReadFailed => switch (body.settle(error.ReadFailed)) {
+                error.Canceled => error.Canceled,
+                error.ReadFailed => .corrupt,
+            },
+        };
+        if (held.items.len != len) return .corrupt;
+        if (!hash.Hasher.object(oid.kind, t.name(), held.items).eql(oid)) return .corrupt;
+        var to_warnings: fsck.ToWarnings = .{ .warnings = receive.warnings };
+        if (try fsck.inspect(db.allocator(), receive.fsck.?, .{ .kind = oid.kind, .oid = oid, .type = t, .bytes = held.items }, .{ .sink = if (receive.warnings != null) to_warnings.sink() else null })) |finding| return refuse(receive, switch (t) {
+            .commit => error.MalformedCommit,
+            .tree => error.MalformedTree,
+            .tag => error.MalformedTag,
+            .blob => unreachable,
+        }, oid, finding.problem);
+        checked = .fixed(held.items);
+        break :whole &checked;
+    };
     var stream: odb_mod.ObjectStream = undefined;
     try db.writeStream(io, t, size, &stream);
     stream.expected = oid;
@@ -722,7 +772,7 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd) Self.E
     defer if (!finished) stream.abort(io) else stream.deinit(io);
     // The stream holds the header's size: a byte past it fails the write,
     // one short of it `finish`.
-    _ = in.streamRemaining(stream.writer()) catch |err| switch (err) {
+    _ = content.streamRemaining(stream.writer()) catch |err| switch (err) {
         error.ReadFailed => switch (body.settle(error.ReadFailed)) {
             error.Canceled => return error.Canceled,
             error.ReadFailed => return .corrupt,
@@ -738,6 +788,12 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd) Self.E
     };
     finished = true;
     return .written;
+}
+
+/// `err`, with the object and the problem behind it where `receive` asks.
+fn refuse(receive: index_pack.Options, err: Self.Error, oid: Oid, problem: ?fsck.Problem) Self.Error {
+    if (receive.diagnostics) |d| d.* = .{ .oid = oid, .problem = problem };
+    return err;
 }
 
 /// The pack at base `i` that holds `oid`, downloaded and indexed through
