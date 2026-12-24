@@ -384,6 +384,7 @@ fn interrupted(c: *Comparison, case: *shakedown.Case) anyerror!void {
         const push = try op.typed(arena);
         var said = try base.repo.capture(io, push);
         said.deinit(arena);
+        try base.readMarks(arena, io);
         try script.git(push);
         op = .{ .stash_pop = .{ .index = with_index } };
     }

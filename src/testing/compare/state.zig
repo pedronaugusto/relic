@@ -217,7 +217,8 @@ pub const State = struct {
     submodule: Submodule,
     /// The other branch grew from this one, which may move forward to it.
     ahead: bool,
-    /// Whether the index knows the files' times, or every one is read.
+    /// Whether the index knows the files' times, or every one is read. It
+    /// knows them wherever a path is marked assume-unchanged.
     refreshed: bool,
     drawn: [places.len]At,
 
