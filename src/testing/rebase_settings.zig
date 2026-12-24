@@ -542,3 +542,76 @@ test "a reword or a squash refused its message stands applied, and going on keep
         try expectSame(&pair, io);
     }
 }
+
+test "a command with a line break in it is refused before anything is written, as git refuses it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, settingsScript);
+    defer pair.deinit();
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const main = try history.oidOf(gpa, io, &pair.ours, "main");
+    // Changes an autostash would put aside.
+    try pair.ours.writeFile(io, "a", "changed");
+    for ([_][]const u8{ "true\ntrue", "", " \t" }) |command| {
+        const options: rebase.Options = .{ .who = who, .exec = &.{ "true", command }, .autostash = true, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none } };
+        try expect.failure(error.InvalidExecCommand, rebase.start(gpa, io, &repo, main, options));
+        try expect.failure(error.InvalidExecCommand, rebase.plan(gpa, io, &repo, main, options));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+        const kept = try pair.ours.readFile(io, "a");
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("changed", kept);
+        try history.gitMayFail(io, &pair.git, &.{ "rebase", "--exec", command, "main" });
+        try expect.failure(error.FileNotFound, pair.git.dir.access(io, ".git/rebase-merge", .{}));
+    }
+}
+
+test "what rebase.instructionFormat puts on lines of its own are lines of the sheet, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |merges| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, settingsScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "rebase.instructionFormat", "%s%nexec echo ran >> .git/exec-log");
+        }
+        try pair.git.exec(io, if (merges) &.{ "rebase", "--rebase-merges", "main" } else &.{ "rebase", "main" });
+        const main = try history.oidOf(gpa, io, &pair.ours, "main");
+        const options: rebase.Options = .{
+            .who = who,
+            .onto_name = "main",
+            .rebase_merges = if (merges) .no_rebase_cousins else null,
+            .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none },
+        };
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        // A program of the format's is one the caller has to grant.
+        var ungranted = options;
+        ungranted.grants = .none;
+        try expect.failure(error.ExecNotPermitted, rebase.start(gpa, io, &repo, main, ungranted));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+        {
+            var outcome = try rebase.start(gpa, io, &repo, main, options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        try expectSame(&pair, io);
+        const theirs = try pair.git.readFile(io, ".git/exec-log");
+        defer gpa.free(theirs);
+        const ours = try pair.ours.readFile(io, ".git/exec-log");
+        defer gpa.free(ours);
+        try std.testing.expectEqualStrings(theirs, ours);
+    }
+
+    // A line that is no instruction ends it: git dies on its own sheet.
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, settingsScript);
+    defer pair.deinit();
+    try pair.ours.setConfig(io, "rebase.instructionFormat", "%s%nnot an instruction");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    try expect.failure(error.InvalidTodoLine, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .grants = .none }));
+    try std.testing.expect(!try rebase.inProgress(io, &repo));
+}

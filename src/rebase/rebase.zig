@@ -111,6 +111,9 @@ pub const Error = error{
     NothingToDo,
     /// The sheet has an `exec` line and no `Programs` were handed in.
     ExecNotPermitted,
+    /// One of `Options.exec` is empty, or holds a line break: git's "exec
+    /// commands cannot contain newlines".
+    InvalidExecCommand,
     /// A state file does not say what git writes there.
     MalformedState,
     /// A label or commit a `reset` or `merge` names does not resolve.
@@ -277,7 +280,7 @@ pub const Options = struct {
     strategy_options: []const []const u8 = &.{},
     /// `null` asks `merge.conflictStyle`.
     conflict_style: ?merge.ConflictStyle = null,
-    /// `--exec`: commands to run after each commit.
+    /// `--exec`: commands to run after each commit, each one line.
     exec: []const []const u8 = &.{},
     /// Put a failed `exec` back on the sheet: `--reschedule-failed-exec`,
     /// `--no-reschedule-failed-exec`, or `rebase.rescheduleFailedExec`
@@ -745,7 +748,7 @@ fn makeScript(r: *Run, upstream: Oid, orig_head: Oid) Error![]todo.Item {
     if (r.restrict) |fork| sides.right = try leavingFrom(&w, sides.right, fork);
     const same = try upstreamHas(r, &w, sides.left, sides.right);
     const ordered = try graphOrderOldestFirst(&w, sides.right);
-    if (r.merges != .off) return scriptWithMerges(r, &w, .{ .ordered = ordered, .same = &same, .upstream = upstream, .orig_head = orig_head, .cousins = r.merges == .rebase_cousins });
+    if (r.merges != .off) return readLines(r, try scriptWithMerges(r, &w, .{ .ordered = ordered, .same = &same, .upstream = upstream, .orig_head = orig_head, .cousins = r.merges == .rebase_cousins }));
 
     var items: std.ArrayList(todo.Item) = .empty;
     for (ordered) |oid| {
@@ -756,7 +759,28 @@ fn makeScript(r: *Run, upstream: Oid, orig_head: Oid) Error![]todo.Item {
         if (empty and !r.options.keep_empty) continue;
         try items.append(r.arena, .{ .command = .pick, .commit = oid, .arg = try pickArg(r, oid, empty) });
     }
-    return items.items;
+    return readLines(r, items.items);
+}
+
+/// `items` as git reads them back from the sheet it writes: what a
+/// `rebase.instructionFormat` with a line break puts below a commit's line
+/// is lines of the sheet, `%s%nexec make` one that runs `make` after each.
+/// One that is no instruction is `error.InvalidTodoLine`.
+fn readLines(r: *Run, items: []const todo.Item) Error![]todo.Item {
+    var out: std.ArrayList(todo.Item) = try .initCapacity(r.arena, items.len);
+    var context: sequencer.ResolverContext = .{ .repo = r.repo, .io = r.io };
+    for (items) |item| {
+        const end = std.mem.findScalar(u8, item.arg, '\n') orelse {
+            try out.append(r.arena, item);
+            continue;
+        };
+        var first = item;
+        first.arg = std.mem.trimEnd(u8, item.arg[0..end], "\r");
+        try out.append(r.arena, first);
+        const below = try todo.parse(r.arena, item.arg[end + 1 ..], &context, .{ .comment = r.comment, .rebase = true, .fixup_first_ok = true });
+        try out.appendSlice(r.arena, below.items.items);
+    }
+    return out.items;
 }
 
 /// The commits of `right` that `fork` does not reach: git's
@@ -1188,6 +1212,14 @@ fn addExecCommands(r: *Run, items: []todo.Item, commands: []const []const u8) Er
     return out.items;
 }
 
+/// git's `check_exec_cmd`: a command is one line of the sheet, and says
+/// something.
+fn checkExec(commands: []const []const u8) Error!void {
+    for (commands) |c| {
+        if (std.mem.findScalar(u8, c, '\n') != null or std.mem.trim(u8, c, &std.ascii.whitespace).len == 0) return error.InvalidExecCommand;
+    }
+}
+
 //=========================================================================
 // Starting
 //=========================================================================
@@ -1282,6 +1314,7 @@ fn isUnstaged(entry: worktree.StatusEntry) bool {
 /// `Options.todo`. The result is the caller's.
 pub fn plan(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error![]u8 {
     diagnostic.reset(options.diagnostics);
+    try checkExec(options.exec);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var r = try newRun(gpa, io, &arena_state, repo, options);
@@ -1332,6 +1365,7 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 /// it does from a stop, with the message it had.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
+    try checkExec(options.exec);
     const arena_state = try gpa.create(std.heap.ArenaAllocator);
     arena_state.* = .init(gpa);
     errdefer {

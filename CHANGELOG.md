@@ -87,6 +87,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `commit.rebase.start` and `commit.rebase.plan` refuse an `exec` command that is empty or has a line break in it, as git does: `error.InvalidExecCommand`, before anything is written. Migration: give each line a command of its own, and name the error in a `switch` without an `else`.
+  - The sets that gain it: `commit.rebase.Error`, `submodule.Error`, `transport.pull.Error`.
 
 ### Added
 
@@ -172,10 +174,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
 - `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
-- `rebase.start` and `rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
-- `rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
-- `rebase.proceed` and `rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
-- `rebase.start` and `rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
+- `commit.rebase.start` and `commit.rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
+- `commit.rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
+- `commit.rebase.proceed` and `commit.rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `commit.rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
+- `commit.rebase.start` and `commit.rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
+- A `rebase.instructionFormat` with a line break in it, `%s%nexec make` for one, puts lines of its own on the sheet, as git's does; `commit.rebase.start` and `commit.rebase.plan` panicked. A line that is no instruction is `error.InvalidTodoLine`.
 
 ## [0.31.1] - 2026-12-23
 
