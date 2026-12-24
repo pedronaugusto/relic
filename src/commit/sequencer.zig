@@ -538,6 +538,11 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     if (r.options.allow_ff and !r.options.no_commit) {
         const ff = if (parent) |p| (head.oid != null and p.eql(head.oid.?)) else head.oid == null;
         if (ff) {
+            // A merge goes round what is staged beside it; a pick does not.
+            if (try three_way.indexDiffers(arena, io, repo.objectDatabase(), index, head_tree)) |path| {
+                if (r.options.blocked) |b| b.set(path);
+                return error.DirtyIndex;
+            }
             const their_tree = commit.tree;
             var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
             defer outcome.deinit();

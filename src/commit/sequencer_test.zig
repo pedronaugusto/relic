@@ -8,6 +8,7 @@ const hash = @import("../hash/hash.zig");
 const history = @import("../testing/history.zig");
 const testgit = @import("../testing/git.zig");
 const sequencer = @import("sequencer.zig");
+const three_way = @import("../merge/three_way.zig");
 
 const Oid = hash.Oid;
 const Pair = history.Pair;
@@ -67,4 +68,41 @@ test "a sequence of picks holds its sheet once, not what is left of it at every 
     // What the sheets add up to when each step has its own.
     const all_sheets = picks * (picks + 1) / 2 * subject_len;
     try std.testing.expect(outcome.arena.promote(gpa).queryCapacity() < all_sheets);
+}
+
+/// `topic`: two commits on `main`'s.
+fn aheadScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "f", "base\n");
+    try repo.exec(io, &.{ "add", "f" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    for ([_][]const u8{ "one", "two" }) |name| {
+        try repo.writeFile(io, name, name);
+        try repo.exec(io, &.{ "add", name });
+        try repo.exec(io, &.{ "commit", "-q", "-m", name });
+    }
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+}
+
+test "a pick that could fast-forward is refused with anything staged, as git's is, and HEAD stays" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |both| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, aheadScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.writeFile(io, "notes.txt", "staged\n");
+            try r.exec(io, &.{ "add", "notes.txt" });
+        }
+        const args: []const []const u8 = &.{ "cherry-pick", "--ff", "topic~1", "topic" };
+        try history.gitMayFail(io, &pair.git, if (both) args else args[0..3]);
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        const commits = [_]Oid{ try history.oidOf(gpa, io, &pair.ours, "topic~1"), try history.oidOf(gpa, io, &pair.ours, "topic") };
+        var blocked: three_way.Blocked = .{};
+        try expect.failure(error.DirtyIndex, sequencer.pick(gpa, io, &repo, if (both) &commits else commits[0..1], .{ .who = who, .allow_ff = true, .blocked = &blocked, .grants = .none }));
+        try std.testing.expectEqualStrings("notes.txt", blocked.path());
+        try history.expectSameState(&pair, io, &.{ "sequencer/todo", "sequencer/head", "sequencer/abort-safety", "sequencer/opts", "CHERRY_PICK_HEAD", "MERGE_MSG" }, &.{ "HEAD", "refs/heads/main" });
+    }
 }

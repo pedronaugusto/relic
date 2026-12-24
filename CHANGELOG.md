@@ -190,6 +190,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Scoring a rename holds a few megabytes at most beyond the blob. It held sixteen bytes and more for every line, gigabytes for a large blob of short lines.
 - `submodule.DiffWriter` runs a submodule's `textconv` and external diff programs at the top of the submodule, and gives an external diff files as a checkout writes them.
 - `commit.branch.create` takes `<a>...<b>` as its start, the merge base of the two, as `git branch` does; it was `error.NotAValidObjectName`.
+- `commit.sequencer.pick` with `allow_ff` refuses with `error.DirtyIndex` when anything is staged, before `HEAD` moves, as `git cherry-pick --ff` does. It moved the branch and left the change staged, or stopped halfway through a sequence.
 
 ## [0.31.1] - 2026-12-23
 
