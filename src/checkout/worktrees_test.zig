@@ -267,7 +267,7 @@ test "an add that is refused or canceled leaves nothing, and a second one succee
     try a.expectThere(true);
 }
 
-/// A worktree `x`, detached, that `Move` moves to and fro and `Remove`
+/// A worktree `x` on `side` that `Move` moves to and fro and `Remove`
 /// removes, its files made anew for each run.
 const Linked = struct {
     repo: *repo_mod.Repository,

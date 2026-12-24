@@ -531,7 +531,7 @@ pub fn remove(
 
     // As git's delete_git_work_tree: a working tree that will not go is
     // reported, after the administrative directory has gone all the same.
-    var files_error: ?Io.Dir.DeleteTreeError = null;
+    var files_error: ?Self.Error = null;
     if (options.delete_files or !options.force) {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         defer arena_instance.deinit();
@@ -541,10 +541,10 @@ pub fn remove(
             if (standing == .other) return error.CorruptWorktree;
             if (!options.force and try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
             // One that is gone has no files to delete.
-            if (standing == .ours) deleteFiles(io, named.work) catch |err| switch (err) {
+            if (standing == .ours) deleteFiles(arena, io, named.work) catch |err| switch (err) {
                 // Stopped: the worktree stays registered, its `.git` file
                 // too, for a removal asked again to finish.
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => files_error = err,
             };
         }
@@ -559,27 +559,21 @@ pub fn remove(
 /// Delete the working tree at `path`, its `.git` file after everything else:
 /// that file is what says the rest is this worktree's to delete, so a
 /// removal that stopped can be asked again.
-fn deleteFiles(io: Io, path: []const u8) Io.Dir.DeleteTreeError!void {
+fn deleteFiles(arena: Allocator, io: Io, path: []const u8) Self.Error!void {
     const cwd: Io.Dir = .cwd();
-    open: {
-        var work = cwd.openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            // A link to it: the link goes, and nothing behind it.
-            error.FileNotFound, error.NotDir, error.SymLinkLoop => break :open,
-            else => |e| return e,
-        };
+    // A link to it goes as a link, and nothing behind it.
+    const found = (try fs.statAt(io, cwd, path)) orelse return;
+    if (found.kind == .directory) {
+        var work = try cwd.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
         defer work.close(io);
-        // Again until a pass finds nothing: names may be passed over while
-        // others go.
-        var again = true;
-        while (again) {
-            again = false;
-            var it = work.iterate();
-            while (try it.next(io)) |entry| {
-                if (std.mem.eql(u8, entry.name, ".git")) continue;
-                try work.deleteTree(io, entry.name);
-                again = true;
-            }
+        // Read whole first: a directory losing names while it is read may
+        // pass others over.
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = work.iterate();
+        while (try it.next(io)) |entry| {
+            if (!std.mem.eql(u8, entry.name, ".git")) try names.append(arena, try arena.dupe(u8, entry.name));
         }
+        for (names.items) |name| try work.deleteTree(io, name);
     }
     // The file and the directory go together, a cancel waiting: without the
     // one, the other is nobody's.
