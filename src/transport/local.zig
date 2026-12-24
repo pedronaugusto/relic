@@ -11,6 +11,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -69,7 +70,9 @@ pub const Remote = struct {
     /// Open the repository at `location`: a path, relative to the current
     /// directory or absolute, or a `file://` URL. The path is the
     /// repository — its working tree, its `.git`, or a bare repository —
-    /// and is not searched above, as git does not search above a remote's.
+    /// or, where there is none, the repository of that name with `.git`
+    /// after it, as git's `enter_repo` finds one. Nothing above it is
+    /// searched, as git does not search above a remote's.
     pub fn open(gpa: Allocator, io: Io, location: []const u8, options: repo_mod.Repository.OpenOptions) ErrorNamespace.Error!Remote {
         var identity = url_mod.Identity.parse(gpa, location) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -78,21 +81,30 @@ pub const Remote = struct {
         defer identity.deinit();
         const parsed = identity.url;
         if (!parsed.isLocalRepository()) return error.NotARepository;
-        var dir = Io.Dir.cwd().openDir(io, parsed.path, .{ .iterate = true }) catch |err| switch (err) {
+        var opened = openAt(gpa, io, parsed.path, options) catch |err| switch (err) {
+            error.NotARepository => named: {
+                const base = std.mem.trimEnd(u8, parsed.path, if (builtin.target.os.tag == .windows) "/\\" else "/");
+                if (base.len == 0) return error.NotARepository;
+                const with_suffix = try gpa.print("{s}.git", .{base});
+                defer gpa.free(with_suffix);
+                break :named try openAt(gpa, io, with_suffix, options);
+            },
+            else => |e| return e,
+        };
+        errdefer opened.deinit(io);
+        const hidden = try hidden_refs.Refs.load(gpa, opened.configuration(), .upload_pack);
+        return .{ .gpa = gpa, .repo = opened, .hidden = hidden };
+    }
+
+    fn openAt(gpa: Allocator, io: Io, path: []const u8, options: repo_mod.Repository.OpenOptions) ErrorNamespace.Error!repo_mod.Repository {
+        var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return error.NotARepository,
         };
         defer dir.close(io);
         var open_options = options;
         open_options.discover = false;
-        const repo = repo_mod.Repository.open(gpa, io, dir, open_options) catch |err| switch (err) {
-            error.NotARepository => return error.NotARepository,
-            else => |e| return e,
-        };
-        var opened = repo;
-        errdefer opened.deinit(io);
-        const hidden = try hidden_refs.Refs.load(gpa, opened.configuration(), .upload_pack);
-        return .{ .gpa = gpa, .repo = opened, .hidden = hidden };
+        return repo_mod.Repository.open(gpa, io, dir, open_options);
     }
 
     /// Close the repository.
@@ -303,4 +315,52 @@ fn matches(name: []const u8, prefixes: []const []const u8) bool {
         if (std.mem.startsWith(u8, name, prefix)) return true;
     }
     return false;
+}
+
+test "a repository is found by its name without .git, and one of the bare name comes first, as git's enter_repo looks" {
+    const testing = std.testing;
+    const testremote = @import("../testing/remote.zig");
+    const expect = @import("shakedown").expect;
+    const http_backend = @import("http_backend.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const bare = try gpa.print("{s}/p.git", .{root_path});
+    defer gpa.free(bare);
+    const plain = try gpa.print("{s}/p", .{root_path});
+    defer gpa.free(plain);
+    const url = try gpa.print("file://{s}{s}", .{ if (builtin.target.os.tag == .windows) "/" else "", plain });
+    defer gpa.free(url);
+    const slashed = try gpa.print("{s}/", .{plain});
+    defer gpa.free(slashed);
+    try source.exec(io, &.{ "clone", "-q", "--bare", ".", bare });
+    const tip = try source.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    // A directory of the name that is no repository is passed over.
+    for ([_]bool{ false, true }) |there| {
+        if (there) try root.dir.createDirPath(io, "p");
+        for ([_][]const u8{ plain, url, slashed }) |location| {
+            try source.exec(io, &.{ "ls-remote", "--exit-code", location, "refs/heads/main" });
+            var found = try Remote.open(gpa, io, location, .{});
+            defer found.deinit(io);
+            try testing.expect(found.repo.isBare());
+        }
+    }
+    var served = (try http_backend.openServed(gpa, io, root_path, "p", true)).?;
+    served.deinit(io);
+    try testing.expect(try http_backend.openServed(gpa, io, root_path, "other", true) == null);
+    try expect.failure(error.NotARepository, Remote.open(gpa, io, root_path, .{}));
+
+    // The name itself, once it is a repository.
+    try source.exec(io, &.{ "init", "-q", plain });
+    source.report_failures = false;
+    try expect.failure(error.GitFailed, source.exec(io, &.{ "ls-remote", "--exit-code", plain, "refs/heads/main" }));
+    var first = try Remote.open(gpa, io, plain, .{});
+    defer first.deinit(io);
+    try testing.expect(!first.repo.isBare());
 }

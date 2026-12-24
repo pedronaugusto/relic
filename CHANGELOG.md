@@ -192,6 +192,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request to `transport.upload_pack` names one filter, as git holds it to ("multiple filter-specs cannot be combined"), and `transport.filter_spec.parse` reads a `combine:` at most `max_nesting` (32) deep, where one 64 KB line could cost hundreds of megabytes and be sent again and again. A filter is read once.
 - `transport.fetch` refuses to write a branch a worktree is rebasing or bisecting (`error.WouldUpdateCheckedOutBranch`), as git does. A repository whose `core.bare` nothing sets is bare to `repo.head.checkedOutBranches` when it was opened without a working tree.
 - A clone with a depth and a `reference` that holds the tips already is shallow, as in git: it asks the server where to cut, where it asked for nothing and showed the whole history.
+- A repository on this machine is found by its name without the `.git` it ends in, by `transport.local.Remote.open` and so by a fetch, a push, a clone and `transport.http_backend`, as git finds `/srv/project.git` at `/srv/project`.
 
 ## [0.31.1] - 2026-12-23
 
