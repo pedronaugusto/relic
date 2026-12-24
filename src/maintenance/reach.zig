@@ -246,7 +246,7 @@ const promised_cache_bytes = 32 << 20;
 /// `is_promisor_object` knows it: every object of a promisor pack, an
 /// alternate's too, and every object one of those names. `null` in a
 /// repository with no promisor remote. The set is `arena`'s.
-fn promisedObjects(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository) Self.Error!?Oid.Set {
+pub fn promisedObjects(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository) odb_mod.Error!?Oid.Set {
     if ((try promisors.remotes(arena, repo.configuration())).len == 0) return null;
     const db = repo.objectDatabase();
     const format = db.objectFormat();

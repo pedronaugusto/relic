@@ -42,6 +42,7 @@ const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
+const reach = @import("../maintenance/reach.zig");
 const message = @import("../object/message.zig");
 const diff = @import("../diff/diff.zig");
 const textconv_mod = @import("../diff/textconv.zig");
@@ -693,11 +694,9 @@ pub const Notes = struct {
     ///
     /// An object counts as gone only once the packs were listed again, as
     /// another process may have brought it, or packed it, since. In a
-    /// partial clone the promisor remote is asked for it through
-    /// `Odb.lazy`; where that fails nothing is pruned, as an object the
-    /// remote does not have and a remote not reached look the same. With no
-    /// `Odb.lazy` a promised object counts as gone, as git takes it under
-    /// `GIT_NO_LAZY_FETCH`.
+    /// partial clone it is not gone while its promisor remotes are promised
+    /// to have it, whether or not they can be asked now, nor where
+    /// `Odb.lazy` is installed and one of them gives it.
     pub const PruneOptions = struct { dry_run: bool = false };
     pub fn prune(t: *Notes, gpa: Allocator, io: Io, options: Notes.PruneOptions) Self.Error![]Oid {
         const dry_run = options.dry_run;
@@ -717,10 +716,7 @@ pub const Notes = struct {
             try db.refresh(io);
             try keepMissing(db, io, &gone);
         }
-        if (gone.items.len != 0 and db.lazy != null) {
-            try db.fetchMissing(io, gone.items);
-            try keepMissing(db, io, &gone);
-        }
+        if (gone.items.len != 0) try t.keepUnpromised(io, &gone);
         if (!dry_run) for (gone.items) |o| {
             _ = try t.remove(io, o);
         };
@@ -732,6 +728,32 @@ pub const Notes = struct {
         var kept: usize = 0;
         for (oids.items) |oid| {
             if (try db.exists(io, oid)) continue;
+            oids.items[kept] = oid;
+            kept += 1;
+        }
+        oids.shrinkRetainingCapacity(kept);
+    }
+
+    /// Take from `oids`, none of them here, what a partial clone's promisor
+    /// remotes keep. What they promised needs no asking. What they did not
+    /// is asked for one at a time, as git asks, since a server refuses a
+    /// whole request for one object it lacks: here a refusal is the answer.
+    fn keepUnpromised(t: *Notes, io: Io, oids: *std.ArrayList(Oid)) ErrorNamespace.Error!void {
+        const db = t.repo.objectDatabase();
+        var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
+        defer arena_state.deinit();
+        const promised = (try reach.promisedObjects(t.gpa, arena_state.allocator(), io, t.repo)) orelse return;
+        var kept: usize = 0;
+        for (oids.items) |oid| {
+            if (promised.contains(oid)) continue;
+            if (db.lazy != null) {
+                if (db.fetchMissing(io, &.{oid})) |_| {
+                    if (try db.exists(io, oid)) continue;
+                } else |err| switch (err) {
+                    error.PromisorFetchFailed => {},
+                    else => |e| return e,
+                }
+            }
             oids.items[kept] = oid;
             kept += 1;
         }
@@ -1833,6 +1855,7 @@ pub fn mergeAbort(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Er
 }
 
 const testgit = @import("../testing/git.zig");
+const testremote = @import("../testing/remote.zig");
 const ref_names = @import("../names.zig").ref;
 
 const fixture_when: i64 = 1_700_000_000;
@@ -2250,40 +2273,84 @@ test "prune keeps the notes on objects another process packed since the reposito
     try t.expectSameState(io, &.{"refs/notes/commits"});
 }
 
-test "prune asks a partial clone's promisor for an object before its note goes, and drops nothing where that fails" {
+test "prune in a partial clone keeps the notes on what its promisor remote has, and drops those on what nobody has" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = true });
-    defer repo.deinit(io);
-    const db = repo.objectDatabase();
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    const promised, const unasked, const nowhere = objects;
+    var hex: [hash.max_hex_len]u8 = undefined;
 
-    // A promisor that gives the blob `promised`, or nothing at all.
+    // The remote has the first two.
+    var remote = try testgit.Repo.init(gpa, io, &.{});
+    defer remote.deinit();
+    for ([_][]const u8{ "uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant" }) |name| try remote.exec(io, &.{ "config", name, "true" });
+    const text = try t.git.run(io, &.{ "cat-file", "blob", hexOf(unasked, &hex) });
+    defer gpa.free(text);
+    for ([_]Oid{ promised, unasked }) |o| {
+        const bytes = try t.git.run(io, &.{ "cat-file", "blob", hexOf(o, &hex) });
+        defer gpa.free(bytes);
+        gpa.free(try remote.runInput(io, &.{ "hash-object", "-w", "--stdin" }, bytes));
+    }
+    const url = try testremote.absolutePath(gpa, io, remote.dir);
+    defer gpa.free(url);
+
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        for (objects) |o| try r.exec(io, &.{ "notes", "add", "-m", "note", hexOf(o, &hex) });
+        // A tree of the remote's pack names the first: that promises it.
+        const listing = try gpa.print("100644 blob {s}\tp\n", .{hexOf(promised, &hex)});
+        defer gpa.free(listing);
+        const tree = try r.runInput(io, &.{"mktree"}, listing);
+        defer gpa.free(tree);
+        const name = try r.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, tree);
+        defer gpa.free(name);
+        const mark = try gpa.print(".git/objects/pack/pack-{s}.promisor", .{std.mem.trimEnd(u8, name, "\r\n")});
+        defer gpa.free(mark);
+        try r.writeFile(io, mark, "");
+        try r.exec(io, &.{ "config", "remote.origin.promisor", "true" });
+        try r.exec(io, &.{ "config", "remote.origin.partialclonefilter", "blob:none" });
+        try r.exec(io, &.{ "config", "remote.origin.url", url });
+        for (objects) |o| {
+            const digits = hexOf(o, &hex);
+            const path = try gpa.print(".git/objects/{s}/{s}", .{ digits[0..2], digits[2..] });
+            defer gpa.free(path);
+            try r.dir.deleteFile(io, path);
+        }
+    }
+
+    // Gives the object `has`, and refuses a request for any other.
     const Promisor = struct {
         lazy: odb_mod.Odb.Lazy = .{ .vtable = &.{ .fetch = fetch } },
         db: *odb_mod.Odb,
-        gives: bool,
+        has: Oid,
+        bytes: []const u8,
 
-        fn fetch(lazy: *odb_mod.Odb.Lazy, i: Io, _: []const Oid) odb_mod.Odb.Lazy.FetchError!void {
+        fn fetch(lazy: *odb_mod.Odb.Lazy, i: Io, oids: []const Oid) odb_mod.Odb.Lazy.FetchError!void {
             const p: *@This() = @fieldParentPtr("lazy", lazy);
-            if (!p.gives) return error.PromisorFetchFailed;
-            _ = p.db.write(i, .blob, "promised\n") catch return error.PromisorFetchFailed;
+            for (oids) |oid| if (!oid.eql(p.has)) return error.PromisorFetchFailed;
+            _ = p.db.write(i, .blob, p.bytes) catch return error.PromisorFetchFailed;
         }
     };
-    const promised = hash.Hasher.object(.sha1, "blob", "promised\n");
-    _ = try add(gpa, io, &repo, promised, .{ .who = fixture_who, .contents = &.{.{ .text = "note" }}, .hooks = null });
-    const before = (try repo.refStore().readOid(gpa, io, default_ref)).?;
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    // With nobody to ask, what was promised is still there to be had.
+    const unreached = try prune(gpa, io, &repo, .{ .who = fixture_who, .dry_run = true, .hooks = null });
+    defer gpa.free(unreached);
+    try expect.equal(2, unreached.len);
+    for (unreached) |oid| try std.testing.expect(!oid.eql(promised));
 
-    var promisor: Promisor = .{ .db = db, .gives = false };
+    var promisor: Promisor = .{ .db = db, .has = unasked, .bytes = text };
     db.lazy = &promisor.lazy;
     defer db.lazy = null;
-    try expect.failure(error.PromisorFetchFailed, prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null }));
-    promisor.gives = true;
+    try t.git.exec(io, &.{ "notes", "prune" });
     const gone = try prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null });
     defer gpa.free(gone);
-    try expect.equal(0, gone.len);
-    try std.testing.expect((try repo.refStore().readOid(gpa, io, default_ref)).?.eql(before));
+    try expect.equalSlices(Oid, &.{nowhere}, gone);
+    try t.expectSameState(io, &.{"refs/notes/commits"});
 }
 
 test "a note combined line by line is freed by the allocator that read it, in a merge and in a rewrite's copy" {
