@@ -884,6 +884,7 @@ fn bringObjects(
         .wants = wants.oids,
         .want_names = wants.names,
         .tips = tips.ours,
+        .refs = tips.known,
         .common_tips = tips.common,
         .include_tag = b.tags != .none,
         .deepen = b.deepen,

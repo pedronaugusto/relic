@@ -89,6 +89,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
+- `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
 
 ### Added
 
@@ -122,6 +123,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.branch.configuredRebase` and `commit.branch.AutoRebase`: `branch.autoSetupRebase` as the configuration says it.
 - `transport.filter_spec.written`: `sendForm` of a filter already read; `transport.filter_spec.max_nesting`.
 - `odb.Odb.borrowedDirectories`: every object directory a database borrows from, the alternates' own alternates included.
+- `transport.fetch_pack.Request.refs`: every ref tip, where `tips` are fewer.
 
 ### Changed
 
@@ -196,6 +198,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A repository on this machine is found by its name without the `.git` it ends in, by `transport.local.Remote.open` and so by a fetch, a push, a clone and `transport.http_backend`, as git finds `/srv/project.git` at `/srv/project`.
 - The refs of the repositories an alternate borrows from itself are offered as `.have` and to a fetch's negotiation, and those an alternate hides, as git offers them; an alternate whose refs cannot be read offers none, where every fetch, and a clone with it as `reference`, failed.
 - Several remotes fetched at once with `transport.fetch.Options.missing` set each name the missing object apart, and no longer write one place together.
+- In a partial clone a bundle whose prerequisite is here but reached by no ref is taken, as git takes it, where it was `error.PrerequisitesNotConnected` for the files the remote holds. A fetch from a bundle asks its prerequisites against every ref, whatever `negotiation_restrict` leaves.
 
 ## [0.31.1] - 2026-12-23
 

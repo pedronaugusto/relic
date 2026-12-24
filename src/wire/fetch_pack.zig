@@ -80,6 +80,10 @@ pub const Request = struct {
     want_names: []const []const u8 = &.{},
     /// This repository's ref tips, which is where the offer of haves starts.
     tips: []const Oid,
+    /// Every ref tip here, where `tips` are fewer, as a restricted
+    /// negotiation leaves them: what a bundle's prerequisites are asked
+    /// against. A server is told nothing of them.
+    refs: ?[]const Oid = null,
     /// Tips the server is known to have too — refs it advertised with a
     /// value this repository holds. They are offered first and nothing below
     /// them is offered.

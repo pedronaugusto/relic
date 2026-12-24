@@ -51,6 +51,7 @@ const progress_mod = @import("../report.zig").progress;
 const rev_index = @import("../odb/rev_index.zig");
 
 const connected = @import("connected.zig");
+const partial = @import("partial.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -341,12 +342,22 @@ pub const Verification = struct {
     }
 };
 
+/// What a repository holds, as far as a bundle's prerequisites are asked
+/// against it.
+pub const Known = struct {
+    /// The tip of every ref, `HEAD` included: `repositoryTips` collects
+    /// them.
+    refs: []const Oid,
+    /// The repository is a partial clone (`partial.promisorRemote`): what
+    /// it lacks below a commit is its remote's to send.
+    partial: bool = false,
+};
+
 /// `verify_bundle`: whether the object database has every prerequisite,
-/// and everything below them that its refs, `refs`, do not already reach --
-/// git's `check_connected`, `rev-list --objects <prerequisites> --not
-/// --all`. Pass the tip of every ref, `HEAD` included; `repositoryTips`
-/// collects them.
-pub fn verify(gpa: Allocator, io: Io, db: *odb_mod.Odb, header: *const Header, refs: []const Oid) Self.Error!Verification {
+/// and everything below them that its refs do not already reach -- git's
+/// `check_connected`, `rev-list --objects <prerequisites> --not --all`. In
+/// a partial clone a prerequisite that is there is enough, as in git.
+pub fn verify(gpa: Allocator, io: Io, db: *odb_mod.Odb, header: *const Header, known: Known) Self.Error!Verification {
     if (header.object_format != db.objectFormat()) return error.ObjectFormatMismatch;
     var missing: std.ArrayList(Oid) = .empty;
     errdefer missing.deinit(gpa);
@@ -354,11 +365,11 @@ pub fn verify(gpa: Allocator, io: Io, db: *odb_mod.Odb, header: *const Header, r
         if (!try db.exists(io, p.oid)) try missing.append(gpa, p.oid);
     }
     var whole = missing.items.len == 0;
-    if (whole and header.prerequisites.len != 0) {
+    if (whole and header.prerequisites.len != 0 and !known.partial) {
         var tips: std.ArrayList(Oid) = .empty;
         defer tips.deinit(gpa);
         for (header.prerequisites) |p| try tips.append(gpa, p.oid);
-        whole = try connected.whole(gpa, io, db, tips.items, refs);
+        whole = try connected.whole(gpa, io, db, tips.items, known.refs);
     }
     return .{ .gpa = gpa, .missing = try missing.toOwnedSlice(gpa), .connected = whole };
 }
@@ -403,7 +414,10 @@ pub fn unbundle(gpa: Allocator, io: Io, repo: *Repository, bundle: *File, option
     const tips = try repositoryTips(gpa, io, repo);
     defer gpa.free(tips);
     const strict: fsck.Rules = .{ .strict = true };
-    return receive(gpa, io, repo.objectDatabase(), .{ .bundle = bundle, .refs = tips }, .{
+    return receive(gpa, io, repo.objectDatabase(), .{
+        .bundle = bundle,
+        .known = .{ .refs = tips, .partial = partial.promisorRemote(repo.configuration()) != null },
+    }, .{
         .fix_thin = true,
         .fsck = if (options.check_objects) &strict else null,
         .progress = options.progress,
@@ -412,15 +426,14 @@ pub fn unbundle(gpa: Allocator, io: Io, repo: *Repository, bundle: *File, option
     });
 }
 
-/// `unbundle` into `db`, whose `objects/pack` is `pack_dir` and whose refs
-/// point at `refs`, with the pack received as `options` says: what a fetch
-/// from a bundle does.
-pub const ReceiveInputs = struct { bundle: *File, refs: []const Oid };
+/// What `receive` takes in, and what is there already.
+pub const ReceiveInputs = struct { bundle: *File, known: Known };
 
+/// `unbundle` into `db`, with the pack received as `options` says: what a
+/// fetch from a bundle does.
 pub fn receive(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: ReceiveInputs, options: index_pack.Options) Self.Error!index_pack.Result {
     const bundle = inputs.bundle;
-    const refs = inputs.refs;
-    var v = try verify(gpa, io, db, &bundle.header, refs);
+    var v = try verify(gpa, io, db, &bundle.header, inputs.known);
     defer v.deinit();
     if (v.missing.len != 0) return error.MissingPrerequisites;
     if (!v.connected) return error.PrerequisitesNotConnected;

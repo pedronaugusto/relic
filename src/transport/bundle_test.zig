@@ -147,6 +147,52 @@ test "a bundle's header is git's byte for byte, and its pack unbundles in git to
     try expect.failure(error.VersionTooLow, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "blob:none", .version = .v2 }));
 }
 
+test "a prerequisite no ref reaches is enough in a partial clone, as git bundle unbundle takes it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var src = try history(gpa, io, &env);
+    defer src.deinit();
+    try src.setConfig(io, "uploadpack.allowFilter", "true");
+    try src.setConfig(io, "uploadpack.allowAnySHA1InWant", "true");
+    try src.exec(io, &.{ "checkout", "-q", "-b", "aside" });
+    for ([_][]const u8{ "first", "second", "third" }) |text| {
+        try src.writeFile(io, "f0", text);
+        try src.exec(io, &.{ "commit", "-q", "-a", "-m", text });
+    }
+    const src_path = try src.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(src_path);
+    const url = try gpa.print("file://{s}{s}", .{ if (@import("builtin").target.os.tag == .windows) "/" else "", src_path });
+    defer gpa.free(url);
+    const edge = try src.line(io, &.{ "rev-parse", "aside~1" });
+    defer gpa.free(edge);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_path);
+    const path = try gpa.print("{s}/top.bundle", .{tmp_path});
+    defer gpa.free(path);
+    try src.exec(io, &.{ "bundle", "create", "-q", path, "aside", "^aside~1" });
+    const clone_path = try gpa.print("{s}/partial", .{tmp_path});
+    defer gpa.free(clone_path);
+    try src.exec(io, &.{ "clone", "-q", "--no-checkout", "--single-branch", "-b", "main", "--filter=blob:none", url, clone_path });
+    // The prerequisite with its trees, and no file; no ref names it.
+    try src.exec(io, &.{ "-C", clone_path, "fetch", "-q", "--no-write-fetch-head", "origin", edge });
+    // Nothing is fetched for it: the remote is out of reach.
+    try src.exec(io, &.{ "-C", clone_path, "config", "remote.origin.url", "file:///nowhere/at/all" });
+
+    var dir = try tmp.dir.openDir(io, "partial", .{});
+    defer dir.close(io);
+    var repo = try Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    var f = try File.open(gpa, io, tmp.dir, "top.bundle");
+    defer f.deinit(io);
+    var result = try unbundle(gpa, io, &repo, f, .{});
+    result.deinit(io);
+    try src.exec(io, &.{ "-C", clone_path, "bundle", "unbundle", path });
+}
+
 /// The names of the objects in the pack after a bundle's header, sorted,
 /// as git's `index-pack` and `verify-pack` read them.
 fn packObjects(gpa: Allocator, io: Io, r: *testgit.Repo, dir: Io.Dir, dir_path: []const u8, name: []const u8) ![]u8 {
