@@ -160,6 +160,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - **Reftable: every ref and reflog could be lost.** A table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`. A `git pack-refs --auto` or `refs.Store.pack` beside it took the merged table for an old one and removed it, and the list then named a table that was gone.
+- **Reftable: refs and logs of a large table read as absent.** A table whose index ends in two or three blocks, one of some tens of thousands of refs, was looked up in the first of them alone: a ref past it was not found, its log neither, and creating it again went through.
+- A reftable takes refs whose names are too long for two to share a block. Four of them, from a remote for one, made the writer fill memory; `git` still does.
 
 ## [0.31.1] - 2026-12-23
 
