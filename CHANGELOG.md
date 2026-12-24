@@ -175,6 +175,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rebase.start` and `rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
 - `rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
 - `rebase.proceed` and `rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
+- `rebase.start` and `rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
 
 ## [0.31.1] - 2026-12-23
 

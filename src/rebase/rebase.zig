@@ -463,6 +463,9 @@ const Run = struct {
     /// The message being built for the current pick.
     msg: std.ArrayList(u8) = .empty,
     have_message: bool = false,
+    /// How far the current pick or merge has come, for what is left if it
+    /// fails.
+    reached: Reached = .nothing,
     conflicts: []const three_way.Conflict = &.{},
     /// The autostash this run made, and what became of one at its end.
     autostash: ?Oid = null,
@@ -471,6 +474,15 @@ const Run = struct {
     /// from then on a failure leaves the rebase in progress, as only its
     /// state says what to go back to.
     moved: bool = false,
+
+    const Reached = enum {
+        /// Nothing of it is anywhere: it can be tried again.
+        nothing,
+        /// Its change is in the index and the working tree.
+        applied,
+        /// Its commit is `HEAD`.
+        committed,
+    };
 
     /// `name` in the backend's directory.
     fn statePath(r: *const Run, comptime name: []const u8) []const u8 {
@@ -1315,6 +1327,9 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 /// `options.onto`). An error before `HEAD` moves leaves everything as it
 /// was and no rebase in progress; one after it leaves the rebase in
 /// progress (`inProgress`), for `proceed`, `skip` or `abort`, as git's does.
+/// A commit applied by then and refused only its message, by a hook or as
+/// `error.EmptyMessage`, is not applied again: `proceed` goes on from it, as
+/// it does from a stop, with the message it had.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     const arena_state = try gpa.create(std.heap.ArenaAllocator);
@@ -1815,6 +1830,7 @@ fn runLoop(r: *Run) Error!Outcome {
         try r.repo.refStore().root().delete(r.repo.allocator(), r.io, .rebase_head, r.options.grants.hooks);
         r.msg.clearRetainingCapacity();
         r.have_message = false;
+        r.reached = .nothing;
 
         switch (item.command) {
             .@"break" => {
@@ -1822,7 +1838,7 @@ fn runLoop(r: *Run) Error!Outcome {
                 return finishOutcome(r, .stopped, .@"break", null);
             },
             .pick, .reword, .edit, .fixup, .squash => {
-                const stopped = pickOne(r) catch |err| return reschedule(r, item, err);
+                const stopped = pickOne(r) catch |err| return failedPick(r, item, err);
                 if (stopped) |outcome| return outcome;
             },
             .exec => {
@@ -1832,7 +1848,7 @@ fn runLoop(r: *Run) Error!Outcome {
             .label => doLabel(r, item.arg) catch |err| return reschedule(r, item, err),
             .reset => doReset(r, item.arg) catch |err| return reschedule(r, item, err),
             .merge => {
-                const stopped = doMerge(r, item) catch |err| return reschedule(r, item, err);
+                const stopped = doMerge(r, item) catch |err| return failedPick(r, item, err);
                 if (stopped) |outcome| return outcome;
             },
             .update_ref => doUpdateRef(r, item.arg) catch |err| return reschedule(r, item, err),
@@ -1859,6 +1875,46 @@ fn reschedule(r: *Run, item: todo.Item, err: Error) Error {
     try saveTodo(r, 0);
     if (item.commit) |commit| try r.repo.refStore().root().write(r.repo.allocator(), r.io, .rebase_head, .{ .oid = commit, .hooks = r.options.grants.hooks });
     return err;
+}
+
+/// A pick or a merge that failed. Before its change is in the index it goes
+/// back on the sheet. After, trying it again would find its own change
+/// there: the rebase stands stopped at it, as git's does where the `git
+/// commit` it runs is refused a message, by a hook or by an empty one. What
+/// is staged is then the caller's to commit, or `proceed`'s, with the
+/// message kept.
+fn failedPick(r: *Run, item: todo.Item, err: Error) Error {
+    const is_fixup = item.command.isFixup();
+    switch (r.reached) {
+        .nothing => return reschedule(r, item, err),
+        .applied => {
+            if (is_fixup) try failedSquash(r);
+            if (item.commit) |commit| {
+                try errorWithPatch(r, commit, is_fixup);
+            } else if (!try r.hasState("message")) try r.state("message", r.msg.items);
+        },
+        .committed => {
+            const commit = item.commit orelse return err;
+            // Nothing is left to commit, so no message is kept for it.
+            if (item.command == .merge) {
+                try r.state("stopped-sha", try r.arena.print("{s}\n", .{try r.hex(commit)}));
+                return err;
+            }
+            if (is_fixup and isFinalFixup(r)) try clearFixupChain(r);
+            // One reused as it is was never made here, and git has it amended.
+            const reused = item.command == .reword and (try r.headOid()).eql(commit);
+            try errorWithPatch(r, commit, reused or item.command == .edit);
+        },
+    }
+    return err;
+}
+
+/// `error_failed_squash`: the chain's message becomes the one to go on
+/// with.
+fn failedSquash(r: *Run) Error!void {
+    const squash_msg = (try r.readState("message-squash")) orelse "";
+    try r.state("message", squash_msg);
+    try state_file.write(r.io, r.repo.gitDirectory(), "MERGE_MSG", squash_msg);
 }
 
 /// The author a commit's buffer names, as `write_author_script` records it:
@@ -1935,13 +1991,7 @@ fn pickOne(r: *Run) Error!?Outcome {
         }
         return null;
     }
-    if (item.command.isFixup()) {
-        // `error_failed_squash`: the chain's message becomes the one to
-        // resolve with.
-        const squash_msg = (try r.readState("message-squash")) orelse "";
-        try r.state("message", squash_msg);
-        try state_file.write(r.io, r.repo.gitDirectory(), "MERGE_MSG", squash_msg);
-    }
+    if (item.command.isFixup()) try failedSquash(r);
     // A fixup or squash stops to amend `HEAD`, as git 2.56's
     // `error_failed_squash` does, so a skip can finish the chain.
     try errorWithPatch(r, commit, item.command.isFixup());
@@ -2079,7 +2129,9 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = commit.tree }, r.moving());
         outcome.deinit();
         try locked_index.commit(io);
+        r.reached = .applied;
         try head_mod.advance(io, repo, head, source.oid, .{ .who = r.options.who, .message = "rebase: fast-forward", .hooks = r.options.grants.hooks });
+        r.reached = .committed;
         if (command == .reword) try reword(r, reflog_action);
         return .ok;
     }
@@ -2114,6 +2166,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
     });
     defer outcome.deinit();
     try locked_index.commit(io);
+    r.reached = .applied;
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) try noteConflicts(r, outcome.conflicts);
     try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", r.msg.items);
@@ -2142,6 +2195,8 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
         } else switch (r.empty) {
             .keep => allow_empty = true,
             .drop => {
+                // The index is `HEAD`'s, with nothing of the commit in it.
+                r.reached = .nothing;
                 try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
                 try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
                 try repo.refStore().root().delete(repo.allocator(), io, .auto_merge, r.options.grants.hooks);
@@ -2256,6 +2311,7 @@ fn commitPick(r: *Run, item: todo.Item, final_fixup: bool, applied: Applied) Err
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ reflog_action, firstLine(final_text) });
     try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    r.reached = .committed;
     if (msg_source == .squash_edit) {
         // `git commit` takes the message's files and `AUTO_MERGE` away
         // before its last hooks.
@@ -2926,6 +2982,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
     };
     defer outcome.deinit();
     try locked_index.commit(io);
+    r.reached = .applied;
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
     if (!outcome.isClean()) {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);
@@ -2949,6 +3006,7 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("merge", firstLine(text));
     try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    r.reached = .committed;
     // git makes this commit with `git commit`, whose clean-up takes
     // `AUTO_MERGE` with the merge's other files and runs rerere.
     try rerere.afterCommit(gpa, io, repo, r.options.grants.hooks);
@@ -3009,7 +3067,11 @@ fn mergeAsGitMerge(r: *Run, item: todo.Item, merge_heads: []const Oid, author: o
         .diagnostics = r.options.diagnostics,
         .blocked = r.options.blocked,
         .rerere_autoupdate = r.options.rerere_autoupdate,
-    });
+    }) catch |err| {
+        // A merge that got as far as its heads is staged.
+        if ((try repo.refStore().special().readAll(r.arena, io, .merge_head)) != null) r.reached = .applied;
+        return err;
+    };
     defer outcome.deinit();
     if (outcome.result == .conflicted) {
         const copied = try r.arena.dupe(three_way.Conflict, outcome.conflicts);
@@ -3526,6 +3588,7 @@ fn commitStagedChanges(r: *Run) Error!void {
     try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
+    try state_file.remove(io, repo.gitDirectory(), "SQUASH_MSG");
     try r.removeState("amend");
     // The commit is `git commit`'s, which records resolutions as it ends.
     try rerere.afterCommit(r.gpa, io, repo, r.options.grants.hooks);

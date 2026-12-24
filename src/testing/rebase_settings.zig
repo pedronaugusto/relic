@@ -490,3 +490,55 @@ test "a rebase git runs with a strategy relic has not is given up all the same, 
     }
     try expectSame(&pair, io);
 }
+
+const Emptied = struct {
+    fn edit(_: *rebase.Messages, _: rebase.MessageKind, _: []const u8) ?[]const u8 {
+        return "";
+    }
+};
+
+test "a reword or a squash refused its message stands applied, and going on keeps the message it had, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { sheet: []const [2][]const u8, onto: []const u8 = "main" };
+    for ([_]Case{
+        // Replayed, then refused.
+        .{ .sheet = &.{ .{ "reword", "side~3" }, .{ "pick", "side~2" } } },
+        // Reused as it is, then refused.
+        .{ .sheet = &.{ .{ "reword", "side~3" }, .{ "pick", "side~2" } }, .onto = "side~4" },
+        // The last of a chain, and one before the next commit.
+        .{ .sheet = &.{ .{ "pick", "side~3" }, .{ "squash", "side~2" } } },
+        .{ .sheet = &.{ .{ "pick", "side~3" }, .{ "squash", "side~2" }, .{ "pick", "side" } } },
+    }) |case| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, chainScript);
+        defer pair.deinit();
+        const sheet = try chainSheet(gpa, io, &pair.git, case.sheet);
+        defer gpa.free(sheet);
+        errdefer std.debug.print("onto {s}, sheet:\n{s}", .{ case.onto, sheet });
+        try pair.git.writeFile(io, ".git/relic-message", "");
+        const editor = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "copy-file .git/relic-message");
+        defer gpa.free(editor);
+        try pair.env.put("GIT_EDITOR", editor);
+        try history.gitRebaseInteractive(io, &pair.git, sheet, &.{case.onto});
+        var messages: rebase.Messages = .{ .vtable = &.{ .edit = Emptied.edit } };
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            try expect.failure(error.EmptyMessage, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, case.onto), .{ .who = who, .onto_name = case.onto, .todo = sheet, .messages = &messages, .grants = .none }));
+        }
+        try expectSame(&pair, io);
+        const untouched = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "silent");
+        defer gpa.free(untouched);
+        try pair.env.put("GIT_EDITOR", untouched);
+        try pair.git.exec(io, &.{ "rebase", "--continue" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        try expectSame(&pair, io);
+    }
+}
