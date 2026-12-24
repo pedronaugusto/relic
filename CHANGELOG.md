@@ -125,6 +125,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Odb.borrowedDirectories`: every object directory a database borrows from, the alternates' own alternates included.
 - `transport.fetch_pack.Request.refs`: every ref tip, where `tips` are fewer.
 - `transport.push.RefResult.expected`, what the ref's lease expected the remote to hold; `transport.Session.PushRequest.expected` and `transport.remote_helper.PushCommand.expected` carry it to a remote helper.
+- `report.progress.sanitizeAfter`: `sanitize` into what a buffer has left.
 
 ### Changed
 
@@ -213,6 +214,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An askpass program that is gone or cannot be started leaves the question to the caller's `transport.credential.Asker`, as git goes on to the terminal, where the whole fill failed with `error.FileNotFound`, and over HTTP with `error.AuthenticationFailed`.
 - The credential cache daemon looks at its socket's directory again when another made it first, and refuses one that is open to others (`error.SocketDirectoryTooOpen`), where it took any.
 - `transport.fetch.negotiateOnly`, and a push under `push.negotiate`, return `error.RemoteError` with the server's words when it gives up among its acknowledgments, as a fetch does, where they returned `error.ProtocolError` with none.
+- A colour sequence in a remote's progress text is shown as it came wherever it falls, where one at the end of what an event holds came out as `^[[31m`.
 
 ## [0.31.1] - 2026-12-23
 
