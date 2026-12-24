@@ -2695,6 +2695,112 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
     try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
 }
 
+test "a repository on this machine is served under the person's own configuration, as git's receive-pack and upload-pack read it, and not under a command's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.historyRepo(gpa, io, 3);
+    defer target.deinit();
+    try target.exec(io, &.{ "branch", "gone" });
+    try target.exec(io, &.{ "branch", "hidden" });
+    try target.exec(io, &.{ "checkout", "-q", "--detach" });
+    const target_path = try testremote.absolutePath(gpa, io, target.dir);
+    defer gpa.free(target_path);
+
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try testremote.absolutePath(gpa, io, home.dir);
+    defer gpa.free(home_path);
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[receive]\n\tdenyDeletes = true\n[transfer]\n\thideRefs = refs/heads/hidden\n" });
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    here.report_failures = false;
+    try here.addRemote(io, "origin", target_path);
+
+    var env = try testgit.isolatedEnviron(gpa, home_path);
+    defer env.deinit();
+    here.environ = &env;
+    defer here.environ = null;
+    // git: refused under the file's setting, and fetched without the ref.
+    try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", ":gone" }));
+    const listed = try here.run(io, &.{ "ls-remote", "origin", "refs/heads/hidden" });
+    defer gpa.free(listed);
+    try testing.expectEqualStrings("", listed);
+
+    var repo = try Repository.open(gpa, io, here.dir, .{ .user_config = .{
+        .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
+        .home = home_path,
+    } });
+    defer repo.deinit(io);
+    var refused = try push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{":refs/heads/gone"} });
+    defer refused.deinit();
+    try expect.equal(RefResult.Status.rejected_by_remote, refused.refs[0].status);
+    try testing.expectEqualStrings("deletion prohibited", refused.refs[0].message.?);
+    var session = try transport.Session.open(gpa, io, target_path, .{ .service = .upload_pack, .kind = null }, .{ .means = .none, .config = repo.configuration() });
+    defer session.deinit(io);
+    var refs = try session.listRefs(gpa, io, &.{});
+    defer refs.deinit();
+    for (refs.refs) |ref| try testing.expect(!std.mem.eql(u8, ref.name, "refs/heads/hidden"));
+
+    // Given for the command alone, neither carries it across.
+    here.environ = null;
+    try here.exec(io, &.{ "-c", "receive.denyDeletes=true", "push", "-q", "origin", ":gone" });
+    try target.exec(io, &.{ "branch", "gone" });
+    var commanded = try Repository.open(gpa, io, here.dir, .{ .user_config = .{ .command = &.{"receive.denyDeletes=true"} } });
+    defer commanded.deinit(io);
+    var deleted = try push(gpa, io, &commanded, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{":refs/heads/gone"} });
+    defer deleted.deinit();
+    try expect.equal(RefResult.Status.ok, deleted.refs[0].status);
+}
+
+test "updateInstead writes a linked working tree under the person's configuration, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{});
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    try root.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[core]\n\tautocrlf = true\n" });
+    var env = try testgit.isolatedEnviron(gpa, root_path);
+    defer env.deinit();
+    var written: [2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (written[0..n]) |text| gpa.free(text);
+    for ([_][]const u8{ "theirs", "ours" }) |name| {
+        var target = try testremote.historyRepo(gpa, io, 3);
+        defer target.deinit();
+        try target.setConfig(io, "receive.denyCurrentBranch", "updateInstead");
+        const linked = try gpa.print("{s}/{s}", .{ root_path, name });
+        defer gpa.free(linked);
+        try target.exec(io, &.{ "worktree", "add", "-q", linked, "side" });
+        const target_path = try testremote.absolutePath(gpa, io, target.dir);
+        defer gpa.free(target_path);
+        var here = try testgit.Repo.init(gpa, io, &.{});
+        defer here.deinit();
+        try here.addRemote(io, "origin", target_path);
+        try here.exec(io, &.{ "fetch", "-q", "origin" });
+        if (std.mem.eql(u8, name, "theirs")) {
+            here.environ = &env;
+            defer here.environ = null;
+            try here.exec(io, &.{ "push", "-q", "origin", "origin/main:refs/heads/side" });
+        } else {
+            var repo = try Repository.open(gpa, io, here.dir, .{ .user_config = .{
+                .global = .{ .dir = .of(root.dir), .sub_path = ".gitconfig" },
+                .home = root_path,
+            } });
+            defer repo.deinit(io);
+            var outcome = try push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"origin/main:refs/heads/side"} });
+            defer outcome.deinit();
+            try expect.equal(RefResult.Status.ok, outcome.refs[0].status);
+        }
+        var dir = try root.dir.openDir(io, name, .{});
+        defer dir.close(io);
+        written[n] = try dir.readFileAlloc(io, "src/a.txt", gpa, .unlimited);
+        n += 1;
+    }
+    try testing.expectEqualStrings(written[0], written[1]);
+    try testing.expect(std.mem.find(u8, written[1], "change 2\r\n") != null);
+}
+
 test "a push with no permission to run programs is refused wherever the remote's hooks are: a relative core.hooksPath, or one the configuration declares" {
     const gpa = testing.allocator;
     const io = testing.io;

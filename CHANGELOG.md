@@ -116,6 +116,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `repo.hooks.anyOf` says which of some events a repository has a hook for, a file or a configured one, with no permission to run one.
+- `transport.local.personsOptions` gives what a repository on this machine is opened with on behalf of another: the person's system and global files, without the values given for one command.
 
 ### Changed
 
@@ -167,6 +168,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push to a repository on this machine without `means.programs` is refused (`error.RemoteHooksNotRun`) for a hook a relative or `~/` `core.hooksPath` holds, taken from the git directory, and for one `hook.<name>.event` declares. The push was applied and the hook never ran.
 - The hooks of `applypatch-msg`, `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout` and `push-to-checkout` run one at a time whatever `hook.jobs` says, as in git.
 - Hooks run at once under `hook.jobs` call the repository's allocator one call at a time, so it need not be thread-safe.
+- A fetch, clone, push or remote archive between repositories on this machine reads the person's configuration (`transport.Options.config`) on the other side too, as git's `upload-pack` and `receive-pack` do: `safe.directory`, `receive.*`, `transfer.*`, `core.hooksPath` and filters. `updateInstead` on a linked working tree reads it as well.
 
 ## [0.31.1] - 2026-12-23
 

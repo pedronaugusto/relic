@@ -121,6 +121,9 @@ pub const Options = struct {
     means: Means,
     /// The repository's configuration, for `core.sshCommand`, `ssh.variant`
     /// and the `http.*` settings.
+    /// Its person's files are read again for a repository on this machine,
+    /// as git's program there reads them; the values that beat every file
+    /// are not.
     config: ?*const config_mod.Config = null,
     /// The configured remote, for `remote.<name>.proxy`.
     remote_name: ?[]const u8 = null,
@@ -418,7 +421,7 @@ pub const Session = struct {
                 // The connection owns the repository once it is made.
                 var owned = true;
                 errdefer if (owned) gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer if (owned) here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 const v2 = options.protocol_v2 orelse wantsV2(options.config);
@@ -434,7 +437,7 @@ pub const Session = struct {
                 const here = try gpa.create(local.Remote);
                 var owned = true;
                 errdefer if (owned) gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer if (owned) here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 const conn = try receive_pack.connect(gpa, io, here, .{
@@ -451,7 +454,7 @@ pub const Session = struct {
             } else {
                 const here = try gpa.create(local.Remote);
                 errdefer gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 return .{ .gpa = gpa, .service = service, .impl = .{ .local = here } };

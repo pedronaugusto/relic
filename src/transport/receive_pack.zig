@@ -1705,7 +1705,9 @@ pub const Server = struct {
                 else => return "Up-to-date check failed",
             };
             defer dir.close(s.io);
-            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{}) catch |err| switch (err) {
+            // Under the configuration this server was opened with: another
+            // working tree of the same repository.
+            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{ .user_config = s.remote.repo.configuration().sources, .discover = false }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => return "Up-to-date check failed",

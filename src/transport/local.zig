@@ -15,6 +15,7 @@ const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const config_mod = @import("../config/config.zig");
 const hash = @import("../hash/hash.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -39,6 +40,20 @@ pub const Error = errors: {
         RemoteHooksNotRun,
     } || repo_mod.Error || repo_mod.Repository.WriteShallowError || object_walk.Error || refs_mod.ReadError || refs_mod.TransactionError;
 };
+
+/// What the other repository is opened with on behalf of one configured by
+/// `config`: the person's system and global files, which git's
+/// `upload-pack` and `receive-pack` read there for themselves -- who may
+/// use the repository (`safe.directory`), what it refuses (`receive.*`,
+/// `transfer.*`), its hooks and its filters. The values given for one
+/// command are left out, as git takes them out of the environment of the
+/// program it starts on another repository.
+pub fn personsOptions(config: ?*const config_mod.Config) repo_mod.Repository.OpenOptions {
+    var sources: config_mod.Sources = if (config) |c| c.sources else .{};
+    sources.command = &.{};
+    sources.pairs = &.{};
+    return .{ .user_config = sources };
+}
 
 /// Another repository, open.
 pub const Remote = struct {
