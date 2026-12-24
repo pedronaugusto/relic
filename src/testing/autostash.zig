@@ -159,6 +159,52 @@ test "a merge puts the changes in its way aside and brings them back, applied or
     }.inFormat);
 }
 
+/// `d/b/f` and `e` in `main`; `topic` changes `z` and adds `n`.
+fn turningScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][]const u8{ "d/b/f", "e", "z" }) |path| try repo.writeFile(io, path, "head\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "z", "topic\n");
+    try repo.writeFile(io, "n", "topic\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+}
+
+test "an autostash with a file staged where a directory was, and the other way round, comes back into an index that holds one of them, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Ends = enum { merged, conflicted, refused };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("{t}\n", .{ends});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, turningScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.dir.deleteTree(io, "d/b");
+            try r.dir.deleteFile(io, "e");
+            try r.writeFile(io, "d/b", "own\n");
+            try r.writeFile(io, "e/f", "own\n");
+            try r.exec(io, &.{ "add", "-A" });
+            // Not the stash's: the merge is refused for it.
+            if (ends == .refused) try r.writeFile(io, "n", "mine\n");
+            if (ends == .conflicted) try r.writeFile(io, "z", "mine\n");
+        }
+        const args = [_][]const u8{ "merge", "--autostash", "--no-edit", "topic" };
+        if (ends == .refused) try gitMayFail(io, &pair.git, &args) else try pair.git.exec(io, &args);
+        const options: merging.Options = .{ .who = who, .autostash = true, .grants = .none };
+        if (ends == .refused) {
+            try expect.failure(error.UntrackedWouldBeOverwritten, mergeHere(&pair, io, "topic", options));
+        } else {
+            var outcome = try mergeHere(&pair, io, "topic", options);
+            defer outcome.deinit();
+            try expect.equal(if (ends == .merged) stash.Restored.applied else .conflicted, outcome.restored.?);
+        }
+        try expectSameState(&pair, io, &.{}, &.{ "HEAD", "refs/heads/main" });
+    }
+}
+
 test "a stopped merge keeps its autostash in MERGE_AUTOSTASH until either side commits or aborts it" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {

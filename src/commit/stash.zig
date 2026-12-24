@@ -1375,15 +1375,29 @@ fn patchApplies(gpa: Allocator, io: Io, db: *odb_mod.Odb, base: Oid, current: Oi
 
 /// After a clean merge without `--index`, what the merge staged goes back
 /// to the index as it was — except a file that is new, which stays added,
-/// so it is not lost as untracked. git's `unstage_changes_unless_new`.
+/// so it is not lost as untracked. git's `unstage_changes_unless_new`. A
+/// path the merge took away, whose name a new file has as a directory, or
+/// whose directory a new file's name, stays gone: an index holds one of them.
 fn unstageUnlessNew(ctx: *Ctx, before: *std.StringHashMapUnmanaged(TreeEntry)) Error!void {
     var it = before.iterator();
     while (it.next()) |pair| {
         const path = pair.key_ptr.*;
         const was: merge.Side = .{ .mode = pair.value_ptr.mode, .oid = pair.value_ptr.oid };
-        if (sameSide(entrySide(ctx.stage0(path)), was)) continue;
+        const entry = ctx.stage0(path);
+        if (sameSide(entrySide(entry), was)) continue;
+        if (entry == null and hasNoRoom(&ctx.locked.index, path)) continue;
         try ctx.locked.index.add(.{ .path = path, .oid = was.oid, .mode = was.mode, .stat = .none });
     }
+}
+
+/// Whether `index` has a file where a directory above `path` goes, or files
+/// below `path`.
+fn hasNoRoom(index: *const index_mod.Index, path: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+        if (index.find(path[0..slash]) != null) return true;
+    }
+    return index.hasDirectory(path);
 }
 
 /// What `drop` and `clear` need.

@@ -3621,7 +3621,9 @@ pub const PathWrite = struct {
     /// The mode and blob to write, or `null` to remove the file.
     blob: ?Blob,
     /// Whether the index follows: the path's entry becomes `blob` at stage
-    /// zero, every other stage of it going, or leaves with the file. `false`
+    /// zero, every other stage of it going, or leaves with the file; and an
+    /// entry whose name is a directory above it, or that is below it, goes,
+    /// as git's index lets it replace them. `false`
     /// leaves the index to the caller, which is how a conflict's stages sit
     /// beside the marked-up file.
     index: bool = true,
@@ -3712,8 +3714,18 @@ fn writePathsWhere(
         .landed = landed,
     };
     try changes.settle(writing.run(writes, checked));
+    for (writes) |w| if (w.index and w.blob != null) try takeRoom(index, w.path);
     outcome.native_fallbacks = conv.fallbackCount();
     return outcome;
+}
+
+/// Take the entries out of `index` that no tree can hold beside `path`.
+fn takeRoom(index: *Index, path: []const u8) Allocator.Error!void {
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+        if (index.find(path[0..slash]) != null) _ = index.remove(path[0..slash]);
+    }
+    if (index.hasDirectory(path)) _ = try index.removeDirectory(path);
 }
 
 /// What `writePaths` writes its paths with.

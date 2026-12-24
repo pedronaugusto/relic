@@ -158,10 +158,11 @@ const Pair = struct {
                 .model = &p.theirs_now,
                 .gives = op.gives(),
             })) break :failure error.ContentLost;
+            if (p.ours_now.hasFileAndDirectory() and !before.hasFileAndDirectory()) break :failure error.IndexOfNoTree;
             const changed = relic == .refused and p.changedByRefusal(case, &before);
             // Refused with the work already stashed, it is brought back, and
             // the index is then as git's own refusal leaves it.
-            const brought_back = changed and op.autostashes() and !p.ours_now.hasFileAndDirectory() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
+            const brought_back = changed and op.autostashes() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
             if (changed and !brought_back) break :failure error.ChangedByRefusal;
             const same_end = relic == git or !op.answersAsGit();
             // Both refused, and relic's is as it was. git's is what git made

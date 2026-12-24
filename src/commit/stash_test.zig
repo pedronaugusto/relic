@@ -1064,6 +1064,36 @@ test "a stash takes the file standing where HEAD has a submodule, staged or not,
     }
 }
 
+test "a stash brought back leaves one of a file and a directory of its name in the index, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { head: []const u8, staged: []const u8 };
+    for ([_]Case{
+        .{ .head = "d/b/f", .staged = "d/b" },
+        .{ .head = "d/b", .staged = "d/b/f" },
+    }) |case| for ([_]bool{ false, true }) |with_index| {
+        errdefer std.debug.print("{s} staged over {s}, --index {}\n", .{ case.staged, case.head, with_index });
+        var twin = try Twin.create(gpa, io, .files);
+        defer twin.destroy(gpa);
+        try twin.write(io, case.head, "head\n");
+        try twin.write(io, "z", "z\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        for ([_]*testgit.Repo{ &twin.git, &twin.relic }) |r| try r.dir.deleteTree(io, "d/b");
+        try twin.write(io, case.staged, "own\n");
+        try twin.both(io, &.{ "add", "-A" });
+        try twin.both(io, &.{ "stash", "push", "-q" });
+
+        try twin.git.exec(io, if (with_index) &.{ "stash", "pop", "-q", "--index" } else &.{ "stash", "pop", "-q" });
+        var repo = try twin.open(gpa, io);
+        defer repo.deinit(io);
+        var applied = try stash.pop(io, &repo, 0, .{ .index = with_index, .grants = .none });
+        defer applied.deinit();
+        try testing.expect(applied.dropped);
+        try twin.expectSameState(io, &.{ case.staged, "z" });
+    };
+}
+
 test "a stash brought back applies the sparse patterns to every path but its own, as git's does" {
     const gpa = testing.allocator;
     const io = testing.io;
