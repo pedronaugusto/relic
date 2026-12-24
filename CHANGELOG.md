@@ -118,7 +118,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `repo.hooks.anyOf` says which of some events a repository has a hook for, a file or a configured one, with no permission to run one.
 - `transport.local.personsOptions` gives what a repository on this machine is opened with on behalf of another: the person's system and global files, without the values given for one command.
-- `wire.remote.pushDefault` reads `push.default`, the one reading of it.
+- `transport.remote.pushDefault` reads `push.default`, the one reading of it.
+- `commit.branch.configuredRebase` and `commit.branch.AutoRebase`: `branch.autoSetupRebase` as the configuration says it.
 
 ### Changed
 
@@ -183,6 +184,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push to a name the remote does not have, not under `refs/`, is refused (`error.DestinationNotFullRefname`) unless its source is a branch or a tag, as git refuses it. A detached `HEAD`, an object's name or a remote-tracking ref made a branch of it.
 - A `push.default` git does not know is refused (`error.InvalidPushDefault`), by a push and by a ref listing's `%(push)`, as git refuses it; its words are matched to the letter. A misspelled `nothing` pushed the current branch.
 - Of two leases on one ref the first decides, as in git. A second one the remote met forced the push past the first, which was stale.
+- A push the remote took is an outcome even when the upstream asked for with `set_upstream` cannot be written: `RefResult.upstream_failed` says why, and the other push URLs are pushed. A `branch.autoSetupRebase` git does not know is refused before anything is sent.
+- A push with `dry_run`, `set_upstream` and `recurse_submodules = .only` writes no branch configuration.
 
 ## [0.31.1] - 2026-12-23
 

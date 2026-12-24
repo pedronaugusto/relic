@@ -312,6 +312,10 @@ pub const RefResult = struct {
     /// the update and it did not: a ref in its way, or its lock held. The
     /// push itself is done, as git's is, which prints the error and goes on.
     tracking_failed: ?Error = null,
+    /// Why the branch pushed could not be set to track the ref, when
+    /// `Options.set_upstream` asked for it: the configuration file's lock
+    /// held, say. The push itself is done, as git's is.
+    upstream_failed: ?Error = null,
 
     /// What became of the update.
     pub const Status = enum {
@@ -423,6 +427,8 @@ pub fn push(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, 
     if (specs.items.len == 0) {
         if (try defaultRefspecs(arena, gpa, io, repo, &remote, remote_name, &specs)) settled.set_upstream = true;
     }
+    // Read before anything is sent, not once the remote has moved.
+    if (settled.set_upstream) _ = try branch_mod.configuredRebase(repo.configuration());
     settled.push_options = options.push_options orelse try remote_mod.resetList(arena, repo.configuration(), "push.pushoption");
     settled.follow_tags = options.follow_tags orelse try repo.configuration().getBool("push.followtags", false);
     settled.force_if_includes = options.force_if_includes orelse try repo.configuration().getBool("push.useforceifincludes", false);
@@ -558,7 +564,7 @@ fn pushTo(
         for (results) |*r| if (r.status == .ok) {
             r.status = .not_sent;
         };
-        if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
+        if (options.set_upstream and !options.dry_run) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
         try all_results.appendSlice(arena, results);
         return;
     }
@@ -830,15 +836,17 @@ fn negotiatedCommons(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository
 
 /// git's `set_upstreams`: each branch the remote took or had already, to a
 /// branch, tracks it -- `HEAD` as the branch it names. They are written in
-/// `order`, `sendOrder`'s.
+/// `order`, `sendOrder`'s. One that cannot be written says so in its result
+/// (`RefResult.upstream_failed`): the remote has the refs by now, and the
+/// other branches and push URLs are still to do.
 fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, pushed: struct {
-    results: []const RefResult,
+    results: []RefResult,
     order: []const usize,
 }, outcome: *Outcome) Error!void {
     var tracked: std.ArrayList(Tracked) = .empty;
     try tracked.appendSlice(arena, outcome.upstreams);
     for (pushed.order) |i| {
-        const r = pushed.results[i];
+        const r = &pushed.results[i];
         if (r.status != .ok and r.status != .up_to_date) continue;
         if (r.new.isZero()) continue;
         var local = r.local_ref orelse continue;
@@ -851,7 +859,16 @@ fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, rem
         };
         if (!std.mem.startsWith(u8, local, "refs/heads/") or !std.mem.startsWith(u8, r.remote_ref, "refs/heads/")) continue;
         const name = local["refs/heads/".len..];
-        const upstream = (try branch_mod.installBranchConfig(arena, io, repo, name, .{ .remote = remote_name, .merge = try arena.dupe([]const u8, &.{r.remote_ref}) })) orelse continue;
+        const merge = try arena.dupe([]const u8, &.{r.remote_ref});
+        const installed = branch_mod.installBranchConfig(arena, io, repo, name, .{ .remote = remote_name, .merge = merge }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |e| {
+                r.upstream_failed = e;
+                continue;
+            },
+        };
+        const upstream = installed orelse continue;
         try tracked.append(arena, .{ .branch = name, .upstream = upstream });
     }
     outcome.upstreams = try tracked.toOwnedSlice(arena);
@@ -2209,6 +2226,48 @@ test "a push of several refs sets their upstreams in the remote's order, and ref
         defer repo.deinit(io);
         try expect.failure(error.ConflictingRefspecs, push(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .refspecs = &specs, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network } }));
     }
+}
+
+test "an upstream that cannot be set leaves the push done and says so, and a dry run sets none, as git push does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try PushTwins.init(gpa, io);
+    defer twins.deinit();
+    // To two URLs, both reached whatever the configuration says after the
+    // first.
+    try inBothWorks(&twins, &.{ "branch", "topic" });
+    for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
+        var dir = try twins.root.borrow().dir.openDir(io, pair[0], .{});
+        defer dir.close(io);
+        const second = try gpa.print("{s}/second-{s}", .{ twins.root_path, pair[1] });
+        defer gpa.free(second);
+        const first = try gpa.print("{s}/{s}", .{ twins.root_path, pair[1] });
+        defer gpa.free(first);
+        try twins.git(dir, &.{ "clone", "-q", "--bare", first, second });
+        try twins.git(dir, &.{ "config", "--add", "remote.origin.pushurl", first });
+        try twins.git(dir, &.{ "config", "--add", "remote.origin.pushurl", second });
+        try dir.writeFile(io, .{ .sub_path = ".git/config.lock", .data = "" });
+    }
+    var pushed = try twins.pushBoth(&.{ "--set-upstream", "origin", "topic" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic"}, .set_upstream = true });
+    defer pushed.deinit();
+    try expect.equal(@as(usize, 2), pushed.refs.len);
+    for (pushed.refs) |r| {
+        try expect.equal(RefResult.Status.ok, r.status);
+        try testing.expect(r.upstream_failed != null);
+    }
+    try expect.equal(@as(usize, 0), pushed.upstreams.len);
+
+    for ([_][]const u8{ "work-git", "work-relic" }) |name| {
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
+        defer dir.close(io);
+        try dir.deleteFile(io, ".git/config.lock");
+    }
+    var dry = try twins.pushBoth(&.{ "--dry-run", "--recurse-submodules=only", "--set-upstream", "origin", "topic" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic"}, .set_upstream = true, .dry_run = true, .recurse_submodules = .only });
+    defer dry.deinit();
+    try expectSameBranchConfig(&twins);
+    // A setting git dies on is met before anything is sent.
+    try inBothWorks(&twins, &.{ "config", "branch.autoSetupRebase", "sometimes" });
+    try twins.refusedBoth(&.{ "--set-upstream", "origin", "topic:late" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic:late"}, .set_upstream = true }, error.InvalidBranchSetting);
 }
 
 test "a symbolic ref that ends nowhere is left out of a push of many refs, and refused when named, as git push does" {
