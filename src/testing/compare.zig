@@ -166,7 +166,7 @@ const Pair = struct {
             if (same_end and !differs) return relic;
             if (on_purpose.found(met)) |_| return null;
             // Where git itself loses what nobody gave up, relic, which lost
-            // nothing, is not to be measured by it.
+            // nothing, is not measured by it as far as that goes.
             const gone = try kept.losses(arena, .{
                 .state = &p.state,
                 .before = &theirs_before,
@@ -174,7 +174,8 @@ const Pair = struct {
                 .model = &p.theirs_now,
                 .gives = op.gives(),
             });
-            if (gone.len != 0) return null;
+            if (on_purpose.keepsWhatGitLoses(met, gone)) return null;
+            for (gone) |loss| case.note("lost by git: {s}", .{loss.what});
             break :failure if (same_end) error.LeavesOtherThanGit else error.EndsOtherThanGit;
         };
         if (open_faults.found(met, failure)) |_| return null;

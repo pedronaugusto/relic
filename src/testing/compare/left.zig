@@ -354,6 +354,23 @@ fn nameOf(arena: Allocator, bytes: []const u8) ![]const u8 {
     return arena.dupe(u8, twins.blobName(bytes, &hex));
 }
 
+/// The path in the working tree a line is about, a directory's with a `/`
+/// after it; null for a line of a part that has none.
+pub fn pathOf(part: Part, line: []const u8) ?[]const u8 {
+    switch (part) {
+        .tree => {
+            const path = std.mem.cutPrefix(u8, line, "work/") orelse return null;
+            const end = std.mem.findScalar(u8, path, ' ') orelse path.len;
+            return path[0..end];
+        },
+        .index => {
+            const tab = std.mem.findScalar(u8, line, '\t') orelse return null;
+            return line[tab + 1 ..];
+        },
+        else => return null,
+    }
+}
+
 /// Whether `lines` has `line`.
 pub fn has(lines: []const []const u8, line: []const u8) bool {
     for (lines) |other| if (std.mem.eql(u8, other, line)) return true;

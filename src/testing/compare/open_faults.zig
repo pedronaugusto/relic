@@ -89,25 +89,8 @@ fn onlyOutside(met: Met) bool {
 fn areOutside(state: *const drawn.State, part: lefts.Part, lines: []const []const u8, others: []const []const u8) bool {
     for (lines) |line| {
         if (lefts.has(others, line)) continue;
-        const path = pathOf(part, line) orelse return false;
+        const path = lefts.pathOf(part, line) orelse return false;
         if (!state.leavesOut(path)) return false;
     }
     return true;
-}
-
-/// The path in the working tree a line is about, a directory's with a `/`
-/// after it.
-fn pathOf(part: lefts.Part, line: []const u8) ?[]const u8 {
-    switch (part) {
-        .tree => {
-            const path = std.mem.cutPrefix(u8, line, "work/") orelse return null;
-            const end = std.mem.findScalar(u8, path, ' ') orelse path.len;
-            return path[0..end];
-        },
-        .index => {
-            const tab = std.mem.findScalar(u8, line, '\t') orelse return null;
-            return line[tab + 1 ..];
-        },
-        else => return null,
-    }
 }

@@ -10,7 +10,9 @@ const testgit = @import("../git.zig");
 const drawn = @import("state.zig");
 const lefts = @import("left.zig");
 const operation = @import("operation.zig");
+const kept = @import("kept.zig");
 const Io = std.Io;
+const testing = std.testing;
 
 /// One operation of a comparison, as both ended it.
 pub const Met = struct {
@@ -74,6 +76,43 @@ pub fn found(met: Met) ?*const Difference {
     return null;
 }
 
+/// Whether what relic ended with otherwise than git is that it kept the
+/// contents git lost, `gone`. Either it refused to write over a file, or it
+/// went on as git did, and the two differ at those paths and in the stash
+/// that has them, and nowhere else.
+pub fn keepsWhatGitLoses(met: Met, gone: []const kept.Loss) bool {
+    if (gone.len == 0) return false;
+    if (met.relic == .refused) {
+        // These two say in their outcome what they refuse.
+        const why = met.why orelse return met.op == .remove or met.op == .move;
+        return why == error.UntrackedWouldBeOverwritten or why == error.LocalChangesWouldBeOverwritten;
+    }
+    if (met.relic != met.git) return false;
+    for (std.enums.values(lefts.Part)) |part| {
+        if (part == .objects) continue;
+        const theirs = met.theirs.parts.get(part);
+        const ours = met.ours.parts.get(part);
+        for (theirs) |line| if (!lefts.has(ours, line) and !isAboutKept(met.op, part, line, gone)) return false;
+        for (ours) |line| if (!lefts.has(theirs, line) and !isAboutKept(met.op, part, line, gone)) return false;
+    }
+    return true;
+}
+
+fn isAboutKept(op: operation.Op, part: lefts.Part, line: []const u8, gone: []const kept.Loss) bool {
+    switch (part) {
+        .refs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash "),
+        .logs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash@{"),
+        else => {},
+    }
+    // A directory's line ends in `/`.
+    const path = std.mem.trimEnd(u8, lefts.pathOf(part, line) orelse return false, "/");
+    for (gone) |loss| {
+        const lost = loss.path orelse continue;
+        if (drawn.isUnder(path, lost) or drawn.isUnder(lost, path)) return true;
+    }
+    return false;
+}
+
 fn submoduleReplaced(met: Met) bool {
     switch (met.op) {
         .change => |o| if (o.force) return false,
@@ -126,4 +165,35 @@ test "the README says each difference from git that the comparison allows" {
         std.debug.print("README.md does not say: {s}\n", .{difference.readme});
         return error.NotInReadme;
     }
+}
+
+/// `op`, which git ended as `git` and relic as `relic`, on the plainest
+/// state, before which there was `before`.
+fn metWith(op: operation.Op, before: *const lefts.Left, git: operation.Ended, relic: operation.Ended) Met {
+    return .{ .state = &drawn.State.plain, .op = op, .before = before, .theirs = before, .ours = before, .git = git, .relic = relic, .why = null };
+}
+
+const plain_stash: operation.Op = .{ .stash_push = .{ .untracked = .none, .keep_index = false } };
+
+test "a difference where git lost a file is relic's keeping it only at that file or as a refusal to write over one" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const gone = [_]kept.Loss{.{ .path = "a", .what = "what a held" }};
+    const other: lefts.File = .{ .path = "e", .area = .tree, .name = "other" };
+    const without = try lefts.made(arena, &.{other}, &.{});
+    const with = try lefts.made(arena, &.{ .{ .path = "a", .area = .tree, .name = "own" }, other }, &.{});
+    const elsewhere = try lefts.made(arena, &.{.{ .path = "a", .area = .tree, .name = "own" }}, &.{});
+    var met = metWith(plain_stash, &with, .done, .done);
+    met.theirs = &without;
+    try testing.expect(keepsWhatGitLoses(met, &gone));
+    try testing.expect(!keepsWhatGitLoses(met, &.{}));
+    // `e` differs too, which has nothing to do with it.
+    met.ours = &elsewhere;
+    try testing.expect(!keepsWhatGitLoses(met, &gone));
+    met.relic = .refused;
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(keepsWhatGitLoses(met, &gone));
+    met.why = error.NotDir;
+    try testing.expect(!keepsWhatGitLoses(met, &gone));
 }
