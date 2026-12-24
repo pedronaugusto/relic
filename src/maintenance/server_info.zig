@@ -161,7 +161,7 @@ fn update(arena: Allocator, io: Io, dir: Io.Dir, sub_dir: []const u8, name: []co
         error.FileNotFound, error.NotDir, error.StreamTooLong => {},
         else => |e| return e,
     }
-    try dir.createDirPath(io, sub_dir);
+    try fs.makeDirs(io, dir, sub_dir, shared);
     var temp_buf: [96]u8 = undefined;
     var prefix_buf: [64]u8 = undefined;
     const prefix = std.mem.print(&prefix_buf, "{s}/{s}_", .{ sub_dir, name }) catch aegis.assert.never("both names are this file's own, a few bytes each");
