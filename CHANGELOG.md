@@ -184,6 +184,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `rebase.instructionFormat` with a line break in it, `%s%nexec make` for one, puts lines of its own on the sheet, as git's does; `commit.rebase.start` and `commit.rebase.plan` panicked. A line that is no instruction is `error.InvalidTodoLine`.
 - `commit.rebase.start` with `rebase_merges`: a merge left out because `HEAD` has all of it already is in `commit.rebase.Outcome.rewritten` as what `HEAD` is, its notes are copied and `post-rewrite` is told, as git does.
 - `commit.rebase.Options.rerere_autoupdate` counts with the apply backend too; there only `rerere.autoUpdate` decided whether a resolution rerere knew was staged.
+- `commit.merging.start` and `commit.merging.verify`, verifying signatures: a good signature by a key nobody certified, or by an SSH key the allowed signers do not name, is `error.UntrustedSignature`, where it was `error.MissingSignature`. The OpenPGP key's is taken where `gpg.minTrustLevel` is `undefined` or `never`, as git takes it.
 
 ## [0.31.1] - 2026-12-23
 
