@@ -363,6 +363,37 @@ test "a pack with a cruft pack's name is no cruft pack when what it holds is rea
     }
 }
 
+test "an unreachable object already found damaged keeps its pack through a cruft repack, as git's keeps it" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const only = try blob(&repo, "let go\n");
+    defer gpa.free(only);
+    gpa.free(try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, only));
+    try repo.exec(io, &.{ "prune-packed", "-q" });
+    var buf: [64]u8 = undefined;
+    const name = try largestPack(&repo, &buf);
+    var pack_dir = try repo.dir.openDir(io, ".git/objects/pack", .{});
+    defer pack_dir.close(io);
+    const bytes = try pack_dir.readFileAlloc(io, name, gpa, .unlimited);
+    defer gpa.free(bytes);
+    // Past the pack's header, the entry's one byte and zlib's two: a block
+    // of no type there is.
+    bytes[15] = 0xff;
+    try pack_dir.deleteFile(io, name);
+    try pack_dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    const oid = try hash.Oid.parse(.sha1, only);
+    try expect.failure(error.CorruptPackEntry, native.objectDatabase().read(io, oid));
+    try expect.failure(error.CorruptPackEntry, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .programs = null }));
+    try pack_dir.access(io, name, .{});
+    var said = try repo.capture(io, &.{ "repack", "-q", "-d", "--cruft" });
+    defer said.deinit(gpa);
+    try std.testing.expect(said.code != 0);
+    try pack_dir.access(io, name, .{});
+}
+
 fn repackNatively(repo: *testgit.Repo, options: repack_mod.Options) !void {
     var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
     defer native.deinit(io);

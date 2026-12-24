@@ -1991,6 +1991,14 @@ pub const Odb = struct {
         return odb.isPacked(oid);
     }
 
+    /// Whether the database holds a copy of `oid`, be it one whose entry in
+    /// a pack is known damaged, which `exists` counts for none: for a
+    /// caller that lets go what is not there, and is to be told of the
+    /// damage as it reads the object.
+    pub fn holds(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        return try odb.exists(io, oid) or odb.absence(oid) != error.ObjectNotFound;
+    }
+
     /// What every write asks, git's `odb_freshen_object`: whether a file of
     /// the database holds `oid`, its time set to now, so that a prune by age
     /// leaves the object a caller is about to name. A file whose time cannot

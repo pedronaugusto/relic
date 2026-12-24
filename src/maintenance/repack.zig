@@ -1054,7 +1054,9 @@ fn writeCruft(
             if (time <= t) continue;
         }
         if (options.local and !try db.holdsOwn(io, oid)) continue;
-        if (!try db.exists(io, oid)) continue;
+        // One held damaged stays among them: the write fails, and its pack
+        // is not taken away.
+        if (!try db.holds(io, oid)) continue;
         try entries.append(arena, .{ .oid = oid, .in_pack = try db.isPacked(oid) });
         // `oe_set_cruft_mtime`: a 32-bit time.
         try mtimes.put(gpa, oid, @truncate(@as(u64, @bitCast(time))));

@@ -199,7 +199,7 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
         var log = try store.readLog(gpa, io, name);
         defer log.deinit();
         for (log.entries) |entry| for ([_]Oid{ entry.old, entry.new }) |oid| {
-            if (oid.isZero() or !try db.exists(io, oid)) continue;
+            if (oid.isZero() or !try db.holds(io, oid)) continue;
             try logged.append(arena, oid);
         };
     }

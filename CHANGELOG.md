@@ -120,6 +120,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `index.Index.freshenShared`: the shared file of a split index dated now.
 - `repo.Repository.checkShallow`: whether `.git/shallow` is still as the repository read it.
 - `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
+- `odb.Odb.holds`: whether the database holds an object, be it a copy known damaged, which `exists` counts for none.
 - `odb.Odb.objectsDirectories`, and `odb.commit_graph.Graph.lent`, a layer read from an alternate.
 
 ### Changed

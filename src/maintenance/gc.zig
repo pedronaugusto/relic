@@ -374,7 +374,7 @@ const History = struct {
         const reader = &h.reader.?;
         if (try reader.fromGraph(arena, oid)) |found|
             return .{ .when = .fromRaw(found.time), .parents = found.parents };
-        if (!try h.db.exists(io, oid)) return null;
+        if (!try h.db.holds(io, oid)) return null;
         const gpa = h.arena.child_allocator;
         const found = reader.read(gpa, io, oid) catch |err| switch (err) {
             error.NotACommit => return null,
