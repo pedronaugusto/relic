@@ -43,7 +43,9 @@
 //! git-lfs's own:
 //! `http.extraHeader` is the values of the one best-matching
 //! `http.<url>.extraHeader` key, by git-lfs's URL match, where git gathers
-//! every matching key's and lets an empty one clear the list; the proxy
+//! every matching key's and lets an empty one clear the list, and an
+//! `Authorization` there is the one a request goes with, no credential
+//! asked for, unless the server gave the request its own; the proxy
 //! follows git-lfs's order (`proxyFor`), which is not curl's, and a tunnel
 //! is asked for in Go's words; the timeouts are `lfs.dialtimeout`,
 //! `lfs.tlstimeout` and `lfs.activitytimeout`, as git-lfs applies them
@@ -518,7 +520,9 @@ fn newEndpoint(arena: Allocator, settings: *const Settings, operation: Operation
     const path = parsed.path;
     return .{
         .url = try arena.print("https://{s}/{s}", .{ parsed.host, path }),
-        .ssh = .{ .user_and_host = user_and_host, .port = port, .path = std.mem.trimStart(u8, path, "/")[0..] },
+        // As written, its slash too: `/srv/r.git` is not `srv/r.git`, which
+        // the server's shell looks for in the login directory.
+        .ssh = .{ .user_and_host = user_and_host, .port = port, .path = path },
         .original = raw,
     };
 }
@@ -1123,9 +1127,23 @@ pub const Client = struct {
         @memcpy(said.buf[0..said.len], text[0..said.len]);
     }
 
+    /// Keep `fmt` written with `args` as what `message` says: as much of it
+    /// as there is room for, so one that ends in a long reason still says
+    /// what comes before.
+    pub fn say(c: *Client, io: Io, comptime fmt: []const u8, args: anytype) void {
+        var guard = c.said.acquireUncancelable(io);
+        defer guard.deinit(io);
+        const said = guard.value();
+        var w: Io.Writer = .fixed(&said.buf);
+        w.print(fmt, args) catch |err| switch (err) {
+            // Full: what fits is kept.
+            error.WriteFailed => {},
+        };
+        said.len = w.end;
+    }
+
     fn fail(c: *Client, comptime fmt: []const u8, io: Io, args: anytype, err: ErrorNamespace.Error) ErrorNamespace.Error {
-        var buf: [512]u8 = undefined;
-        c.setMessage(io, std.mem.print(&buf, fmt, args) catch fmt);
+        c.say(io, fmt, args);
         return err;
     }
 
@@ -1285,8 +1303,9 @@ pub const Client = struct {
         }
         const programs = c.options.means.programs orelse return error.ProgramsNotGranted;
         const remote = try remoteCommand(arena, "git-lfs-transfer", ssh.path, operation);
-        var first = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
-        var rest = first;
+        const alone = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
+        var first = alone;
+        var rest = alone;
         var control_dir: ?[]const u8 = null;
         const prog = try sshProgram(arena, programs.environ, c.settings);
         if (prog.variant == .ssh and c.settings.getBool("lfs.ssh.automultiplex", builtin.target.os.tag != .windows)) {
@@ -1297,7 +1316,7 @@ pub const Client = struct {
                 rest = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = .{ .master = false, .control_path = path } });
             }
         }
-        const t = lfsssh.Transfer.open(c.gpa, io, programs, .{ .first = first, .rest = rest, .control_dir = control_dir, .failure = &shared.ssh_failure }) catch |err| switch (err) {
+        const t = lfsssh.Transfer.open(c.gpa, io, programs, .{ .first = first, .again = alone, .rest = rest, .control_dir = control_dir, .failure = &shared.ssh_failure }) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e2| return e2,
             else => {
                 // Not there, or not speaking it: git-lfs-authenticate and
@@ -1544,11 +1563,15 @@ pub const Client = struct {
             sent.* = sent_before;
             if (again != 0) if (request.on_bytes) |told| told.takeBack(again);
             const access_url = request.access_url orelse url;
+            // An `Authorization` the person configured for the URL is the
+            // request's own too: git-lfs adds it before it looks for a
+            // credential, and then asks for none.
+            const carried = has_auth or hasHeader(try c.extraHeaders(scratch, try stripUserinfo(scratch, url)), "authorization");
             var attempt: Attempt = blk: {
                 var guard = try c.shared.acquire(io);
                 defer guard.deinit(io);
                 const shared = guard.value();
-                break :blk try c.authorize(shared, scratch, io, url, access_url, operation, request.authenticated or has_auth, refusal);
+                break :blk try c.authorize(shared, scratch, io, url, access_url, operation, request.authenticated or carried, refusal);
             };
             defer attempt.deinit(c.gpa);
 
@@ -1564,7 +1587,7 @@ pub const Client = struct {
             };
             const status = ex.status();
             if (status == .unauthorized) {
-                try c.refused(scratch, io, ex, url, access_url, request.operation orelse operation, has_auth, &attempt, &refusal);
+                try c.refused(scratch, io, ex, url, access_url, request.operation orelse operation, carried, &attempt, &refusal);
                 continue;
             }
             if (status.class() == .success) {
@@ -1660,10 +1683,10 @@ pub const Client = struct {
     };
 
     /// The authorization for an attempt at `url`, as git-lfs chooses it:
-    /// none when the request carries its own (`carried`); under basic
-    /// access a URL's own, else `.netrc`'s, else the helpers', told the
-    /// last refusal's challenges; under none, only a password written in
-    /// the URL. Holds `c.shared`.
+    /// none when the request carries its own (`carried`), from the server or
+    /// from `http.<url>.extraHeader`; under basic access a URL's own, else
+    /// `.netrc`'s, else the helpers', told the last refusal's challenges;
+    /// under none, only a password written in the URL. Holds `c.shared`.
     fn authorize(
         c: *Client,
         shared: *Shared,
@@ -1741,8 +1764,9 @@ pub const Client = struct {
     /// A 401 to `attempt`: its credential rejected, unless another task has
     /// had it refused already, and the next attempt prepared — another
     /// `.netrc` host, basic access, or another credential — or the request
-    /// failed, after three credentials or a header the server handed over
-    /// itself, which `operation`'s requests are not sent with again.
+    /// failed, after three credentials or a header of the request's own
+    /// (`carried`); what `git-lfs-authenticate` handed over, `operation`'s
+    /// requests are not sent with again.
     fn refused(
         c: *Client,
         scratch: Allocator,
@@ -1751,7 +1775,7 @@ pub const Client = struct {
         url: []const u8,
         access_url: []const u8,
         operation: Operation,
-        has_auth: bool,
+        carried: bool,
         attempt: *const Attempt,
         refusal: *Refusal,
     ) ErrorNamespace.Error!void {
@@ -1774,9 +1798,10 @@ pub const Client = struct {
             try shared.netrc_refused.append(c.gpa, try shared.arena.allocator().dupe(u8, h));
             return;
         }
-        if (has_auth) {
+        if (carried) {
             // A header the server itself handed over — an action's, or
-            // git-lfs-authenticate's — that it no longer takes.
+            // git-lfs-authenticate's — or one configured, that it does not
+            // take.
             dropSshAuth(shared, operation);
             try c.describeRefusal(.refused, 401, url, refusal.said, null);
             return c.fail("HTTP 401 from {s}", io, .{stripQuery(url)}, error.AuthenticationFailed);
@@ -1825,9 +1850,13 @@ pub const Client = struct {
         }
         if (hasHeader(request.headers, "content-type")) content_type = null;
         if (content_type) |t| try headers.append(a, .{ .name = "Content-Type", .value = t });
-        // `http.<url>.extraHeader`, as git-lfs adds it to every request.
+        // `http.<url>.extraHeader`, as git-lfs adds it to every request; but
+        // a request goes with one authorization, which many a server insists
+        // on, and the one it was given comes before the one configured.
+        const authorized = auth_header != null or hasHeader(request.headers, "authorization");
         for (try c.extraHeaders(a, request_url)) |h| {
             if (framingHeader(h.name)) continue;
+            if (authorized and std.ascii.eqlIgnoreCase(h.name, "authorization")) continue;
             try headers.append(a, h);
         }
         for (request.headers) |h| {
@@ -2283,13 +2312,12 @@ pub const Client = struct {
             else => Unparsed.init(""),
         };
         const reason = if (isJsonType(ex.header("content-type") orelse "")) parseJson(Reason, ex.arena.allocator(), body, .http) catch Reason{} else Reason{};
-        var buf: [512]u8 = undefined;
-        c.setMessage(io, std.mem.print(&buf, "{s}: HTTP {d}{s}{s}", .{
+        c.say(io, "{s}: HTTP {d}{s}{s}", .{
             what,
             @backingInt(status),
             if (reason.message.len != 0) ": " else "",
             reason.message,
-        }) catch what);
+        });
         return reason.message;
     }
 };
@@ -2466,8 +2494,7 @@ pub const Exchange = struct {
     pub fn readJson(ex: *Exchange, io: Io, limit: usize) Self.Error!Unparsed {
         const content_type = ex.header("content-type") orelse "";
         if (!isJsonType(content_type)) {
-            var buf: [512]u8 = undefined;
-            ex.client.setMessage(io, std.mem.print(&buf, "Expected JSON type, got: \"{f}\"", .{std.zig.fmtString(content_type)}) catch "Expected JSON type");
+            ex.client.say(io, "Expected JSON type, got: \"{f}\"", .{std.zig.fmtString(content_type)});
             return error.MalformedResponse;
         }
         return ex.readAll(io, limit);
@@ -2708,7 +2735,7 @@ pub const Server = struct {
     }
 };
 
-/// Errors from `downloadRef`.
+/// Errors from `downloadRef` and `lockRef`.
 pub const DownloadRefError = Error || refs_mod.ReadError;
 
 /// The ref git-lfs names in every download's batch, whatever the download
@@ -2725,6 +2752,27 @@ pub fn downloadRef(gpa: Allocator, io: Io, repo: *repo_mod.Repository, settings:
     const key = try a.print("branch.{s}.merge", .{head.name["refs/heads/".len..]});
     if (try settings.get(a, key)) |merge| return gpa.dupe(u8, merge);
     return gpa.dupe(u8, head.name);
+}
+
+/// The ref git-lfs names when it takes, lists or gives back a lock at
+/// `remote`: the one a push of the branch `HEAD` is on goes to there. Under
+/// `push.default` `upstream` or `tracking` that is `branch.<name>.merge`,
+/// and under `simple`, the default, too when `remote` is the branch's own;
+/// otherwise, and where there is no such setting, it is the branch. `HEAD`
+/// when it is detached. The result is in `arena`.
+pub fn lockRef(arena: Allocator, io: Io, repo: *repo_mod.Repository, settings: *const Settings, remote: []const u8) DownloadRefError![]const u8 {
+    const branch = (try repo.refStore().currentBranch(arena, io)) orelse return "HEAD";
+    const local = try arena.print("refs/heads/{s}", .{branch});
+    const default = (try settings.get(arena, "push.default")) orelse "simple";
+    const tracks = if (std.mem.eql(u8, default, "upstream") or std.mem.eql(u8, default, "tracking"))
+        true
+    else if (std.mem.eql(u8, default, "simple"))
+        std.mem.eql(u8, (try settings.get(arena, try arena.print("branch.{s}.remote", .{branch}))) orelse "", remote)
+    else
+        false;
+    if (!tracks) return local;
+    const merge = (try settings.get(arena, try arena.print("branch.{s}.merge", .{branch}))) orelse return local;
+    return if (merge.len != 0) merge else local;
 }
 
 fn expandHome(arena: Allocator, path: []const u8, environ: ?*const std.process.Environ.Map) Allocator.Error![]const u8 {
@@ -2880,6 +2928,8 @@ pub fn joinUrl(a: Allocator, prefix: []const u8, suffix: []const u8) Allocator.E
 fn resolveLocation(a: Allocator, base: []const u8, location: []const u8) Error![]const u8 {
     if (UrlParts.parse(location) != null) return a.dupe(u8, location);
     const sep = std.mem.find(u8, base, "://") orelse return error.MalformedUrl;
+    // `//host/path` names another host, under the same scheme.
+    if (std.mem.startsWith(u8, location, "//")) return a.print("{s}:{s}", .{ base[0..sep], location });
     const origin_end = std.mem.findAnyPos(u8, base, sep + 3, "/?#") orelse base.len;
     if (location.len != 0 and location[0] == '/') return a.print("{s}{s}", .{ base[0..origin_end], location });
     const path_end = std.mem.findAnyPos(u8, base, origin_end, "?#") orelse base.len;
@@ -2951,9 +3001,34 @@ test "the endpoint is found where git-lfs looks for it, in git-lfs's order" {
         try testing.expectEqualStrings("org/repo.git", e.ssh.?.path);
     }
     {
+        // `git lfs env` names both of these so, the two slashes included.
+        var t = try testSettings("[remote \"origin\"]\nurl = git@host.example:/srv/git/repo.git\n", null);
+        defer freeSettings(&t);
+        const e = try findEndpoint(a, &t.settings, "origin", .download, .{});
+        try testing.expectEqualStrings("https://host.example//srv/git/repo.git/info/lfs", e.url);
+        try testing.expectEqualStrings("/srv/git/repo.git", e.ssh.?.path);
+        const env: std.process.Environ.Map = .init(testing.allocator);
+        const inv = try sshArguments(a, &env, &t.settings, e.ssh.?, .download);
+        try testing.expectEqualStrings("git-lfs-authenticate /srv/git/repo.git download", inv.argv[inv.argv.len - 1]);
+    }
+    {
         var t = try testSettings("", null);
         defer freeSettings(&t);
         try testing.expectError(error.LfsEndpointUnknown, findEndpoint(a, &t.settings, "origin", .download, .{}));
+    }
+}
+
+test "a redirect's Location is taken against the URL asked for" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "http://other.example/o", "http://other.example/o" },
+        .{ "//cdn.example/objects/ab?sig=1", "https://cdn.example/objects/ab?sig=1" },
+        .{ "/objects/ab", "https://lfs.example/objects/ab" },
+        .{ "ab", "https://lfs.example/x/ab" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], try resolveLocation(a, "https://lfs.example/x/y?z=/", case[0]));
     }
 }
 

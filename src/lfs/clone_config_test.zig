@@ -1,8 +1,10 @@
 //! A clone reads the person's own configuration as git's does: the filters
 //! `git lfs install` put in `~/.gitconfig` run during the checkout, with no
-//! setting in the new repository.
+//! setting in the new repository. The server these tests share is the whole
+//! remote, its git side too.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const testing = std.testing;
 
 const core = @import("relic_core");
@@ -10,6 +12,7 @@ const clone_mod = core.transport.clone;
 const object = core.object;
 const user_config = core.config.user;
 const testlfs = @import("../testing/lfs.zig");
+const testremote = @import("../testing/remote.zig");
 const lfstest = @import("transfer_test.zig");
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
@@ -91,4 +94,44 @@ test "a clone checks out through the filters the person's ~/.gitconfig names, as
         defer gpa.free(ours);
         try testing.expect(std.mem.startsWith(u8, ours, "version https://git-lfs.github.com/spec/v1\n"));
     }
+}
+
+test "a clone of many branches through the LFS tests' server, its request packed, takes them all, git's and relic's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try lfstest.Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    // Each wanted by a line of its own: more than the 1024 bytes past which
+    // git and relic send a request gzipped.
+    const branches = 40;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, "feature done\n");
+    for (0..branches) |i| {
+        try stream.print(gpa, "commit refs/heads/{s}{d}\ncommitter F <f@example.com> {d} +0000\ndata 2\nc\nM 100644 inline f\ndata 2\nf\n", .{ if (i == 0) "main" else "b", i, 1_700_000_000 + i });
+    }
+    try stream.appendSlice(gpa, "done\n");
+    var bare = try fx.served.openDir(io, "repo.git", .{});
+    defer bare.close(io);
+    gpa.free(try testremote.gitInput(gpa, io, bare, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try fx.gitIn(bare, &.{ "symbolic-ref", "HEAD", "refs/heads/main0" });
+    const url = try fx.url();
+    defer gpa.free(url);
+
+    const by_git = try fx.path("by-git");
+    defer gpa.free(by_git);
+    try fx.gitIn(fx.tmp.dir, &.{ "clone", "-q", url, by_git });
+    var theirs = try fx.tmp.dir.openDir(io, "by-git", .{});
+    defer theirs.close(io);
+    var ours = try fx.dir("by-relic");
+    defer ours.close(io);
+    var repo = try clone_mod.clone(gpa, io, url, ours, .{ .hooks = null, .who = test_who, .means = .{ .programs = fx.programs(), .network = &testlfs.network } });
+    repo.deinit(io);
+    const refs = [_][]const u8{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/b*", "refs/remotes/origin/main0" };
+    const git_refs = try fx.gitOut(theirs, &refs);
+    defer gpa.free(git_refs);
+    const relic_refs = try fx.gitOut(ours, &refs);
+    defer gpa.free(relic_refs);
+    try testing.expectEqualStrings(git_refs, relic_refs);
+    try expect.equal(@as(usize, branches), std.mem.count(u8, relic_refs, "\n"));
 }

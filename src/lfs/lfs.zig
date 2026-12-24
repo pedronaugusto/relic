@@ -600,8 +600,10 @@ pub const Wanted = struct {
 pub const FetchError = error{LfsFetchFailed} || Allocator.Error || Io.Cancelable;
 
 /// Where the network plugs in: a caller that can fetch objects hands one to
-/// checkout, which calls it once with every object it found missing and then
-/// looks in the store again. A fetcher puts what it gets with
+/// checkout, a merge or whatever else writes files, which calls it once with
+/// every object it found missing and then looks in the store again. One that
+/// cannot know them all beforehand, an archive or an applied patch, calls it
+/// for each file it comes to. A fetcher puts what it gets with
 /// `Store.install`, naming the pointer it expected. A node its owner
 /// embeds, found again from the node by `@fieldParentPtr`.
 pub const Fetcher = struct {
@@ -659,8 +661,9 @@ pub const Lfs = struct {
         const a = arena_instance.allocator();
 
         // git-lfs's own setting, expanded as git-lfs expands it: no
-        // `:(optional)`.
-        const root = if (config.get("lfs.storage")) |raw| try config_mod.interpolatePath(a, raw, config.sources.home) else "lfs";
+        // `:(optional)`; an empty one, or a name with no value, is none.
+        const storage = settings_mod.configValue(config, "lfs.storage") orelse "";
+        const root = if (storage.len != 0) try config_mod.interpolatePath(a, storage, config.sources.home) else "lfs";
         // filepathfilter reads it through git-lfs's gitEnv.Bool.
         const case_fold = settings_mod.configBool(settings_mod.configValue(config, "core.ignorecase") orelse "", false);
 
@@ -924,6 +927,19 @@ test "a setting written with no value is not there, as git-lfs reads it: .lfscon
     try testing.expectEqualStrings("https://lfs.example/", l.settings.url.?);
     try testing.expectEqual(@as(usize, 1), l.settings.fetch_include.len);
     try testing.expectEqualStrings("a", l.settings.fetch_include[0].text);
+}
+
+test "an empty lfs.storage, or one with no value, is git-lfs's default" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "[lfs]\n\tstorage =\n", "[lfs]\n\tstorage\n", "[lfs]\n\tstorage = /elsewhere\n\tstorage =\n" }) |text| {
+        var config = try config_mod.Config.parseText(gpa, text, .local);
+        defer config.deinit();
+        var l = try Lfs.load(gpa, &.{ .gpa = gpa, .config = &config }, .{ .common_dir = .of(tmp.dir), .shared = .umask });
+        defer l.deinit();
+        try testing.expectEqualStrings("lfs", l.store.root);
+    }
 }
 
 test "fuzz: any bytes are a pointer or a named reason, and a pointer survives its encoding" {

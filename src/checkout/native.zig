@@ -54,6 +54,10 @@ pub const CleanInput = struct { bytes: []const u8, storing: Storing = .store };
 pub const FileInput = struct { path: []const u8, storing: Storing = .store };
 pub const SmudgeInput = struct { path: []const u8, bytes: []const u8, can_delay: bool = false };
 
+/// The longest blob `Session.fetchAhead` is handed: what stands in for
+/// content kept elsewhere is shorter than any worth keeping there.
+pub const max_stand_in_bytes = 1024;
+
 /// One operation's native filter state. Opening and releasing it is the
 /// provider's responsibility; checkout borrows it only until `deinit(io)`.
 pub const Session = struct {
@@ -67,6 +71,8 @@ pub const Session = struct {
         smudge: *const fn (Allocator, Io, *anyopaque, SmudgeInput) Self.Error!Content,
         canonical: *const fn (Allocator, *anyopaque, []const u8) Self.Error!?[]const u8,
         next_ready: *const fn (Allocator, Io, *anyopaque) Self.Error!?Ready,
+        /// `fetchAhead`; `null` for a provider that fetches nothing.
+        fetch_ahead: ?*const fn (Io, *anyopaque, []const SmudgeInput) Self.Error!bool = null,
         fallbacks: *const fn (*const anyopaque) u32,
         deinit: *const fn (Io, *anyopaque) void,
     };
@@ -85,6 +91,13 @@ pub const Session = struct {
     }
     pub fn nextReady(s: Session, gpa: Allocator, io: Io) Self.Error!?Ready {
         return s.vtable.next_ready(gpa, io, s.context);
+    }
+    /// Fetch what smudging `files` will need, all of it at once: for an
+    /// operation that takes no content late, before it changes anything.
+    /// Whether anything had to be fetched. `files` is borrowed for the call.
+    pub fn fetchAhead(s: Session, io: Io, files: []const SmudgeInput) Self.Error!bool {
+        const fetch = s.vtable.fetch_ahead orelse return false;
+        return fetch(io, s.context, files);
     }
     pub fn fallbacks(s: Session) u32 {
         return s.vtable.fallbacks(s.context);

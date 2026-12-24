@@ -349,6 +349,35 @@ pub const Session = struct {
         }
     }
 
+    /// A file about to be written into the working tree.
+    pub const Coming = struct { path: []const u8, blob: hash.Oid };
+
+    /// Have relic's own LFS fetch what it lacks of `files`, whose
+    /// attributes are `attrs`', in one batch. An operation that writes each
+    /// file as it comes to it, and takes none late, asks this before it
+    /// changes anything, so that a fetch that fails leaves everything as it
+    /// was. Whether anything was fetched: that may have taken long, and what
+    /// was checked of the working tree before is checked again.
+    pub fn fetchAhead(s: *Session, db: *odb_mod.Odb, attrs: *const attributes.Attrs, files: []const Coming) ErrorNamespace.Error!bool {
+        switch (s.options.filters) {
+            .drivers => |drivers| if (drivers.native_driver == null) return false,
+            .without => return false,
+        }
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var wanted: std.ArrayList(native.SmudgeInput) = .empty;
+        for (files) |file| {
+            if (try s.resolve(file.path, try attrs.lookup(a, file.path, .file)) != .native) continue;
+            if ((try db.readHeader(s.io, file.blob)).size > native.max_stand_in_bytes) continue;
+            const found = try db.read(s.io, file.blob);
+            defer db.allocator().free(found.bytes);
+            try wanted.append(a, .{ .path = file.path, .bytes = try a.dupe(u8, found.bytes) });
+        }
+        if (wanted.items.len == 0) return false;
+        return (try s.nativeOf()).fetchAhead(s.io, wanted.items);
+    }
+
     /// git's `get_stream_filter_ca`: what a blob at `path` is written
     /// through from a stream, or `null` where its conversion needs the
     /// whole blob -- a filter driver or relic's LFS, `working-tree-encoding`,

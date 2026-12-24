@@ -571,6 +571,33 @@ test "the write bits of named files are set without reading the index" {
     try testing.expect(try writable(io, tmp.dir, ".gitattributes"));
 }
 
+test "the write bits of a file behind a symbolic link are not the working tree's to change" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "tree", .default_dir);
+    try tmp.dir.createDir(io, "elsewhere", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/x.bin", .data = "x\n" });
+    var tree = try tmp.dir.openDir(io, "tree", .{});
+    defer tree.close(io);
+    var made = try repo_mod.Repository.create(gpa, io, tree, .{ .default_branch = "main" });
+    made.deinit(io);
+    try tree.writeFile(io, .{ .sub_path = ".gitattributes", .data = lockable_attributes });
+    tree.symLink(io, "../elsewhere", "assets", .{ .is_directory = true }) catch |err| switch (err) {
+        // Windows gives links to those who may make them.
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, tree, .{ .discover = false });
+    defer repo.deinit(io);
+    const fixed = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .paths = &.{"assets/x.bin"}, .environ = &environ });
+    try expect.equal(@as(u32, 0), fixed.read_only);
+    try testing.expect(try writable(io, tmp.dir, "elsewhere/x.bin"));
+}
+
 test "a lock is held whatever branch is checked out, until it is given back from any" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -696,4 +723,104 @@ test "taking a lock leaves what is cached of other people's, and is no listing b
     defer table.deinit();
     try expect.equal(@as(?bool, false), table.find("y.bin").?.ours);
     try expect.equal(@as(?bool, true), table.find("x.bin").?.ours);
+}
+
+test "a lock names the branch the current one pushes to, as git-lfs names it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    try fx.gitIn(pair.ours, &.{ "remote", "add", "other", "https://example.invalid/other.git" });
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "-b", "work", "origin/main" });
+    const Case = struct { settings: []const [2][]const u8, ref: []const u8 };
+    const cases = [_]Case{
+        .{ .settings = &.{}, .ref = "refs/heads/main" },
+        .{ .settings = &.{.{ "push.default", "upstream" }}, .ref = "refs/heads/main" },
+        .{ .settings = &.{.{ "push.default", "current" }}, .ref = "refs/heads/work" },
+        // Under simple only the branch's own remote has a branch it tracks.
+        .{ .settings = &.{ .{ "push.default", "simple" }, .{ "branch.work.remote", "other" } }, .ref = "refs/heads/work" },
+        .{ .settings = &.{.{ "push.default", "tracking" }}, .ref = "refs/heads/main" },
+    };
+    const caches = "lfs/cache/locks";
+    for (cases) |case| {
+        for (case.settings) |setting| try fx.gitIn(pair.ours, &.{ "config", setting[0], setting[1] });
+        const cached = try gpa.print("{s}/{s}/remote", .{ caches, case.ref });
+        defer gpa.free(cached);
+        var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+        defer repo.deinit(io);
+        const common = repo.commonDirectory();
+        // Each keeps its listing under the ref it named.
+        try common.deleteTree(io, caches);
+        try fx.gitIn(pair.ours, &.{ "lfs", "locks", "--remote", "origin" });
+        try common.access(io, cached, .{});
+        try common.deleteTree(io, caches);
+        const server = try pair.open(&repo);
+        defer server.deinit(io);
+        var listed = try lfslocks.list(io, server, &repo, .{}, .{});
+        listed.deinit();
+        try common.access(io, cached, .{});
+    }
+    try fx.gitIn(pair.ours, &.{ "checkout", "-q", "--detach" });
+    var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+    defer repo.deinit(io);
+    const server = try pair.open(&repo);
+    defer server.deinit(io);
+    var listed = try lfslocks.list(io, server, &repo, .{}, .{});
+    listed.deinit();
+    try repo.commonDirectory().access(io, caches ++ "/HEAD/remote", .{});
+}
+
+test "a lock taken while another writer has the cache is kept beside that writer's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pair = try Pair.init(gpa, io);
+    defer pair.deinit();
+    const fx = pair.fx;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try repo_mod.Repository.open(gpa, io, pair.ours, .{});
+    defer repo.deinit(io);
+    const server = try pair.open(&repo);
+    defer server.deinit(io);
+    const common = repo.commonDirectory();
+
+    // Another process has taken y.bin and is about to say so.
+    try common.createDirPath(io, "lfs/cache/locks/refs/heads/main");
+    var other = try fs.LockFile.open(gpa, io, common, .{ .sub_path = "lfs/cache/locks", .buffer = &.{} }, .{ .sync = .none });
+    var other_held = true;
+    defer if (other_held) other.deinit(io);
+    const Taking = struct {
+        fn run(a: Allocator, task_io: Io, s: *lfsapi.Server, r: *repo_mod.Repository) lfslocks.Error!lfslocks.Acquired {
+            return lfslocks.lock(a, task_io, s, r, .{ .path = "x.bin" });
+        }
+    };
+    var taking = try io.concurrent(Taking.run, .{ arena, io, server, &repo });
+    var awaited = false;
+    defer if (!awaited) {
+        if (taking.cancel(io)) |_| {} else |_| {}
+    };
+    // Once the server has given x.bin the cache is all that is left to do.
+    for (0..2000) |_| {
+        const listing = try fx.server.lockListing(gpa);
+        defer gpa.free(listing);
+        if (std.mem.find(u8, listing, "x.bin ada\n") != null) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestUnexpectedResult;
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try common.writeFile(io, .{
+        .sub_path = "lfs/cache/locks/refs/heads/main/taken",
+        .data = "[{\"id\":\"y\",\"path\":\"y.bin\",\"locked_at\":\"2026-09-24T10:00:00Z\"}]\n",
+    });
+    other.deinit(io);
+    other_held = false;
+    const taken = taking.await(io);
+    awaited = true;
+    try testing.expect((try taken) == .locked);
+
+    var table = try lfslocks.Table.cached(gpa, io, server.store(), "refs/heads/main");
+    defer table.deinit();
+    try testing.expect(table.find("x.bin") != null);
+    try testing.expect(table.find("y.bin") != null);
 }

@@ -498,6 +498,13 @@ fn carry(
         .messages = messages,
         .renames_clean = merged.renames_clean,
     };
+    if (try fetchAhead(arena, &conv, db, &write_attrs, .{ .paths = writes.items, .desired = &desired })) {
+        // A download takes its time, and what was checked before it may
+        // have changed.
+        replaced.deinit();
+        replaced = .init(gpa);
+        try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &changed.updates, .db = db }, rules, &replaced, options);
+    }
 
     try replaced.remove(io, wt);
     const outcome_removed = try removeGone(io, wt, index, .{ .changes = changes, .desired = &desired, .left_out = &left_out }, rules);
@@ -644,6 +651,17 @@ fn verifyConversions(
             return err;
         };
     }
+}
+
+/// Have relic's own LFS fetch what the files of a carry need
+/// (`convert.Session.fetchAhead`). Whether anything was fetched.
+fn fetchAhead(arena: Allocator, conv: *convert.Session, db: *odb_mod.Odb, attrs: *const attributes.Attrs, writes: Writes) Error!bool {
+    var files: std.ArrayList(convert.Session.Coming) = .empty;
+    for (writes.paths) |path| {
+        const want = writes.desired.get(path).?.?;
+        if (want.mode == .file or want.mode == .exec) try files.append(arena, .{ .path = path, .blob = want.oid });
+    }
+    return conv.fetchAhead(db, attrs, files.items);
 }
 
 /// Remove what the merge takes away, last path first, so that a directory

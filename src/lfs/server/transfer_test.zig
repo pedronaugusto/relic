@@ -9,6 +9,7 @@ const repo_mod = core.repo;
 const pkt_line = core.codec.pkt_line;
 const server = @import("store.zig");
 const transfer = @import("transfer.zig");
+const locks = @import("../locks.zig");
 const serve = transfer.serve;
 const Caller = transfer.Caller;
 const Verdict = transfer.Verdict;
@@ -274,7 +275,12 @@ fn ask(gpa: std.mem.Allocator, io: Io, root: []const u8, options: transfer.Optio
         for (lines) |line| try pkt_line.print(&asked.writer, "{s}\n", .{line});
         try pkt_line.flush(&asked.writer);
     }
-    var in: Io.Reader = .fixed(asked.written());
+    return answerTo(gpa, io, root, options, asked.written());
+}
+
+/// `ask`, of a connection that sends `asked` as it is.
+fn answerTo(gpa: std.mem.Allocator, io: Io, root: []const u8, options: transfer.Options, asked: []const u8) ![]u8 {
+    var in: Io.Reader = .fixed(asked);
     var in_buffer: [pkt_line.max_line]u8 = undefined;
     var limited = in.limited(.unlimited, &in_buffer);
     var answered: Io.Writer.Allocating = .init(gpa);
@@ -350,4 +356,168 @@ test "a lock on a path that is not UTF-8 is kept, found again, and given back" {
     try testing.expect(std.mem.find(u8, given, "status 4") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, "\nlock "));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, " b.bin\n"));
+}
+
+/// A bare repository `repo.git` and a store beside it, served to everyone
+/// alike: `authorize` names no one.
+const Open = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    objects: Io.Dir,
+    directory: server.Directory,
+    caller: Caller = .{ .vtable = &.{ .authorize = authorize, .now = now } },
+
+    fn authorize(_: *Caller, _: []const u8, _: server.Access) Verdict {
+        return .{ .allow = null };
+    }
+
+    fn now(_: *Caller) i64 {
+        return 1790244000;
+    }
+
+    fn init(o: *Open, gpa: std.mem.Allocator, io: Io, config: []const u8) !void {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "repo.git");
+        {
+            var repo_dir = try tmp.dir.openDir(io, "repo.git", .{});
+            defer repo_dir.close(io);
+            var made = try repo_mod.Repository.create(gpa, io, repo_dir, .{ .default_branch = "main", .bare = true });
+            made.deinit(io);
+            const written = try repo_dir.readFileAlloc(io, "config", gpa, .limited(1 << 16));
+            defer gpa.free(written);
+            const whole = try gpa.print("{s}{s}", .{ written, config });
+            defer gpa.free(whole);
+            try repo_dir.writeFile(io, .{ .sub_path = "config", .data = whole });
+        }
+        try tmp.dir.createDirPath(io, "objects");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(root);
+        const objects = try tmp.dir.openDir(io, "objects", .{});
+        o.* = .{ .tmp = tmp, .root = root, .objects = objects, .directory = .{ .dir = .of(objects) } };
+    }
+
+    fn deinit(o: *Open, gpa: std.mem.Allocator, io: Io) void {
+        o.objects.close(io);
+        gpa.free(o.root);
+        o.tmp.cleanup();
+    }
+
+    /// What one connection asking `requests` is answered, as `ask` gives it.
+    fn answers(o: *Open, gpa: std.mem.Allocator, io: Io, requests: []const []const []const u8) ![]u8 {
+        return ask(gpa, io, o.root, .{ .store = o.directory.store(), .caller = &o.caller }, requests);
+    }
+
+    /// What a batch of the one object `line` names is answered.
+    fn batched(o: *Open, gpa: std.mem.Allocator, io: Io, line: []const u8) ![]u8 {
+        var asked: Io.Writer.Allocating = .init(gpa);
+        defer asked.deinit();
+        try pkt_line.write(&asked.writer, "batch\n");
+        try pkt_line.delim(&asked.writer);
+        try pkt_line.print(&asked.writer, "{s}\n", .{line});
+        try pkt_line.flush(&asked.writer);
+        return answerTo(gpa, io, o.root, .{ .store = o.directory.store(), .caller = &o.caller }, asked.written());
+    }
+};
+
+test "a lock taken by no one in particular is listed so that a client reads it, and given back by another such" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+
+    const taken = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", "path=a.bin" }, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(taken);
+    try testing.expect(std.mem.find(u8, taken, "status 201\n") != null);
+    try testing.expect(std.mem.find(u8, taken, "\nownername=\n") != null);
+
+    // The listing's lines, read as a client reads them.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const from = std.mem.find(u8, taken, "--\nlock ").? + "--\n".len;
+    const to = std.mem.findPos(u8, taken, from, "==\n").?;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, taken[from .. to - 1], '\n');
+    while (it.next()) |line| try lines.append(arena, line);
+    const listed = try locks.parseSshLocks(arena, .init(lines.items));
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("a.bin", listed[0].lock.path);
+    try testing.expect(listed[0].who == .ours);
+
+    const unlock = try arena.print("unlock {s}", .{listed[0].lock.id});
+    const given = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{unlock}, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(given);
+    try testing.expect(std.mem.find(u8, given, "status 4") == null);
+    try testing.expect(std.mem.find(u8, given, "\nlock ") == null);
+}
+
+test "the locks of a repository a group shares are the group's to read and to change" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    // Exactly these bits, whatever umask the suite runs under.
+    try open.init(gpa, io, "[core]\n\tsharedRepository = 0660\n");
+    defer open.deinit(gpa, io);
+    const taken = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", "path=a.bin" }, &.{"quit"} });
+    defer gpa.free(taken);
+    try testing.expect(std.mem.find(u8, taken, "status 201\n") != null);
+    const directory = try open.tmp.dir.statFile(io, "repo.git/lfs", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o770), directory.permissions.toMode() & 0o777);
+    const list = try open.tmp.dir.statFile(io, "repo.git/lfs/locks.json", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o660), list.permissions.toMode() & 0o777);
+}
+
+test "an object the store holds cut short is asked for again, and replaced" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+    const content = "an object\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    const oid = std.fmt.bytesToHex(digest, .lower);
+    const store = open.directory.store();
+    var whole: Io.Reader = .fixed(content);
+    try store.vtable.write.?(store.context, io, "repo.git", &.{ .oid = oid, .size = content.len }, &whole);
+
+    const batch = try gpa.print("{s} {d}", .{ &oid, content.len });
+    defer gpa.free(batch);
+    const held = try open.batched(gpa, io, batch);
+    defer gpa.free(held);
+    try testing.expect(std.mem.find(u8, held, " noop\n") != null);
+
+    // The file cut short, as a crash may leave it.
+    const path = try gpa.print("repo.git/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
+    defer gpa.free(path);
+    try open.objects.deleteFile(io, path);
+    try open.objects.writeFile(io, .{ .sub_path = path, .data = "an " });
+    const short = try open.batched(gpa, io, batch);
+    defer gpa.free(short);
+    try testing.expect(std.mem.find(u8, short, " upload\n") != null);
+    var again: Io.Reader = .fixed(content);
+    try store.vtable.write.?(store.context, io, "repo.git", &.{ .oid = oid, .size = content.len }, &again);
+    try testing.expectEqual(@as(?u64, content.len), try store.size(io, "repo.git", &oid));
+}
+
+test "a lock's path that no listing could carry is refused, and the listing goes on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+    // As long as a request's packet takes it, and too long for a listing's
+    // line, which has the lock's id beside it.
+    const long = try gpa.alloc(u8, pkt_line.max_data - 1);
+    defer gpa.free(long);
+    @memset(long, 'p');
+    @memcpy(long[0.."path=".len], "path=");
+    const said = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", long }, &.{ "lock", "path=a.bin" }, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(said);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "status 400\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "\nlock "));
+    try testing.expect(std.mem.endsWith(u8, said, "status 200\n==\n"));
 }

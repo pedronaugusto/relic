@@ -64,6 +64,7 @@ const odb_mod = core.odb;
 const index_mod = core.index;
 const repo_mod = core.repo;
 const fs = core.fs.engine;
+const worktree = core.worktree.engine;
 const lfs = @import("lfs.zig");
 const lfs_input = @import("input.zig");
 const lfsapi = @import("api.zig");
@@ -1916,11 +1917,10 @@ fn sshBatch(a: Allocator, io: Io, server: *lfsapi.Server, t: *lfsssh.Transfer, o
     conn.sendLines(io, "batch", args.items, lines.items) catch |err| return sshBatchFailed(io, server, err, "");
     const status = conn.readAnswer(a, io) catch |err| return sshBatchFailed(io, server, err, "");
     if (status.code != 200) {
-        var buf: [512]u8 = undefined;
-        server.client.setMessage(io, std.mem.print(&buf, "batch response: status {d} from server ({s})", .{
+        server.client.say(io, "batch response: status {d} from server ({s})", .{
             status.code,
             status.message() orelse "no message provided",
-        }) catch "batch response");
+        });
         return error.LfsBatchFailed;
     }
     if (status.arg("hash-algo")) |algo| {
@@ -1986,8 +1986,7 @@ fn sshBatchFailed(io: Io, server: *lfsapi.Server, err: lfsssh.Error, said: []con
         error.Canceled => return error.Canceled,
         else => {},
     }
-    var buf: [512]u8 = undefined;
-    server.client.setMessage(io, std.mem.print(&buf, "batch request: {s}{s}{s}", .{ @errorName(err), if (said.len != 0) ": " else "", said }) catch "batch request");
+    server.client.say(io, "batch request: {s}{s}{s}", .{ @errorName(err), if (said.len != 0) ": " else "", said });
     return error.LfsBatchFailed;
 }
 
@@ -2178,6 +2177,16 @@ const SshData = struct {
 // A remote on this machine
 //=====================================================================
 
+/// Why a remote on this machine did not open: it cannot be read, unless
+/// it was not the remote that failed.
+fn localUnreadable(err: anyerror) error{ Canceled, OutOfMemory, LfsLocalRemoteUnreadable } {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LfsLocalRemoteUnreadable,
+    };
+}
+
 /// Copy objects between this store and the store of the repository a
 /// `file://` endpoint names.
 fn copyLocal(
@@ -2193,14 +2202,14 @@ fn copyLocal(
 ) Error!void {
     const gpa = server.gpa;
     const path = endpoint.localPath().?;
-    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return error.LfsLocalRemoteUnreadable;
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| return localUnreadable(err);
     defer dir.close(io);
-    var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch return error.LfsLocalRemoteUnreadable;
+    var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
     defer remote.deinit(io);
     var remote_lfs = lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = remote.configuration() }, .{
         .common_dir = .of(remote.commonDirectory()),
         .shared = remote.sharedPermissions(),
-    }) catch return error.LfsLocalRemoteUnreadable;
+    }) catch |err| return localUnreadable(err);
     defer remote_lfs.deinit();
     const here = server.store();
     const there = &remote_lfs.store;
@@ -2511,7 +2520,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
                 if (!remote_refs or !std.mem.startsWith(u8, entry.name, remote_prefix)) continue;
             }
             const resolved = (try repo.refStore().resolve(arena, io, entry.name)) orelse continue;
-            const when = commitTime(arena, io, repo, resolved.oid) orelse continue;
+            const when = (try commitTime(arena, io, repo, resolved.oid)) orelse continue;
             if (when < since) continue;
             if (containsOid(unique.items, resolved.oid)) continue;
             try unique.append(arena, resolved.oid);
@@ -2523,7 +2532,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
         // The commits compared with what they replaced, for whichever tip.
         var compared: Oid.Set = .empty;
         for (unique.items) |tip| {
-            const tip_time = commitTime(arena, io, repo, tip) orelse continue;
+            const tip_time = (try commitTime(arena, io, repo, tip)) orelse continue;
             const since = daysBefore(tip_time, commits_days);
             var walk = rev_walk.Walk.init(server.gpa, repo.objectDatabase());
             defer walk.deinit();
@@ -2556,7 +2565,6 @@ fn containsOid(list: []const Oid, oid: Oid) bool {
     return false;
 }
 
-/// The committer time of `oid` when it is a commit.
 /// `days` days (above zero) before `from`, as git-lfs's
 /// `AddDate(0, 0, -days)` asks: a span past what a timestamp holds reaches
 /// back past every commit, where the product overflowed.
@@ -2565,11 +2573,17 @@ fn daysBefore(from: i64, days: i64) i64 {
     return std.math.sub(i64, from, span) catch std.math.minInt(i64);
 }
 
-fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) ?i64 {
-    const found = repo.objectDatabase().read(io, oid) catch return null;
+/// The committer time of `oid`, null when it is no commit or is not here, as
+/// git-lfs goes on past a ref whose commit is missing. One that cannot be
+/// read is an error: the fetch would leave out its objects and say nothing.
+fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) FetchError!?i64 {
+    const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
+        error.ObjectNotFound => return null,
+        else => |e| return e,
+    };
     defer repo.objectDatabase().allocator().free(found.bytes);
     if (found.type != .commit) return null;
-    var commit = object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes) catch return null;
+    var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
     defer commit.deinit();
     return commit.committer.when_secs;
 }
@@ -2719,8 +2733,10 @@ const PointerFile = struct {
     pointer: *const lfs.Pointer,
 
     /// Whether the file is exactly its pointer now, as the blob has it or
-    /// as git-lfs writes it.
+    /// as git-lfs writes it. A file behind a symbolic link is not the
+    /// working tree's, whatever it holds.
     fn stands(p: *const PointerFile, gpa: Allocator, io: Io, wt: Io.Dir) FetchError!bool {
+        if (!try worktree.realLeadingPath(io, wt, p.path)) return false;
         const disk = (try fs.statAt(io, wt, p.path)) orelse return false;
         if (disk.kind != .file or disk.size >= lfs.pointer_size_cutoff) return false;
         // Bounded too: the file may have grown since.

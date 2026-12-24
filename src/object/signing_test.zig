@@ -104,26 +104,13 @@ const Keyed = struct {
         gpa.destroy(k);
     }
 
-    /// Run a program in the keyed environment; `error.SkipZigTest` when it
-    /// is not installed, unless the run says the signers must be there
-    /// (`testgit.signersRequired`).
+    /// Run a program in the keyed environment: `testgit.runSigner`.
     fn run(k: *Keyed, io: Io, argv: []const []const u8) ![]u8 {
-        const result = testgit.run(k.gpa, io, .{
+        return testgit.runSigner(k.gpa, io, .{
             .argv = argv,
             .cwd = .{ .dir = k.repo.dir },
             .environ_map = &k.environ,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return if (testgit.signersRequired()) error.SignerMissing else error.SkipZigTest,
-            else => |e| return e,
-        };
-        defer k.gpa.free(result.stderr);
-        switch (result.term) {
-            .exited => |code| if (code == 0) return result.stdout,
-            else => {},
-        }
-        std.debug.print("{s} failed:\n{s}\n", .{ argv[0], result.stderr });
-        k.gpa.free(result.stdout);
-        return error.ProgramFailed;
+        });
     }
 
     fn config(k: *Keyed, io: Io, name: []const u8, value: []const u8) !void {

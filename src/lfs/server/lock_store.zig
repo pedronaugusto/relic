@@ -12,6 +12,7 @@ const Io = std.Io;
 const core = @import("relic_core");
 const fs = core.fs.engine;
 const locks = @import("../locks.zig");
+const go_text = @import("../go_text.zig");
 
 /// Errors from reading and replacing the locks.
 pub const Error = error{
@@ -25,9 +26,18 @@ pub const Error = error{
 const dir_name = "lfs";
 const name = "lfs/locks.json";
 
+/// The largest list `read` takes, and so the bound of one `Table.save`
+/// writes.
+const max_list = 64 << 20;
+
+/// The longest path a lock is taken on. It is more than any system opens,
+/// and far less than a packet of the ssh protocol holds, where one path that
+/// did not fit would end every listing.
+pub const max_path = 4096;
+
 /// The locks as they are now, in `arena`.
 pub fn read(arena: Allocator, io: Io, git_dir: Io.Dir) Error![]const locks.Lock {
-    const bytes = (try fs.readFileAlloc(arena, io, git_dir, name, 64 << 20)) orelse return &.{};
+    const bytes = (try fs.readFileAlloc(arena, io, git_dir, name, max_list)) orelse return &.{};
     const page = locks.parseListPage(arena, .init(bytes)) catch return error.LfsStoreFailed;
     return page.locks;
 }
@@ -39,27 +49,38 @@ pub const Table = struct {
     buffer: [4096]u8,
     list: []const locks.Lock,
 
-    /// Take the locks of the repository at `git_dir`, read into `arena`.
-    /// The table is `arena`'s, and its file `gpa`'s until `deinit`.
-    pub fn take(gpa: Allocator, arena: Allocator, io: Io, git_dir: Io.Dir) Error!*Table {
+    /// Take the locks of the repository at `git_dir`, read into `arena`,
+    /// what is made for them given the permissions `shared` asks, so that
+    /// everyone who shares the repository can take one. The table is
+    /// `arena`'s, and its file `gpa`'s until `deinit`.
+    pub fn take(gpa: Allocator, arena: Allocator, io: Io, git_dir: Io.Dir, shared: fs.Shared) Error!*Table {
         const t = try arena.create(Table);
-        try git_dir.createDirPath(io, dir_name);
+        try fs.makeDirs(io, git_dir, dir_name, shared);
         t.* = .{ .io = io, .file = undefined, .buffer = undefined, .list = &.{} };
         t.file = try fs.LockFile.open(gpa, io, git_dir, .{ .sub_path = name, .buffer = &t.buffer }, .{
             .on_contention = .{ .wait = aegis.units.Duration(.second, u32).fromRaw(10).toIoDuration() },
             .sync = .per_file,
+            .shared = shared,
         });
         errdefer t.file.deinit(io);
         t.list = try read(arena, io, git_dir);
         return t;
     }
 
+    /// Errors from `save`.
+    pub const SaveError = Error || error{
+        /// The list is longer than `read` would take back: the locks are
+        /// left as they were.
+        TooManyLocks,
+    };
+
     /// Replace the locks with `list`.
-    pub fn save(t: *Table, list: []const locks.Lock) Error!void {
+    pub fn save(t: *Table, list: []const locks.Lock) SaveError!void {
         locks.writeLockList(t.file.writer(), list) catch |err| switch (err) {
             error.WriteFailed => return t.file.file_writer.err orelse error.WriteFailed,
             error.UnwritableTime => return error.UnwritableTime,
         };
+        if (t.file.file_writer.logicalPos() >= max_list) return error.TooManyLocks;
         try t.file.commit(t.io);
     }
 
@@ -67,6 +88,14 @@ pub const Table = struct {
         t.file.deinit(t.io);
     }
 };
+
+/// Whether the lock `l` is `who`'s own, by the name it was taken in. One
+/// taken by no one in particular belongs to whoever is no one in particular:
+/// where nobody is told apart, each may give back what any took.
+pub fn isOwn(l: locks.Lock, who: ?[]const u8) bool {
+    const owner = l.owner orelse return who == null;
+    return go_text.same(owner, who orelse return false);
+}
 
 /// The page of `list`, in the order of the locks' ids, that starts at the
 /// id `cursor` (the first lock without one), `limit` long, and the id the

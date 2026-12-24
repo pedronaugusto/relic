@@ -7,8 +7,8 @@
 //! delimiter its lines or its data -- and each is answered with a status,
 //! its arguments, and after a delimiter its lines or its data. `batch`
 //! answers each object with the action the connection's operation takes on
-//! it: an upload of what the store lacks, a download of what it has, a
-//! `noop` otherwise. `get-object`, `put-object` and `verify-object` move
+//! it: an upload of what the store lacks, a download of what it has at the
+//! size asked for, a `noop` otherwise. `get-object`, `put-object` and `verify-object` move
 //! and check an object through the store, its bytes carried in packets as
 //! they come; an upload is kept only when its SHA-256 and length are the
 //! ones it was sent for. `lock`, `list-lock` and `unlock` take, list and
@@ -29,6 +29,7 @@ const Io = std.Io;
 const aegis = @import("aegis");
 
 const core = @import("relic_core");
+const fs = core.fs.engine;
 const pkt_line = core.codec.pkt_line;
 const http_backend = core.http_backend;
 const decimal = core.text.decimal;
@@ -49,7 +50,8 @@ pub const Error = error{
 
 /// What `Caller.authorize` says of a request.
 pub const Verdict = union(enum) {
-    /// Go ahead, as this person, or as no one in particular.
+    /// Go ahead, as this person, or as no one in particular, who holds its
+    /// locks together with everyone else who is no one in particular.
     allow: ?[]const u8,
     /// No: 403.
     deny,
@@ -155,6 +157,9 @@ pub const Session = struct {
     /// The repository's git directory, where its locks are kept: all of the
     /// repository a session reads. Lent for the session.
     git_dir: aegis.own.Unowned(Io.Dir),
+    /// The permissions `core.sharedRepository` asks for what is made there:
+    /// the repository's `sharedPermissions`.
+    shared: fs.Shared,
     repository: []const u8,
     operation: Operation,
     options: Options,
@@ -258,7 +263,13 @@ pub const Session = struct {
                 try lines.append(arena, try arena.print("{s} {s} noop", .{ oid, size_text }));
                 continue;
             }
-            const have = (try s.options.store.size(s.io, s.repository, oid[0..64])) != null;
+            // A file of another length than the object's is not the object:
+            // an upload replaces it.
+            const size = decimal.digits(u64, size_text) orelse {
+                try lines.append(arena, try arena.print("{s} {s} noop", .{ oid, size_text }));
+                continue;
+            };
+            const have = (try s.options.store.size(s.io, s.repository, oid[0..64])) == size;
             const action: ?[]const u8 = switch (s.operation) {
                 .upload => if (have) null else "upload",
                 .download => if (have) "download" else null,
@@ -355,7 +366,8 @@ pub const Session = struct {
     fn lock(s: *Session, arena: Allocator, req: Request, user: Who) Error!void {
         // Kept as JSON keeps it, so the lock is found by the same path again.
         const path = try go_text.replaced(arena, req.arg("path") orelse return s.status(400, &.{}, &.{"no path"}));
-        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get());
+        if (path.len > lock_store.max_path) return s.status(400, &.{}, &.{"the path is too long"});
+        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get(), s.shared);
         defer table.deinit();
         for (table.list) |l| if (go_text.same(l.path, path)) {
             return s.status(409, try lockArgs(arena, l), &.{"already locked"});
@@ -368,7 +380,10 @@ pub const Session = struct {
             .owner = user.name,
             .locked_at = .{ .unix = s.options.caller.now() },
         };
-        try table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} }));
+        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+            error.TooManyLocks => return s.status(507, &.{}, &.{"the repository holds no more locks"}),
+            else => |e| return e,
+        };
         try s.status(201, try lockArgs(arena, taken), null);
     }
 
@@ -387,28 +402,30 @@ pub const Session = struct {
             try lines.append(arena, try arena.print("lock {s}", .{l.id}));
             try lines.append(arena, try arena.print("path {s} {s}", .{ l.id, l.path }));
             try lines.append(arena, try arena.print("locked-at {s} {s}", .{ l.id, try timeText(arena, l) }));
-            if (l.owner) |owner| try lines.append(arena, try arena.print("ownername {s} {s}", .{ l.id, owner }));
-            const ours = if (user.name) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
-            try lines.append(arena, try arena.print("owner {s} {s}", .{ l.id, if (ours) "ours" else "theirs" }));
+            try lines.append(arena, try arena.print("ownername {s} {s}", .{ l.id, l.owner orelse "" }));
+            try lines.append(arena, try arena.print("owner {s} {s}", .{ l.id, if (lock_store.isOwn(l, user.name)) "ours" else "theirs" }));
         }
         const args: []const []const u8 = if (page.next) |next_id| &.{try arena.print("next-cursor={s}", .{next_id})} else &.{};
         try s.status(200, args, lines.items);
     }
 
     fn unlock(s: *Session, arena: Allocator, req: Request, id: []const u8, user: Who) Error!void {
-        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get());
+        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get(), s.shared);
         defer table.deinit();
         const at = for (table.list, 0..) |l, i| {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return s.status(404, &.{}, &.{"no such lock"});
         const held = table.list[at];
-        const mine = if (user.name) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
-        if (!mine) {
+        if (!lock_store.isOwn(held, user.name)) {
             const force = if (req.arg("force")) |f| std.mem.eql(u8, f, "true") else false;
             if (!force) return s.status(403, &.{}, &.{"the lock is someone else's"});
             if (try s.allowed(.force_unlock) == null) return;
         }
-        try table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] }));
+        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+            // One fewer than was read.
+            error.TooManyLocks => return error.LfsStoreFailed,
+            else => |e| return e,
+        };
         try s.status(200, try lockArgs(arena, held), null);
     }
 
@@ -450,7 +467,7 @@ pub fn serve(gpa: Allocator, io: Io, connection: Connection, options: Options) (
     const repository = std.mem.trim(u8, connection.path, "/");
     var remote = (try http_backend.openServed(gpa, io, connection.root, repository, true)) orelse return false;
     defer remote.deinit(io);
-    var session: Session = .{ .gpa = gpa, .io = io, .git_dir = .of(remote.repo.gitDirectory()), .repository = repository, .operation = connection.operation, .options = options, .in = connection.in, .out = connection.out };
+    var session: Session = .{ .gpa = gpa, .io = io, .git_dir = .of(remote.repo.gitDirectory()), .shared = remote.repo.sharedPermissions(), .repository = repository, .operation = connection.operation, .options = options, .in = connection.in, .out = connection.out };
     try session.greet();
     while (true) {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -481,13 +498,14 @@ fn timeText(arena: Allocator, l: locks.Lock) Error![]const u8 {
 }
 
 /// A lock's arguments in an answer: `id=`, `path=`, `locked-at=` and
-/// `ownername=`.
+/// `ownername=`, all four of which a client requires. The name is empty for
+/// a lock taken by no one in particular.
 fn lockArgs(arena: Allocator, l: locks.Lock) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.append(arena, try arena.print("id={s}", .{l.id}));
     try out.append(arena, try arena.print("path={s}", .{l.path}));
     try out.append(arena, try arena.print("locked-at={s}", .{try timeText(arena, l)}));
-    if (l.owner) |owner| try out.append(arena, try arena.print("ownername={s}", .{owner}));
+    try out.append(arena, try arena.print("ownername={s}", .{l.owner orelse ""}));
     return out.items;
 }
 

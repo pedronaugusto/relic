@@ -5112,9 +5112,9 @@ test "a rebase's squash and reword run the hooks of the commits git makes for th
 
 /// A key of `format` made in `dir`, which holds nothing of the person's,
 /// with gpg's home at `gnupg_home` (a `testgit.GnupgHome`) and both copies
-/// of `pair` set to sign with it. `false` when the program that makes it is
-/// not installed.
-fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, format: signing.Format) !bool {
+/// of `pair` set to sign with it. The program that makes it is run by
+/// `testgit.runSigner`, which says when there is none.
+fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, format: signing.Format) !void {
     const gpa = pair.gpa;
     try pair.env.put("GNUPGHOME", gnupg_home);
     try pair.env.put("HOME", dir);
@@ -5122,9 +5122,7 @@ fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, 
         .ssh => {
             const key = try std.Io.Dir.path.join(gpa, &.{ dir, "id" });
             defer gpa.free(key);
-            const made = testgit.run(gpa, io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key }, .environ_map = &pair.env }) catch return false;
-            gpa.free(made.stdout);
-            gpa.free(made.stderr);
+            gpa.free(try testgit.runSigner(gpa, io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key }, .environ_map = &pair.env }));
             const public_path = try gpa.print("{s}.pub", .{key});
             defer gpa.free(public_path);
             const public = try Io.Dir.cwd().readFileAlloc(io, public_path, gpa, .limited(4096));
@@ -5141,17 +5139,14 @@ fn makeSigningKey(pair: *Pair, io: Io, dir: []const u8, gnupg_home: []const u8, 
             }
         },
         .openpgp => {
-            const made = testgit.run(gpa, io, .{ .argv = &.{
+            gpa.free(try testgit.runSigner(gpa, io, .{ .argv = &.{
                 "gpg",                  "--batch",                       "--quiet", "--passphrase", "",
                 "--quick-generate-key", "Fixture <fixture@example.com>", "ed25519", "sign",         "never",
-            }, .environ_map = &pair.env }) catch return false;
-            gpa.free(made.stdout);
-            gpa.free(made.stderr);
+            }, .environ_map = &pair.env }));
         },
         .x509 => unreachable,
     }
     for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.configure(io, &.{.{ .set = .{ .name = "commit.gpgSign", .value = "true" } }});
-    return true;
 }
 
 /// git's verdict on a commit of the copy this package wrote to: `G` for a
@@ -5228,7 +5223,7 @@ fn signedHistory(format: signing.Format) !void {
     // `testgit.GnupgHome`. Removed after the daemons below are stopped.
     var gnupg: testgit.GnupgHome = try .init(gpa, io);
     defer gnupg.deinit(io);
-    if (!try makeSigningKey(&pair, io, dir, gnupg.environValue(), format)) return error.SkipZigTest;
+    try makeSigningKey(&pair, io, dir, gnupg.environValue(), format);
     defer if (format == .openpgp) {
         const stopped = testgit.run(gpa, io, .{ .argv = &.{ "gpgconf", "--kill", "all" }, .environ_map = &pair.env }) catch null;
         if (stopped) |s| {
@@ -5393,13 +5388,11 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
             defer gpa.free(dir);
             var gnupg: testgit.GnupgHome = try .init(gpa, io);
             defer gnupg.deinit(io);
-            if (!try makeSigningKey(&pair, io, dir, gnupg.environValue(), .ssh)) return error.SkipZigTest;
+            try makeSigningKey(&pair, io, dir, gnupg.environValue(), .ssh);
             // A key the allowed signers do not name.
             const stranger = try std.Io.Dir.path.join(gpa, &.{ dir, "stranger" });
             defer gpa.free(stranger);
-            const made = try testgit.run(gpa, io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "stranger", "-f", stranger }, .environ_map = &pair.env });
-            gpa.free(made.stdout);
-            gpa.free(made.stderr);
+            gpa.free(try testgit.runSigner(gpa, io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "stranger", "-f", stranger }, .environ_map = &pair.env }));
             const stranger_key = try gpa.print("user.signingKey={s}", .{stranger});
             defer gpa.free(stranger_key);
 

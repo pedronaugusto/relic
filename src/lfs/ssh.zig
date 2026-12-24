@@ -19,7 +19,8 @@
 //! removes the directory the socket was in when it closes, which git-lfs
 //! leaves behind. An ssh that is a control master ends when the last session
 //! that shares it has, so the first connection is closed after the rest, as
-//! git-lfs closes it.
+//! git-lfs closes it. One started in its place, when its conversation broke,
+//! has an ssh session of its own and is closed as soon as it breaks too.
 //!
 //! What ssh says on its standard error is kept beside the conversation, as
 //! `connection.Process` keeps it, for the message when a connection does
@@ -327,8 +328,10 @@ pub const Transfer = struct {
 
     gpa: Allocator,
     programs: program.Programs,
-    /// How the first connection is started, and how every later one is.
+    /// How the first connection is started, how one in its place is, and
+    /// how every other one is.
     first: program.Invocation,
+    again: program.Invocation,
     rest: program.Invocation,
     /// The directory the control socket is in, removed on `close`.
     control_dir: ?[]const u8,
@@ -341,19 +344,34 @@ pub const Transfer = struct {
     /// What `held` guards.
     const Held = struct {
         lines: std.ArrayList(?*Line) = .empty,
-        /// First connections whose conversation broke while others may share
-        /// their ssh session, closed once those have been.
-        retired: std.ArrayList(Connection) = .empty,
+        /// The connection `first` started, once its conversation has broken
+        /// and others may share its ssh session: closed once those have
+        /// been. No other is ever shared.
+        retired: ?Connection = null,
         /// What ssh said when a connection would not start.
         message: std.ArrayList(u8) = .empty,
     };
 
-    /// Start the first connection. `first`, `rest` and `control_dir` are
+    /// What `open` starts connections with.
+    pub const OpenOptions = struct {
+        /// The first connection, whose ssh session `rest`'s may share.
+        first: program.Invocation,
+        /// One in the first's place when its conversation broke, whose
+        /// session no other shares.
+        again: program.Invocation,
+        /// Every other one.
+        rest: program.Invocation,
+        /// The directory the shared session's socket is in, removed on
+        /// `deinit`; null when nothing is shared.
+        control_dir: ?[]const u8 = null,
+        /// What ssh said when the first connection does not start.
+        failure: *std.ArrayList(u8),
+    };
+
+    /// Start the first connection. The invocations and `control_dir` are
     /// copied. When it does not start, `failure` holds what ssh said.
-    pub const OpenOptions = struct { first: program.Invocation, rest: program.Invocation, control_dir: ?[]const u8 = null, failure: *std.ArrayList(u8) };
     pub fn open(gpa: Allocator, io: Io, programs: program.Programs, options: OpenOptions) Self.Error!*Transfer {
         const first = options.first;
-        const rest = options.rest;
         const control_dir = options.control_dir;
         const said = options.failure;
         const t = try gpa.create(Transfer);
@@ -362,6 +380,7 @@ pub const Transfer = struct {
             .gpa = gpa,
             .programs = programs,
             .first = undefined,
+            .again = undefined,
             .rest = undefined,
             .control_dir = null,
             .arena = .init(gpa),
@@ -369,7 +388,8 @@ pub const Transfer = struct {
         errdefer t.arena.deinit();
         const a = t.arena.allocator();
         t.first = try copyInvocation(a, first);
-        t.rest = try copyInvocation(a, rest);
+        t.again = try copyInvocation(a, options.again);
+        t.rest = try copyInvocation(a, options.rest);
         if (control_dir) |d| t.control_dir = try a.dupe(u8, d);
         errdefer t.removeControlDir(io);
         const line = try gpa.create(Line);
@@ -419,18 +439,20 @@ pub const Transfer = struct {
     /// A new conversation for connection `n`, in place of the one in `c`,
     /// which is closed: at once, or with the transfer when it is the ssh
     /// session the other connections share, which would not end before them.
+    /// That is the very first connection alone.
     fn restart(t: *Transfer, io: Io, n: usize, c: *Connection) ErrorNamespace.Error!void {
-        const shared = n == 0 and t.control_dir != null;
         var old = c.*;
         {
             var guard = try t.held.acquire(io);
             defer guard.deinit(io);
             const h = guard.value();
-            if (shared) try h.retired.ensureUnusedCapacity(t.gpa, 1);
-            c.* = try Connection.open(t.gpa, io, t.programs, if (n == 0) t.first else t.rest, &h.message);
-            if (shared) h.retired.appendAssumeCapacity(old);
+            c.* = try Connection.open(t.gpa, io, t.programs, if (n == 0) t.again else t.rest, &h.message);
+            if (n == 0 and t.control_dir != null and h.retired == null) {
+                h.retired = old;
+                return;
+            }
         }
-        if (!shared) old.deinit(io);
+        old.deinit(io);
     }
 
     /// What ssh said when a connection last did not start, copied with
@@ -450,11 +472,7 @@ pub const Transfer = struct {
             t.gpa.destroy(line);
         };
         h.lines.deinit(t.gpa);
-        while (h.retired.pop()) |retired| {
-            var c = retired;
-            c.deinit(io);
-        }
-        h.retired.deinit(t.gpa);
+        if (h.retired) |*retired| retired.deinit(io);
         t.removeControlDir(io);
         h.message.deinit(t.gpa);
         t.arena.deinit();

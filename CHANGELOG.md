@@ -105,6 +105,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The sets that gain it: `commit.rebase.Error`, `submodule.Error`, `transport.pull.Error`.
 - `commit.rebase.start` with a `branch` another worktree has checked out, rebases or bisects is `error.BranchCheckedOut`, the worktree's path in `commit.rebase.Options.blocked`, as git refuses it; the branch was moved under that worktree. Migration: rebase it from there, and name the error in a `switch` without an `else`.
   - The sets that gain it: `commit.rebase.Error`, `transport.pull.Error`.
+- `relic_lfs.server.Transfer.Session` has the field `shared`, without a default. Migration: a caller that builds a session itself passes `repo.Repository.sharedPermissions()`.
+- `relic_lfs.ssh.Transfer.OpenOptions` has the field `again`, without a default: how a connection in the first's place is started. Migration: pass the invocation that asks ssh to share nothing.
 
 ### Added
 
@@ -162,6 +164,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.textconv.Textconv.dir`: where the `textconv` programs run. Give it `repo.topDirectory()` to run them where git does, so that a command such as `./tools/words.sh` is found.
 - `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
 - `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
+- `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
+- `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
+- `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
+- `process.program.Fed`: a program fed as its input is made, its output written to the caller's writers meanwhile, for input too long to hold.
+- `process.program.Invocation.stdout_on_own_task`: a captured standard output the caller reads on a task of its own, as `stderr_on_own_task` has standard error.
 
 ### Changed
 
@@ -391,6 +398,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.unified` writes no patch for a directory's own change, which `diff.TreeOptions.trees` and `max_depth` list, and `diff.numstat` and `diff.stat.files` count none, as git does; the tree objects' bytes were diffed. `diff.Change.isDirectory` tells one.
 - Under `diff.Options.binary_patches` the patch of a binary file's converted text names its objects in full, as `git diff --binary` does.
 - No compiled pattern is leaked when memory runs out as a diff driver's, a grep's or `pack.island`'s patterns are read.
+- Git LFS over ssh asks a remote written `git@host:/srv/repo.git` for `/srv/repo.git`, as git and git-lfs do; it asked for `srv/repo.git`, below the login directory.
+- An `Authorization` in `http.<url>.extraHeader` is what a Git LFS request goes with, and no helper is asked, as with git-lfs. With `lfs.<url>.access=basic` the request failed for want of a credential, or went with two.
+- A Git LFS redirect to `//host/path` goes to that host, and takes no `Authorization` with it.
+- A merge, pull, rebase, pick, reset, stash, `archive` and applied patch given `relic_lfs.filter` with a `fetch` download the Git LFS objects of the files they write, as git with git-lfs does; they wrote the pointer and said nothing. A merge, a pick and a reset fetch them all at once, before a file is touched, so a fetch that fails leaves everything as it was.
+- `relic_lfs.server.Transfer` names the owner of a lock taken by no one in particular (`allow = null`) as an empty `ownername`, which every client requires; it left the line out, and one such lock broke every listing. Such a lock is now `ours` to, and given back by, any other requester who is no one in particular, over HTTP as well.
+- The locks of a repository served by `relic_lfs.server` are made with `core.sharedRepository`'s permissions; the first to take one could shut the rest of the group out.
+- `relic_lfs.server.Transfer` asks for an object again when the store holds it at another length, as the HTTP API did; the push succeeded and left the damaged file.
+- `relic_lfs.server` refuses a lock on a path longer than 4096 bytes, and one more lock than its list can hold; a path over 64 KiB ended every listing over ssh, and a list past 64 MiB could not be read again.
+- An empty `lfs.storage`, or one with no value, is git-lfs's default store, `.git/lfs`; objects were looked for, and written, at the root of the file system.
+- `relic_lfs.locks` names the ref git-lfs names when `Options.ref` is null: `branch.<name>.merge` where `push.default` has the branch push there, and `HEAD` when it is detached. Each now shows the locks the other listed.
+- Git LFS locks taken, given back or listed at the same time, by several tasks or processes, are all kept in the lock cache; the last to write lost the others', and a file whose lock was held was made read-only.
+- Over git-lfs-transfer, a connection started in place of one that broke is closed as soon as it breaks too; each kept its ssh process and pipes until the client closed.
+- `relic_lfs.api.Client.message` keeps the status and the start of a reason too long for it; a long refusal over git-lfs-transfer, or of any request, left only what was asked.
+- A cancel that lands while a Git LFS remote on this machine is opened is `error.Canceled`, and memory that runs out `error.OutOfMemory`; both were `error.LfsLocalRemoteUnreadable`.
+- A recent Git LFS fetch (`FetchOptions.recent`) that is canceled, or cannot read a recent ref's commit, returns that error; it left that ref's objects out and succeeded.
+- `relic_lfs.transfer.pull` and `checkoutPointers` leave a pointer behind a symbolic link as it is, as git-lfs does, and `relic_lfs.locks` its write bits; they wrote the content to wherever the link leads.
+- An archive through a `tar.<name>.command` runs the command from the start and feeds it the tar as it is made, as git does, in the memory a plain tar takes; it built the whole tar in memory first. A command that stops reading before the end is `error.FilterFailed`, where git dies of it.
 
 ## [0.31.1] - 2026-12-23
 

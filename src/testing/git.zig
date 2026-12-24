@@ -489,8 +489,9 @@ pub const fixture_date: i64 = 1_700_000_000;
 /// `home`, the global config read from `home` alone, the system config not
 /// read at all, no terminal prompt, no repository looked for
 /// above `testsRoot` (`noRepositoryAboveTests`), and git's author and
-/// committer dates fixed at `fixture_date`. What else the map holds —
-/// `PATH`, the locale, a test's own additions made afterwards — stays.
+/// committer dates fixed at `fixture_date`, and the tests' locale in place
+/// of the person's (`fixLocale`). What else the map holds — `PATH`, a test's
+/// own additions made afterwards — stays.
 ///
 /// The dates are part of every commit's name. Left to the clock, a fixture
 /// gets new names on every run, and with them a new order in every hash
@@ -516,7 +517,17 @@ pub fn isolate(map: *Environ.Map, home: []const u8) !void {
     try map.put("GIT_CONFIG_NOSYSTEM", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try noRepositoryAboveTests(map);
+    try fixLocale(map);
     try setDate(map, fixture_date);
+}
+
+/// Every program a test starts speaks English and sorts by bytes, whoever
+/// runs the suite: git translates what it says, and what it writes into a
+/// rebase's message files. The characters stay UTF-8, which git's grep and
+/// `gpg` go by. `LANGUAGE` goes too, which GNU gettext puts before the rest.
+pub fn fixLocale(map: *Environ.Map) !void {
+    _ = map.swapRemove("LANGUAGE");
+    try map.put("LC_ALL", "C.UTF-8");
 }
 
 /// The proxy every program a test starts is given: one that is not there.
@@ -800,6 +811,25 @@ pub fn signersRequired() bool {
     const value = std.testing.environ.getAlloc(std.testing.allocator, "RELIC_REQUIRE_SIGNERS") catch return false;
     defer std.testing.allocator.free(value);
     return value.len > 0 and !std.mem.eql(u8, value, "0");
+}
+
+/// Run one of the programs `signersRequired` speaks of. One that is not
+/// installed is `error.SkipZigTest`, or `error.SignerMissing` where it has
+/// to be; one that fails is `error.ProgramFailed`, its words printed. The
+/// output is the caller's.
+pub fn runSigner(gpa: Allocator, io: Io, options: RunOptions) ![]u8 {
+    const result = run(gpa, io, options) catch |err| switch (err) {
+        error.FileNotFound => return if (signersRequired()) error.SignerMissing else error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer gpa.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code == 0) return result.stdout,
+        else => {},
+    }
+    std.debug.print("{s} failed:\n{s}\n", .{ options.argv[0], result.stderr });
+    gpa.free(result.stdout);
+    return error.ProgramFailed;
 }
 
 /// The git a test starts itself, with `std.process`: Zig looks a bare name
@@ -1347,13 +1377,16 @@ test "a git the harness runs reads no configuration but the harness's own" {
     try std.testing.expect(std.mem.startsWith(u8, home, scratch));
 }
 
-test "isolation takes out a person's repository variables, agents, prompts and proxies, puts in the tests' proxies, and keeps the rest" {
+test "isolation takes out a person's repository variables, agents, prompts, proxies and locale, puts in the tests' proxies and locale, and keeps the rest" {
     const gpa = std.testing.allocator;
     var map: Environ.Map = .init(gpa);
     defer map.deinit();
     for ([_][2][]const u8{
         .{ "PATH", "/bin" },
-        .{ "LANG", "C" },
+        .{ "LANG", "de_DE.UTF-8" },
+        .{ "LANGUAGE", "de" },
+        .{ "LC_ALL", "de_DE.UTF-8" },
+        .{ "RELIC_KEPT", "kept" },
         .{ "GIT_DIR", "/elsewhere/.git" },
         .{ "GIT_WORK_TREE", "/elsewhere" },
         .{ "GIT_INDEX_FILE", "/elsewhere/index" },
@@ -1376,7 +1409,7 @@ test "isolation takes out a person's repository variables, agents, prompts and p
     for ([_][]const u8{
         "GIT_DIR",          "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_ASKPASS",    "GIT_SSH_COMMAND",
         "GIT_CONFIG_COUNT", "SSH_AUTH_SOCK", "SSH_ASKPASS",    "GPG_AGENT_INFO", "GNUPGHOME",
-        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_HOME",  "LANGUAGE",
     }) |name| try std.testing.expect(map.get(name) == null);
     // The person's proxies are gone, and in their place the tests' own,
     // each named once, in lower case.
@@ -1391,7 +1424,9 @@ test "isolation takes out a person's repository variables, agents, prompts and p
         try expect.equal(@as(usize, 1), named);
     }
     try std.testing.expectEqualStrings("/bin", map.get("PATH").?);
-    try std.testing.expectEqualStrings("C", map.get("LANG").?);
+    try std.testing.expectEqualStrings("kept", map.get("RELIC_KEPT").?);
+    // Before `LANG`, which `LC_ALL` overrides whatever it is.
+    try std.testing.expectEqualStrings("C.UTF-8", map.get("LC_ALL").?);
     try std.testing.expectEqualStrings("/scratch", map.get("HOME").?);
     try std.testing.expectEqualStrings("1", map.get("GIT_CONFIG_NOSYSTEM").?);
     try std.testing.expectEqualStrings("0", map.get("GIT_TERMINAL_PROMPT").?);

@@ -29,7 +29,12 @@ const Corpus = struct {
         try c.tmp.dir.createDirPath(io, "objects/pack");
         try c.tmp.dir.createDirPath(io, "written");
         c.objects = try c.tmp.dir.openDir(io, "objects", .{ .iterate = true });
-        errdefer c.deinit(gpa, io);
+        errdefer c.objects.close(io);
+        errdefer c.entries.deinit(gpa);
+        errdefer {
+            for (c.hints.items) |hint| gpa.free(hint);
+            c.hints.deinit(gpa);
+        }
 
         var db = try odb_mod.Odb.openAt(gpa, io, c.objects, .sha1, .{});
         defer db.deinit(io);
@@ -39,8 +44,9 @@ const Corpus = struct {
         defer body.deinit(gpa);
         for (0..files) |f| {
             body.clearRetainingCapacity();
+            try c.hints.ensureUnusedCapacity(gpa, 1);
             const hint = try gpa.print("src/file{d}.txt", .{f});
-            try c.hints.append(gpa, hint);
+            c.hints.appendAssumeCapacity(hint);
             for (0..versions) |v| {
                 for (0..20 + random.uintLessThan(usize, 40)) |line| {
                     try body.print(gpa, "file {d} version {d} line {d}: {d}\n", .{ f, v, line, random.int(u32) });
@@ -78,6 +84,22 @@ const Corpus = struct {
         return db.writePack(io, pack_dir, c.entries.items, options);
     }
 };
+
+test "a corpus whose setup fails at any allocation says so, and leaves nothing behind" {
+    const io = std.testing.io;
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = at });
+        const gpa = failing.allocator();
+        if (Corpus.init(gpa, io, 1, 2, 1)) |made| {
+            var corpus = made;
+            corpus.deinit(gpa, io);
+        } else |err| try expect.equal(error.OutOfMemory, err);
+        if (!failing.has_induced_failure) break;
+    }
+    // Past the database's own, to the corpus's lists.
+    try std.testing.expect(at > 4);
+}
 
 test "a pack submits several tasks to the caller's Io by default, none when asked for one, and is the same pack" {
     const io = std.testing.io;

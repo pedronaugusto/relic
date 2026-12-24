@@ -80,8 +80,9 @@ pub const Link = server_store.Link;
 
 /// What `Caller.authorize` says of a request.
 pub const Verdict = union(enum) {
-    /// Go ahead, as this person, or as no one in particular. The name is
-    /// copied before the request goes on.
+    /// Go ahead, as this person, or as no one in particular, who holds its
+    /// locks together with everyone else who is no one in particular. The
+    /// name is copied before the request goes on.
     allow: ?[]const u8,
     /// Credentials are wanted: 401, with this as `LFS-Authenticate`, which
     /// is what git-lfs reads to ask its credential helpers (for example
@@ -504,7 +505,8 @@ const Call = struct {
             error.MalformedResponse => return message(c.io, c.response, .unprocessable_entity, "Unprocessable Entity"),
         };
         if (asked.path.len == 0) return message(c.io, c.response, .unprocessable_entity, "A lock needs a path");
-        var table = try lock_store.Table.take(c.b.gpa, c.arena, c.io, c.remote.repo.gitDirectory());
+        if (asked.path.len > lock_store.max_path) return message(c.io, c.response, .unprocessable_entity, "The path is too long");
+        var table = try c.takeLocks();
         defer table.deinit();
         for (table.list) |l| if (std.mem.eql(u8, l.path, asked.path)) {
             return c.lockAnswer(.conflict, l, "lock already created");
@@ -517,7 +519,10 @@ const Call = struct {
             .owner = c.user,
             .locked_at = .{ .unix = c.b.options.caller.now() },
         };
-        try table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} }));
+        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+            error.TooManyLocks => return message(c.io, c.response, .insufficient_storage, "The repository holds no more locks"),
+            else => |e| return e,
+        };
         return c.lockAnswer(.created, taken, null);
     }
 
@@ -552,8 +557,7 @@ const Call = struct {
         var ours: std.ArrayList(locks.Lock) = .empty;
         var theirs: std.ArrayList(locks.Lock) = .empty;
         for (page.locks) |l| {
-            const mine = if (c.user) |me| if (l.owner) |o| go_text.same(o, me) else false else false;
-            try (if (mine) &ours else &theirs).append(c.arena, l);
+            try (if (lock_store.isOwn(l, c.user)) &ours else &theirs).append(c.arena, l);
         }
         var out: Io.Writer.Allocating = .init(c.arena);
         try c.written(locks.writeVerifyPage(&out.writer, ours.items, theirs.items, page.next));
@@ -566,19 +570,28 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.MalformedResponse => return message(c.io, c.response, .unprocessable_entity, "Unprocessable Entity"),
         };
-        var table = try lock_store.Table.take(c.b.gpa, c.arena, c.io, c.remote.repo.gitDirectory());
+        var table = try c.takeLocks();
         defer table.deinit();
         const at = for (table.list, 0..) |l, i| {
             if (std.mem.eql(u8, l.id, id)) break i;
         } else return message(c.io, c.response, .not_found, "Lock not found");
         const held = table.list[at];
-        const mine = if (c.user) |me| if (held.owner) |o| go_text.same(o, me) else false else false;
-        if (!mine) {
+        if (!lock_store.isOwn(held, c.user)) {
             if (!asked.force) return c.lockAnswer(.forbidden, held, "lock is owned by someone else");
             if (!try c.allowed(.force_unlock)) return;
         }
-        try table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] }));
+        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+            // One fewer than was read.
+            error.TooManyLocks => return error.LfsStoreFailed,
+            else => |e| return e,
+        };
         return c.lockAnswer(.ok, held, null);
+    }
+
+    /// The repository's locks, held to be changed.
+    fn takeLocks(c: *Call) lock_store.Error!*lock_store.Table {
+        const repo = &c.remote.repo;
+        return lock_store.Table.take(c.b.gpa, c.arena, c.io, repo.gitDirectory(), repo.sharedPermissions());
     }
 
     fn lockAnswer(c: *Call, status: std.http.Status, l: ?locks.Lock, text: ?[]const u8) ErrorNamespace.Error!void {

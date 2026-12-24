@@ -4,7 +4,8 @@
 //!
 //! It is started as `<helper> --root=<dir> --log=<dir> [--user=<name>]
 //! [--no-version] [--lock-cursors=<a,b,...>]
-//! [--long-answer=<args|lines|version>] <path> <operation>`. The repository
+//! [--long-answer=<args|lines|version>] [--refuse-batch=<bytes>] <path>
+//! <operation>`. The repository
 //! is `<root>/<path>`, made bare when there is none; its objects are kept in
 //! `<root>/lfs-objects`, a `lfs.server.Directory`, and its locks where the
 //! server keeps them. Every connection is `--user`, and takes locks at
@@ -18,7 +19,8 @@
 //! cursors given, `null` for none, whatever the locks are, and
 //! `--long-answer` answers whatever is asked once the version is agreed with
 //! eighty megabytes of arguments, or of lines; or, for `version`, answers
-//! the version so.
+//! the version so. `--refuse-batch` answers a batch 403, its reason that
+//! many bytes long.
 //!
 //! Every request is written to a file in the `--log` directory on the way
 //! out, one file per connection: the command, its arguments sorted, and its
@@ -78,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
         .gpa = gpa,
         .io = io,
         .git_dir = .of(git_dir),
+        .shared = .umask,
         .repository = relative,
         .operation = Transfer.Operation.named(options.operation) orelse return error.Usage,
         .options = .{
@@ -115,6 +118,12 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             };
             try scriptedPage(gpa, &session, req, value);
+            continue;
+        };
+        if (options.refuse_batch) |length| if (std.mem.eql(u8, req.command, "batch")) {
+            const reason = try gpa.alloc(u8, length);
+            @memset(reason, 'r');
+            try session.status(403, &.{}, &.{reason});
             continue;
         };
         if (!try session.answer(gpa, req)) return;
@@ -197,8 +206,8 @@ fn longAnswer(out: *Io.Writer, part: []const u8) !void {
 }
 
 /// What the helper was started with: `--root=`, `--log=`, `--user=`,
-/// `--lock-cursors=`, `--long-answer=` and `--no-version`, then the
-/// repository's path and the operation.
+/// `--lock-cursors=`, `--long-answer=`, `--refuse-batch=` and
+/// `--no-version`, then the repository's path and the operation.
 const Options = struct {
     root: []const u8 = ".",
     log_dir: ?[]const u8 = null,
@@ -206,6 +215,7 @@ const Options = struct {
     offer_version: bool = true,
     lock_cursors: ?[]const u8 = null,
     long_answer: ?[]const u8 = null,
+    refuse_batch: ?usize = null,
     path: []const u8 = "",
     operation: []const u8 = "",
 
@@ -223,6 +233,8 @@ const Options = struct {
                 options.lock_cursors = arg["--lock-cursors=".len..];
             } else if (std.mem.startsWith(u8, arg, "--long-answer=")) {
                 options.long_answer = arg["--long-answer=".len..];
+            } else if (std.mem.startsWith(u8, arg, "--refuse-batch=")) {
+                options.refuse_batch = try std.fmt.parseInt(usize, arg["--refuse-batch=".len..], 10);
             } else if (std.mem.eql(u8, arg, "--no-version")) {
                 options.offer_version = false;
             } else try rest.append(gpa, arg);

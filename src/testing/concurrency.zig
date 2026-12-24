@@ -72,7 +72,7 @@ test "a lock a second process holds is refused, and left exactly as it was" {
     var index = try index_mod.Index.read(gpa, io, git_dir, "index", .{ .git_dir = .of(git_dir), .kind = .sha1, .timestamp_resolution = .nanosecond });
     defer index.deinit();
 
-    var holder = Holder.start(gpa, io, git_dir, "index.lock") catch return error.SkipZigTest;
+    var holder = try Holder.start(gpa, io, git_dir, "index.lock");
     defer holder.release(io);
 
     // git itself refuses the same lock, which is the point: this behaves the

@@ -54,6 +54,7 @@ test {
         _ = @import("lfs/clone_test.zig");
         _ = @import("lfs/snapshot_test.zig");
         _ = @import("lfs/stash_test.zig");
+        _ = @import("lfs/filter_test.zig");
         _ = @import("lfs/clone_config_test.zig");
         _ = @import("lfs/config_refresh_test.zig");
         _ = @import("lfs/server.zig");

@@ -2608,15 +2608,14 @@ const cert_hook =
 
 /// Both remotes reached as `url_of` names them, through the fake `ssh`,
 /// asking for a certificate when `seed`, which an SSH key made beside
-/// them signs and they know. `false` when `ssh-keygen` is not installed.
-fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed: bool) !bool {
+/// them signs and they know.
+fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed: bool) !void {
     const gpa = twins.gpa;
     const fake = try testremote.fakeSsh(gpa, io, twins.root.borrow().dir);
     defer gpa.free(fake);
     const key = try gpa.print("{s}/signer", .{twins.root_path});
     defer gpa.free(key);
-    var made = program.run(gpa, io, .{ .environ = &twins.env }, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "signer", "-f", key } }, .{}) catch return false;
-    made.deinit(gpa);
+    gpa.free(try testgit.runSigner(gpa, io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "signer", "-f", key }, .environ_map = &twins.env }));
     const public_path = try gpa.print("{s}.pub", .{key});
     defer gpa.free(public_path);
     const public = try input.file(io, Io.Dir.cwd(), public_path, gpa, .test_record);
@@ -2659,7 +2658,6 @@ fn signedTwins(twins: *PushTwins, io: Io, server: ?*testremote.HttpServer, seed:
         try twins.git(work, &.{ "config", "gpg.format", "ssh" });
         try twins.git(work, &.{ "config", "user.signingKey", key });
     }
-    return true;
 }
 
 /// The two remotes' `hook.log`s, alike.
@@ -2683,7 +2681,7 @@ test "a signed push carries a certificate git's receive-pack checks, as git's pu
         var server: ?*testremote.HttpServer = null;
         defer if (server) |s| s.stop();
         if (over_http) server = try testremote.HttpServer.start(gpa, io, twins.root.borrow().dir, .{});
-        if (!try signedTwins(&twins, io, server, true)) return error.SkipZigTest;
+        try signedTwins(&twins, io, server, true);
         var outcome = try twins.pushBoth(&.{ "--signed", "-o", "an option", "origin", "main", "feature", ":refs/heads/side" }, .{
             .means = .none,
             .refspecs = &.{ "main", "feature", ":refs/heads/side" },
@@ -2706,7 +2704,7 @@ test "push.gpgSign signs a push, and a server asking for no certificate takes on
     const io = testing.io;
     var twins = try PushTwins.init(gpa, io);
     defer twins.deinit();
-    if (!try signedTwins(&twins, io, null, false)) return error.SkipZigTest;
+    try signedTwins(&twins, io, null, false);
     // Asked only if the server asks: sent unsigned, with git's warning.
     {
         var warnings: warning.Warnings = .init(gpa);

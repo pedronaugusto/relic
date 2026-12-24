@@ -57,6 +57,7 @@ pub fn environ(gpa: Allocator, home: []const u8) !Environ.Map {
     try map.put("GIT_CONFIG_NOSYSTEM", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try testgit.noRepositoryAboveTests(&map);
+    try testgit.fixLocale(&map);
     try map.put("GIT_LFS_SKIP_PUSH", "0");
     // The dates every fixture commits with, as `testgit.isolate` fixes them.
     try testgit.setDate(&map, testgit.fixture_date);
@@ -497,11 +498,17 @@ pub const Server = struct {
         if (lfs_at == null) {
             const git_root = s.git_root orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
             try s.logRequest(method, path, "-");
-            return s.cgi(arena, &request, git_root, method, path, query, headers.content_type, headers.git_protocol, body);
+            return s.cgi(arena, &request, git_root, method, path, query, &headers, body);
         }
         const prefix = path[0 .. lfs_at.? + "/info/lfs".len];
         const route = path[prefix.len..];
 
+        // As a hosting service answers a request with two of them.
+        if (headers.authorizations > 1) return request.respond("{\"message\":\"Duplicate header: Authorization\"}", .{
+            .status = .bad_request,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }},
+        });
         const user = s.authenticate(headers.authorization);
         if (headers.range) |r| {
             const logged = try arena.print("{s} range={s}", .{ user orelse "?", r });
@@ -840,8 +847,7 @@ pub const Server = struct {
         method: http.Method,
         path: []const u8,
         query: []const u8,
-        content_type: ?[]const u8,
-        git_protocol: ?[]const u8,
+        headers: *const RequestHeaders,
         body: []const u8,
     ) !void {
         var cgi_env = try s.env.clone(arena);
@@ -852,8 +858,9 @@ pub const Server = struct {
         try cgi_env.put("QUERY_STRING", query);
         try cgi_env.put("REMOTE_ADDR", "127.0.0.1");
         try cgi_env.put("REMOTE_USER", "tester");
-        if (content_type) |ct| try cgi_env.put("CONTENT_TYPE", ct);
-        if (git_protocol) |gp| try cgi_env.put("GIT_PROTOCOL", gp);
+        if (headers.content_type) |ct| try cgi_env.put("CONTENT_TYPE", ct);
+        if (headers.content_encoding) |ce| try cgi_env.put("HTTP_CONTENT_ENCODING", ce);
+        if (headers.git_protocol) |gp| try cgi_env.put("GIT_PROTOCOL", gp);
         if (method == .POST) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
         var outcome = try program.run(s.gpa, s.io, .{ .environ = &cgi_env }, .{ .argv = &.{ "git", "-c", "http.receivepack=true", "http-backend" } }, .{
             .input = body,
@@ -879,7 +886,12 @@ pub const Server = struct {
 /// The request headers the LFS server reads, copied out of the head.
 const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
+    /// How many `Authorization` headers there are.
+    authorizations: usize = 0,
     content_type: ?[]const u8 = null,
+    /// How a git client packed a long request's body, for http-backend to
+    /// unpack.
+    content_encoding: ?[]const u8 = null,
     git_protocol: ?[]const u8 = null,
     range: ?[]const u8 = null,
     accept_encoding: ?[]const u8 = null,
@@ -893,8 +905,12 @@ const RequestHeaders = struct {
             if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) headers.transfer_encoding = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "content-length")) headers.content_length = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) headers.accept_encoding = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) headers.authorization = try arena.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                headers.authorization = try arena.dupe(u8, h.value);
+                headers.authorizations += 1;
+            }
             if (std.ascii.eqlIgnoreCase(h.name, "content-type")) headers.content_type = try arena.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "content-encoding")) headers.content_encoding = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "git-protocol")) headers.git_protocol = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "range")) headers.range = try arena.dupe(u8, h.value);
         }
