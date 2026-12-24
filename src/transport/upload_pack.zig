@@ -117,24 +117,29 @@ pub const FilterRules = struct {
     /// git's `list_object_filter_config_name`, in the order of `named`.
     const names = [_][]const u8{ "blob:none", "blob:limit", "tree", "sparse:oid", "object:type", "combine" };
 
-    fn read(config: *const config_mod.Config) FilterRules {
+    /// Every value in order, a malformed one refused wherever it stands, as
+    /// git's `parse_object_filter_config` dies on it: a rule misread as its
+    /// default would serve what it was written to refuse.
+    fn read(config: *const config_mod.Config) config_mod.ValueError!FilterRules {
         var rules: FilterRules = .{};
         for (config.entries.items) |entry| {
             if (!std.mem.eql(u8, entry.section, "uploadpackfilter")) continue;
             const value = entry.value;
             if (!entry.has_subsection) {
-                if (std.mem.eql(u8, entry.name, "allow")) rules.fallback = config_mod.parseBool(value orelse "true") catch rules.fallback;
+                if (std.mem.eql(u8, entry.name, "allow")) rules.fallback = try config_mod.parseBool(value orelse "true");
                 continue;
             }
             const at = for (names, 0..) |name, i| {
                 if (std.mem.eql(u8, name, entry.subsection)) break i;
-            } else continue;
+            } else null;
             if (std.mem.eql(u8, entry.name, "allow")) {
-                rules.named[at] = config_mod.parseBool(value orelse "true") catch rules.named[at];
+                // Read for a filter git does not know too.
+                const allow = try config_mod.parseBool(value orelse "true");
+                if (at) |i| rules.named[i] = allow;
             } else if (at == 2 and std.mem.eql(u8, entry.name, "maxdepth")) {
                 // As git's: a depth allows `tree` too.
-                rules.named[at] = true;
-                rules.tree_max_depth = decimal.digits(u64, value orelse continue);
+                rules.named[2] = true;
+                rules.tree_max_depth = try config_mod.parseInteger(u64, value orelse return error.NotAnInteger);
             }
         }
         return rules;
@@ -215,7 +220,7 @@ pub const Server = struct {
             .allow_ref_in_want = options.allow_ref_in_want orelse (try config.getBool("uploadpack.allowrefinwant", false)),
             .allow_sideband_all = options.allow_sideband_all orelse (try config.getBool("uploadpack.allowsidebandall", false)),
             .allow_packfile_uris = namesPackfileUris(config),
-            .filters = .read(config),
+            .filters = try .read(config),
             .advertise_object_info = try config.getBool("transfer.advertiseobjectinfo", false),
             .keepalive = .fromRaw(try config.getInt(c_int, "uploadpack.keepalive", 5)),
             .pack_objects_hook = if (config.findProtected("uploadpack.packobjectshook")) |entry| entry.value else null,
@@ -1268,9 +1273,6 @@ const Negotiation = struct {
     // The pack
     // --------------------------------------------------------------
 
-    /// The filter a client asked for, read as git reads it
-    /// (`filter_spec.zig`), or the request refused as git's upload-pack
-    /// refuses it.
     /// git's `parse_want_ref`: a ref the client may see, named once, and
     /// wanted at its value.
     fn wantRef(n: *Negotiation, lines: *const side_band.Lines, name: []const u8) Error!void {
@@ -1302,17 +1304,19 @@ const Negotiation = struct {
         }
     }
 
+    /// The filter a client asked for, read as git reads it
+    /// (`filter_spec.zig`), or the request refused as git's upload-pack
+    /// refuses it. A request names one.
     fn readFilter(n: *Negotiation, lines: *const side_band.Lines, text: []const u8) Error!object_walk.Filter {
+        // git's `list_objects_filter_die_if_populated`.
+        if (n.filter_text != null) return n.server.refuse(lines, "multiple filter-specs cannot be combined");
         const spec = filter_spec.parse(n.arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidFilter => return n.server.refuse(lines, "invalid filter-spec"),
         };
         try n.checkFilter(lines, spec);
         // As git hands it to pack-objects.
-        n.filter_text = filter_spec.sendForm(n.arena, text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidFilter => return n.server.refuse(lines, "invalid filter-spec"),
-        };
+        n.filter_text = try filter_spec.written(n.arena, spec, text);
         var lookup: SparseLookup = .{ .n = n };
         return filter_spec.toWalk(n.arena, spec, &lookup) catch |err| switch (err) {
             // One set of patterns to a walk.
@@ -1858,9 +1862,11 @@ test "a malformed uploadpack.* or transfer.* setting is refused, as git's upload
     const path = try git.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(path);
     const keys = [_][]const u8{
-        "uploadpack.allowanysha1inwant",       "uploadpack.allowfilter",    "uploadpack.allowtipsha1inwant",
-        "uploadpack.allowreachablesha1inwant", "uploadpack.allowrefinwant", "uploadpack.allowsidebandall",
-        "transfer.advertiseobjectinfo",        "transfer.advertisesid",     "uploadpack.keepalive",
+        "uploadpack.allowanysha1inwant",       "uploadpack.allowfilter",      "uploadpack.allowtipsha1inwant",
+        "uploadpack.allowreachablesha1inwant", "uploadpack.allowrefinwant",   "uploadpack.allowsidebandall",
+        "transfer.advertiseobjectinfo",        "transfer.advertisesid",       "uploadpack.keepalive",
+        "uploadpackfilter.allow",              "uploadpackfilter.tree.allow", "uploadpackfilter.tree.maxdepth",
+        "uploadpackfilter.unknown.allow",
     };
     for (keys) |key| {
         try git.setConfig(io, key, "maybe");

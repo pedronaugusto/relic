@@ -111,16 +111,24 @@ pub const Sanitized = struct { read: usize, written: usize };
 /// git's. Call again with what is left; each call takes at least one byte
 /// when `out` holds two.
 pub fn sanitize(text: []const u8, control: Control, out: []u8) Sanitized {
+    return sanitizeAfter(text, control, out, 0);
+}
+
+/// `sanitize` into what `out` has left after its first `filled` bytes. A
+/// sequence that is kept and does not fit there, though `out` could hold
+/// it, is left for a call with `out` emptied: with `filled` not zero a call
+/// may take nothing.
+pub fn sanitizeAfter(text: []const u8, control: Control, out: []u8, filled: usize) Sanitized {
     if (control.all) {
-        const n = @min(text.len, out.len);
-        @memcpy(out[0..n], text[0..n]);
+        const n = @min(text.len, out.len - filled);
+        @memcpy(out[filled..][0..n], text[0..n]);
         return .{ .read = n, .written = n };
     }
     var r: usize = 0;
-    var w: usize = 0;
+    var w: usize = filled;
     while (r < text.len) {
         const c = text[r];
-        if (c == 0) return .{ .read = text.len, .written = w };
+        if (c == 0) return .{ .read = text.len, .written = w - filled };
         if ((c >= 0x20 and c != 0x7f) or c == '\t' or c == '\n') {
             if (w == out.len) break;
             out[w] = c;
@@ -144,7 +152,7 @@ pub fn sanitize(text: []const u8, control: Control, out: []u8) Sanitized {
         w += 2;
         r += 1;
     }
-    return .{ .read = r, .written = w };
+    return .{ .read = r, .written = w - filled };
 }
 
 /// The length of the ANSI sequence `control` keeps that `text` starts

@@ -230,7 +230,7 @@ const Shown = struct {
     fn sanitized(s: *Shown, text: []const u8) void {
         var rest = text;
         while (rest.len != 0 and !s.full) {
-            const part = progress_mod.sanitize(rest, s.control, s.buf[s.len..]);
+            const part = progress_mod.sanitizeAfter(rest, s.control, s.buf, s.len);
             s.len += part.written;
             rest = rest[part.read..];
             if (part.read == 0 or rest.len != 0) s.flush();
@@ -534,6 +534,39 @@ test "a remote's line in colour is reported whole however long its leading blank
             try expect.equal(@as(usize, 0), try demux.interface.readSliceShort(&out));
             try testing.expectEqualStrings(expected, heard.list.items);
         }
+    }
+}
+
+test "a colour sequence is reported as it came wherever in the text it falls" {
+    const gpa = testing.allocator;
+    const Heard = struct {
+        interface: progress_mod.Reporter = .{ .vtable = &.{ .report = report } },
+        list: std.ArrayList(u8) = .empty,
+        fn report(reporter: *progress_mod.Reporter, event: progress_mod.Event) void {
+            const heard: *@This() = @fieldParentPtr("interface", reporter);
+            heard.list.appendSlice(testing.allocator, event.remote) catch @panic("OOM");
+        }
+    };
+    // Around the end of what one event holds.
+    for (1010..1030) |before| {
+        const first = try gpa.alloc(u8, before);
+        defer gpa.free(first);
+        @memset(first, '.');
+        const text = try gpa.print("{s}\n\x1b[31mred\x1b[m\n", .{first});
+        defer gpa.free(text);
+        var wire: Io.Writer.Allocating = .init(gpa);
+        defer wire.deinit();
+        try pkt_line.print(&wire.writer, "\x02{s}", .{text});
+        try pkt_line.flush(&wire.writer);
+        var heard: Heard = .{};
+        defer heard.list.deinit(gpa);
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var fixed: Io.Reader = .fixed(wire.written());
+        var in = fixed.limited(.unlimited, &buffer);
+        var demux: Demux = .init(&in.interface, &.{}, .{ .reporter = &heard.interface });
+        var out: [8]u8 = undefined;
+        try testing.expectEqual(0, try demux.interface.readSliceShort(&out));
+        try testing.expectEqualStrings(text, heard.list.items);
     }
 }
 

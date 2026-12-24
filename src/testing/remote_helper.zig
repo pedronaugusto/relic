@@ -336,12 +336,18 @@ fn scripted(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !vo
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var line: Io.Writer.Allocating = .init(gpa);
     var batch: ?[]const u8 = null;
+    // Every line heard, where a test asks for them.
+    const log = if (environ.get("RELIC_HELPER_LOG")) |log_path| try Io.Dir.cwd().createFile(io, log_path, .{}) else null;
     while (true) {
         line.clearRetainingCapacity();
         _ = try in.interface.streamDelimiterEnding(&line.writer, '\n');
         if (in.interface.bufferedLen() == 0 and line.written().len == 0) return;
         if (in.interface.bufferedLen() != 0) in.interface.toss(1);
         const text = line.written();
+        if (log) |file| {
+            try file.writeStreamingAll(io, text);
+            try file.writeStreamingAll(io, "\n");
+        }
         const key: []const u8 = if (text.len == 0) blk: {
             const name = batch orelse return;
             batch = null;

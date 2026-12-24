@@ -187,6 +187,9 @@ pub const PushCommand = struct {
     new: Oid,
     /// `+`: update it whether or not the new value descends from the old.
     force: bool = false,
+    /// What a lease expects the remote to hold when the helper gets there,
+    /// zero for no ref: `option cas`, for a helper that knows it.
+    expected: ?Oid = null,
 };
 
 /// How a push through a helper runs.
@@ -242,6 +245,7 @@ pub const Helper = struct {
         errdefer gpa.destroy(h);
         h.* = .{ .gpa = gpa, .io = io, .arena_state = .init(gpa), .name = "", .conn = null, .line = .init(gpa), .object_format = options.object_format, .warnings = options.warnings, .listed_at = .{ .compared = &h.compared } };
         errdefer {
+            h.refspecs.deinit(gpa);
             h.line.deinit();
             h.arena_state.deinit();
         }
@@ -631,7 +635,8 @@ pub const Helper = struct {
     }
 
     /// Push `commands` through the helper's `push` or, failing that, its
-    /// `export`, and its report.
+    /// `export`, and its report. A private ref that cannot follow what the
+    /// remote took is a warning: the push is done.
     pub fn push(h: *Helper, gpa: Allocator, commands: []const PushCommand, options: PushOptions) Self.Error!send_pack.Report {
         if (!h.caps.push and !h.caps.@"export") return error.HelperCannotPush;
         const repo = options.repo orelse return error.RepositoryNeeded;
@@ -667,6 +672,14 @@ pub const Helper = struct {
             w.print(":{s}\n", .{c.dst}) catch return error.OutOfMemory;
         }
         if (buf.written().len == 0) return .{ .arena = .init(gpa), .unpack_ok = true, .unpack_message = null, .refs = &.{} };
+        // As in git, whatever the answer: the lease held when the refs were
+        // listed, and a helper that knows no `cas` can promise no more.
+        for (commands) |c| {
+            const expected = c.expected orelse continue;
+            const value = try h.gpa.print("{s}:{f}", .{ c.dst, expected });
+            defer h.gpa.free(value);
+            _ = try h.option("cas", value, .raw);
+        }
         try h.commonPushOptions(options);
         w.writeByte('\n') catch return error.OutOfMemory;
         try h.send(buf.written());
@@ -851,6 +864,16 @@ pub const Helper = struct {
     fn movePrivate(h: *Helper, repo: *Repository, name: []const u8, new: Oid, options: PushOptions) ErrorNamespace.Error!void {
         const private = try h.privateName(name) orelse return;
         defer h.gpa.free(private);
+        h.writePrivate(repo, private, new, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // The remote has moved whatever this ref does, and the next one
+            // still follows, as after git's `UPDATE_REFS_MSG_ON_ERR`.
+            else => |e| try warning.note(h.warnings, .{ .private_ref_not_moved = .{ .ref = private, .reason = @errorName(e) } }),
+        };
+    }
+
+    fn writePrivate(h: *Helper, repo: *Repository, private: []const u8, new: Oid, options: PushOptions) ErrorNamespace.Error!void {
         var tx = repo.beginRefs(options.hooks);
         defer tx.deinit(h.io);
         if (new.isZero()) {

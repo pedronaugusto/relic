@@ -67,6 +67,7 @@ pub const UrlParts = struct {
         while (path_start < text.len and text[path_start] == '/') path_start += 1;
         if (path_start < text.len) {
             const decoded = try percent.decode(gpa, text[path_start..], .literal);
+            errdefer gpa.free(decoded);
             var end = decoded.len;
             while (end > 1 and decoded[end - 1] == '/') end -= 1;
             p.path = try gpa.realloc(decoded, end);

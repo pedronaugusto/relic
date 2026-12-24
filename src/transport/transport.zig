@@ -51,6 +51,7 @@ const pkt_line = @import("../codec.zig").pkt_line;
 const upload_pack = @import("upload_pack.zig");
 const receive_pack = @import("receive_pack.zig");
 const bundle = @import("bundle.zig");
+const partial = @import("partial.zig");
 
 const progress = @import("../report.zig").progress;
 const remote_helper = @import("remote_helper.zig");
@@ -121,6 +122,9 @@ pub const Options = struct {
     means: Means,
     /// The repository's configuration, for `core.sshCommand`, `ssh.variant`
     /// and the `http.*` settings.
+    /// Its person's files are read again for a repository on this machine,
+    /// as git's program there reads them; the values that beat every file
+    /// are not.
     config: ?*const config_mod.Config = null,
     /// The configured remote, for `remote.<name>.proxy`.
     remote_name: ?[]const u8 = null,
@@ -418,7 +422,7 @@ pub const Session = struct {
                 // The connection owns the repository once it is made.
                 var owned = true;
                 errdefer if (owned) gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer if (owned) here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 const v2 = options.protocol_v2 orelse wantsV2(options.config);
@@ -434,7 +438,7 @@ pub const Session = struct {
                 const here = try gpa.create(local.Remote);
                 var owned = true;
                 errdefer if (owned) gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer if (owned) here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 const conn = try receive_pack.connect(gpa, io, here, .{
@@ -451,7 +455,7 @@ pub const Session = struct {
             } else {
                 const here = try gpa.create(local.Remote);
                 errdefer gpa.destroy(here);
-                here.* = try local.Remote.open(gpa, io, remote_url, .{});
+                here.* = try local.Remote.open(gpa, io, remote_url, local.personsOptions(options.config));
                 errdefer here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 return .{ .gpa = gpa, .service = service, .impl = .{ .local = here } };
@@ -533,7 +537,6 @@ pub const Session = struct {
             .message = options.message,
             .warnings = options.warnings,
             .now = options.now,
-            .from_user = options.from_user,
         };
     }
 
@@ -748,6 +751,9 @@ pub const Session = struct {
         sources: []const ?[]const u8 = &.{},
         /// For a remote helper: each command's `+`, by position.
         force: []const bool = &.{},
+        /// For a remote helper: what each command's lease expects the
+        /// remote to hold, by position, `null` where it has none.
+        expected: []const ?Oid = &.{},
         /// For a smart server: the signed certificate sent in place of the
         /// commands (`certificateNonce`).
         certificate: ?[]const u8 = null,
@@ -776,6 +782,7 @@ pub const Session = struct {
         // A helper's sources and `+`s go with the commands by position.
         assert.invariant(request.sources.len == 0 or request.sources.len == request.commands.len, "sources are given with every command or not at all");
         assert.invariant(request.force.len == 0 or request.force.len == request.commands.len, "force flags are given with every command or not at all");
+        assert.invariant(request.expected.len == 0 or request.expected.len == request.commands.len, "leases are given with every command or not at all");
         switch (s.impl) {
             // A repository on this machine is pushed to through its
             // receive-pack, and a bundle is only ever fetched from.
@@ -791,6 +798,7 @@ pub const Session = struct {
                     .old = c.old,
                     .new = c.new,
                     .force = i < request.force.len and request.force[i],
+                    .expected = if (i < request.expected.len) request.expected[i] else null,
                 };
                 return helper.h.push(gpa, commands, .{
                     .repo = helper.repository,
@@ -939,7 +947,10 @@ pub const Session = struct {
                 // git's bundle transport has no depth and no filter; it
                 // indexes the bundle's whole pack whatever is wanted.
                 if (request.deepen != null or request.filter != null) return error.UnsupportedTransport;
-                const result = try bundle.receive(gpa, io, db, .{ .bundle = f, .refs = request.tips }, options.receive);
+                const result = try bundle.receive(gpa, io, db, .{ .bundle = f, .known = .{
+                    .refs = request.refs orelse request.tips,
+                    .partial = if (s.transfer.config) |config| partial.promisorRemote(config) != null else false,
+                } }, options.receive);
                 return .{ .pack = result.name, .objects = result.objects, .keep = result.keep };
             },
             .smart => |*smart| {

@@ -62,7 +62,6 @@ const hooks = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
-const repo_head = @import("../repo/head.zig");
 const decimal = @import("../text.zig").decimal;
 const abbrev = @import("../odb/abbrev.zig");
 const progress_mod = @import("../report.zig").progress;
@@ -78,6 +77,9 @@ const input = @import("input.zig");
 const in_process = @import("in_process.zig");
 const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
+const partial_mod = @import("partial.zig");
+const fs = @import("../fs/fs.zig");
+const head_mod = @import("../repo/head.zig");
 
 const Oid = hash.Oid;
 const Connection = connection.Connection;
@@ -328,15 +330,8 @@ pub const Server = struct {
         if (s.settings.cert_nonce_seed) |seed| s.nonce = try certNonce(gpa, s.kind(), options.service_dir, seed, options.who.when_secs);
         errdefer if (s.nonce) |n| gpa.free(n);
         if (options.programs) |programs| {
-            // The receive hooks run in the git directory, bare or not, as
-            // git runs them.
-            s.runner = try hooks.Runner.init(gpa, io, .{
-                .config = remote.repo.configuration(),
-                .git_dir = .of(remote.repo.gitDirectory()),
-                .common_dir = .of(remote.repo.commonDirectory()),
-                .work_dir = null,
-            }, programs, .{ .output = .capture });
-        } else try checkHooks(io, &remote.repo);
+            s.runner = try hooks.Runner.init(gpa, io, hooksPlace(&remote.repo), programs, .{ .output = .capture });
+        } else try checkHooks(gpa, io, &remote.repo);
         return s;
     }
 
@@ -508,6 +503,9 @@ pub const Server = struct {
             received = s.unpack(in, &q.?, &diagnostic, .{ .reporter = &s.end_of_input }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
+                // As for the pack's header: why is the reader's to say, a
+                // cancel or a lost connection, and nobody hears a report.
+                error.ReadFailed => return error.ReadFailed,
                 else => blk: {
                     // What git's fsck found, as its unpacker says it.
                     if (diagnostic.problem) |problem| if (diagnostic.oid) |oid| {
@@ -1052,67 +1050,113 @@ pub const Server = struct {
     }
 
     /// Every new tip connected, as git's `check_connected` checks the
-    /// whole push and, when that fails, each command alone. The history of
-    /// each ends at this repository's boundary and at the commits the push
-    /// adds to it.
+    /// whole push -- `rev-list --objects <tips> --not --all` -- and, when
+    /// that fails, each command alone. The history of each ends at this
+    /// repository's boundary and at the commits the push adds to it.
+    ///
+    /// The pack that came is looked over by the names it holds. Where the
+    /// history leaves it, at a tip or a commit's parent that did not come,
+    /// only what this repository's refs reach, and those of the
+    /// repositories it borrows from, is taken to be whole: an object that is
+    /// here from a push that was refused, or half pruned, says nothing of
+    /// what is below it, and is walked.
     fn checkConnected(s: *Server, commands: []Command, q: *Quarantine, received: *Received) Self.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var tips: std.ArrayList(Oid) = .empty;
-        defer tips.deinit(s.gpa);
         for (commands) |cmd| {
-            if (cmd.standing() and !cmd.new.isZero()) try tips.append(s.gpa, cmd.new);
+            if (cmd.standing() and !cmd.new.isZero()) try tips.append(arena, cmd.new);
         }
         if (tips.items.len == 0) return;
         var roots = s.new_shallow.keyIterator();
         while (roots.next()) |root| try q.db.shallow.put(q.gpa, root.*, {});
-        const index = if (received.index) |*came| came else return s.checkHeld(commands, &q.db, tips.items);
-        object_walk.checkReceived(s.gpa, s.io, &q.db, tips.items, .{ .fresh = index, .links = &received.links }) catch |err| switch (err) {
+        var check: Connected = .{
+            .db = &q.db,
+            .index = if (received.index) |*came| came else null,
+            .partial = partial_mod.promisorRemote(s.remote.repo.configuration()) != null,
+        };
+        if (try s.stands(arena, &check, tips.items, &received.links)) return;
+        for (commands) |*cmd| {
+            if (!cmd.standing() or cmd.new.isZero()) continue;
+            if (!try s.stands(arena, &check, &.{cmd.new}, null)) cmd.error_string = "missing necessary objects";
+        }
+    }
+
+    /// What `checkConnected` asks its tips against.
+    const Connected = struct {
+        /// The repository with what the push brought.
+        db: *odb_mod.Odb,
+        /// The pack that came, if one did.
+        index: ?*const pack.Index,
+        /// The repository is a partial clone: what it lacks may be its
+        /// remote's to send, and only what the pack itself names is asked
+        /// for.
+        partial: bool,
+        /// Read when it is first asked for.
+        known: ?Known = null,
+
+        const Known = struct {
+            /// What this repository's refs name, then its alternates'.
+            oids: []const Oid,
+            /// This repository's alone.
+            own: Oid.Set,
+        };
+    };
+
+    /// Whether everything `tips` reach is there. `links` are the names the
+    /// pack holds, given where `tips` are all the push brings: they spare
+    /// walking it.
+    fn stands(s: *Server, arena: Allocator, check: *Connected, tips: []const Oid, links: ?*const index_pack.Links) Self.Error!bool {
+        return s.reachesWhole(arena, check, tips, links) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
-            else => for (commands) |*cmd| {
-                if (!cmd.standing() or cmd.new.isZero()) continue;
-                object_walk.checkConnected(s.gpa, s.io, &q.db, &.{cmd.new}, .{ .fresh = index }) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Canceled => return error.Canceled,
-                    else => cmd.error_string = "missing necessary objects",
-                };
-            },
+            else => false,
         };
     }
 
-    /// `checkConnected` for a push whose pack brought nothing, as git's
-    /// `rev-list --objects --not --all` checks one: what this repository's
-    /// refs reach, and those of the repositories it borrows from, is whole,
-    /// and only what `tips` reach past it is walked.
-    fn checkHeld(s: *Server, commands: []Command, held: *odb_mod.Odb, tips: []const Oid) Self.Error!void {
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const own = try s.ownTips(arena);
-        var named: Oid.Set = .empty;
-        for (own) |oid| try named.put(arena, oid, {});
+    fn reachesWhole(s: *Server, arena: Allocator, check: *Connected, tips: []const Oid, links: ?*const index_pack.Links) !bool {
+        var start = tips;
+        if (check.index) |index| {
+            if (links) |l| {
+                try object_walk.checkReceived(s.gpa, s.io, check.db, tips, .{ .fresh = index, .links = l });
+                // Where an object did not read as its type says, the names
+                // are not all there, and the walk goes through the pack.
+                if (!l.unreadable) start = try outsidePack(arena, check.db, index, tips, l);
+            } else if (check.partial) try object_walk.checkConnected(s.gpa, s.io, check.db, tips, .{ .fresh = index });
+        }
+        if (check.partial) {
+            for (tips) |tip| if (!try check.db.exists(s.io, tip)) return false;
+            return true;
+        }
+        if (start.len == 0) return true;
+        if (check.known == null) {
+            const own = try s.ownTips(arena);
+            var named: Oid.Set = .empty;
+            for (own) |oid| try named.put(arena, oid, {});
+            var lent = try s.alternateTips();
+            defer lent.deinit(s.gpa);
+            check.known = .{ .oids = try std.mem.concat(arena, Oid, &.{ own, lent.items }), .own = named };
+        }
+        const known = &check.known.?;
         var beyond: std.ArrayList(Oid) = .empty;
-        for (tips) |tip| if (!named.contains(tip)) try beyond.append(arena, tip);
-        if (beyond.items.len == 0) return;
-        var lent = try s.alternateTips();
-        defer lent.deinit(s.gpa);
-        const known = try std.mem.concat(arena, Oid, &.{ own, lent.items });
-        s.checkBeyond(held, beyond.items, known) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => for (commands) |*cmd| {
-                if (!cmd.standing() or cmd.new.isZero() or named.contains(cmd.new)) continue;
-                s.checkBeyond(held, &.{cmd.new}, known) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Canceled => return error.Canceled,
-                    else => cmd.error_string = "missing necessary objects",
-                };
-            },
-        };
+        for (start) |oid| if (!known.own.contains(oid)) try beyond.append(arena, oid);
+        if (beyond.items.len == 0) return true;
+        return connected.whole(s.gpa, s.io, check.db, beyond.items, known.oids);
     }
 
-    /// Everything `tips` reach and `known` do not is in `held`.
-    fn checkBeyond(s: *Server, held: *odb_mod.Odb, tips: []const Oid, known: []const Oid) Self.Error!void {
-        if (!try connected.whole(s.gpa, s.io, held, tips, known)) return error.MissingObject;
+    /// Where the history of `tips` leaves the pack `index`, whose names are
+    /// `links`: a tip that did not come in it, and a parent, above the
+    /// boundary, of a commit that did. In `arena`.
+    fn outsidePack(arena: Allocator, held: *odb_mod.Odb, index: *const pack.Index, tips: []const Oid, links: *const index_pack.Links) ![]const Oid {
+        var out: std.ArrayList(Oid) = .empty;
+        for (tips) |tip| if ((try index.find(tip)) == null) try out.append(arena, tip);
+        for (links.parents.items) |pair| {
+            const child, const parent = pair;
+            if (held.isShallow(child) or (try index.find(parent)) != null) continue;
+            try out.append(arena, parent);
+        }
+        return out.items;
     }
 
     /// git's `execute_commands_non_atomic`: the deletions in one
@@ -1190,7 +1234,15 @@ pub const Server = struct {
             try s.rpError("refusing to update funny ref '{s}' remotely", .{name});
             return "funny refname";
         }
-        const checked_out = try s.checkedOut(arena, name);
+        const checked_out = s.checkedOut(arena, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // Not known to be free of a working tree is not moved.
+            else => |e| {
+                try s.rpError("cannot tell whether {s} is checked out: {s}", .{ name, @errorName(e) });
+                return "cannot read the worktrees";
+            },
+        };
         // `updateInstead` waits for every other check to pass first.
         var update_worktree: ?CheckedOut = null;
         if (checked_out) |wt| switch (s.settings.deny_current_branch) {
@@ -1248,11 +1300,19 @@ pub const Server = struct {
             var expected: refs_mod.Expected = .{ .matches = cmd.old };
             if (cmd.old.isZero() or !try s.db().exists(s.io, cmd.old)) {
                 expected = .any;
-                if (try s.remote.repo.refStore().read(s.gpa, s.io, name)) |found| {
-                    switch (found) {
+                const there = if (s.remote.repo.refStore().read(s.gpa, s.io, name)) |read| there: {
+                    switch (read orelse break :there false) {
                         .symbolic => |target| s.gpa.free(target),
                         .direct => {},
                     }
+                    break :there true;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Canceled => return error.Canceled,
+                    // There, and no ref.
+                    else => true,
+                };
+                if (there) {
                     try s.rpWarning("allowing deletion of corrupt ref", .{});
                 } else {
                     // Still staged, as git stages it: the transaction and
@@ -1629,8 +1689,14 @@ pub const Server = struct {
     fn aliasOf(s: *Server, arena: Allocator, name: []const u8) Self.Error!Alias {
         var current = name;
         for (0..5) |depth| {
-            const found = try s.remote.repo.refStore().read(s.gpa, s.io, current) orelse
-                return if (depth == 0) .direct else .{ .target = current };
+            const read = s.remote.repo.refStore().read(s.gpa, s.io, current) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                // A name no ref can have, or a file that is damaged: the
+                // update of that ref alone is refused, where it is made.
+                else => return if (depth == 0) .direct else .broken,
+            };
+            const found = read orelse return if (depth == 0) .direct else .{ .target = current };
             switch (found) {
                 .direct => return if (depth == 0) .direct else .{ .target = current },
                 .symbolic => |next| {
@@ -1643,45 +1709,89 @@ pub const Server = struct {
         return .broken;
     }
 
-    /// A working tree with a branch checked out: its path and its git
-    /// directory, absolute, and whether it is the one `remote` has open.
-    const CheckedOut = struct { path: []const u8, git_dir: []const u8, open: bool };
+    /// A working tree that holds a branch: its path and its git directory,
+    /// absolute.
+    const CheckedOut = struct { path: []const u8, git_dir: []const u8 };
 
-    /// The working tree of this repository that has the branch `name`
-    /// checked out: git's `find_shared_symref` over its worktrees, the
-    /// main one first, whichever of them or of their git directories the
-    /// push came to.
-    fn checkedOut(s: *Server, arena: Allocator, name: []const u8) Self.Error!?CheckedOut {
+    /// The working tree of this repository that holds the branch `name`:
+    /// git's `find_shared_symref` over its worktrees, the main one first,
+    /// whichever of them -- or the `.git` itself -- this server was opened
+    /// at. One holds the branch its `HEAD` names, and with `HEAD` detached
+    /// the branch a rebase or a bisection there will come back to.
+    fn checkedOut(s: *Server, arena: Allocator, name: []const u8) !?CheckedOut {
         if (!std.mem.startsWith(u8, name, "refs/heads/")) return null;
         const repo = &s.remote.repo;
-        if (!repo.isMainBare()) main: {
-            const head = try repo.refStore().read(arena, s.io, "main-worktree/HEAD") orelse break :main;
-            if (head != .symbolic or !std.mem.eql(u8, head.symbolic, name)) break :main;
-            const opened = if (repo.isLinkedWorktree()) null else repo.workDirectory();
+        const common = try fs.realPathAlloc(arena, s.io, repo.commonDirectory(), ".");
+        if (try s.mainWorktree(arena)) |path| {
+            if (try s.holds(arena, repo.commonDirectory(), "main-worktree/HEAD", name)) return .{ .path = path, .git_dir = common };
+        }
+        var listing = try repo.listWorktrees(s.io);
+        defer listing.deinit();
+        for (listing.entries) |entry| {
+            const sub = try arena.print("worktrees/{s}", .{entry.name});
+            var admin = repo.commonDirectory().openDir(s.io, sub, .{}) catch |err| switch (err) {
+                // Pruned since it was listed.
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            defer admin.close(s.io);
+            if (!try s.holds(arena, admin, try arena.print("{s}/HEAD", .{sub}), name)) continue;
             return .{
-                .path = if (opened) |work| try realPath(arena, s.io, work) else try repo_head.mainWorktreePath(arena, s.io, repo) orelse return error.ProtocolError,
-                .git_dir = try realPath(arena, s.io, repo.commonDirectory()),
-                .open = opened != null,
+                .path = try arena.dupe(u8, entry.path),
+                .git_dir = try arena.print("{s}/{s}", .{ common, sub }),
             };
         }
-        var listing = s.remote.repo.listWorktrees(s.io) catch |err| switch (err) {
+        return null;
+    }
+
+    /// Where the main working tree is, or `null` in a bare repository: a
+    /// server opened at the `.git` directory has no working tree of its own.
+    fn mainWorktree(s: *Server, arena: Allocator) !?[]const u8 {
+        const repo = &s.remote.repo;
+        if (repo.isMainBare()) return null;
+        if (!repo.isLinkedWorktree()) if (repo.workDirectory()) |dir| return try fs.realPathAlloc(arena, s.io, dir, ".");
+        return head_mod.mainWorktreePath(arena, s.io, repo);
+    }
+
+    /// Whether the worktree whose `HEAD` is the ref `head`, and whose
+    /// administrative directory is `dir`, holds the branch `name`.
+    fn holds(s: *Server, arena: Allocator, dir: Io.Dir, head: []const u8, name: []const u8) !bool {
+        const repo = &s.remote.repo;
+        const value = repo.refStore().read(arena, s.io, head) catch |err| switch (err) {
+            // A `HEAD` that is no ref: nothing is checked out there.
+            error.MalformedRef, error.InvalidRefName => null,
+            else => |e| return e,
+        };
+        switch (value orelse return false) {
+            .symbolic => |target| return std.mem.eql(u8, target, name),
+            .direct => {
+                const busy = try head_mod.busyIn(arena, s.io, repo, dir);
+                for ([_]?[]const u8{ busy.rebasing, busy.bisecting }) |branch| {
+                    if (branch) |held| if (std.mem.eql(u8, held, name)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    /// The repository opened at the working tree `wt`: this server's own
+    /// where it was opened there, else one opened into `opened`, under the
+    /// configuration this server was opened with. `null` when there is none
+    /// to be had: no working tree there, or one not to be trusted.
+    fn openedAt(s: *Server, arena: Allocator, wt: CheckedOut, opened: *?repo_mod.Repository) Self.Error!?*repo_mod.Repository {
+        const own = &s.remote.repo;
+        if (own.workDirectory() != null and std.mem.eql(u8, wt.git_dir, try realPath(arena, s.io, own.gitDirectory()))) return own;
+        var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
+        defer dir.close(s.io);
+        opened.* = repo_mod.Repository.open(s.gpa, s.io, dir, .{ .user_config = own.configuration().sources, .discover = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return null,
         };
-        defer listing.deinit();
-        for (listing.entries) |entry| {
-            const branch = entry.branch orelse continue;
-            if (std.mem.eql(u8, branch, name) or std.mem.eql(u8, branch, name["refs/heads/".len..])) {
-                const common = try realPath(arena, s.io, s.remote.repo.commonDirectory());
-                return .{
-                    .path = try arena.dupe(u8, entry.path),
-                    .git_dir = try Io.Dir.path.join(arena, &.{ common, "worktrees", entry.name }),
-                    .open = false,
-                };
-            }
-        }
-        return null;
+        return if (opened.*.?.workDirectory() != null) &opened.*.? else null;
     }
 
     /// git's `update_worktree`, for `receive.denyCurrentBranch=updateInstead`:
@@ -1691,48 +1801,31 @@ pub const Server = struct {
     /// and otherwise as git's `push_to_deploy` brings it. The refusal, or
     /// `null`.
     fn updateWorktree(s: *Server, new: Oid, wt: CheckedOut) Self.Error!?[]const u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened: ?repo_mod.Repository = null;
+        defer if (opened) |*r| r.deinit(s.io);
+        const repo = (try s.openedAt(arena, wt, &opened)) orelse return "Up-to-date check failed";
         if (s.runner) |*runner| if (runner.exists(s.io, "push-to-checkout")) {
             var hex: [hash.max_hex_len]u8 = undefined;
-            const set = [_]program.Var{ .{ .name = "GIT_DIR", .value = wt.git_dir }, .{ .name = "GIT_WORK_TREE", .value = wt.path } };
-            const ran = try runner.run(s.io, "push-to-checkout", .{ .args = &.{new.hex(&hex)}, .set = &set });
+            const set = [_]program.Var{ .{ .name = "GIT_DIR", .value = wt.git_dir }, .{ .name = "GIT_WORK_TREE", .value = try realPath(arena, s.io, repo.topDirectory()) } };
+            const ran = try runner.run(s.io, "push-to-checkout", .{ .args = &.{new.hex(&hex)}, .set = &set, .jobs = 1 });
             // Not on the side band: git runs this hook without it.
             defer runner.captured.clearRetainingCapacity();
             try s.diagnostics(runner.captured.items);
             return if (ran.succeeded()) null else "push-to-checkout hook declined";
         };
-        return s.pushToDeploy(new, wt);
+        return s.pushToDeploy(arena, repo, new);
     }
 
     /// git's `push_to_deploy`: the working tree updated to `new` only when
     /// nothing in it differs from `HEAD`, untracked files and submodules
     /// aside, and nothing untracked is in the way; each step refused in
     /// git's words.
-    fn pushToDeploy(s: *Server, new: Oid, wt: CheckedOut) Self.Error!?[]const u8 {
-        var opened: ?repo_mod.Repository = null;
-        defer if (opened) |*r| r.deinit(s.io);
-        const repo: *repo_mod.Repository = if (wt.open) &s.remote.repo else blk: {
-            var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return "Up-to-date check failed",
-            };
-            defer dir.close(s.io);
-            opened = repo_mod.Repository.open(s.gpa, s.io, dir, .{
-                .discover = false,
-                .ownership = .trust,
-                .user_config = s.remote.repo.configuration().sources,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                else => return "Up-to-date check failed",
-            };
-            break :blk &opened.?;
-        };
-
+    fn pushToDeploy(s: *Server, arena: Allocator, repo: *repo_mod.Repository, new: Oid) Self.Error!?[]const u8 {
         // What is there is compared and what comes is written through the
         // filters of the repository checked out here.
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         var filters = submodule.loadFilters(arena, s.gpa, s.io, repo, s.options.filters) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -2143,14 +2236,14 @@ fn readPushOptions(arena: Allocator, in: *Io.Reader, out: *std.ArrayList([]const
     }
 }
 
-/// The absolute path of `dir`, in `arena`.
+/// The absolute path of `dir`, as git writes one, in `arena`.
 fn realPath(arena: Allocator, io: Io, dir: Io.Dir) Self.Error![]const u8 {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const len = dir.realPath(io, &buf) catch |err| switch (err) {
+    const path = fs.realPath(io, dir, &buf) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.ProtocolError,
     };
-    return arena.dupe(u8, buf[0..len]);
+    return arena.dupe(u8, path);
 }
 
 /// git's `prepare_push_cert_nonce`: `<stamp>-<hmac>`, the HMAC in the
@@ -2302,38 +2395,25 @@ fn writeError(err: (pkt_line.WriteError || Self.Error)) Error {
 }
 
 /// Refuse a repository that has a hook a push would run, when the caller
-/// gave no permission to run it.
-pub fn checkHooks(io: Io, repo: *repo_mod.Repository) local.Error!void {
-    const hooks_path = repo.configuration().get("core.hookspath");
-    var dir = (if (hooks_path) |path|
-        Io.Dir.cwd().openDir(io, path, .{})
-    else
-        repo.commonDirectory().openDir(io, "hooks", .{})) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return,
-    };
-    defer dir.close(io);
-    for ([_][]const u8{
+/// gave no permission to run it: a file where `core.hooksPath` or the
+/// repository keeps its hooks, or one `hook.<name>.event` declares, found
+/// as a server that may run them finds them.
+pub fn checkHooks(gpa: Allocator, io: Io, repo: *repo_mod.Repository) Self.Error!void {
+    if (try hooks.anyOf(gpa, io, hooksPlace(repo), &.{
         "pre-receive",  "update",           "post-receive",          "post-update",
         "proc-receive", "push-to-checkout", "reference-transaction",
-    }) |name| {
-        if (dir.statFile(io, name, .{})) |stat| {
-            if (stat.kind == .file and (builtin.target.os.tag == .windows or stat.permissions.toMode() & 0o111 != 0))
-                return error.RemoteHooksNotRun;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => |other| return other,
-        }
-        if (builtin.target.os.tag != .windows) continue;
-        var name_buf: [64]u8 = undefined;
-        const executable = std.mem.print(&name_buf, "{s}.exe", .{name}) catch aegis.assert.never("the longest hook name, reference-transaction, is 21 bytes, 25 with .exe");
-        const stat = dir.statFile(io, executable, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        if (stat.kind != .file) continue;
-        return error.RemoteHooksNotRun;
-    }
+    }) != null) return error.RemoteHooksNotRun;
+}
+
+/// The receive hooks run in the git directory, bare or not, as git runs
+/// them.
+fn hooksPlace(repo: *repo_mod.Repository) hooks.Place {
+    return .{
+        .config = repo.configuration(),
+        .git_dir = .of(repo.gitDirectory()),
+        .common_dir = .of(repo.commonDirectory()),
+        .work_dir = null,
+    };
 }
 
 /// A push to `remote`'s own receive-pack, in this process: the request
@@ -2510,7 +2590,7 @@ test "a cancel that lands in looking for a remote's hooks is returned, not taken
             l.repo = try .open(std.testing.allocator, std.testing.io, l.git.dir, .{});
         }
         pub fn run(l: *@This(), task_io: Io) !void {
-            try checkHooks(task_io, &l.repo);
+            try checkHooks(std.testing.allocator, task_io, &l.repo);
         }
         pub fn check(_: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try testing_io.cancelKept(task_io, result, injected);
@@ -2578,7 +2658,7 @@ test "a push over a pipe is answered once its pack is in, the client's end still
     try std.testing.expect(try repo.objectDatabase().exists(io, try Oid.parse(.sha1, head)));
 }
 
-test "a read that fails where the pack's header is is returned for its reader's owner, not refused as a short pack" {
+test "a read that fails where the pack is is returned for its reader's owner, not refused as a short pack" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2608,9 +2688,16 @@ test "a read that fails where the pack's header is is returned for its reader's 
     defer commands.deinit();
     try pkt_line.print(&commands.writer, "{f} {f} refs/heads/main\x00report-status\n", .{ Oid.zero(.sha1), try Oid.parse(.sha1, "1111111111111111111111111111111111111111") });
     try pkt_line.flush(&commands.writer);
-    var buffer: [pkt_line.max_line]u8 = undefined;
-    var in: Then = .{ .rest = commands.written(), .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
-    var out: Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    try expect.failure(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
+    const before_pack = commands.written().len;
+    // One blob of three bytes, whose deflated bytes begin.
+    try commands.writer.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01" ++ "\x33\x78\x9c");
+    // Before the header, in it, after it and in the first object.
+    for ([_]usize{ 0, 4, 12, 13, 15 }) |came| {
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var in: Then = .{ .rest = commands.written()[0 .. before_pack + came], .interface = .{ .vtable = &.{ .stream = Then.stream }, .buffer = &buffer, .seek = 0, .end = 0 } };
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try expect.failure(error.ReadFailed, server.serveRequest(&out.writer, &in.interface));
+        try std.testing.expectEqualStrings("", out.written());
+    }
 }

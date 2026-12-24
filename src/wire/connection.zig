@@ -564,8 +564,9 @@ pub const Process = struct {
         p.said_to = .{ .sink = w, .index = w.items.items.len - 1, .room = room };
     }
 
-    /// Close the program's input and wait for it: whether it succeeded.
-    /// The connection stays open for `deinit`.
+    /// Close the program's input and output and wait for it: whether it
+    /// succeeded. One that is still writing stops at the closed pipe, as
+    /// after git's `finish_connect`. The connection stays open for `deinit`.
     pub fn finish(c: *Connection, io: Io) Self.Error!void {
         const p = of(c) orelse return;
         if (p.exited) return;
@@ -578,6 +579,10 @@ pub const Process = struct {
             if (p.writeEnd().settle(err) == error.Canceled) return error.Canceled;
         };
         p.exited = true;
+        if (p.running.child.takeStdout()) |stdout| {
+            var owned = stdout;
+            owned.deinit(io);
+        }
         const term = p.running.wait(io) catch |err| switch (err) {
             error.Canceled => {
                 p.wait_canceled = true;
@@ -698,6 +703,24 @@ test "a program's standard error is read from its first byte, and stays its own 
     const ended = try Process.diagnose(c, alone);
     try std.testing.expectEqualStrings("", ended.stderr);
     try expect.equal(@as(?u32, 0), ended.code);
+}
+
+test "a program that never stops writing ends when it is asked whether it succeeded" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest; // `yes` is the program
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const c = try Process.start(gpa, io, .{ .environ = &env }, .{ .argv = &.{"yes"}, .stderr = .capture });
+    defer c.deinit(io);
+    var asking: testing_io.Watched(Process.finish) = .{ .io = io };
+    try asking.start(.{ c, io });
+    asking.wait(.fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake })) catch |err| {
+        std.debug.print("`yes` was still running 60 s after it was asked whether it succeeded\n", .{});
+        asking.cancel() catch {}; // what the wait came to no longer matters
+        return err;
+    };
+    try expect.failure(error.TransportProgramFailed, asking.finish());
 }
 
 test "a program that never stops writing ends when it is asked how it ended, and is neither read nor written after" {

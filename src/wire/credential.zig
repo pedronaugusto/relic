@@ -79,6 +79,10 @@ pub const Error = error{
     /// that is not a boolean, or a `url` that has no scheme or decodes to
     /// a newline.
     InvalidCredentialAnswer,
+    /// No protocol or no host to ask for: a session made of lines
+    /// (`Session.forRequest`) that named none. git's "refusing to work with
+    /// credential missing host field".
+    CredentialIncomplete,
 } || program.Error;
 
 /// What is asked for.
@@ -309,10 +313,9 @@ pub const Session = struct {
     /// a fresh credential has them.
     fn clearAll(s: *Session) void {
         s.clearSecrets();
-        inline for (.{ "protocol", "host", "path", "username", "authtype" }) |name| {
-            if (@field(s, name)) |v| s.gpa.free(v);
-            @field(s, name) = null;
-        }
+        s.clearParts();
+        if (s.authtype) |v| s.gpa.free(v);
+        s.authtype = null;
         wipe(s.gpa, &s.oauth_refresh_token);
         if (s.settings) |*settings| settings.deinit(s.gpa);
         s.settings = null;
@@ -323,7 +326,6 @@ pub const Session = struct {
         s.ephemeral = false;
         s.multistage = false;
         s.quit = false;
-        s.username_from_url = false;
         s.approved = false;
         s.capa_authtype = .{};
         s.capa_state = .{};
@@ -342,20 +344,34 @@ pub const Session = struct {
 
     fn fromOrigin(s: *Session) Self.Error!void {
         if (s.initialised) return if (s.unsafe_url) error.CredentialValueUnsafe;
-        s.initialised = true;
         s.readOrigin() catch |err| {
-            if (err == error.CredentialValueUnsafe) s.unsafe_url = true;
+            // What the URL says it says for good; for any other failure the
+            // parts are read again at the next use.
+            if (err == error.CredentialValueUnsafe) {
+                s.unsafe_url = true;
+                s.initialised = true;
+            }
+            s.clearParts();
             return err;
         };
+        s.initialised = true;
+    }
+
+    fn clearParts(s: *Session) void {
+        inline for (.{ "protocol", "host", "path", "username" }) |name| {
+            if (@field(s, name)) |v| s.gpa.free(v);
+            @field(s, name) = null;
+        }
+        s.username_from_url = false;
     }
 
     fn readOrigin(s: *Session) Self.Error!void {
         switch (s.origin) {
-            .url => s.takeParts(s.url.raw) catch |err| switch (err) {
+            .url => s.takeParts(UrlParts.read(s.gpa, s.url.raw, false) catch |err| switch (err) {
                 // A URL relic reaches always names its scheme.
                 error.NoScheme => return error.CredentialValueUnsafe,
                 else => |e| return e,
-            },
+            }),
             .certificate => |path| {
                 // git's `cert_auth`: an empty host and username.
                 s.protocol = try s.gpa.dupe(u8, "cert");
@@ -379,15 +395,16 @@ pub const Session = struct {
     }
 
     /// git's `credential_from_url`: the credential cleared and its parts
-    /// read from `text`.
+    /// read from `text`. A text that cannot be read, where git dies, leaves
+    /// the credential as it was.
     fn takeUrl(s: *Session, text: []const u8) (UrlError || Allocator.Error)!void {
+        const parts = try UrlParts.read(s.gpa, text, false);
         s.clearAll();
-        try s.takeParts(text);
+        s.takeParts(parts);
     }
 
-    fn takeParts(s: *Session, text: []const u8) (UrlError || Allocator.Error)!void {
-        var parts = try UrlParts.read(s.gpa, text, false);
-        errdefer parts.deinit(s.gpa);
+    /// `parts`, which are the session's now, for the ones it has none of.
+    fn takeParts(s: *Session, parts: UrlParts) void {
         s.protocol = parts.protocol;
         s.host = parts.host;
         s.path = parts.path;
@@ -549,6 +566,7 @@ pub const Session = struct {
     /// could not be told.
     pub fn reject(s: *Session, io: Io, opts: Options) Self.Error!void {
         defer s.forget();
+        try s.fromOrigin();
         s.nextState();
         try s.configure(opts.config);
         try s.tellHelpers(io, opts, .erase);
@@ -606,8 +624,10 @@ pub const Session = struct {
     }
 
     /// git's `credential_apply_config`: the `credential.*` settings that
-    /// apply to this credential, read the first time and kept.
+    /// apply to this credential, read the first time and kept. One with no
+    /// protocol or host is refused here, before any helper hears of it.
     fn configure(s: *Session, config: ?*const config_mod.Config) Self.Error!void {
+        if (s.protocol == null or s.host == null) return error.CredentialIncomplete;
         if (s.settings != null) return;
         var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
@@ -715,6 +735,8 @@ pub const Session = struct {
     /// it.
     pub fn write(s: *Session, out: *std.Io.Writer, audience: Audience) (Self.Error || std.Io.Writer.Error)!void {
         try s.fromOrigin();
+        const protocol = s.protocol orelse return error.CredentialIncomplete;
+        const host = s.host orelse return error.CredentialIncomplete;
         const protect = if (s.settings) |settings| settings.protect_protocol else true;
         const w: ItemWriter = .{ .out = out, .protect_protocol = protect };
         const authtype = hasCapability(s.capa_authtype, audience);
@@ -726,8 +748,8 @@ pub const Session = struct {
             try w.optional("credential", reveal(&s.credential));
             if (s.ephemeral) try w.item("ephemeral", "1");
         }
-        try w.item("protocol", s.protocol.?);
-        try w.item("host", s.host.?);
+        try w.item("protocol", protocol);
+        try w.item("host", host);
         try w.optional("path", s.path);
         try w.optional("username", s.username);
         try w.optional("password", reveal(&s.password));
@@ -1048,7 +1070,8 @@ pub const Session = struct {
 
     /// Ask for one field. With the caller's leave, the person's askpass
     /// first — `GIT_ASKPASS`, then `core.askPass`, then `SSH_ASKPASS`, as
-    /// git's `git_prompt` — and then the caller's own prompt.
+    /// git's `git_prompt` — and then, where it could not be run or failed,
+    /// the caller's own prompt.
     /// The answer is `s.gpa`'s, wiped when it is let go.
     fn ask(s: *Session, io: Io, opts: Options, field: Field, prompt: []const u8) ErrorNamespace.Error!?SecretBytes {
         const p = opts.prompt orelse return error.CredentialsUnavailable;
@@ -1083,11 +1106,17 @@ pub const Session = struct {
         const line = command orelse return null;
         if (line.len == 0) return null;
         const programs = opts.programs orelse return error.ProgramsNotGranted;
-        s.prompted = true;
-        var answer = try runSecret(s.gpa, io, programs, .{
+        var answer = runSecret(s.gpa, io, programs, .{
             .argv = &.{ line, prompt },
             .stderr = .inherit,
-        }, .{ .output = .limited(64 * 1024) });
+        }, .{ .output = .limited(64 * 1024) }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // One that is gone, or cannot be run, answers nothing, as one
+            // that fails: git's `do_askpass`.
+            else => return null,
+        };
+        s.prompted = true;
         if (!answer.succeeded()) {
             answer.stdout.deinit(s.gpa);
             return null;
@@ -1509,6 +1538,20 @@ test "a URL's parts are read as git's credential_from_url reads them" {
     try testing.expectEqualStrings("u", partial.username.?);
 }
 
+test "a URL's parts are read or let go, whichever allocation fails" {
+    const Read = struct {
+        fn run(gpa: Allocator) !void {
+            var parts = try UrlParts.read(gpa, "https://u:p%20q@h/org/repo%20x//", false);
+            defer parts.deinit(gpa);
+            try testing.expectEqualStrings("org/repo x", parts.path.?);
+        }
+    };
+    // An allocator that never resizes in place makes each shrink a copy,
+    // which can fail.
+    var no_resize = shakedown.alloc.NoResize.init(testing.allocator);
+    try testing.checkAllAllocationFailures(no_resize.allocator(), Read.run, .{});
+}
+
 test "a URL whose user decodes to a newline is refused before any helper is asked, as git refuses it" {
     var config = try config_mod.Config.parseText(testing.allocator, "[credential]\n\thelper = !cat >asked\n", .local);
     defer config.deinit();
@@ -1566,6 +1609,55 @@ test "a refused credential is forgotten even when a helper cannot be told" {
     try testing.expectEqualStrings("ada", session.refused_username.?);
 }
 
+test "a helper's url that cannot be read leaves the session to be asked again, as whole as it was" {
+    var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
+    defer session.deinit();
+    try testing.expect(!session.hasInitial());
+    for ([_][]const u8{ "url=nope\n", "url=https://h%0a/\n" }) |answer| {
+        try expect.failure(error.InvalidCredentialAnswer, session.readAnswer(answer));
+        try testing.expectEqualStrings("https", session.protocol.?);
+        try testing.expectEqualStrings("h", session.host.?);
+        // Nobody to ask, and nothing worse.
+        try expect.failure(error.CredentialsUnavailable, session.fill(testing.io, .{ .programs = null }));
+    }
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try session.write(&out.writer, .response);
+    try testing.expectEqualStrings("protocol=https\nhost=h\n", out.written());
+}
+
+test "a credential with no protocol or host is refused, as git refuses to work with it" {
+    var session: Session = .forRequest(testing.allocator);
+    defer session.deinit();
+    try testing.expect(try session.readAnswer("username=ada\n"));
+    const nobody: Options = .{ .programs = null };
+    try expect.failure(error.CredentialIncomplete, session.fill(testing.io, nobody));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try expect.failure(error.CredentialIncomplete, session.write(&out.writer, .response));
+    try testing.expectEqualStrings("", out.written());
+    try expect.failure(error.CredentialIncomplete, session.reject(testing.io, nobody));
+}
+
+test "a session whose parts could not be read for want of memory reads them at its next use" {
+    for ([_]Session.Origin{ .url, .{ .parts = .{ .protocol = "https", .host = "h", .path = "r", .username = "ada" } } }) |origin| {
+        for (0..64) |fail_index| {
+            var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+            var session: Session = .{ .gpa = failing.allocator(), .url = try url_mod.Url.parse("https://ada@h/r"), .origin = origin };
+            defer session.deinit();
+            // Says no for a failure as for no credential.
+            try testing.expect(!session.hasInitial());
+            const failed = failing.has_induced_failure;
+            failing.fail_index = std.math.maxInt(usize);
+            try expect.failure(error.CredentialsUnavailable, session.fill(testing.io, .{ .programs = null }));
+            try testing.expectEqualStrings("https", session.protocol.?);
+            try testing.expectEqualStrings("h", session.host.?);
+            try testing.expectEqualStrings("ada", session.username.?);
+            if (!failed) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
 test "a helper's answer is read a line at a time, to an empty line or one with no '='" {
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
     defer session.deinit();
@@ -1598,9 +1690,6 @@ fn fuzzAnswer(_: void, case: *shakedown.Case) anyerror!void {
         error.InvalidCredentialAnswer => return,
         else => |e| return e,
     };
-    // A `url=` may have left no host: git dies writing it, and so it is
-    // not written.
-    if (session.protocol == null or session.host == null) return;
     // Whatever was taken is handed back to a helper as git would.
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();

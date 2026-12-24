@@ -240,10 +240,19 @@ const Pair = struct {
 
     /// The same push to both, held to the same outcome.
     fn both(p: *Pair, args: []const []const u8) !void {
-        const theirs = try p.push(p.theirs, false, args);
+        return p.bothAt("", args);
+    }
+
+    /// `both`, each repository reached at `<path><suffix>`.
+    fn bothAt(p: *Pair, suffix: []const u8, args: []const []const u8) !void {
+        const their_path = try std.mem.concat(p.gpa, u8, &.{ p.theirs, suffix });
+        defer p.gpa.free(their_path);
+        const our_path = try std.mem.concat(p.gpa, u8, &.{ p.ours, suffix });
+        defer p.gpa.free(our_path);
+        const theirs = try p.push(their_path, false, args);
         defer p.gpa.free(theirs.report);
         defer p.gpa.free(theirs.remote_lines);
-        const ours = try p.push(p.ours, true, args);
+        const ours = try p.push(our_path, true, args);
         defer p.gpa.free(ours.report);
         defer p.gpa.free(ours.remote_lines);
         testing.expectEqualStrings(theirs.report, ours.report) catch |err| {
@@ -811,6 +820,51 @@ test "denyCurrentBranch=updateInstead brings the working tree along with its bra
     try p.both(&.{":refs/heads/side"});
 }
 
+test "a branch a working tree holds is guarded whichever way the repository is reached, as git's receive-pack guards it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var p = try Pair.init(gpa, io, false, &.{});
+    defer p.deinit();
+    try p.both(&.{"main~2:refs/heads/start"});
+    try p.gitBothAt("", &.{ "checkout", "-q", "-b", "main", "start" });
+    for ([_][]const u8{ p.theirs, p.ours }) |target| {
+        var dir = try Io.Dir.cwd().openDir(io, target, .{});
+        defer dir.close(io);
+        const linked = try gpa.print("{s}-linked", .{target});
+        defer gpa.free(linked);
+        try p.git(dir, &.{ "worktree", "add", "-q", "-b", "side", linked, "main" });
+    }
+    // Through `.git`, through the linked working tree, and each other's
+    // branch from there.
+    for ([_][]const u8{ "/.git", "-linked", "" }) |way| for ([_][]const u8{ "main:refs/heads/main", "main:refs/heads/side" }) |spec| {
+        try p.bothAt(way, &.{spec});
+    };
+    try p.expectSameWorktrees("");
+    // A rebase stopped there still holds its branch, and so does a
+    // bisection.
+    try p.gitBothAt("", &.{ "checkout", "-q", "-b", "stopped", "main" });
+    try p.gitBothAt("", &.{ "commit", "-q", "--allow-empty", "-m", "stopped" });
+    const editor: []const u8 = "GIT_SEQUENCE_EDITOR";
+    try p.env.put(editor, "echo break >");
+    try p.gitBothAt("", &.{ "rebase", "-q", "-i", "main" });
+    _ = p.env.swapRemove(editor);
+    try p.bothAt("", &.{"+main:refs/heads/stopped"});
+    try p.gitBothAt("", &.{ "rebase", "--abort" });
+    try p.gitBothAt("", &.{ "bisect", "start" });
+    try p.gitBothAt("", &.{ "checkout", "-q", "--detach" });
+    try p.bothAt("/.git", &.{"+main:refs/heads/stopped"});
+    try p.gitBothAt("", &.{ "bisect", "reset" });
+    try p.gitBothAt("", &.{ "checkout", "-q", "main" });
+    // updateInstead brings the tree along that holds the branch.
+    try p.gitBoth(&.{ "config", "receive.denyCurrentBranch", "updateInstead" });
+    try p.bothAt("/.git", &.{"main~1:refs/heads/main"});
+    try p.expectSameWorktrees("");
+    try p.bothAt("-linked", &.{"main:refs/heads/main"});
+    try p.expectSameWorktrees("");
+    try p.bothAt("", &.{"main:refs/heads/side"});
+    try p.expectSameWorktrees("-linked");
+}
+
 test "denyCurrentBranch=updateInstead compares and writes the working tree through its filters, as git does" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1033,6 +1087,18 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
     var lender_dir = try Io.Dir.cwd().openDir(io, lender, .{});
     defer lender_dir.close(io);
     try p.git(lender_dir, &.{ "branch", "keep/old", "main~2" });
+    // It hides one of them, which a borrower is shown all the same, and
+    // borrows from a third itself.
+    try p.git(lender_dir, &.{ "config", "transfer.hideRefs", "refs/heads/keep" });
+    const further = try gpa.print("{s}/further.git", .{root});
+    defer gpa.free(further);
+    try p.git(root_dir, &.{ "clone", "-q", "--bare", source_path, further });
+    var further_dir = try Io.Dir.cwd().openDir(io, further, .{});
+    defer further_dir.close(io);
+    try p.git(further_dir, &.{ "branch", "keep/further", "main~1" });
+    const further_objects = try gpa.print("{s}/objects\n", .{further});
+    defer gpa.free(further_objects);
+    try lender_dir.writeFile(io, .{ .sub_path = "objects/info/alternates", .data = further_objects });
     const objects = try gpa.print("{s}/objects\n", .{lender});
     defer gpa.free(objects);
     try p.fileBoth("objects/info/alternates", objects, 0o644);
@@ -1094,6 +1160,18 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
         try testing.expect(std.mem.startsWith(u8, counted, "count: 0\n"));
         try testing.expect(std.mem.find(u8, counted, "\nin-pack: 0\n") != null);
     }
+
+    // An alternate whose refs do not read offers none, and a fetch goes on
+    // without it.
+    try lender_dir.writeFile(io, .{ .sub_path = "packed-refs", .data = "no line of it\n" });
+    var dir = try Io.Dir.cwd().openDir(io, p.ours, .{});
+    defer dir.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    try p.git(dir, &.{ "fetch", "-q", source_path, "refs/heads/main:refs/heads/by-git" });
+    const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
+    var fetched = try fetch_mod.fetch(gpa, io, &repo, source_path, .{ .refspecs = &.{"refs/heads/main:refs/heads/by-relic"}, .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &p.env }, .network = &testnet.network } });
+    fetched.deinit();
 }
 
 test "a push from a shallow repository leaves the server's boundary where it is when the history below it is there, as git's receive-pack does" {
@@ -1220,6 +1298,106 @@ test "a request that ends before its commands do is refused whole, and one that 
         const listed = try target.line(io, &.{ "for-each-ref", "--format=%(refname)", "refs/heads" });
         defer gpa.free(listed);
         try testing.expectEqualStrings("refs/heads/a\nrefs/heads/b\nrefs/heads/main", listed);
+    }
+}
+
+test "a push onto objects no ref names is refused when anything below them is missing, as git's receive-pack refuses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.commitsRepo(gpa, io, 0, 3);
+    defer source.deinit();
+    var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
+    defer target.deinit();
+    const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try source.exec(io, &.{ "push", "-q", path, "main~2:refs/heads/main" });
+    // What a refused push leaves behind: a commit and its tree, and not
+    // what the tree names.
+    for ([_][2][]const u8{ .{ "main~1^{tree}", "tree" }, .{ "main~1", "commit" } }) |left| {
+        const bytes = try source.run(io, &.{ "cat-file", left[1], left[0] });
+        defer gpa.free(bytes);
+        const name = try target.runInput(io, &.{ "hash-object", "-w", "--literally", "--stdin", "-t", left[1] }, bytes);
+        gpa.free(name);
+    }
+    const broken = try source.line(io, &.{ "rev-parse", "main~1" });
+    defer gpa.free(broken);
+    const tip = try source.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    // The newest commit with everything its own tree names, so that only
+    // what its parent names is wanting.
+    const listed = try source.run(io, &.{ "rev-list", "--objects", "--no-object-names", "--no-walk", "main" });
+    defer gpa.free(listed);
+    const packed_objects = try source.runInput(io, &.{ "pack-objects", "-q", "--stdout" }, listed);
+    defer gpa.free(packed_objects);
+    var request: Io.Writer.Allocating = .init(gpa);
+    defer request.deinit();
+    try pkt_line.print(&request.writer, "{s} {s} refs/heads/onto\x00report-status\n", .{ zero, tip });
+    try pkt_line.print(&request.writer, "{s} {s} refs/heads/broken\n", .{ zero, broken });
+    try pkt_line.flush(&request.writer);
+    try request.writer.writeAll(packed_objects);
+
+    const theirs = try target.runInput(io, &.{ "receive-pack", "--stateless-rpc", "." }, request.written());
+    defer gpa.free(theirs);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    const ours = try answered(gpa, io, &remote, request.written());
+    defer gpa.free(ours);
+    try testing.expectEqualStrings(theirs, ours);
+    try testing.expect(std.mem.find(u8, ours, "ng refs/heads/broken missing necessary objects\n") != null);
+    try testing.expect(std.mem.find(u8, ours, "ng refs/heads/onto missing necessary objects\n") != null);
+    const refs = try target.line(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer gpa.free(refs);
+    try testing.expectEqualStrings("refs/heads/main", refs);
+}
+
+test "a ref that cannot be is refused on its own, and the rest of the push reported, as git's receive-pack does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = [2]testgit.Repo{ try testremote.commitsRepo(gpa, io, 0, 1), undefined };
+    defer twins[0].deinit();
+    twins[1] = try testgit.Repo.copyOf(gpa, io, &twins[0]);
+    defer twins[1].deinit();
+    const tip = try twins[0].line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    const nothing_new = "PACK\x00\x00\x00\x02\x00\x00\x00\x00";
+    var checksum: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(nothing_new, &checksum, .{});
+    const path = try twins[1].dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/a..b\x00report-status\n", .{ zero, tip });
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/fine\n", .{ zero, tip });
+        try pkt_line.flush(&request.writer);
+        try request.writer.writeAll(nothing_new);
+        try request.writer.writeAll(&checksum);
+        const theirs = try twins[0].runInput(io, &.{ "receive-pack", "--stateless-rpc", "." }, request.written());
+        defer gpa.free(theirs);
+        const ours = try answered(gpa, io, &remote, request.written());
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+        try testing.expect(std.mem.find(u8, ours, "ng refs/heads/a..b funny refname\n") != null);
+        try testing.expect(std.mem.find(u8, ours, "ok refs/heads/fine\n") != null);
+    }
+    // One whose file holds nothing, as a power cut leaves it, and one too
+    // long for a file: each push hears why.
+    try twins[1].writeFile(io, ".git/refs/heads/hollow", "");
+    for ([_][]const u8{ "hollow", "n" ++ &@as([299]u8, @splat('n')) }) |name| {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/{s}\x00report-status\n", .{ zero, tip, name });
+        try pkt_line.flush(&request.writer);
+        try request.writer.writeAll(nothing_new);
+        try request.writer.writeAll(&checksum);
+        const ours = try answered(gpa, io, &remote, request.written());
+        defer gpa.free(ours);
+        try testing.expect(std.mem.find(u8, ours, "unpack ok\n") != null);
+        const refused = try gpa.print("ng refs/heads/{s} ", .{name});
+        defer gpa.free(refused);
+        try testing.expect(std.mem.find(u8, ours, refused) != null);
     }
 }
 

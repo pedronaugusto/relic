@@ -655,6 +655,17 @@ pub const Odb = struct {
         return .{ .gpa = gpa, .text = file, .paths = try paths.toOwnedSlice(gpa) };
     }
 
+    /// Every object directory this database borrows from, absolute, in the
+    /// order they are searched: each one named, then those its own
+    /// alternates file names, as git's `odb_for_each_alternate` goes through
+    /// them. Allocated in `arena`.
+    pub fn borrowedDirectories(odb: *const Odb, arena: Allocator) Allocator.Error![]const []const u8 {
+        const sources = odb.backendData().sources.items[1..];
+        const paths = try arena.alloc([]const u8, sources.len);
+        for (sources, paths) |source, *path| path.* = try arena.dupe(u8, source.real_path);
+        return paths;
+    }
+
     /// Errors from changing the alternates file.
     pub const AlternatesError = ErrorNamespace.Error || fs.LockError || fs.CommitError;
 

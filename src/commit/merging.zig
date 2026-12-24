@@ -1231,7 +1231,7 @@ fn prepareMerge(arena: Allocator, io: Io, repo: *Repository, made: Made, options
     const h = try commit_hooks.Hooks.init(arena, io, repo, .{ .runner = options.grants.hooks, .verify = options.verify orelse true });
     const e = try h.env(arena, null);
     if (h.runner) |runner| {
-        if (h.verify) _ = try runner.block(io, "pre-merge-commit", .{ .set = &.{
+        if (h.verify) _ = try runner.block(io, "pre-merge-commit", .{ .jobs = 1, .set = &.{
             .{ .name = "GIT_INDEX_FILE", .value = e.index_path },
             .{ .name = "GIT_EDITOR", .value = ":" },
         } });

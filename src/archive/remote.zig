@@ -390,7 +390,7 @@ pub fn fetch(gpa: Allocator, io: Io, out: *Io.Writer, request: Request, options:
         .local, .file => blk: {
             const here = try gpa.create(local.Remote);
             errdefer gpa.destroy(here);
-            here.* = try local.Remote.open(gpa, io, url, .{});
+            here.* = try local.Remote.open(gpa, io, url, local.personsOptions(options.config));
             errdefer here.deinit(io);
             break :blk try in_process.InProcess(Server, toldNothing).create(gpa, io, here, .{
                 .gpa = gpa,

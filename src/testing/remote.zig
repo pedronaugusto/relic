@@ -338,6 +338,9 @@ pub const HttpServer = struct {
         /// `HEAD` though it is, as a bucket does that says nothing of what
         /// it does not show; `null` is a plain host's 404, `HEAD` served.
         absent: ?std.http.Status = null,
+        /// Under `static`, `objects/info/packs` is the file on the disk,
+        /// as `git update-server-info` or a test left it.
+        stored_packs: bool = false,
         /// Answer a `GET` under a repository's `objects/` with a redirect
         /// to the same file under `/files/`, as a host that moved its
         /// objects does: every request after the first is redirected.
@@ -625,7 +628,8 @@ pub const HttpServer = struct {
             return request.respond("", .{ .status = .found, .keep_alive = s.options.keep_alive, .extra_headers = &.{.{ .name = "Location", .value = location }} });
         };
         if (s.options.files and method == .GET and std.mem.startsWith(u8, path, "/files/")) return s.serveFile(arena, request, path["/files/".len..]);
-        if (s.options.static and !s.options.static_backend and method == .GET and hostedAsIs(path)) return s.serveFile(arena, request, path[1..]);
+        const stored = hostedAsIs(path) or (s.options.stored_packs and std.mem.endsWith(u8, path, "/objects/info/packs"));
+        if (s.options.static and !s.options.static_backend and method == .GET and stored) return s.serveFile(arena, request, path[1..]);
 
         var remote_user: ?[]const u8 = null;
         if (s.options.basic_auth) |auth| if (method == .POST or !s.options.post_auth_only) {

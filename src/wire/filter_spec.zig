@@ -12,7 +12,9 @@
 //! comparison of a `char` does; `%00` stays as written. Its empty parts
 //! are passed over, as git passes them;
 //! one with no part at all is refused. `sparse:path=`, whose support git
-//! dropped, is refused, as git refuses it.
+//! dropped, is refused, as git refuses it. A `combine:` holds others at
+//! most `max_nesting` deep, where git reads any depth: each level decodes
+//! what is below it, and a server reads a client's filter.
 
 const Self = @This();
 
@@ -87,8 +89,17 @@ fn toWalkPart(arena: Allocator, spec: Spec, lookup: anytype, sparse_seen: *bool)
     };
 }
 
+/// How deep a `combine:` may stand inside others: far past any filter a
+/// person or git writes, and short enough that what it takes to read one is
+/// a small multiple of its length.
+pub const max_nesting = 32;
+
 /// Read `text`. The result's slices are `arena`'s or `text`'s.
 pub fn parse(arena: Allocator, text: []const u8) Self.Error!Spec {
+    return parseAt(arena, text, 0);
+}
+
+fn parseAt(arena: Allocator, text: []const u8, depth: usize) Self.Error!Spec {
     if (std.mem.eql(u8, text, "blob:none")) return .blob_none;
     if (std.mem.startsWith(u8, text, "blob:limit=")) return .{ .blob_limit = .fromRaw(try parseUlong(text["blob:limit=".len..])) };
     if (std.mem.startsWith(u8, text, "tree:")) return .{ .tree_depth = try parseUlong(text["tree:".len..]) };
@@ -102,7 +113,7 @@ pub fn parse(arena: Allocator, text: []const u8) Self.Error!Spec {
     }
     if (std.mem.startsWith(u8, text, "combine:")) {
         const rest = text["combine:".len..];
-        if (rest.len == 0) return error.InvalidFilter;
+        if (rest.len == 0 or depth == max_nesting) return error.InvalidFilter;
         var parts: std.ArrayList(Spec) = .empty;
         var it = std.mem.splitScalar(u8, rest, '+');
         while (it.next()) |encoded| {
@@ -114,7 +125,7 @@ pub fn parse(arena: Allocator, text: []const u8) Self.Error!Spec {
             for (encoded) |c| {
                 if (ctype.asChar(c) <= ' ' or std.mem.findScalar(u8, reserved, c) != null) return error.InvalidFilter;
             }
-            try parts.append(arena, try parse(arena, try percentDecode(arena, encoded)));
+            try parts.append(arena, try parseAt(arena, try percentDecode(arena, encoded), depth + 1));
         }
         return .{ .combine = parts.items };
     }
@@ -126,7 +137,11 @@ pub fn parse(arena: Allocator, text: []const u8) Self.Error!Spec {
 /// anything else as written, once it reads. The result is `arena`'s, or
 /// `text` itself.
 pub fn sendForm(arena: Allocator, text: []const u8) Self.Error![]const u8 {
-    const spec = try parse(arena, text);
+    return written(arena, try parse(arena, text), text);
+}
+
+/// `sendForm` of `text` for a caller that has read it already, as `spec`.
+pub fn written(arena: Allocator, spec: Spec, text: []const u8) Allocator.Error![]const u8 {
     return switch (spec) {
         .blob_limit => |n| arena.print("blob:limit={d}", .{n.raw()}),
         else => text,
@@ -281,6 +296,30 @@ test "a filter is read, and refused, where git's own reading reads and refuses i
     try testing.expectEqualStrings("combine:blob:limit=1k+tree:1", try sendForm(arena, "combine:blob:limit=1k+tree:1"));
     try expect.equal(@as(u64, 16), (try parse(arena, "tree:0x10")).tree_depth);
     try expect.equal(@as(u64, 8), (try parse(arena, "tree:010")).tree_depth);
+}
+
+test "a combine: is read as deep as max_nesting, in a small multiple of its length, and no deeper" {
+    const gpa = testing.allocator;
+    for ([_]usize{ max_nesting, max_nesting + 1, 6000 }) |depth| {
+        // Encoded at each level, so that each has the rest to decode.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (0..depth) |_| try text.appendSlice(gpa, "combine:");
+        try text.appendSlice(gpa, "blob%");
+        for (1..depth) |_| try text.appendSlice(gpa, "25");
+        try text.appendSlice(gpa, "3anone");
+        const room = try gpa.alloc(u8, 4 * 1024 * 1024);
+        defer gpa.free(room);
+        var fixed: std.heap.FixedBufferAllocator = .init(room);
+        const read = parse(fixed.allocator(), text.items);
+        if (depth > max_nesting) {
+            try expect.failure(error.InvalidFilter, read);
+            continue;
+        }
+        var spec = try read;
+        for (0..depth) |_| spec = spec.combine[0];
+        try testing.expect(spec == .blob_none);
+    }
 }
 
 test "fuzz: any filter is read or refused by name" {

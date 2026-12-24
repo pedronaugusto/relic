@@ -43,6 +43,7 @@ const object = @import("object/object.zig");
 const config_mod = @import("config/config.zig");
 const program = @import("process.zig").program;
 const hook_input = @import("hooks/input.zig");
+const LockedAllocator = @import("odb/locked_allocator.zig").LockedAllocator;
 
 const Oid = hash.Oid;
 
@@ -209,6 +210,104 @@ pub const Place = struct {
     work_dir: ?aegis.own.Unowned(Io.Dir),
 };
 
+/// Where a repository's hooks are, and which ones its configuration
+/// declares: the one reading of both, for a runner and for `anyOf`.
+const Found = struct {
+    /// `Runner.dir`.
+    dir: []const u8,
+    /// `Runner.cwd`.
+    cwd: []const u8,
+    configured: []const Configured,
+    disabled_events: []const []const u8,
+    event_jobs: []const EventJobs,
+
+    /// What it holds is `arena`'s.
+    fn read(arena: Allocator, io: Io, place: Place) Self.InitError!Found {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const top = (place.work_dir orelse place.git_dir).get();
+        const cwd = try arena.dupe(u8, try fs.realPath(io, top, &buf));
+
+        // Read as git's configset reads it: the last value alone.
+        const hooks_path = if (place.config.find("core.hookspath")) |entry|
+            try config_mod.pathSetting(arena, io, top, place.config.sources.home, entry.value)
+        else
+            null;
+        const dir: []const u8 = if (hooks_path) |configured|
+            // A relative `core.hooksPath` is taken from where the hooks run.
+            // An empty one stands for no directory, as in git, which then
+            // looks for `/<event>`: never the working tree, whose files are
+            // whoever's wrote them.
+            if (configured.len == 0 or std.Io.Dir.path.isAbsolute(configured))
+                configured
+            else
+                try std.mem.concat(arena, u8, &.{ cwd, "/", configured })
+        else blk: {
+            const common = try fs.realPath(io, place.common_dir.get(), &buf);
+            break :blk try std.mem.concat(arena, u8, &.{ common, "/hooks" });
+        };
+
+        var disabled_events: std.ArrayList([]const u8) = .empty;
+        var event_jobs: std.ArrayList(EventJobs) = .empty;
+        const configured = try readConfigured(arena, place.config, &disabled_events, &event_jobs);
+        return .{
+            .dir = dir,
+            .cwd = cwd,
+            .configured = configured,
+            .disabled_events = disabled_events.items,
+            .event_jobs = event_jobs.items,
+        };
+    }
+};
+
+/// The first of `names` that a hook of the repository at `place` would run
+/// for, a file or one the configuration declares, or `null`: what is asked
+/// of a repository whose hooks the caller gave no permission to run, before
+/// anything they might have refused. A `Runner` there finds the same ones.
+pub fn anyOf(gpa: Allocator, io: Io, place: Place, names: []const []const u8) Self.InitError!?[]const u8 {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const found: Found = try .read(arena_instance.allocator(), io, place);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (names) |name| {
+        if (declared(found.configured, found.disabled_events, name)) return name;
+        if (try findFile(found.dir, io, name, &path_buf) == .found) return name;
+    }
+    return null;
+}
+
+/// Whether a configured hook would run for `event`.
+fn declared(configured: []const Configured, disabled_events: []const []const u8, event: []const u8) bool {
+    for (disabled_events) |name| if (std.mem.eql(u8, name, event)) return false;
+    for (configured) |hook| if (std.mem.eql(u8, hook.event, event) and !hook.disabled) return true;
+    return false;
+}
+
+const Lookup = union(enum) { missing, not_executable, found: []const u8 };
+
+/// The file in the hooks' directory `dir` that git would run for `event`,
+/// its path in `buf`.
+fn findFile(dir: []const u8, io: Io, event: []const u8, buf: []u8) (error{NameTooLong} || Io.Cancelable)!Lookup {
+    const path = std.mem.print(buf, "{s}/{s}", .{ dir, event }) catch return error.NameTooLong;
+    if (builtin.target.os.tag == .windows) {
+        // Windows has no executable bit. git for Windows runs a file whose
+        // name ends in `.exe` or whose first two bytes are `#!`, and tries
+        // `<name>.exe` when `<name>` is not one of those.
+        if (try runsOnWindows(io, path)) return .{ .found = path };
+        const exe = std.mem.print(buf, "{s}/{s}.exe", .{ dir, event }) catch return error.NameTooLong;
+        Io.Dir.accessAbsolute(io, exe, .{}) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
+        return .{ .found = exe };
+    }
+    Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => {
+            Io.Dir.accessAbsolute(io, path, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .missing;
+            return .not_executable;
+        },
+        error.Canceled => return error.Canceled,
+        else => return .missing,
+    };
+    return .{ .found = path };
+}
+
 /// How a hook that failed ended.
 pub const Failure = struct {
     event_buf: [64]u8 = undefined,
@@ -336,42 +435,17 @@ pub const Runner = struct {
     ) Self.InitError!Runner {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_instance.deinit();
-        const arena = arena_instance.allocator();
-
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const top = (place.work_dir orelse place.git_dir).get();
-        const cwd = try arena.dupe(u8, try fs.realPath(io, top, &buf));
-
-        // Read as git's configset reads it: the last value alone.
-        const hooks_path = if (place.config.find("core.hookspath")) |entry|
-            try config_mod.pathSetting(arena, io, top, place.config.sources.home, entry.value)
-        else
-            null;
-        const dir: []const u8 = if (hooks_path) |configured|
-            // A relative `core.hooksPath` is taken from where the hooks run.
-            if (std.Io.Dir.path.isAbsolute(configured))
-                configured
-            else
-                try std.mem.concat(arena, u8, &.{ cwd, "/", configured })
-        else blk: {
-            const common = try fs.realPath(io, place.common_dir.get(), &buf);
-            break :blk try std.mem.concat(arena, u8, &.{ common, "/hooks" });
-        };
-
-        var disabled_events: std.ArrayList([]const u8) = .empty;
-        var event_jobs: std.ArrayList(EventJobs) = .empty;
-        const configured = try readConfigured(arena, place.config, &disabled_events, &event_jobs);
-
+        const found: Found = try .read(arena_instance.allocator(), io, place);
         return .{
             .gpa = gpa,
             .programs = programs,
             .options = options,
-            .dir = dir,
-            .cwd = cwd,
-            .configured = configured,
-            .disabled_events = disabled_events.items,
+            .dir = found.dir,
+            .cwd = found.cwd,
+            .configured = found.configured,
+            .disabled_events = found.disabled_events,
             .jobs = jobsOf(place.config.get("hook.jobs")) orelse 1,
-            .event_jobs = event_jobs.items,
+            .event_jobs = found.event_jobs,
             .arena = arena_instance.state,
         };
     }
@@ -399,7 +473,10 @@ pub const Runner = struct {
         stdout_to_stderr: bool = true,
         /// How many of the event's hooks run at once, over what the
         /// configuration says: git's `run_hooks_opt.jobs`, which `1` keeps
-        /// to one at a time.
+        /// to one at a time, as git keeps the hooks that may write one file
+        /// or the index between them: `applypatch-msg`, `pre-commit`,
+        /// `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`,
+        /// `post-commit`, `post-checkout` and `push-to-checkout`.
         jobs: ?u32 = null,
     };
 
@@ -436,7 +513,7 @@ pub const Runner = struct {
 
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var lfs_native = false;
-        switch (try runner.findFile(io, event, &path_buf)) {
+        switch (try findFile(runner.dir, io, event, &path_buf)) {
             .missing => {},
             .not_executable => ran.passed_over = true,
             .found => |path| {
@@ -485,7 +562,10 @@ pub const Runner = struct {
         @memset(results, .{});
         var merged = request;
         merged.stdout_to_stderr = true;
-        var work: AtOnceWork = .{ .runner = runner, .io = io, .request = merged, .planned = planned, .results = results };
+        // The runner's allocator need not be thread-safe, and the tasks
+        // start, read and keep what each hook said with it.
+        var locked: LockedAllocator = .{ .child = .init(gpa), .io = io };
+        var work: AtOnceWork = .{ .runner = runner, .gpa = locked.allocator(), .io = io, .request = merged, .planned = planned, .results = results };
         var group: Io.Group = .init;
         var spawned: usize = 1;
         var available = true;
@@ -539,7 +619,8 @@ pub const Runner = struct {
 
     /// What the tasks of `runAtOnce` share: each takes the next hook.
     const AtOnceWork = struct {
-        runner: *Runner,
+        runner: *const Runner,
+        gpa: Allocator,
         io: Io,
         request: Request,
         planned: []const Planned,
@@ -565,57 +646,27 @@ pub const Runner = struct {
         }
 
         fn runCaptured(w: *AtOnceWork, p: Planned) program.Error!AtOnce {
-            const gpa = w.runner.gpa;
+            const gpa = w.gpa;
             var prepared: Prepared = .{};
             defer prepared.deinit(gpa);
-            const invocation = try w.runner.prepare(&prepared, w.request, p.command, p.shell, .capture);
+            const invocation = try w.runner.prepare(gpa, &prepared, w.request, p.command, p.shell, .capture);
             return .{ .outcome = try program.run(gpa, w.io, w.runner.programs, invocation, .{ .input = w.request.input }) };
         }
     };
 
     /// Whether any hook would run for `event`.
     pub fn exists(runner: *Runner, io: Io, event: []const u8) bool {
-        for (runner.configured) |hook| {
-            if (std.mem.eql(u8, hook.event, event) and !hook.disabled) {
-                for (runner.disabled_events) |name| {
-                    if (std.mem.eql(u8, name, event)) break;
-                } else return true;
-            }
-        }
+        if (declared(runner.configured, runner.disabled_events, event)) return true;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // A cancel, which this has no error to return, is put back for the
         // caller's next cancelation point.
-        return switch (runner.findFile(io, event, &path_buf) catch |err| {
+        return switch (findFile(runner.dir, io, event, &path_buf) catch |err| {
             if (err == error.Canceled) io.recancel();
             return false;
         }) {
             .found => true,
             else => false,
         };
-    }
-
-    const Lookup = union(enum) { missing, not_executable, found: []const u8 };
-
-    fn findFile(runner: *Runner, io: Io, event: []const u8, buf: []u8) (error{NameTooLong} || Io.Cancelable)!Lookup {
-        const path = std.mem.print(buf, "{s}/{s}", .{ runner.dir, event }) catch return error.NameTooLong;
-        if (builtin.target.os.tag == .windows) {
-            // Windows has no executable bit. git for Windows runs a file whose
-            // name ends in `.exe` or whose first two bytes are `#!`, and tries
-            // `<name>.exe` when `<name>` is not one of those.
-            if (try runsOnWindows(io, path)) return .{ .found = path };
-            const exe = std.mem.print(buf, "{s}/{s}.exe", .{ runner.dir, event }) catch return error.NameTooLong;
-            Io.Dir.accessAbsolute(io, exe, .{}) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
-            return .{ .found = exe };
-        }
-        Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => {
-                Io.Dir.accessAbsolute(io, path, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .missing;
-                return .not_executable;
-            },
-            error.Canceled => return error.Canceled,
-            else => return .missing,
-        };
-        return .{ .found = path };
     }
 
     /// Start `event`'s hook file for a conversation over its standard input
@@ -626,13 +677,13 @@ pub const Runner = struct {
     /// this process's own.
     pub fn start(runner: *Runner, io: Io, event: []const u8, request: Request, stderr: StartStderr) Self.Error!?program.Running {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = switch (try runner.findFile(io, event, &path_buf)) {
+        const path = switch (try findFile(runner.dir, io, event, &path_buf)) {
             .found => |path| path,
             .missing, .not_executable => return null,
         };
         var prepared: Prepared = .{};
         defer prepared.deinit(runner.gpa);
-        var invocation = try runner.prepare(&prepared, request, path, false, runner.options.output);
+        var invocation = try runner.prepare(runner.gpa, &prepared, request, path, false, runner.options.output);
         invocation.stdout = .capture;
         invocation.stderr = switch (stderr) {
             .pipe => .capture,
@@ -658,8 +709,7 @@ pub const Runner = struct {
     /// How `command` runs for `request`: in the hooks' directory, with
     /// `GIT_PREFIX` and git's repository variables cleared, its output
     /// where `Options.output` sends it.
-    fn prepare(runner: *Runner, prepared: *Prepared, request: Request, command: []const u8, shell: bool, output: Output) Allocator.Error!program.Invocation {
-        const gpa = runner.gpa;
+    fn prepare(runner: *const Runner, gpa: Allocator, prepared: *Prepared, request: Request, command: []const u8, shell: bool, output: Output) Allocator.Error!program.Invocation {
         try prepared.argv.append(gpa, command);
         try prepared.argv.appendSlice(gpa, request.args);
         try prepared.set.append(gpa, .{ .name = "GIT_PREFIX", .value = runner.options.prefix });
@@ -696,7 +746,7 @@ pub const Runner = struct {
         var prepared: Prepared = .{};
         defer prepared.deinit(gpa);
         const capture = runner.options.output == .capture;
-        var outcome = program.run(gpa, io, runner.programs, try runner.prepare(&prepared, request, command, shell, runner.options.output), .{
+        var outcome = program.run(gpa, io, runner.programs, try runner.prepare(gpa, &prepared, request, command, shell, runner.options.output), .{
             .input = request.input,
         }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -765,7 +815,7 @@ pub const Runner = struct {
             vars[n + 2] = .{ .name = "GIT_AUTHOR_DATE", .value = date };
             n += 3;
         }
-        return .{ .args = args, .set = vars[0..n] };
+        return .{ .args = args, .set = vars[0..n], .jobs = 1 };
     }
 
     /// `pre-commit`, before anything is written. It may change the index,
@@ -830,7 +880,9 @@ pub const Runner = struct {
     pub const CheckoutKind = enum { paths, branch };
 
     /// `post-checkout <old> <new> <flag>`. It cannot undo the checkout; git
-    /// makes its status the command's own, which `Ran.failure` carries.
+    /// makes its status the command's own, which `Ran.failure` carries. One
+    /// at a time after every checkout, where git's rebase lets
+    /// `hook.jobs` of them run at once.
     pub fn postCheckout(runner: *Runner, io: Io, old: Oid, new: Oid, kind: CheckoutKind) Self.Error!Ran {
         var old_hex: [hash.max_hex_len]u8 = undefined;
         var new_hex: [hash.max_hex_len]u8 = undefined;
@@ -838,7 +890,7 @@ pub const Runner = struct {
             old.hex(&old_hex),
             new.hex(&new_hex),
             if (kind == .branch) "1" else "0",
-        } });
+        }, .jobs = 1 });
     }
 
     /// `post-merge <squash>`, after a merge that succeeded.
@@ -1298,6 +1350,30 @@ test "core.hooksPath moves the hooks, relative to where they run" {
     try testing.expectEqualStrings("moved\n", opened.runner.captured.items);
 }
 
+test "an empty core.hooksPath runs no hook, not even an executable at the top of the working tree named for one, as git runs none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    repo.defaults = &testgit.settings_with_hooks;
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    for ([_][]const u8{ "post-checkout", ".git/hooks/post-checkout" }) |path| try testgit.fixtureHook(gpa, io, repo.dir, path, "text", "ran\n");
+    try repo.exec(io, &.{ "-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "one" });
+    const git_said = try gitStderr(gpa, io, &repo, &.{ "-c", "core.hooksPath=", "checkout", "-q", "-b", "other" });
+    defer gpa.free(git_said);
+    try testing.expectEqualStrings("", git_said);
+
+    var opened = try openRunner(gpa, io, &repo, &environ, "[core]\n\thooksPath =\n");
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    const ran = try opened.runner.postCheckout(io, .zero(.sha1), .zero(.sha1), .branch);
+    try expect.equal(@as(u32, 0), ran.count);
+    try testing.expectEqualStrings("", opened.runner.captured.items);
+    try testing.expect(!opened.runner.exists(io, "post-checkout"));
+}
+
 test "configured hooks run first, in the order last named, through the shell" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1542,6 +1618,105 @@ test "an event's hooks run hook.jobs at once when each may, their output whole i
             return err;
         };
     }
+}
+
+test "commit-msg and post-checkout hooks run one at a time whatever hook.jobs says, as under git commit and git checkout" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The first gives the second a second to show itself beside it.
+    const text = "[hook]\n\tjobs = 2\n" ++
+        "[hook \"first\"]\n\tparallel = true\n\tevent = commit-msg\n\tevent = post-checkout\n\tcommand = \"n=0; " ++
+        "while [ ! -e second.started ] && [ $n -lt 20 ]; do sleep 0.05; n=$((n+1)); done; " ++
+        "if [ -e second.started ]; then echo together >> saw; else echo alone >> saw; fi; : \"\n" ++
+        "[hook \"second\"]\n\tparallel = true\n\tevent = commit-msg\n\tevent = post-checkout\n\tcommand = \": > second.started; : \"\n";
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, ".git/config-hooks", text);
+    try repo.exec(io, &.{ "config", "include.path", "config-hooks" });
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try repo.dir.deleteFile(io, "second.started");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "other" });
+    try repo.dir.deleteFile(io, "second.started");
+
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    var opened = try openRunner(gpa, io, &repo, &environ, text);
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    _ = try opened.runner.commitMsg(io, .{ .index_path = "index" }, "message");
+    try repo.dir.deleteFile(io, "second.started");
+    _ = try opened.runner.postCheckout(io, .zero(.sha1), .zero(.sha1), .branch);
+    const saw = try repo.readFile(io, "saw");
+    defer gpa.free(saw);
+    try testing.expectEqualStrings("alone\nalone\nalone\nalone\n", saw);
+}
+
+/// An allocator that notes a call made while another is under way: what a
+/// caller's own that is not thread-safe would break at.
+const OneAtATime = struct {
+    child: Allocator,
+    busy: std.atomic.Value(bool) = .init(false),
+    met: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(a: *OneAtATime) Allocator {
+        return .{ .ptr = a, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn enter(ctx: *anyopaque) *OneAtATime {
+        const a: *OneAtATime = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a OneAtATime
+        if (a.busy.swap(true, .acquire)) a.met.store(true, .monotonic);
+        // Long enough for another task to come in where one can.
+        for (0..2000) |_| std.atomic.spinLoopHint();
+        return a;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        a.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "hooks run at once share the runner's allocator one call at a time" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    var watched: OneAtATime = .{ .child = gpa };
+    var opened = try openRunner(watched.allocator(), io, &repo, &environ, "[hook]\n\tjobs = 3\n" ++
+        "[hook \"one\"]\n\tevent = post-merge\n\tcommand = \"echo one; :\"\n\tparallel = true\n" ++
+        "[hook \"two\"]\n\tevent = post-merge\n\tcommand = \"echo two; :\"\n\tparallel = true\n" ++
+        "[hook \"three\"]\n\tevent = post-merge\n\tcommand = \"echo three; :\"\n\tparallel = true\n");
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    for (0..4) |_| {
+        const ran = try opened.runner.postMerge(io, .{});
+        try expect.equal(@as(u32, 3), ran.count);
+    }
+    try testing.expect(!watched.met.load(.monotonic));
+    try testing.expect(std.mem.startsWith(u8, opened.runner.captured.items, "one\ntwo\nthree\n"));
 }
 
 /// What stands in for git-lfs's hooks in the tests: it says yes.

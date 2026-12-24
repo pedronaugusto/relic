@@ -410,6 +410,126 @@ test "a helper's ref list is read as git reads it: values, symrefs, `?`, `unchan
     }
 }
 
+test "a push a helper's remote took is done, whatever becomes of a private ref, as in git" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.script(io,
+        \\== capabilities
+        \\push
+        \\refspec refs/heads/*:refs/testscript/heads/*
+        \\
+        \\== list
+        \\
+        \\== push
+        \\ok refs/heads/main
+        \\ok refs/heads/side
+        \\
+        \\
+    );
+    // Another process holds the first ref's lock.
+    try s.scratch.dir.createDirPath(io, ".git/refs/testscript/heads");
+    try s.scratch.writeFile(io, ".git/refs/testscript/heads/main.lock", "");
+    const private: []const []const u8 = &.{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/testscript/" };
+    try s.scratch.exec(io, &.{ "push", "-q", "testscript::x", "main", "side" });
+    const theirs = try s.scratch.run(io, private);
+    defer gpa.free(theirs);
+    try s.scratch.exec(io, &.{ "update-ref", "-d", "refs/testscript/heads/side" });
+
+    var repo = try Repository.open(gpa, io, s.scratch.dir, .{});
+    defer repo.deinit(io);
+    var warnings: warning.Warnings = .init(gpa);
+    defer warnings.deinit();
+    var outcome = try push_mod.push(gpa, io, &repo, "testscript::x", .{ .hooks = null, .who = who, .means = .{ .programs = s.helpers.programs(), .network = &testnet.network }, .refspecs = &.{ "main", "side" }, .warnings = &warnings });
+    defer outcome.deinit();
+    for (outcome.refs) |r| try expect.equal(.ok, r.status);
+    const ours = try s.scratch.run(io, private);
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+    try std.testing.expect(ours.len != 0);
+    try expect.equal(1, warnings.items.items.len);
+    try std.testing.expectEqualStrings("refs/testscript/heads/main", warnings.items.items[0].private_ref_not_moved.ref);
+    try std.testing.expect(std.mem.startsWith(u8, try warnings.items.items[0].message(arena), "update_ref failed for ref 'refs/testscript/heads/main'"));
+}
+
+test "a helper is told what a lease expects, as git tells it, whether or not it knows the option" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const log_path = try arena.print("{s}.log", .{s.script_path});
+    try s.helpers.environ.put("RELIC_HELPER_LOG", log_path);
+    try s.scratch.isolated.?.put("RELIC_HELPER_LOG", log_path);
+    const before = try s.scratch.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(before);
+    try s.scratch.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "two" });
+    const leased = try arena.print("--force-with-lease=main:{s}", .{before});
+    for ([_][]const u8{ "ok", "unsupported", "error no" }) |answer| {
+        try s.script(io, try arena.print("== capabilities\npush\noption\n\n== option\nok\n== option cas\n{s}\n== list\n{s} refs/heads/main\n\n" ++
+            "== push\nok refs/heads/main\nok refs/heads/new\nok refs/heads/plain\n\n", .{ answer, before }));
+        try s.scratch.exec(io, &.{ "push", "-q", leased, "--force-with-lease=new:", "testscript::x", "main", "main:refs/heads/new", "main:refs/heads/plain" });
+        const theirs = try leasesHeard(arena, io, log_path);
+
+        var repo = try Repository.open(gpa, io, s.scratch.dir, .{});
+        defer repo.deinit(io);
+        var outcome = try push_mod.push(gpa, io, &repo, "testscript::x", .{
+            .hooks = null,
+            .who = who,
+            .means = .{ .programs = s.helpers.programs(), .network = &testnet.network },
+            .refspecs = &.{ "main", "main:refs/heads/new", "main:refs/heads/plain" },
+            .leases = &.{
+                .{ .ref = "refs/heads/main", .expect = try Oid.parse(.sha1, before) },
+                .{ .ref = "refs/heads/new", .expect = .zero(.sha1) },
+            },
+        });
+        defer outcome.deinit();
+        for (outcome.refs) |r| try std.testing.expectEqual(push_mod.RefResult.Status.ok, r.status);
+        const ours = try leasesHeard(arena, io, log_path);
+        try std.testing.expectEqualStrings(theirs, ours);
+        try std.testing.expectEqual(2, std.mem.count(u8, ours, "option cas "));
+    }
+}
+
+/// The lines a helper heard of leases and of pushes, in their order.
+fn leasesHeard(arena: Allocator, io: Io, log_path: []const u8) ![]const u8 {
+    const log = try Io.Dir.cwd().readFileAlloc(io, log_path, arena, .unlimited);
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, l, "option cas ") or std.mem.startsWith(u8, l, "push ")) try out.print(arena, "{s}\n", .{l});
+    }
+    return out.items;
+}
+
+test "a helper that fails while it starts leaves nothing behind" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    const started = "== capabilities\nimport\nrefspec refs/heads/*:refs/testscript/heads/*\n";
+    for ([_]struct { []const u8, anyerror }{
+        .{ started ++ "*unknown\n\n", error.UnknownMandatoryCapability },
+        // It ends before its list does, and at the first option asked.
+        .{ started ++ "option", error.HelperAborted },
+        .{ started ++ "option\n\n", error.HelperAborted },
+    }) |case| {
+        const text, const failure = case;
+        try s.script(io, text);
+        if (transport.Session.open(gpa, io, "testscript::x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = s.helpers.programs(), .network = &testnet.network } })) |opened| {
+            var session = opened;
+            session.deinit(io);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(failure, @as(anyerror, err));
+    }
+}
+
 test "a helper's push answers are read as git reads them: the states its reasons name, quoted reasons, options, refs it was not asked about" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

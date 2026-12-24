@@ -199,9 +199,6 @@ pub const Options = struct {
     /// Where `Connection.message` is kept for the caller too, whose
     /// connection is gone when the first request fails.
     message: ?*connection.Message = null,
-    /// Whether the person named the remote: `policy.allowed`'s, for where
-    /// a redirect leads.
-    from_user: ?bool = null,
     /// Where what git would print as a warning goes: certificate checks
     /// turned off.
     warnings: ?*warning.Warnings = null,
@@ -1479,10 +1476,7 @@ const Http = struct {
             const text = if (schemeless) try arena.print("{s}:{s}", .{ if (h.origin.secure) "https" else "http", location }) else try arena.dupe(u8, location);
             const to = url_mod.Url.parse(text) catch return h.fail(error.HttpStatus, "a redirect to a URL that does not parse");
             if (to.scheme != .http and to.scheme != .https) return h.fail(error.HttpStatus, "a redirect to another protocol");
-            const environ: ?*const std.process.Environ.Map = if (h.options.programs) |p| p.environ else null;
-            if (!policy.allowed(policy.nameOf(to.scheme), .{ .config = h.options.config, .environ = environ, .from_user = h.options.from_user })) {
-                return h.fail(error.TransportNotAllowed, policy.nameOf(to.scheme));
-            }
+            try h.redirectAllowed(to.scheme);
             const moved: Origin = .of(to);
             // A credential goes only where it was given, and is there again
             // when a download is over.
@@ -1497,10 +1491,21 @@ const Http = struct {
             h.origin = moved;
             return if (to.path.len == 0) "/" else to.path;
         }
+        try h.redirectAllowed(if (h.origin.secure) .https else .http);
         if (location.len != 0 and location[0] == '/') return arena.dupe(u8, location);
         // Relative to the directory of the request that was redirected.
         const dir_end = (std.mem.findScalarLast(u8, from[0 .. std.mem.findScalar(u8, from, '?') orelse from.len], '/') orelse 0) + 1;
         return arena.print("{s}{s}", .{ from[0..dir_end], location });
+    }
+
+    /// Refuse a redirect to a transport the settings do not allow. Where one
+    /// leads is the server's word, never the person's, so a transport
+    /// allowed to `user` alone is not followed to, the one the redirect came
+    /// over included: git's `get_curl_allowed_protocols(0)`.
+    fn redirectAllowed(h: *Http, scheme: url_mod.Scheme) Error!void {
+        const environ: ?*const std.process.Environ.Map = if (h.options.programs) |p| p.environ else null;
+        const name = policy.nameOf(scheme);
+        if (!policy.allowed(name, .{ .config = h.options.config, .environ = environ, .from_user = false })) return h.fail(error.TransportNotAllowed, name);
     }
 
     /// Whether `location` begins with a scheme and `://`; one further on, in

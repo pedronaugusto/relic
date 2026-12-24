@@ -80,6 +80,10 @@ pub const Request = struct {
     want_names: []const []const u8 = &.{},
     /// This repository's ref tips, which is where the offer of haves starts.
     tips: []const Oid,
+    /// Every ref tip here, where `tips` are fewer, as a restricted
+    /// negotiation leaves them: what a bundle's prerequisites are asked
+    /// against. A server is told nothing of them.
+    refs: ?[]const Oid = null,
     /// Tips the server is known to have too — refs it advertised with a
     /// value this repository holds. They are offered first and nothing below
     /// them is offered.
@@ -281,6 +285,10 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, conn: *Connection, inputs: Inputs) 
             };
             const line = std.mem.trimEnd(u8, raw, "\n");
             if (std.mem.eql(u8, line, "NAK")) continue;
+            if (std.mem.startsWith(u8, line, "ERR ")) {
+                conn.setMessage(line[4..]);
+                return error.RemoteError;
+            }
             // A pack is never asked for here: git's "unexpected 'ready'".
             if (!std.mem.startsWith(u8, line, "ACK ")) return error.ProtocolError;
             const oid = Oid.parse(adv.kind, line[4..]) catch return error.ProtocolError;
@@ -1339,6 +1347,27 @@ test "the skipping negotiator's leaps grow by half, in sixteen bits, as git's do
         try expect.equal(leap.next, n.nodes.getPtr(below).?.original_ttl);
         try expect.equal(leap.next - 1, n.nodes.getPtr(below).?.ttl);
     }
+}
+
+test "a server that gives up among its acknowledgments is heard, and its words kept" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // With nothing to offer, no object is looked for.
+    var db: Odb = undefined;
+    var wire: Io.Writer.Allocating = .init(gpa);
+    defer wire.deinit();
+    for ([_][]const u8{ "version 2\n", "fetch=wait-for-done\n" }) |line| try pkt_line.write(&wire.writer, line);
+    try pkt_line.flush(&wire.writer);
+    for ([_][]const u8{ "acknowledgments\n", "NAK\n", "ERR out of memory\n" }) |line| try pkt_line.write(&wire.writer, line);
+    var fake: protocol.Fake = .init(wire.written());
+    var advertisement = try protocol.readAdvertisement(gpa, &fake.connection, .sha1);
+    defer advertisement.deinit();
+    try expect.failure(error.RemoteError, negotiateOnly(gpa, io, &fake.connection, .{
+        .advertisement = &advertisement,
+        .db = &db,
+        .request = .{ .wants = &.{}, .tips = &.{} },
+    }));
+    try testing.expectEqualStrings("out of memory", fake.connection.message());
 }
 
 test "fuzz: a shallow-info line is a boundary commit or a named failure" {

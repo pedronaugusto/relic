@@ -180,7 +180,8 @@ fn appendHeadLog(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Error
 /// git's `prepare_checked_out_branches` finds them for `branch_checked_out`:
 /// each worktree's `HEAD`, the branch a rebase there is rebasing, the
 /// branch a bisection there started from, and the refs a rebase there
-/// will move. The main worktree is one, unless the repository is bare. The
+/// will move. The main worktree is one, unless the repository is bare,
+/// which `core.bare` says, or how it was opened where nothing does. The
 /// map and its strings are `arena`'s.
 pub fn checkedOutBranches(arena: Allocator, io: Io, repo: *Repository) CheckedOutError!std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;

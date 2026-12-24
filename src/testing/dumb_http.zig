@@ -445,6 +445,142 @@ test "dumb HTTP: a host that refuses HEAD and answers other than 404 for a file 
     }
 }
 
+test "dumb HTTP: a listed pack whose index is gone or is none, and a listing or a pack that cannot be had, leave the objects to the other packs and the alternates, as git's dumb client goes on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{ .absent = .forbidden, .stored_packs = true });
+    defer s.deinit();
+    const arena = s.arena();
+    var source = try testremote.historyRepo(gpa, io, 3);
+    defer source.deinit();
+    const whole = try s.publish(io, &source, "whole.git");
+    _ = try s.git(io, &.{ "-C", whole, "repack", "-a", "-d", "-q" });
+    _ = try s.git(io, &.{ "-C", whole, "update-server-info" });
+    var whole_dir = try Io.Dir.cwd().openDir(io, whole, .{});
+    defer whole_dir.close(io);
+    const borrowed = try whole_dir.readFileAlloc(io, "objects/info/packs", arena, .unlimited);
+    const name = borrowed["P ".len..std.mem.find(u8, borrowed, ".pack").?];
+    const index = try whole_dir.readFileAlloc(io, try arena.print("objects/pack/{s}.idx", .{name}), arena, .unlimited);
+    const flipped = try arena.dupe(u8, index);
+    flipped[flipped.len - 1] ^= 1;
+
+    var follow = try config_mod.Config.parseText(gpa, "[http]\n\tfollowRedirects = true\n", .command);
+    defer follow.deinit();
+    const git_follow = [_][]const u8{ "-c", "http.followRedirects=true" };
+    const options: clone_mod.Options = .{ .means = testnet.means(null), .hooks = null, .who = who, .config = &follow };
+
+    // A pack listed before the one that holds everything: its index gone,
+    // some other text, or one whose checksum is not its own.
+    const stale = "pack-0000000000000000000000000000000000000000";
+    for ([_]struct { tag: []const u8, index: ?[]const u8 }{
+        .{ .tag = "gone", .index = null },
+        .{ .tag = "text", .index = "<html>not an index</html>\n" },
+        .{ .tag = "damaged", .index = flipped },
+    }) |case| {
+        const served = try arena.print("{s}.git", .{case.tag});
+        const path = try s.publish(io, &source, served);
+        _ = try s.git(io, &.{ "-C", path, "repack", "-a", "-d", "-q" });
+        _ = try s.git(io, &.{ "-C", path, "update-server-info" });
+        var dir = try Io.Dir.cwd().openDir(io, path, .{});
+        defer dir.close(io);
+        const listing = try dir.readFileAlloc(io, "objects/info/packs", arena, .unlimited);
+        try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = try arena.print("P {s}.pack\n{s}", .{ stale, listing }) });
+        if (case.index) |bytes| try dir.writeFile(io, .{ .sub_path = "objects/pack/" ++ stale ++ ".idx", .data = bytes });
+        const made = try cloneBoth(s, io, served, case.tag, &git_follow, options);
+        try expectSameClone(s, io, made.theirs, made.ours, false);
+
+        // With no other pack to go to, what that one failed with is why.
+        if (case.index == null) continue;
+        try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = "P " ++ stale ++ ".pack\n\n" });
+        try expectBothRefuse(s, io, try s.url(served), try arena.print("only-{s}", .{case.tag}), &git_follow, options, if (case.index.?.len < 100) error.TruncatedIndex else error.ChecksumMismatch);
+    }
+
+    // A repository that borrows everything: with no listing of its own to
+    // be had, and with one naming a pack that is gone or damaged.
+    for ([_]struct { tag: []const u8, listed: bool, pack: ?[]const u8 }{
+        .{ .tag = "unlisted", .listed = false, .pack = null },
+        .{ .tag = "packless", .listed = true, .pack = null },
+        .{ .tag = "junk", .listed = true, .pack = "PACK but no more" },
+    }) |case| {
+        const served = try arena.print("{s}.git", .{case.tag});
+        const path = try std.Io.Dir.path.join(arena, &.{ s.root_path, served });
+        _ = try s.git(io, &.{ "clone", "-q", "--bare", "--shared", whole, path });
+        _ = try s.git(io, &.{ "-C", path, "update-server-info" });
+        var dir = try Io.Dir.cwd().openDir(io, path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "objects/info/alternates", .data = "../../whole.git/objects\n" });
+        if (case.listed) {
+            try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = borrowed });
+            try dir.writeFile(io, .{ .sub_path = try arena.print("objects/pack/{s}.idx", .{name}), .data = index });
+            if (case.pack) |bytes| try dir.writeFile(io, .{ .sub_path = try arena.print("objects/pack/{s}.pack", .{name}), .data = bytes });
+        } else try dir.deleteFile(io, "objects/info/packs");
+        const made = try cloneBoth(s, io, served, case.tag, &git_follow, options);
+        try expectSameClone(s, io, made.theirs, made.ours, false);
+    }
+}
+
+test "dumb HTTP: a .gitattributes or .gitmodules in another pack than the tree that names it, or loose, clones as git's dumb client clones it, and is checked once it is here" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    try source.writeFile(io, ".gitattributes", "*.txt text\n");
+    try source.writeFile(io, ".gitmodules", "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n");
+    try source.exec(io, &.{ "add", "." });
+    try source.exec(io, &.{ "commit", "-q", "-m", "named" });
+    const two = try s.publish(io, &source, "two.git");
+    _ = try s.git(io, &.{ "-C", two, "repack", "-a", "-d", "-q" });
+    const loose = try publishLoose(s, io, &source, "loose.git");
+    try testremote.addCommits(gpa, io, &source, 10, 1);
+    for ([_][]const u8{ two, loose }) |served| {
+        try source.exec(io, &.{ "push", "-q", served, "HEAD:main" });
+        // The new objects alone go to a pack, whose trees name the blobs.
+        const new = try s.git(io, &.{ "-C", served, "rev-list", "--objects", "--no-object-names", "main", "^main~1" });
+        _ = try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "pack-objects", "-q", try std.Io.Dir.path.join(s.arena(), &.{ served, "objects", "pack", "pack" }) }, new, true);
+        _ = try s.git(io, &.{ "-C", served, "prune-packed", "-q" });
+        _ = try s.git(io, &.{ "-C", served, "update-server-info" });
+    }
+    for ([_][]const u8{ "two.git", "loose.git" }) |name| {
+        const made = try cloneBoth(s, io, name, name, &.{}, .{ .means = testnet.means(null), .hooks = null, .who = who });
+        try expectSameClone(s, io, made.theirs, made.ours, false);
+    }
+}
+
+test "dumb HTTP: what comes loose is checked as a pack's objects are: a tree with a .git entry and a .gitmodules whose URL is an option are refused, and refused again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const s = try Served.init(gpa, io, .{});
+    defer s.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    for ([_]struct { name: []const u8, entry: []const u8, text: []const u8, refused: anyerror }{
+        .{ .name = "dotgit.git", .entry = ".git", .text = "x\n", .refused = error.MalformedTree },
+        .{ .name = "modules.git", .entry = ".gitmodules", .text = "[submodule \"lib\"]\n\tpath = lib\n\turl = -u./x\n", .refused = error.MalformedBlob },
+    }) |case| {
+        const served = try publishLoose(s, io, &source, case.name);
+        const blob = std.mem.trimEnd(u8, try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "hash-object", "-w", "--stdin" }, case.text, true), "\n");
+        const tree = std.mem.trimEnd(u8, try testremote.gitInputEnv(s.arena(), io, s.out.dir, &s.env, &.{ "-C", served, "mktree" }, try s.arena().print("100644 blob {s}\t{s}\n", .{ blob, case.entry }), true), "\n");
+        const commit = std.mem.trimEnd(u8, try s.git(io, &.{ "-C", served, "commit-tree", "-m", "odd", "-p", "main", tree }), "\n");
+        _ = try s.git(io, &.{ "-C", served, "update-ref", "refs/heads/main", commit });
+
+        const made = try s.target(io, case.name);
+        var dir = made.dir;
+        defer dir.close(io);
+        _ = try s.git(io, &.{ "init", "-q", "--initial-branch=main", made.path });
+        _ = try s.git(io, &.{ "-C", made.path, "remote", "add", "origin", try s.url(case.name) });
+        for (0..2) |_| {
+            var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+            defer repo.deinit(io);
+            try expect.failure(case.refused, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
+            try testing.expectEqualStrings("", try s.git(io, &.{ "-C", made.path, "for-each-ref" }));
+            // Nothing of it is here for the next fetch to take as had.
+            try testing.expectEqualStrings("", try s.git(io, &.{ "-C", made.path, "cat-file", "--batch-all-objects", "--batch-check" }));
+        }
+    }
+}
+
 test "dumb HTTP: loose objects are asked for up to http.maxRequests at once, as git's dumb client asks for them" {
     const gpa = testing.allocator;
     const io = testing.io;

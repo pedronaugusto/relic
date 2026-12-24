@@ -94,6 +94,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Error` has `UnusableWorkTree`, for a `core.worktree` that cannot be opened. Migration: add it to a switch over the errors.
 - `worktree.linked.repair` takes `(gpa, io, common_dir, worktree.linked.RepairInputs)`. Migration: `repair(gpa, io, common_dir, .{ .name = name, .dest_dir = .of(dest_dir), .hide_dot_files = hide })`.
 - `merge.ort.Submodules.VTable.open` and `merge.ort.Submodules.open` return `merge.ort.Submodules.OpenError`, which has `OutOfMemory` beside `Canceled`. Migration: give your `open` that error set, and return `OutOfMemory` rather than `null`.
+- `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
+- `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
+- `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
+- `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
 
 ### Added
 
@@ -135,6 +139,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.CheckoutOptions.left_out`: a checkout in a sparse checkout, which leaves the files out that `skip-worktree` and the patterns do. `merge.three_way.LeftOut.forCheckout` gives it for a repository.
 - `worktree.useRelativePaths`: `repo.Repository.useRelativeWorktreePaths` says what it asks for and sets `extensions.relativeWorktrees` as git does, and `relative_paths` in `worktree.linked.AddOptions`, `worktree.linked.MoveInputs` and `worktree.linked.RepairInputs` writes a worktree's two paths relative. A worktree git had made relative was made absolute by a move or a repair.
 - `index.Index.under`: the entries under a directory.
+- `repo.hooks.anyOf` says which of some events a repository has a hook for, a file or a configured one, with no permission to run one.
+- `transport.local.personsOptions` gives what a repository on this machine is opened with on behalf of another: the person's system and global files, without the values given for one command.
+- `transport.remote.pushDefault` reads `push.default`, the one reading of it.
+- `commit.branch.configuredRebase` and `commit.branch.AutoRebase`: `branch.autoSetupRebase` as the configuration says it.
+- `transport.filter_spec.written`: `sendForm` of a filter already read; `transport.filter_spec.max_nesting`.
+- `odb.Odb.borrowedDirectories`: every object directory a database borrows from, the alternates' own alternates included.
+- `transport.fetch_pack.Request.refs`: every ref tip, where `tips` are fewer.
+- `transport.push.RefResult.expected`, what the ref's lease expected the remote to hold; `transport.Session.PushRequest.expected` and `transport.remote_helper.PushCommand.expected` carry it to a remote helper.
+- `report.progress.sanitizeAfter`: `sanitize` into what a buffer has left.
 
 ### Changed
 
@@ -148,6 +161,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.openIndex` and `openIndexAt` give the index as `core.splitIndex` has it, split or whole, as git reads one.
 - `repo.Repository.workDirectory` is the directory `core.worktree` names when the repository's own configuration sets one, and `null` when it says `core.bare = true`, as git has it. Both were ignored: the directory holding `.git` was taken, and a checkout or a reset wrote there. A `core.worktree` that cannot be opened is the new `error.UnusableWorkTree`; `repo.Repository.OpenOptions.core_worktree` opens such a repository for its objects and refs.
 - `repo.Repository.isBare` is what `core.bare` said when the repository was opened, and whether there is a working tree only where that is not set: a `.git` opened as it is, with its working tree beside it, is not bare, and logs its refs as git does.
+- A transaction with `allow_failure` refuses an edit alone when another writer holds its loose ref's lock (`Rejection.create_exists`), as git does, so a push to such a ref leaves the others to be written.
+- A push's report is read in time that grows with its length, where every line was compared with every ref sent before it.
 
 ### Fixed
 
@@ -270,6 +285,51 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.UpdateOptions.hook_failure` and `refusal` say which hook stopped an update and in which submodule for every hook that can: `reference-transaction`, and those of a merge and a rebase, with the update's own runner or one granted. They stayed empty for all but `post-checkout`. A hook that stops `submodule.createBranches` or a `submodule.Mover` inside a submodule is in the `failure` of the runner given.
 - A forced move by `submodule.Mover`, as in `git reset --hard --recurse-submodules`, puts right a submodule whose `HEAD` names a branch that is gone. It was `error.SubmoduleNotUpdated` with part of the working tree already written.
 - `submodule.createBranches` stops at `core.maxTreeDepth` with `error.TreeTooDeep`, as every other walk of a tree does. A commit whose trees nest tens of thousands deep ran it out of stack.
+- A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does. An index that was none was freed twice.
+- A fetch over dumb HTTP checks loose commits, trees and tags with the same rules as a pack's, and the `.gitmodules` and `.gitattributes` trees name once every object is here. The first went unchecked, and a clone failed with `error.MalformedBlob` where such a file was in another pack than the tree that names it. What comes is held apart until all of it is here and checked, so a fetch refused or cut short leaves no object behind.
+- An empty `core.hooksPath` runs no hook, as in git. An executable at the top of the working tree named for one, `post-checkout` say, ran: on a clone, a file of the repository cloned.
+- A push to a repository on this machine without `means.programs` is refused (`error.RemoteHooksNotRun`) for a hook a relative or `~/` `core.hooksPath` holds, taken from the git directory, and for one `hook.<name>.event` declares. The push was applied and the hook never ran.
+- The hooks of `applypatch-msg`, `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout` and `push-to-checkout` run one at a time whatever `hook.jobs` says, as in git.
+- Hooks run at once under `hook.jobs` call the repository's allocator one call at a time, so it need not be thread-safe.
+- A fetch, clone, push or remote archive between repositories on this machine reads the person's configuration (`transport.Options.config`) on the other side too, as git's `upload-pack` and `receive-pack` do: `safe.directory`, `receive.*`, `transfer.*`, `core.hooksPath` and filters. `updateInstead` on a linked working tree reads it as well.
+- A clone with `branch` naming a tag keeps `refs/tags/<name>` when `tags` is `false`, as `git clone --single-branch --no-tags --branch <tag>` does.
+- A clone at an annotated tag whose commit is no ref's own works over protocol v0. The commit was asked for by itself, which `upload-pack` refuses as "not our ref".
+- A clone by path from a shallow repository whose `.git` is a file, a submodule's say, or from a linked worktree of one, is shallow too, and `reject_shallow` refuses it. It came without the parents and without `.git/shallow`, which git then finds broken.
+- A fetch that fails after `.git/shallow` was written leaves the open repository with the boundary the file holds. It went back to the old one, and the next fetch through the same handle could write that over the new.
+- `fetch` with `prune` leaves the local refs whose remote ref a negative refspec excludes, as git does. They were deleted with their logs.
+- A ref a fetch cannot write, its name in conflict with another's or its lock held, is the only one left: the others and `FETCH_HEAD` are written, as git writes them. The fetch stopped there, and every later one stopped at the same ref.
+- `pull` with refspecs and a `null` remote rebases as it merges, from the branch's own remote. It panicked when the configuration asked for a rebase.
+- A push refuses a short name that is both a branch and a tag, as its source, its destination or what it deletes (`error.AmbiguousRefspec`), as git does. It took the tag.
+- A push to a name the remote does not have, not under `refs/`, is refused (`error.DestinationNotFullRefname`) unless its source is a branch or a tag, as git refuses it. A detached `HEAD`, an object's name or a remote-tracking ref made a branch of it.
+- A `push.default` git does not know is refused (`error.InvalidPushDefault`), by a push and by a ref listing's `%(push)`, as git refuses it; its words are matched to the letter. A misspelled `nothing` pushed the current branch.
+- Of two leases on one ref the first decides, as in git. A second one the remote met forced the push past the first, which was stale.
+- A push the remote took is an outcome even when the upstream asked for with `set_upstream` cannot be written: `RefResult.upstream_failed` says why, and the other push URLs are pushed. A `branch.autoSetupRebase` git does not know is refused before anything is sent.
+- A push with `dry_run`, `set_upstream` and `recurse_submodules = .only` writes no branch configuration.
+- A push is held to `receive.denyCurrentBranch` for the main working tree when the repository is reached at its `.git` or through a linked worktree too, where the branch moved under the working tree; `updateInstead` brings that tree along. A branch a worktree is rebasing or bisecting counts as checked out, as in git, and a push whose worktrees cannot be read is refused.
+- A push whose pack holds something is refused, with git's "missing necessary objects", when a ref would name history that is not whole: a tip or a parent that was already here but that no ref reaches -- what a refused push or a prune cut short leaves -- was taken for whole.
+- A request to `transport.upload_pack` names one filter, as git holds it to ("multiple filter-specs cannot be combined"), and `transport.filter_spec.parse` reads a `combine:` at most `max_nesting` (32) deep, where one 64 KB line could cost hundreds of megabytes and be sent again and again. A filter is read once.
+- `transport.fetch` refuses to write a branch a worktree is rebasing or bisecting (`error.WouldUpdateCheckedOutBranch`), as git does. A repository whose `core.bare` nothing sets is bare to `repo.head.checkedOutBranches` when it was opened without a working tree.
+- A clone with a depth and a `reference` that holds the tips already is shallow, as in git: it asks the server where to cut, where it asked for nothing and showed the whole history.
+- A repository on this machine is found by its name without the `.git` it ends in, by `transport.local.Remote.open` and so by a fetch, a push, a clone and `transport.http_backend`, as git finds `/srv/project.git` at `/srv/project`.
+- The refs of the repositories an alternate borrows from itself are offered as `.have` and to a fetch's negotiation, and those an alternate hides, as git offers them; an alternate whose refs cannot be read offers none, where every fetch, and a clone with it as `reference`, failed.
+- Several remotes fetched at once with `transport.fetch.Options.missing` set each name the missing object apart, and no longer write one place together.
+- In a partial clone a bundle whose prerequisite is here but reached by no ref is taken, as git takes it, where it was `error.PrerequisitesNotConnected` for the files the remote holds. A fetch from a bundle asks its prerequisites against every ref, whatever `negotiation_restrict` leaves.
+- A bundle names each prerequisite's subject in the log's encoding (`i18n.logOutputEncoding`, else `i18n.commitEncoding`, else UTF-8), as git does, where it wrote the commit's own bytes.
+- A push whose connection fails, or whose task is canceled, while its pack is read ends `transport.receive_pack.Server.serveRequest` with `error.ReadFailed`, as it does where the pack's header is, instead of a report of a bad pack and success.
+- A push that names a ref whose name no ref can have, or whose file on the server is damaged, is answered with a report that refuses that ref, as git answers it, where the conversation ended without a word.
+- A remote helper that fails after its first `refspec` line and before it is ready no longer leaks the list of them.
+- A push through a remote helper that the remote took is returned as done when a private ref could not be moved -- its lock held, or refused by a `reference-transaction` hook -- with the warning `private_ref_not_moved`, and the refs after it follow; it was returned as an error, the remote's report lost.
+- A push with a lease through a remote helper's `push` tells the helper what the lease expects (`option cas <ref>:<oid>`), as git does, so a helper that knows the option refuses a ref that moved since it was listed.
+- A malformed `uploadpackfilter.*` value is refused when a server starts (`transport.upload_pack.Server.init`), as git's upload-pack dies on it, where it was passed over and the filter it was to refuse was served; `uploadpackfilter.tree.maxDepth` takes `k`, `m` and `g`.
+- `transport.connection.Process.finish` closes the program's output before it waits, as `diagnose` and `deinit` do; a program still writing held it for good.
+- A `transport.credential.Session` filled again after a helper answered with a `url` that cannot be read, or after its own parts could not be read for want of memory, asks again; it unwrapped a protocol it did not have. One made of lines that name no protocol or host is `error.CredentialIncomplete`, as git refuses to work with it.
+- An askpass program that is gone or cannot be started leaves the question to the caller's `transport.credential.Asker`, as git goes on to the terminal, where the whole fill failed with `error.FileNotFound`, and over HTTP with `error.AuthenticationFailed`.
+- The credential cache daemon looks at its socket's directory again when another made it first, and refuses one that is open to others (`error.SocketDirectoryTooOpen`), where it took any.
+- `transport.fetch.negotiateOnly`, and a push under `push.negotiate`, return `error.RemoteError` with the server's words when it gives up among its acknowledgments, as a fetch does, where they returned `error.ProtocolError` with none.
+- A colour sequence in a remote's progress text is shown as it came wherever it falls, where one at the end of what an event holds came out as `^[[31m`.
+- An HTTP redirect is not followed to a transport `protocol.<name>.allow` leaves to `user`, the one it came over included, as git refuses it: where a redirect leads is not what the person named. `error.TransportNotAllowed`.
+- The ssh program's kind is read from its name as git reads it where `GIT_SSH_COMMAND` or `core.sshCommand` quotes a path with a space, and where `GIT_SSH_VARIANT` or `ssh.variant` is `auto`: PuTTY's plink so given was refused a URL with a port.
+- `refs.Rejected.name` is the name the edit was given where it is the ref a symbolic one names that was refused. A push or a fetch that moves a ref through a symbolic one says that it was refused, where it was reported written.
 
 ## [0.31.1] - 2026-12-23
 

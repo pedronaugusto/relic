@@ -132,7 +132,7 @@ pub const Error = error{
     /// `atomic` across several remotes: git's "--atomic can only be used
     /// when pushing to one remote".
     AtomicAcrossRemotes,
-} || hooks.InitError || sub_changes.Error || signing.Error || config_mod.ValueError || BeforeSendError || transport.Error || remote_mod.Error || refs_mod.TransactionError || object_walk.Error || rev_walk.Error || branch_mod.Error || refs_mod.Store.ReadLogError;
+} || hooks.InitError || sub_changes.Error || signing.Error || config_mod.ValueError || BeforeSendError || transport.Error || remote_mod.Error || remote_mod.PushDefaultError || refs_mod.TransactionError || object_walk.Error || rev_walk.Error || branch_mod.Error || refs_mod.Store.ReadLogError;
 
 /// What a `pre-push` hook is shown: one line of its input.
 pub const PrePushUpdate = struct {
@@ -301,6 +301,9 @@ pub const RefResult = struct {
     status: Status, // a ref's report, as git's push_refs sets it: each value an outcome
     /// Whether an update that would otherwise be refused was forced.
     forced: bool = false,
+    /// What the ref's lease expected the remote to hold, zero for no ref,
+    /// or `null` where no lease is on it.
+    expected: ?Oid = null,
     /// The remote's reason, for `rejected_by_remote`, or what it added to
     /// an update it took.
     message: ?[]const u8 = null,
@@ -312,6 +315,10 @@ pub const RefResult = struct {
     /// the update and it did not: a ref in its way, or its lock held. The
     /// push itself is done, as git's is, which prints the error and goes on.
     tracking_failed: ?Error = null,
+    /// Why the branch pushed could not be set to track the ref, when
+    /// `Options.set_upstream` asked for it: the configuration file's lock
+    /// held, say. The push itself is done, as git's is.
+    upstream_failed: ?Error = null,
 
     /// What became of the update.
     pub const Status = enum {
@@ -423,6 +430,8 @@ pub fn push(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, 
     if (specs.items.len == 0) {
         if (try defaultRefspecs(arena, gpa, io, repo, &remote, remote_name, &specs)) settled.set_upstream = true;
     }
+    // Read before anything is sent, not once the remote has moved.
+    if (settled.set_upstream) _ = try branch_mod.configuredRebase(repo.configuration());
     settled.push_options = options.push_options orelse try remote_mod.resetList(arena, repo.configuration(), "push.pushoption");
     settled.follow_tags = options.follow_tags orelse try repo.configuration().getBool("push.followtags", false);
     settled.force_if_includes = options.force_if_includes orelse try repo.configuration().getBool("push.useforceifincludes", false);
@@ -535,9 +544,11 @@ fn pushTo(
     assert.invariant(results.len == updates.len, "judgeAll gives one result per update");
 
     var commands: std.ArrayList(send_pack.Command) = .empty;
-    // What a remote helper is told beside: the local ref and the `+`.
+    // What a remote helper is told beside: the local ref, the `+` and what
+    // a lease expects.
     var sources: std.ArrayList(?[]const u8) = .empty;
     var forced: std.ArrayList(bool) = .empty;
+    var expected: std.ArrayList(?Oid) = .empty;
     const order = try sendOrder(arena, results, &remote_refs);
     assert.invariant(order.len == results.len, "matchRefs refuses two updates of one ref");
     for (order) |i| {
@@ -547,6 +558,7 @@ fn pushTo(
         try commands.append(arena, .{ .name = r.remote_ref, .old = r.old, .new = r.new });
         try sources.append(arena, r.local_ref);
         try forced.append(arena, u.force or options.force);
+        try expected.append(arena, r.expected);
     }
 
     if (options.pre_push) |hook| try runPrePush(arena, hook, remote.name orelse url, url, results);
@@ -558,7 +570,7 @@ fn pushTo(
         for (results) |*r| if (r.status == .ok) {
             r.status = .not_sent;
         };
-        if (options.set_upstream) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
+        if (options.set_upstream and !options.dry_run) try setUpstreams(arena, gpa, io, repo, remote.name orelse url, .{ .results = results, .order = order }, outcome);
         try all_results.appendSlice(arena, results);
         return;
     }
@@ -603,6 +615,7 @@ fn pushTo(
             .progress = options.progress,
             .sources = sources.items,
             .force = forced.items,
+            .expected = expected.items,
             .certificate = certificate,
             .push_cert = helper_cert,
         }, options, results, outcome);
@@ -782,16 +795,9 @@ fn pushCheck(gpa: Allocator, io: Io, sub: *Repository, c: PushCheck) Error!void 
     defer refs.deinit();
     for (c.specs) |spec| {
         if (spec.pattern or spec.matching) continue;
-        var strong: usize = 0;
-        var weak: usize = 0;
-        for (refs.entries) |ref| {
-            if (ref_names.refnameMatch(spec.src, ref.name) == 0) continue;
-            // git's `count_refspec_match`: a match outside heads and tags,
-            // named neither in full nor from below `refs/`, is weak.
-            const full = ref.name.len == spec.src.len or spec.src.len + 5 == ref.name.len;
-            if (!full and !std.mem.startsWith(u8, ref.name, "refs/heads/") and !std.mem.startsWith(u8, ref.name, "refs/tags/")) weak += 1 else strong += 1;
-        }
-        const count = if (strong != 0) strong else weak;
+        var matches: Matches = .{};
+        for (refs.entries) |ref| matches.add(spec.src, ref.name);
+        const count = matches.count();
         if (count == 1) continue;
         if (count == 0 and std.mem.eql(u8, spec.src, "HEAD")) {
             const head = try headName(gpa, io, sub);
@@ -837,15 +843,17 @@ fn negotiatedCommons(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository
 
 /// git's `set_upstreams`: each branch the remote took or had already, to a
 /// branch, tracks it -- `HEAD` as the branch it names. They are written in
-/// `order`, `sendOrder`'s.
+/// `order`, `sendOrder`'s. One that cannot be written says so in its result
+/// (`RefResult.upstream_failed`): the remote has the refs by now, and the
+/// other branches and push URLs are still to do.
 fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, pushed: struct {
-    results: []const RefResult,
+    results: []RefResult,
     order: []const usize,
 }, outcome: *Outcome) Error!void {
     var tracked: std.ArrayList(Tracked) = .empty;
     try tracked.appendSlice(arena, outcome.upstreams);
     for (pushed.order) |i| {
-        const r = pushed.results[i];
+        const r = &pushed.results[i];
         if (r.status != .ok and r.status != .up_to_date) continue;
         if (r.new.isZero()) continue;
         var local = r.local_ref orelse continue;
@@ -858,7 +866,16 @@ fn setUpstreams(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, rem
         };
         if (!std.mem.startsWith(u8, local, "refs/heads/") or !std.mem.startsWith(u8, r.remote_ref, "refs/heads/")) continue;
         const name = local["refs/heads/".len..];
-        const upstream = (try branch_mod.installBranchConfig(arena, io, repo, name, .{ .remote = remote_name, .merge = try arena.dupe([]const u8, &.{r.remote_ref}) })) orelse continue;
+        const merge = try arena.dupe([]const u8, &.{r.remote_ref});
+        const installed = branch_mod.installBranchConfig(arena, io, repo, name, .{ .remote = remote_name, .merge = merge }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |e| {
+                r.upstream_failed = e;
+                continue;
+            },
+        };
+        const upstream = installed orelse continue;
         try tracked.append(arena, .{ .branch = name, .upstream = upstream });
     }
     outcome.upstreams = try tracked.toOwnedSlice(arena);
@@ -1167,9 +1184,9 @@ fn defaultRefspecs(
     specs: *std.ArrayList(Refspec),
 ) Error!bool {
     const config = repo.configuration();
-    const mode_text = config.get("push.default") orelse "simple";
-    if (std.ascii.eqlIgnoreCase(mode_text, "nothing")) return error.NoPushDestination;
-    if (std.ascii.eqlIgnoreCase(mode_text, "matching")) {
+    const mode = try remote_mod.pushDefault(config);
+    if (mode == .nothing) return error.NoPushDestination;
+    if (mode == .matching) {
         try specs.append(arena, try Refspec.parse(":", .push, repo.objectFormat()));
         return false;
     }
@@ -1181,11 +1198,10 @@ fn defaultRefspecs(
     const auto = try config.getBool("push.autosetupremote", false);
     const same_remote = std.mem.eql(u8, remote.name orelse remote_name, branch.fetchRemote(config));
     var dst = branch_ref;
-    if (std.ascii.eqlIgnoreCase(mode_text, "upstream") or std.ascii.eqlIgnoreCase(mode_text, "tracking")) {
+    if (mode == .upstream) {
         if (!same_remote) return error.NotUpstreamRemote;
         dst = try arena.dupe(u8, try upstreamRef(&branch, branch_ref, auto));
-    } else if (!std.ascii.eqlIgnoreCase(mode_text, "current")) {
-        // `simple`, and whatever git does not know, which it takes as it.
+    } else if (mode == .simple) {
         if (same_remote and !std.mem.eql(u8, branch_ref, try upstreamRef(&branch, branch_ref, auto))) return error.UpstreamNameDiffers;
     }
     try specs.append(arena, try Refspec.parse(try arena.print("{s}:{s}", .{ branch_ref, dst }), .push, repo.objectFormat()));
@@ -1203,22 +1219,43 @@ fn upstreamRef(branch: *const remote_mod.Branch, branch_ref: []const u8, auto: b
     return branch.merge[0];
 }
 
-/// The one name among `names` that `abbrev` names best, or `null`.
-fn bestMatch(abbrev: []const u8, names: []const []const u8) Error!?[]const u8 {
-    var best: ?[]const u8 = null;
-    var best_score: usize = 0;
-    var tied = false;
-    for (names) |name| {
-        const score = ref_names.refnameMatch(abbrev, name);
-        if (score == 0) continue;
-        if (score > best_score) {
-            best = name;
-            best_score = score;
-            tied = false;
-        } else if (score == best_score) tied = true;
+/// The names a short one matches: git's `count_refspec_match`. A match
+/// outside heads and tags, named neither in full nor from below `refs/`, is
+/// weak, and counts only when there is no other.
+const Matches = struct {
+    strong: usize = 0,
+    weak: usize = 0,
+    /// The last match counted of each kind.
+    strong_name: []const u8 = "",
+    weak_name: []const u8 = "",
+
+    fn add(m: *Matches, abbrev: []const u8, name: []const u8) void {
+        if (ref_names.refnameMatch(abbrev, name) == 0) return;
+        const full = name.len == abbrev.len or abbrev.len + "refs/".len == name.len;
+        if (full or std.mem.startsWith(u8, name, "refs/heads/") or std.mem.startsWith(u8, name, "refs/tags/")) {
+            m.strong += 1;
+            m.strong_name = name;
+        } else {
+            m.weak += 1;
+            m.weak_name = name;
+        }
     }
-    if (tied) return error.AmbiguousRefspec;
-    return best;
+
+    fn count(m: Matches) usize {
+        return if (m.strong != 0) m.strong else m.weak;
+    }
+};
+
+/// The one name among `names` that `abbrev` names, or `null`; two, a branch
+/// and a tag say, are refused, as git refuses to choose between them.
+fn matchOne(abbrev: []const u8, names: []const []const u8) Error!?[]const u8 {
+    var matches: Matches = .{};
+    for (names) |name| matches.add(abbrev, name);
+    return switch (matches.count()) {
+        0 => null,
+        1 => if (matches.strong != 0) matches.strong_name else matches.weak_name,
+        else => error.AmbiguousRefspec,
+    };
 }
 
 /// Refs by name, each with its value, so that asking for one costs a lookup
@@ -1253,7 +1290,13 @@ fn listedValue(gpa: Allocator, io: Io, repo: *Repository, entry: refs_mod.Named)
     return resolved.oid;
 }
 
-const Source = struct { name: ?[]const u8, oid: Oid };
+const Source = struct {
+    name: ?[]const u8,
+    oid: Oid,
+    /// The ref `name` ends at, itself when it is not symbolic: what the
+    /// source is a branch or a tag by.
+    ends_at: ?[]const u8 = null,
+};
 
 /// What a push source names here: `HEAD`, a ref as git abbreviates it, or
 /// an object name.
@@ -1265,15 +1308,15 @@ fn resolveSource(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, lo
                 defer gpa.free(target);
                 const resolved = (try repo.refStore().resolve(gpa, io, target)) orelse return error.SourceNotFound;
                 defer gpa.free(resolved.name);
-                return .{ .name = try arena.dupe(u8, target), .oid = resolved.oid };
+                return .{ .name = try arena.dupe(u8, target), .oid = resolved.oid, .ends_at = try arena.dupe(u8, resolved.name) };
             },
             .direct => |oid| return .{ .name = null, .oid = oid },
         }
     }
-    if (try bestMatch(text, local_names)) |name| {
+    if (try matchOne(text, local_names)) |name| {
         const resolved = (try repo.refStore().resolve(gpa, io, name)) orelse return error.SourceNotFound;
         defer gpa.free(resolved.name);
-        return .{ .name = name, .oid = resolved.oid };
+        return .{ .name = name, .oid = resolved.oid, .ends_at = try arena.dupe(u8, resolved.name) };
     }
     if (text.len == repo.objectFormat().hexLen()) {
         const oid = Oid.parse(repo.objectFormat(), text) catch return error.SourceNotFound;
@@ -1327,7 +1370,7 @@ fn matchRefs(
             const dst = if (std.mem.startsWith(u8, dst_text, "refs/"))
                 (if (remote_refs.by_name.contains(dst_text)) dst_text else null)
             else
-                try bestMatch(dst_text, remote_names.items);
+                try matchOne(dst_text, remote_names.items);
             const name = dst orelse return error.RemoteRefNotFound;
             try out.append(arena, .{ .local_ref = null, .new = .zero(repo.objectFormat()), .remote_ref = try arena.dupe(u8, name), .force = spec.force });
             continue;
@@ -1336,18 +1379,14 @@ fn matchRefs(
         const dst: []const u8 = blk: {
             const dst_text = spec.dst orelse break :blk src.name orelse return error.DestinationNotFullRefname;
             if (std.mem.startsWith(u8, dst_text, "refs/")) break :blk try arena.dupe(u8, dst_text);
-            if (try bestMatch(dst_text, remote_names.items)) |found| break :blk found;
-            // Guessed from the source, as git guesses it.
-            if (src.name) |name| {
-                if (std.mem.startsWith(u8, name, "refs/heads/")) break :blk try arena.print("refs/heads/{s}", .{dst_text});
-                if (std.mem.startsWith(u8, name, "refs/tags/")) break :blk try arena.print("refs/tags/{s}", .{dst_text});
-            }
-            const header = try repo.objectDatabase().readHeader(io, src.oid);
-            switch (header.type) {
-                .commit => break :blk try arena.print("refs/heads/{s}", .{dst_text}),
-                .tag => break :blk try arena.print("refs/tags/{s}", .{dst_text}),
-                else => return error.DestinationNotFullRefname,
-            }
+            if (try matchOne(dst_text, remote_names.items)) |found| break :blk found;
+            // git's `guess_ref`: a branch from a branch, a tag from a tag.
+            // From anything else, a detached `HEAD` or an object's name, a
+            // new name is not made up, however it was meant.
+            const from = src.ends_at orelse return error.DestinationNotFullRefname;
+            if (std.mem.startsWith(u8, from, "refs/heads/")) break :blk try arena.print("refs/heads/{s}", .{dst_text});
+            if (std.mem.startsWith(u8, from, "refs/tags/")) break :blk try arena.print("refs/tags/{s}", .{dst_text});
+            return error.DestinationNotFullRefname;
         };
         if (!ref_names.checkFormat(dst, .{})) return error.DestinationNotFullRefname;
         const under_refs = src.name != null and !std.mem.eql(u8, spec.src, "HEAD");
@@ -1460,15 +1499,19 @@ fn judge(
     }
     var forced = how.force;
     var reject: ?RefResult.Status = null;
+    // The first lease on the ref is the one that holds, as in git's
+    // `apply_cas`.
     for (how.leases) |lease| {
         if (!std.mem.eql(u8, lease.ref, result.remote_ref)) continue;
         const tracking = if (lease.expect == null) try trackingValue(gpa, io, repo, remote, result.remote_ref) else null;
         const expected = lease.expect orelse tracking orelse Oid.zero(repo.objectFormat());
+        result.expected = expected;
         if (!result.old.eql(expected)) {
             reject = .rejected_stale;
         } else if (how.if_includes and tracking != null and !try includesRemote(gpa, io, repo, remote, result)) {
             reject = .rejected_remote_updated;
         } else forced = true;
+        break;
     }
     if (reject == null and !deletion and !result.old.isZero()) {
         if (std.mem.startsWith(u8, result.remote_ref, "refs/tags/")) {
@@ -1725,6 +1768,28 @@ const PushTwins = struct {
         return outcome;
     }
 
+    /// `git push <args>` fails in the one, `push` with `options` returns
+    /// `wanted` in the other, and neither remote changed.
+    fn refusedBoth(t: *PushTwins, git_args: []const []const u8, options: Options, wanted: anyerror) !void {
+        const io = testing.io;
+        var work_git = try t.root.borrow().dir.openDir(io, "work-git", .{});
+        defer work_git.close(io);
+        const argv = try std.mem.concat(t.gpa, []const u8, &.{ t.git_settings, &.{ "push", "-q", "--porcelain" }, git_args });
+        defer t.gpa.free(argv);
+        const said = try t.gitOut(work_git, argv);
+        defer t.gpa.free(said);
+        try testing.expectEqualStrings("failed", said);
+        var work_relic = try t.root.borrow().dir.openDir(io, "work-relic", .{ .iterate = true });
+        defer work_relic.close(io);
+        var repo = try Repository.open(t.gpa, io, work_relic, .{});
+        defer repo.deinit(io);
+        var opts = options;
+        opts.who = test_who;
+        opts.means = .{ .programs = .{ .environ = &t.env }, .network = &testnet.network };
+        try expect.failure(wanted, push(t.gpa, io, &repo, "origin", opts));
+        try t.expectSame();
+    }
+
     fn expectSame(t: *PushTwins) !void {
         const io = testing.io;
         const format = "--format=%(refname) %(objectname) %(symref)";
@@ -1766,6 +1831,63 @@ test "a push leaves the remote and the remote-tracking refs as git push leaves t
     defer simple.deinit();
     try expect.equal(@as(usize, 1), simple.refs.len);
     try testing.expectEqualStrings("refs/heads/main", simple.refs[0].remote_ref);
+}
+
+test "a short name that is a branch and a tag is refused, to push, to push to and to delete, as git push refuses it" {
+    const gpa = testing.allocator;
+    var twins = try PushTwins.init(gpa, testing.io);
+    defer twins.deinit();
+    try twins.inBothRemotes(&.{ "branch", "both", "main" });
+    try twins.inBothRemotes(&.{ "tag", "both", "main" });
+    for ([_][]const u8{ ":both", "main:both", "+main:both" }) |refspec| {
+        try twins.refusedBoth(&.{ "origin", refspec }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }, error.AmbiguousRefspec);
+    }
+    try inBothWorks(&twins, &.{ "branch", "mine" });
+    try inBothWorks(&twins, &.{ "tag", "mine" });
+    try twins.refusedBoth(&.{ "origin", "mine" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"mine"} }, error.AmbiguousRefspec);
+    // A remote-tracking ref of the name beside a branch is no second one.
+    try inBothWorks(&twins, &.{ "update-ref", "refs/remotes/feature", "main" });
+    var one = try twins.pushBoth(&.{ "origin", "feature" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"feature"} });
+    defer one.deinit();
+    try testing.expectEqualStrings("refs/heads/feature", one.refs[0].remote_ref);
+}
+
+test "a new name on the remote is guessed from a branch or a tag alone, as git push guesses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try PushTwins.init(gpa, io);
+    defer twins.deinit();
+    try inBothWorks(&twins, &.{ "symbolic-ref", "refs/remotes/link", "refs/heads/main" });
+    // Through a symbolic ref, the branch it ends at.
+    var linked = try twins.pushBoth(&.{ "origin", "link:linked", "HEAD:headed", "refs/tags/v2:v3" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{ "link:linked", "HEAD:headed", "refs/tags/v2:v3" } });
+    defer linked.deinit();
+    for (linked.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
+
+    var work = try twins.root.borrow().dir.openDir(io, "work-git", .{});
+    defer work.close(io);
+    const tip = try twins.gitOut(work, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    const by_oid = try gpa.print("{s}:brandnew", .{std.mem.trimEnd(u8, tip, "\n")});
+    defer gpa.free(by_oid);
+    try inBothWorks(&twins, &.{ "checkout", "-q", "--detach" });
+    for ([_][]const u8{ "HEAD:brandnew", by_oid, "refs/remotes/origin/main:brandnew" }) |refspec| {
+        try twins.refusedBoth(&.{ "origin", refspec }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }, error.DestinationNotFullRefname);
+    }
+}
+
+test "a push.default git does not know sends nothing, as git push refuses it" {
+    const gpa = testing.allocator;
+    var twins = try PushTwins.init(gpa, testing.io);
+    defer twins.deinit();
+    // The current branch is one a `simple` push would send.
+    for ([_][]const u8{ "nothign", "Current", "" }) |word| {
+        try inBothWorks(&twins, &.{ "config", "push.default", word });
+        try twins.refusedBoth(&.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who }, error.InvalidPushDefault);
+    }
+    try inBothWorks(&twins, &.{ "config", "push.default", "tracking" });
+    var sent = try twins.pushBoth(&.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
+    defer sent.deinit();
+    try testing.expectEqualStrings("refs/heads/main", sent.refs[0].remote_ref);
 }
 
 test "git 2.56, a push to a URL moves the remote-tracking refs of the one configured remote pushing there, as git's push moves them" {
@@ -2034,6 +2156,18 @@ test "refusals are git's: non-fast-forward, fetch first, an existing tag, a stal
     try expect.equal(RefResult.Status.ok, leased.refs[0].status);
     try testing.expect(leased.refs[0].forced);
 
+    // Two leases on the ref: the first one is asked, and it is stale.
+    for ([_]Io.Dir{ work_git, work_relic }) |dir| try twins.git(dir, &.{ "commit", "-q", "--amend", "--allow-empty", "-m", "rewritten once more" });
+    var twice = try twins.pushBoth(&.{ "origin", "--force-with-lease=refs/heads/main:refs/tags/v1", "--force-with-lease=refs/heads/main", "main" }, .{
+        .means = .none,
+        .hooks = null,
+        .who = test_who,
+        .refspecs = &.{"main"},
+        .leases = &.{ .{ .ref = "refs/heads/main", .expect = try tagTarget(gpa, io, work_relic, "v1") }, .{ .ref = "refs/heads/main" } },
+    });
+    defer twice.deinit();
+    try expect.equal(RefResult.Status.rejected_stale, twice.refs[0].status);
+
     // Atomic: one refused, none applied.
     var atomic = try twins.pushBoth(&.{ "origin", "--atomic", "feature", "v2" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{ "feature", "v2" }, .atomic = true });
     defer atomic.deinit();
@@ -2100,6 +2234,48 @@ test "a push of several refs sets their upstreams in the remote's order, and ref
         defer repo.deinit(io);
         try expect.failure(error.ConflictingRefspecs, push(gpa, io, &repo, "origin", .{ .hooks = null, .who = test_who, .refspecs = &specs, .means = .{ .programs = .{ .environ = &twins.env }, .network = &testnet.network } }));
     }
+}
+
+test "an upstream that cannot be set leaves the push done and says so, and a dry run sets none, as git push does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try PushTwins.init(gpa, io);
+    defer twins.deinit();
+    // To two URLs, both reached whatever the configuration says after the
+    // first.
+    try inBothWorks(&twins, &.{ "branch", "topic" });
+    for ([_][2][]const u8{ .{ "work-git", "remote-git.git" }, .{ "work-relic", "remote-relic.git" } }) |pair| {
+        var dir = try twins.root.borrow().dir.openDir(io, pair[0], .{});
+        defer dir.close(io);
+        const second = try gpa.print("{s}/second-{s}", .{ twins.root_path, pair[1] });
+        defer gpa.free(second);
+        const first = try gpa.print("{s}/{s}", .{ twins.root_path, pair[1] });
+        defer gpa.free(first);
+        try twins.git(dir, &.{ "clone", "-q", "--bare", first, second });
+        try twins.git(dir, &.{ "config", "--add", "remote.origin.pushurl", first });
+        try twins.git(dir, &.{ "config", "--add", "remote.origin.pushurl", second });
+        try dir.writeFile(io, .{ .sub_path = ".git/config.lock", .data = "" });
+    }
+    var pushed = try twins.pushBoth(&.{ "--set-upstream", "origin", "topic" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic"}, .set_upstream = true });
+    defer pushed.deinit();
+    try expect.equal(@as(usize, 2), pushed.refs.len);
+    for (pushed.refs) |r| {
+        try expect.equal(RefResult.Status.ok, r.status);
+        try testing.expect(r.upstream_failed != null);
+    }
+    try expect.equal(@as(usize, 0), pushed.upstreams.len);
+
+    for ([_][]const u8{ "work-git", "work-relic" }) |name| {
+        var dir = try twins.root.borrow().dir.openDir(io, name, .{});
+        defer dir.close(io);
+        try dir.deleteFile(io, ".git/config.lock");
+    }
+    var dry = try twins.pushBoth(&.{ "--dry-run", "--recurse-submodules=only", "--set-upstream", "origin", "topic" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic"}, .set_upstream = true, .dry_run = true, .recurse_submodules = .only });
+    defer dry.deinit();
+    try expectSameBranchConfig(&twins);
+    // A setting git dies on is met before anything is sent.
+    try inBothWorks(&twins, &.{ "config", "branch.autoSetupRebase", "sometimes" });
+    try twins.refusedBoth(&.{ "--set-upstream", "origin", "topic:late" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"topic:late"}, .set_upstream = true }, error.InvalidBranchSetting);
 }
 
 test "a symbolic ref that ends nowhere is left out of a push of many refs, and refused when named, as git push does" {
@@ -2729,6 +2905,146 @@ test "a repository on this machine refuses its checked-out branch as receive-pac
 
     try testgit.fixtureHook(gpa, io, target.dir, ".git/hooks/pre-receive", "status", "0");
     try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"main:refs/heads/third"} }));
+}
+
+test "a repository on this machine is served under the person's own configuration, as git's receive-pack and upload-pack read it, and not under a command's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.historyRepo(gpa, io, 3);
+    defer target.deinit();
+    try target.exec(io, &.{ "branch", "gone" });
+    try target.exec(io, &.{ "branch", "hidden" });
+    try target.exec(io, &.{ "checkout", "-q", "--detach" });
+    const target_path = try testremote.absolutePath(gpa, io, target.dir);
+    defer gpa.free(target_path);
+
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try testremote.absolutePath(gpa, io, home.dir);
+    defer gpa.free(home_path);
+    try home.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[receive]\n\tdenyDeletes = true\n[transfer]\n\thideRefs = refs/heads/hidden\n" });
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    here.report_failures = false;
+    try here.addRemote(io, "origin", target_path);
+
+    var env = try testgit.isolatedEnviron(gpa, home_path);
+    defer env.deinit();
+    here.environ = &env;
+    defer here.environ = null;
+    // git: refused under the file's setting, and fetched without the ref.
+    try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", ":gone" }));
+    const listed = try here.run(io, &.{ "ls-remote", "origin", "refs/heads/hidden" });
+    defer gpa.free(listed);
+    try testing.expectEqualStrings("", listed);
+
+    var repo = try Repository.open(gpa, io, here.dir, .{ .user_config = .{
+        .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" },
+        .home = home_path,
+    } });
+    defer repo.deinit(io);
+    var refused = try push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{":refs/heads/gone"} });
+    defer refused.deinit();
+    try expect.equal(RefResult.Status.rejected_by_remote, refused.refs[0].status);
+    try testing.expectEqualStrings("deletion prohibited", refused.refs[0].message.?);
+    var session = try transport.Session.open(gpa, io, target_path, .{ .service = .upload_pack, .kind = null }, .{ .means = .none, .config = repo.configuration() });
+    defer session.deinit(io);
+    var refs = try session.listRefs(gpa, io, &.{});
+    defer refs.deinit();
+    for (refs.refs) |ref| try testing.expect(!std.mem.eql(u8, ref.name, "refs/heads/hidden"));
+
+    // Given for the command alone, neither carries it across.
+    here.environ = null;
+    try here.exec(io, &.{ "-c", "receive.denyDeletes=true", "push", "-q", "origin", ":gone" });
+    try target.exec(io, &.{ "branch", "gone" });
+    var commanded = try Repository.open(gpa, io, here.dir, .{ .user_config = .{ .command = &.{"receive.denyDeletes=true"} } });
+    defer commanded.deinit(io);
+    var deleted = try push(gpa, io, &commanded, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{":refs/heads/gone"} });
+    defer deleted.deinit();
+    try expect.equal(RefResult.Status.ok, deleted.refs[0].status);
+}
+
+test "updateInstead writes a linked working tree under the person's configuration, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{});
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    try root.dir.writeFile(io, .{ .sub_path = ".gitconfig", .data = "[core]\n\tautocrlf = true\n" });
+    var env = try testgit.isolatedEnviron(gpa, root_path);
+    defer env.deinit();
+    var written: [2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (written[0..n]) |text| gpa.free(text);
+    for ([_][]const u8{ "theirs", "ours" }) |name| {
+        var target = try testremote.historyRepo(gpa, io, 3);
+        defer target.deinit();
+        try target.setConfig(io, "receive.denyCurrentBranch", "updateInstead");
+        const linked = try gpa.print("{s}/{s}", .{ root_path, name });
+        defer gpa.free(linked);
+        try target.exec(io, &.{ "worktree", "add", "-q", linked, "side" });
+        const target_path = try testremote.absolutePath(gpa, io, target.dir);
+        defer gpa.free(target_path);
+        var here = try testgit.Repo.init(gpa, io, &.{});
+        defer here.deinit();
+        try here.addRemote(io, "origin", target_path);
+        try here.exec(io, &.{ "fetch", "-q", "origin" });
+        if (std.mem.eql(u8, name, "theirs")) {
+            here.environ = &env;
+            defer here.environ = null;
+            try here.exec(io, &.{ "push", "-q", "origin", "origin/main:refs/heads/side" });
+        } else {
+            var repo = try Repository.open(gpa, io, here.dir, .{ .user_config = .{
+                .global = .{ .dir = .of(root.dir), .sub_path = ".gitconfig" },
+                .home = root_path,
+            } });
+            defer repo.deinit(io);
+            var outcome = try push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"origin/main:refs/heads/side"} });
+            defer outcome.deinit();
+            try expect.equal(RefResult.Status.ok, outcome.refs[0].status);
+        }
+        var dir = try root.dir.openDir(io, name, .{});
+        defer dir.close(io);
+        written[n] = try dir.readFileAlloc(io, "src/a.txt", gpa, .unlimited);
+        n += 1;
+    }
+    try testing.expectEqualStrings(written[0], written[1]);
+    try testing.expect(std.mem.find(u8, written[1], "change 2\r\n") != null);
+}
+
+test "a push with no permission to run programs is refused wherever the remote's hooks are: a relative core.hooksPath, or one the configuration declares" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.historyRepo(gpa, io, 2);
+    defer target.deinit();
+    const target_path = try testremote.absolutePath(gpa, io, target.dir);
+    defer gpa.free(target_path);
+    var here = try testgit.Repo.init(gpa, io, &.{});
+    defer here.deinit();
+    here.report_failures = false;
+    try here.addRemote(io, "origin", target_path);
+    try here.exec(io, &.{ "fetch", "-q", "origin" });
+    try here.exec(io, &.{ "checkout", "-q", "-b", "main", "origin/main" });
+    var repo = try Repository.open(gpa, io, here.dir, .{});
+    defer repo.deinit(io);
+
+    // Taken from the git directory, where the receive hooks run.
+    try testgit.fixtureHook(gpa, io, target.dir, ".git/kept-hooks/pre-receive", "status", "1");
+    for ([_][]const [2][]const u8{
+        &.{.{ "core.hooksPath", "kept-hooks" }},
+        &.{ .{ "hook.policy.event", "pre-receive" }, .{ "hook.policy.command", "false" } },
+    }, 0..) |settings, n| {
+        for (settings) |setting| try target.setConfig(io, setting[0], setting[1]);
+        var name_buf: [32]u8 = undefined;
+        const refspec = try std.mem.print(&name_buf, "main:refs/heads/new-{d}", .{n});
+        try expect.failure(error.GitFailed, here.exec(io, &.{ "push", "-q", "origin", refspec }));
+        try expect.failure(error.RemoteHooksNotRun, push(gpa, io, &repo, "origin", .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }));
+        try target.exec(io, &.{ "config", "--unset", settings[0][0] });
+    }
+    const refs = try target.run(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer gpa.free(refs);
+    try testing.expect(std.mem.find(u8, refs, "new-") == null);
 }
 
 test "a repository on this machine refuses a ref of one level under refs/ as receive-pack does" {

@@ -242,9 +242,11 @@ pub fn configuredTrack(config: *const config_mod.Config) Self.Error!Track {
 }
 
 /// When `branch.autoSetupRebase` sets `branch.<name>.rebase`.
-const AutoRebase = enum { never, local, remote, always };
+pub const AutoRebase = enum { never, local, remote, always };
 
-fn configuredRebase(config: *const config_mod.Config) Self.Error!AutoRebase {
+/// `branch.autoSetupRebase`: `error.InvalidBranchSetting` for a value git
+/// does not know, which it dies on before it does anything.
+pub fn configuredRebase(config: *const config_mod.Config) Self.Error!AutoRebase {
     const entry = config.find("branch.autosetuprebase") orelse return .never;
     const value = entry.value orelse return error.InvalidBranchSetting;
     return std.meta.stringToEnum(AutoRebase, value) orelse error.InvalidBranchSetting;

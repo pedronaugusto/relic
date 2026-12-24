@@ -335,7 +335,8 @@ pub const Rejection = enum {
 
 /// An edit a transaction that allows failure refused.
 pub const Rejected = struct {
-    /// The edit's name, borrowed from the transaction.
+    /// The name the edit was given, of a symbolic ref too when it is the
+    /// ref that one names that was refused. Borrowed from the transaction.
     name: []const u8,
     reason: Rejection,
     /// git's words for it, owned by the transaction.
@@ -352,7 +353,7 @@ pub fn reject(tx: anytype, index: usize, reason: Rejection, comptime format: []c
     const detail = try tx.gpa.print(format, args);
     errdefer tx.gpa.free(detail);
     const edit = &tx.edits.items[index];
-    try tx.rejected.append(tx.gpa, .{ .name = edit.name, .reason = reason, .detail = detail });
+    try tx.rejected.append(tx.gpa, .{ .name = originalName(tx, index), .reason = reason, .detail = detail });
     edit.rejected = true;
 }
 
