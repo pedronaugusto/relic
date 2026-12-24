@@ -735,19 +735,12 @@ pub const Notes = struct {
                 var lines: std.ArrayList([]const u8) = .empty;
                 defer lines.deinit(t.gpa);
                 var held: [2]?[]u8 = .{ null, null };
-                defer for (held) |h| if (h) |b| t.gpa.free(b);
-                for ([_]Oid{ cur.*, new }, 0..) |oid, k| {
+                defer for (held) |h| if (h) |b| t.repo.objectDatabase().allocator().free(b);
+                for ([_]Oid{ cur.*, new }, &held) |oid, *slot| {
                     if (oid.isZero()) continue;
-                    const found = t.repo.objectDatabase().read(io, oid) catch |err| switch (err) {
-                        error.ObjectNotFound => return error.CombineFailed,
-                        else => |e| return e,
-                    };
-                    if (found.type != .blob) {
-                        t.repo.objectDatabase().allocator().free(found.bytes);
-                        return error.CombineFailed;
-                    }
-                    held[k] = found.bytes;
-                    var it = std.mem.splitScalar(u8, found.bytes, '\n');
+                    const bytes = (try t.readBlob(io, oid)) orelse return error.CombineFailed;
+                    slot.* = bytes;
+                    var it = std.mem.splitScalar(u8, bytes, '\n');
                     while (it.next()) |line| if (line.len != 0) try lines.append(t.gpa, line);
                 }
                 byte_order.bytes([]const u8, lines.items);
@@ -2181,6 +2174,41 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
             }
         }
     }.inFormat);
+}
+
+test "a note combined line by line is freed by the allocator that read it, in a merge and in a rewrite's copy" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Neither allocator may be given what the other one made.
+    var repo_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    {
+        var repo = try Repository.create(repo_gpa.allocator(), io, tmp.dir, .{ .default_branch = "main", .bare = true });
+        defer repo.deinit(io);
+        const gpa = std.testing.allocator;
+        const db = repo.objectDatabase();
+        const old = try db.write(io, .blob, "old\n");
+        const new = try db.write(io, .blob, "new\n");
+        inline for (.{ .{ default_ref, "b\na\n" }, .{ "refs/notes/other", "c\na\n" } }) |side| {
+            for ([_]Oid{ old, new }) |o| _ = try add(gpa, io, &repo, o, .{ .hooks = null, .who = fixture_who, .ref = side[0], .contents = &.{.{ .text = side[1] }} });
+        }
+        var outcome = try merge(gpa, io, &repo, "other", .{ .hooks = null, .who = fixture_who, .strategy = .cat_sort_uniq });
+        outcome.deinit();
+        const merged = (try show(gpa, io, &repo, null, old)).?;
+        defer gpa.free(merged);
+        try std.testing.expectEqualStrings("a\nb\nc\n", merged);
+
+        _ = try add(gpa, io, &repo, new, .{ .hooks = null, .who = fixture_who, .force = true, .contents = &.{.{ .text = "z\n" }} });
+        _ = try repo.writeConfig(io, .local, &.{
+            .{ .set = .{ .name = "notes.rewriteRef", .value = default_ref } },
+            .{ .set = .{ .name = "notes.rewriteMode", .value = "cat_sort_uniq" } },
+        }, .{});
+        try copyForRewrite(gpa, io, &repo, &.{.{ .old = old, .new = new }}, .{ .command = .amend, .who = fixture_who, .hooks = null });
+        const copied = (try show(gpa, io, &repo, null, new)).?;
+        defer gpa.free(copied);
+        try std.testing.expectEqualStrings("a\nb\nc\nz\n", copied);
+    }
+    try expect.equal(0, repo_gpa.deinit());
 }
 
 test "fuzz: any tree reads as notes or a named error, and edits keep exactly the notes a map keeps" {
