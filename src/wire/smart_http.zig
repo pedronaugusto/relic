@@ -413,7 +413,7 @@ const FilesEngine = struct {
         defer h.comeHome();
         const res = try h.get(suffix);
         if (res.status == .not_found) return null;
-        try h.checkStatus(res);
+        try h.checkStatus(.get, res);
         return responseEnd(res.readerBuffered(h.io, h.body_buffer), res);
     }
 
@@ -1372,7 +1372,7 @@ const Http = struct {
             }
             if (res.status == .unauthorized) {
                 reauths += 1;
-                try h.authorizeAgain(res, authorization != null, reauths);
+                try h.authorizeAgain(.get, res, authorization != null, reauths);
                 continue;
             }
             if (res.status.class() == .success) try h.accepted(authorization != null);
@@ -1385,9 +1385,9 @@ const Http = struct {
     /// tells to try again answer it: a credential filled for the next
     /// request, or the refusal, when the request `carried` one or nobody
     /// has any. `attempts` is how many were answered 401, three at most.
-    fn authorizeAgain(h: *Http, res: *uplink.Response, carried: bool, attempts: u8) Error!void {
+    fn authorizeAgain(h: *Http, asked: Asked, res: *uplink.Response, carried: bool, attempts: u8) Error!void {
         try h.keepChallenges(&res.headers);
-        const said = try h.serverText(res);
+        const refused: Refused = .{ .asked = asked, .status = 401, .said = try h.serverText(res) };
         if (carried) {
             // A conversation a helper said goes on (`continue=1`) asks it
             // again; any other credential is refused.
@@ -1395,21 +1395,21 @@ const Http = struct {
                 h.credentials.reject(h.io, h.credentialOptions()) catch |err| switch (err) {
                     // No program may be told of it, so none gave it.
                     error.ProgramsNotGranted => {},
-                    else => return h.authFailed(err, .refused, 401, said),
+                    else => return h.authFailed(err, .refused, refused),
                 };
-                return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
+                return h.authFailed(error.AuthenticationFailed, .refused, refused);
             }
             h.credentials.nextRound();
         }
-        if (attempts > 2) return h.authFailed(error.AuthenticationFailed, .refused, 401, said);
+        if (attempts > 2) return h.authFailed(error.AuthenticationFailed, .refused, refused);
         const filled = h.credentials.fill(h.io, h.credentialOptions()) catch |err| {
             return h.authFailed(err, switch (err) {
                 error.CredentialHelperQuit => .helper_quit,
                 error.ProgramsNotGranted => .programs_not_granted,
                 else => .no_credential,
-            }, 401, said);
+            }, refused);
         };
-        if (!filled) return h.authFailed(error.AuthenticationFailed, .declined, 401, said);
+        if (!filled) return h.authFailed(error.AuthenticationFailed, .declined, refused);
     }
 
     /// A request succeeded: the helpers are told of the credential it
@@ -1568,17 +1568,35 @@ const Http = struct {
         return out.written();
     }
 
+    /// How the server was asked: a `GET` of the advertisement or a file, or
+    /// a `POST` to the service.
+    const Asked = enum { get, post };
+
+    /// A refusal: how the server was asked, its status, and the text that
+    /// came with it, empty when none did.
+    const Refused = struct { asked: Asked, status: u16, said: []const u8 };
+
+    /// Keep what a refusal is told with. For a `POST` that is git's `RPC
+    /// failed; HTTP 413`, and then the server's text, which git leaves out;
+    /// for a `GET` the text alone, or the status when there is none.
+    fn tell(h: *Http, refused: Refused) Allocator.Error!void {
+        const arena = h.arena.allocator();
+        const said = std.mem.trim(u8, refused.said, " \t\r\n");
+        h.connection.setMessage(switch (refused.asked) {
+            .get => if (said.len != 0) said else try arena.print("HTTP {d}", .{refused.status}),
+            .post => try arena.print("RPC failed; HTTP {d}{s}{s}", .{ refused.status, if (said.len != 0) ": " else "", said }),
+        });
+    }
+
     /// End with `err`, describing it in the caller's `auth_failure`.
-    fn authFailed(h: *Http, err: anyerror, reason: auth.Failure.Reason, status: u16, said: []const u8) Error {
-        const trimmed = std.mem.trim(u8, said, " \t\r\n");
-        var status_buf: [16]u8 = undefined;
-        h.connection.setMessage(if (trimmed.len != 0) trimmed else std.mem.print(&status_buf, "HTTP {d}", .{status}) catch "HTTP");
+    fn authFailed(h: *Http, err: anyerror, reason: auth.Failure.Reason, refused: Refused) Error {
         // A description that runs out of memory is that failure, returned
         // in place of the error it could not describe.
+        h.tell(refused) catch |e| return e;
         if (h.options.auth_failure) |described| {
             described.begin(h.gpa, reason, h.credentials.url.scheme, h.credentials.url.raw) catch |e| return e;
-            described.status = status;
-            described.setServerMessage(said) catch |e| return e;
+            described.status = refused.status;
+            described.setServerMessage(refused.said) catch |e| return e;
             h.credentials.describeFailure(described, h.options.prompt != null) catch |e| return e;
         }
         return switch (err) {
@@ -1595,21 +1613,19 @@ const Http = struct {
         };
     }
 
-    fn checkStatus(h: *Http, res: *uplink.Response) Error!void {
+    /// Refuse any answer but a 200, by its status and in the server's words.
+    fn checkStatus(h: *Http, asked: Asked, res: *uplink.Response) Error!void {
         const status = @backingInt(res.status);
         switch (res.status) {
             .ok => return,
             .unauthorized, .forbidden => {
                 if (res.status == .unauthorized) try h.keepChallenges(&res.headers);
-                const said = try h.serverText(res);
-                return h.authFailed(error.AuthenticationFailed, if (status == 403) .forbidden else .refused, status, said);
+                return h.authFailed(error.AuthenticationFailed, if (status == 403) .forbidden else .refused, .{ .asked = asked, .status = status, .said = try h.serverText(res) });
             },
             .proxy_auth_required => return h.rejectProxy(),
             else => {
-                const said = std.mem.trim(u8, try h.serverText(res), " \t\r\n");
-                var buf: [32]u8 = undefined;
-                const text = if (said.len != 0) said else std.mem.print(&buf, "HTTP {d}", .{status}) catch "HTTP";
-                return h.fail(if (res.status == .not_found) error.RepositoryNotFound else error.HttpStatus, text);
+                try h.tell(.{ .asked = asked, .status = status, .said = try h.serverText(res) });
+                return if (res.status == .not_found) error.RepositoryNotFound else error.HttpStatus;
             },
         }
     }
@@ -1624,7 +1640,7 @@ const Http = struct {
         var suffix_buf: [64]u8 = undefined;
         const suffix = std.mem.print(&suffix_buf, "/info/refs?service={s}", .{h.service.name()}) catch aegis.assert.never("the longest service name, git-upload-archive, makes 37 bytes");
         const res = try h.get(suffix);
-        try h.checkStatus(res);
+        try h.checkStatus(.get, res);
         var expected_buf: [64]u8 = undefined;
         const expected = std.mem.print(&expected_buf, "application/x-{s}-advertisement", .{h.service.name()}) catch aegis.assert.never("the longest service name, git-upload-archive, makes 46 bytes");
         if (!hasType(res, expected)) {
@@ -1706,8 +1722,8 @@ const Http = struct {
         }
         return streamPost(h, w, data, splat) catch {
             // Why a write failed is `finish`'s answer, a cancel among the
-            // reasons, kept for `failure`.
-            h.write_error = if (h.finishStreaming()) |_| error.ConnectionFailed else |err| err;
+            // reasons, or the server's refusal, kept for `failure`.
+            h.write_error = if (h.finishStreaming()) |_| h.fail(error.ConnectionFailed, "write failed") else |err| err;
             return error.WriteFailed;
         };
     }
@@ -1726,15 +1742,18 @@ const Http = struct {
         return consumed + pattern.len * splat;
     }
 
-    /// End the streamed request: its response in flight, or why it failed.
-    /// A write to it that failed is answered here, as uplink's `finish`
-    /// answers it, a cancel among the reasons.
+    /// End the streamed request: its successful answer in flight, or why it
+    /// failed. The server may answer before the whole of it is sent, and
+    /// uplink then drops the rest. A write to it that failed is answered
+    /// here, as uplink's `finish` answers it: by the answer that came before
+    /// it, or by its reason, a cancel among them.
     fn finishStreaming(h: *Http) Error!void {
         const s = &h.streaming.?;
         const finished = s.finish(h.io);
         s.deinit(h.io);
         h.streaming = null;
         h.in_flight = finished catch |err| return h.clientFailed(err);
+        try h.checkStatus(.post, &h.in_flight.?);
     }
 
     /// Begin a request too large to send whole. It cannot be sent again,
@@ -1779,10 +1798,10 @@ const Http = struct {
             const res = &h.in_flight.?;
             if (res.status == .unauthorized) {
                 refusals += 1;
-                try h.authorizeAgain(res, authorization != null, refusals);
+                try h.authorizeAgain(.post, res, authorization != null, refusals);
                 continue;
             }
-            try h.checkStatus(res);
+            try h.checkStatus(.post, res);
             return h.accepted(authorization != null);
         }
     }
@@ -1799,11 +1818,10 @@ const Http = struct {
     fn responseInner(h: *Http) Error!*Io.Reader {
         if (h.write_error) |err| return err;
         if (h.streaming) |*s| {
-            const wrote = s.writer().writeAll(h.post.buffered());
+            // glint-ignore: Z026 -- `finishStreaming` says why it failed, or has the answer that came before
+            if (s.writer().writeAll(h.post.buffered())) |_| {} else |_| {}
             h.post.end = 0;
             try h.finishStreaming();
-            wrote catch return h.fail(error.ConnectionFailed, "write failed");
-            try h.checkStatus(&h.in_flight.?);
         } else {
             const body = h.post.buffered();
             if (h.service == .upload_pack and body.len > gzip_threshold) {
