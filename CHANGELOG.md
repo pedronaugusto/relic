@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
+- `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
 
 ### Changed
 
@@ -171,6 +172,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The person's `~/.config/git/ignore` and `~/.config/git/attributes` are read while `core.excludesFile` and `core.attributesFile` are unset, as git reads them, so an add, a status and a clean take the same files as git. `Repository.ignoreSources` names the ignore file too. They are found through `config.Sources.xdg_dir`.
 - With `attr.tree` set, `worktree.addAll` and `worktree.status` take the attributes of that tree alone through the whole walk, as git does, and the same `WorktreeState` keeps them for the next call: `patterns.attributes.Attrs.addDirectory` reads no file and `popTo` drops no level then.
 - A walk reads the `.gitattributes` there are now: `patterns.attributes.Attrs.addDirectory` lets go of what a diff or a status with a file monitor had entered, which outranked an edited file, so an add could store a blob under the old rules.
+- A `.gitattributes`, an `info/attributes` or a `core.attributesFile` the process may not read counts as absent, as git counts it, where it failed the whole status, add or checkout.
 
 ## [0.31.1] - 2026-12-23
 
