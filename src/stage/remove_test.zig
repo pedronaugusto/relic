@@ -563,3 +563,23 @@ test "rm leaves what lies outside the sparse cone, unless asked, as git's does" 
         try compare(&theirs, &ours, n, case);
     }
 }
+
+test "rm leaves a file outside the sparse cone that is on the disk after all, unless asked, as git's does" {
+    const cases = [_]Case{
+        .{ .args = &.{"out/o.txt"}, .options = .{ .pathspecs = &.{"out/o.txt"}, .grants = .none } },
+        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"}, .grants = .none } },
+        .{ .args = &.{ "out/o.txt", ":!keep" }, .options = .{ .pathspecs = &.{ "out/o.txt", ":!keep" }, .grants = .none } },
+        .{ .args = &.{ "--sparse", "out/o.txt" }, .options = .{ .pathspecs = &.{"out/o.txt"}, .sparse = true, .grants = .none } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try sparse();
+        defer theirs.deinit();
+        var ours = try sparse();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try repo.writeFile(io, "out/o.txt", "first\n");
+            try repo.exec(io, &.{ "update-index", "--no-skip-worktree", "out/o.txt" });
+        }
+        try compare(&theirs, &ours, n, case);
+    }
+}

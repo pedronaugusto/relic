@@ -7,7 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const repo_mod = @import("../repo/repo.zig");
 const sparse = @import("../patterns.zig").sparse;
-const sparse_checkout = @import("../worktree/sparse_checkout.zig");
+const config_mod = @import("../config/config.zig");
 const Repository = repo_mod.Repository;
 
 /// The sparse-checkout patterns, asked as git's `path_in_sparse_checkout`
@@ -17,15 +17,17 @@ pub const Cone = struct {
     /// `core.sparseCheckout` with `core.sparseCheckoutCone`.
     cone_mode: bool,
 
-    pub const LoadError = sparse_checkout.Error || sparse.Error;
+    pub const LoadError = repo_mod.Error || config_mod.ValueError || sparse.Error;
 
     /// What the repository's settings and `info/sparse-checkout` say now.
     pub fn load(gpa: Allocator, io: Io, repo: *Repository) LoadError!Cone {
-        const settings = try sparse_checkout.settings(io, repo);
-        if (!settings.enabled) return .{ .patterns = null, .cone_mode = false };
+        _ = try repo.refreshConfig(io, .{});
+        const config = repo.configuration();
+        if (!try config.getBool("core.sparsecheckout", false)) return .{ .patterns = null, .cone_mode = false };
+        const cone_mode = try config.getBool("core.sparsecheckoutcone", false);
         return .{
-            .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{ .case_fold = repo.settings().ignore_case, .cone = settings.cone }),
-            .cone_mode = settings.cone,
+            .patterns = try sparse.Patterns.load(gpa, io, repo.gitDirectory(), .{ .case_fold = repo.settings().ignore_case, .cone = cone_mode }),
+            .cone_mode = cone_mode,
         };
     }
 

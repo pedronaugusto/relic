@@ -20,6 +20,8 @@ const fs = @import("../fs/fs.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const odb_mod = @import("../odb/odb.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
+const Cone = @import("cone.zig").Cone;
 const submodule = @import("../submodule/submodule.zig");
 const Repository = repo_mod.Repository;
 const Index = index_mod.Index;
@@ -84,7 +86,7 @@ pub const Outcome = struct {
 
 /// Failures of `remove`.
 pub const Error = repo_mod.Error || Repository.LockIndexError || Repository.WriteIndexError || checkout.Error || pathspec_mod.Error ||
-    submodule.Error || sparse_index.Error || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError || error{
+    submodule.Error || sparse_index.Error || sparse_checkout.UnmarkPresentError || Cone.LoadError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError || error{
     /// No pathspec: git's "No pathspec was given".
     NoPathspec,
     /// A pathspec that names no entry, without `ignore_unmatch`: git's
@@ -115,6 +117,9 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const index = &locked.index;
+    var cone: Cone = try .load(gpa, io, repo);
+    defer cone.deinit();
+    _ = try sparse_checkout.unmarkPresent(io, repo, index);
     try sparse_index.expand(gpa, io, index, repo.objectDatabase(), null);
     const wt: ?Io.Dir = repo.workDirectory();
 
@@ -123,12 +128,13 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     @memset(seen, .none);
     var picked: std.ArrayList(Picked) = .empty;
     // `matches_skip_worktree`: which pathspecs an entry out of the cone
-    // answers.
+    // answers. One is out by the patterns too, though a file there took its
+    // mark away.
     const sparse_seen = try arena.alloc(pathspec_mod.How, spec.items.len);
     @memset(sparse_seen, .none);
     for (index.items(), 0..) |entry, i| {
         if (i > 0 and std.mem.eql(u8, index.items()[i - 1].path, entry.path)) continue;
-        if (!options.sparse and entry.skip_worktree) {
+        if (!options.sparse and (entry.skip_worktree or !cone.includes(entry.path, false))) {
             _ = spec.howSeen(entry.path, .{}, sparse_seen);
             continue;
         }
