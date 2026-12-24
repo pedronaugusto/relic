@@ -11,7 +11,9 @@
 //! 404 the server's alternates are read, once, and asked in turn; failing
 //! that, or on any other failure, the pack `objects/info/packs` names that
 //! holds it is downloaded and indexed, at the repository and then at each
-//! alternate. Nothing is pushed and no depth is taken, as git's dumb
+//! alternate. An index that cannot be had or read is passed over, and a
+//! listing or a pack that cannot leaves the object to the next place.
+//! Nothing is pushed and no depth is taken, as git's dumb
 //! transport neither pushes (git does over WebDAV) nor deepens.
 
 const std = @import("std");
@@ -106,6 +108,9 @@ pub const Remote = struct {
         /// The packs `objects/info/packs` lists, each with its index, once
         /// read; a pack fetched is taken off.
         packs: ?std.ArrayList(Listed) = null,
+        /// What the last pack listed there without an index to be had or
+        /// read failed with.
+        passed_over: ?ErrorNamespace.Error = null,
     };
 
     const Listed = struct {
@@ -151,6 +156,7 @@ pub const Remote = struct {
     const fetchObject = fetchObjectImpl;
     const fromPack = fromPackImpl;
     const readPacks = readPacksImpl;
+    const readIndex = readIndexImpl;
     const readAlternates = readAlternatesImpl;
     const alternateAllowed = alternateAllowedImpl;
     const warn = warnImpl;
@@ -596,9 +602,9 @@ const Loose = enum { written, corrupt };
 fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: index_pack.Options, fetched: *Remote.Fetched) Self.Error!void {
     // Loose, at the repository and on a 404 at each alternate in turn.
     var corrupt = false;
-    // What a loose request failed with, a 404 aside: as git, the packs are
-    // asked for it all the same, and it is why the object is not had when
-    // none holds it.
+    // What a request last failed with, a 404 aside: as git, the packs are
+    // asked for the object all the same, and each place in turn, and it is
+    // why the object is not had when none gives it.
     var refused: ?Self.Error = null;
     var i: usize = 0;
     // The repository's request, when it was begun early.
@@ -650,9 +656,15 @@ fn fetchObjectImpl(r: *Remote, io: Io, db: *odb_mod.Odb, oid: Oid, receive: inde
     // Packed, at each base in turn, the alternates read after the first.
     i = 0;
     while (i < r.bases.items.len) : (i += 1) {
-        if (try r.fromPack(io, db, i, oid, receive)) {
-            fetched.packs += 1;
-            return;
+        if (r.fromPack(io, db, i, oid, receive)) |brought| {
+            if (brought) {
+                fetched.packs += 1;
+                return;
+            }
+            if (r.bases.items[i].passed_over) |err| refused = err;
+        } else |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| refused = e,
         }
         try r.readAlternates(io);
     }
@@ -730,16 +742,15 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd) Self.E
 
 /// The pack at base `i` that holds `oid`, downloaded and indexed through
 /// index-pack, as git's `http_fetch_pack`; `false` when no pack there
-/// holds it.
+/// holds it. The pack is taken off the list once it is here: one that could
+/// not be had is asked for again for the next object, as git asks.
 fn fromPackImpl(r: *Remote, io: Io, db: *odb_mod.Odb, i: usize, oid: Oid, receive: index_pack.Options) Self.Error!bool {
     try r.readPacks(io, i);
     const list = &r.bases.items[i].packs.?;
     const at = for (list.items, 0..) |listed, n| {
         if (try listed.index.find(oid) != null) break n;
     } else return false;
-    var listed = list.orderedRemove(at);
-    defer listed.index.deinit();
-    const path = try std.mem.concat(r.arena.allocator(), u8, &.{ "/objects/pack/", listed.name, ".pack" });
+    const path = try std.mem.concat(r.arena.allocator(), u8, &.{ "/objects/pack/", list.items[at].name, ".pack" });
     const files = r.filesOf(i);
     const body = (try files.get(path)) orelse return false;
     var received = db.receivePack(io, body.reader(), receive) catch |err| {
@@ -748,13 +759,18 @@ fn fromPackImpl(r: *Remote, io: Io, db: *odb_mod.Odb, i: usize, oid: Oid, receiv
     };
     // git's `index-pack --stdin` keeps nothing.
     if (received.keep) |*token| token.deinit(io);
+    var listed = list.orderedRemove(at);
+    listed.index.deinit();
     // The walk asks for what the pack holds next: it is to be found.
     try db.refresh(io);
     return true;
 }
 
 /// `objects/info/packs` at base `i`, once, and the index of each pack it
-/// names, verified (git's `fetch_indices`). A 404 lists none.
+/// names, verified (git's `fetch_indices`). A 404 lists none; a listing that
+/// fails otherwise is asked for again for the next object. A pack whose
+/// index cannot be had or read is passed over, as git passes it over: a
+/// stale listing names packs that are gone.
 fn readPacksImpl(r: *Remote, io: Io, i: usize) Self.Error!void {
     _ = io;
     if (r.bases.items[i].packs != null) return;
@@ -773,15 +789,25 @@ fn readPacksImpl(r: *Remote, io: Io, i: usize) Self.Error!void {
         const name = line["P ".len .. line.len - ".pack".len];
         if (name.len != "pack-".len + r.kind.hexLen()) continue;
         const path = try std.mem.concat(a, u8, &.{ "/objects/pack/", name, ".idx" });
-        const body = (try files.get(path)) orelse continue;
-        const bytes = try readWhole(r.gpa, body);
-        const index = pack.Index.parse(r.gpa, r.kind, bytes) catch |err| {
-            r.gpa.free(bytes);
-            return err;
+        const listed_name = try a.dupe(u8, name);
+        try list.ensureUnusedCapacity(r.gpa, 1);
+        const index = r.readIndex(files, path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| {
+                r.bases.items[i].passed_over = e;
+                continue;
+            },
         };
-        try list.append(r.gpa, .{ .name = try a.dupe(u8, name), .index = index });
+        list.appendAssumeCapacity(.{ .name = listed_name, .index = index orelse continue });
     }
     r.bases.items[i].packs = list;
+}
+
+/// The pack index at `path`, `null` where there is none.
+fn readIndexImpl(r: *Remote, files: *smart_http.Files, path: []const u8) Self.Error!?pack.Index {
+    const body = (try files.get(path)) orelse return null;
+    // `parse` takes the bytes, whether it reads them or not.
+    return try pack.Index.parse(r.gpa, r.kind, try readWhole(r.gpa, body));
 }
 
 /// The alternates the repository names, once: `objects/info/http-alternates`,
