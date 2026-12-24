@@ -189,6 +189,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `core.sharedRepository` reaches `rr-cache`, each conflict's directory in it and the recorded resolution, and the `info` directories `maintenance.updateServerInfo` makes, as in git. Another user of a shared repository could record no resolution there, and a merge that stopped on a new conflict returned an error once it had been written.
 - rerere drops the recorded conflict of a file whose markers it can no longer read, as git does. It kept the text before them as the conflict, which the next resolution was then paired with and tried on every later conflict of that name.
 - A merge that runs out of memory opening a submodule both sides moved is `error.OutOfMemory`. It took the submodule for one not checked out, reported a conflict where the gitlink could have moved forward, and could leak.
+- `submodule.update` stops at a submodule whose `reference-transaction` hook refuses to have `HEAD` moved, as git does. It went on and checked out the submodules after it.
+- `submodule.UpdateOptions.hook_failure` and `refusal` say which hook stopped an update and in which submodule for every hook that can: `reference-transaction`, and those of a merge and a rebase, with the update's own runner or one granted. They stayed empty for all but `post-checkout`. A hook that stops `submodule.createBranches` or a `submodule.Mover` inside a submodule is in the `failure` of the runner given.
 
 ## [0.31.1] - 2026-12-23
 

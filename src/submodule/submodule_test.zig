@@ -1398,6 +1398,13 @@ fn recordUpstream(f: *Fixture, io: Io, path: []const u8, bytes: []const u8) !voi
 /// The hooks `names` in the repository of the clone's submodule `lib`, each
 /// logging to `log`.
 fn logHooks(c: *Clone, gpa: Allocator, io: Io, log: []const u8, names: []const []const u8) !void {
+    const data = try gpa.print("{s}\n", .{log});
+    defer gpa.free(data);
+    for (names) |name| try libHook(c, gpa, io, name, "log_run", data);
+}
+
+/// The hook `name` in the repository of the clone's submodule `lib`.
+fn libHook(c: *Clone, gpa: Allocator, io: Io, name: []const u8, action: []const u8, data: []const u8) !void {
     var lib = c.git;
     lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
     defer lib.dir.close(io);
@@ -1405,13 +1412,9 @@ fn logHooks(c: *Clone, gpa: Allocator, io: Io, log: []const u8, names: []const [
     defer gpa.free(git_dir);
     var dir = try Io.Dir.cwd().openDir(io, git_dir, .{});
     defer dir.close(io);
-    const data = try gpa.print("{s}\n", .{log});
-    defer gpa.free(data);
-    for (names) |name| {
-        const path = try gpa.print("hooks/{s}", .{name});
-        defer gpa.free(path);
-        try testgit.fixtureHook(gpa, io, dir, path, "log_run", data);
-    }
+    const path = try gpa.print("hooks/{s}", .{name});
+    defer gpa.free(path);
+    try testgit.fixtureHook(gpa, io, dir, path, action, data);
 }
 
 /// Whether a hook that logs to `name` in `dir` ran.
@@ -1475,6 +1478,123 @@ test "a merge and a rebase inside a submodule run the update's hooks when their 
         });
         try expect.equal(@as(u32, 1), outcome.updated);
         try expect.equal(granted != .none, try hookRan(io, c.owner.dir, "hook.log"));
+    };
+}
+
+test "a hook that refuses a merge or a rebase inside a submodule is named with the submodule, by whichever runner it ran" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { strategy: gitmodules_mod.Update, hook: []const u8 };
+    for ([_]Case{ .{ .strategy = .merge, .hook = "pre-merge-commit" }, .{ .strategy = .rebase, .hook = "pre-rebase" } }) |case| for ([_]bool{ false, true }) |own| {
+        errdefer std.debug.print("{s}, own {}\n", .{ case.hook, own });
+        var f = try Fixture.init(gpa, io);
+        defer f.deinit();
+        var env = try testgit.datedEnv(gpa, who.when_secs);
+        defer env.deinit();
+        var c = try Clone.init(gpa, io, &f.super, true);
+        defer c.deinit(io);
+        try recordUpstream(&f, io, "u.txt", "upstream\n");
+        {
+            var lib = c.git;
+            lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+            defer lib.dir.close(io);
+            try lib.exec(io, &.{ "checkout", "-q", "-b", "work" });
+            try lib.writeFile(io, "l.txt", "local\n");
+            try lib.exec(io, &.{ "commit", "-q", "-am", "local" });
+            try lib.exec(io, &.{ "fetch", "-q", "origin" });
+        }
+        try c.git.exec(io, &.{ "pull", "-q", "--no-rebase", "--no-recurse-submodules", "origin" });
+        try libHook(&c, gpa, io, case.hook, "status", "3\n");
+
+        var repo = try c.open(gpa, io);
+        defer repo.deinit(io);
+        const programs: program.Programs = .{ .environ = &env };
+        var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+        defer runner.deinit();
+        const grants: ?Grants = if (own) .{ .programs = null, .hooks = &runner, .filters = .none } else null;
+        var refusal: submodule.Refusal = .{};
+        var failure: hooks_mod.Failure = .{};
+        try expect.failure(error.HookRejected, submodule.update(gpa, io, &repo, .{
+            .strategy = case.strategy,
+            .who = who,
+            .merge = .{ .who = who, .grants = grants },
+            .rebasing = .{ .who = who, .grants = grants },
+            .programs = programs,
+            .hooks = .{ .output = .ignore },
+            .hook_failure = &failure,
+            .refusal = &refusal,
+        }));
+        try testing.expectEqualStrings("vendor/lib", refusal.path());
+        try testing.expectEqualStrings(case.hook, refusal.setting());
+        try testing.expectEqualStrings(case.hook, failure.event());
+        try expect.equal(@as(?u32, 3), failure.status());
+        if (own) try testing.expectEqualStrings(case.hook, runner.failure.event());
+    };
+}
+
+test "an update stops at a submodule whose reference-transaction hook refuses its HEAD, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var built = try testgit.Repo.init(gpa, io, &.{});
+    defer built.deinit();
+    for ([_][]const u8{ "a", "b" }) |name| {
+        const file = try gpa.print("{s}/f", .{name});
+        defer gpa.free(file);
+        const url = try gpa.print("./{s}", .{name});
+        defer gpa.free(url);
+        try built.exec(io, &.{ "init", "-q", "-b", "main", name });
+        try built.writeFile(io, file, "1\n");
+        try built.exec(io, &.{ "-C", name, "add", "-A" });
+        try built.exec(io, &.{ "-C", name, "commit", "-q", "-m", "one" });
+        try built.exec(io, &.{ "submodule", "add", "-q", url, name });
+        try built.writeFile(io, file, "2\n");
+        try built.exec(io, &.{ "-C", name, "commit", "-q", "-am", "two" });
+        try built.exec(io, &.{ "add", name });
+    }
+    try built.exec(io, &.{ "submodule", "absorbgitdirs" });
+    try built.exec(io, &.{ "commit", "-q", "-m", "both at two" });
+    for ([_][]const u8{ "a", "b" }) |name| try built.exec(io, &.{ "-C", name, "checkout", "-q", "--detach", "HEAD~1" });
+
+    var theirs = try testgit.Repo.copyOf(gpa, io, &built);
+    defer theirs.deinit();
+    var ours = try testgit.Repo.copyOf(gpa, io, &built);
+    defer ours.deinit();
+    for ([_]*testgit.Repo{ &theirs, &ours }) |g| {
+        try testgit.fixtureHook(gpa, io, g.dir, ".git/modules/a/hooks/reference-transaction", "status", "1\n");
+        g.defaults = &testgit.settings_with_hooks;
+    }
+    theirs.report_failures = false;
+    try expect.failure(error.GitFailed, theirs.exec(io, &.{ "submodule", "update", "-q" }));
+
+    var repo = try Repository.open(gpa, io, ours.dir, .{ .discover = false });
+    defer repo.deinit(io);
+    var refusal: submodule.Refusal = .{};
+    var failure: hooks_mod.Failure = .{};
+    var failed: submodule.Failed = .init(gpa);
+    defer failed.deinit();
+    try expect.failure(error.HookRejected, submodule.update(gpa, io, &repo, .{
+        .who = who,
+        .programs = .{ .environ = ours.environMap() },
+        .hooks = .{ .output = .ignore },
+        .hook_failure = &failure,
+        .refusal = &refusal,
+        .failed = &failed,
+    }));
+    try testing.expectEqualStrings("a", refusal.path());
+    try testing.expectEqualStrings("reference-transaction", failure.event());
+    try expect.equal(@as(?u32, 1), failure.status());
+    // Not one the update went on past: `b` is where it was.
+    try expect.equal(@as(usize, 0), failed.items.items.len);
+    for ([_][]const u8{ "a", "b" }) |name| for ([_][]const []const u8{ &.{ "log", "-1", "--format=%s" }, &.{ "status", "--porcelain" } }) |args| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "-C", name });
+        try argv.appendSlice(gpa, args);
+        const wanted = try theirs.run(io, argv.items);
+        defer gpa.free(wanted);
+        const found = try ours.run(io, argv.items);
+        defer gpa.free(found);
+        try testing.expectEqualStrings(wanted, found);
     };
 }
 
