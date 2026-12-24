@@ -281,7 +281,9 @@ pub const MoveInputs = struct {
 /// and the working tree moved from the tree `old` to the tree `new`, what
 /// the index stages beyond `old` kept. A path the move changes must be in
 /// the index as `old` has it, and moves, or as `new` has it, and is left;
-/// staged as neither, it is `error.DirtyIndex`. Everything the move would
+/// staged as neither, it is `error.DirtyIndex`, and so is a file staged
+/// where the move needs a directory, or under a path it makes a file: git
+/// drops that one without a word. Everything the move would
 /// overwrite is checked first, by the rules a merge keeps. Nothing about
 /// `HEAD` or any ref moves here.
 pub fn fastForward(
@@ -382,7 +384,32 @@ fn desiredChanges(gpa: Allocator, arena: Allocator, io: Io, db: *odb_mod.Odb, in
         }
         try desired.put(arena, try arena.dupe(u8, change.path()), want);
     }
+    if (sides.merged.two_way) if (stagedAcross(index, &desired)) |path| {
+        if (blocked) |b| b.set(path);
+        return error.DirtyIndex;
+    };
     return desired;
+}
+
+/// The first entry of `index` that stays where `desired` puts a path that
+/// cannot be beside it, a file above that path or a file under it, or
+/// `null`.
+fn stagedAcross(index: *const Index, desired: *const Desired) ?[]const u8 {
+    for (desired.keys(), desired.values()) |path, want| {
+        if (want == null) continue;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+            if (index.find(path[0..slash])) |entry| if (stays(desired, entry.path)) return entry.path;
+        }
+        for (index.under(path)) |entry| if (stays(desired, entry.path)) return entry.path;
+    }
+    return null;
+}
+
+/// Whether the move leaves the entry at `path`.
+fn stays(desired: *const Desired, path: []const u8) bool {
+    const want = desired.get(path) orelse return true;
+    return want != null;
 }
 
 /// git's `same`: both absent, or both there with one mode and object.
@@ -1295,6 +1322,45 @@ fn mergeSide(gpa: Allocator, io: Io, r: *@import("../testing/git.zig").Repo, for
     errdefer outcome.deinit();
     try locked.commit(io);
     return outcome;
+}
+
+test "a fast-forward that has no room for a staged file is refused before anything moves" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { staged: []const u8, theirs: []const u8, on_disk: bool };
+    for ([_]Case{
+        .{ .staged = "notes", .theirs = "notes/a", .on_disk = true },
+        .{ .staged = "notes", .theirs = "notes/a", .on_disk = false },
+        .{ .staged = "notes/b/c", .theirs = "notes", .on_disk = true },
+        .{ .staged = "notes/b/c", .theirs = "notes", .on_disk = false },
+    }) |case| {
+        var r = try testgit.Repo.init(gpa, io, &.{});
+        defer r.deinit();
+        try r.writeFile(io, "README", "base\n");
+        try r.writeFile(io, "old", "base\n");
+        try r.exec(io, &.{ "add", "-A" });
+        try r.exec(io, &.{ "commit", "-qm", "base" });
+        try r.exec(io, &.{ "checkout", "-qb", "side" });
+        try r.writeFile(io, "README", "theirs\n");
+        try r.writeFile(io, case.theirs, "theirs\n");
+        try r.exec(io, &.{ "rm", "-q", "old" });
+        try r.exec(io, &.{ "add", "-A" });
+        try r.exec(io, &.{ "commit", "-qm", "theirs" });
+        try r.exec(io, &.{ "checkout", "-q", "main" });
+        try r.writeFile(io, case.staged, "mine\n");
+        try r.exec(io, &.{ "add", case.staged });
+        if (!case.on_disk) try r.dir.deleteTree(io, "notes");
+        const before = try r.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(before);
+
+        var blocked: Blocked = .{};
+        try expect.failure(error.DirtyIndex, mergeSide(gpa, io, &r, true, &blocked));
+        try std.testing.expectEqualStrings(case.staged, blocked.path());
+        const after = try r.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
 }
 
 test "a merge asks a file marked skip-worktree for changes, and moves an unchanged one, as git's does" {

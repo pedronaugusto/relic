@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.sparse_checkout.unmarkPresent`: in a sparse checkout, the entries whose file is on the disk after all lose their `skip-worktree` mark, as git reads an index.
 - `worktree.engine.CheckoutOptions.left_out`: a checkout in a sparse checkout, which leaves the files out that `skip-worktree` and the patterns do. `merge.three_way.LeftOut.forCheckout` gives it for a repository.
 - `worktree.useRelativePaths`: `repo.Repository.useRelativeWorktreePaths` says what it asks for and sets `extensions.relativeWorktrees` as git does, and `relative_paths` in `worktree.linked.AddOptions`, `worktree.linked.MoveInputs` and `worktree.linked.RepairInputs` writes a worktree's two paths relative. A worktree git had made relative was made absolute by a move or a repair.
+- `index.Index.under`: the entries under a directory.
 
 ### Changed
 
@@ -180,6 +181,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cancel or a failure in the middle of `worktree.linked.move` leaves the worktree whole at the old place or at the new one. It could leave `worktrees/<id>/gitdir` at the old place, or empty, and the next prune then took the index, `HEAD` and `HEAD`'s log of a worktree in use. A `locked` file stands while the files move, so a prune running beside keeps it too.
 - One linked worktree whose `gitdir` file cannot be read, or is longer than a path can be, is left out of `worktree.linked.list`, as git leaves it out. The whole listing failed, and with it `commit.branch.delete`, `rename` and whatever else asks which branches are checked out.
 - `worktree.linked.remove` that was canceled can be asked again and finishes. It deleted the worktree's `.git` file among the first files, and every later call was then `error.CorruptWorktree`, with `force` too.
+- A fast-forward that needs a directory where a file is staged, or a file where files under it are, is `error.DirtyIndex` naming the staged one, before anything moves. It failed half way with `error.NotDir`, files already removed and rewritten, or left both in the index. git makes that move and drops the staged file; relic does not.
 
 ## [0.31.1] - 2026-12-23
 

@@ -4158,8 +4158,10 @@ const InTheWay = struct {
             const prefix = if (slash) |s| path[0..s] else path;
             const found = try fs.statAt(w.io, w.wt.get(), prefix) orelse return null;
             if (found.kind != .directory) {
-                // A tracked one is the update's to remove, and is asked
-                // about its own changes as itself. One where the index has
+                // A tracked one the update writes at the path itself, or
+                // removes from above it, is asked about its own changes as
+                // itself; one above it that stays has no room for the path
+                // under it. One where the index has
                 // a submodule is no entry's, and only a submodule's own
                 // directory may take its place.
                 const name = try w.tracked(prefix);
@@ -4168,7 +4170,7 @@ const InTheWay = struct {
                 if (name) |n| {
                     // Under another spelling it is this update's only where
                     // it goes; kept, it is another file's name.
-                    const own = std.mem.eql(u8, n, prefix) or w.goes(n);
+                    const own = (slash == null and std.mem.eql(u8, n, prefix)) or w.goes(n);
                     if (!own) return prefix;
                     if (!at_submodule) return null;
                 }

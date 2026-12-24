@@ -1371,14 +1371,19 @@ pub const Index = struct {
     /// Whether any entry lies under the directory `dir`, which must not end
     /// in a slash.
     pub fn hasDirectory(index: *const Index, dir: []const u8) bool {
+        return index.under(dir).len != 0;
+    }
+
+    /// The entries under the directory `dir`, which must not end in a slash.
+    pub fn under(index: *const Index, dir: []const u8) []const Entry {
         var buf: [4096]u8 = undefined;
-        if (dir.len + 1 > buf.len) return false;
+        if (dir.len + 1 > buf.len) return &.{};
         @memcpy(buf[0..dir.len], dir);
         buf[dir.len] = '/';
-        const prefix = buf[0 .. dir.len + 1];
-        const at = index.position(prefix, 0);
-        if (at >= index.entries.items.len) return false;
-        return std.mem.startsWith(u8, index.entries.items[at].path, prefix);
+        const start = index.position(buf[0 .. dir.len + 1], 0);
+        // The byte after the slash sorts after everything under it.
+        buf[dir.len] = '/' + 1;
+        return index.entries.items[start..index.position(buf[0 .. dir.len + 1], 0)];
     }
 
     /// Errors from `add` and `addMany`.
