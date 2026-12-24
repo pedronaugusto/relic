@@ -77,7 +77,7 @@ const input = @import("input.zig");
 const in_process = @import("in_process.zig");
 const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
-const partial_mod = @import("partial.zig");
+const promisors = @import("../wire.zig").promisors;
 const fs = @import("../fs/fs.zig");
 const head_mod = @import("../repo/head.zig");
 
@@ -1074,7 +1074,7 @@ pub const Server = struct {
         var check: Connected = .{
             .db = &q.db,
             .index = if (received.index) |*came| came else null,
-            .partial = partial_mod.promisorRemote(s.remote.repo.configuration()) != null,
+            .partial = promisors.first(s.remote.repo.configuration()) != null,
         };
         if (try s.stands(arena, &check, tips.items, &received.links)) return;
         for (commands) |*cmd| {

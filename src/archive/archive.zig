@@ -1259,10 +1259,13 @@ const Filter = struct {
             if (options.level) |l| try f.command.print(f.gpa, " -{d}", .{l});
             f.unheard = .init(&.{});
             try f.fed.start(f.gpa, io, programs, .{
-                .argv = &.{f.command.items},
-                .shell = true,
-                .stderr = if (options.filter_messages != null) .capture else .inherit,
-            }, .{ .stdout = w, .stderr = options.filter_messages orelse &f.unheard.writer });
+                .invocation = .{
+                    .argv = &.{f.command.items},
+                    .shell = true,
+                    .stderr = if (options.filter_messages != null) .capture else .inherit,
+                },
+                .sinks = .{ .stdout = w, .stderr = options.filter_messages orelse &f.unheard.writer },
+            });
             f.running = true;
             return &f.fed.interface;
         }

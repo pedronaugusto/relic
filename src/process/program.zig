@@ -449,14 +449,20 @@ pub const Fed = struct {
         unread: bool,
     };
 
-    /// Start the program. A stream `invocation` does not capture leaves its
-    /// sink untouched.
-    pub fn start(f: *Fed, gpa: Allocator, io: Io, programs: Programs, invocation: Invocation, sinks: Child.Sinks) Self.Error!void {
+    /// What `start` runs, and where its output goes.
+    pub const StartInputs = struct {
+        invocation: Invocation,
+        /// A stream `invocation` does not capture leaves its sink untouched.
+        sinks: Child.Sinks,
+    };
+
+    /// Start the program.
+    pub fn start(f: *Fed, gpa: Allocator, io: Io, programs: Programs, inputs: StartInputs) Self.Error!void {
         const buffers = try gpa.alloc(u8, 3 * piece);
         errdefer gpa.free(buffers);
         // Each stream is read on a task of its own, canceled once the program
         // has ended.
-        var alone = invocation;
+        var alone = inputs.invocation;
         alone.stdout_on_own_task = true;
         alone.stderr_on_own_task = true;
         const running = try Self.start(gpa, io, programs, alone);
@@ -466,8 +472,8 @@ pub const Fed = struct {
             .gpa = gpa,
             .running = running,
             .buffers = buffers,
-            .stdout = .init(running.child.stdoutFile(), sinks.stdout, buffers[piece..][0..piece]),
-            .stderr = .init(running.child.stderrFile(), sinks.stderr, buffers[2 * piece ..][0..piece]),
+            .stdout = .init(running.child.stdoutFile(), inputs.sinks.stdout, buffers[piece..][0..piece]),
+            .stderr = .init(running.child.stderrFile(), inputs.sinks.stderr, buffers[2 * piece ..][0..piece]),
             .select = undefined,
             .events = undefined,
             .failure = null,
@@ -863,7 +869,10 @@ test "a program fed as its input is made writes as it reads, and one that stops 
         var said: Io.Writer.Allocating = .init(gpa);
         defer said.deinit();
         var fed: Fed = undefined;
-        try fed.start(gpa, io, .{ .environ = &environ }, .{ .argv = &.{case.command}, .shell = true, .stderr = .capture }, .{ .stdout = &out.writer, .stderr = &said.writer });
+        try fed.start(gpa, io, .{ .environ = &environ }, .{
+            .invocation = .{ .argv = &.{case.command}, .shell = true, .stderr = .capture },
+            .sinks = .{ .stdout = &out.writer, .stderr = &said.writer },
+        });
         defer fed.deinit();
         const wrote = for (0..lines) |_| {
             fed.interface.writeAll(line) catch break false;
