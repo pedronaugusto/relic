@@ -13,9 +13,9 @@
 //! The two moves here are git's own: `collapse` is `convert_to_sparse`, and
 //! `expand` is `expand_index`, which with no patterns is
 //! `ensure_full_index`. A collapse that cannot be done -- patterns that are
-//! not a cone, an unmerged entry -- leaves the index full, which is always a
-//! correct index. Both rebuild the cache tree afterwards, as git does, since
-//! the entries it counts have changed.
+//! not a cone, an unmerged entry, a split index -- leaves the index full,
+//! which is always a correct index. Both rebuild the cache tree afterwards,
+//! as git does, since the entries it counts have changed.
 
 const Self = @This();
 
@@ -275,13 +275,14 @@ fn appendEntry(gpa: Allocator, out: *std.ArrayList(Entry), path: []const u8, mod
 /// merged, all `skip-worktree` and none a gitlink, into one sparse
 /// directory entry. Returns whether the index is sparse afterwards.
 ///
-/// Patterns that are not a cone, or an index with an unmerged entry, leave
-/// the index as it is and return false, which is git's rule: a full index
-/// is never wrong, so a collapse that cannot be proven safe is not made.
+/// Patterns that are not a cone, an index with an unmerged entry, or a
+/// split index, which cannot be sparse too, leave the index as it is and
+/// return false, which is git's rule: a full index is never wrong, so a
+/// collapse that cannot be proven safe is not made.
 /// The directories of the cone itself, and the root, are never collapsed.
 pub fn collapse(gpa: Allocator, io: Io, index: *Index, db: *Odb, patterns: *const sparse.Patterns) Self.Error!bool {
     const cone = if (patterns.cone) |*c| c else return false;
-    if (index.entries.items.len == 0) return false;
+    if (index.entries.items.len == 0 or index.split != null) return false;
     for (index.entries.items) |entry| {
         if (entry.stage != 0) return false;
     }

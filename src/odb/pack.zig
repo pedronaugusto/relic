@@ -45,15 +45,10 @@ pub const idx_magic = "\xfftOc";
 /// git's own packer defaults to 50 and a real pack measured here had exactly
 /// one object at that depth, with a median of 3. But `pack.depth` is a
 /// setting and the format's own field allows 4 095, so the cap is the
-/// format's limit and the byte budget below is what actually bounds the work.
+/// format's limit. What a chain adds up to is not bounded, as git bounds it
+/// not: a delta and what it is applied to are let go before the next, so
+/// `Pack.ReadOptions.max_bytes` bounds what is held at once.
 pub const default_max_depth: u32 = 4095;
-
-/// How many bytes one delta chain may produce in total before it is refused.
-///
-/// The depth cap alone does not bound memory: a hundred-deep chain of
-/// hundred-megabyte objects is within every other limit. One gigabyte is far
-/// above anything a real pack asks for.
-pub const default_max_chain_bytes: u64 = 1 << 30;
 
 /// The unit a positional pack read is made in. Every read of a block starts
 /// at a multiple of this many bytes into the file and covers one block, so
@@ -477,6 +472,29 @@ pub const Error = error{
 } || IndexError || delta.Error || Io.File.OpenError ||
     Io.File.ReadPositionalError || Io.File.Reader.Error || Io.File.Reader.SeekError || Io.File.StatError || Io.File.MemoryMap.CreateError;
 
+/// Whether `err`, met reading an entry, says that the pack's bytes are not
+/// what was written: another copy of the object may read. A refusal of the
+/// system, a cancel and a limit of the reader's say nothing of them.
+pub fn isDamage(err: anyerror) bool {
+    return switch (err) {
+        error.TruncatedPack,
+        error.InvalidPackEntryType,
+        error.BadDeltaOffset,
+        error.DeltaBaseMissing,
+        error.DeltaCycle,
+        error.PackEntrySizeMismatch,
+        error.CorruptPackEntry,
+        error.TruncatedDelta,
+        error.DeltaBaseSizeMismatch,
+        error.DeltaCopyOutOfRange,
+        error.DeltaResultSizeMismatch,
+        error.InvalidDeltaCommand,
+        error.DeltaSizeOverflow,
+        => true,
+        else => false,
+    };
+}
+
 /// The kinds a pack entry header can name.
 pub const EntryKind = union(enum) {
     /// A whole object of this type.
@@ -532,7 +550,6 @@ pub const Pack = struct {
     count: u32,
     index: Index,
     max_depth: u32,
-    max_chain_bytes: u64,
     /// Scratch for one inflate at a time. A pack is read by one task at a
     /// time, and a delta chain is resolved one entry after another, so one
     /// Warp decoder serves both partial header and whole-entry reads.
@@ -548,7 +565,6 @@ pub const Pack = struct {
     pub const OpenOptions = struct {
         access: Access = .read,
         max_depth: u32 = default_max_depth,
-        max_chain_bytes: u64 = default_max_chain_bytes,
         /// The longest index read, past which it is `error.StreamTooLong`.
         /// One longer than the pack's objects ask is another pack's, and is
         /// `error.PackIndexMismatch`, whatever this says.
@@ -637,7 +653,6 @@ pub const Pack = struct {
             .count = count,
             .index = index,
             .max_depth = options.max_depth,
-            .max_chain_bytes = options.max_chain_bytes,
             .decoder = decoder,
             .blocks = .init(gpa, file, stat.size, options.read_cache_bytes),
         };
@@ -923,10 +938,34 @@ pub const Pack = struct {
     pub const ReadOptions = struct {
         cache: ?*Cache = null,
         pack_id: u32 = 0,
-        /// The longest object, or delta base on the way to it, that is
-        /// read: one longer is `error.ObjectTooLarge` before it is inflated
-        /// or a delta is applied to make it.
+        /// The longest object, or delta or delta base on the way to it, that
+        /// is read: one longer is `error.ObjectTooLarge` before it is
+        /// inflated or a delta is applied to make it.
         max_bytes: u64 = std.math.maxInt(u64),
+        /// Where a delta's base is had from when its own entry is damaged;
+        /// with `null` the damage is the read's error.
+        elsewhere: ?*Elsewhere = null,
+
+        /// The object whose entry at `offset` failed as `err`, from another
+        /// place, or `err`.
+        fn another(options: ReadOptions, p: *Pack, io: Io, offset: u64, err: Self.Error) Self.Error!Object {
+            const from = options.elsewhere orelse return err;
+            if (!isDamage(err)) return err;
+            return from.vtable.read(from, io, p, offset, err);
+        }
+    };
+
+    /// What has other copies of a pack's objects: a node its owner embeds,
+    /// found again from the node by `@fieldParentPtr`.
+    pub const Elsewhere = struct {
+        vtable: *const VTable,
+
+        pub const VTable = struct {
+            /// The object whose entry is at `offset` in `p`, which did not
+            /// read and failed as `err`, from another copy, its bytes
+            /// allocated with `p.gpa`; `err` when no other reads.
+            read: *const fn (from: *Elsewhere, io: Io, p: *Pack, offset: u64, err: Self.Error) Self.Error!Object,
+        };
     };
 
     /// `readAt`, with the object put in `out` rather than in an allocation
@@ -944,11 +983,8 @@ pub const Pack = struct {
         const pack_id = options.pack_id;
         var chain: std.ArrayList(u64) = .empty;
         defer chain.deinit(p.gpa);
-        var visited: std.ArrayList(u64) = .empty;
-        defer visited.deinit(p.gpa);
 
         var current = offset;
-        var chain_bytes: u64 = 0;
         var base_bytes: []u8 = undefined;
         var base_type: object.Type = undefined;
 
@@ -966,42 +1002,45 @@ pub const Pack = struct {
                     break;
                 }
             }
-            const header = try p.entryHeaderAt(io, current);
-            switch (header.kind) {
-                .object => |t| {
-                    if (header.size > options.max_bytes) return error.ObjectTooLarge;
+            const step = p.stepAt(io, current) catch |err| {
+                // The object asked for: its other copies are the caller's.
+                if (chain.items.len == 0) return err;
+                const other = try options.another(p, io, current, err);
+                base_bytes = other.bytes;
+                base_type = other.type;
+                break;
+            };
+            if (step.header.size > options.max_bytes) return error.ObjectTooLarge;
+            switch (step.on) {
+                .nothing => |t| {
                     if (chain.items.len == 0) if (into) |out| {
-                        try p.inflateInto(io, header.data_at, header.size, out);
+                        try p.inflateInto(io, step.header.data_at, step.header.size, out);
                         return .{ .type = t, .bytes = out.items };
                     };
-                    base_bytes = try p.inflateAt(io, header.data_at, header.size);
                     base_type = t;
+                    base_bytes = p.inflateAt(io, step.header.data_at, step.header.size) catch |err| {
+                        if (chain.items.len == 0) return err;
+                        const other = try options.another(p, io, current, err);
+                        base_bytes = other.bytes;
+                        base_type = other.type;
+                        break;
+                    };
                     // A base is kept whether it is whole or a delta itself.
                     if (chain.items.len != 0) if (cache) |c| {
                         _ = c.put(pack_id, current, t, base_bytes);
                     };
                     break;
                 },
-                .ofs_delta => |back| {
-                    if (back == 0 or back > current) return error.BadDeltaOffset;
-                    const base_offset = current - back;
-                    if (base_offset < 12) return error.BadDeltaOffset;
+                .entry => |base_offset| {
+                    for (chain.items) |seen| {
+                        if (seen == base_offset) return error.DeltaCycle;
+                    }
+                    if (base_offset == current) return error.DeltaCycle;
                     try chain.append(p.gpa, current);
                     current = base_offset;
                 },
-                .ref_delta => |oid| {
-                    const located = (try p.index.find(oid)) orelse return error.DeltaBaseMissing;
-                    try chain.append(p.gpa, current);
-                    current = located.offset;
-                },
             }
             if (chain.items.len > p.max_depth) return error.DeltaChainTooDeep;
-            chain_bytes = std.math.add(u64, chain_bytes, header.size) catch return error.DeltaChainTooDeep;
-            if (chain_bytes > p.max_chain_bytes) return error.DeltaChainTooDeep;
-            for (visited.items) |seen| {
-                if (seen == current) return error.DeltaCycle;
-            }
-            try visited.append(p.gpa, current);
         }
         errdefer p.gpa.free(base_bytes);
 
@@ -1009,24 +1048,67 @@ pub const Pack = struct {
         while (i > 0) {
             i -= 1;
             const delta_offset = chain.items[i];
-            const header = try p.entryHeaderAt(io, delta_offset);
-            const delta_bytes = try p.inflateAt(io, header.data_at, header.size);
-            defer p.gpa.free(delta_bytes);
-            if ((try delta.header(delta_bytes)).target > options.max_bytes) return error.ObjectTooLarge;
             if (i == 0) if (into) |out| {
-                out.clearRetainingCapacity();
-                try delta.applyTo(p.gpa, out, base_bytes, delta_bytes);
+                try p.applyDeltaAt(io, delta_offset, base_bytes, out, options);
                 p.gpa.free(base_bytes);
                 if (cache) |c| _ = c.put(pack_id, delta_offset, base_type, out.items);
                 return .{ .type = base_type, .bytes = out.items };
             };
-            const applied = try delta.apply(p.gpa, base_bytes, delta_bytes);
+            var applied: std.ArrayList(u8) = .empty;
+            errdefer applied.deinit(p.gpa);
+            p.applyDeltaAt(io, delta_offset, base_bytes, &applied, options) catch |err| {
+                if (i == 0) return err;
+                const other = try options.another(p, io, delta_offset, err);
+                applied.deinit(p.gpa);
+                applied = .empty;
+                p.gpa.free(base_bytes);
+                base_bytes = other.bytes;
+                base_type = other.type;
+                continue;
+            };
+            const bytes = try applied.toOwnedSlice(p.gpa);
             p.gpa.free(base_bytes);
-            base_bytes = applied;
+            base_bytes = bytes;
             if (cache) |c| _ = c.put(pack_id, delta_offset, base_type, base_bytes);
         }
 
         return .{ .type = base_type, .bytes = base_bytes };
+    }
+
+    /// An entry, and what it stands on.
+    const EntryStep = struct {
+        header: EntryHeader,
+        on: union(enum) {
+            /// It is whole, an object of this type.
+            nothing: object.Type,
+            /// It is a delta on the entry at this offset.
+            entry: u64,
+        },
+    };
+
+    fn stepAt(p: *Pack, io: Io, offset: u64) ErrorNamespace.Error!EntryStep {
+        const header = try p.entryHeaderAt(io, offset);
+        return .{ .header = header, .on = switch (header.kind) {
+            .object => |t| .{ .nothing = t },
+            .ofs_delta => |back| on: {
+                if (back == 0 or back > offset) return error.BadDeltaOffset;
+                const base_offset = offset - back;
+                if (base_offset < 12) return error.BadDeltaOffset;
+                break :on .{ .entry = base_offset };
+            },
+            .ref_delta => |oid| .{ .entry = ((try p.index.find(oid)) orelse return error.DeltaBaseMissing).offset },
+        } };
+    }
+
+    /// Put in `out` what the delta whose entry is at `offset` makes of
+    /// `base`.
+    fn applyDeltaAt(p: *Pack, io: Io, offset: u64, base: []const u8, out: *std.ArrayList(u8), options: ReadOptions) ErrorNamespace.Error!void {
+        const header = try p.entryHeaderAt(io, offset);
+        const delta_bytes = try p.inflateAt(io, header.data_at, header.size);
+        defer p.gpa.free(delta_bytes);
+        if ((try delta.header(delta_bytes)).target > options.max_bytes) return error.ObjectTooLarge;
+        out.clearRetainingCapacity();
+        try delta.applyTo(p.gpa, out, base, delta_bytes);
     }
 
     /// Every object's type and length, by its position in the index, as
@@ -1673,8 +1755,13 @@ const TestPack = struct {
     /// A delta against an entry `back` bytes earlier, in the biased offset
     /// encoding.
     fn addOfsDelta(p: *TestPack, name: Oid, back: u64, delta_bytes: []const u8) !u64 {
+        return p.addOfsDeltaStating(name, back, delta_bytes, delta_bytes.len);
+    }
+
+    /// `addOfsDelta`, its header saying the delta is `size` bytes long.
+    fn addOfsDeltaStating(p: *TestPack, name: Oid, back: u64, delta_bytes: []const u8, size: u64) !u64 {
         const start = p.body.items.len;
-        try p.writeTypeAndSize(6, delta_bytes.len);
+        try p.writeTypeAndSize(6, size);
         var buf: [16]u8 = undefined;
         var pos: usize = buf.len - 1;
         var value = back;
@@ -1927,6 +2014,30 @@ test "a chain deeper than the cap is refused, and one inside it resolves" {
     }
 }
 
+test "a chain is walked to its base whatever its deltas add up to, and each is held to the reader's limit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const wrong = try identityDelta(gpa, 7);
+    defer gpa.free(wrong);
+
+    // Two deltas of 600 MiB by their headers, on one made for another base:
+    // the read comes to that one, which is applied first, and no further.
+    var builder = try TestPack.init(gpa);
+    defer builder.deinit();
+    const base = try builder.addObject(testName(0), "abcdefgh");
+    const nearest = try builder.addOfsDelta(testName(1), builder.body.items.len - base, wrong);
+    const middle = try builder.addOfsDeltaStating(testName(2), builder.body.items.len - nearest, wrong, 600 << 20);
+    const last = try builder.addOfsDeltaStating(testName(3), builder.body.items.len - middle, wrong, 600 << 20);
+    try builder.write(io, tmp.dir, "long");
+
+    var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "long", .kind = .sha1 }, .{});
+    defer p.deinit(io);
+    try expect.failure(error.DeltaBaseSizeMismatch, p.readAt(io, last, .{}));
+    try expect.failure(error.ObjectTooLarge, p.readAt(io, last, .{ .max_bytes = 500 << 20 }));
+}
+
 test "an offset delta pointing forwards is refused" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2044,6 +2155,7 @@ pub const WriteOptions = struct {
     shared: fs.Shared = .umask,
     /// A cruft pack's object times: `pack-<name>.mtimes` is written beside
     /// it from them (`odb.mtimes`), as git's `pack-objects --cruft` does.
+    /// Without them an `.mtimes` that is there under the pack's name goes.
     /// Borrowed until `finish`.
     mtimes: ?*const Oid.Map(u32) = null,
     /// The files' names before `-<name>`: git's `pack-objects <base>`,
@@ -2818,11 +2930,17 @@ pub const Writer = struct {
             const rev_name = fileName(&rev_name_buf, w.options.prefix, text, ".rev");
             try fs.rename(io, w.dir.get(), t, rev_name);
         }
+        // One already there under this name is of a cruft pack of the same
+        // entries, which this pack no longer is: its times would let
+        // objects go that were wanted again.
+        var mtimes_name_buf: [file_name_len]u8 = undefined;
+        const mtimes_name = fileName(&mtimes_name_buf, w.options.prefix, text, ".mtimes");
         if (mtimes_temp) |t| {
-            var mtimes_name_buf: [file_name_len]u8 = undefined;
-            const mtimes_name = fileName(&mtimes_name_buf, w.options.prefix, text, ".mtimes");
             try fs.rename(io, w.dir.get(), t, mtimes_name);
-        }
+        } else w.dir.get().deleteFile(io, mtimes_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
         try fs.rename(io, w.dir.get(), idx_temp, idx_name);
         try syncNames(io, w.dir.get(), w.options.fsync);
 

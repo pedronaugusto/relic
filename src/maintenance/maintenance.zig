@@ -227,6 +227,9 @@ fn gatherCommits(arena: Allocator, io: Io, db: *odb.Odb, old: ?*const graph_mod.
     if (options.split == .merge) {
         var new_count: usize = fresh;
         while (retained) |g| {
+            // An alternate's layer is not merged, whatever its size, as git
+            // merges none.
+            if (g.lent) break;
             const multiple = if (options.size_multiple == 0) 2 else options.size_multiple;
             if (g.local_count > @as(u64, multiple) * new_count and (options.max_commits == 0 or new_count <= options.max_commits)) break;
             new_count += g.local_count;
@@ -261,12 +264,12 @@ pub fn writeCommitGraph(gpa: Allocator, io: Io, db: *odb.Odb, tips: []const Oid,
     defer db.resumeReplacements(followed);
     if (db.shallow.count() != 0) return error.ShallowCommitGraph;
     const dir = db.objectsDirectory();
-    var opened = try graph_mod.Graph.openUsable(gpa, io, dir, db.objectFormat(), null);
-    defer if (opened) |*g| g.deinit();
-    var old: ?*const graph_mod.Graph = if (opened) |*g| g else null;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
+    var opened = try graph_mod.Graph.openUsable(gpa, io, try db.objectsDirectories(arena), db.objectFormat(), null);
+    defer if (opened) |*g| g.deinit();
+    var old: ?*const graph_mod.Graph = if (opened) |*g| g else null;
     const gathered = (gatherCommits(arena, io, db, old, tips, options) catch |err| switch (err) {
         // A graph with a row that does not read is no graph, and is
         // replaced as one that does not open is.
@@ -320,11 +323,14 @@ pub fn writeCommitGraph(gpa: Allocator, io: Io, db: *odb.Odb, tips: []const Oid,
         defer chain_lock.deinit(io);
         var hex_buffer: [hash.max_hex_len]u8 = undefined;
         if (retained) |base| {
-            // A formerly monolithic graph becomes the first immutable layer.
+            // A formerly monolithic graph becomes the first immutable layer;
+            // one an alternate holds stays there.
             var bottom = base;
             while (bottom.base) |lower| bottom = lower;
-            const name = try arena.print("info/commit-graphs/graph-{s}.graph", .{bottom.checksum().hex(&hex_buffer)});
-            try publish(gpa, io, db, dir, name, bottom.bytes, options.sync orelse db.settings().fsync.sync(.commit_graph), .read_only);
+            if (!bottom.lent) {
+                const name = try arena.print("info/commit-graphs/graph-{s}.graph", .{bottom.checksum().hex(&hex_buffer)});
+                try publish(gpa, io, db, dir, name, bottom.bytes, options.sync orelse db.settings().fsync.sync(.commit_graph), .read_only);
+            }
         }
         const name = try arena.print("info/commit-graphs/graph-{s}.graph", .{checksum.hex(&hex_buffer)});
         try publish(gpa, io, db, dir, name, bytes, options.sync orelse db.settings().fsync.sync(.commit_graph), .read_only);
@@ -1151,6 +1157,7 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
 }
 
 /// Apply gc.writeCommitGraph (default true) or fetch.writeCommitGraph (default false).
+/// With `core.commitGraph` false none is written, as Git's writer writes none.
 /// Fetch uses split chains; gc publishes a full graph. A shallow repository is skipped,
 /// as Git skips it. gc and fetch write none while replace refs are in use, as git's
 /// `commit_graph_compatible` refuses in their process; the maintenance task runs
@@ -1158,10 +1165,11 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
 /// the commits carry.
 pub fn writeConfiguredCommitGraph(gpa: Allocator, io: Io, repo: *repo_mod.Repository, purpose: Maintenance) Self.MaintenanceError!?Oid {
     const config = repo.configuration();
+    if (!try config.getBool("core.commitgraph", true)) return null;
     switch (purpose) {
         .gc => if (!try config.getBool("gc.writecommitgraph", true)) return null,
         .fetch => if (!try config.getBool("fetch.writecommitgraph", false)) return null,
-        .maintenance => if (!try config.getBool("core.commitgraph", true)) return null,
+        .maintenance => {},
     }
     if (purpose != .maintenance and try repo.objectDatabase().replacing(io)) return null;
     // `commit-graph write` names its tips with replace refs off too.
@@ -1182,7 +1190,9 @@ pub fn writeConfiguredCommitGraph(gpa: Allocator, io: Io, repo: *repo_mod.Reposi
     var settings: ?graph_mod.bloom.Settings = null;
     // Version 0 reads no filters, so none is carried into the new graph.
     if (version != 0) {
-        var old = try graph_mod.Graph.openUsable(gpa, io, repo.objectDatabase().objectsDirectory(), repo.objectFormat(), null);
+        const dirs = try repo.objectDatabase().objectsDirectories(gpa);
+        defer gpa.free(dirs);
+        var old = try graph_mod.Graph.openUsable(gpa, io, dirs, repo.objectFormat(), null);
         defer if (old) |*g| g.deinit();
         // The settings are the newest file's own: any of its filters that
         // reads has them.

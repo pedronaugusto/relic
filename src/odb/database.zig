@@ -19,6 +19,8 @@ pub const Source = struct {
         read: *const fn (source: *Source, io: Io, oid: hash.Oid) policy.Error!Read,
         header: *const fn (source: *Source, io: Io, oid: hash.Oid) policy.Error!object.Header,
         exists: *const fn (source: *Source, io: Io, oid: hash.Oid) policy.Error!bool,
+        /// See `Database.bring`.
+        bring: *const fn (source: *Source, io: Io, oids: []const hash.Oid) policy.Error!void,
         /// See `Database.same`.
         same: *const fn (source: *Source, io: Io, oid: hash.Oid, ours: *Io.Reader, size: u64) policy.Error!bool,
         /// Whether the object is there without a loose file: in a pack, or
@@ -104,6 +106,14 @@ pub const Database = struct {
 
     pub fn exists(db: Database, io: Io, oid: hash.Oid) policy.Error!bool {
         return db.source.vtable.exists(db.source, io, oid);
+    }
+
+    /// Look for `oids`, which `exists` did not find, where a read of them
+    /// would: in packs written since the last scan, and then, in one
+    /// request for them all, at a promisor remote. What is still missing
+    /// after it is nowhere, and `exists` says so.
+    pub fn bring(db: Database, io: Io, oids: []const hash.Oid) policy.Error!void {
+        return db.source.vtable.bring(db.source, io, oids);
     }
 
     /// Whether the object named `oid` is exactly the `size` bytes `ours`

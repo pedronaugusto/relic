@@ -5,6 +5,9 @@
 //! reads relic's as its own.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
+const builtin = @import("builtin");
+const seam = @import("airlock.testing");
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -102,6 +105,123 @@ fn apply(theirs: *testgit.Repo, ours: *testgit.Repo, op: Op) !void {
         defer locked.deinit(io);
         _ = locked.index.remove(path);
         try locked.commit(io);
+    }
+}
+
+test "a split index keeps every entry where the index's checksum is skipped" {
+    for ([_][]const []const u8{
+        &.{ "core.splitIndex", "true", "index.skipHash", "true" },
+        &.{ "core.splitIndex", "true", "feature.manyFiles", "true" },
+    }) |settings| {
+        // Added whole, so the index relic splits is one no writer has split.
+        var repo = try fixture(&.{});
+        defer repo.deinit();
+        const before = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(before);
+        var at: usize = 0;
+        while (at < settings.len) : (at += 2) try repo.setConfig(io, settings[at], settings[at + 1]);
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+
+        // Twice: the second stands on what the first left.
+        for ([_][]const u8{ "a", "b" }) |path| {
+            var locked = try native.lockIndex(io);
+            defer locked.deinit(io);
+            try expect.equal(files.len, locked.index.entries.items.len);
+            locked.index.find(path).?.assume_valid = true;
+            try locked.commit(io);
+        }
+        const bytes = try repo.readFile(io, ".git/index");
+        defer gpa.free(bytes);
+        var written = try index_mod.Index.parse(gpa, .sha1, bytes);
+        defer written.deinit();
+        try std.testing.expect(written.hash_was_skipped);
+        try std.testing.expect(written.split.?.base != null);
+
+        var index = try native.openIndex(io);
+        defer index.deinit();
+        try expect.equal(files.len, index.entries.items.len);
+        const after = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+/// The file of the only shared index in `repo`.
+fn sharedFile(repo: *testgit.Repo) ![]u8 {
+    var index = blk: {
+        const bytes = try repo.readFile(io, ".git/index");
+        defer gpa.free(bytes);
+        break :blk try index_mod.Index.parse(gpa, .sha1, bytes);
+    };
+    defer index.deinit();
+    var hex: [hash.max_hex_len]u8 = undefined;
+    return gpa.print(".git/sharedindex.{s}", .{index.split.?.base.?.hex(&hex)});
+}
+
+test "reading a split index dates its shared file now, as git does" {
+    var theirs = try fixture(&.{ "core.splitIndex", "true" });
+    defer theirs.deinit();
+    var ours = try fixture(&.{ "core.splitIndex", "true" });
+    defer ours.deinit();
+    const since = Io.Clock.real.now(io).toSeconds() - 60;
+    for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+        const path = try sharedFile(repo);
+        defer gpa.free(path);
+        try age(repo, &.{path});
+        if (repo == &theirs) try repo.exec(io, &.{"ls-files"}) else {
+            var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+            defer native.deinit(io);
+            var index = try native.openIndex(io);
+            index.deinit();
+        }
+        try std.testing.expect((try repo.dir.statFile(io, path, .{})).mtime.toSeconds() >= since);
+    }
+}
+
+test "a split index whose write stops before its name keeps the shared index it stands on" {
+    const rename: seam.Call = if (builtin.target.os.tag == .windows) .win_rename_ex else .rename;
+    const no_space: seam.Code = if (builtin.target.os.tag == .windows) .DISK_FULL else .NOSPC;
+    for ([_]struct { fault: seam.Result, err: anyerror }{
+        .{ .fault = .{ .code = no_space }, .err = error.NoSpaceLeft },
+        .{ .fault = .canceled, .err = error.Canceled },
+    }) |case| {
+        // Every write is due a new shared index, and every other is past its expiry.
+        var repo = try fixture(&.{ "core.splitIndex", "true", "splitIndex.maxPercentChange", "0", "splitIndex.sharedIndexExpire", "now" });
+        defer repo.deinit();
+        const before = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(before);
+        const path = try sharedFile(&repo);
+        defer gpa.free(path);
+
+        const h = try seam.Seam.create(gpa, io, .{});
+        defer h.destroy();
+        var native = try repo_mod.Repository.open(gpa, h.io(), repo.dir, .{});
+        defer native.deinit(h.io());
+        {
+            var locked = try native.lockIndex(h.io());
+            defer locked.deinit(h.io());
+            try expect.equal(@as(usize, 1), locked.index.remove("a"));
+            h.setPlan(&.{.{ .at = .{ .nth = .{ .call = rename, .n = 1, .path = .{ .exact = "index" } } }, .fault = case.fault }});
+            try expect.failure(case.err, locked.commit(h.io()));
+        }
+        h.setPlan(&.{});
+        try repo.dir.access(io, path, .{});
+        var index = try native.openIndex(h.io());
+        defer index.deinit();
+        try expect.equal(files.len, index.entries.items.len);
+        const after = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+
+        // The write that gets through takes the old one away.
+        {
+            var locked = try native.lockIndex(h.io());
+            defer locked.deinit(h.io());
+            try expect.equal(@as(usize, 1), locked.index.remove("a"));
+            try locked.commit(h.io());
+        }
+        try expect.failure(error.FileNotFound, repo.dir.access(io, path, .{}));
     }
 }
 

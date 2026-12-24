@@ -445,10 +445,22 @@ test "a split commit-graph on the layers of an alternate is sound, and a layer a
     try expect.failure(error.FileNotFound, repo.dir.access(io, lower_path, .{}));
     try expectFindings(&db, &.{});
     try expectFsck(&repo, false, &.{});
+    // And walks read it, the commits of both layers.
+    try testing.expect(try db.commitGraphStatus(io) == .used);
+    {
+        var graph = (try db.commitGraph(io)).?;
+        defer graph.deinit();
+        try expect.equal(@as(u32, 3), graph.count);
+        try testing.expect((try graph.find(try Oid.parse(.sha1, head))) != null);
+    }
 
     try damageFile(&lender, lower_path, .changed);
     try expectFindings(&db, &.{.{ .file = .commit_graph, .path = lower_path, .err = error.CorruptCommitGraph, .layer = lower }});
     try expectFsck(&repo, true, &.{"commit-graph"});
+
+    // Without the alternate the layer is nowhere, and no walk reads it on.
+    try db.removeAlternate(io, lent);
+    try testing.expect(try db.commitGraphStatus(io) != .used);
 }
 
 test "a commit-graph and a multi-pack index that are turned off are not checked, as git's fsck leaves them" {

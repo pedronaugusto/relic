@@ -505,7 +505,8 @@ const Op = struct {
 
         // git decides at every write whether the index may be sparse: sparse
         // checkout on, in cone mode, with `index.sparse`, and patterns that
-        // really are a cone. Otherwise it is written full.
+        // really are a cone. Otherwise it is written full, and so is a
+        // split one, which `collapse` leaves as it is.
         const may_collapse = op.state.enabled and op.state.cone and op.state.sparse_index and patterns.cone != null;
         if (!may_collapse or !try sparse_index.collapse(repo.allocator(), io, index, repo.objectDatabase(), patterns)) {
             try sparse_index.expand(repo.allocator(), io, index, repo.objectDatabase(), null);
@@ -1236,4 +1237,46 @@ test "a sparse index is written where git writes one, and made full where git ma
     try twin.expectSame(io);
     try expectSameIndex(gpa, io, &twin);
     try twin.ours.exec(io, &.{ "fsck", "--no-progress" });
+}
+
+test "a split index stays full under index.sparse, and sparse checkout moves the files, as git does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const Case = struct { split: ?[]const u8, sparse: bool };
+    for ([_]Case{
+        // Whole on the disk, to be split at the next write.
+        .{ .split = "true", .sparse = false },
+        // Split on the disk already, and kept so.
+        .{ .split = null, .sparse = false },
+        // Split on the disk, and whole again at the next write.
+        .{ .split = "false", .sparse = true },
+    }) |case| {
+        var twin = try Twin.init(setupTree, gpa, io, &.{});
+        defer twin.deinit();
+        for ([_]*testgit.Repo{ &twin.theirs, &twin.ours }) |side| {
+            const on_disk = if (case.split) |value| std.mem.eql(u8, value, "false") else true;
+            if (on_disk) try side.exec(io, &.{ "update-index", "--split-index" });
+            if (case.split) |value| try side.setConfig(io, "core.splitIndex", value);
+            try side.setConfig(io, "index.sparse", "true");
+        }
+        try twin.git(io, &.{ "set", "A" });
+        {
+            var repo = try twin.open(io);
+            defer repo.deinit(io);
+            _ = try set(io, &repo, &.{"A"}, .{ .grants = .none });
+            var index = try repo.openIndex(io);
+            defer index.deinit();
+            try std.testing.expectEqual(case.sparse, index.sparse);
+        }
+        try twin.expectSame(io);
+        const entries: []const []const u8 = &.{ "ls-files", "--sparse", "-t" };
+        const theirs = try twin.theirs.run(io, entries);
+        defer gpa.free(theirs);
+        const ours = try twin.ours.run(io, entries);
+        defer gpa.free(ours);
+        try std.testing.expectEqualStrings(theirs, ours);
+        const status = try twin.ours.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(status);
+        try std.testing.expectEqualStrings("", status);
+    }
 }

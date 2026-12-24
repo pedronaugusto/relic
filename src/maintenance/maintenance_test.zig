@@ -69,7 +69,7 @@ test "commit graph writing agrees byte for byte with git, including overflow and
             _ = try ops.writeCommitGraph(gpa, io, &db, &.{head}, .{ .changed_paths = if (version == 0) null else .{ .version = version } });
             try sameFile(&repo, ".git/objects/info/commit-graph", expected);
             try repo.exec(io, &.{ "commit-graph", "verify" });
-            var parsed = (try graph.Graph.open(gpa, io, db.objectsDirectory(), kind)).?;
+            var parsed = (try graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, kind)).?;
             defer parsed.deinit();
             try parsed.verify();
             try expect.equal(@as(u32, 9), parsed.count);
@@ -148,7 +148,7 @@ test "split commit graph chains and merge thresholds agree byte for byte with gi
             try sameFile(&repo, path, expected_files.items[i]);
         }
         try repo.exec(io, &.{ "commit-graph", "verify" });
-        var parsed = (try graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1)).?;
+        var parsed = (try graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1)).?;
         defer parsed.deinit();
         parsed.verify() catch |err| {
             std.debug.print("verify {s}: {s}\n", .{ @tagName(mode), @errorName(err) });
@@ -181,6 +181,50 @@ fn bitmapPath(repo: *testgit.Repo, prefix: []const u8) ![]u8 {
         return gpa.print(".git/objects/pack/{s}", .{entry.name});
     };
     return error.TestUnexpectedResult;
+}
+
+test "a split commit graph is written on an alternate's layers, which are neither merged nor copied, as git writes it" {
+    var lender = try testgit.Repo.init(gpa, io, &.{});
+    defer lender.deinit();
+    for (0..2) |n| try linearCommit(&lender, n);
+    try lender.exec(io, &.{ "commit-graph", "write", "--reachable", "--split" });
+    const head = try lender.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const lent = try lender.dir.realPathFileAlloc(io, ".git/objects", gpa);
+    defer gpa.free(lent);
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    {
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        var db = try odb.Odb.open(gpa, io, git_dir, .sha1, .{});
+        defer db.deinit(io);
+        try db.addAlternate(io, lent);
+    }
+    try repo.exec(io, &.{ "reset", "-q", "--hard", head });
+    try linearCommit(&repo, 2);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable", "--split" });
+    try linearCommit(&repo, 3);
+    var git = try testgit.Repo.copyOf(gpa, io, &repo);
+    defer git.deinit();
+    try git.exec(io, &.{ "commit-graph", "write", "--reachable", "--split" });
+
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = (try ops.writeCommitGraph(gpa, io, native.objectDatabase(), &.{try tip(&repo, .sha1)}, .{ .split = .merge })).?;
+    const chain = ".git/objects/info/commit-graphs/commit-graph-chain";
+    const theirs = try git.readFile(io, chain);
+    defer gpa.free(theirs);
+    try sameFile(&repo, chain, theirs);
+    var layers = std.mem.tokenizeScalar(u8, theirs, '\n');
+    var path: [96]u8 = undefined;
+    try expect.failure(error.FileNotFound, repo.dir.access(io, try std.mem.print(&path, ".git/objects/info/commit-graphs/graph-{s}.graph", .{layers.next().?}), .{}));
+    const upper = try std.mem.print(&path, ".git/objects/info/commit-graphs/graph-{s}.graph", .{layers.next().?});
+    const written = try git.readFile(io, upper);
+    defer gpa.free(written);
+    try sameFile(&repo, upper, written);
+    try expect.equal(@as(?[]const u8, null), layers.next());
+    try repo.exec(io, &.{ "commit-graph", "verify" });
 }
 
 test "MIDX object selection, RIDX, BTMP and its bitmap agree byte for byte with git" {
@@ -459,6 +503,25 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     _ = try ops.writeConfiguredCommitGraph(gpa, io, &native, .gc);
     try repo.exec(io, &.{ "commit-graph", "verify" });
     try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
+}
+
+test "no commit graph is written with core.commitGraph false, by gc, a fetch or the maintenance task, as git writes none" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..3) |n| try linearCommit(&repo, n);
+    try repo.setConfig(io, "core.commitGraph", "false");
+    try repo.setConfig(io, "fetch.writeCommitGraph", "true");
+    try repo.exec(io, &.{ "gc", "-q" });
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    for ([_]ops.Maintenance{ .gc, .fetch, .maintenance }) |purpose| {
+        try expect.equal(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, purpose));
+        for ([_][]const u8{ "commit-graph", "commit-graphs" }) |name| {
+            var path: [64]u8 = undefined;
+            try expect.failure(error.FileNotFound, repo.dir.access(io, try std.mem.print(&path, ".git/objects/info/{s}", .{name}), .{}));
+        }
+    }
 }
 
 test "a pack's bitmap is written without a loose file looked for per object, its name hashes from the entries given" {
@@ -871,7 +934,7 @@ test "a commit graph is written without the commits that are gone, by gc from th
         const actual = if (purpose == .gc) try repo.readFile(io, single) else try chainBytes(&repo);
         defer gpa.free(actual);
         try expect.equalSlices(u8, expected, actual);
-        var parsed = (try graph.Graph.open(gpa, io, native.objectDatabase().objectsDirectory(), .sha1)).?;
+        var parsed = (try graph.Graph.open(gpa, io, &.{native.objectDatabase().objectsDirectory()}, .sha1)).?;
         defer parsed.deinit();
         try expect.equal(@as(u32, 6), parsed.count);
         try expect.equal(@as(?u32, null), try parsed.find(topic));
@@ -899,7 +962,7 @@ test "a split commit-graph write opens as many objects however long the history 
         const written = (try ops.writeCommitGraph(gpa, faults.io(), &db, &.{head}, .{ .split = .merge })).?;
         count.* = faults.count(.dirOpenFile);
         try repo.exec(io, &.{ "commit-graph", "verify" });
-        var parsed = (try graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1)).?;
+        var parsed = (try graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1)).?;
         defer parsed.deinit();
         try expect.equal(@as(u32, 1), parsed.local_count);
         try expect.equal(@as(u32, @intCast(length + 1)), parsed.count);
@@ -1053,7 +1116,7 @@ test "history is walked past a commit-graph that cannot be read, as git walks it
     const fault = (try db.commitGraphStatus(io)).unreadable;
     try std.testing.expect(fault.layer == null);
     try gitRefusesGraph(&repo);
-    try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+    try expect.failure(fault.err, graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1));
 
     // The writers put another in its place, whole or as a layer.
     const head = try tip(&repo, .sha1);
@@ -1085,7 +1148,7 @@ test "history is walked past a commit-graph that is cut short, as git walks it, 
         try std.testing.expect(try db.commitGraph(io) == null);
         const fault = (try db.commitGraphStatus(io)).damaged;
         try gitRefusesGraph(&repo);
-        try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+        try expect.failure(fault.err, graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1));
     }
 }
 
@@ -1128,7 +1191,7 @@ test "a commit-graph with a row past its own tables is passed over whole, so anc
         try std.testing.expect(!try rev_walk.isAncestor(gpa, io, &db, .{ .ancestor = head, .descendant = older }, .{}));
         const status = try db.commitGraphStatus(io);
         try expect.equal(@as(anyerror, error.CorruptCommitGraph), @as(anyerror, status.damaged.err));
-        try expect.failure(error.CorruptCommitGraph, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+        try expect.failure(error.CorruptCommitGraph, graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1));
     }
 }
 
@@ -1165,7 +1228,7 @@ test "the layers below one that cannot be read are used, as git uses them, and i
     }
     const fault = (try db.commitGraphStatus(io)).unreadable;
     try std.testing.expect(fault.layer.?.eql(try Oid.parse(.sha1, top)));
-    try expect.failure(fault.err, graph.Graph.open(gpa, io, db.objectsDirectory(), .sha1));
+    try expect.failure(fault.err, graph.Graph.open(gpa, io, &.{db.objectsDirectory()}, .sha1));
 
     try repo.dir.setFilePermissions(io, top_path, @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o444))), .{});
     var whole = (try db.commitGraph(io)).?;

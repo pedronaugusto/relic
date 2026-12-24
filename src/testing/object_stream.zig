@@ -14,6 +14,7 @@ const shakedown = @import("shakedown");
 
 const testgit = @import("git.zig");
 const odb_mod = @import("../odb/odb.zig");
+const pack_mod = @import("../odb/pack.zig");
 const hash = @import("../hash/hash.zig");
 
 const Odb = odb_mod.Odb;
@@ -230,6 +231,132 @@ test "a pack entry that does not inflate to its header's bytes fails a stream, m
         defer db.deinit(io);
         try expect.failure(error.CorruptPackEntry, streamFailure(gpa, io, &db, oid));
         try expect.failure(error.CorruptPackEntry, db.read(io, oid));
+    }
+}
+
+test "an object whose entry in a pack is damaged is read from its loose copy, and so is a delta on it, as git reads them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const one = try lines(gpa, 3000, null);
+    defer gpa.free(one);
+    const two = try lines(gpa, 3000, 1500);
+    defer gpa.free(two);
+    const texts = [_][]const u8{ one, two };
+    var oids: [2]Oid = undefined;
+    var loose: [2][]u8 = undefined;
+    var saved: usize = 0;
+    defer for (loose[0..saved]) |bytes| gpa.free(bytes);
+    var path_bufs: [2][64]u8 = undefined;
+    var paths: [2][]const u8 = undefined;
+    for (texts, &oids, &loose, &paths, &path_bufs) |text, *oid, *file, *path, *path_buf| {
+        try git.writeFile(io, "text.txt", text);
+        try git.exec(io, &.{ "add", "text.txt" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "a version" });
+        oid.* = hash.Hasher.object(.sha1, "blob", text);
+        var hex: [40]u8 = undefined;
+        _ = oid.hex(&hex);
+        path.* = try std.mem.print(path_buf, ".git/objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+        file.* = try git.readFile(io, path.*);
+        saved += 1;
+    }
+    try git.exec(io, &.{ "repack", "-adq" });
+    const git_dir = try git.gitDir(io);
+    defer git_dir.close(io);
+    var pack_dir = try git_dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    var base_buf: [64]u8 = undefined;
+    const base = found: {
+        var it = pack_dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.cutSuffix(u8, entry.name, ".pack")) |name| break :found try std.mem.print(&base_buf, "{s}", .{name});
+        }
+        return error.TestUnexpectedResult;
+    };
+    var name_buf: [64]u8 = undefined;
+    const pack_name = try std.mem.print(&name_buf, "{s}.pack", .{base});
+    const whole = try pack_dir.readFileAlloc(io, pack_name, gpa, .unlimited);
+    defer gpa.free(whole);
+    // Ten bytes into each object's zlib stream.
+    var at: [2]usize = undefined;
+    var deltas: usize = 0;
+    {
+        var p = try pack_mod.Pack.open(gpa, io, pack_dir, .{ .base = base, .kind = .sha1 }, .{});
+        defer p.deinit(io);
+        for (oids, &at) |oid, *place| {
+            const header = try p.entryHeaderAt(io, (try p.index.find(oid)).?.offset);
+            if (header.kind != .object) deltas += 1;
+            place.* = @intCast(header.data_at + 10);
+        }
+    }
+    try expect.equal(@as(usize, 1), deltas);
+
+    for (0..2) |victim| {
+        const bytes = try gpa.dupe(u8, whole);
+        defer gpa.free(bytes);
+        bytes[at[victim]] ^= 0x55;
+        try pack_dir.deleteFile(io, pack_name);
+        try pack_dir.writeFile(io, .{ .sub_path = pack_name, .data = bytes });
+        const path = paths[victim];
+        try git.dir.createDirPath(io, Io.Dir.path.dirnamePosix(path).?);
+        for ([_]bool{ false, true }) |map| {
+            // With no other copy the damage is the error, every time.
+            {
+                var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .map_packs = map });
+                defer db.deinit(io);
+                for (0..2) |_| try expect.failure(error.CorruptPackEntry, db.read(io, oids[victim]));
+            }
+            try git.writeFile(io, path, loose[victim]);
+            defer git.dir.deleteFile(io, path) catch |err| std.debug.panic("{s}: {t}", .{ path, err });
+            for (oids, texts) |oid, text| {
+                var hex: [40]u8 = undefined;
+                const theirs = try git.run(io, &.{ "cat-file", "blob", oid.hex(&hex) });
+                defer gpa.free(theirs);
+                try expect.equalSlices(u8, text, theirs);
+            }
+            for (0..4) |first| {
+                // Each way in meets the damage first in a database of its own.
+                var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .map_packs = map });
+                defer db.deinit(io);
+                for (oids, texts) |oid, text| {
+                    for (0..4) |step| switch ((first + step) % 4) {
+                        0 => {
+                            const got = try db.read(io, oid);
+                            defer gpa.free(got.bytes);
+                            try expect.equalSlices(u8, text, got.bytes);
+                        },
+                        1 => {
+                            var buffer: std.ArrayList(u8) = .empty;
+                            defer buffer.deinit(gpa);
+                            const got = try db.readInto(io, oid, &buffer);
+                            try expect.equalSlices(u8, text, got.bytes);
+                        },
+                        2 => try expect.equal(@as(u64, text.len), (try db.readHeader(io, oid)).size),
+                        else => {
+                            // A stream open when the damage shows has given
+                            // bytes already: it fails, and the next reads.
+                            streamFailure(gpa, io, &db, oid) catch |err| try expect.equal(error.CorruptPackEntry, err);
+                            const s = try db.stream(io, oid);
+                            defer s.close(io);
+                            try std.testing.expect((try nameRead(gpa, s, 4096)).eql(oid));
+                        },
+                    };
+                }
+            }
+            for ([_]u16{ 1, 4 }) |threads| {
+                try git.dir.createDirPath(io, "written");
+                defer git.dir.deleteTree(io, "written") catch |err| std.debug.panic("written: {t}", .{err});
+                var db = try Odb.open(gpa, io, git_dir, .sha1, .{ .map_packs = map });
+                defer db.deinit(io);
+                const written = try git.dir.openDir(io, "written", .{ .iterate = true });
+                defer written.close(io);
+                const report = try db.writePack(io, written, &.{ .{ .oid = oids[0] }, .{ .oid = oids[1] } }, .{ .threads = threads });
+                var hex: [hash.max_hex_len]u8 = undefined;
+                var written_buf: [96]u8 = undefined;
+                try git.exec(io, &.{ "verify-pack", try std.mem.print(&written_buf, "written/pack-{s}.idx", .{report.name.hex(&hex)}) });
+            }
+        }
     }
 }
 

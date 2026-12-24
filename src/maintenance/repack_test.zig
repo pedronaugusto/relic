@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
+const seam = @import("airlock.testing");
+const date = @import("../text.zig").date;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -338,6 +340,76 @@ fn loosenedModesInFormat(format: testgit.RefFormat) !void {
 
 test "repack keeps, loosens, packs and drops what git's does, in both ref formats: the unreachable loosened, cruft packs, both by their dates, and local objects alone" {
     try testgit.eachRefFormat(loosenedModesInFormat);
+}
+
+test "a pack with a cruft pack's name is no cruft pack when what it holds is reached again" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    // One object, so that its pack has one name whichever repack makes it.
+    const only = try blob(&repo, "let go and wanted again\n");
+    defer gpa.free(only);
+    const options: repack_mod.Options = .{ .mode = .cruft, .delete = true, .programs = null };
+    try repackNatively(&repo, options);
+    try expect.equal(@as(usize, 1), try countCruft(&repo));
+    var git = try testgit.Repo.copyOf(gpa, io, &repo);
+    defer git.deinit();
+
+    for ([_]*testgit.Repo{ &repo, &git }) |r| try r.exec(io, &.{ "update-ref", "refs/tags/wanted", only });
+    try repackNatively(&repo, options);
+    try git.exec(io, &.{ "repack", "-q", "-d", "--cruft" });
+    for ([_]*testgit.Repo{ &repo, &git }) |r| {
+        try expect.equal(@as(usize, 0), try countCruft(r));
+        try r.exec(io, &.{ "cat-file", "-e", only });
+    }
+}
+
+test "an unreachable object already found damaged keeps its pack through a cruft repack, as git's keeps it" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const only = try blob(&repo, "let go\n");
+    defer gpa.free(only);
+    gpa.free(try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, only));
+    try repo.exec(io, &.{ "prune-packed", "-q" });
+    var buf: [64]u8 = undefined;
+    const name = try largestPack(&repo, &buf);
+    var pack_dir = try repo.dir.openDir(io, ".git/objects/pack", .{});
+    defer pack_dir.close(io);
+    const bytes = try pack_dir.readFileAlloc(io, name, gpa, .unlimited);
+    defer gpa.free(bytes);
+    // Past the pack's header, the entry's one byte and zlib's two: a block
+    // of no type there is.
+    bytes[15] = 0xff;
+    try pack_dir.deleteFile(io, name);
+    try pack_dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    const oid = try hash.Oid.parse(.sha1, only);
+    try expect.failure(error.CorruptPackEntry, native.objectDatabase().read(io, oid));
+    try expect.failure(error.CorruptPackEntry, repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .programs = null }));
+    try pack_dir.access(io, name, .{});
+    var said = try repo.capture(io, &.{ "repack", "-q", "-d", "--cruft" });
+    defer said.deinit(gpa);
+    try std.testing.expect(said.code != 0);
+    try pack_dir.access(io, name, .{});
+}
+
+fn repackNatively(repo: *testgit.Repo, options: repack_mod.Options) !void {
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    _ = try repack_mod.repack(gpa, io, &native, options);
+}
+
+/// How many cruft packs `repo` has.
+fn countCruft(repo: *testgit.Repo) !usize {
+    var dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".mtimes")) count += 1;
+    }
+    return count;
 }
 
 fn hook(repo: *testgit.Repo, now: i64) !void {
@@ -1616,4 +1688,49 @@ test "a repack of a partial clone fails on a missing object no promisor remote w
     const kept = try repo.run(io, &.{ "-C", "partial", "log", "--format=%s", "origin/main" });
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("three\ntwo\none\n", kept);
+}
+
+test "a commit made on an old unreachable one while a repack writes its first pack keeps what it stands on, as git's keeps it" {
+    const now = Io.Clock.real.now(io).toSeconds();
+    const cut: date.Expiry = .fromRaw(now - 14 * day);
+    for ([_]repack_mod.Options{
+        .{ .mode = .cruft, .delete = true, .cruft_expiration = cut, .programs = null },
+        .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = cut, .programs = null },
+    }) |options| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try commitAt(&repo, now - 100 * day, "one");
+        // The old commit, its tree and its blob, in a pack past the date.
+        const old = try dangling(&repo, "what the rescue needs\n", null, "old and unreachable");
+        defer gpa.free(old);
+        const listed = try repo.run(io, &.{ "rev-list", "--objects", old });
+        defer gpa.free(listed);
+        gpa.free(try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, listed));
+        try repo.exec(io, &.{"prune-packed"});
+        try ageAll(&repo, now - 60 * day);
+
+        // The refs are read and the pack of what they reach is written when
+        // its index is about to have its name.
+        var ready: Io.Event = .unset;
+        var release: Io.Event = .unset;
+        const rename: seam.Call = if (@import("builtin").target.os.tag == .windows) .win_rename_ex else .rename;
+        const h = try seam.Seam.create(gpa, io, .{ .gate = .{ .call = rename, .suffix = ".idx", .reached = &ready, .release = &release } });
+        defer h.destroy();
+        var native = try repo_mod.Repository.open(gpa, h.io(), repo.dir, .{});
+        defer native.deinit(h.io());
+        var running = try io.concurrent(repack_mod.repack, .{ gpa, h.io(), &native, options });
+        defer if (running.cancel(io)) |_| {} else |_| {};
+        try ready.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
+        try at(&repo, now);
+        const tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+        defer gpa.free(tree);
+        const rescue = try repo.line(io, &.{ "commit-tree", tree, "-p", old, "-m", "on the old one" });
+        defer gpa.free(rescue);
+        try repo.exec(io, &.{ "update-ref", "refs/heads/rescue", rescue });
+        release.set(io);
+        _ = try running.await(io);
+
+        try repo.exec(io, &.{ "rev-list", "--objects", "rescue" });
+        try repo.exec(io, &.{ "fsck", "--strict", "--no-progress" });
+    }
 }

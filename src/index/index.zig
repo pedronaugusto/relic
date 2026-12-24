@@ -995,7 +995,8 @@ pub const Index = struct {
             if (e.isSparseDirectory() != trailing_slash) return error.InvalidSparseDirectory;
             if (e.isSparseDirectory() and (!index.sparse or e.stage != 0)) return error.InvalidSparseDirectory;
         }
-        if (!index.was_split) {
+        const overlay = if (index.split) |split| split.base != null else false;
+        if (!overlay) {
             for (index.entries.items) |e| {
                 if (e.path.len == 0) return error.InvalidEntryPath;
             }
@@ -1144,17 +1145,16 @@ pub const Index = struct {
     }
 
     fn mergeShared(index: *Index, gpa: Allocator, io: Io, git_dir: Io.Dir, base: Oid) ReadError!void {
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var name_buf: [hash.max_hex_len + 16]u8 = undefined;
-        const name = std.mem.print(&name_buf, "sharedindex.{s}", .{base.hex(&hex)}) catch
-            aegis.assert.never("a hex name is at most max_hex_len digits and the prefix twelve bytes, within the buffer's sixteen spare");
-        const shared_bytes = (try fs.readFileAlloc(gpa, io, git_dir, name, 1 << 31)) orelse
+        var name_buf: SharedNameBuffer = undefined;
+        const shared_bytes = (try fs.readFileAlloc(gpa, io, git_dir, sharedName(&name_buf, base), 1 << 31)) orelse
             return error.SharedIndexMissing;
         defer gpa.free(shared_bytes);
         // The file is named by its checksum, and git refuses one whose
         // checksum is another ("broken index, expect ...").
         const raw_len = index.kind.rawLen();
         if (shared_bytes.len < raw_len or !std.mem.eql(u8, shared_bytes[shared_bytes.len - raw_len ..], base.raw())) return error.ChecksumMismatch;
+        // One a reader may not write reads all the same, as git's does.
+        index.freshenShared(io, git_dir) catch |err| if (err == error.Canceled) return error.Canceled;
 
         var shared = try parse(gpa, index.kind, shared_bytes);
         defer shared.deinit();
@@ -1738,25 +1738,27 @@ pub const Index = struct {
     /// git's `write_shared_index`: every entry written, with no extension
     /// but the offset tables `options.format` asks for, into `sharedindex.<hex>`
     /// in `git_dir`, named by its checksum, which becomes the split
-    /// index's base; each entry is then shared at its place. Returns the
-    /// new file's modification time, which is the time its expiry counts
-    /// from.
+    /// index's base; each entry is then shared at its place. The checksum is
+    /// taken even where `options.format.skip_hash` leaves out the main
+    /// file's: the file is found by it, and an all-zero name is no base at
+    /// all to a reader. Returns the new file's modification time, which is
+    /// the time its expiry counts from.
     pub fn writeShared(index: *Index, io: Io, git_dir: Io.Dir, options: FileOptions) Self.WriteError!Io.Timestamp {
         if (index.sparse) return error.SparseSplitIndex;
         try index.smudgeRacy(options.format);
         var bytes: Io.Writer.Allocating = .init(index.gpa);
         defer bytes.deinit();
-        index.writeBody(&bytes.writer, options.format, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
+        var format = options.format;
+        format.skip_hash = false;
+        index.writeBody(&bytes.writer, format, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };
         const written = bytes.written();
         const raw_len = index.kind.rawLen();
         const checksum = Oid.fromCut(index.kind, written[written.len - raw_len ..]);
-        var hex: [hash.max_hex_len]u8 = undefined;
-        var name_buf: [hash.max_hex_len + 16]u8 = undefined;
-        const name = std.mem.print(&name_buf, "sharedindex.{s}", .{checksum.hex(&hex)}) catch
-            aegis.assert.never("a hex name is at most max_hex_len digits and the prefix twelve bytes, within the buffer's sixteen spare");
+        var name_buf: SharedNameBuffer = undefined;
+        const name = sharedName(&name_buf, checksum);
         const buffer = try index.gpa.alloc(u8, 64 * 1024);
         defer index.gpa.free(buffer);
         var lock = try fs.LockFile.open(index.gpa, io, git_dir, .{ .sub_path = name, .buffer = buffer }, options.lock);
@@ -1785,27 +1787,96 @@ pub const Index = struct {
         return stat.mtime;
     }
 
-    /// git's `clean_shared_index_files`: every other `sharedindex.*` in
-    /// `git_dir` whose modification time is not after `expire`, in
-    /// seconds, goes. An expiry of 0 is never. A file that will not go is
-    /// said and left; a cancel is returned.
-    pub fn removeSharedBefore(index: *const Index, io: Io, git_dir: Io.Dir, expire: date.Expiry) Io.Cancelable!void {
-        if (expire.eql(.fromRaw(0))) return;
-        const base = (index.split orelse return).base orelse return;
+    /// Room for a shared index's file name.
+    const SharedNameBuffer = [shared_prefix.len + hash.max_hex_len]u8;
+    const shared_prefix = "sharedindex.";
+
+    fn sharedName(buffer: *SharedNameBuffer, base: Oid) []const u8 {
         var hex: [hash.max_hex_len]u8 = undefined;
-        const current = base.hex(&hex);
+        const digits = base.hex(&hex);
+        @memcpy(buffer[0..shared_prefix.len], shared_prefix);
+        @memcpy(buffer[shared_prefix.len..][0..digits.len], digits);
+        return buffer[0 .. shared_prefix.len + digits.len];
+    }
+
+    /// git's `freshen_shared_index`: the shared index this one stands on is
+    /// dated now, so that it outlives its expiry while it is in use. `read`
+    /// does it for every split index, and a write that keeps its shared
+    /// index does it again. Nothing where the index stands on none.
+    pub fn freshenShared(index: *const Index, io: Io, git_dir: Io.Dir) fs.SetTimestampsError!void {
+        const base = (index.split orelse return).base orelse return;
+        var name: SharedNameBuffer = undefined;
+        try fs.setTimestamps(io, git_dir, sharedName(&name, base), .{ .access_timestamp = .now, .modify_timestamp = .now });
+    }
+
+    /// The shared index files a new one leaves past their expiry, as
+    /// `expiredShared` found them.
+    pub const ExpiredShared = struct {
+        gpa: Allocator,
+        files: std.ArrayList(File) = .empty,
+
+        const File = struct { name: []u8, mtime: Io.Timestamp };
+
+        pub fn deinit(expired: *ExpiredShared) void {
+            for (expired.files.items) |file| expired.gpa.free(file.name);
+            expired.files.deinit(expired.gpa);
+            expired.* = undefined;
+        }
+
+        /// Take them out of `git_dir`: once the main file that stands on
+        /// the new shared index is in place, since until then the one on
+        /// the disk may stand on any of them. A file dated anew since it was
+        /// found is in use, or another's of the same name, and stays. One
+        /// that will not go is said and left; a cancel is returned.
+        pub fn remove(expired: *const ExpiredShared, io: Io, git_dir: Io.Dir) Io.Cancelable!void {
+            for (expired.files.items) |file| {
+                const stat = git_dir.statFile(io, file.name, .{}) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.FileNotFound => continue,
+                    else => {
+                        std.log.warn("could not stat '{s}': {t}", .{ file.name, err });
+                        continue;
+                    },
+                };
+                if (stat.mtime.nanoseconds != file.mtime.nanoseconds) continue;
+                git_dir.deleteFile(io, file.name) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.FileNotFound => {},
+                    else => std.log.warn("unable to unlink: {s}: {t}", .{ file.name, err }),
+                };
+            }
+        }
+    };
+
+    /// The files git's `clean_shared_index_files` removes: every other
+    /// `sharedindex.*` in `git_dir` whose modification time is not after
+    /// `expire`, in seconds. An expiry of 0 is never. Asked while the
+    /// index's lock is held, so that none of them is a later writer's. A
+    /// directory or a file that cannot be read is said and passed over.
+    pub fn expiredShared(index: *const Index, io: Io, git_dir: Io.Dir, expire: date.Expiry) (Allocator.Error || Io.Cancelable)!ExpiredShared {
+        var expired: ExpiredShared = .{ .gpa = index.gpa };
+        errdefer expired.deinit();
+        if (expire.eql(.fromRaw(0))) return expired;
+        const base = (index.split orelse return expired).base orelse return expired;
+        var current: SharedNameBuffer = undefined;
+        const kept = sharedName(&current, base);
         var dir = git_dir.openDir(io, ".", .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            else => return std.log.warn("unable to open git dir: {t}", .{err}),
+            else => {
+                std.log.warn("unable to open git dir: {t}", .{err});
+                return expired;
+            },
         };
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            else => return std.log.warn("unable to read git dir: {t}", .{err}),
+            else => {
+                std.log.warn("unable to read git dir: {t}", .{err});
+                return expired;
+            },
         }) |entry| {
-            const rest = if (std.mem.startsWith(u8, entry.name, "sharedindex.")) entry.name["sharedindex.".len..] else continue;
-            if (std.mem.eql(u8, rest, current)) continue;
+            if (!std.mem.startsWith(u8, entry.name, shared_prefix) or std.mem.eql(u8, entry.name, kept)) continue;
             const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => {
@@ -1814,11 +1885,10 @@ pub const Index = struct {
                 },
             };
             if (date.instant(stat.mtime).compare(expire) == .gt) continue;
-            dir.deleteFile(io, entry.name) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => std.log.warn("unable to unlink: {s}: {t}", .{ entry.name, err }),
-            };
+            try expired.files.ensureUnusedCapacity(index.gpa, 1);
+            expired.files.appendAssumeCapacity(.{ .name = try index.gpa.dupe(u8, entry.name), .mtime = stat.mtime });
         }
+        return expired;
     }
 
     /// The main file of a split index, as git's

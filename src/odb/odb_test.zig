@@ -226,6 +226,40 @@ test "two packs unpacked at once leave loose what only the two of them hold" {
     try expectBlobs(&repo, &contents);
 }
 
+test "an object made durable while its pack is about to be unpacked is durable loose" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const text = "in a pack that goes\n";
+    const base = try packBlobs(&repo, &.{text});
+    defer gpa.free(base);
+    var token = try holdPack(&repo, base);
+    defer token.deinit(io);
+    const seam = try airlock_testing.Seam.create(gpa, io, .{});
+    defer seam.destroy();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try Odb.open(gpa, seam.io(), git_dir, .sha1, .{ .fsync = .off });
+    defer db.deinit(seam.io());
+    const path = try loosePath(blobName(text));
+    defer gpa.free(path);
+
+    // The pack's files are not what is synced.
+    const pack_files = [_]airlock_testing.Plan.Entry{ failsSync(".pack"), failsSync(".idx") };
+    seam.setPlan(&pack_files);
+    try db.makeDurable(seam.io(), &.{blobName(text)});
+    try repo.dir.access(io, path, .{});
+    // The loose file is.
+    const loose = [_]airlock_testing.Plan.Entry{failsSync(std.fs.path.basename(path))};
+    seam.setPlan(&loose);
+    if (db.makeDurable(seam.io(), &.{blobName(text)})) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+/// The plan entry that fails each open, for a sync, of a file whose name
+/// ends in `suffix`.
+fn failsSync(suffix: []const u8) airlock_testing.Plan.Entry {
+    return .{ .at = .{ .nth = .{ .call = .open_file, .n = 1, .path = .{ .suffix = suffix } } }, .fault = .{ .code = airlock_testing.io_error }, .times = 0 };
+}
+
 test "an object only an alternate and a pack about to be unpacked hold is taken in all the same" {
     var lender = try testgit.Repo.init(gpa, io, &.{});
     defer lender.deinit();
@@ -303,6 +337,37 @@ test "a repack removes no pack for the sake of one a fetch or a push under way h
         try dir.deleteFile(io, name);
     }
     try expectBlobs(&repo, contents[0..2]);
+}
+
+test "a pack whose .keep may not be read is kept, and stops nothing, as git only looks for the file" {
+    // Windows has no mode that keeps a file's own user from reading it.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    // Root reads everything.
+    if ((@import("../fs/platform.zig").effectiveUid() orelse 0) == 0) return error.SkipZigTest;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const contents = [_][]const u8{ "in the kept pack\n", "in the other\n" };
+    const base = try packBlobs(&repo, contents[0..1]);
+    defer gpa.free(base);
+    gpa.free(try packBlobs(&repo, contents[1..2]));
+    var dir = try repo.dir.openDir(io, ".git/objects/pack", .{ .iterate = true });
+    defer dir.close(io);
+    const marker = try gpa.print("{s}.keep", .{base});
+    defer gpa.free(marker);
+    try dir.writeFile(io, .{ .sub_path = marker, .data = "" });
+    try dir.setFilePermissions(io, marker, .fromMode(0), .{});
+
+    var db = try openDatabase(&repo);
+    defer db.deinit(io);
+    const listed = try db.listPacks(gpa, io, .own);
+    defer gpa.free(listed);
+    try expect.equal(@as(usize, 2), listed.len);
+    for (listed) |each| try expect.equal(std.mem.eql(u8, each.name, base), each.kept);
+    _ = try db.prunePacked(io, false);
+    _ = try db.repack(io, .{ .remove_packs = true });
+    try dir.access(io, marker, .{});
+    try repo.exec(io, &.{ "repack", "-adq" });
+    try expectBlobs(&repo, contents[0..1]);
 }
 
 test "a repack removes only packs it collected, one that came since the database last looked among them" {
@@ -711,6 +776,32 @@ test "a commit-graph that cannot be looked at is not read again until it can" {
     var graph = (try db.commitGraph(read_io)).?;
     defer graph.deinit();
     try testing.expect(try db.commitGraphStatus(read_io) == .used);
+}
+
+test "the pack directory a pack of the loose objects makes is durable before they go" {
+    // How many directories were synced, the pack directory there and not.
+    var synced: [2]u32 = undefined;
+    for (&synced, [_]bool{ true, false }) |*count, there| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        const git_dir = try repo.gitDir(io);
+        defer git_dir.close(io);
+        const seam = try airlock_testing.Seam.create(gpa, io, .{});
+        defer seam.destroy();
+        const text = "loose until now\n";
+        if (!there) try git_dir.deleteTree(io, "objects/pack");
+        {
+            var db = try Odb.open(gpa, seam.io(), git_dir, .sha1, .{});
+            defer db.deinit(seam.io());
+            _ = try db.write(io, .blob, text);
+            seam.reset();
+            const report = try db.packLoose(seam.io(), .{});
+            try expect.equal(@as(u32, 1), report.loose_removed);
+            count.* = seam.count(.sync_dir);
+        }
+        try expectBlobs(&repo, &.{text});
+    }
+    try testing.expect(synced[1] > synced[0]);
 }
 
 test "a pack goes only after the loose objects that replace it are durable" {

@@ -87,6 +87,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `index.Index.removeSharedBefore` is gone. Migration: ask `index.Index.expiredShared` before the main file is written, and call its `remove` once the file is in place.
+- `odb.pack.default_max_chain_bytes`, `odb.pack.Pack.max_chain_bytes` and `odb.pack.Pack.OpenOptions.max_chain_bytes` are gone, as git has no such limit; `Pack.ReadOptions.max_bytes` bounds each delta, as it bounds each object. Migration: delete the line, or set `max_bytes`.
+- `odb.commit_graph.Graph.open`, `openUsable` and `openLayer` take every objects directory a layer may be in, the graph's own first, where they took that one. Migration: pass what `odb.Odb.objectsDirectories` gives, or `&.{dir}` for a directory without alternates.
 
 ### Added
 
@@ -114,6 +117,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `index.Index.freshenShared`: the shared file of a split index dated now.
+- `repo.Repository.checkShallow`: whether `.git/shallow` is still as the repository read it.
+- `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
+- `odb.Odb.holds`: whether the database holds an object, be it a copy known damaged, which `exists` counts for none.
+- `odb.Odb.objectsDirectories`, and `odb.commit_graph.Graph.lent`, a layer read from an alternate.
 
 ### Changed
 
@@ -124,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 - For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
+- `repo.Repository.openIndex` and `openIndexAt` give the index as `core.splitIndex` has it, split or whole, as git reads one.
 
 ### Fixed
 
@@ -159,6 +168,39 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
+- A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: its shared file is named by its checksum, which is always taken. The all-zero name it was given reads as no shared file, so the next read found the index empty. git 2.56 loses the entries this way.
+- `worktree.sparse_checkout` with `index.sparse` leaves a split index full, as git does. It moved the files, then failed with `error.SparseSplitIndex` and left the index as it was.
+- A split index whose write fails or is canceled keeps the shared file it stands on: files past `splitIndex.sharedIndexExpire` go once the new index is in place. Reading a split index dates its shared file now, as git does, so one read every day does not expire.
+- `maintenance.repack`, `prune`, `gc` and `expireReflogs` read `.git/shallow` again before they walk, as git reads it in every process. A repository held open while another process deepened it lost the history that came. A boundary moved while they run is `error.ShallowChanged`, before anything is removed.
+- `maintenance.repack`, `prune`, `gc` and `expireReflogs` read `.git/shallow` again before they walk, as git reads it in every process. A repository held open while another process deepened it lost the history that came. One moved while a `repack` or a `prune` runs is `error.ShallowChanged`, before anything is removed.
+- A `maintenance.repack` that drops old unreachable objects keeps those a commit made while it ran stands on, as git does. The refs were read a second time, and such a commit then counted as one the new pack held.
+- A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
+- An object whose entry in a pack is damaged is read from another pack or its loose file when one holds it, and a delta whose base is damaged from another copy of the base, as git reads them; `Odb.read`, `readInto`, `readHeader`, `readOrStream` and `stream` failed with the damage however many good copies there were, and so did a repack. Writing such an object writes it loose.
+- An object whose delta chain adds up to more than 1 GiB of deltas is read, where it was `DeltaChainTooDeep` though each object and delta was within the limits.
+- A pack whose `.keep` this user may not read, as the one another user of a shared repository holds, is kept, where `Odb.listPacks`, `prunePacked`, `repack` and `own` and every maintenance task failed with `AccessDenied`.
+- `maintenance.gc` and a fetch with `fetch.writeCommitGraph` write no commit-graph while `core.commitGraph` is false, as git writes none.
+- A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
+- A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
+- A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
+- `Odb.makeDurable` syncs the loose copy of an object whose only pack a fetch or push under way holds, not that pack, which may be unpacked and deleted next.
+- `Odb.packLoose` in a repository without `objects/pack` makes that directory durable before the loose objects go.
+- A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
+- A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
+- Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
+- A `maintenance.repack` that drops old unreachable objects keeps those a commit made while it ran stands on, as git does. The refs were read a second time, and such a commit then counted as one the new pack held.
+- A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
+- An object whose entry in a pack is damaged is read from another pack or its loose file when one holds it, and a delta whose base is damaged from another copy of the base, as git reads them; `Odb.read`, `readInto`, `readHeader`, `readOrStream` and `stream` failed with the damage however many good copies there were, and so did a repack. Writing such an object writes it loose.
+- An object whose delta chain adds up to more than 1 GiB of deltas is read, where it was `DeltaChainTooDeep` though each object and delta was within the limits.
+- A pack whose `.keep` this user may not read, as the one another user of a shared repository holds, is kept, where `Odb.listPacks`, `prunePacked`, `repack` and `own` and every maintenance task failed with `AccessDenied`.
+- `maintenance.gc` and a fetch with `fetch.writeCommitGraph` write no commit-graph while `core.commitGraph` is false, as git writes none.
+- A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
+- A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
+- A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
+- `Odb.makeDurable` syncs the loose copy of an object whose only pack a fetch or push under way holds, not that pack, which may be unpacked and deleted next.
+- `Odb.packLoose` in a repository without `objects/pack` makes that directory durable before the loose objects go.
+- A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
+- A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
+- Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
 
 ## [0.31.1] - 2026-12-23
 

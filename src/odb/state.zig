@@ -50,6 +50,9 @@ pub const Data = struct {
     /// `info/commit-graph`, the chain's list and the layer at fault, if
     /// one was, when they were read.
     commit_graph_seen: [3]Seen = @splat(.absent),
+    /// How many damaged bases are being read from other copies, each for
+    /// the one before.
+    elsewhere_depth: u8 = 0,
 };
 
 /// An optional file as it was looked at last, one that could not be looked
@@ -128,6 +131,24 @@ pub const NamedPack = struct {
     listed: struct { idx: bool = false, pack: bool = false, mtimes: bool = false } = .{},
     /// The pack's entries in file order, once `entryOrder` was asked.
     order: ?EntryOrder = null,
+    /// The objects whose entries here did not read, and what each failed
+    /// as: `find` finds none of them, so that a read comes to another copy
+    /// and a write makes one.
+    damaged: Oid.Map(ErrorNamespace.Error) = .empty,
+
+    /// Where `oid` is in the pack, or `null` when it holds none that reads.
+    pub fn find(named: *const NamedPack, oid: Oid) ErrorNamespace.Error!?pack.Index.Located {
+        if (named.damaged.contains(oid)) return null;
+        return named.pack.index.find(oid);
+    }
+
+    /// Find `oid` here no more, its entry having failed as `err`; or `err`,
+    /// where that does not say the entry is damaged.
+    pub fn passOver(named: *NamedPack, gpa: Allocator, oid: Oid, err: ErrorNamespace.Error) ErrorNamespace.Error!void {
+        if (!pack.isDamage(err)) return err;
+        const slot = try named.damaged.getOrPut(gpa, oid);
+        if (!slot.found_existing) slot.value_ptr.* = err;
+    }
 
     /// The pack's entries in file order, made the first time and kept with
     /// the pack, as git keeps a pack's reverse index. For the task that
@@ -145,6 +166,7 @@ pub const NamedPack = struct {
 
     pub fn deinit(named: *NamedPack, gpa: Allocator, io: Io) void {
         if (named.order) |*order| order.deinit(gpa);
+        named.damaged.deinit(gpa);
         named.pack.deinit(io);
         gpa.free(named.name);
         named.* = undefined;
@@ -281,8 +303,7 @@ pub const Source = struct {
             if (index.find(oid) catch null) |located| {
                 if (located.pack < source.midx_packs.items.len) {
                     if (source.midx_packs.items[located.pack]) |position| {
-                        const p = &source.packs.items[position].pack;
-                        if (try p.index.find(oid)) |found| {
+                        if (try source.packs.items[position].find(oid)) |found| {
                             stats.midx_hits += 1;
                             return .{ .at = position, .offset = found.offset };
                         }
@@ -292,8 +313,7 @@ pub const Source = struct {
         }
         stats.pack_scans += 1;
         for (source.packs.items, 0..) |named, position| {
-            const p = &named.pack;
-            if (try p.index.find(oid)) |found| return .{ .at = position, .offset = found.offset };
+            if (try named.find(oid)) |found| return .{ .at = position, .offset = found.offset };
         }
         return null;
     }

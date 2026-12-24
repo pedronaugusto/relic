@@ -199,7 +199,7 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
         var log = try store.readLog(gpa, io, name);
         defer log.deinit();
         for (log.entries) |entry| for ([_]Oid{ entry.old, entry.new }) |oid| {
-            if (oid.isZero() or !try db.exists(io, oid)) continue;
+            if (oid.isZero() or !try db.holds(io, oid)) continue;
             try logged.append(arena, oid);
         };
     }
@@ -216,9 +216,17 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
 pub fn reachableToPack(gpa: Allocator, io: Io, repo: *Repository, filter: object_walk.Filter) Self.Error!odb_mod.Odb.Collected {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
+    const starts = try collectStarts(gpa, arena_instance.allocator(), io, repo, .{ .rebase_state = false });
+    return reachedFrom(gpa, io, repo, starts, filter);
+}
+
+/// `reachableToPack` from `starts`, for a caller that goes on to ask what
+/// lies outside of what they reach.
+pub fn reachedFrom(gpa: Allocator, io: Io, repo: *Repository, starts: Starts, filter: object_walk.Filter) Self.Error!odb_mod.Odb.Collected {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const db = repo.objectDatabase();
-    const starts = try collectStarts(gpa, arena, io, repo, .{ .rebase_state = false });
     const held_elsewhere = try promisedObjects(gpa, arena, io, repo);
     const promised: ?*const Oid.Set = if (held_elsewhere) |*set| set else null;
     var walked = try object_walk.missing(gpa, io, db, starts.roots, .{ .filter = filter, .promised = promised });

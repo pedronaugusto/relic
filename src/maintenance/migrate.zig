@@ -47,7 +47,11 @@ pub const Error = refs_mod.TransactionError || refs_mod.Store.ReadLogError || re
     WorktreesUnsupported,
 };
 
-/// git's `refs migrate`.
+/// git's `refs migrate`. A ref that cannot be read goes with the old store,
+/// as under git 2.56, and so does a value `packed-refs` holds behind a
+/// loose file that is empty or damaged: `refs.Store.list` and the root
+/// refs' `list` name each in `broken`, for a caller to look at before it
+/// asks.
 pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     const old = repo.refStore();
     if (old.refFormat() == options.format) return error.SameRefFormat;
