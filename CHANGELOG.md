@@ -162,6 +162,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.notes.merge` with `cat_sort_uniq`, and `commit.notes.copyForRewrite` under `notes.rewriteMode=cat_sort_uniq`, free the notes they read with the repository's allocator, where they freed them with the call's: an invalid free when the two differ.
 - `commit.notes.prune` keeps the notes on objects another process packed since the repository was opened, and asks a partial clone's promisor before it takes an object for gone, as `git notes prune` does. It dropped both.
 - `commit.notes.merge` follows a tag to the commit it names, and a side that names a tree or a blob is `error.NotACommit`, as git refuses it; the notes ref was moved to it. No notes commit is made on top of a tag, which git refuses too.
+- `commit.stash.push`, `create` and every autostash read a file under relic's own LFS in pieces, as `git add` does: it was held whole, and one past 2 GiB was `error.StreamTooLong`. So do `worktree.engine.differsFromIndex`, which took such a file for changed, and the update of a sparse checkout.
 
 ## [0.31.1] - 2026-12-23
 

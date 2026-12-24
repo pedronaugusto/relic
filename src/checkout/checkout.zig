@@ -4345,12 +4345,12 @@ fn foundDiffers(
     defer if (!entered) attrs.leave();
     const applied = try attrs.lookup(a, entry.path, .file);
     if (try streamsIn(rules.big_file_bytes, found, .{ .session = &conv, .path = entry.path, .applied = applied })) return !try namedAs(io, wt, path, entry);
-    const bytes = input.file(io, wt, path.bytes, a, .blob) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => return true,
+    const converted = conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = applied }, .{ .storing = .hash_only }) catch |err| switch (err) {
+        // One that cannot be read is not what the entry says.
+        error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.InputOutput, error.StreamTooLong => return true,
+        else => |e| return e,
     };
-    const content = (try conv.toGit(a, .{ .path = entry.path, .bytes = bytes, .applied = applied }, .{ .storing = .hash_only })).bytes;
+    const content = converted.bytes;
     return !hash.Hasher.object(index.kind, "blob", content).eql(entry.oid);
 }
 
@@ -4659,8 +4659,10 @@ const SparseUpdate = struct {
         } else null;
         const conversion: ?Conversion = if (applied) |each| .{ .session = conv, .path = entry.path, .applied = each } else null;
         if (try streamsIn(rules.big_file_bytes, found, conversion)) return !(try hashFile(io, wt, kind, path)).eql(entry.oid);
-        const raw = try fs.readFileSized(a, io, wt, path.bytes, .{ .size = found.size, .max_bytes = 1 << 31 });
-        const content = if (applied) |each| (try conv.toGit(a, .{ .path = entry.path, .bytes = raw, .applied = each }, .{ .storing = .hash_only })).bytes else raw;
+        const content = if (applied) |each|
+            (try conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = each }, .{ .storing = .hash_only })).bytes
+        else
+            try fs.readFileSized(a, io, wt, path.bytes, .{ .size = found.size, .max_bytes = 1 << 31 });
         return !hash.Hasher.object(kind, "blob", content).eql(entry.oid);
     }
 

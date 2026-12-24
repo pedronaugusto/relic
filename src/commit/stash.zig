@@ -457,14 +457,12 @@ const Ctx = struct {
             };
             return .{ .mode = mode, .oid = try worktree.writeFileInto(ctx.io, ctx.wt.get(), db, filling, checked) };
         }
-        const raw = if (found.kind == .sym_link) blk: {
+        const content = if (applied) |each|
+            (try ctx.conv.toGitFile(a, .{ .path = path, .size = found.size, .applied = each }, .{ .storing = if (write) .store else .hash_only })).bytes
+        else if (found.kind == .sym_link) blk: {
             var buf: [Io.Dir.max_path_bytes]u8 = undefined;
             break :blk try a.dupe(u8, try seam.linkTarget(ctx.io, ctx.wt.get(), path, &buf));
         } else try fs.readFileSized(a, ctx.io, ctx.wt.get(), path, .{ .size = found.size, .max_bytes = 1 << 31 });
-        const content = if (applied) |each|
-            (try ctx.conv.toGit(a, .{ .path = path, .bytes = raw, .applied = each }, .{ .storing = if (write) .store else .hash_only })).bytes
-        else
-            raw;
         const oid = if (write)
             try ctx.repo.objectDatabase().write(ctx.io, .blob, content)
         else
