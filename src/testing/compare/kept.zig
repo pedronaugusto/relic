@@ -90,8 +90,7 @@ fn mayTakeFile(m: Moment, file: lefts.File) bool {
     const model_took = !m.model.holds(file.name);
     if (m.gives.as_git and model_took) return true;
     if (file.area != .tree) return false;
-    // An ignored file is one git replaces without a word.
-    if (m.state.ignores(file.path) and model_took) return true;
+    if (m.gives.ignored and m.state.ignores(file.path) and model_took) return true;
     if (!within(m.gives, file.path)) return false;
     if (m.before.conflictAt(file.path)) return m.gives.tracked or (m.gives.conflicted and model_took);
     const entry = m.before.entryAt(file.path) orelse return m.gives.untracked and model_took;
@@ -154,4 +153,22 @@ test "a removal without force may take what is staged for a file that is gone, a
     const differs = try lefts.made(arena, &.{changed}, &staged);
     const file_left = try lefts.made(arena, &.{changed}, &.{});
     try testing.expectEqual(1, try takenByRemoval(arena, &differs, &differs, &file_left));
+}
+
+test "an ignored file git replaces may go in a merge, and not in a stash" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var state = State.plain;
+    state.drawn[@backingInt(drawn.Place.top)].ignored = true;
+    const before = try lefts.made(arena, &.{.{ .path = "a/f", .area = .tree, .name = "own" }}, &.{});
+    const nothing = try lefts.made(arena, &.{}, &.{});
+    var moment: Moment = .{ .state = &state, .before = &before, .after = &nothing, .model = &nothing, .gives = .{} };
+    try testing.expectEqual(0, (try losses(arena, moment)).len);
+    moment.gives = .{ .ignored = false };
+    try testing.expectEqual(1, (try losses(arena, moment)).len);
+    // Lost by relic alone.
+    moment.gives = .{};
+    moment.model = &before;
+    try testing.expectEqual(1, (try losses(arena, moment)).len);
 }

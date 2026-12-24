@@ -72,6 +72,9 @@ pub const Gives = struct {
     vanished: bool = false,
     /// Files the index does not name, those that git takes too.
     untracked: bool = false,
+    /// Ignored files that git replaces too: a checkout or a merge writes
+    /// over one without a word. A stash is to have what it takes away.
+    ignored: bool = true,
     /// Everything the real git gives up too: a force, whose reach over
     /// untracked files and submodules is git's to say, and a stash's own
     /// commits once it is popped.
@@ -242,7 +245,8 @@ pub const Op = union(enum) {
             // Without `--index` what was staged apart is not put back.
             .stash_pop => .{ .as_git = true },
             .abort => .{ .staged = true, .conflicted = true },
-            .merge, .stash_push, .commit, .pick, .revert, .rebase, .gc, .repack, .prune, .pack_refs => .{},
+            .stash_push => .{ .ignored = false },
+            .merge, .commit, .pick, .revert, .rebase, .gc, .repack, .prune, .pack_refs => .{},
         };
     }
 
