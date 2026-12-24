@@ -2615,6 +2615,45 @@ test "an exec line runs only through the programs the caller hands in" {
     }.inFormat);
 }
 
+test "going on without programs is refused with the exec line still to run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, sheetScript);
+    defer pair.deinit();
+    const sheet = try sheetFor(gpa, io, &pair.git, &.{ "pick side~4", "break", "exec echo ran >> exec-log", "pick side~3" });
+    defer gpa.free(sheet);
+    try pair.ours.writeFile(io, ".git/info/exclude", "exec-log\n");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const granted: rebase.Options = .{ .who = who, .onto_name = "main", .todo = sheet, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none } };
+    const ungranted: rebase.Options = .{ .who = who, .grants = .none };
+    {
+        var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), granted);
+        defer outcome.deinit();
+        try expect.equal(rebase.Stop.@"break", outcome.stopped.?);
+    }
+    const left = try pair.ours.readFile(io, ".git/rebase-merge/git-rebase-todo");
+    defer gpa.free(left);
+    // A skip is refused before it takes away what is there.
+    try pair.ours.writeFile(io, "base", "changed\n");
+    try expect.failure(error.ExecNotPermitted, rebase.skip(gpa, io, &repo, ungranted));
+    const base = try pair.ours.readFile(io, "base");
+    defer gpa.free(base);
+    try std.testing.expectEqualStrings("changed\n", base);
+    try pair.ours.exec(io, &.{ "checkout", "-q", "--", "base" });
+    try expect.failure(error.ExecNotPermitted, rebase.proceed(gpa, io, &repo, ungranted));
+    const after = try pair.ours.readFile(io, ".git/rebase-merge/git-rebase-todo");
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(left, after);
+    var outcome = try rebase.proceed(gpa, io, &repo, granted);
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    const ran = try pair.ours.readFile(io, "exec-log");
+    defer gpa.free(ran);
+    try std.testing.expectEqualStrings("ran\n", ran);
+}
+
 test "a sheet an exec line edits is worked through as it was left, as git's is" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {

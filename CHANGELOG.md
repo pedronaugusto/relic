@@ -174,6 +174,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
 - `rebase.start` and `rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
 - `rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
+- `rebase.proceed` and `rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
 
 ## [0.31.1] - 2026-12-23
 

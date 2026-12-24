@@ -1476,13 +1476,7 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
     try r.items.appendSlice(r.arena, list.items.items);
     // The refs to move follow the sheet as it was left.
     try filterUpdateRefs(r, tip.head_name);
-    // A sheet that runs a program is refused before anything moves, not
-    // halfway through it.
-    if (options.grants.programs == null) {
-        for (r.items.items) |item| {
-            if (item.command == .exec) return error.ExecNotPermitted;
-        }
-    }
+    try requirePrograms(r);
 
     // Full names from here on, and the picks that can stay as they are
     // taken off the front.
@@ -1494,6 +1488,13 @@ fn begin(r: *Run, upstream: Oid, tip: Tip, onto: Oid, onto_name: []const u8) Err
     // Detach at `onto`.
     try checkoutOnto(r, base, tip.orig_head, onto_name);
     return .begun;
+}
+
+/// A sheet that runs a program is refused where none may run, before
+/// anything moves and not halfway through it.
+fn requirePrograms(r: *Run) Error!void {
+    if (r.options.grants.programs != null) return;
+    for (r.items.items) |item| if (item.command == .exec) return error.ExecNotPermitted;
 }
 
 /// git's `todo_list_check` under `rebase.missingCommitsCheck=error`:
@@ -1825,7 +1826,8 @@ fn runLoop(r: *Run) Error!Outcome {
                 if (stopped) |outcome| return outcome;
             },
             .exec => {
-                if (try doExec(r, item.arg)) |outcome| return outcome;
+                const stopped = doExec(r, item.arg) catch |err| return reschedule(r, item, err);
+                if (stopped) |outcome| return outcome;
             },
             .label => doLabel(r, item.arg) catch |err| return reschedule(r, item, err),
             .reset => doReset(r, item.arg) catch |err| return reschedule(r, item, err),
@@ -3378,7 +3380,8 @@ fn loadBareRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Erro
 }
 
 /// Continue the rebase that stopped, whoever stopped it: commit what is
-/// staged, as git does, and carry on down the sheet.
+/// staged, as git does, and carry on down the sheet. One with an `exec` line
+/// still to run asks for programs before anything moves, and so does `skip`.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
     diagnostic.reset(given.diagnostics);
     var held: Granted = try .init(io, repo, given.grants);
@@ -3402,6 +3405,7 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.E
         if (try missingCommits(&r, old.items.items, r.items.items)) return finishOutcome(&r, .stopped, .missing_commits, null);
         try r.removeState("dropped");
     }
+    try requirePrograms(&r);
     try commitStagedChanges(&r);
     if ((try r.hasState("stopped-sha"))) {
         const text = (try r.readState("stopped-sha")).?;
@@ -3652,6 +3656,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
     {
         var r = try loadRun(gpa, io, repo, options);
         defer freeRun(&r);
+        try requirePrograms(&r);
         try rerere.clear(gpa, io, repo);
         const current = try r.headOid();
         var locked_index = try repo.lockIndex(io);
