@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
+const seam = @import("airlock.testing");
+const date = @import("../text.zig").date;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -1616,4 +1618,49 @@ test "a repack of a partial clone fails on a missing object no promisor remote w
     const kept = try repo.run(io, &.{ "-C", "partial", "log", "--format=%s", "origin/main" });
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("three\ntwo\none\n", kept);
+}
+
+test "a commit made on an old unreachable one while a repack writes its first pack keeps what it stands on, as git's keeps it" {
+    const now = Io.Clock.real.now(io).toSeconds();
+    const cut: date.Expiry = .fromRaw(now - 14 * day);
+    for ([_]repack_mod.Options{
+        .{ .mode = .cruft, .delete = true, .cruft_expiration = cut, .programs = null },
+        .{ .mode = .all_loosen, .delete = true, .unpack_unreachable = cut, .programs = null },
+    }) |options| {
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try commitAt(&repo, now - 100 * day, "one");
+        // The old commit, its tree and its blob, in a pack past the date.
+        const old = try dangling(&repo, "what the rescue needs\n", null, "old and unreachable");
+        defer gpa.free(old);
+        const listed = try repo.run(io, &.{ "rev-list", "--objects", old });
+        defer gpa.free(listed);
+        gpa.free(try repo.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, listed));
+        try repo.exec(io, &.{"prune-packed"});
+        try ageAll(&repo, now - 60 * day);
+
+        // The refs are read and the pack of what they reach is written when
+        // its index is about to have its name.
+        var ready: Io.Event = .unset;
+        var release: Io.Event = .unset;
+        const rename: seam.Call = if (@import("builtin").target.os.tag == .windows) .win_rename_ex else .rename;
+        const h = try seam.Seam.create(gpa, io, .{ .gate = .{ .call = rename, .suffix = ".idx", .reached = &ready, .release = &release } });
+        defer h.destroy();
+        var native = try repo_mod.Repository.open(gpa, h.io(), repo.dir, .{});
+        defer native.deinit(h.io());
+        var running = try io.concurrent(repack_mod.repack, .{ gpa, h.io(), &native, options });
+        defer if (running.cancel(io)) |_| {} else |_| {};
+        try ready.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
+        try at(&repo, now);
+        const tree = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+        defer gpa.free(tree);
+        const rescue = try repo.line(io, &.{ "commit-tree", tree, "-p", old, "-m", "on the old one" });
+        defer gpa.free(rescue);
+        try repo.exec(io, &.{ "update-ref", "refs/heads/rescue", rescue });
+        release.set(io);
+        _ = try running.await(io);
+
+        try repo.exec(io, &.{ "rev-list", "--objects", "rescue" });
+        try repo.exec(io, &.{ "fsck", "--strict", "--no-progress" });
+    }
 }

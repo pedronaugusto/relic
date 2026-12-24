@@ -343,7 +343,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     const has_old = run.existing.non_kept.items.len + run.existing.cruft.items.len != 0;
     // `-A`: `loosen_unused_packed_objects`.
     if (mode == .all_loosen and options.delete and has_old) {
-        run.report.loosened = try loosenUnreachable(gpa, arena, io, repo, &run.existing, &main_objects, &run.kept_objects, options);
+        run.report.loosened = try loosenUnreachable(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, &main_objects, options);
     }
     // `--cruft`: `write_cruft_pack`.
     if (mode == .cruft) {
@@ -352,7 +352,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
         if (config.has("repack.cruftdepth")) cruft_options.depth = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftdepth", 0), 0)) orelse std.math.maxInt(u32);
         if (config.has("repack.cruftthreads")) cruft_options.threads = std.math.cast(u16, @max(try config.getInt(c_int, "repack.cruftthreads", 0), 0)) orelse std.math.maxInt(u16);
         const limit: ?u64 = if (options.max_cruft_bytes) |l| @max(l, 1 << 20) else run.max_pack;
-        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects }, run.fresh.items, &run.retained, options, cruft_options, limit, pack_dir);
+        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, run.fresh.items, &run.retained, options, cruft_options, limit, pack_dir);
         try db.refresh(io);
         // `--expire-to`: the same cruft pack again, the one just written
         // among the packs it leaves out, with no expiration and nothing
@@ -367,7 +367,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
             var to_options = cruft_options;
             to_options.prefix = to.prefix;
             var elsewhere: std.ArrayList([]const u8) = .empty;
-            run.report.expired_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects }, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
+            run.report.expired_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
         };
     }
     if (options.filter != .none) try run.writeFiltered();
@@ -401,6 +401,10 @@ const Run = struct {
     /// The cruft packs that stay: those written, and those too large to
     /// combine.
     retained: std.ArrayList([]const u8) = .empty,
+    /// What `writeReachable` walked from: what the new packs, the kept ones
+    /// and the alternates hold everything below. A ref made since may stand
+    /// on what none of them holds, so nothing after it asks the refs again.
+    roots: []const Oid = &.{},
     /// What a promisor pack holds, and what a kept pack holds.
     promised: Oid.Set = .empty,
     kept_objects: Oid.Set = .empty,
@@ -449,7 +453,9 @@ const Run = struct {
     fn writeReachable(run: *Run) Self.Error!?pack_mod.WriteReport {
         const gpa = run.gpa;
         const db = run.db;
-        var collected = try reach.reachableToPack(gpa, run.io, run.repo, run.options.filter);
+        const starts = try reach.collectStarts(gpa, run.arena, run.io, run.repo, .{ .rebase_state = false });
+        run.roots = starts.roots;
+        var collected = try reach.reachedFrom(gpa, run.io, run.repo, starts, run.options.filter);
         defer collected.deinit();
         var entries: std.ArrayList(odb_mod.PackEntry) = .empty;
         var taken: Oid.Set = .empty;
@@ -901,21 +907,21 @@ fn recentOf(gpa: Allocator, io: Io, repo: *Repository, timed: []const Odb.Timed,
 }
 
 /// What the recent objects in `recent` reach, as far as it is there and
-/// short of what the repository reaches: `traverse_commit_list` from them
-/// with `ignore_missing_links`, the commits the refs name excluded.
-fn walkRecent(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, recent: *const Oid.Map(i64)) Self.Error!odb_mod.Odb.Collected {
-    const starts = try reach.collectStarts(gpa, arena, io, repo, .{ .rebase_state = false });
+/// short of what `roots` reach, which the packs this repack leaves hold:
+/// `traverse_commit_list` from them with `ignore_missing_links`.
+fn walkRecent(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, recent: *const Oid.Map(i64), roots: []const Oid) Self.Error!odb_mod.Odb.Collected {
     var tips: std.ArrayList(Oid) = .empty;
     var it = recent.keyIterator();
     while (it.next()) |oid| try tips.append(arena, oid.*);
-    return object_walk.missing(gpa, io, repo.objectDatabase(), tips.items, .{ .exclude = starts.roots, .ignore_missing_links = true });
+    return object_walk.missing(gpa, io, repo.objectDatabase(), tips.items, .{ .exclude = roots, .ignore_missing_links = true });
 }
 
 /// `loosen_unused_packed_objects`: each object of a pack about to go that
 /// the new packs, a kept pack and an alternate do not hold, written loose
 /// with its pack's time, unless `--unpack-unreachable` drops it: its pack
 /// no newer than the date and no recent object reaching it.
-fn loosenUnreachable(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, existing: *const Existing, fresh: *const Oid.Set, kept: *const Oid.Set, options: Options) Self.Error!u32 {
+fn loosenUnreachable(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, given: struct { existing: *const Existing, kept_objects: *const Oid.Set, roots: []const Oid }, fresh: *const Oid.Set, options: Options) Self.Error!u32 {
+    const existing = given.existing;
     const db = repo.objectDatabase();
     var recent: Oid.Map(i64) = .empty;
     defer recent.deinit(gpa);
@@ -925,7 +931,7 @@ fn loosenUnreachable(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
         const timed = try db.timedObjects(gpa, io, .{});
         defer gpa.free(timed);
         try recentOf(gpa, io, repo, timed, after, options.programs, &recent);
-        var walked = try walkRecent(gpa, arena, io, repo, &recent);
+        var walked = try walkRecent(gpa, arena, io, repo, &recent, given.roots);
         defer walked.deinit();
         for (walked.entries) |entry| try recent_reached.put(gpa, entry.oid, {});
     }
@@ -935,7 +941,7 @@ fn loosenUnreachable(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
         const time = existing.times.get(name) orelse 0;
         for (0..p.index.count) |i| {
             const oid = try p.index.nameAt(@intCast(i));
-            if (fresh.contains(oid) or kept.contains(oid)) continue;
+            if (fresh.contains(oid) or given.kept_objects.contains(oid)) continue;
             if (!try db.holdsOwn(io, oid)) continue;
             if (options.unpack_unreachable) |after| {
                 if (date.Expiry.fromRaw(time).compare(after) != .gt and !recent.contains(oid) and !recent_reached.contains(oid)) continue;
@@ -960,7 +966,7 @@ fn writeCruft(
     arena: Allocator,
     io: Io,
     repo: *Repository,
-    given: struct { existing: *const Existing, kept_objects: *const Oid.Set },
+    given: struct { existing: *const Existing, kept_objects: *const Oid.Set, roots: []const Oid },
     fresh_names: []const []const u8,
     retained: *std.ArrayList([]const u8),
     options: Options,
@@ -1020,7 +1026,7 @@ fn writeCruft(
     defer times.deinit(gpa);
     if (options.cruft_expiration) |after| {
         try recentOf(gpa, io, repo, timed, after, options.programs, &times);
-        var walked = try walkRecent(gpa, arena, io, repo, &times);
+        var walked = try walkRecent(gpa, arena, io, repo, &times, given.roots);
         defer walked.deinit();
         for (walked.entries) |entry| {
             const slot = try times.getOrPut(gpa, entry.oid);
