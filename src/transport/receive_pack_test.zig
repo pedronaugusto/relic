@@ -1064,6 +1064,18 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
     var lender_dir = try Io.Dir.cwd().openDir(io, lender, .{});
     defer lender_dir.close(io);
     try p.git(lender_dir, &.{ "branch", "keep/old", "main~2" });
+    // It hides one of them, which a borrower is shown all the same, and
+    // borrows from a third itself.
+    try p.git(lender_dir, &.{ "config", "transfer.hideRefs", "refs/heads/keep" });
+    const further = try gpa.print("{s}/further.git", .{root});
+    defer gpa.free(further);
+    try p.git(root_dir, &.{ "clone", "-q", "--bare", source_path, further });
+    var further_dir = try Io.Dir.cwd().openDir(io, further, .{});
+    defer further_dir.close(io);
+    try p.git(further_dir, &.{ "branch", "keep/further", "main~1" });
+    const further_objects = try gpa.print("{s}/objects\n", .{further});
+    defer gpa.free(further_objects);
+    try lender_dir.writeFile(io, .{ .sub_path = "objects/info/alternates", .data = further_objects });
     const objects = try gpa.print("{s}/objects\n", .{lender});
     defer gpa.free(objects);
     try p.fileBoth("objects/info/alternates", objects, 0o644);
@@ -1125,6 +1137,18 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
         try testing.expect(std.mem.startsWith(u8, counted, "count: 0\n"));
         try testing.expect(std.mem.find(u8, counted, "\nin-pack: 0\n") != null);
     }
+
+    // An alternate whose refs do not read offers none, and a fetch goes on
+    // without it.
+    try lender_dir.writeFile(io, .{ .sub_path = "packed-refs", .data = "no line of it\n" });
+    var dir = try Io.Dir.cwd().openDir(io, p.ours, .{});
+    defer dir.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    try p.git(dir, &.{ "fetch", "-q", source_path, "refs/heads/main:refs/heads/by-git" });
+    const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
+    var fetched = try fetch_mod.fetch(gpa, io, &repo, source_path, .{ .refspecs = &.{"refs/heads/main:refs/heads/by-relic"}, .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &p.env }, .network = &testnet.network } });
+    fetched.deinit();
 }
 
 test "a push from a shallow repository leaves the server's boundary where it is when the history below it is there, as git's receive-pack does" {

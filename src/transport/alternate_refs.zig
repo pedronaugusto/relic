@@ -13,6 +13,7 @@ const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const program = @import("../process.zig").program;
@@ -35,20 +36,13 @@ pub const Error = error{
 pub fn read(gpa: Allocator, io: Io, repo: *repo_mod.Repository, programs: ?program.Programs, warnings: ?*warning.Warnings) Error![]Oid {
     var out: std.ArrayList(Oid) = .empty;
     errdefer out.deinit(gpa);
-    var alternates = try repo.objectDatabase().listAlternates(gpa, io);
-    defer alternates.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const config = repo.configuration();
     const command = config.get("core.alternaterefscommand");
     const prefixes = config.get("core.alternaterefsprefixes");
-    for (alternates.paths) |path| {
-        // As written, from this repository's `objects`, `/`-separated as
-        // git's `strbuf_realpath` gives it on Windows too.
-        const objects = fs.realPathAlloc(gpa, io, repo.objectDatabase().objectsDirectory(), path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        defer gpa.free(objects);
+    for (try repo.objectDatabase().borrowedDirectories(arena)) |objects| {
         if (!std.mem.endsWith(u8, objects, "/objects")) continue;
         const repo_path = objects[0 .. objects.len - "/objects".len];
         var top = Io.Dir.cwd().openDir(io, repo_path, .{}) catch |err| switch (err) {
@@ -64,24 +58,39 @@ pub fn read(gpa: Allocator, io: Io, repo: *repo_mod.Repository, programs: ?progr
         if (command) |line| {
             const allowed = programs orelse return error.AlternateRefsCommandNotRun;
             try fromCommand(gpa, io, allowed, line, repo_path, repo.objectFormat(), &out, warnings);
-        } else try fromRefs(gpa, io, repo_path, prefixes, &out);
+        } else try fromRefs(gpa, io, repo_path, .{ .prefixes = prefixes, .config = config }, &out);
     }
     return out.toOwnedSlice(gpa);
 }
 
+const RefsOf = struct {
+    /// `core.alternateRefsPrefixes`.
+    prefixes: ?[]const u8,
+    /// The borrowing repository's configuration.
+    config: *const config_mod.Config,
+};
+
 /// git's `for-each-ref --format=%(objectname) [-- <prefixes>]` in the
-/// alternate.
-fn fromRefs(gpa: Allocator, io: Io, repo_path: []const u8, prefixes: ?[]const u8, out: *std.ArrayList(Oid)) Error!void {
-    var other = local.Remote.open(gpa, io, repo_path, .{}) catch |err| switch (err) {
+/// alternate, started with its git directory named: hidden refs are listed
+/// too, and one that cannot list its refs offers none, as they only save
+/// sending what is there.
+fn fromRefs(gpa: Allocator, io: Io, repo_path: []const u8, how: RefsOf, out: *std.ArrayList(Oid)) Error!void {
+    var options = local.personsOptions(how.config);
+    options.explicit = true;
+    var other = local.Remote.open(gpa, io, repo_path, options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return,
     };
     defer other.deinit(io);
-    var refs = try other.listRefs(gpa, io, &.{"refs/"});
+    var refs = other.listAllRefs(gpa, io, &.{"refs/"}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
     defer refs.deinit();
     for (refs.refs) |ref| {
-        if (prefixes) |list| if (!underAny(ref.name, list)) continue;
+        if (how.prefixes) |list| if (!underAny(ref.name, list)) continue;
         try out.append(gpa, ref.oid);
     }
 }

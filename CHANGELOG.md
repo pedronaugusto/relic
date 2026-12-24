@@ -121,6 +121,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.remote.pushDefault` reads `push.default`, the one reading of it.
 - `commit.branch.configuredRebase` and `commit.branch.AutoRebase`: `branch.autoSetupRebase` as the configuration says it.
 - `transport.filter_spec.written`: `sendForm` of a filter already read; `transport.filter_spec.max_nesting`.
+- `odb.Odb.borrowedDirectories`: every object directory a database borrows from, the alternates' own alternates included.
 
 ### Changed
 
@@ -193,6 +194,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch` refuses to write a branch a worktree is rebasing or bisecting (`error.WouldUpdateCheckedOutBranch`), as git does. A repository whose `core.bare` nothing sets is bare to `repo.head.checkedOutBranches` when it was opened without a working tree.
 - A clone with a depth and a `reference` that holds the tips already is shallow, as in git: it asks the server where to cut, where it asked for nothing and showed the whole history.
 - A repository on this machine is found by its name without the `.git` it ends in, by `transport.local.Remote.open` and so by a fetch, a push, a clone and `transport.http_backend`, as git finds `/srv/project.git` at `/srv/project`.
+- The refs of the repositories an alternate borrows from itself are offered as `.have` and to a fetch's negotiation, and those an alternate hides, as git offers them; an alternate whose refs cannot be read offers none, where every fetch, and a clone with it as `reference`, failed.
 
 ## [0.31.1] - 2026-12-23
 

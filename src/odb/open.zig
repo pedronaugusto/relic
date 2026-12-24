@@ -42,16 +42,17 @@ pub fn register(io: Io, db: anytype, dir: *fs.OwnedDir, writable: bool) odb.Erro
     data.sources.appendAssumeCapacity(source);
 }
 
-/// Where `dir` is, with every link resolved, as git compares alternates;
+/// Where `dir` is, with every link resolved and `/`-separated on every
+/// platform, as git compares and names alternates;
 /// empty, and so equal to no other, where the platform cannot say. A
 /// cancel is returned, never taken for a platform that cannot say.
 pub fn realPath(gpa: Allocator, io: Io, dir: Io.Dir) (Allocator.Error || Io.Cancelable)![]u8 {
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const len = dir.realPathFile(io, ".", &buffer) catch |err| switch (err) {
+    const path = fs.realPathFile(io, dir, ".", &buffer) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return &.{},
     };
-    return gpa.dupe(u8, buffer[0..len]);
+    return gpa.dupe(u8, path);
 }
 
 pub fn openOwn(comptime Odb: type, gpa: Allocator, io: Io, git_dir: Io.Dir, kind: hash.Kind, options: odb.Options) odb.Error!Odb {
