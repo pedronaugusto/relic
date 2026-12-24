@@ -458,8 +458,8 @@ test "dumb HTTP: a listed pack whose index is gone or is none, and a listing or 
     _ = try s.git(io, &.{ "-C", whole, "update-server-info" });
     var whole_dir = try Io.Dir.cwd().openDir(io, whole, .{});
     defer whole_dir.close(io);
-    const listing = try whole_dir.readFileAlloc(io, "objects/info/packs", arena, .unlimited);
-    const name = listing["P ".len..std.mem.find(u8, listing, ".pack").?];
+    const borrowed = try whole_dir.readFileAlloc(io, "objects/info/packs", arena, .unlimited);
+    const name = borrowed["P ".len..std.mem.find(u8, borrowed, ".pack").?];
     const index = try whole_dir.readFileAlloc(io, try arena.print("objects/pack/{s}.idx", .{name}), arena, .unlimited);
     const flipped = try arena.dupe(u8, index);
     flipped[flipped.len - 1] ^= 1;
@@ -480,8 +480,10 @@ test "dumb HTTP: a listed pack whose index is gone or is none, and a listing or 
         const served = try arena.print("{s}.git", .{case.tag});
         const path = try s.publish(io, &source, served);
         _ = try s.git(io, &.{ "-C", path, "repack", "-a", "-d", "-q" });
+        _ = try s.git(io, &.{ "-C", path, "update-server-info" });
         var dir = try Io.Dir.cwd().openDir(io, path, .{});
         defer dir.close(io);
+        const listing = try dir.readFileAlloc(io, "objects/info/packs", arena, .unlimited);
         try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = try arena.print("P {s}.pack\n{s}", .{ stale, listing }) });
         if (case.index) |bytes| try dir.writeFile(io, .{ .sub_path = "objects/pack/" ++ stale ++ ".idx", .data = bytes });
         const made = try cloneBoth(s, io, served, case.tag, &git_follow, options);
@@ -508,7 +510,7 @@ test "dumb HTTP: a listed pack whose index is gone or is none, and a listing or 
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = "objects/info/alternates", .data = "../../whole.git/objects\n" });
         if (case.listed) {
-            try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = listing });
+            try dir.writeFile(io, .{ .sub_path = "objects/info/packs", .data = borrowed });
             try dir.writeFile(io, .{ .sub_path = try arena.print("objects/pack/{s}.idx", .{name}), .data = index });
             if (case.pack) |bytes| try dir.writeFile(io, .{ .sub_path = try arena.print("objects/pack/{s}.pack", .{name}), .data = bytes });
         } else try dir.deleteFile(io, "objects/info/packs");
@@ -573,6 +575,8 @@ test "dumb HTTP: what comes loose is checked as a pack's objects are: a tree wit
             defer repo.deinit(io);
             try expect.failure(case.refused, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .hooks = null, .who = who, .means = .{ .programs = .{ .environ = &s.env }, .network = &testnet.network } }));
             try testing.expectEqualStrings("", try s.git(io, &.{ "-C", made.path, "for-each-ref" }));
+            // Nothing of it is here for the next fetch to take as had.
+            try testing.expectEqualStrings("", try s.git(io, &.{ "-C", made.path, "cat-file", "--batch-all-objects", "--batch-check" }));
         }
     }
 }

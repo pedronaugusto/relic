@@ -14,11 +14,13 @@
 //! alternate. An index that cannot be had or read is passed over, and a
 //! listing or a pack that cannot leaves the object to the next place. What
 //! a fetch receives is checked as every fetch's is, though git's dumb
-//! client checks none of it: each commit, tree and tag before it is kept,
-//! and the `.gitmodules` and `.gitattributes` trees name once everything is
-//! here, since another pack may bring them. Nothing is pushed and no depth
-//! is taken, as git's dumb transport neither pushes (git does over WebDAV)
-//! nor deepens.
+//! client checks none of it: each commit, tree and tag as it comes, and the
+//! `.gitmodules` and `.gitattributes` trees name once everything has, since
+//! another pack may bring them. It is held apart until then
+//! (`odb/quarantine.zig`), so nothing of a fetch refused or cut short is
+//! here for the next to take as had. Nothing is pushed and no depth is
+//! taken, as git's dumb transport neither pushes (git does over WebDAV) nor
+//! deepens.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,6 +37,8 @@ const fsck = @import("../object/fsck.zig");
 const odb_mod = @import("../odb/odb.zig");
 const pack = @import("../odb/pack.zig");
 const index_pack = @import("../odb/index_pack.zig");
+const keep_mod = @import("../odb/keep.zig");
+const quarantine = @import("../odb/quarantine.zig");
 const rev_walk = @import("../walk/walk.zig");
 const warning = @import("../report.zig").warning;
 const aegis = @import("aegis");
@@ -45,7 +49,7 @@ const RemoteRef = protocol.RemoteRef;
 
 const ErrorNamespace = @This();
 
-pub const Error = Own || smart_http.Error || odb_mod.Error || odb_mod.Odb.ReceiveError || pack.IndexError || object.Error;
+pub const Error = Own || smart_http.Error || odb_mod.Error || odb_mod.Odb.ReceiveError || quarantine.Error || pack.IndexError || object.Error;
 
 const Own = error{
     /// `info/refs` is not git's listing: a line whose name is not that of
@@ -249,29 +253,38 @@ pub const Remote = struct {
     };
 
     /// Bring every object `wants` reaches that `db` lacks, short of what
-    /// `tips` — the local refs — reach, as git's walker does.
+    /// `tips` — the local refs — reach, as git's walker does. What comes is
+    /// in `db` once all of it has, and none of it after a failure.
     ///
     /// The blobs trees name as `.gitmodules` and `.gitattributes` are checked
     /// once the walk is over, unless `receive.found` takes them.
     pub fn fetch(r: *Remote, io: Io, db: *odb_mod.Odb, wants: []const Oid, tips: []const Oid, receive: index_pack.Options) Self.Error!Fetched {
         var found: fsck.Found = .{};
-        defer found.deinit(db.allocator());
+        defer found.deinit(r.gpa);
         var receiving = receive;
         if (receive.fsck != null and receive.found == null) receiving.found = &found;
-        var walk: Walk = .{ .r = r, .io = io, .db = db, .receive = receiving };
+        var held: quarantine.Quarantine = try .begin(r.gpa, io, db, .incoming);
+        defer held.deinit(io);
+        var walk: Walk = .{ .r = r, .io = io, .db = &held.db, .receive = receiving };
         defer walk.deinit();
         // What the walk never came to.
         defer r.early.clear(io);
         for (tips) |tip| try walk.markComplete(tip);
         for (wants) |want| try walk.process(want);
         try walk.loop();
-        if (receive.fsck) |rules| try index_pack.checkFound(r.gpa, io, db, &found, .{
+        if (receive.fsck) |rules| try index_pack.checkFound(r.gpa, io, &held.db, &found, .{
             .rules = rules,
             .promised = receive.promised,
             .warnings = receive.warnings,
             .diagnostics = receive.diagnostics,
             .max_object_bytes = receive.max_object_bytes,
         });
+        var keeps: std.ArrayList(keep_mod.Token) = .empty;
+        defer {
+            for (keeps.items) |*token| token.deinit(io);
+            keeps.deinit(r.gpa);
+        }
+        try held.migrate(io, db, &keeps);
         return walk.fetched;
     }
 };
@@ -542,10 +555,6 @@ const Walk = struct {
                 for (rev_walk.parentsOf(w.db, oid, commit.parents)) |parent| try w.process(parent);
             },
             .tree => {
-                // Whatever brought it: a fetch refused for a blob a tree
-                // names leaves the tree here, and the next is refused too.
-                // The tree was checked as it came.
-                if (w.receive.fsck) |rules| _ = try fsck.inspect(w.db.allocator(), rules, .{ .kind = w.r.kind, .oid = oid, .type = .tree, .bytes = found.bytes }, .{ .found = w.receive.found });
                 var it = object.Tree.parse(w.r.kind, found.bytes).iterate();
                 while (try it.next()) |entry| {
                     // A submodule's commit is not the superproject's.
@@ -716,7 +725,7 @@ fn loosePath(buf: *LoosePath, oid: Oid) []const u8 {
 /// A loose object's file, `body`, inflated and written as `oid`. A read
 /// that fails is a corrupt object, unless the body's end settles it as a
 /// cancel. A commit, a tree or a tag is checked with `receive`'s rules
-/// before it is written.
+/// first, the blobs a tree names going to `receive.found`.
 fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd, receive: index_pack.Options) Self.Error!Loose {
     var window: [(1 << 15) + 4096]u8 = undefined;
     var inflate = warp.Inflate.Reader.init(body.reader(), &window, .{}) catch aegis.assert.never("zlib's default window, and the buffer holds it and a read");
@@ -756,7 +765,7 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd, receiv
         if (held.items.len != len) return .corrupt;
         if (!hash.Hasher.object(oid.kind, t.name(), held.items).eql(oid)) return .corrupt;
         var to_warnings: fsck.ToWarnings = .{ .warnings = receive.warnings };
-        if (try fsck.inspect(db.allocator(), receive.fsck.?, .{ .kind = oid.kind, .oid = oid, .type = t, .bytes = held.items }, .{ .sink = if (receive.warnings != null) to_warnings.sink() else null })) |finding| return refuse(receive, switch (t) {
+        if (try fsck.inspect(db.allocator(), receive.fsck.?, .{ .kind = oid.kind, .oid = oid, .type = t, .bytes = held.items }, .{ .found = receive.found, .sink = if (receive.warnings != null) to_warnings.sink() else null })) |finding| return refuse(receive, switch (t) {
             .commit => error.MalformedCommit,
             .tree => error.MalformedTree,
             .tag => error.MalformedTag,
