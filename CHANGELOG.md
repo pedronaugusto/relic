@@ -169,6 +169,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.checkout` refuses a tree with a file it cannot convert, one under a required filter that may not run or in a `working-tree-encoding` it does not have, before it changes anything, and names the file in `refusal`. It stopped there with other files already deleted and written.
 - A `worktree.engine.checkout` with `durability` `.durable`, and `worktree.snapshot.Store.restore` from a durable store, succeed where a file the checkout keeps as it is is not on the disk. They wrote everything and then returned `error.FileNotFound`.
 - `submodule.update`, and a forced move of a submodule under `--recurse-submodules`, keep what the submodule's own sparse checkout leaves out of its working tree out of it, as git does. They wrote those files and took their `skip-worktree` marks away.
+- Under `core.ignoreCase` a checkout, merge, fast-forward, reset or restore goes over a commit that renames a file or a directory by case alone, as git does. Each was refused with `error.UntrackedWouldBeOverwritten` on macOS and Windows. A changed file is refused still.
 
 ## [0.31.1] - 2026-12-23
 

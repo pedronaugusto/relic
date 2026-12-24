@@ -1861,6 +1861,16 @@ test "what gives way to a checkout, and what stops it with nothing touched, is w
         .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub" }} },
         .{ .target = &.{.{ .gitlink = "sub" }}, .mine = &.{.{ .file = "sub" }}, .ignored = "sub\n" },
         .{ .base = &.{.{ .file = "sub" }}, .target = &.{ .{ .remove = "sub" }, .{ .gitlink = "sub" } } },
+        // Names that differ in case alone: the same file where the
+        // filesystem folds case, and two where it does not.
+        .{ .base = &.{.{ .file = "Foo.txt" }}, .target = &.{ .{ .remove = "Foo.txt" }, .{ .file = "foo.txt" } } },
+        .{ .base = &.{.{ .file = "Foo.txt" }}, .target = &.{ .{ .remove = "Foo.txt" }, .{ .file = "foo.txt" } }, .force = true },
+        .{ .base = &.{.{ .file = "Foo.txt" }}, .target = &.{ .{ .remove = "Foo.txt" }, .{ .file = "foo.txt" } }, .mine = &.{.{ .text = .{ .path = "Foo.txt", .bytes = "mine\n" } }} },
+        .{ .base = &.{.{ .file = "Dir/a" }}, .target = &.{ .{ .remove = "Dir" }, .{ .file = "dir/a" } } },
+        .{ .base = &.{.{ .file = "Dir/a" }}, .target = &.{ .{ .remove = "Dir" }, .{ .file = "dir/a" } }, .mine = &.{.{ .file = "Dir/mine" }} },
+        .{ .base = &.{.{ .file = "Out" }}, .target = &.{ .{ .remove = "Out" }, .{ .file = "out/x" } } },
+        .{ .base = &.{.{ .file = "D/t" }}, .target = &.{ .{ .remove = "D" }, .{ .file = "d" } } },
+        .{ .base = &.{.{ .file = "D/t" }}, .target = &.{ .{ .remove = "D" }, .{ .file = "d" } }, .mine = &.{.{ .file = "D/mine" }} },
         // A forced one replaces the same ignored files.
         .{ .target = &.{.{ .file = "out/x" }}, .mine = &.{.{ .file = "out" }}, .ignored = "out\n", .force = true },
         .{ .base = &.{.{ .file = "d/t" }}, .target = &.{ .{ .remove = "d" }, .{ .file = "d" } }, .mine = &.{ .{ .file = "d/a.o" }, .{ .file = "d/build/a" } }, .ignored = "*.o\nbuild/\n", .force = true },

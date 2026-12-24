@@ -2578,6 +2578,14 @@ pub fn checkout(
 
     try replaced.remove(io, wt);
     var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
+    // Before the writes, as git takes them away: a directory the tree spells
+    // in another case is made by its new name.
+    if (options.remove_empty_directories) {
+        var dir_it = removed_dirs.valueIterator();
+        while (dir_it.next()) |dir_path| {
+            try removeEmptyDirectories(io, wt, dir_path.*);
+        }
+    }
 
     // Write what the tree has, in path order.
     if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
@@ -2585,13 +2593,6 @@ pub fn checkout(
     try changes.settle(writing.run(paths));
     try index.addMany(staying.items);
     outcome.native_fallbacks = conv.fallbackCount();
-
-    if (options.remove_empty_directories) {
-        var dir_it = removed_dirs.valueIterator();
-        while (dir_it.next()) |dir_path| {
-            try removeEmptyDirectories(io, wt, dir_path.*);
-        }
-    }
 
     if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .staying = staying.items, .removed = &removed_dirs });
 
@@ -2757,6 +2758,7 @@ fn verifyForced(
         .updates = inputs.updates,
         .ignores = if (ignores) |*checker| checker else null,
         .precompose = options.rules.precompose_unicode,
+        .folded = .init(arena_instance.allocator(), inputs.index, options.rules.ignore_case),
     };
     var leading: LeadingDirs = .{};
     for (tree.paths) |checked| {
@@ -4132,6 +4134,8 @@ const InTheWay = struct {
     /// Without rules, nothing is ignored.
     ignores: ?*ignore.Checker,
     precompose: bool,
+    /// The index's names under `core.ignoreCase`.
+    folded: FoldedNames,
     /// The ignored paths met that the update's own writes do not replace.
     /// In `arena`.
     ignored: std.ArrayList([]const u8) = .empty,
@@ -4151,9 +4155,16 @@ const InTheWay = struct {
                 // about its own changes as itself. One where the index has
                 // a submodule is no entry's, and only a submodule's own
                 // directory may take its place.
-                const recorded = w.index.find(prefix);
+                const name = try w.tracked(prefix);
+                const recorded = if (name) |n| w.index.find(n) else null;
                 const at_submodule = recorded != null and recorded.?.mode == .gitlink and (slash != null or want.mode != .gitlink);
-                if (w.tracks(prefix) and !at_submodule) return null;
+                if (name) |n| {
+                    // Under another spelling it is this update's only where
+                    // it goes; kept, it is another file's name.
+                    const own = std.mem.eql(u8, n, prefix) or w.goes(n);
+                    if (!own) return prefix;
+                    if (!at_submodule) return null;
+                }
                 if (!try w.isIgnored(prefix, .file)) return prefix;
                 // What is written at the path itself replaces it; the
                 // directory above one needs it gone.
@@ -4172,7 +4183,8 @@ const InTheWay = struct {
     /// repository in it that is not ignored, or is a submodule, is
     /// someone's.
     fn directoryGoes(w: *InTheWay, dir_path: []const u8) Error!bool {
-        if (!w.tracks(dir_path) and !w.index.hasDirectory(dir_path) and try w.isIgnored(dir_path, .dir)) {
+        const untracked = try w.tracked(dir_path) == null and !w.index.hasDirectory(dir_path) and (try w.folded.find(dir_path)).directory == null;
+        if (untracked and try w.isIgnored(dir_path, .dir)) {
             try w.giveWay(dir_path);
             return true;
         }
@@ -4186,9 +4198,8 @@ const InTheWay = struct {
                 if (!try w.directoryGoes(path)) return false;
                 continue;
             }
-            if (w.tracks(path)) {
-                const want = w.updates.get(path) orelse return false;
-                if (want != null) return false;
+            if (try w.tracked(path)) |name| {
+                if (!w.goes(name)) return false;
                 continue;
             }
             if (!try w.isIgnored(path, .file)) return false;
@@ -4197,9 +4208,18 @@ const InTheWay = struct {
         return true;
     }
 
-    /// Whether `path` is the index's, conflicted or not.
-    fn tracks(w: *const InTheWay, path: []const u8) bool {
-        return w.index.find(path) != null or unmergedEntry(w.index, path) != null;
+    /// The name the index has for `path`, conflicted or not: `path`, or
+    /// under `core.ignoreCase` one that differs in case alone, as git's
+    /// `icase_exists` finds it. `null` where it has none.
+    fn tracked(w: *InTheWay, path: []const u8) Error!?[]const u8 {
+        if (w.index.find(path) != null or unmergedEntry(w.index, path) != null) return path;
+        return (try w.folded.find(path)).entry;
+    }
+
+    /// Whether the update removes `name`, which the index has.
+    fn goes(w: *const InTheWay, name: []const u8) bool {
+        const want = w.updates.get(name) orelse return false;
+        return want == null;
     }
 
     fn isIgnored(w: *InTheWay, path: []const u8, kind: ignore.Kind) Error!bool {
@@ -4279,6 +4299,7 @@ pub fn verifyUpdates(
         .updates = updates,
         .ignores = if (ignores) |*checker| checker else null,
         .precompose = options.rules.precompose_unicode,
+        .folded = .init(arena, index, options.rules.ignore_case),
     };
     const paths = try arena.dupe([]const u8, updates.keys());
     order.bytes([]const u8, paths);
