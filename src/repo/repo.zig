@@ -1257,15 +1257,23 @@ pub const Repository = struct {
         };
     }
 
-    /// git's split index on a write: `core.splitIndex` turns it on or off;
-    /// a split index with no shared index yet, or one where more entries
+    /// git's `tweak_split_index`: `core.splitIndex` makes the index split or
+    /// whole, and unset leaves it as it is.
+    fn tweakSplitIndex(repo: *const Repository, index: *index_mod.Index) void {
+        const on = repo.data().settings.split_index orelse return;
+        if (on) index.useSplit() else index.dropSplit();
+    }
+
+    /// git's split index on a write: one split, by `core.splitIndex` or
+    /// already, with no shared index yet, or one where more entries
     /// than `splitIndex.maxPercentChange` allows (20 percent unless set; 0
     /// always, 100 never) are not in it, has a new shared index written
     /// first, and the old ones `splitIndex.sharedIndexExpire` (two weeks)
     /// has passed are removed. Returns the name of the shared index the
     /// main file goes on standing on, which git freshens after the write.
     fn writeSharedIfDue(repo: *Repository, io: Io, index: *index_mod.Index, options: index_mod.WriteOptions) WriteIndexError!?[hash.max_hex_len + 16]u8 {
-        if (repo.data().settings.split_index) |on| if (on) index.useSplit() else index.dropSplit();
+        // An index put in the place of the one read has not been asked.
+        repo.tweakSplitIndex(index);
         const split = index.split orelse return null;
         const config = repo.configuration();
         const max_percent: i64 = blk: {
@@ -2517,13 +2525,10 @@ pub const Repository = struct {
         };
     }
 
-    /// Read the index, its untracked cache made, kept or dropped as
-    /// `core.untrackedCache` says (git's `tweak_untracked_cache`).
+    /// Read the index, as `core.splitIndex` and `core.untrackedCache` have
+    /// it (git's `tweak_split_index` and `tweak_untracked_cache`).
     pub fn openIndex(repo: *Repository, io: Io) index_mod.ReadError!index_mod.Index {
-        var index = try index_mod.Index.read(repo.data().gpa, io, repo.gitDirectory(), "index", repo.indexReadOptions(try repo.timestampResolution(io)));
-        errdefer index.deinit();
-        try repo.tweakUntrackedCache(&index);
-        return index;
+        return repo.openIndexAt(io, repo.gitDirectory(), "index");
     }
 
     /// git's `tweak_untracked_cache`: `core.untrackedCache=true` gives the
@@ -2561,6 +2566,7 @@ pub const Repository = struct {
     ) index_mod.ReadError!index_mod.Index {
         var index = try index_mod.Index.read(repo.data().gpa, io, dir, sub_path, repo.indexReadOptions(try repo.timestampResolution(io)));
         errdefer index.deinit();
+        repo.tweakSplitIndex(&index);
         try repo.tweakUntrackedCache(&index);
         return index;
     }

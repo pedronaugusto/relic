@@ -124,6 +124,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 - For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
+- `repo.Repository.openIndex` and `openIndexAt` give the index as `core.splitIndex` has it, split or whole, as git reads one.
 
 ### Fixed
 
@@ -160,6 +161,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: its shared file is named by its checksum, which is always taken. The all-zero name it was given reads as no shared file, so the next read found the index empty. git 2.56 loses the entries this way.
+- `worktree.sparse_checkout` with `index.sparse` leaves a split index full, as git does. It moved the files, then failed with `error.SparseSplitIndex` and left the index as it was.
 
 ## [0.31.1] - 2026-12-23
 
