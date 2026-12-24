@@ -132,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A clone filtered by `tree:<depth>` whose commits are here already, from a `reference` repository, a bundle or a remote helper, is made: a tree the filter left out is the remote's to send. It failed with `MissingObject` and the destination was removed.
 - `bisect.run` tries its command on a good commit the first time it exits 126 or 127, whichever run that is, as git does. It did so on the first run alone, and a script missing from later commits made them bad.
 - `%(parent)` and `%(numparent)` in a ref listing show no parents for a commit at a shallow boundary, as git's `for-each-ref` and as `%P` do. They showed parents the repository does not have.
 - `pretty.refs.Listing.collect` may be called again: each call's reachability filters judge its own refs alone. A second call with `merged` reached for a commit the first had not looked up, and one with other `contains` answered from the first's.

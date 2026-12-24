@@ -558,10 +558,11 @@ const Walk = struct {
 pub const ConnectedOptions = struct {
     fresh: ?*const pack.Index = null,
     missing_out: ?*Oid = null,
-    /// The pack came from a partial clone's promisor remote, whose filter
-    /// left objects out on purpose: an object the pack's objects name and
-    /// the repository lacks is one the remote promises, as git's
-    /// `--exclude-promisor-objects` reads it.
+    /// The objects came from a partial clone's promisor remote, whose
+    /// filter left some out on purpose: a commit, tree or blob that is named
+    /// and that the repository lacks is one the remote promises, as git's
+    /// `--exclude-promisor-objects` reads it, and is not fetched to look.
+    /// A tip is never one.
     promisor: bool = false,
 };
 
@@ -622,13 +623,13 @@ pub fn checkConnected(gpa: Allocator, io: Io, db: *Odb, tips: []const Oid, optio
         const in_fresh = if (fresh) |index| (try index.find(oid)) != null else false;
         if (item.blob and in_fresh) continue;
         const walk_into = if (fresh == null) !item.blob else in_fresh;
-        if (!walk_into) {
+        if (!walk_into or (options.promisor and !in_fresh)) {
             if (!try db.exists(io, oid)) {
                 if (options.promisor) continue;
                 if (missing_out) |out| out.* = oid;
                 return error.MissingObject;
             }
-            continue;
+            if (!walk_into) continue;
         }
         const found = db.read(io, oid) catch |err| switch (err) {
             error.ObjectNotFound => {

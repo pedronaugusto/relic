@@ -184,6 +184,16 @@ test "a tip with an object missing below it is refused, and names the object" {
     gone = head;
     try expect.failure(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{ head, blob }, .{ .promisor = true, .missing_out = &gone }));
     try testing.expect(gone.eql(blob));
+
+    // Nor is a tree it left out missing, as under a filter of trees.
+    const tree_hex = try repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(tree_hex);
+    const tree_path = try gpa.print(".git/objects/{s}/{s}", .{ tree_hex[0..2], tree_hex[2..] });
+    defer gpa.free(tree_path);
+    try repo.dir.deleteFile(io, tree_path);
+    try object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .promisor = true });
+    try expect.failure(error.MissingObject, object_walk.checkConnected(gpa, io, opened.objectDatabase(), &.{head}, .{ .missing_out = &gone }));
+    try testing.expect(gone.eql(try Oid.parse(.sha1, tree_hex)));
 }
 
 test "what the other side has may lack its past here, as git rev-list --objects lets it" {
