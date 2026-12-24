@@ -513,6 +513,51 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .hooks = null, .who = who }));
 }
 
+test "an import that runs out of memory anywhere lets go of each tree it holds once, an `ls` of a changed tree among them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    // What `ls` answers of is a copy: a file gone, a directory unchanged
+    // after it, and one changed after that.
+    const stream =
+        \\blob
+        \\mark :1
+        \\data 2
+        \\x
+        \\commit refs/heads/main
+        \\mark :2
+        \\committer A <a> 1 +0000
+        \\data 0
+        \\M 100644 :1 a
+        \\M 100644 :1 b/x
+        \\M 100644 :1 z/y
+        \\
+        \\commit refs/heads/main
+        \\committer A <a> 2 +0000
+        \\data 0
+        \\from :2
+        \\D a
+        \\M 100644 :1 z/f
+        \\ls ""
+        \\
+        \\
+    ;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        var input: Io.Reader = .fixed(stream);
+        if (fast_import.import(failing.allocator(), io, &repo, &input, .{ .hooks = null, .who = who, .force = true })) |imported| {
+            var report = imported;
+            report.deinit();
+            break;
+        } else |err| try expect.equal(error.OutOfMemory, err);
+    }
+    try std.testing.expect(fail_index != 0);
+}
+
 /// How many loose objects and packs `git count-objects -v` finds.
 fn objectCounts(gpa: Allocator, io: Io, repo: *testgit.Repo) ![]u8 {
     const counted = try repo.run(io, &.{ "count-objects", "-v" });

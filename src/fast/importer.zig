@@ -1685,12 +1685,15 @@ const Importer = struct {
         if (depth > imp.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
         try imp.load(node);
         const entries = &node.entries.?;
+        // The trees below first, each entry where it was: one that cannot be
+        // written leaves every held tree in one entry alone.
+        for (entries.items) |*e| if (e.sub) |sub| {
+            e.oid = try imp.storeTreeAt(sub, depth + 1);
+        };
         var kept: usize = 0;
         for (entries.items) |e| {
             if (e.mode == 0) continue;
-            var c = e;
-            if (e.sub) |sub| c.oid = try imp.storeTreeAt(sub, depth + 1);
-            entries.items[kept] = c;
+            entries.items[kept] = e;
             kept += 1;
         }
         entries.shrinkRetainingCapacity(kept);

@@ -165,6 +165,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.stash.push`, `create` and every autostash read a file under relic's own LFS in pieces, as `git add` does: it was held whole, and one past 2 GiB was `error.StreamTooLong`. So do `worktree.engine.differsFromIndex`, which took such a file for changed, and the update of a sparse checkout.
 - `diff.blame.file` goes on through a file whose path does not lead to it, an entry named `a/b` beside a directory `a`, where it panicked.
 - `fast.importer.import` takes a stream that deletes a note and adds it again in one commit; it panicked.
+- `fast.importer.import`: an `ls` of a changed tree that is canceled, or cannot be written, no longer frees a tree it holds twice.
 
 ## [0.31.1] - 2026-12-23
 
