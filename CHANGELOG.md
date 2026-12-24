@@ -186,6 +186,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.openAgain`, and with it a fetch from several remotes at once, no longer checks `safe.bareRepository` a second time for a repository opened with `explicit`.
 - `repo.Repository.commitTree`, `commitInfo`, `headTree` and revision expressions read a commit again after the replace refs change or `core.useReplaceRefs` does; they kept the replacement's tree and parents.
 - `<name>^{object}` in a revision expression is refused where the object is not in the repository, as git refuses it; a whole object name came back unchecked.
+- Revision expressions find a ref's log as git does: `@{<n>}` and `@{<date>}` read `HEAD`'s own when it is detached, `<name>@{<n>}` passes over a ref of that name with no log for the next one with one, a symbolic ref without a log gives the log of the ref it ends at, and `<ref>@{0}` is what the ref holds when its log has no entry left. Each was `BadRevision`.
 
 ## [0.31.1] - 2026-12-23
 

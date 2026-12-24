@@ -165,6 +165,51 @@ test "a reflog's count ends where the ref was made: past it nothing is named, as
     try expect.failure(error.BadRevision, rev_parse.resolve(gpa, io, repo.revisionSource(), "HEAD@{1}", .{}));
 }
 
+test "a ref's log is the first there is among the refs of its name, HEAD's own for @{n} when detached, and @{0} needs no entry, in both ref formats as git has it" {
+    try testgit.eachRefFormat(struct {
+        fn run(format: testgit.RefFormat) anyerror!void {
+            const gpa = testing.allocator;
+            const io = testing.io;
+            var r = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer r.deinit();
+            for (0..4) |_| try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "on main" });
+            // A tag is found before a branch, and has no log.
+            try r.exec(io, &.{ "tag", "v1", "HEAD~3" });
+            try r.exec(io, &.{ "branch", "v1", "HEAD~2" });
+            try r.exec(io, &.{ "update-ref", "refs/heads/v1", "HEAD~1" });
+            // One ref with a log of its own through another, one without.
+            try r.exec(io, &.{ "symbolic-ref", "refs/heads/logged", "refs/heads/v1" });
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "symbolic-ref", "refs/heads/alias", "refs/heads/v1" });
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "branch", "unlogged" });
+            const exprs = [_][]const u8{
+                "v1@{0}",       "v1@{1}",       "v1@{2}",        "tags/v1@{0}",   "heads/v1@{1}",
+                "logged@{0}",   "logged@{1}",   "alias@{0}",     "alias@{1}",     "alias@{2}",
+                "unlogged@{0}", "unlogged@{1}", "nowhere@{0}",   "@{0}",          "@{1}",
+                "@{3}",         "@{9}",         "HEAD@{0}",      "HEAD@{1}",      "main@{0}",
+                "main@{1}",     "@{u}",         "@{4000000000}", "@{1000000000}", "v1@{4000000000}",
+            };
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "checkout", "-q", "--detach" });
+            try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "on none" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "reflog", "expire", "--expire=now", "--all" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "checkout", "-q", "unlogged" });
+            try expectEachAsGit(&r, &exprs);
+            try r.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/unborn" });
+            try expectEachAsGit(&r, &exprs);
+        }
+    }.run);
+}
+
+/// `expectAsGit` for each of `exprs`, in the repository as it is now.
+fn expectEachAsGit(r: *testgit.Repo, exprs: []const []const u8) !void {
+    const io = testing.io;
+    var repo = try Repository.open(testing.allocator, io, r.dir, .{});
+    defer repo.deinit(io);
+    for (exprs) |expr| try expectAsGit(r, &repo, expr);
+}
+
 test "a commit at a shallow repository's boundary has no parents to name, as in git" {
     const gpa = testing.allocator;
     const io = testing.io;
