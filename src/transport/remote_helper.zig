@@ -242,6 +242,7 @@ pub const Helper = struct {
         errdefer gpa.destroy(h);
         h.* = .{ .gpa = gpa, .io = io, .arena_state = .init(gpa), .name = "", .conn = null, .line = .init(gpa), .object_format = options.object_format, .warnings = options.warnings, .listed_at = .{ .compared = &h.compared } };
         errdefer {
+            h.refspecs.deinit(gpa);
             h.line.deinit();
             h.arena_state.deinit();
         }

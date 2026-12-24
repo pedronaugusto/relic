@@ -202,6 +202,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A bundle names each prerequisite's subject in the log's encoding (`i18n.logOutputEncoding`, else `i18n.commitEncoding`, else UTF-8), as git does, where it wrote the commit's own bytes.
 - A push whose connection fails, or whose task is canceled, while its pack is read ends `transport.receive_pack.Server.serveRequest` with `error.ReadFailed`, as it does where the pack's header is, instead of a report of a bad pack and success.
 - A push that names a ref whose name no ref can have, or whose file on the server is damaged, is answered with a report that refuses that ref, as git answers it, where the conversation ended without a word.
+- A remote helper that fails after its first `refspec` line and before it is ready no longer leaks the list of them.
 
 ## [0.31.1] - 2026-12-23
 

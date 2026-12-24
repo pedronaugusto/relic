@@ -410,6 +410,28 @@ test "a helper's ref list is read as git reads it: values, symrefs, `?`, `unchan
     }
 }
 
+test "a helper that fails while it starts leaves nothing behind" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    const started = "== capabilities\nimport\nrefspec refs/heads/*:refs/testscript/heads/*\n";
+    for ([_]struct { []const u8, anyerror }{
+        .{ started ++ "*unknown\n\n", error.UnknownMandatoryCapability },
+        // It ends before its list does, and at the first option asked.
+        .{ started ++ "option", error.HelperAborted },
+        .{ started ++ "option\n\n", error.HelperAborted },
+    }) |case| {
+        const text, const failure = case;
+        try s.script(io, text);
+        if (transport.Session.open(gpa, io, "testscript::x", .{ .service = .upload_pack, .kind = null }, .{ .means = .{ .programs = s.helpers.programs(), .network = &testnet.network } })) |opened| {
+            var session = opened;
+            session.deinit(io);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(failure, @as(anyerror, err));
+    }
+}
+
 test "a helper's push answers are read as git reads them: the states its reasons name, quoted reasons, options, refs it was not asked about" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
