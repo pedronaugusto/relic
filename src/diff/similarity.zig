@@ -15,7 +15,8 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Allocator = std.mem.Allocator;
 
 const attributes = @import("../patterns.zig").attributes;
@@ -121,14 +122,21 @@ pub fn spansAs(gpa: Allocator, bytes: []const u8, binary: bool) Allocator.Error!
         accum1 +%= c;
         n += 1;
         if (n < 64 and c != '\n') continue;
+        // Half of them at least are gone after it.
+        if (list.items.len == 2 * hash_base) sumBuckets(&list);
         try list.append(gpa, .{ .bucket = bucketOf(accum1, accum2), .bytes = n });
         n = 0;
         accum1 = 0;
         accum2 = 0;
     }
     if (n > 0) try list.append(gpa, .{ .bucket = bucketOf(accum1, accum2), .bytes = n });
+    sumBuckets(&list);
+    return .{ .size = bytes.len, .entries = try list.toOwnedSlice(gpa) };
+}
 
-    // One entry per bucket, in bucket order.
+/// Make `list` one entry per bucket, in bucket order: `hash_base` of them
+/// at most, however many spans a blob of short lines has.
+fn sumBuckets(list: *std.ArrayList(Span)) void {
     // Spans of one bucket are summed next, in any order.
     std.mem.sortUnstable(Span, list.items, {}, lessBucket);
     var kept: usize = 0;
@@ -141,7 +149,6 @@ pub fn spansAs(gpa: Allocator, bytes: []const u8, binary: bool) Allocator.Error!
         }
     }
     list.shrinkRetainingCapacity(kept);
-    return .{ .size = bytes.len, .entries = try list.toOwnedSlice(gpa) };
 }
 
 fn bucketOf(accum1: u32, accum2: u32) u32 {
@@ -240,3 +247,32 @@ test "sizes too far apart score zero unread, and an empty destination scores zer
 
 /// All errors reported by this namespace.
 pub const Error = Allocator.Error;
+
+test "a blob of nothing but short lines is counted in the room its buckets take, and the same however often it is summed" {
+    const gpa = std.testing.allocator;
+    const lines = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(lines);
+    @memset(lines, '\n');
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var one = try spans(counting.allocator(), lines);
+    defer one.deinit(counting.allocator());
+    try expect.equal(@as(usize, 1), one.entries.len);
+    try expect.equal(@as(u64, lines.len), one.entries[0].bytes);
+    try std.testing.expect(counting.peak_bytes < 16 << 20);
+
+    // Many buckets: twice the text is twice each count, though only the
+    // second passes the length at which the spans are summed.
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for (0..2) |_| for (0..hash_base + 10) |n| try text.writer.print("{d}\n", .{n * 7919});
+    const whole = text.written();
+    var half = try spans(gpa, whole[0 .. whole.len / 2]);
+    defer half.deinit(gpa);
+    var both = try spans(gpa, whole);
+    defer both.deinit(gpa);
+    try expect.equal(half.entries.len, both.entries.len);
+    for (half.entries, both.entries) |a, b| {
+        try expect.equal(a.bucket, b.bucket);
+        try expect.equal(2 * a.bytes, b.bytes);
+    }
+}
