@@ -136,6 +136,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
 - For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
 - A transaction with `allow_failure` refuses an edit alone when another writer holds its loose ref's lock (`Rejection.create_exists`), as git does, so a push to such a ref leaves the others to be written.
+- A push's report is read in time that grows with its length, where every line was compared with every ref sent before it.
 
 ### Fixed
 

@@ -307,9 +307,12 @@ const Against = struct { commands: []const Command, kind: hash.Kind };
 /// ref said twice keeping the last word; and after an `ok`, report-status-v2's
 /// `option` lines, each run of them one update of that ref.
 fn readReport(gpa: Allocator, report: *Report, r: *Io.Reader, against: Against) ReportError!void {
-    _ = gpa;
     const arena = report.arena.allocator();
     var refs: std.ArrayList(RefReport) = .empty;
+    // Every ref sent, and where in `refs` what was said of it is.
+    var sent: std.StringHashMapUnmanaged(?usize) = .empty;
+    defer sent.deinit(gpa);
+    for (against.commands) |command| try sent.put(gpa, command.name, null);
     var updates: std.ArrayList(std.ArrayList(RefReport.Update)) = .empty;
     // git's `hint`, `new_report` and `report`: the ref the last status was
     // about, whether its `ok` opens an update, and whether one is open.
@@ -365,15 +368,15 @@ fn readReport(gpa: Allocator, report: *Report, r: *Io.Reader, against: Against) 
         const name_end = std.mem.findScalar(u8, rest, ' ');
         const name = rest[0 .. name_end orelse rest.len];
         const said: ?[]const u8 = if (name_end) |e| rest[e + 1 ..] else null;
-        hint = for (refs.items, 0..) |ref, i| {
-            if (std.mem.eql(u8, ref.name, name)) break i;
-        } else for (against.commands) |command| {
-            if (!std.mem.eql(u8, command.name, name)) continue;
+        hint = null;
+        const reported_at = sent.getPtr(name) orelse continue;
+        if (reported_at.* == null) {
             try refs.append(arena, .{ .name = try arena.dupe(u8, name), .status = .expecting_report });
             try updates.append(arena, .empty);
-            break refs.items.len - 1;
-        } else null;
-        const ref = &refs.items[hint orelse continue];
+            reported_at.* = refs.items.len - 1;
+        }
+        hint = reported_at.*;
+        const ref = &refs.items[hint.?];
         ref.status = if (ok) .ok else .rejected;
         // An `ng` with no reason is git's `failed`.
         ref.message = if (said) |text| try arena.dupe(u8, text) else if (ok) null else "failed";
@@ -426,6 +429,38 @@ test "a report reads its refs, their reasons and a failed unpack" {
     try testing.expect(report.stray_option);
     try testing.expect(report.find("refs/heads/main").?.ok());
     try testing.expectEqualStrings("non-fast-forward", report.find("refs/heads/side").?.message.?);
+}
+
+test "a report names its refs in any order, a ref twice or one not sent, and options follow the last" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var commands: [500]Command = undefined;
+    for (&commands, 0..) |*command, i| command.* = .{ .name = try arena.print("refs/heads/b{d}", .{i}), .old = .zero(.sha1), .new = .zero(.sha1) };
+    var wire: Io.Writer.Allocating = .init(gpa);
+    defer wire.deinit();
+    try pkt_line.write(&wire.writer, "unpack ok\n");
+    // The last ref first, and the first said again at the end.
+    for (0..commands.len) |i| try pkt_line.print(&wire.writer, "ok {s}\n", .{commands[commands.len - 1 - i].name});
+    try pkt_line.write(&wire.writer, "ok refs/heads/other\n");
+    try pkt_line.write(&wire.writer, "option refname refs/heads/lost\n");
+    try pkt_line.write(&wire.writer, "ng refs/heads/b0 changed its mind\n");
+    try pkt_line.write(&wire.writer, "ok refs/heads/b7\n");
+    try pkt_line.write(&wire.writer, "option refname refs/heads/seven\n");
+    try pkt_line.flush(&wire.writer);
+    var buffer: [pkt_line.max_line]u8 = undefined;
+    var fixed: Io.Reader = .fixed(wire.written());
+    var in = fixed.limited(.unlimited, &buffer);
+    var report: Report = .{ .arena = .init(gpa), .unpack_ok = true, .unpack_message = null, .refs = &.{} };
+    defer report.deinit();
+    try readReport(gpa, &report, &in.interface, .{ .commands = &commands, .kind = .sha1 });
+    try testing.expectEqual(commands.len, report.refs.len);
+    try testing.expectEqualStrings("refs/heads/b499", report.refs[0].name);
+    try testing.expect(report.stray_option);
+    try testing.expectEqualStrings("changed its mind", report.find("refs/heads/b0").?.message.?);
+    try testing.expect(report.find("refs/heads/other") == null);
+    try testing.expectEqualStrings("refs/heads/seven", report.find("refs/heads/b7").?.updates[0].refname.?);
 }
 
 test "fuzz: any report is a report or a named error" {
