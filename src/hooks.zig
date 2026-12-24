@@ -43,6 +43,7 @@ const object = @import("object/object.zig");
 const config_mod = @import("config/config.zig");
 const program = @import("process.zig").program;
 const hook_input = @import("hooks/input.zig");
+const LockedAllocator = @import("odb/locked_allocator.zig").LockedAllocator;
 
 const Oid = hash.Oid;
 
@@ -561,7 +562,10 @@ pub const Runner = struct {
         @memset(results, .{});
         var merged = request;
         merged.stdout_to_stderr = true;
-        var work: AtOnceWork = .{ .runner = runner, .io = io, .request = merged, .planned = planned, .results = results };
+        // The runner's allocator need not be thread-safe, and the tasks
+        // start, read and keep what each hook said with it.
+        var locked: LockedAllocator = .{ .child = .init(gpa), .io = io };
+        var work: AtOnceWork = .{ .runner = runner, .gpa = locked.allocator(), .io = io, .request = merged, .planned = planned, .results = results };
         var group: Io.Group = .init;
         var spawned: usize = 1;
         var available = true;
@@ -615,7 +619,8 @@ pub const Runner = struct {
 
     /// What the tasks of `runAtOnce` share: each takes the next hook.
     const AtOnceWork = struct {
-        runner: *Runner,
+        runner: *const Runner,
+        gpa: Allocator,
         io: Io,
         request: Request,
         planned: []const Planned,
@@ -641,10 +646,10 @@ pub const Runner = struct {
         }
 
         fn runCaptured(w: *AtOnceWork, p: Planned) program.Error!AtOnce {
-            const gpa = w.runner.gpa;
+            const gpa = w.gpa;
             var prepared: Prepared = .{};
             defer prepared.deinit(gpa);
-            const invocation = try w.runner.prepare(&prepared, w.request, p.command, p.shell, .capture);
+            const invocation = try w.runner.prepare(gpa, &prepared, w.request, p.command, p.shell, .capture);
             return .{ .outcome = try program.run(gpa, w.io, w.runner.programs, invocation, .{ .input = w.request.input }) };
         }
     };
@@ -678,7 +683,7 @@ pub const Runner = struct {
         };
         var prepared: Prepared = .{};
         defer prepared.deinit(runner.gpa);
-        var invocation = try runner.prepare(&prepared, request, path, false, runner.options.output);
+        var invocation = try runner.prepare(runner.gpa, &prepared, request, path, false, runner.options.output);
         invocation.stdout = .capture;
         invocation.stderr = switch (stderr) {
             .pipe => .capture,
@@ -704,8 +709,7 @@ pub const Runner = struct {
     /// How `command` runs for `request`: in the hooks' directory, with
     /// `GIT_PREFIX` and git's repository variables cleared, its output
     /// where `Options.output` sends it.
-    fn prepare(runner: *Runner, prepared: *Prepared, request: Request, command: []const u8, shell: bool, output: Output) Allocator.Error!program.Invocation {
-        const gpa = runner.gpa;
+    fn prepare(runner: *const Runner, gpa: Allocator, prepared: *Prepared, request: Request, command: []const u8, shell: bool, output: Output) Allocator.Error!program.Invocation {
         try prepared.argv.append(gpa, command);
         try prepared.argv.appendSlice(gpa, request.args);
         try prepared.set.append(gpa, .{ .name = "GIT_PREFIX", .value = runner.options.prefix });
@@ -742,7 +746,7 @@ pub const Runner = struct {
         var prepared: Prepared = .{};
         defer prepared.deinit(gpa);
         const capture = runner.options.output == .capture;
-        var outcome = program.run(gpa, io, runner.programs, try runner.prepare(&prepared, request, command, shell, runner.options.output), .{
+        var outcome = program.run(gpa, io, runner.programs, try runner.prepare(gpa, &prepared, request, command, shell, runner.options.output), .{
             .input = request.input,
         }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1646,6 +1650,73 @@ test "commit-msg and post-checkout hooks run one at a time whatever hook.jobs sa
     const saw = try repo.readFile(io, "saw");
     defer gpa.free(saw);
     try testing.expectEqualStrings("alone\nalone\nalone\nalone\n", saw);
+}
+
+/// An allocator that notes a call made while another is under way: what a
+/// caller's own that is not thread-safe would break at.
+const OneAtATime = struct {
+    child: Allocator,
+    busy: std.atomic.Value(bool) = .init(false),
+    met: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(a: *OneAtATime) Allocator {
+        return .{ .ptr = a, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn enter(ctx: *anyopaque) *OneAtATime {
+        const a: *OneAtATime = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a OneAtATime
+        if (a.busy.swap(true, .acquire)) a.met.store(true, .monotonic);
+        // Long enough for another task to come in where one can.
+        for (0..2000) |_| std.atomic.spinLoopHint();
+        return a;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        return a.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const a = enter(ctx);
+        defer a.busy.store(false, .release);
+        a.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "hooks run at once share the runner's allocator one call at a time" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    var watched: OneAtATime = .{ .child = gpa };
+    var opened = try openRunner(watched.allocator(), io, &repo, &environ, "[hook]\n\tjobs = 3\n" ++
+        "[hook \"one\"]\n\tevent = post-merge\n\tcommand = \"echo one; :\"\n\tparallel = true\n" ++
+        "[hook \"two\"]\n\tevent = post-merge\n\tcommand = \"echo two; :\"\n\tparallel = true\n" ++
+        "[hook \"three\"]\n\tevent = post-merge\n\tcommand = \"echo three; :\"\n\tparallel = true\n");
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    for (0..4) |_| {
+        const ran = try opened.runner.postMerge(io, .{});
+        try expect.equal(@as(u32, 3), ran.count);
+    }
+    try testing.expect(!watched.met.load(.monotonic));
+    try testing.expect(std.mem.startsWith(u8, opened.runner.captured.items, "one\ntwo\nthree\n"));
 }
 
 /// What stands in for git-lfs's hooks in the tests: it says yes.
