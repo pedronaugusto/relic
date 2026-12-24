@@ -170,7 +170,7 @@ test "a configuration file of any size open reads is read again by a refresh" {
     const long = try std.mem.concat(gpa, u8, &.{ comment, own });
     defer gpa.free(long);
     try git.writeFile(io, ".git/config", long);
-    const read = try git.line(io, &.{ "config", "user.name" });
+    const read = try git.line(io, &.{ "config", "--local", "user.name" });
     defer gpa.free(read);
     try testing.expectEqualStrings("Ada", read);
 

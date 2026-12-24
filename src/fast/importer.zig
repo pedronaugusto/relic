@@ -1724,7 +1724,7 @@ const Importer = struct {
         const oid = hash.Hasher.object(imp.kind, t.name(), bytes);
         if (mark != 0) try imp.marks.put(imp.gpa, mark, oid);
         try imp.types.put(imp.gpa, oid, t);
-        if (imp.pending.contains(oid) or oid.eql(imp.empty_tree)) return oid;
+        if (imp.pending.contains(oid)) return oid;
         const db = imp.repo.objectDatabase();
         if (imp.pack == null) imp.pack = try db.beginPack(imp.io, .{});
         const writer = imp.pack.?.writer;

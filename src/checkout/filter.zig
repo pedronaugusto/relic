@@ -800,7 +800,8 @@ test "drivers are read from the configuration, the last value winning" {
     try testing.expectEqualStrings("sed -e \"s/x/y/\"", a.clean.?);
     try testing.expectEqualStrings("cat -u", a.smudge.?);
     try testing.expect(a.required);
-    try testing.expect(drivers.find("lfs").?.clean == null);
+    try testing.expectEqualStrings("", drivers.find("lfs").?.clean.?);
+    try testing.expect(drivers.find("lfs").?.smudge == null);
     try expect.equal(Drivers.Resolved.none, drivers.resolve("absent"));
     // Without an LFS of relic's own, `lfs` is an ordinary driver.
     try testing.expect(drivers.resolve("lfs") == .program);

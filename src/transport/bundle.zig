@@ -484,8 +484,6 @@ pub const CreateError = error{
     SparseBlobMissing,
     /// Not a filter git reads.
     InvalidFilter,
-    /// `i18n.logOutputEncoding` or `i18n.commitEncoding` with no value.
-    InvalidEncodingSetting,
 } || Allocator.Error || odb_mod.Error || object_walk.Error || rev_walk.Error || rev_parse.Error || refs_mod.ReadError ||
     object.ParseError || Io.Writer.Error || fs.LockError || fs.CommitError || repo_mod.Error;
 
@@ -581,15 +579,14 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
         try w.print("@object-format={s}\n", .{@tagName(kind)});
         if (filter_text) |f| try w.print("@filter={s}\n", .{f});
     }
-    const encoding = try message.logOutputEncoding(repo.configuration());
     var haves: std.ArrayList(Oid) = .empty;
     var wants: std.ArrayList(Oid) = .empty;
     for (ordered) |b| {
         const found = try repo.objectDatabase().read(io, b);
         defer repo.objectDatabase().allocator().free(found.bytes);
-        // In the encoding a log is shown in, as git's `pretty_print_commit`
-        // gives it; bytes of a character set unknown here stay as they are.
-        const bytes = if (pretty.reencodeCommit(a, found.bytes, encoding)) |converted| converted.bytes else |err| switch (err) {
+        // In UTF-8, as git's: `git bundle` reads no `i18n.logOutputEncoding`.
+        // Bytes of a character set unknown here stay as they are.
+        const bytes = if (pretty.reencodeCommit(a, found.bytes, "UTF-8")) |converted| converted.bytes else |err| switch (err) {
             error.UnsupportedEncoding => found.bytes,
             else => |e| return e,
         };

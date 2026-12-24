@@ -147,7 +147,7 @@ test "a bundle's header is git's byte for byte, and its pack unbundles in git to
     try expect.failure(error.VersionTooLow, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "blob:none", .version = .v2 }));
 }
 
-test "a prerequisite's subject is written in the log's encoding, as git bundle writes it" {
+test "a prerequisite's subject is written in UTF-8 whatever a log is shown in, as git bundle writes it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testgit.datedEnv(gpa, 1_700_000_000);

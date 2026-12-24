@@ -287,7 +287,7 @@ fn compare(gpa: Allocator, io: Io, git: *testgit.Repo, command: Command, args: [
 /// year width. Supply that locale property separately from the ref dates.
 fn localeDateFullYear(gpa: Allocator, io: Io, git: *testgit.Repo) !bool {
     if (builtin.target.os.tag == .windows) return false;
-    const date = try git.line(io, &.{ "log", "-1", "--format=%cd", "--date=format:%x" });
+    const date = try git.line(io, &.{ "for-each-ref", "--count=1", "--format=%(committerdate:format:%x)", "refs/heads" });
     defer gpa.free(date);
     const slash = std.mem.findScalarLast(u8, date, '/') orelse return error.TestUnexpectedResult;
     return date.len - slash - 1 == 4;

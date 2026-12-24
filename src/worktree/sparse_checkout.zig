@@ -1273,7 +1273,12 @@ test "a split index stays full under index.sparse, and sparse checkout moves the
             if (case.split) |value| try side.setConfig(io, "core.splitIndex", value);
             try side.setConfig(io, "index.sparse", "true");
         }
-        try twin.git(io, &.{ "set", "A" });
+        // git 2.56.1 splits a sparse index in the first case, and cannot read
+        // what it wrote, so there it is asked for a full one.
+        const splits = if (case.split) |value| std.mem.eql(u8, value, "true") else false;
+        if (splits) {
+            try twin.theirs.exec(io, &.{ "-c", "core.splitIndex=false", "-c", "index.sparse=false", "sparse-checkout", "set", "A" });
+        } else try twin.git(io, &.{ "set", "A" });
         {
             var repo = try twin.open(io);
             defer repo.deinit(io);
@@ -1282,6 +1287,8 @@ test "a split index stays full under index.sparse, and sparse checkout moves the
             defer index.deinit();
             try std.testing.expectEqual(case.sparse, index.sparse);
         }
+        // Nor may the commands below write one.
+        if (splits) for ([_]*testgit.Repo{ &twin.theirs, &twin.ours }) |side| try side.setConfig(io, "index.sparse", "false");
         try twin.expectSame(io);
         const entries: []const []const u8 = &.{ "ls-files", "--sparse", "-t" };
         const theirs = try twin.theirs.run(io, entries);

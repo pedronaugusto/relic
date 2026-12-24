@@ -27,6 +27,14 @@ fn content(gpa: std.mem.Allocator, last: u8) ![]u8 {
     return bytes;
 }
 
+/// Far less than one of the files.
+fn expectHeld(bytes: usize) !void {
+    testing.expect(bytes < big_len / 2) catch |err| {
+        std.debug.print("{d} bytes held\n", .{bytes});
+        return err;
+    };
+}
+
 fn expectPointer(gpa: std.mem.Allocator, io: Io, r: *testgit.Repo, object: []const u8, bytes: []const u8) !void {
     const stored = try r.run(io, &.{ "cat-file", "blob", object });
     defer gpa.free(stored);
@@ -77,7 +85,7 @@ test "a stash stores a changed and an untracked LFS file in pieces, and a compar
         counting.resetPeak();
         const before = counting.live_bytes;
         try testing.expect(!try worktree.differsFromIndex(counted, one, r.dir, .{ .index = &index, .entry = index.find("model.bin").?.*, .db = repo.objectDatabase(), .programs = null }, state.rules()));
-        try testing.expect(counting.peak_bytes - before < big_len / 2);
+        try expectHeld(counting.peak_bytes - before);
     }
 
     try r.writeFile(io, "model.bin", new);
@@ -89,7 +97,7 @@ test "a stash stores a changed and an untracked LFS file in pieces, and a compar
         .untracked = .include,
         .grants = .{ .programs = null, .hooks = null, .filters = .{ .drivers = &drivers } },
     })).?;
-    try testing.expect(counting.peak_bytes - before < big_len / 2);
+    try expectHeld(counting.peak_bytes - before);
     const tracked = try gpa.print("{f}:model.bin", .{made});
     defer gpa.free(tracked);
     try expectPointer(gpa, io, &r, tracked, new);
