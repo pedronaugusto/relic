@@ -178,6 +178,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fetch` with `prune` leaves the local refs whose remote ref a negative refspec excludes, as git does. They were deleted with their logs.
 - A ref a fetch cannot write, its name in conflict with another's or its lock held, is the only one left: the others and `FETCH_HEAD` are written, as git writes them. The fetch stopped there, and every later one stopped at the same ref.
 - `pull` with refspecs and a `null` remote rebases as it merges, from the branch's own remote. It panicked when the configuration asked for a rebase.
+- A push refuses a short name that is both a branch and a tag, as its source, its destination or what it deletes (`error.AmbiguousRefspec`), as git does. It took the tag.
 
 ## [0.31.1] - 2026-12-23
 

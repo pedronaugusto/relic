@@ -782,16 +782,9 @@ fn pushCheck(gpa: Allocator, io: Io, sub: *Repository, c: PushCheck) Error!void 
     defer refs.deinit();
     for (c.specs) |spec| {
         if (spec.pattern or spec.matching) continue;
-        var strong: usize = 0;
-        var weak: usize = 0;
-        for (refs.entries) |ref| {
-            if (ref_names.refnameMatch(spec.src, ref.name) == 0) continue;
-            // git's `count_refspec_match`: a match outside heads and tags,
-            // named neither in full nor from below `refs/`, is weak.
-            const full = ref.name.len == spec.src.len or spec.src.len + 5 == ref.name.len;
-            if (!full and !std.mem.startsWith(u8, ref.name, "refs/heads/") and !std.mem.startsWith(u8, ref.name, "refs/tags/")) weak += 1 else strong += 1;
-        }
-        const count = if (strong != 0) strong else weak;
+        var matches: Matches = .{};
+        for (refs.entries) |ref| matches.add(spec.src, ref.name);
+        const count = matches.count();
         if (count == 1) continue;
         if (count == 0 and std.mem.eql(u8, spec.src, "HEAD")) {
             const head = try headName(gpa, io, sub);
@@ -1203,22 +1196,43 @@ fn upstreamRef(branch: *const remote_mod.Branch, branch_ref: []const u8, auto: b
     return branch.merge[0];
 }
 
-/// The one name among `names` that `abbrev` names best, or `null`.
-fn bestMatch(abbrev: []const u8, names: []const []const u8) Error!?[]const u8 {
-    var best: ?[]const u8 = null;
-    var best_score: usize = 0;
-    var tied = false;
-    for (names) |name| {
-        const score = ref_names.refnameMatch(abbrev, name);
-        if (score == 0) continue;
-        if (score > best_score) {
-            best = name;
-            best_score = score;
-            tied = false;
-        } else if (score == best_score) tied = true;
+/// The names a short one matches: git's `count_refspec_match`. A match
+/// outside heads and tags, named neither in full nor from below `refs/`, is
+/// weak, and counts only when there is no other.
+const Matches = struct {
+    strong: usize = 0,
+    weak: usize = 0,
+    /// The last match counted of each kind.
+    strong_name: []const u8 = "",
+    weak_name: []const u8 = "",
+
+    fn add(m: *Matches, abbrev: []const u8, name: []const u8) void {
+        if (ref_names.refnameMatch(abbrev, name) == 0) return;
+        const full = name.len == abbrev.len or abbrev.len + "refs/".len == name.len;
+        if (full or std.mem.startsWith(u8, name, "refs/heads/") or std.mem.startsWith(u8, name, "refs/tags/")) {
+            m.strong += 1;
+            m.strong_name = name;
+        } else {
+            m.weak += 1;
+            m.weak_name = name;
+        }
     }
-    if (tied) return error.AmbiguousRefspec;
-    return best;
+
+    fn count(m: Matches) usize {
+        return if (m.strong != 0) m.strong else m.weak;
+    }
+};
+
+/// The one name among `names` that `abbrev` names, or `null`; two, a branch
+/// and a tag say, are refused, as git refuses to choose between them.
+fn matchOne(abbrev: []const u8, names: []const []const u8) Error!?[]const u8 {
+    var matches: Matches = .{};
+    for (names) |name| matches.add(abbrev, name);
+    return switch (matches.count()) {
+        0 => null,
+        1 => if (matches.strong != 0) matches.strong_name else matches.weak_name,
+        else => error.AmbiguousRefspec,
+    };
 }
 
 /// Refs by name, each with its value, so that asking for one costs a lookup
@@ -1270,7 +1284,7 @@ fn resolveSource(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, lo
             .direct => |oid| return .{ .name = null, .oid = oid },
         }
     }
-    if (try bestMatch(text, local_names)) |name| {
+    if (try matchOne(text, local_names)) |name| {
         const resolved = (try repo.refStore().resolve(gpa, io, name)) orelse return error.SourceNotFound;
         defer gpa.free(resolved.name);
         return .{ .name = name, .oid = resolved.oid };
@@ -1327,7 +1341,7 @@ fn matchRefs(
             const dst = if (std.mem.startsWith(u8, dst_text, "refs/"))
                 (if (remote_refs.by_name.contains(dst_text)) dst_text else null)
             else
-                try bestMatch(dst_text, remote_names.items);
+                try matchOne(dst_text, remote_names.items);
             const name = dst orelse return error.RemoteRefNotFound;
             try out.append(arena, .{ .local_ref = null, .new = .zero(repo.objectFormat()), .remote_ref = try arena.dupe(u8, name), .force = spec.force });
             continue;
@@ -1336,7 +1350,7 @@ fn matchRefs(
         const dst: []const u8 = blk: {
             const dst_text = spec.dst orelse break :blk src.name orelse return error.DestinationNotFullRefname;
             if (std.mem.startsWith(u8, dst_text, "refs/")) break :blk try arena.dupe(u8, dst_text);
-            if (try bestMatch(dst_text, remote_names.items)) |found| break :blk found;
+            if (try matchOne(dst_text, remote_names.items)) |found| break :blk found;
             // Guessed from the source, as git guesses it.
             if (src.name) |name| {
                 if (std.mem.startsWith(u8, name, "refs/heads/")) break :blk try arena.print("refs/heads/{s}", .{dst_text});
@@ -1725,6 +1739,28 @@ const PushTwins = struct {
         return outcome;
     }
 
+    /// `git push <args>` fails in the one, `push` with `options` returns
+    /// `wanted` in the other, and neither remote changed.
+    fn refusedBoth(t: *PushTwins, git_args: []const []const u8, options: Options, wanted: anyerror) !void {
+        const io = testing.io;
+        var work_git = try t.root.borrow().dir.openDir(io, "work-git", .{});
+        defer work_git.close(io);
+        const argv = try std.mem.concat(t.gpa, []const u8, &.{ t.git_settings, &.{ "push", "-q", "--porcelain" }, git_args });
+        defer t.gpa.free(argv);
+        const said = try t.gitOut(work_git, argv);
+        defer t.gpa.free(said);
+        try testing.expectEqualStrings("failed", said);
+        var work_relic = try t.root.borrow().dir.openDir(io, "work-relic", .{ .iterate = true });
+        defer work_relic.close(io);
+        var repo = try Repository.open(t.gpa, io, work_relic, .{});
+        defer repo.deinit(io);
+        var opts = options;
+        opts.who = test_who;
+        opts.means = .{ .programs = .{ .environ = &t.env }, .network = &testnet.network };
+        try expect.failure(wanted, push(t.gpa, io, &repo, "origin", opts));
+        try t.expectSame();
+    }
+
     fn expectSame(t: *PushTwins) !void {
         const io = testing.io;
         const format = "--format=%(refname) %(objectname) %(symref)";
@@ -1766,6 +1802,25 @@ test "a push leaves the remote and the remote-tracking refs as git push leaves t
     defer simple.deinit();
     try expect.equal(@as(usize, 1), simple.refs.len);
     try testing.expectEqualStrings("refs/heads/main", simple.refs[0].remote_ref);
+}
+
+test "a short name that is a branch and a tag is refused, to push, to push to and to delete, as git push refuses it" {
+    const gpa = testing.allocator;
+    var twins = try PushTwins.init(gpa, testing.io);
+    defer twins.deinit();
+    try twins.inBothRemotes(&.{ "branch", "both", "main" });
+    try twins.inBothRemotes(&.{ "tag", "both", "main" });
+    for ([_][]const u8{ ":both", "main:both", "+main:both" }) |refspec| {
+        try twins.refusedBoth(&.{ "origin", refspec }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }, error.AmbiguousRefspec);
+    }
+    try inBothWorks(&twins, &.{ "branch", "mine" });
+    try inBothWorks(&twins, &.{ "tag", "mine" });
+    try twins.refusedBoth(&.{ "origin", "mine" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"mine"} }, error.AmbiguousRefspec);
+    // A remote-tracking ref of the name beside a branch is no second one.
+    try inBothWorks(&twins, &.{ "update-ref", "refs/remotes/feature", "main" });
+    var one = try twins.pushBoth(&.{ "origin", "feature" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"feature"} });
+    defer one.deinit();
+    try testing.expectEqualStrings("refs/heads/feature", one.refs[0].remote_ref);
 }
 
 test "git 2.56, a push to a URL moves the remote-tracking refs of the one configured remote pushing there, as git's push moves them" {
