@@ -85,6 +85,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.state.append` and `repo.state.AppendError` may return `std.Io.File.ReadPositionalError`: the last byte of the log is read first. Migration: add its names to a switch without an `else`.
 - `commit.signing.Signer.verify`, `commit.signing.verifyCommit` and `commit.signing.verifyTag` answer a signature that could not be checked with a `Verdict` whose `unchecked` is the error they returned, and fail only with `UnknownSignature`, `OutOfMemory` and `Canceled`. Migration: `if (verdict.unchecked) |err| return err;` where you want the error.
 - `commit.signing.verifyTag` takes no hash kind. Migration: drop the argument.
+- `grep.Error` gains `UnknownPatternType`. Migration: add its name to a switch without an `else`.
 - Nothing is to do for these, unless you make the value yourself:
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
