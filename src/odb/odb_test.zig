@@ -226,6 +226,40 @@ test "two packs unpacked at once leave loose what only the two of them hold" {
     try expectBlobs(&repo, &contents);
 }
 
+test "an object made durable while its pack is about to be unpacked is durable loose" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const text = "in a pack that goes\n";
+    const base = try packBlobs(&repo, &.{text});
+    defer gpa.free(base);
+    var token = try holdPack(&repo, base);
+    defer token.deinit(io);
+    const seam = try airlock_testing.Seam.create(gpa, io, .{});
+    defer seam.destroy();
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try Odb.open(gpa, seam.io(), git_dir, .sha1, .{ .fsync = .off });
+    defer db.deinit(seam.io());
+    const path = try loosePath(blobName(text));
+    defer gpa.free(path);
+
+    // The pack's files are not what is synced.
+    const pack_files = [_]airlock_testing.Plan.Entry{ failsSync(".pack"), failsSync(".idx") };
+    seam.setPlan(&pack_files);
+    try db.makeDurable(seam.io(), &.{blobName(text)});
+    try repo.dir.access(io, path, .{});
+    // The loose file is.
+    const loose = [_]airlock_testing.Plan.Entry{failsSync(std.fs.path.basename(path))};
+    seam.setPlan(&loose);
+    if (db.makeDurable(seam.io(), &.{blobName(text)})) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+/// The plan entry that fails each open, for a sync, of a file whose name
+/// ends in `suffix`.
+fn failsSync(suffix: []const u8) airlock_testing.Plan.Entry {
+    return .{ .at = .{ .nth = .{ .call = .open_file, .n = 1, .path = .{ .suffix = suffix } } }, .fault = .{ .code = airlock_testing.io_error }, .times = 0 };
+}
+
 test "an object only an alternate and a pack about to be unpacked hold is taken in all the same" {
     var lender = try testgit.Repo.init(gpa, io, &.{});
     defer lender.deinit();

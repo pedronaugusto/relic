@@ -3738,26 +3738,34 @@ pub const Odb = struct {
         var files: std.ArrayList(fs.Named) = .empty;
         var directories: std.ArrayList(fs.Named) = .empty;
         var fanouts: [256]bool = @splat(false);
-        var packs: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        defer packs.deinit(odb.backendData().gpa);
+        // Each pack that holds one of them, by its name, and whether it
+        // stays: one that does not is no place for the object to be, and
+        // `own` made it a loose copy.
+        var packs: std.StringHashMapUnmanaged(bool) = .empty;
+        var packed_any = false;
         var it = seen.keyIterator();
-        while (it.next()) |oid| {
-            if (try source.findPack(oid.*, &odb.stats)) |hit| {
-                const slot = try packs.getOrPut(odb.backendData().gpa, hit.at);
-                if (slot.found_existing) continue;
-                const named = source.packs.items[hit.at];
-                try files.append(arena, .{ .dir = .of(source.packDirectory().?), .sub_path = try arena.print("{s}.pack", .{named.name}) });
-                try files.append(arena, .{ .dir = .of(source.packDirectory().?), .sub_path = try arena.print("{s}.idx", .{named.name}) });
-            } else {
-                var path_buf: [hash.max_hex_len + 2]u8 = undefined;
-                try files.append(arena, .{ .dir = .of(source.directory()), .sub_path = try arena.dupe(u8, odb.loosePath(oid.*, &path_buf)) });
-                fanouts[oid.raw()[0]] = true;
+        objects: while (it.next()) |oid| {
+            for (source.packs.items) |named| {
+                if ((try named.find(oid.*)) == null) continue;
+                const stays = packs.get(named.name) orelse looked: {
+                    const kept = try odb.counts(io, source, named, .staying);
+                    try packs.put(arena, try arena.dupe(u8, named.name), kept);
+                    if (!kept) break :looked false;
+                    try files.append(arena, .{ .dir = .of(source.directory()), .sub_path = try arena.print("pack/{s}.pack", .{named.name}) });
+                    try files.append(arena, .{ .dir = .of(source.directory()), .sub_path = try arena.print("pack/{s}.idx", .{named.name}) });
+                    packed_any = true;
+                    break :looked true;
+                };
+                if (stays) continue :objects;
             }
+            var path_buf: [hash.max_hex_len + 2]u8 = undefined;
+            try files.append(arena, .{ .dir = .of(source.directory()), .sub_path = try arena.dupe(u8, odb.loosePath(oid.*, &path_buf)) });
+            fanouts[oid.raw()[0]] = true;
         }
         for (fanouts, 0..) |used, byte| if (used) {
             try directories.append(arena, .{ .dir = .of(source.directory()), .sub_path = try arena.print("{x:0>2}", .{byte}) });
         };
-        if (packs.count() != 0) try directories.append(arena, .{ .dir = .of(source.directory()), .sub_path = "pack" });
+        if (packed_any) try directories.append(arena, .{ .dir = .of(source.directory()), .sub_path = "pack" });
         try directories.append(arena, .{ .dir = .of(source.directory()), .sub_path = "." });
         try fs.syncAll(odb.backendData().gpa, io, files.items, directories.items);
     }

@@ -195,6 +195,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
 - A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
 - A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
+- `Odb.makeDurable` syncs the loose copy of an object whose only pack a fetch or push under way holds, not that pack, which may be unpacked and deleted next.
 
 ## [0.31.1] - 2026-12-23
 
