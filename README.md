@@ -157,12 +157,14 @@ defer patch.deinit();
 try relic.diff.unified(gpa, io, &patch.writer, .{ .db = repo.objectDatabase(), .changes = changes.items[0..1] }, .{});
 std.debug.assert(std.mem.startsWith(u8, patch.written(), "diff --git a/src/main.zig b/src/main.zig\n"));
 
-// Put the first tree back: files the tree lacks go, changed ones are
-// rewritten, and untracked and ignored files are left alone. With no
-// ignore rules, an ignored file in the way is refused like any other.
+// Put the first tree back, in place of what is staged: files the tree
+// lacks go, changed ones are rewritten, and untracked and ignored files are
+// left alone. `.{ .switch_from = head_tree }` keeps what is staged, as a
+// switch to another branch does. With no ignore rules, an ignored file in
+// the way is refused like any other.
 var careful = rules;
 careful.ignore = null;
-const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = careful, .programs = null });
+const restored = try relic.worktree.engine.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{ .rules = careful, .programs = null });
 std.debug.assert(restored.written == 1);
 
 // A blob of any length is read as it is stored, as `git cat-file`
@@ -283,7 +285,7 @@ closure, and restoring emits pointers unless filter drivers are supplied.
 
 Restore writes an empty destination by default and refuses files in the
 way. `RestoreOptions.from` names its previous snapshot so removed paths can
-be deleted; `checkout.force` allows discarding local changes. Tree attributes
+be deleted; `RestoreOptions.force` allows discarding local changes. Tree attributes
 apply on restore, and `checkout.rules` supplies additional core settings and
 filter drivers. Paths outside the previous and new snapshots are left alone.
 
@@ -923,6 +925,9 @@ retrying.
 - **`stash --keep-index` puts a staged file outside a sparse checkout's patterns in the working tree, whether the index is sparse or full.** git does with a full index; with a sparse one it leaves the file out, and then refuses to pop the stash.
 - **A stash takes a path staged with `add -N`.** git refuses the whole stash while the path's file is there (`Entry 'a' not uptodate. Cannot merge.`), and with it a merge or a rebase under `--autostash`; relic's stash has the file with its content.
 - **A stash is refused where it would lose an untracked file.** One that stands where a file of `HEAD` goes back, ignored or not, is `UntrackedWouldBeOverwritten` unless the stash takes it, and so for a merge or a rebase under `--autostash`; git writes over it, or deletes the directory it is in.
+- **`maintenance.migrateRefs` refuses where a ref cannot be read.** A damaged or an empty ref file, whatever `packed-refs` has under its name, is `UnreadableRefs` before anything is changed, and `unreadable` names each; `pass_over_unreadable` goes on without them. `git refs migrate` goes on, and the ref is gone.
+- **An autostash stays on the stash list where only its index has a content.** What was staged one way and changed again in the file comes back unstaged, as in git; the content that was staged is then in no file and, unless `HEAD` has it, only in the stash, which git drops. The outcome says `applied_and_stored`. `stash.pop` without its index drops the stash, as `git stash pop` does.
+- **A switch, a merge or a fast-forward is refused where a staged file has no room beside the files it brings.** One staged where a directory of theirs goes, or under a path that is a file of theirs, is `DirtyIndex`; git makes the move and drops what was staged, and its file with it.
 - **A rebase passes over an `update-ref` line for the branch it rebases,** which it moves itself. git stops there, the branch moved already.
 - **`apply` writes no path outside the working tree.** Such a path is refused as invalid with nothing written; there is no `--unsafe-paths`.
 - **A binary hunk in a written patch is this package's deflate.** It decodes to the same file; the compressed bytes are not zlib's. A cover letter's shortlog under a mailmap is refused by name.

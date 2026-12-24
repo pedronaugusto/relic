@@ -11,7 +11,11 @@ const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
 const merging = @import("merging.zig");
 const sequencer = @import("sequencer.zig");
+const rebase = @import("../rebase/rebase.zig");
+const stash = @import("stash.zig");
 const reset = @import("../worktree/reset.zig");
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
+const worktree = @import("../checkout/checkout.zig");
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -459,6 +463,185 @@ test "a reset and a merge leave a file outside the cone alone where such files a
         try history.expectSameState(&pair, io, &.{"ORIG_HEAD"}, &main_logs);
         try expectFile(io, &pair.ours, "b/x", "mine\n");
         try expectFile(io, &pair.ours, "b/new", "mine too\n");
+    }
+}
+
+/// `topic` changes `a/f` and `main` `top`; `b` is outside the cone `a`.
+fn beyondScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][]const u8{ "top", "a/f", "a/back", "b/x", "b/y" }) |path| try repo.writeFile(io, path, "1\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "a/f", "topic\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "top", "main\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "main" });
+}
+
+/// What moves the index and the working tree to another tree.
+const Mover = enum {
+    reset,
+    forced,
+    change,
+    merge,
+    pick,
+    rebase,
+    stash,
+
+    fn typed(m: Mover) []const []const u8 {
+        return switch (m) {
+            .reset => &.{ "reset", "-q", "--hard" },
+            .forced => &.{ "checkout", "-q", "-f", "topic" },
+            .change => &.{ "checkout", "-q", "topic" },
+            .merge => &.{ "merge", "-q", "--no-edit", "topic" },
+            .pick => &.{ "cherry-pick", "topic" },
+            .rebase => &.{ "rebase", "-q", "topic" },
+            .stash => &.{ "stash", "push", "-q" },
+        };
+    }
+
+    /// The same by relic. Whether it named `path` among what it left
+    /// despite the patterns, null where it does not say.
+    fn run(m: Mover, pair: *Pair, io: Io, path: []const u8) !?bool {
+        const gpa = pair.gpa;
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        const topic = try history.oidOf(gpa, io, &pair.ours, "topic");
+        switch (m) {
+            .reset, .forced, .change => {
+                const head = (try repo.headTree(io)).?;
+                const to = if (m == .reset) head else try repo.commitTree(io, topic);
+                var locked = try repo.lockIndex(io);
+                defer locked.deinit(io);
+                const named = if (m == .change) named: {
+                    var outcome = try three_way.fastForward(gpa, io, &repo, .{ .index = &locked.index, .old = head, .new = to }, .{ .grants = .none });
+                    defer outcome.deinit();
+                    break :named names(outcome.despite_patterns, path);
+                } else named: {
+                    var left: worktree.Obstructions = .init(gpa);
+                    defer left.deinit();
+                    try reset.toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = to, .mode = .hard, .obstructions = &left, .grants = .none });
+                    break :named names(left.despite_patterns.items, path);
+                };
+                try locked.commit(io);
+                if (m != .reset) try pair.ours.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/topic" });
+                return named;
+            },
+            .merge => {
+                const target = try merging.resolve(gpa, io, &repo, "topic");
+                var outcome = try merging.start(gpa, io, &repo, target, .{ .who = history.who, .grants = .none });
+                defer outcome.deinit();
+                return names(outcome.despite_patterns, path);
+            },
+            .pick => {
+                var outcome = try sequencer.pick(gpa, io, &repo, &.{topic}, .{ .who = history.who, .grants = .none });
+                defer outcome.deinit();
+                return names(outcome.despite_patterns, path);
+            },
+            .rebase => {
+                var outcome = try rebase.start(gpa, io, &repo, topic, .{ .who = history.who, .onto_name = "topic", .grants = .none });
+                defer outcome.deinit();
+                return null;
+            },
+            .stash => {
+                _ = (try stash.push(io, &repo, .{ .who = history.who, .grants = .none })).?;
+                return null;
+            },
+        }
+    }
+
+    fn names(paths: []const []const u8, path: []const u8) bool {
+        for (paths) |each| if (std.mem.eql(u8, each, path)) return true;
+        return false;
+    }
+};
+
+fn expectSameLines(pair: *Pair, io: Io, args: []const []const u8) !void {
+    const theirs = try pair.git.run(io, args);
+    defer pair.gpa.free(theirs);
+    const ours = try pair.ours.run(io, args);
+    defer pair.gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+}
+
+test "a move to another tree applies the sparse patterns to every path, and names a changed file it leaves, as git does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { kind: []const u8, edited: bool, expected: bool };
+    for ([_]Case{
+        .{ .kind = "--no-sparse-index", .edited = false, .expected = false },
+        .{ .kind = "--no-sparse-index", .edited = true, .expected = false },
+        .{ .kind = "--sparse-index", .edited = false, .expected = false },
+        .{ .kind = "--sparse-index", .edited = true, .expected = false },
+        // The mark `b/x` lost by hand comes back; `b/y` is left alone.
+        .{ .kind = "--no-sparse-index", .edited = false, .expected = true },
+    }) |case| for (std.enums.values(Mover)) |mover| {
+        // git and relic both refuse a rebase over a changed file.
+        if (mover == .rebase and case.edited) continue;
+        errdefer std.debug.print("{t} with {s}, edited {}, files expected {}\n", .{ mover, case.kind, case.edited, case.expected });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, beyondScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "sparse-checkout", "set", "--cone", case.kind, "a" });
+            // A path of the cone that is out of the working tree comes back.
+            try r.exec(io, &.{ "update-index", "--skip-worktree", "a/back" });
+            try r.dir.deleteFile(io, "a/back");
+            try r.writeFile(io, "b/x", if (case.edited) "mine\n" else "1\n");
+            if (case.expected) {
+                try r.exec(io, &.{ "update-index", "--no-skip-worktree", "b/x" });
+                try r.exec(io, &.{ "config", "sparse.expectFilesOutsideOfPatterns", "true" });
+                try r.writeFile(io, "b/y", "mine\n");
+            }
+            if (mover == .stash) try r.writeFile(io, "a/f", "mine\n");
+        }
+        pair.git.report_failures = false;
+        try pair.git.exec(io, mover.typed());
+        const named = try mover.run(&pair, io, "b/x");
+
+        try expectSameLines(&pair, io, &.{ "ls-files", "-v", "-s" });
+        try expectSameLines(&pair, io, &.{ "status", "--porcelain", "--untracked-files=all" });
+        const kept = case.edited and switch (mover) {
+            .reset, .forced, .stash => false,
+            .change, .merge, .pick, .rebase => true,
+        };
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            const found = try r.readOptional(io, "b/x");
+            defer if (found) |bytes| gpa.free(bytes);
+            try std.testing.expectEqualStrings(if (kept) "mine\n" else "(absent)", found orelse "(absent)");
+            if (case.expected) try expectFile(io, r, "b/y", "mine\n");
+            try expectFile(io, r, "a/back", "1\n");
+        }
+        if (named) |yes| try expect.equal(kept, yes);
+    };
+}
+
+test "a file standing above a path of the sparse patterns stops neither a move nor a reapply, as in git" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |reapplied| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, beyondScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "sparse-checkout", "set", "--cone", "b" });
+            try r.exec(io, &.{ "update-index", "--skip-worktree", "b/x", "b/y" });
+            try r.dir.deleteTree(io, "b");
+            try r.writeFile(io, "b", "mine\n");
+        }
+        if (reapplied) {
+            try pair.git.exec(io, &.{ "sparse-checkout", "reapply" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            const outcome = try sparse_checkout.reapply(io, &repo, .{ .grants = .none });
+            try expect.equal(@as(u32, 2), outcome.update.already_present);
+        } else {
+            try pair.git.exec(io, Mover.change.typed());
+            try expect.equal(@as(?bool, true), try Mover.change.run(&pair, io, "b/x"));
+        }
+        try expectSameLines(&pair, io, &.{ "ls-files", "-v", "-s" });
+        try expectFile(io, &pair.ours, "b", "mine\n");
     }
 }
 

@@ -487,9 +487,9 @@ test "checkout makes an empty directory for a gitlink and takes an empty one awa
     defer index.deinit();
     var state = try repo.loadWorktree(io, .{ .filters = .none });
     defer state.deinit(io);
-    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before }, .{ .rules = state.rules(), .programs = null });
+    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = before, .mode = .replace_staged }, .{ .rules = state.rules(), .programs = null });
     try testing.expect((try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")) == null);
-    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib }, .{ .rules = state.rules(), .programs = null });
+    const outcome = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase(), .tree = with_lib, .mode = .replace_staged }, .{ .rules = state.rules(), .programs = null });
     try expect.equal(@as(u32, 1), outcome.gitlinks);
     const found = (try fs_mod.statAt(io, repo.workDirectory().?, "vendor/lib")).?;
     try expect.equal(Io.File.Kind.directory, found.kind);

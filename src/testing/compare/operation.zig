@@ -208,10 +208,13 @@ pub const Op = union(enum) {
         };
     }
 
-    /// Whether relic's call answers as git's exit does. An add leaves it to
-    /// its caller to say that a path named nothing, or an ignored file.
-    pub fn answersAsGit(op: Op) bool {
-        return op != .add;
+    /// Whether relic's end is the one git's exit code says. An add leaves it
+    /// to its caller to say that a path named only what is ignored or left
+    /// out by the sparse patterns, for which git exits with 1, and refuses
+    /// what git dies on.
+    pub fn endsAsGit(op: Op, relic: Ended, git: Ended, code: u8) bool {
+        if (op == .add) return (relic == .refused) == (code == 128);
+        return relic == git;
     }
 
     pub fn gives(op: Op) Gives {

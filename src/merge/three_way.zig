@@ -165,6 +165,10 @@ pub const Outcome = struct {
     messages: []const ort.Message = &.{},
     /// Whether rename processing came out clean: `ort.Result.renames_clean`.
     renames_clean: bool = true,
+    /// In a sparse checkout, the paths left otherwise than the patterns say,
+    /// sorted: git's "not up to date and were left despite sparse patterns".
+    /// `worktree.engine.followPatterns` says which.
+    despite_patterns: []const []const u8 = &.{},
 
     /// Whether the merge is clean: every path reconciled, and no rename
     /// conflict that leaves none conflicted.
@@ -364,59 +368,26 @@ const MoveSides = struct { ours: ?Oid, merged: Merged };
 
 /// Each path the merged tree changes against `ours`, with what the merged
 /// tree has there: a walk past every subtree the two share, so a pick
-/// costs what it changes. A two-way move leaves out a path whose index
-/// entry is already the merged tree's, and refuses one staged as neither
-/// side has it, as git's `twoway_merge` keeps and rejects them.
+/// costs what it changes. A two-way move goes by `worktree.twoWay`.
 fn desiredChanges(gpa: Allocator, arena: Allocator, io: Io, db: *odb_mod.Odb, index: *const Index, sides: MoveSides, blocked: ?*Blocked) Error!Desired {
     var tree_changes = try diff.tree(gpa, io, db, .{ .old = sides.ours, .new = sides.merged.tree }, .{});
     defer tree_changes.deinit();
-    var desired: Desired = .empty;
-    for (tree_changes.items) |change| {
-        const want: ?TreeEntry = if (change.new) |e| .{ .mode = e.mode, .oid = e.oid } else null;
-        if (sides.merged.two_way) {
-            const had: ?TreeEntry = if (change.old) |e| .{ .mode = e.mode, .oid = e.oid } else null;
-            const current = index.find(change.path());
-            if (sameEntry(current, want)) continue;
-            if (!sameEntry(current, had)) {
-                if (blocked) |b| b.set(change.path());
-                return error.DirtyIndex;
-            }
-        }
-        try desired.put(arena, try arena.dupe(u8, change.path()), want);
-    }
-    if (sides.merged.two_way) if (stagedAcross(index, &desired)) |path| {
-        if (blocked) |b| b.set(path);
-        return error.DirtyIndex;
+    const changes = try arena.alloc(worktree.TreeChange, tree_changes.items.len);
+    for (tree_changes.items, changes) |change, *out| out.* = .{
+        .path = try arena.dupe(u8, change.path()),
+        .old = if (change.old) |e| .{ .mode = e.mode, .oid = e.oid } else null,
+        .new = if (change.new) |e| .{ .mode = e.mode, .oid = e.oid } else null,
     };
-    return desired;
-}
-
-/// The first entry of `index` that stays where `desired` puts a path that
-/// cannot be beside it, a file above that path or a file under it, or
-/// `null`.
-fn stagedAcross(index: *const Index, desired: *const Desired) ?[]const u8 {
-    for (desired.keys(), desired.values()) |path, want| {
-        if (want == null) continue;
-        var at: usize = 0;
-        while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
-            if (index.find(path[0..slash])) |entry| if (stays(desired, entry.path)) return entry.path;
-        }
-        for (index.under(path)) |entry| if (stays(desired, entry.path)) return entry.path;
+    if (sides.merged.two_way) {
+        const move = try worktree.twoWay(arena, index, changes);
+        if (move.staged.count() == 0) return move.updates;
+        if (blocked) |b| b.set(move.staged.keys()[0]);
+        return error.DirtyIndex;
     }
-    return null;
-}
-
-/// Whether the move leaves the entry at `path`.
-fn stays(desired: *const Desired, path: []const u8) bool {
-    const want = desired.get(path) orelse return true;
-    return want != null;
-}
-
-/// git's `same`: both absent, or both there with one mode and object.
-fn sameEntry(current: ?*const index_mod.Entry, tree: ?TreeEntry) bool {
-    const c = current orelse return tree == null;
-    const t = tree orelse return false;
-    return c.mode == t.mode and c.oid.eql(t.oid);
+    var desired: Desired = .empty;
+    try desired.ensureTotalCapacity(arena, changes.len);
+    for (changes) |change| desired.putAssumeCapacity(change.path, change.new);
+    return desired;
 }
 
 /// Carry a merge from `ours` to `merged` into the index and the working
@@ -438,6 +409,9 @@ fn carry(
     rules.submodules = options.submodules;
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
+    // As git reads the index: a file on the disk that its mark says is not
+    // there is a file like any other.
+    if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
     var desired = try desiredChanges(gpa, arena, io, db, index, .{ .ours = ours, .merged = merged }, options.blocked);
     const messages = try ort.dupeMessages(arena, merged.messages);
     // A conflict's stages, by path.
@@ -540,6 +514,17 @@ fn carry(
     // The merge's index is `unpack_trees`' result in git, which remembers
     // no resolutions.
     index.dropResolveUndo();
+    var despite: []const []const u8 = &.{};
+    if (left_out.patterns) |*patterns| {
+        var left: worktree.Obstructions = .init(gpa);
+        defer left.deinit();
+        try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
+            .rules = write_rules,
+            .programs = options.grants.programs,
+            .obstructions = &left,
+        });
+        despite = try dupePaths(arena, left.despite_patterns.items);
+    }
     try db.syncBatch(io);
 
     return .{
@@ -552,7 +537,15 @@ fn carry(
         .removed = outcome_removed,
         .messages = messages,
         .renames_clean = merged.renames_clean,
+        .despite_patterns = despite,
     };
+}
+
+/// `paths` in `arena`, for an outcome that outlives the merge's.
+pub fn dupePaths(arena: Allocator, paths: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, paths.len);
+    for (paths, out) |path, *to| to.* = try arena.dupe(u8, path);
+    return out;
 }
 
 /// The paths a merge changes, and which of them the working tree takes.

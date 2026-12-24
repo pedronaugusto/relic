@@ -1424,10 +1424,9 @@ fn checkOut(gpa: Allocator, io: Io, repo: *Repository, commit: Oid, options: Opt
     const index = &locked_index.index;
     // A new clone's working tree has nothing in it to lose, as git's
     // clone takes it.
-    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .tree = tree }, .{
+    _ = try worktree.checkout(gpa, io, repo.workDirectory().?, .{ .index = index, .db = repo.objectDatabase(), .tree = tree, .mode = .force }, .{
         .rules = rules,
         .programs = programs,
-        .force = true,
     });
     try locked_index.commit(io);
 }

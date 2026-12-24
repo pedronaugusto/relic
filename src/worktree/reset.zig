@@ -12,7 +12,8 @@
 //! something would be lost. `hard` puts everything back and asks nothing,
 //! which is what `git rebase --abort` does. Neither moves `HEAD`, and neither
 //! removes a submodule's checkout from where a submodule goes back. In a
-//! sparse checkout a path left out of the working tree stays out of it.
+//! sparse checkout a path left out of the working tree stays out of it, and once
+//! the tree is there the patterns are applied to every path.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -71,7 +72,8 @@ pub const Options = struct {
     /// moves those whose gitlink changes, refused where a submodule would
     /// lose work or a file would go over its checkout. Without one a submodule's checkout is left where it is.
     submodules: ?*worktree.SubmoduleMover = null,
-    /// Where a refused submodule is listed.
+    /// Where a refused submodule is listed, and in a sparse checkout, once
+    /// the reset is made, each path left despite the patterns.
     obstructions: ?*worktree.Obstructions = null,
 };
 
@@ -111,6 +113,13 @@ pub fn toTree(
     _ = try sparse_checkout.unmarkPresent(io, repo, index);
     try sparse_index.expand(gpa, io, index, db, null);
     try readCurrent(arena, index, &plan.current);
+    // `hard` brings back a path the patterns include whatever its mark says,
+    // over what stands there.
+    if (options.mode == .hard) if (left_out.patterns) |*patterns| for (plan.current.values()) |*current| {
+        if (current.*) |*entry| if (entry.mode != .gitlink and patterns.includes(entry.path, .file)) {
+            entry.skip_worktree = false;
+        };
+    };
     try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
     const updates = try plan.updates(arena);
     var replaced: worktree.Replaced = .init(gpa);
@@ -165,6 +174,11 @@ pub fn toTree(
     }
 
     try install(arena, index, tree, &plan, &stats);
+    if (left_out.patterns) |*patterns| try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
+        .rules = rules,
+        .programs = options.grants.programs,
+        .obstructions = options.obstructions,
+    });
 }
 
 /// Refuse a reset that would lose work, or move a submodule that will not

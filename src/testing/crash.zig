@@ -438,7 +438,7 @@ pub const Case = struct {
                 const tree = try repo.commitTree(io, try Oid.parse(.sha1, &c.seeds.second));
                 var state = try repo.loadWorktree(io, .{ .filters = .none });
                 defer state.deinit(io);
-                _ = try checkout.checkout(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{
+                _ = try checkout.checkout(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{
                     .durability = .durable,
                     .rules = state.rules(),
                     .programs = null,

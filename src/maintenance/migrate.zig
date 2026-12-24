@@ -28,6 +28,34 @@ pub const Options = struct {
     dry_run: bool = false,
     /// `--no-reflog` is `false`: the logs are left behind.
     reflogs: bool = true,
+    /// Go on without the refs that cannot be read, which are then gone with
+    /// the old store, where the migration is otherwise refused.
+    pass_over_unreadable: bool = false,
+    /// Told each ref that cannot be read, refused for or passed over.
+    unreadable: ?*Unreadable = null,
+};
+
+/// The refs a migration cannot read, for its caller.
+pub const Unreadable = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The shared refs and then the root refs, each sorted by name.
+    refs: std.ArrayList(refs_mod.Broken) = .empty,
+
+    /// With nothing in it.
+    pub fn init(gpa: Allocator) Unreadable {
+        return .{ .arena = .init(gpa) };
+    }
+
+    /// Release the list.
+    pub fn deinit(u: *Unreadable) void {
+        u.arena.deinit();
+        u.* = undefined;
+    }
+
+    fn add(u: *Unreadable, found: []const refs_mod.Broken) Allocator.Error!void {
+        const arena = u.arena.allocator();
+        for (found) |ref| try u.refs.append(arena, .{ .name = try arena.dupe(u8, ref.name), .why = ref.why });
+    }
 };
 
 /// What `migrate` did.
@@ -45,13 +73,15 @@ pub const Error = refs_mod.TransactionError || refs_mod.Store.ReadLogError || re
     SameRefFormat,
     /// A linked worktree, whose refs git 2.55 does not migrate.
     WorktreesUnsupported,
+    /// A ref cannot be read, and would be lost with the old store.
+    /// `Options.unreadable` names each.
+    UnreadableRefs,
 };
 
-/// git's `refs migrate`. A ref that cannot be read goes with the old store,
-/// as under git 2.56, and so does a value `packed-refs` holds behind a
-/// loose file that is empty or damaged: `refs.Store.list` and the root
-/// refs' `list` name each in `broken`, for a caller to look at before it
-/// asks.
+/// git's `refs migrate`. A ref that cannot be read is refused before
+/// anything is made or changed, unless `pass_over_unreadable` is set: an
+/// empty or a damaged file, with the value `packed-refs` may hold behind it,
+/// or a name no ref may have. git goes on, and loses it.
 pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     const old = repo.refStore();
     if (old.refFormat() == options.format) return error.SameRefFormat;
@@ -60,6 +90,15 @@ pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         defer linked.deinit();
         if (linked.entries.len != 0) return error.WorktreesUnsupported;
     }
+    var listed = try old.list(gpa, io, "refs/");
+    defer listed.deinit();
+    var roots = try old.root().list(gpa, io);
+    defer roots.deinit();
+    if (options.unreadable) |unreadable| {
+        try unreadable.add(listed.broken);
+        try unreadable.add(roots.broken);
+    }
+    if (listed.broken.len + roots.broken.len != 0 and !options.pass_over_unreadable) return error.UnreadableRefs;
     const git_dir = repo.gitDirectory();
     var name_buf: [32]u8 = undefined;
     const dir_name = try tempDirectory(io, git_dir, &name_buf);
@@ -70,7 +109,7 @@ pub fn migrate(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
     {
         var store = try refs_mod.Store.init(gpa, repo.objectFormat(), owned.borrow().*, owned.borrow().*, .{ .format = options.format, .reftable = old.reftableOptions(), .shared = old.sharedPermissions(), .fsync = old.reftableOptions().fsync });
         defer store.deinit();
-        try copyRefs(gpa, io, repo, &store);
+        try copyRefs(gpa, io, &store, .{ .shared = listed.entries, .roots = roots.entries });
         if (options.reflogs) try copyLogs(gpa, io, old, &store);
         // git's one transaction makes one table.
         if (options.format == .reftable) try store.pack(gpa, io, .{ .include = &.{"*"}, .objects = repo.refObjects(), .hooks = null });
@@ -147,18 +186,13 @@ fn tempDirectory(io: Io, git_dir: Io.Dir, buf: *[32]u8) Self.Error![]const u8 {
 /// included: the shared direct refs as git's initial transaction writes
 /// them (no peeled values: git's updates carry none), the rest through one transaction,
 /// no log made for any.
-fn copyRefs(gpa: Allocator, io: Io, repo: *Repository, store: *refs_mod.Store) Self.Error!void {
-    const old = repo.refStore();
-    var listed = try old.list(gpa, io, "refs/");
-    defer listed.deinit();
-    var roots = try old.root().list(gpa, io);
-    defer roots.deinit();
+fn copyRefs(gpa: Allocator, io: Io, store: *refs_mod.Store, refs: struct { shared: []const refs_mod.Named, roots: []const refs_mod.Named }) Self.Error!void {
     var initial: std.ArrayList(refs_mod.Store.Initial) = .empty;
     defer initial.deinit(gpa);
     // A migration takes no hooks, and tells none.
     var tx = store.begin(gpa, null);
     defer tx.deinit(io);
-    for ([_][]const refs_mod.Named{ listed.entries, roots.entries }, 0..) |entries, list_index| for (entries) |entry| switch (entry.target) {
+    for ([_][]const refs_mod.Named{ refs.shared, refs.roots }, 0..) |entries, list_index| for (entries) |entry| switch (entry.target) {
         .direct => |oid| if (list_index == 0 and ref_names.parseWorktreeRef(entry.name).owner == .shared) {
             try initial.append(gpa, .{
                 .name = entry.name,

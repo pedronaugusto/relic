@@ -567,6 +567,7 @@ test "a file only touched does not stop a checkout that changes it: it is compar
         .index = &index,
         .db = repo.objectDatabase(),
         .tree = try Oid.parse(.sha1, tree_text),
+        .mode = .replace_staged,
     }, .{ .rules = rules, .programs = .{ .environ = &env }, .filter_report = &report });
     try testing.expect(report.failure == null);
     try expectSameFile(gpa, io, &twin.ours, &twin.theirs, "a.r");

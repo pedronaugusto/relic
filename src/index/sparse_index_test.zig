@@ -352,7 +352,7 @@ test "checkout and reset on a sparse index leave what they leave on the full one
     var checked_out = try repo.openIndex(io);
     defer checked_out.deinit();
     // Every path written, as `read-tree --reset -u` writes them.
-    _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &checked_out, .db = repo.objectDatabase(), .tree = head }, .{ .force = true, .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
+    _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &checked_out, .db = repo.objectDatabase(), .tree = head, .mode = .force }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
     try std.testing.expect(!checked_out.sparse and !sparseindex_mod.hasSparseDirectories(&checked_out));
     try git.dir.access(io, "D/E/F/f.txt", .{});
     try checked_out.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });

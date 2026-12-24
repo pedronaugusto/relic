@@ -365,7 +365,9 @@ pub const Options = struct {
     /// `--autostash`, `--no-autostash`, or `merge.autoStash` when `null`:
     /// the changes in the index and the working tree are put aside before
     /// the merge and brought back at its end, or, when it stops, once it is
-    /// concluded or aborted. `Outcome.autostash` and `Outcome.restored`.
+    /// concluded or aborted. `Outcome.autostash` and `Outcome.restored`. A
+    /// merge that fails brings them back too, and `stash.list` then says
+    /// whether the stash was kept, as `stash.Restored` has it.
     autostash: ?bool = null,
     /// `--verify-signatures`, `--no-verify-signatures`, or
     /// `merge.verifySignatures` when `null`: every commit merged must carry
@@ -422,6 +424,9 @@ pub const Outcome = struct {
     conflicts: []const three_way.Conflict = &.{},
     /// What git's merge says about the paths it merged, grouped by path.
     messages: []const ort.Message = &.{},
+    /// In a sparse checkout, the paths the merge left otherwise than the
+    /// patterns say: `three_way.Outcome.despite_patterns`.
+    despite_patterns: []const []const u8 = &.{},
     /// Conflicted paths a resolution rerere recorded before resolved: in
     /// the working tree, and staged when `rerere_autoupdate` says so.
     reused: []const []const u8 = &.{},
@@ -899,13 +904,14 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
     if (one.forward) {
         var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked, .grants = options.grants });
         defer outcome.deinit();
+        const despite = try three_way.dupePaths(arena, outcome.despite_patterns);
         try locked_index.commit(io);
         const log_message = try arena.print("{s}: Fast-forward", .{one.reflog_action});
         try head_mod.advance(io, repo, head, target.oid, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
         try removeMergeState(io, repo, options.who, options.grants.hooks);
-        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .fast_forward, .commit = target.oid, .restored = restored };
+        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .fast_forward, .commit = target.oid, .despite_patterns = despite, .restored = restored };
     }
 
     // The bases oldest first, as git hands them to its recursive merge.
@@ -934,6 +940,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
         .reflog_action = one.reflog_action,
         .strategy = "ort",
         .messages = try ort.dupeMessages(arena, outcome.messages),
+        .despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns),
     };
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = options.grants.hooks });
     try putIndex(io, &locked_index);
@@ -1074,6 +1081,7 @@ fn octopusHeads(
         .reflog_action = asked.reflog_action,
         .strategy = "octopus",
         .messages = try ort.dupeMessages(arena, outcome.messages),
+        .despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns),
     };
     try putIndex(io, &locked);
     return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
@@ -1173,6 +1181,8 @@ const Made = struct {
     strategy: []const u8,
     /// `Outcome.messages`.
     messages: []const ort.Message,
+    /// `Outcome.despite_patterns`.
+    despite_patterns: []const []const u8,
 };
 
 /// Commit a clean merge the index now holds, or stop with `MERGE_HEAD`,
@@ -1208,7 +1218,7 @@ fn commitOrStop(
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
         try removeMergeState(io, repo, options.who, options.grants.hooks);
-        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .merged, .commit = commit, .messages = made.messages, .restored = restored };
+        return .{ .gpa = gpa, .arena = arena_instance.state, .result = .merged, .commit = commit, .messages = made.messages, .despite_patterns = made.despite_patterns, .restored = restored };
     }
 
     // Stopped: with conflicts, or before committing as asked.
@@ -1221,6 +1231,7 @@ fn commitOrStop(
         .result = if (outcome.isClean()) .staged else .conflicted,
         .conflicts = made.waiting.conflicts,
         .messages = made.messages,
+        .despite_patterns = made.despite_patterns,
         .reused = reused,
     };
 }

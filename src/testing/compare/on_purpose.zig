@@ -83,6 +83,18 @@ pub const all = [_]Difference{
         .readme = "**A stash is refused where it would lose an untracked file.**",
         .meets = untrackedInTheWay,
     },
+    .{
+        .name = "an autostash stays on the list where only its index has a content",
+        .why = "git drops it, and with it what was staged one way and changed again in the file",
+        .readme = "**An autostash stays on the stash list where only its index has a content.**",
+        .meets = autostashKept,
+    },
+    .{
+        .name = "a move to another tree is refused where a staged file has no room beside its files",
+        .why = "git makes the move and drops what was staged, and its file with it",
+        .readme = "**A switch, a merge or a fast-forward is refused where a staged file has no room beside the files it brings.**",
+        .meets = stagedInTheWay,
+    },
 };
 
 /// The difference `met` is, or null for one nobody chose.
@@ -114,11 +126,7 @@ pub fn keepsWhatGitLoses(met: Met, gone: []const kept.Loss) bool {
 }
 
 fn isAboutKept(op: operation.Op, part: lefts.Part, line: []const u8, gone: []const kept.Loss) bool {
-    switch (part) {
-        .refs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash "),
-        .logs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash@{"),
-        else => {},
-    }
+    if (part == .refs or part == .logs) return op == .stash_push and lefts.isOfStash(part, line);
     // A directory's line ends in `/`.
     const path = std.mem.trimEnd(u8, lefts.pathOf(part, line) orelse return false, "/");
     for (gone) |loss| {
@@ -128,14 +136,10 @@ fn isAboutKept(op: operation.Op, part: lefts.Part, line: []const u8, gone: []con
     return false;
 }
 
-fn intendedStashed(met: Met) bool {
-    return gitRefusesIntended(met) and !met.ours.hasFileAndDirectory();
-}
-
 /// Whether git refused to stash because of a path staged with `add -N`
 /// whose file is there, whatever that file holds and whether `HEAD` has the
 /// path or not, and relic went on.
-pub fn gitRefusesIntended(met: Met) bool {
+fn intendedStashed(met: Met) bool {
     if (met.op != .stash_push and !met.op.autostashes()) return false;
     if (met.git != .refused or met.relic == .refused) return false;
     for (met.before.staged) |entry| {
@@ -146,6 +150,40 @@ pub fn gitRefusesIntended(met: Met) bool {
         const named = met.said[at + "Entry '".len ..];
         if (std.mem.startsWith(u8, named, entry.path) and std.mem.startsWith(u8, named[entry.path.len..], "' not uptodate.")) return true;
     }
+    return false;
+}
+
+/// Whether the two ended the same but for the stash list, after an autostash
+/// with something staged that its file does not have came back.
+fn autostashKept(met: Met) bool {
+    if (met.git != met.relic) return false;
+    const apart = switch (met.op) {
+        // What was staged is in the autostash alone, which waits.
+        .abort => |what| (what == .merge or what == .rebase) and hasAutostash(met.before),
+        else => met.op.autostashes() and lefts.isStagedApart(met.before, met.ours),
+    };
+    if (!apart) return false;
+    var listed = false;
+    for (std.enums.values(lefts.Part)) |part| {
+        if (part == .objects) continue;
+        const theirs = met.theirs.parts.get(part);
+        const ours = met.ours.parts.get(part);
+        for (theirs) |line| if (!lefts.has(ours, line) and !lefts.isOfStash(part, line)) return false;
+        for (ours) |line| if (!lefts.has(theirs, line)) {
+            if (!lefts.isOfStash(part, line)) return false;
+            listed = true;
+        };
+    }
+    return listed;
+}
+
+/// Whether a merge or a rebase that waits has an autostash.
+fn hasAutostash(l: *const lefts.Left) bool {
+    for ([_]lefts.Part{ .refs, .underway }) |part| for (l.parts.get(part)) |line| {
+        for ([_][]const u8{ "MERGE_AUTOSTASH ", "rebase-merge/autostash ", "rebase-apply/autostash " }) |name| {
+            if (std.mem.startsWith(u8, line, name)) return true;
+        }
+    };
     return false;
 }
 
@@ -169,6 +207,23 @@ fn untrackedInTheWay(met: Met) bool {
             if (met.theirs.fileAt(file.path)) |after| if (std.mem.eql(u8, after.name, file.name)) continue;
         }
         return true;
+    }
+    return false;
+}
+
+/// Whether relic refused for a staged path that git dropped, one above or
+/// below a file of the other branch.
+fn stagedInTheWay(met: Met) bool {
+    if (met.op != .change and met.op != .merge) return false;
+    if (met.git == .refused or met.relic != .refused) return false;
+    if ((met.why orelse return false) != error.DirtyIndex) return false;
+    for (met.before.staged) |entry| {
+        if (entry.stage != 0 or met.theirs.entryAt(entry.path) != null) continue;
+        for (drawn.places) |place| {
+            var buffer: [drawn.max_file_path]u8 = undefined;
+            const file = met.state.filePath(place, .target, &buffer) orelse continue;
+            if (isAboveOrBelow(entry.path, file)) return true;
+        }
     }
     return false;
 }
@@ -296,6 +351,56 @@ test "a stash refused for an untracked file where HEAD has one is meant, and for
     met.op = plain_stash;
     met.before = &beside;
     try testing.expect(!untrackedInTheWay(met));
+}
+
+test "an autostash kept for what was staged apart from its file is meant, and one kept for nothing is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const own: lefts.File = .{ .path = "a", .area = .tree, .name = "own" };
+    const before = try lefts.made(arena, &.{own}, &.{.{ .path = "a", .name = "staged", .stage = 0, .submodule = false }});
+    const after = try lefts.made(arena, &.{own}, &.{.{ .path = "a", .name = "head", .stage = 0, .submodule = false }});
+    var listed = after;
+    listed.parts.set(.refs, &.{"refs/stash 1111111111111111111111111111111111111111"});
+    var met = metWith(.{ .merge = .{ .always_commit = false, .autostash = true } }, &before, .done, .done);
+    met.theirs = &after;
+    met.ours = &listed;
+    try testing.expect(autostashKept(met));
+    met.op = .{ .merge = .{ .always_commit = false, .autostash = false } };
+    try testing.expect(!autostashKept(met));
+    // The file has what was staged.
+    met.op = .{ .rebase = .{ .autostash = true } };
+    try testing.expect(autostashKept(met));
+    const in_file = try lefts.made(arena, &.{own}, &.{.{ .path = "a", .name = "own", .stage = 0, .submodule = false }});
+    met.before = &in_file;
+    try testing.expect(!autostashKept(met));
+}
+
+test "a switch refused for a staged file above one it brings is meant, and for one git keeps or beside it is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var state: drawn.State = .plain;
+    state.drawn[@backingInt(drawn.Place.turning)] = .{ .head = .absent, .target = .directory, .index = .{ .other = .two } };
+    const staged: lefts.Staged = .{ .path = "e", .name = "own", .stage = 0, .submodule = false };
+    const brought: lefts.Staged = .{ .path = "e/f", .name = "theirs", .stage = 0, .submodule = false };
+    const before = try lefts.made(arena, &.{}, &.{staged});
+    const after = try lefts.made(arena, &.{.{ .path = "e/f", .area = .tree, .name = "theirs" }}, &.{brought});
+    var met = metWith(.{ .change = .{ .force = false } }, &before, .done, .refused);
+    met.state = &state;
+    met.theirs = &after;
+    met.why = error.DirtyIndex;
+    try testing.expect(stagedInTheWay(met));
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(!stagedInTheWay(met));
+    met.why = error.DirtyIndex;
+    met.theirs = &before;
+    try testing.expect(!stagedInTheWay(met));
+    // Staged where nothing of the other branch goes.
+    const beside = try lefts.made(arena, &.{}, &.{.{ .path = "n", .name = "own", .stage = 0, .submodule = false }});
+    met.theirs = &after;
+    met.before = &beside;
+    try testing.expect(!stagedInTheWay(met));
 }
 
 test "a difference where git lost a file is relic's keeping it only at that file or as a refusal to write over one" {

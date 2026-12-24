@@ -604,7 +604,7 @@ test "checkout fetches what the store lacks through the server, many at once, an
     defer index.deinit();
     const tree = (try repo.headTree(io)).?;
     // Every file is written again, as `git checkout -f` writes it.
-    const outcome = try worktree.checkout(gpa, io, ours, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
+    const outcome = try worktree.checkout(gpa, io, ours, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree, .mode = .force }, .{ .rules = rules, .programs = null });
     try expect.equal(@as(u32, 0), outcome.native_fallbacks);
     for (files) |f| try expectFile(fx, ours, f[0], f[1]);
     try expect.equal(@as(u64, files.len), heard.objects);
@@ -1344,7 +1344,7 @@ test "an object checkout cannot get fails it, as git-lfs's smudge does, unless d
                 defer index.deinit();
                 const tree = (try repo.headTree(io)).?;
                 // Every file is written again, as `git checkout -f` writes it.
-                const done = worktree.checkout(gpa, io, d, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree }, .{ .rules = rules, .force = true, .programs = null });
+                const done = worktree.checkout(gpa, io, d, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree, .mode = .force }, .{ .rules = rules, .programs = null });
                 if (skip) {
                     try expect.equal(@as(u32, 1), (try done).native_fallbacks);
                 } else {

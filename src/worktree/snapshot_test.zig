@@ -186,7 +186,7 @@ test "snapshot captures a plain folder incrementally and restores additions dele
     try expect.failure(error.FileNotFound, dest.dir.access(io, "removed", .{}));
     try dest.dir.writeFile(io, .{ .sub_path = "added", .data = "local\n" });
     try expect.failure(error.LocalChangesWouldBeOverwritten, store.restore(io, first, dest.dir, .{ .from = second, .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null } }));
-    _ = try store.restore(io, first, dest.dir, .{ .from = second, .checkout = .{ .force = true, .rules = .folder(null, null, .{ .without = &.{} }), .programs = null } });
+    _ = try store.restore(io, first, dest.dir, .{ .from = second, .force = true, .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null } });
     var changes = try store.diff(io, first, second, .{});
     defer changes.deinit();
     try expect.equal(@as(usize, 2), changes.items.len);

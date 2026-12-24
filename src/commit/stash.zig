@@ -88,7 +88,7 @@ pub const Error = error{
     UnmergedIndex,
     /// A path given to `push` matches nothing the index tracks.
     /// `Refusal` names it.
-    PathspecMatchesNothing,
+    PathspecUnmatched,
     /// There is no `stash@{n}`.
     NoSuchStash,
     /// The commit is not shaped like a stash: it needs at least two parents.
@@ -232,6 +232,10 @@ pub const Applied = struct {
     /// Whether the merge's rename processing came out clean:
     /// `merge.Result.renames_clean`.
     renames_clean: bool = true,
+    /// In a sparse checkout, the paths left otherwise than the patterns say,
+    /// as `three_way.Outcome.despite_patterns` has them. The stash's own
+    /// files are not among them: they come back wherever they are.
+    despite_patterns: []const []const u8 = &.{},
 
     /// Whether the merge was clean: every path merged, and no rename
     /// conflict that leaves none conflicted.
@@ -386,14 +390,6 @@ const Ctx = struct {
         // No file of the working tree gives way for being ignored.
         rules.ignore = null;
         return .{ .rules = rules, .programs = ctx.grants.programs };
-    }
-
-    /// How a stash's files go back: as `reset --hard` writes them, since
-    /// what the working tree gives up is in the stash just written.
-    fn resetOptions(ctx: *const Ctx) worktree.CheckoutOptions {
-        var options = ctx.checkoutOptions();
-        options.force = true;
-        return options;
     }
 
     fn deinit(ctx: *Ctx) void {
@@ -803,7 +799,7 @@ fn requireTracked(arena: Allocator, index: *const Index, paths: []const []const 
         } else false;
         if (!hit) {
             if (refusal) |r| r.set(spec);
-            return error.PathspecMatchesNothing;
+            return error.PathspecUnmatched;
         }
     }
 }
@@ -941,7 +937,9 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
         };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
-    _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items }, ctx.resetOptions());
+    // As `reset --hard` writes them: what the working tree gives up is in
+    // the stash just written.
+    _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items, .force = true }, ctx.checkoutOptions());
 }
 
 /// What was staged back over `HEAD`, in the index and the working tree, as
@@ -955,7 +953,7 @@ fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
     var attrs = try ctx.repo.loadAttrs(io);
     defer attrs.deinit();
     try worktree.addTreeAttributes(ctx.arena, io, db, &attrs, &index_map);
-    var checkout_options = ctx.resetOptions();
+    var checkout_options = ctx.checkoutOptions();
     checkout_options.rules.attrs = &attrs;
 
     var keep: std.array_hash_map.String(void) = .empty;
@@ -973,7 +971,7 @@ fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
         };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
-    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = index, .db = db, .writes = writes.items }, checkout_options);
+    _ = try worktree.writePaths(ctx.gpa, io, ctx.wt.get(), .{ .index = index, .db = db, .writes = writes.items, .force = true }, checkout_options);
 }
 
 /// Take a submodule out of the index, and its directory with it unless it
@@ -1088,6 +1086,10 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     } else {
         try unstageUnlessNew(&ctx, &current_map);
     }
+    // What is not staged as it was stashed is on the disk alone, and stays
+    // there; anything else is git's index after a merge or a reset.
+    const unstaged = result.isClean() and !applied_index;
+    const despite = try followPatterns(&ctx, result_alloc, if (unstaged) &plan.updates else null);
 
     _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.untracked.items }, checkout_options);
     try ctx.locked.commit(io);
@@ -1098,7 +1100,23 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
         .conflicts = conflicts.items,
         .index_restored = applied_index,
         .renames_clean = result.renames_clean,
+        .despite_patterns = despite,
     };
+}
+
+/// The sparse patterns applied to the index and the working tree a stash was
+/// brought back to, but not to the paths of `except`. The paths left despite
+/// them, in `out`.
+fn followPatterns(ctx: *Ctx, out: Allocator, except: ?*const losses.Updates) Error![]const []const u8 {
+    var left_out: three_way.LeftOut = try .read(ctx.gpa, ctx.io, ctx.repo);
+    defer left_out.deinit();
+    const patterns = if (left_out.patterns) |*p| p else return &.{};
+    var left: worktree.Obstructions = .init(ctx.gpa);
+    defer left.deinit();
+    var options = ctx.checkoutOptions();
+    options.obstructions = &left;
+    try worktree.followPatterns(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .patterns = patterns, .except = except }, options);
+    return three_way.dupePaths(out, left.despite_patterns.items);
 }
 
 /// The stash merged onto the tree the index holds, as git's
@@ -1349,15 +1367,29 @@ fn patchApplies(gpa: Allocator, io: Io, db: *odb_mod.Odb, base: Oid, current: Oi
 
 /// After a clean merge without `--index`, what the merge staged goes back
 /// to the index as it was — except a file that is new, which stays added,
-/// so it is not lost as untracked. git's `unstage_changes_unless_new`.
+/// so it is not lost as untracked. git's `unstage_changes_unless_new`. A
+/// path the merge took away, whose name a new file has as a directory, or
+/// whose directory a new file's name, stays gone: an index holds one of them.
 fn unstageUnlessNew(ctx: *Ctx, before: *std.StringHashMapUnmanaged(TreeEntry)) Error!void {
     var it = before.iterator();
     while (it.next()) |pair| {
         const path = pair.key_ptr.*;
         const was: merge.Side = .{ .mode = pair.value_ptr.mode, .oid = pair.value_ptr.oid };
-        if (sameSide(entrySide(ctx.stage0(path)), was)) continue;
+        const entry = ctx.stage0(path);
+        if (sameSide(entrySide(entry), was)) continue;
+        if (entry == null and hasNoRoom(&ctx.locked.index, path)) continue;
         try ctx.locked.index.add(.{ .path = path, .oid = was.oid, .mode = was.mode, .stat = .none });
     }
+}
+
+/// Whether `index` has a file where a directory above `path` goes, or files
+/// below `path`.
+fn hasNoRoom(index: *const index_mod.Index, path: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+        if (index.find(path[0..slash]) != null) return true;
+    }
+    return index.hasDirectory(path);
 }
 
 /// What `drop` and `clear` need.
@@ -1585,6 +1617,10 @@ fn forgetAutostash(io: Io, repo: *Repository, place: Autostash, forgotten: Forgo
 pub const Restored = enum {
     /// It applied cleanly and is gone: "Applied autostash."
     applied,
+    /// It applied cleanly, and is on the list as `stash@{0}` too: what was
+    /// staged is not staged again, and holds a content that no file it
+    /// brought back has, nor `HEAD`'s tree. git drops that content.
+    applied_and_stored,
     /// Applying it conflicted or was refused, so it is on the list as
     /// `stash@{0}`, with whatever conflicts it left in the index and the
     /// working tree: "Your local changes are stashed, however applying them
@@ -1612,8 +1648,9 @@ pub const RestoreOptions = struct {
 /// Bring back the autostash kept at `place`, and forget the place: git's
 /// `apply_autostash`. It is applied as `apply` applies a stash, `--index`
 /// as `stash.index` says; where that conflicts or is refused, or `apply`
-/// is off, it goes on the list with the message `autostash`. `null` when
-/// there is none.
+/// is off, it goes on the list with the message `autostash`, and so it does
+/// where only its index has a content: `Restored.applied_and_stored`. `null`
+/// when there is none.
 pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: RestoreOptions) Self.Error!?Restored {
     const gpa = repo.allocator();
     const commit: Oid = switch (place) {
@@ -1636,15 +1673,15 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
 /// Bring back an autostash already taken from where it was kept, by its
 /// name, as `restoreAutostash` does: git's `apply_autostash_oid`.
 pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
-    const restored: Restored = if (!options.apply) .stored else if (try applyAutostash(io, repo, commit, options)) .applied else .conflicted;
+    const restored: Restored = if (options.apply) try applyAutostash(io, repo, commit, options) else .stored;
     if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.grants.hooks });
     return restored;
 }
 
-/// Whether the autostash applied cleanly. A refusal is as much a failure
-/// as a conflict: git's `git stash apply` exits non-zero for either, and
-/// the stash is kept.
-fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!bool {
+/// Apply the autostash, and say whether it may go. A refusal is as much a
+/// failure as a conflict: git's `git stash apply` exits non-zero for either,
+/// and the stash is kept.
+fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!Restored {
     const stash = try inspect(io, repo, commit);
     var applied = applyEntry(io, repo, stash, .{ .grants = options.grants }) catch |err| switch (err) {
         error.UnmergedIndex,
@@ -1656,9 +1693,36 @@ fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOption
         error.InvalidConflictStyle,
         error.InvalidMergeSetting,
         error.UnknownDiffAlgorithm,
-        => return false,
+        => return .conflicted,
         else => |e| return e,
     };
     defer applied.deinit();
-    return applied.isClean();
+    if (!applied.isClean()) return .conflicted;
+    if (applied.index_restored) return .applied;
+    return if (try hasOnlyStaged(io, repo, stash)) .applied_and_stored else .applied;
+}
+
+/// Whether the index `stash` recorded has a content that neither a file it
+/// recorded nor `HEAD`'s tree has. A submodule's commit is no content of
+/// this repository.
+fn hasOnlyStaged(io: Io, repo: *Repository, stash: Stash) Error!bool {
+    if (stash.index_tree.eql(stash.base_tree)) return false;
+    const db = repo.objectDatabase();
+    var arena_instance: std.heap.ArenaAllocator = .init(repo.allocator());
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var staged = try diff.tree(repo.allocator(), io, db, .{ .old = stash.tree, .new = stash.index_tree }, .{});
+    defer staged.deinit();
+    var only: Oid.Set = .empty;
+    for (staged.items) |change| {
+        const entry = change.new orelse continue;
+        if (entry.mode != .gitlink) try only.put(arena, entry.oid, {});
+    }
+    for ([_]?Oid{ stash.tree, try repo.headTree(io) }) |tree| {
+        if (only.count() == 0) return false;
+        const held = try worktree.flatten(arena, io, db, tree orelse continue);
+        var it = held.valueIterator();
+        while (it.next()) |entry| _ = only.remove(entry.oid);
+    }
+    return only.count() != 0;
 }

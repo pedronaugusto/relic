@@ -166,7 +166,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
         .checkout => {
             var index = try repo.openIndex(io);
             defer index.deinit();
-            _ = try worktree.checkout(gpa, io, d.git.dir, .{ .index = &index, .db = db, .tree = d.main_tree }, .{ .force = true, .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
+            _ = try worktree.checkout(gpa, io, d.git.dir, .{ .index = &index, .db = db, .tree = d.main_tree, .mode = .force }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         },
         .merge_ort => {
             var merged = try ort.trees(gpa, io, db, .{ .base = d.base_tree, .ours = d.main_tree, .theirs = d.topic_tree }, .{});

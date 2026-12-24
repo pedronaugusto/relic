@@ -2695,11 +2695,11 @@ fn checkoutCommit(
     defer obstructions.deinit();
     // `git checkout`, or with `--force` `git checkout -f`, as git's
     // submodule update runs it.
-    _ = worktree.checkout(gpa, io, work, .{ .index = index, .db = sub.objectDatabase(), .tree = tree }, .{
+    const mode: worktree.CheckoutMode = if (force) .force else .{ .switch_from = try sub.headTree(io) };
+    _ = worktree.checkout(gpa, io, work, .{ .index = index, .db = sub.objectDatabase(), .tree = tree, .mode = mode }, .{
         .rules = rules,
         .obstructions = &obstructions,
         .refusal = &refusal,
-        .force = force,
         .left_out = left_out.forCheckout(),
         .programs = options.programs,
     }) catch |err| switch (err) {
@@ -3027,9 +3027,8 @@ pub const Mover = struct {
             var left_out: three_way.LeftOut = try .read(m.gpa, io, sub);
             defer left_out.deinit();
             _ = try sparse_checkout.unmarkPresent(io, sub, index);
-            _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
+            _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree, .mode = .force }, .{
                 .rules = rules,
-                .force = true,
                 .left_out = left_out.forCheckout(),
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);

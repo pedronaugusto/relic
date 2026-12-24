@@ -70,7 +70,7 @@ fn addCount(io: Io, s: *const Scan) !usize {
 fn checkoutCount(io: Io, s: *const Scan) !usize {
     var index = try s.repo.openIndex(io);
     defer index.deinit();
-    const outcome = try worktree.checkout(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase(), .tree = s.tree }, .{ .force = true, .rules = s.rules, .programs = null });
+    const outcome = try worktree.checkout(std.testing.allocator, io, s.git.dir, .{ .index = &index, .db = s.repo.objectDatabase(), .tree = s.tree, .mode = .force }, .{ .rules = s.rules, .programs = null });
     return outcome.written;
 }
 

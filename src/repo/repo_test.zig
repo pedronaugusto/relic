@@ -389,7 +389,7 @@ test "a linked worktree is created, listed, opened, removed and pruned" {
         try std.testing.expect(linked.isLinkedWorktree());
         var linked_index = try linked.openIndex(io);
         defer linked_index.deinit();
-        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
+        _ = try worktree.checkout(gpa, io, added.work_dir.borrow().*, .{ .index = &linked_index, .db = linked.objectDatabase(), .tree = tree, .mode = .replace_staged }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
         try linked_index.write(io, linked.gitDirectory(), "index", .{ .lock = linked.indexLock() });
     }
     var buf: [64]u8 = undefined;
@@ -2104,7 +2104,8 @@ fn migrationState(git: *testgit.Repo) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-const migrate_refs = @import("../maintenance/migrate.zig").migrate;
+const migrate = @import("../maintenance/migrate.zig");
+const migrate_refs = migrate.migrate;
 
 test "refs migrate moves the refs and their logs into the other format as git's does, both ways" {
     const io = std.testing.io;
@@ -2241,6 +2242,69 @@ test "refs migrate moves every root ref, however long its name" {
     defer git_dir.deinit(io);
     var it = git_dir.borrow().iterate();
     while (try it.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "ref_migration."));
+}
+
+test "refs migrate names each ref it cannot read and changes nothing, unless it is asked to pass over them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    for ([_][]const u8{ "kept", "packed", "z" }) |tag| try git.exec(io, &.{ "tag", tag });
+    try git.exec(io, &.{ "pack-refs", "--all" });
+    // Over a packed value, alone, and a root ref.
+    try git.writeFile(io, ".git/refs/tags/packed", "garbage\n");
+    try git.writeFile(io, ".git/refs/heads/empty", "");
+    try git.writeFile(io, ".git/BAD_HEAD", "garbage\n");
+    const named = [_][]const u8{ "refs/heads/empty", "refs/tags/packed", "BAD_HEAD" };
+
+    var git_dir = try git.dir.openDir(io, ".git", .{ .iterate = true });
+    defer git_dir.close(io);
+    const before = try filesUnder(gpa, io, git_dir);
+    defer gpa.free(before);
+    for ([_]bool{ false, true }) |dry_run| {
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var unreadable: migrate.Unreadable = .init(gpa);
+        defer unreadable.deinit();
+        try expect.failure(error.UnreadableRefs, migrate_refs(gpa, io, &repo, .{ .format = .reftable, .dry_run = dry_run, .unreadable = &unreadable }));
+        try expect.equal(named.len, unreadable.refs.items.len);
+        for (named, unreadable.refs.items) |name, ref| {
+            try std.testing.expectEqualStrings(name, ref.name);
+            try expect.equal(refs_mod.Broken.Why.bad_content, ref.why);
+        }
+        const after = try filesUnder(gpa, io, git_dir);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+
+    var unreadable: migrate.Unreadable = .init(gpa);
+    defer unreadable.deinit();
+    {
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        _ = try migrate_refs(gpa, io, &repo, .{ .format = .reftable, .pass_over_unreadable = true, .unreadable = &unreadable });
+    }
+    try expect.equal(named.len, unreadable.refs.items.len);
+    const refs = try git.run(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer gpa.free(refs);
+    try std.testing.expectEqualStrings("refs/heads/main\nrefs/tags/kept\nrefs/tags/z\n", refs);
+}
+
+/// Every file under `dir` with what it holds, sorted.
+fn filesUnder(gpa: std.mem.Allocator, io: Io, dir: Io.Dir) ![]u8 {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var lines: std.ArrayList([]u8) = .empty;
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| if (entry.kind == .file) {
+        const bytes = try entry.dir.readFileAlloc(io, entry.basename, arena, .limited(1 << 20));
+        try lines.append(arena, try arena.print("{s} {x}\n", .{ entry.path, bytes }));
+    };
+    order.bytes([]u8, lines.items);
+    return std.mem.concat(gpa, u8, lines.items);
 }
 
 test "refs migrate --dry-run leaves the repository as it was and the new store in its directory" {
@@ -2381,7 +2445,7 @@ test "core.ignoreStat marks what an add and a write take the stat of, as git's d
                         _ = try worktree.writePaths(gpa, io, repo.dir, .{ .index = &locked.index, .db = native.objectDatabase(), .writes = &.{.{
                             .path = "a",
                             .blob = .{ .mode = entry.mode, .oid = entry.oid },
-                        }} }, .{ .rules = rules, .force = true, .programs = null });
+                        }}, .force = true }, .{ .rules = rules, .programs = null });
                     },
                 }
                 try locked.commit(io);

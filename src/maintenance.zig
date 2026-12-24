@@ -90,6 +90,7 @@ pub const schedulerRegistration = @import("maintenance/schedule.zig").registrati
 pub const crontab = @import("maintenance/schedule.zig").crontab;
 pub const MigrateError = @import("maintenance/migrate.zig").Error;
 pub const MigrateOptions = @import("maintenance/migrate.zig").Options;
+pub const MigrateUnreadable = @import("maintenance/migrate.zig").Unreadable;
 pub const MigrateOutcome = @import("maintenance/migrate.zig").Outcome;
 pub const migrateRefs = @import("maintenance/migrate.zig").migrate;
 pub const IslandsError = @import("maintenance/islands.zig").Error;

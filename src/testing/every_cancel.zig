@@ -168,7 +168,7 @@ const Sweep = struct {
                 const tree = try rev_parse.resolve(gpa, io, repo.revisionSource(), "v1^{tree}", .{});
                 var state = try repo.loadWorktree(io, .{ .filters = .none });
                 defer state.deinit(io);
-                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree }, .{ .force = true, .rules = state.rules(), .programs = null });
+                _ = try worktree.checkout(gpa, io, dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree, .mode = .force }, .{ .rules = state.rules(), .programs = null });
                 try locked.commit(io);
             },
             .repack => _ = try repack.repack(gpa, io, &repo, .{ .mode = .all, .delete = true, .update_server_info = false, .pack = .{ .threads = 1 }, .programs = null }),
