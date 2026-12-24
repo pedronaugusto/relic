@@ -435,6 +435,46 @@ test "with a driver's textconv each line goes where git blame sends it, by the t
     try expectSameAsGit(gpa, io, &git, &repo, tip, "notes.dat", .{ .textconv = &tc, .drivers = drivers });
 }
 
+test "blame goes on through a file no path leads to, one named with a slash beside the directory of that name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = true });
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    const Entry = struct { []const u8, Oid };
+    const write = struct {
+        fn tree(d: anytype, i: Io, entries: []const Entry) !Oid {
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(std.testing.allocator);
+            for (entries) |e| {
+                try bytes.print(std.testing.allocator, "{s}\x00", .{e[0]});
+                try bytes.appendSlice(std.testing.allocator, e[1].raw());
+            }
+            return d.write(i, .tree, bytes.items);
+        }
+    }.tree;
+    const moved = try db.write(io, .blob, "one\ntwo\n");
+    const other = try db.write(io, .blob, "other\n");
+    // `a/b` in the first commit is a file of the directory `a`; in the
+    // second `a` holds `c`, and an entry of the top is named `a/b`.
+    const trees = [_]Oid{
+        try write(db, io, &.{.{ "40000 a", try write(db, io, &.{.{ "100644 b", other }}) }}),
+        try write(db, io, &.{ .{ "40000 a", try write(db, io, &.{.{ "100644 c", other }}) }, .{ "100644 a/b", moved } }),
+        try write(db, io, &.{.{ "100644 f", moved }}),
+    };
+    const who: object.Signature = .{ .name = "T", .email = "t@example.invalid", .when_secs = 1000, .offset_minutes = 0 };
+    var commits: [3]Oid = undefined;
+    for (trees, 0..) |tree, i| commits[i] = try repo.writeCommit(io, .{ .tree = tree, .parents = if (i == 0) &.{} else commits[i - 1 ..][0..1], .author = who, .committer = who, .message = "c\n" }, .{});
+    var got = try blame.file(gpa, io, db, .{ .commit = commits[2], .path = "f" }, .{});
+    defer got.deinit();
+    try expect.equal(1, got.hunks.len);
+    try expect.equal(2, got.hunks[0].count);
+    try std.testing.expect(got.hunks[0].commit.eql(commits[1]));
+    try std.testing.expectEqualStrings("a/b", got.hunks[0].path);
+}
+
 /// The most memory a blame of a `text_len` file held at once, its history
 /// `commits` long and one line changed in each.
 fn peakOfBlame(gpa: Allocator, io: Io, commits: usize, text_len: usize) !usize {
