@@ -49,8 +49,11 @@ transaction cannot expose refs to objects that collection has already removed.
 Airlock owns replacing a file and making it durable. A lock is an airlock temp
 named `<path>.lock`, created exclusively; relic adds git's protocol over it, the
 backoff while another process holds it and the holder's pid in its first bytes,
-and never breaks one. A replacement that has no lock, a state file, is an
-airlock temp renamed over its name. Relic chooses each file's
+and never breaks one. A transaction over more than a few loose refs closes each
+lock once the new value is in it and synced, and finds it again by its name to
+rename or remove it, so what it holds open does not grow with it. A replacement
+that has no lock, a state file, is an airlock temp renamed over its name. Relic
+chooses each file's
 `Sync`: none; the bytes ordered before the name, with the end of the batch making
 them durable (`Odb.syncBatch` flushes the fan-out directories loose objects were
 written to or found in, once each, and `objects` above them, since another writer

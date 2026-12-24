@@ -2025,11 +2025,14 @@ const config_mod = @import("../config/config.zig");
 
 /// A set of ref updates applied together.
 ///
-/// `prepare` takes every lock; if any is held the whole thing rolls back and
+/// `prepare` takes every lock and puts each new value in its lock, synced as
+/// `core.fsync` asks; if any of that fails the whole thing rolls back and
 /// nothing on the disk has changed. `commit` then installs each new value and
 /// appends each log line. Those renames and appends are separate filesystem
 /// operations, so a commit-time error is indeterminate and may have installed
-/// a prefix; reread the affected refs before retrying.
+/// a prefix; reread the affected refs before retrying. It holds a few
+/// descriptors however many refs it changes: when they are more than a few, a
+/// loose ref's lock is held by its file alone.
 ///
 /// An update or a deletion goes through a symbolic ref to the ref at the end
 /// of it, as git's does unless told `--no-deref`: moving `HEAD` while it
@@ -2226,7 +2229,8 @@ pub const Transaction = struct {
         return std.mem.order(u8, edits[a].name, edits[b].name) == .lt;
     }
 
-    /// Take every lock and check every expected value.
+    /// Take every lock, check every expected value and write every new one
+    /// into its lock.
     ///
     /// On any failure every lock taken so far is given up and the
     /// repository is exactly as it was.
@@ -2273,61 +2277,12 @@ pub const Transaction = struct {
         // other edits once every lock is held: git's `refnames_to_check`.
         var to_check: std.ArrayList(usize) = .empty;
         defer to_check.deinit(tx.gpa);
-        for (tx.edits.items, 0..) |*edit, i| {
-            const dir = tx.store.dirFor(edit.name);
-            const own = edit.via == null;
-            if (own and edit.new != null) {
-                // A loose ref where a directory of this one would be, or
-                // a directory where this one would be that holds anything:
-                // git's `lock_raw_ref` failing to make the directory, or
-                // finding one in the ref's place that is not empty; an
-                // empty one, which refs since gone were in, it removes.
-                const in_way = try looseParent(io, dir, edit.name) or !try fs.removeEmptyTree(io, dir, edit.name);
-                if (in_way) {
-                    const detail = try tx.conflict(io, i, .loose_and_packed) orelse return error.RefNameConflict;
-                    defer tx.gpa.free(detail);
-                    try value_mod.reject(tx, i, .name_conflict, "cannot lock ref '{s}': {s}", .{ value_mod.originalName(tx, i), detail });
-                    continue;
-                }
-            }
-            edit.lock_buffer = try tx.gpa.alloc(u8, 4096);
-            edit.lock = tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer, tx.waits) catch |err| {
-                // git's `lock_raw_ref`: a lock file that is there is one
-                // ref's refusal.
-                if (err != error.LockHeld or !own or !tx.allow_failure) return err;
-                try value_mod.reject(tx, i, .create_exists, "cannot lock ref '{s}': another writer holds its lock", .{value_mod.originalName(tx, i)});
-                continue;
-            };
-            // A ref only logged through is held, not checked.
-            if (!own) continue;
-
-            // Read without a check of the name, which a deletion need only
-            // have safe.
-            const current = if (try tx.store.readUnchecked(tx.gpa, io, edit.ref)) |found| found.value else null;
-            var current_oid: ?Oid = null;
-            if (current) |value| {
-                switch (value) {
-                    .direct => |oid| current_oid = oid,
-                    .symbolic => |target| {
-                        defer tx.gpa.free(target);
-                        // A symbolic ref's own value is not an object name;
-                        // an expected-value check on it is a check on what
-                        // it resolves to.
-                        if (try tx.store.resolve(tx.gpa, io, target)) |resolved| {
-                            tx.gpa.free(resolved.name);
-                            current_oid = resolved.oid;
-                        }
-                    },
-                }
-            }
-            edit.old = current_oid;
-            edit.unchanged = value_mod.isUnchanged(current, edit.new);
-            if (!try value_mod.checkExpected(tx, i, current != null, current_oid)) continue;
-            if (edit.new != null and current == null) try to_check.append(tx.gpa, i);
-            if (edit.new == null) {
-                edit.in_packed_step = true;
-                tx.packed_announced = tx.hooks != null;
-            }
+        // What one of many refs holds open does not grow with it: each lock
+        // is closed as soon as its value is in it.
+        const closing = tx.edits.items.len > value_mod.max_open_locks;
+        for (0..tx.edits.items.len) |i| {
+            try tx.lockEdit(io, i, &to_check);
+            if (closing) if (tx.edits.items[i].lock) |*lock| try lock.close(io);
         }
         for (to_check.items) |i| {
             const detail = try tx.conflict(io, i, .packed_only) orelse continue;
@@ -2336,7 +2291,6 @@ pub const Transaction = struct {
         }
         try tx.checkSplitUnchanged(io);
         try tx.lockPackedForDeletions(io);
-        try tx.writeValues();
         if (tx.hooks != null) {
             // git's files backend removes deleted refs from `packed-refs` in
             // a transaction of its own, which the hook hears about too: it
@@ -2356,6 +2310,68 @@ pub const Transaction = struct {
             try tx.announce(io, .prepared);
         }
         tx.prepared = true;
+    }
+
+    /// The edit at `i`, locked, checked, and its new value in its lock: git's
+    /// `lock_ref_for_update`. One refused alone is left out, and one creating
+    /// a ref goes into `to_check`.
+    fn lockEdit(tx: *Transaction, io: Io, i: usize, to_check: *std.ArrayList(usize)) TransactionError!void {
+        const edit = &tx.edits.items[i];
+        const dir = tx.store.dirFor(edit.name);
+        const own = edit.via == null;
+        if (own and edit.new != null) {
+            // A loose ref where a directory of this one would be, or
+            // a directory where this one would be that holds anything:
+            // git's `lock_raw_ref` failing to make the directory, or
+            // finding one in the ref's place that is not empty; an
+            // empty one, which refs since gone were in, it removes.
+            const in_way = try looseParent(io, dir, edit.name) or !try fs.removeEmptyTree(io, dir, edit.name);
+            if (in_way) {
+                const detail = try tx.conflict(io, i, .loose_and_packed) orelse return error.RefNameConflict;
+                defer tx.gpa.free(detail);
+                try value_mod.reject(tx, i, .name_conflict, "cannot lock ref '{s}': {s}", .{ value_mod.originalName(tx, i), detail });
+                return;
+            }
+        }
+        edit.lock_buffer = try tx.gpa.alloc(u8, 4096);
+        edit.lock = tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer, tx.waits) catch |err| {
+            // git's `lock_raw_ref`: a lock file that is there is one
+            // ref's refusal.
+            if (err != error.LockHeld or !own or !tx.allow_failure) return err;
+            try value_mod.reject(tx, i, .create_exists, "cannot lock ref '{s}': another writer holds its lock", .{value_mod.originalName(tx, i)});
+            return;
+        };
+        // A ref only logged through is held, not checked.
+        if (!own) return;
+
+        // Read without a check of the name, which a deletion need only
+        // have safe.
+        const current = if (try tx.store.readUnchecked(tx.gpa, io, edit.ref)) |found| found.value else null;
+        var current_oid: ?Oid = null;
+        if (current) |value| {
+            switch (value) {
+                .direct => |oid| current_oid = oid,
+                .symbolic => |target| {
+                    defer tx.gpa.free(target);
+                    // A symbolic ref's own value is not an object name;
+                    // an expected-value check on it is a check on what
+                    // it resolves to.
+                    if (try tx.store.resolve(tx.gpa, io, target)) |resolved| {
+                        tx.gpa.free(resolved.name);
+                        current_oid = resolved.oid;
+                    }
+                },
+            }
+        }
+        edit.old = current_oid;
+        edit.unchanged = value_mod.isUnchanged(current, edit.new);
+        if (!try value_mod.checkExpected(tx, i, current != null, current_oid)) return;
+        if (edit.new != null and current == null) try to_check.append(tx.gpa, i);
+        if (edit.new == null) {
+            edit.in_packed_step = true;
+            tx.packed_announced = tx.hooks != null;
+        }
+        try writeValue(edit, io);
     }
 
     /// The symbolic refs `splitSymbolic` went through, read again now that
@@ -2692,20 +2708,20 @@ pub const Transaction = struct {
         }
     }
 
-    /// Put each new value into its ref's lock, as git's `prepare` does, so a
-    /// disk with no room for one says so before any ref has moved.
-    fn writeValues(tx: *Transaction) TransactionError!void {
+    /// Put `edit`'s new value into its ref's lock, synced as `core.fsync`
+    /// asks, as git's `write_ref_to_lockfile` does, so a disk that cannot
+    /// take one says so before any ref has moved.
+    fn writeValue(edit: *Edit, io: Io) TransactionError!void {
+        // Its lock is given up with the rest, the file as it was.
+        if (edit.unchanged) return;
+        const new = edit.new orelse return;
+        const lock = &edit.lock.?;
         var hex: [hash.max_hex_len]u8 = undefined;
-        for (tx.edits.items) |*edit| {
-            // Its lock is given up with the rest, the file as it was.
-            if (edit.via != null or edit.rejected or edit.unchanged) continue;
-            const lock = if (edit.lock) |*held| held else continue;
-            switch (edit.new orelse continue) {
-                .direct => |oid| try lock.print("{s}\n", .{oid.hex(&hex)}),
-                .symbolic => |target| try lock.print("ref: {s}\n", .{target}),
-            }
-            lock.writer().flush() catch |err| return lock.failure(err);
+        switch (new) {
+            .direct => |oid| try lock.print("{s}\n", .{oid.hex(&hex)}),
+            .symbolic => |target| try lock.print("ref: {s}\n", .{target}),
         }
+        try lock.settle(io);
     }
 
     /// Each update in order: its log line, then its value in the ref's

@@ -769,12 +769,14 @@ pub const OnContention = union(enum) {
 /// about the holder.
 pub const LockError = airlock.LockError;
 
-/// Errors from finishing a lock.
 /// A write to a lock: the file's own error, which a writer's
 /// `error.WriteFailed` stands for, or that when the file kept none.
 pub const WriteError = Io.Writer.Error || Io.File.Writer.Error;
 
-pub const CommitError = WriteError || SyncError || Io.Dir.RenameError || Io.Dir.DeleteFileError || Io.Dir.OpenError || Io.File.SetLengthError || airlock.Pending.CommitError;
+/// Errors from finishing a lock. `error.LockLost` is a closed lock's
+/// (`LockFile.close`): the file at `<path>.lock` is no longer the one this
+/// lock made, and is left as it is, with nothing replaced.
+pub const CommitError = WriteError || SyncError || Io.Dir.RenameError || Io.Dir.DeleteFileError || Io.Dir.OpenError || Io.File.SetLengthError || airlock.Lock.CommitError || airlock.Lock.CloseError;
 
 /// git's lock file: `<path>.lock`, created with `O_CREAT|O_EXCL`, written,
 /// made durable as the policy asks, and renamed over `<path>`. The protocol
@@ -803,6 +805,8 @@ pub const LockFile = struct {
     sync_directory: bool,
     /// How many bytes `settle` last made durable; null before it has.
     settled: ?u64 = null,
+    /// Whether `close` let the descriptors go.
+    closed: bool = false,
     /// Whether the new bytes are the file. A `commit` that then fails to
     /// sync the directory fails with this set: the rename stands, and only
     /// its surviving a power cut is not known.
@@ -904,9 +908,10 @@ pub const LockFile = struct {
         };
     }
 
-    /// The writer the new contents go through. It fails as every writer
-    /// does, with `error.WriteFailed`; `failure` says why.
+    /// The writer the new contents go through, until `close`. It fails as
+    /// every writer does, with `error.WriteFailed`; `failure` says why.
     pub fn writer(lock: *LockFile) *Io.Writer {
+        aegis.assert.invariant(!lock.closed, "a closed lock is not written to");
         return &lock.file_writer.interface;
     }
 
@@ -940,6 +945,17 @@ pub const LockFile = struct {
         if (lock.settled) |bytes| if (bytes == lock.file_writer.pos) return;
         try syncFile(io, lock.lock.file(), .{ .policy = lock.sync });
         lock.settled = lock.file_writer.pos;
+    }
+
+    /// Let go of the lock's descriptors, the file's and its directory's, and
+    /// keep the lock: `<target>.lock` alone holds it until `commit` or
+    /// `deinit`, which look for it by its name first, so a caller holds as
+    /// many as it likes. Once, after the last write: a lock to be committed
+    /// is `settle`d before, and what one to be given up holds is nobody's.
+    pub fn close(lock: *LockFile, io: Io) Self.CommitError!void {
+        // `settle` made the sync the policy asks for.
+        _ = try lock.lock.close(io, .{ .level = .none });
+        lock.closed = true;
     }
 
     /// Flush, make durable, close and rename over the target. After this the
@@ -2234,6 +2250,58 @@ test "airlock refused durability never publishes weaker file data" {
     try expect.failure(error.LevelUnavailable, lock.commit(io));
     var read_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("old\n", try tmp.dir.readFile(io, "thing", &read_buf));
+}
+
+test "a closed lock holds no descriptor, and is committed or given up by its name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "at");
+    try dir.writeFile(io, .{ .sub_path = "at/thing", .data = "old\n" });
+    const before = airlock_mod.openDescriptors();
+    var read_buf: [16]u8 = undefined;
+    for ([_]bool{ false, true }) |committed| {
+        var buf: [64]u8 = undefined;
+        var lock = try LockFile.open(gpa, io, dir, .{ .sub_path = "at/thing", .buffer = &buf }, .{ .sync = .per_file, .write_pid = true });
+        defer lock.deinit(io);
+        try lock.writeAll("new\n");
+        try lock.settle(io);
+        try lock.close(io);
+        try expect.equal(before, airlock_mod.openDescriptors());
+        var buf2: [64]u8 = undefined;
+        try expect.failure(error.LockHeld, LockFile.open(gpa, io, dir, .{ .sub_path = "at/thing", .buffer = &buf2 }, .{ .sync = .none }));
+        try std.testing.expectEqualStrings("old\n", try dir.readFile(io, "at/thing", &read_buf));
+        if (committed) try lock.commit(io);
+    }
+    try expect.equal(before, airlock_mod.openDescriptors());
+    try std.testing.expectEqualStrings("new\n", try dir.readFile(io, "at/thing", &read_buf));
+    for ([_][]const u8{ "at/thing.lock", "at/thing~pid.lock" }) |name| try expect.failure(error.FileNotFound, dir.access(io, name, .{}));
+}
+
+test "a closed lock another file took the name of is lost, and that file stays" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "thing", .data = "old\n" });
+    {
+        var buf: [64]u8 = undefined;
+        var lock = try LockFile.open(std.testing.allocator, io, dir, .{ .sub_path = "thing", .buffer = &buf }, .{ .sync = .none });
+        defer lock.deinit(io);
+        try lock.writeAll("new\n");
+        try lock.settle(io);
+        try lock.close(io);
+        // There beside the lock's own first, so the two are never one file.
+        try dir.writeFile(io, .{ .sub_path = "other", .data = "theirs\n" });
+        try rename(io, dir, "other", "thing.lock");
+        try expect.failure(error.LockLost, lock.commit(io));
+        try std.testing.expect(!lock.finished);
+    }
+    var read_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("old\n", try dir.readFile(io, "thing", &read_buf));
+    try std.testing.expectEqualStrings("theirs\n", try dir.readFile(io, "thing.lock", &read_buf));
 }
 
 test "a rolled-back lock changes nothing" {

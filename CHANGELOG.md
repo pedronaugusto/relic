@@ -107,6 +107,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The sets that gain it: `commit.rebase.Error`, `transport.pull.Error`.
 - `relic_lfs.server.Transfer.Session` has the field `shared`, without a default. Migration: a caller that builds a session itself passes `repo.Repository.sharedPermissions()`.
 - `relic_lfs.ssh.Transfer.OpenOptions` has the field `again`, without a default: how a connection in the first's place is started. Migration: pass the invocation that asks ssh to share nothing.
+- `refs.TransactionError` and the error set of every other write under a lock have `LockLost`: another process put a file of its own in the place of a lock file that this one holds without a descriptor, which stays, and nothing is replaced. Migration: add it to a switch without an `else`.
 
 ### Added
 
@@ -205,6 +206,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A log, a ref listing or an archive goes on past a commit whose signature cannot be checked, for want of `gpg.ssh.allowedSignersFile`, of the program or of a committer to date it, and says of it what git says: `N`, `No signature`. It ended with an error.
 - `pretty.log.writeEntry` with `show_signature` shows a good signature in the colour of one though its key has no trust or has expired, as `git log` does.
 - A cherry-pick, a rebase, `commit.replay` and `commit.history` copy the author's line as it stands, as git does. A commit whose author has no name was `error.InvalidSignature`, and quotes, commas and dots around a name were dropped.
+- A transaction over loose refs holds a few files open however many refs it changes, as git's does. It held two for each, so a push, an atomic fetch or a deletion of some hundred refs failed with `ProcessFdQuotaExceeded`.
+- A ref's new value is synced before any ref of its transaction moves, as git syncs it. A sync that failed left the refs before it moved.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.

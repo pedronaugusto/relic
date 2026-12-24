@@ -896,11 +896,13 @@ Pass the same output to `refreshConfig` or `writeCommit`, or through
 A refresh that changes the hash or ref backend requires reopening and returns
 `ObjectFormatChanged` or `RefStorageChanged`, keeping the old configuration and store.
 
-A ref transaction acquires and validates every loose-ref lock before it writes
-any ref. Its commit is the same sequence of per-ref renames and reflog appends
-that git's files backend performs, not one filesystem transaction: an I/O
-error after commit starts may leave a prefix installed, and the caller must
-reread the affected refs before retrying.
+A ref transaction acquires and validates every loose-ref lock, and puts each new
+value in its lock, synced as `core.fsync` asks, before it changes any ref. It
+holds a few files open however many refs it changes. Its commit is the same
+sequence of per-ref renames and reflog appends that git's files backend
+performs, not one filesystem transaction: an I/O error after commit starts may
+leave a prefix installed, and the caller must reread the affected refs before
+retrying.
 
 ## Scope
 
