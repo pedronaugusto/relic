@@ -35,6 +35,7 @@ const assert = aegis.assert;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const fs = @import("../fs/fs.zig");
+const head_mod = @import("../repo/head.zig");
 const refs_mod = @import("../refs/refs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const pack = @import("../odb/pack.zig");
@@ -119,7 +120,7 @@ pub const Error = error{
     /// repository, which a fetch going into the submodules cannot reach:
     /// git's "Could not access submodule". Kept in `Outcome.submodules`.
     SubmoduleNotAccessible,
-} || sub_changes.Error || alternate_refs.Error || partial.FilterError || transport.Error || remote_mod.Error || refs_mod.TransactionError || hooks_mod.InitError || object_walk.Error || fsck.LoadError || config_mod.Config.SetError ||
+} || head_mod.CheckedOutError || sub_changes.Error || alternate_refs.Error || partial.FilterError || transport.Error || remote_mod.Error || refs_mod.TransactionError || hooks_mod.InitError || object_walk.Error || fsck.LoadError || config_mod.Config.SetError ||
     rev_walk.Error || fs.AtomicWriteError || Io.Dir.OpenError || shallow_mod.Error;
 
 /// How a fetch runs.
@@ -479,7 +480,7 @@ pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8,
     const autotags = planned.autotags;
 
     // A working tree's branch is never fetched into.
-    if (!options.update_head_ok) try refuseCheckedOut(arena, gpa, io, repo, map.items);
+    if (!options.update_head_ok) try refuseCheckedOut(arena, io, repo, map.items);
 
     // Prune first, as git does, so a ref that moved to a name nested
     // under a pruned one can be created. An atomic fetch prunes with its
@@ -1488,15 +1489,12 @@ fn refMap(
 }
 
 /// `error.WouldUpdateCheckedOutBranch` when the map would write a branch a
-/// working tree has checked out, one with no commit yet included: git's
-/// `check_not_current_branch`.
-fn refuseCheckedOut(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, map: []const MapEntry) Error!void {
-    const checked_out = try checkedOutBranches(arena, gpa, io, repo);
+/// working tree holds, one with no commit yet included, and one a rebase or
+/// a bisection there comes back to: git's `check_not_current_branch`.
+fn refuseCheckedOut(arena: Allocator, io: Io, repo: *Repository, map: []const MapEntry) Error!void {
+    const held = try head_mod.checkedOutBranches(arena, io, repo);
     for (map) |entry| {
-        const dst = entry.dst orelse continue;
-        for (checked_out) |branch| {
-            if (std.mem.eql(u8, branch, dst)) return error.WouldUpdateCheckedOutBranch;
-        }
+        if (held.contains(entry.dst orelse continue)) return error.WouldUpdateCheckedOutBranch;
     }
 }
 
@@ -2422,33 +2420,6 @@ fn wantsInOrder(arena: Allocator, advertised: []const protocol.RemoteRef, entrie
     return .{ .oids = wants.items, .names = want_names.items };
 }
 
-/// The branches every working tree has checked out, as full ref names.
-/// The names are `arena`'s.
-fn checkedOutBranches(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository) Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    // The main working tree's `HEAD`, whichever worktree this repository
-    // was opened from.
-    if (!repo.isBare() or repo.isLinkedWorktree()) {
-        const bare = try repo.configuration().getBool("core.bare", false);
-        if (!bare) {
-            if (try repo.refStore().read(gpa, io, "main-worktree/HEAD")) |head| switch (head) {
-                .symbolic => |target| {
-                    defer gpa.free(target);
-                    try out.append(arena, try arena.dupe(u8, target));
-                },
-                .direct => {},
-            };
-        }
-    }
-    var listing = try repo.listWorktrees(io);
-    defer listing.deinit();
-    for (listing.entries) |entry| {
-        const branch = entry.branch orelse continue;
-        try out.append(arena, try arena.print("refs/heads/{s}", .{branch}));
-    }
-    return out.items;
-}
-
 fn isCommitish(io: Io, repo: *Repository, oid: Oid) Error!bool {
     if (!try repo.objectDatabase().exists(io, oid)) return false;
     return try commitOf(io, repo, oid) != null;
@@ -3298,6 +3269,44 @@ test "the branch a working tree has checked out is not fetched into" {
     try expect.failure(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
 }
 
+test "a branch a rebase or a bisection holds is not fetched into, as git fetch refuses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try Twins.init(gpa, io, 3);
+    defer twins.deinit(gpa);
+    for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.exec(io, &.{ "fetch", "-q", "origin" });
+    const to_topic: Options = .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"+main:topic"} };
+    for ([_]enum { rebase, bisect }{ .rebase, .bisect }) |held| {
+        for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| {
+            try twin.exec(io, &.{ "checkout", "-q", "-B", "topic", "origin/main" });
+            switch (held) {
+                .rebase => {
+                    try twin.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "topic" });
+                    var env = try twin.environMap().clone(gpa);
+                    defer env.deinit();
+                    try env.put("GIT_SEQUENCE_EDITOR", "echo break >");
+                    twin.environ = &env;
+                    defer twin.environ = null;
+                    try twin.exec(io, &.{ "rebase", "-q", "-i", "origin/main~1" });
+                },
+                .bisect => {
+                    try twin.exec(io, &.{ "bisect", "start" });
+                    try twin.exec(io, &.{ "checkout", "-q", "--detach" });
+                },
+            }
+        }
+        twins.by_git.report_failures = false;
+        try expect.failure(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin", "+main:topic" }));
+        twins.by_git.report_failures = true;
+        {
+            var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
+            defer repo.deinit(io);
+            try expect.failure(error.WouldUpdateCheckedOutBranch, fetch(gpa, io, &repo, "origin", to_topic));
+        }
+        for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.exec(io, if (held == .rebase) &.{ "rebase", "--abort" } else &.{ "bisect", "reset" });
+    }
+}
+
 test "a checked-out branch with no commit yet is not fetched into" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3501,10 +3510,7 @@ test "a linked reftable fetch sees the main worktree branch through its backend"
     defer repo.deinit(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const branches = try checkedOutBranches(arena.allocator(), gpa, io, &repo);
-    var main_found = false;
-    for (branches) |branch| main_found = main_found or std.mem.eql(u8, branch, "refs/heads/main");
-    try testing.expect(main_found);
+    try expect.failure(error.WouldUpdateCheckedOutBranch, refuseCheckedOut(arena.allocator(), io, &repo, &.{.{ .name = "refs/heads/main", .oid = .zero(.sha1), .dst = "refs/heads/main", .force = false, .status = .merge }}));
 }
 
 /// `maintenance`'s prefetch task (`maintenance_task_prefetch`): each

@@ -180,11 +180,12 @@ fn appendHeadLog(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Error
 /// git's `prepare_checked_out_branches` finds them for `branch_checked_out`:
 /// each worktree's `HEAD`, the branch a rebase there is rebasing, the
 /// branch a bisection there started from, and the refs a rebase there
-/// will move. The main worktree is one, unless the repository is bare. The
+/// will move. The main worktree is one, unless the repository is bare,
+/// which `core.bare` says, or how it was opened where nothing does. The
 /// map and its strings are `arena`'s.
 pub fn checkedOutBranches(arena: Allocator, io: Io, repo: *Repository) CheckedOutError!std.StringHashMapUnmanaged([]const u8) {
     var map: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const bare = try repo.configuration().getBool("core.bare", false);
+    const bare = try repo.configuration().getBool("core.bare", repo.isBare());
     if (!bare) main: {
         var buf: [4096]u8 = undefined;
         const common = fs.realPath(io, repo.commonDirectory(), &buf) catch |err| switch (err) {
@@ -215,7 +216,7 @@ pub const CheckedOutError = refs_mod.ReadError || worktrees.Error || aegis.own.R
 /// `git branch -d` reports apart from a branch held otherwise. The path is
 /// `arena`'s.
 pub fn bisectingBranch(arena: Allocator, io: Io, repo: *Repository, ref: []const u8) CheckedOutError!?[]const u8 {
-    const bare = try repo.configuration().getBool("core.bare", false);
+    const bare = try repo.configuration().getBool("core.bare", repo.isBare());
     if (!bare) main: {
         const from = (try bisectedFrom(arena, io, repo, repo.commonDirectory())) orelse break :main;
         if (!std.mem.eql(u8, from, ref)) break :main;
