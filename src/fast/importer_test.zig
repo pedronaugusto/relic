@@ -308,6 +308,58 @@ test "an incremental import reads the marks, continues a branch from itself, and
     try expect.equal(@as(usize, 0), forced.rejected.len);
 }
 
+test "each marks file is where the setting in force at its name puts it, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const body = "blob\nmark :1\ndata 2\nx\n";
+    const relative = "feature relative-marks\n";
+    const plain = "feature no-relative-marks\n";
+    const out = "feature export-marks=out\n";
+    // Where git leaves the marks, and nowhere else.
+    const inside = ".git/info/fast-import/out";
+    const cases = [_]struct { []const u8, []const []const u8, fast_import.Options, []const u8 }{
+        .{ relative ++ out ++ plain ++ body, &.{}, .{ .hooks = null, .who = who }, inside },
+        .{ out ++ relative ++ body, &.{}, .{ .hooks = null, .who = who }, "out" },
+        .{ relative ++ body, &.{"--export-marks=out"}, .{ .hooks = null, .who = who, .export_marks = "out" }, inside },
+        .{ plain ++ body, &.{ "--relative-marks", "--export-marks=out" }, .{ .hooks = null, .who = who, .relative_marks = true, .export_marks = "out" }, inside },
+        .{ out ++ body, &.{"--relative-marks"}, .{ .hooks = null, .who = who, .relative_marks = true }, "out" },
+    };
+    for (cases) |case| {
+        var pair: Pair = try .init(gpa, io);
+        defer pair.deinit();
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(gpa);
+        try args.append(gpa, "--allow-unsafe-features");
+        try args.appendSlice(gpa, case[1]);
+        var options = case[2];
+        options.allow_unsafe_features = true;
+        var report = try pair.import(gpa, io, case[0], args.items, options);
+        report.deinit();
+        const want = try pair.theirs.readFile(io, case[3]);
+        defer gpa.free(want);
+        const got = try pair.mine.readFile(io, case[3]);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(want, got);
+        const other = if (std.mem.eql(u8, case[3], "out")) inside else "out";
+        try expect.failure(error.FileNotFound, pair.mine.dir.access(io, other, .{}));
+    }
+
+    // A file to read, named while the setting is on.
+    var pair: Pair = try .init(gpa, io);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.theirs, &pair.mine }) |r| {
+        const blob = try r.runInput(io, &.{ "hash-object", "-w", "--stdin" }, "x\n");
+        defer gpa.free(blob);
+        const marks = try gpa.print(":7 {s}", .{blob});
+        defer gpa.free(marks);
+        try r.dir.createDirPath(io, ".git/info/fast-import");
+        try r.writeFile(io, ".git/info/fast-import/in", marks);
+    }
+    const reads = relative ++ "feature import-marks=in\n" ++ plain ++ "commit refs/heads/main\ncommitter A <a> 1 +0000\ndata 0\nM 100644 :7 f\n\n";
+    var report = try pair.import(gpa, io, reads, &.{"--allow-unsafe-features"}, .{ .hooks = null, .who = who, .allow_unsafe_features = true });
+    report.deinit();
+}
+
 test "a notes ref changes its fanout as git's does, both ways" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
