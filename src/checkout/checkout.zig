@@ -17,6 +17,7 @@ const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
 
 const convert = @import("convert.zig");
+const two_way = @import("two_way.zig");
 const fsmonitor = @import("fsmonitor.zig");
 const filter = @import("filter.zig");
 const dir_scan = @import("dir_scan.zig");
@@ -2368,9 +2369,8 @@ const StatusScan = struct {
     }
 };
 
-/// One flattened tree entry.
 /// One flattened tree entry: a path's mode and object.
-pub const TreeEntry = struct { mode: object.Mode, oid: Oid };
+pub const TreeEntry = two_way.TreeEntry;
 
 fn flattenTree(
     arena: Allocator,
@@ -2724,18 +2724,18 @@ fn goalOf(arena: Allocator, io: Io, inputs: CheckoutInputs, obstructions: ?*Obst
         .replace_staged, .force => return .{ .wanted = new, .exact = true },
     };
     var old: std.StringHashMapUnmanaged(TreeEntry) = if (from) |tree| try flatten(arena, io, inputs.db, tree) else .empty;
-    var changes: std.ArrayList(TreeChange) = .empty;
+    var changes: std.ArrayList(two_way.Change) = .empty;
     var it = new.iterator();
     while (it.next()) |item| {
         const had = old.get(item.key_ptr.*);
-        if (had) |entry| if (sameTreeEntry(entry, item.value_ptr.*)) continue;
+        if (had) |entry| if (entry.eql(item.value_ptr.*)) continue;
         try changes.append(arena, .{ .path = item.key_ptr.*, .old = had, .new = item.value_ptr.* });
     }
     it = old.iterator();
     while (it.next()) |item| {
         if (!new.contains(item.key_ptr.*)) try changes.append(arena, .{ .path = item.key_ptr.*, .old = item.value_ptr.*, .new = null });
     }
-    const move = try twoWay(arena, index, changes.items);
+    const move = try two_way.move(arena, index, changes.items);
     if (move.staged.count() != 0) {
         if (obstructions) |out| {
             for (move.staged.keys()) |path| {
@@ -2751,7 +2751,7 @@ fn goalOf(arena: Allocator, io: Io, inputs: CheckoutInputs, obstructions: ?*Obst
     var exact = true;
     for (index.entries.items) |entry| {
         const want: ?TreeEntry = move.updates.get(entry.path) orelse staged: {
-            const same = if (new.get(entry.path)) |there| sameTreeEntry(there, .{ .mode = entry.mode, .oid = entry.oid }) else false;
+            const same = if (new.get(entry.path)) |there| there.eql(.{ .mode = entry.mode, .oid = entry.oid }) else false;
             if (!same or entry.intent_to_add) exact = false;
             break :staged .{ .mode = entry.mode, .oid = entry.oid };
         };
@@ -2759,60 +2759,6 @@ fn goalOf(arena: Allocator, io: Io, inputs: CheckoutInputs, obstructions: ?*Obst
     }
     for (move.updates.keys(), move.updates.values()) |path, want| if (want) |there| try wanted.put(arena, path, there);
     return .{ .wanted = wanted, .exact = exact and wanted.count() == new.count() };
-}
-
-fn sameTreeEntry(a: TreeEntry, b: TreeEntry) bool {
-    return a.mode == b.mode and a.oid.eql(b.oid);
-}
-
-/// A path two trees differ at, with what each has there.
-pub const TreeChange = struct { path: []const u8, old: ?TreeEntry, new: ?TreeEntry };
-
-/// What a move from one tree to another does to an index.
-pub const TwoWay = struct {
-    /// Each path that changes, with what the new tree has there, or `null`.
-    updates: std.array_hash_map.String(?TreeEntry) = .empty,
-    /// The paths in the move's way: staged as neither tree has them, or
-    /// where the new tree needs a directory, or below one of its files.
-    /// With any there the move is not made.
-    staged: std.array_hash_map.String(void) = .empty,
-
-    /// The entry at `path` has no room: it is in the way unless it goes.
-    fn leave(move: *TwoWay, arena: Allocator, path: []const u8) Allocator.Error!void {
-        if (move.updates.get(path)) |want| if (want == null) return;
-        try move.staged.put(arena, try arena.dupe(u8, path), {});
-    }
-};
-
-/// git's `twoway_merge` over `changes`, each path two trees differ at: one
-/// the index has as the old tree does moves, and one it has as the new tree
-/// does is left. What is staged where the new tree has no room for it is in
-/// the way too: git drops that without a word.
-pub fn twoWay(arena: Allocator, index: *const Index, changes: []const TreeChange) Allocator.Error!TwoWay {
-    var move: TwoWay = .{};
-    for (changes) |change| {
-        const current = index.find(change.path);
-        if (isTreeEntry(current, change.new)) continue;
-        if (isTreeEntry(current, change.old)) {
-            try move.updates.put(arena, change.path, change.new);
-        } else try move.staged.put(arena, change.path, {});
-    }
-    for (move.updates.keys(), move.updates.values()) |path, want| {
-        if (want == null) continue;
-        var at: usize = 0;
-        while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
-            if (index.find(path[0..slash])) |entry| try move.leave(arena, entry.path);
-        }
-        for (index.under(path)) |entry| try move.leave(arena, entry.path);
-    }
-    return move;
-}
-
-/// git's `same`: both absent, or both there with one mode and object.
-fn isTreeEntry(current: ?*const index_mod.Entry, tree: ?TreeEntry) bool {
-    const c = current orelse return tree == null;
-    const t = tree orelse return false;
-    return c.mode == t.mode and c.oid.eql(t.oid);
 }
 
 const LeavingOut = struct {

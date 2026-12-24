@@ -37,6 +37,8 @@ pub const Options = struct {
 
 /// The refs a migration cannot read, for its caller.
 pub const Unreadable = struct {
+    pub const Error = Allocator.Error;
+
     arena: std.heap.ArenaAllocator,
     /// The shared refs and then the root refs, each sorted by name.
     refs: std.ArrayList(refs_mod.Broken) = .empty,

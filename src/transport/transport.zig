@@ -51,7 +51,6 @@ const pkt_line = @import("../codec.zig").pkt_line;
 const upload_pack = @import("upload_pack.zig");
 const receive_pack = @import("receive_pack.zig");
 const bundle = @import("bundle.zig");
-const partial = @import("partial.zig");
 
 const progress = @import("../report.zig").progress;
 const remote_helper = @import("remote_helper.zig");
@@ -949,7 +948,7 @@ pub const Session = struct {
                 if (request.deepen != null or request.filter != null) return error.UnsupportedTransport;
                 const result = try bundle.receive(gpa, io, db, .{ .bundle = f, .known = .{
                     .refs = request.refs orelse request.tips,
-                    .partial = if (s.transfer.config) |config| partial.promisorRemote(config) != null else false,
+                    .partial = if (s.transfer.config) |config| promisors.first(config) != null else false,
                 } }, options.receive);
                 return .{ .pack = result.name, .objects = result.objects, .keep = result.keep };
             },

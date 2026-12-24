@@ -40,6 +40,7 @@ const rev_walk = @import("../walk/walk.zig");
 const config_mod = @import("../config/config.zig");
 const strategy = @import("strategy.zig");
 const convert = @import("../checkout/convert.zig");
+const two_way = @import("../checkout/two_way.zig");
 const attributes = @import("../patterns.zig").attributes;
 const sparse = @import("../patterns.zig").sparse;
 const Grants = @import("../repo/grants.zig").Grants;
@@ -368,18 +369,18 @@ const MoveSides = struct { ours: ?Oid, merged: Merged };
 
 /// Each path the merged tree changes against `ours`, with what the merged
 /// tree has there: a walk past every subtree the two share, so a pick
-/// costs what it changes. A two-way move goes by `worktree.twoWay`.
+/// costs what it changes. A two-way move goes by `two_way.move`.
 fn desiredChanges(gpa: Allocator, arena: Allocator, io: Io, db: *odb_mod.Odb, index: *const Index, sides: MoveSides, blocked: ?*Blocked) Error!Desired {
     var tree_changes = try diff.tree(gpa, io, db, .{ .old = sides.ours, .new = sides.merged.tree }, .{});
     defer tree_changes.deinit();
-    const changes = try arena.alloc(worktree.TreeChange, tree_changes.items.len);
+    const changes = try arena.alloc(two_way.Change, tree_changes.items.len);
     for (tree_changes.items, changes) |change, *out| out.* = .{
         .path = try arena.dupe(u8, change.path()),
         .old = if (change.old) |e| .{ .mode = e.mode, .oid = e.oid } else null,
         .new = if (change.new) |e| .{ .mode = e.mode, .oid = e.oid } else null,
     };
     if (sides.merged.two_way) {
-        const move = try worktree.twoWay(arena, index, changes);
+        const move = try two_way.move(arena, index, changes);
         if (move.staged.count() == 0) return move.updates;
         if (blocked) |b| b.set(move.staged.keys()[0]);
         return error.DirtyIndex;

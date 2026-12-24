@@ -44,7 +44,6 @@ const refspec_mod = @import("../wire.zig").refspec;
 const ref_names = @import("../names.zig").ref;
 const remote_mod = @import("../wire.zig").remote;
 const branch_mod = @import("../commit/branch.zig");
-const program = @import("../process.zig").program;
 const Means = @import("transport.zig").Means;
 const hooks = @import("../hooks.zig");
 const protocol = @import("../wire.zig").protocol;
