@@ -169,6 +169,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The hooks of `applypatch-msg`, `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout` and `push-to-checkout` run one at a time whatever `hook.jobs` says, as in git.
 - Hooks run at once under `hook.jobs` call the repository's allocator one call at a time, so it need not be thread-safe.
 - A fetch, clone, push or remote archive between repositories on this machine reads the person's configuration (`transport.Options.config`) on the other side too, as git's `upload-pack` and `receive-pack` do: `safe.directory`, `receive.*`, `transfer.*`, `core.hooksPath` and filters. `updateInstead` on a linked working tree reads it as well.
+- A clone with `branch` naming a tag keeps `refs/tags/<name>` when `tags` is `false`, as `git clone --single-branch --no-tags --branch <tag>` does.
+- A clone at an annotated tag whose commit is no ref's own works over protocol v0. The commit was asked for by itself, which `upload-pack` refuses as "not our ref".
 
 ## [0.31.1] - 2026-12-23
 

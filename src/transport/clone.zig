@@ -573,16 +573,16 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     try partial.storeAdvertised(io, &repo, session.promisorCreates(), session.promisorStores(), options.warnings);
     if (auto_filter and send_filter != null) send_filter = try filterTaken(arena, gpa, settings, &session);
 
-    // One branch, or one tag, when that is all that is fetched.
-    const single_tag = try singleTagRef(arena, head, single_branch, options);
+    // The tag `HEAD` is detached at, when `branch` named one.
+    const asked_tag = try askedTagRef(arena, head, options);
     try configureSubmodules(arena, io, &repo, settings, options);
-    try configureRemote(arena, io, &repo, target.recorded, filter_spec, single_branch, head.fetchedBranch(&remote_refs), single_tag, options);
+    try configureRemote(arena, io, &repo, target.recorded, filter_spec, single_branch, head.fetchedBranch(&remote_refs), asked_tag, options);
     try reference.borrow(arena, io, &repo, options.reference, options.warnings);
 
     const told: ?*hooks_mod.Runner = if (runner) |*r| r else null;
     const tips = try takeBundles(arena, gpa, io, &repo, &session, reached, settings, told, options);
 
-    var chosen = try chooseRefs(arena, remote_refs.refs, head, single_branch, single_tag, options);
+    var chosen = try chooseRefs(arena, remote_refs.refs, head, single_branch, asked_tag, options);
     var received = try receiveObjects(arena, gpa, io, &repo, &session, &chosen, .{
         .tips = tips,
         .settings = settings,
@@ -590,7 +590,7 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
         .deepen = deepen,
         .filter = send_filter,
         .single_branch = single_branch,
-        .single_tag = single_tag,
+        .asked_tag = asked_tag,
         .detached = head.detached,
     }, options);
     defer received.fetched.deinit(io);
@@ -660,10 +660,10 @@ fn recordRefs(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sessi
 /// How a ref of the clone is written: its log line, and the hooks told.
 const Telling = struct { message: refs_mod.LogMessage, hooks: ?*hooks_mod.Runner };
 
-/// The tag a single-branch clone fetches when the branch asked for turned
-/// out to be a tag.
-fn singleTagRef(arena: Allocator, head: Head, single_branch: bool, options: Options) Allocator.Error!?[]const u8 {
-    if (!single_branch or head.branch != null or head.detached == null) return null;
+/// The tag `Options.branch` named, when it named no branch: fetched whatever
+/// `Options.tags` says of the others, and all a single-branch clone fetches.
+fn askedTagRef(arena: Allocator, head: Head, options: Options) Allocator.Error!?[]const u8 {
+    if (head.branch != null or head.detached == null) return null;
     const name = options.branch orelse return null;
     const tag: []const u8 = try arena.print("refs/tags/{s}", .{name});
     return tag;
@@ -696,7 +696,7 @@ const Receiving = struct {
     /// The filter sent, which makes the pack a promisor pack.
     filter: ?[]const u8,
     single_branch: bool,
-    single_tag: ?[]const u8,
+    asked_tag: ?[]const u8,
     detached: ?Oid,
 };
 
@@ -784,7 +784,7 @@ fn receiveObjects(
     }
     // A single branch's tags are those the pack brought, which is what
     // git's clone keeps of them.
-    if (ask.single_branch and options.tags) try chosen.keepFetchedTags(arena, io, repo, ask.remote_refs, ask.single_tag);
+    if (ask.single_branch and options.tags) try chosen.keepFetchedTags(arena, io, repo, ask.remote_refs, ask.asked_tag);
 
     try checkCloned(gpa, io, repo, pack_dir, fetched.pack, chosen.wants.items, &links, ask.filter != null);
     return .{ .detached = detached, .fetched = fetched };
@@ -988,7 +988,7 @@ fn configureRemote(
     filter_spec: ?[]const u8,
     single_branch: bool,
     fetched_branch: ?[]const u8,
-    single_tag: ?[]const u8,
+    asked_tag: ?[]const u8,
     options: Options,
 ) Error!void {
     const origin = options.origin.?;
@@ -1000,7 +1000,7 @@ fn configureRemote(
             try remote_mod.defaultFetchRefspec(arena, origin)
         else if (fetched_branch) |branch|
             try arena.print("+{s}:refs/remotes/{s}/{s}", .{ branch, origin, branch["refs/heads/".len..] })
-        else if (single_tag) |tag|
+        else if (asked_tag) |tag|
             try arena.print("+{s}:{s}", .{ tag, tag })
         else
             null;
@@ -1037,11 +1037,11 @@ const Chosen = struct {
     }
 
     /// Keep the remote's tags whose objects the pack brought.
-    fn keepFetchedTags(c: *Chosen, arena: Allocator, io: Io, repo: *Repository, remote_refs: []const protocol.RemoteRef, single_tag: ?[]const u8) Error!void {
+    fn keepFetchedTags(c: *Chosen, arena: Allocator, io: Io, repo: *Repository, remote_refs: []const protocol.RemoteRef, asked_tag: ?[]const u8) Error!void {
         c.followed_from = c.first_refs.items.len;
         for (remote_refs) |ref| {
             if (!std.mem.startsWith(u8, ref.name, "refs/tags/") or std.mem.endsWith(u8, ref.name, "^{}")) continue;
-            if (single_tag != null and std.mem.eql(u8, ref.name, single_tag.?)) continue;
+            if (asked_tag != null and std.mem.eql(u8, ref.name, asked_tag.?)) continue;
             if (!try repo.objectDatabase().exists(io, ref.oid)) continue;
             if (!ref_names.checkFormat(ref.name, .{})) continue;
             try c.first_refs.append(arena, .{ .name = try arena.dupe(u8, ref.name), .oid = ref.oid, .peeled = ref.peeled });
@@ -1050,17 +1050,19 @@ const Chosen = struct {
 };
 
 /// Every branch, and every tag unless asked not to; or, for a single
-/// branch, that branch, with the tags pointing into it found after.
-fn chooseRefs(arena: Allocator, remote_refs: []const protocol.RemoteRef, head: Head, single_branch: bool, single_tag: ?[]const u8, options: Options) Error!Chosen {
+/// branch, that branch, with the tags pointing into it found after. The tag
+/// that was asked for by name comes in either.
+fn chooseRefs(arena: Allocator, remote_refs: []const protocol.RemoteRef, head: Head, single_branch: bool, asked_tag: ?[]const u8, options: Options) Error!Chosen {
     var c: Chosen = .{};
     for (remote_refs) |ref| {
         if (ref.unborn) continue;
         const is_branch = std.mem.startsWith(u8, ref.name, "refs/heads/");
         const is_tag = std.mem.startsWith(u8, ref.name, "refs/tags/");
-        if (!is_branch and !(is_tag and options.tags)) continue;
+        const is_asked_tag = if (asked_tag) |t| std.mem.eql(u8, ref.name, t) else false;
+        if (!is_branch and !(is_tag and (options.tags or is_asked_tag))) continue;
         if (std.mem.endsWith(u8, ref.name, "^{}")) continue;
         if (single_branch) {
-            const chosen = if (head.branch) |b| std.mem.eql(u8, ref.name, b) else if (single_tag) |t| std.mem.eql(u8, ref.name, t) else false;
+            const chosen = if (head.branch) |b| std.mem.eql(u8, ref.name, b) else is_asked_tag;
             if (!chosen) continue;
         }
         // One want per ref, as git's fetch-pack asks, two refs at one
@@ -1075,11 +1077,22 @@ fn chooseRefs(arena: Allocator, remote_refs: []const protocol.RemoteRef, head: H
         try c.first_refs.append(arena, .{ .name = local_name, .oid = ref.oid, .peeled = ref.peeled });
         try c.first_sources.append(arena, ref.name);
     }
-    if (head.detached) |oid| if (!containsOid(c.wants.items, oid)) {
+    if (head.detached) |oid| if (!containsOid(c.wants.items, oid) and !broughtByTag(remote_refs, c.wants.items, oid)) {
         try c.wants.append(arena, oid);
         try c.want_names.append(arena, "HEAD");
     };
     return c;
+}
+
+/// Whether an annotated tag among `wants` peels to `oid`, which its pack
+/// then brings: no want of its own, because over protocol v0 a server takes
+/// only what its refs hold, and what a tag peels to is not that.
+fn broughtByTag(remote_refs: []const protocol.RemoteRef, wants: []const Oid, oid: Oid) bool {
+    for (remote_refs) |ref| {
+        const peeled = ref.peeled orelse continue;
+        if (peeled.eql(oid) and containsOid(wants, ref.oid)) return true;
+    }
+    return false;
 }
 
 /// The refs a partial clone's promisor pack names: `HEAD` and the branches
@@ -1763,6 +1776,7 @@ test "a clone from a local repository is the clone git makes, checked out, bare,
         .{ .git_args = &.{ "--branch", "side" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .branch = "side" } },
         .{ .git_args = &.{ "--branch", "old" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .branch = "old" } },
         .{ .git_args = &.{ "--origin", "upstream", "--no-tags" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .origin = "upstream", .tags = false } },
+        .{ .git_args = &.{ "--single-branch", "--no-tags", "--branch", "old" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .single_branch = true, .tags = false, .branch = "old" } },
         .{ .git_args = &.{"--ref-format=reftable"}, .options = .{ .means = .none, .hooks = null, .who = test_who, .ref_format = .reftable } },
         .{ .git_args = &.{ "--ref-format=reftable", "--bare" }, .options = .{ .means = .none, .hooks = null, .who = test_who, .ref_format = .reftable, .bare = true } },
     };
@@ -1926,6 +1940,64 @@ test "a clone over ssh and over HTTP is the clone git makes" {
             .who = test_who,
             .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
             .config = &settings,
+        });
+        repo.deinit(io);
+        try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
+    }
+}
+
+test "a clone at an annotated tag no branch holds asks a protocol v0 server for the tag alone, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    {
+        var source = try testremote.historyRepo(gpa, io, 3);
+        defer source.deinit();
+        try source.exec(io, &.{ "checkout", "-q", "--detach" });
+        try source.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "released aside" });
+        try source.exec(io, &.{ "tag", "-a", "lone", "-m", "lone" });
+        try source.exec(io, &.{ "checkout", "-q", "main" });
+        const source_path = try testremote.absolutePath(gpa, io, source.dir);
+        defer gpa.free(source_path);
+        const bare = try gpa.print("{s}/repo.git", .{root_path});
+        defer gpa.free(bare);
+        try source.exec(io, &.{ "clone", "-q", "--bare", source_path, bare });
+    }
+    const fake = try testremote.fakeSsh(gpa, io, root.dir);
+    defer gpa.free(fake);
+    const ssh_setting = try gpa.print("core.sshCommand={s}", .{fake});
+    defer gpa.free(ssh_setting);
+    const ssh_path = try gpa.dupe(u8, root_path);
+    defer gpa.free(ssh_path);
+    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, ssh_path, '\\', '/');
+    const ssh_url = try gpa.print("ssh://example.invalid{s}{s}/repo.git", .{ if (builtin.target.os.tag == .windows) "/" else "", ssh_path });
+    defer gpa.free(ssh_url);
+    const pairs = [_]config_mod.Sources.Pair{
+        .{ .name = "core.sshCommand", .value = fake },
+        .{ .name = "protocol.version", .value = "0" },
+    };
+    const Case = struct { git_args: []const []const u8 = &.{}, depth: ?u32 = null };
+    for ([_]Case{ .{}, .{ .git_args = &.{"--depth=1"}, .depth = 1 } }) |case| {
+        var by_git = try Twin.init(gpa, io);
+        defer by_git.deinit(gpa, io);
+        var by_relic = try Twin.init(gpa, io);
+        defer by_relic.deinit(gpa, io);
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "-c", ssh_setting, "-c", "protocol.version=0", "clone", "-q", "--branch", "lone" }, case.git_args, &.{ ssh_url, by_git.path } });
+        defer gpa.free(argv);
+        const out = try git(gpa, io, &env, by_git.tmp.borrow().dir, argv);
+        gpa.free(out);
+        var repo = try clone(gpa, io, ssh_url, by_relic.dir.borrow().*, .{
+            .hooks = null,
+            .who = test_who,
+            .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network },
+            .user_config = .{ .pairs = &pairs },
+            .branch = "lone",
+            .depth = case.depth,
         });
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
