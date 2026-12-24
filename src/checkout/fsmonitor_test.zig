@@ -323,6 +323,8 @@ test "a version 1 hook, and a version 2 question falling back to version 1, as g
 const Feed = struct {
     paths: ?[]const []const u8,
     answers: bool = true,
+    /// How many questions run out of memory before one is answered.
+    failing: u8 = 0,
     asked_with: [16]u8 = undefined,
     asked_len: usize = 0,
     interface: fsmonitor.ChangeSource = .{ .vtable = &.{ .query = query } },
@@ -336,6 +338,10 @@ const Feed = struct {
         const f: *Feed = @fieldParentPtr("interface", changes);
         f.asked_len = @min(since.len, f.asked_with.len);
         @memcpy(f.asked_with[0..f.asked_len], since[0..f.asked_len]);
+        if (f.failing != 0) {
+            f.failing -= 1;
+            return error.OutOfMemory;
+        }
         if (!f.answers) return null;
         return .{ .token = "fed", .paths = f.paths };
     }
@@ -391,4 +397,46 @@ test "a program's own change source decides what status looks at" {
     const all = try Run.status(io, &r, &feed, .all);
     defer gpa.free(all);
     try std.testing.expectEqualStrings(" M a\n M b\n", all);
+}
+
+test "a question to the monitor that fails is asked again, not taken for an answer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "a", "a\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var feed: Feed = .{ .paths = &.{} };
+    const options: worktree.StatusOptions = .{
+        .rules = state.rules(),
+        .head_tree = try repo.headTree(io),
+        .untracked = .no,
+        .fsmonitor = feed.source(),
+        .programs = null,
+    };
+    {
+        // An index that vouches for the file, on the disk.
+        var locked_index = try repo.lockIndex(io);
+        defer locked_index.deinit(io);
+        var clean = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &locked_index.index, .db = repo.objectDatabase() }, options);
+        defer clean.deinit();
+        try expect.equal(0, clean.entries.len);
+        try locked_index.commit(io);
+    }
+    try r.writeFile(io, "a", "a changed\n");
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    feed.paths = &.{"a"};
+    feed.failing = 1;
+    try expect.failure(error.OutOfMemory, worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, options));
+    var again = try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, options);
+    defer again.deinit();
+    const text = try porcelain(gpa, again.entries);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(" M a\n", text);
 }

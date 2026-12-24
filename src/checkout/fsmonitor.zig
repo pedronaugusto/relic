@@ -246,11 +246,10 @@ test "a socket's volume takes it unless remote, FAT or NTFS, or unknown" {
 /// Ask the monitor what changed since the index's token and take every path
 /// it names out of what it vouches for, as git's `refresh_fsmonitor` does,
 /// then keep its new token. An index that has no token yet gets one, with
-/// nothing vouched for. Asked once per index read: a second call does
+/// nothing vouched for. Answered once per index read: a call after that does
 /// nothing. `wt` is the top of the working tree, where the hook runs.
 pub fn refresh(gpa: Allocator, io: Io, wt: Io.Dir, index: *Index, source: Source) Self.Error!void {
     if (index.fsmonitor_refreshed) return;
-    index.fsmonitor_refreshed = true;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -293,6 +292,9 @@ pub fn refresh(gpa: Allocator, io: Io, wt: Io.Dir, index: *Index, source: Source
     const kept = try gpa.dupe(u8, token);
     gpa.free(index.fsmonitor_token.?);
     index.fsmonitor_token = kept;
+    // Last: a question that failed or was canceled is asked again, for
+    // until then the index vouches for what was so at its old token.
+    index.fsmonitor_refreshed = true;
 }
 
 /// git's `query_fsmonitor_hook`, version 2 first unless version 1 is asked
