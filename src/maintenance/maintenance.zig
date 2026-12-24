@@ -1151,6 +1151,7 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
 }
 
 /// Apply gc.writeCommitGraph (default true) or fetch.writeCommitGraph (default false).
+/// With `core.commitGraph` false none is written, as Git's writer writes none.
 /// Fetch uses split chains; gc publishes a full graph. A shallow repository is skipped,
 /// as Git skips it. gc and fetch write none while replace refs are in use, as git's
 /// `commit_graph_compatible` refuses in their process; the maintenance task runs
@@ -1158,10 +1159,11 @@ pub fn repositoryTips(gpa: Allocator, io: Io, repo: *repo_mod.Repository) repo_m
 /// the commits carry.
 pub fn writeConfiguredCommitGraph(gpa: Allocator, io: Io, repo: *repo_mod.Repository, purpose: Maintenance) Self.MaintenanceError!?Oid {
     const config = repo.configuration();
+    if (!try config.getBool("core.commitgraph", true)) return null;
     switch (purpose) {
         .gc => if (!try config.getBool("gc.writecommitgraph", true)) return null,
         .fetch => if (!try config.getBool("fetch.writecommitgraph", false)) return null,
-        .maintenance => if (!try config.getBool("core.commitgraph", true)) return null,
+        .maintenance => {},
     }
     if (purpose != .maintenance and try repo.objectDatabase().replacing(io)) return null;
     // `commit-graph write` names its tips with replace refs off too.

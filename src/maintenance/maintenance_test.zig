@@ -461,6 +461,25 @@ test "configured maintenance writes full and split commit graphs and repack bitm
     try repo.exec(io, &.{ "rev-list", "--test-bitmap", "HEAD" });
 }
 
+test "no commit graph is written with core.commitGraph false, by gc, a fetch or the maintenance task, as git writes none" {
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    for (0..3) |n| try linearCommit(&repo, n);
+    try repo.setConfig(io, "core.commitGraph", "false");
+    try repo.setConfig(io, "fetch.writeCommitGraph", "true");
+    try repo.exec(io, &.{ "gc", "-q" });
+    try expect.failure(error.FileNotFound, repo.dir.access(io, ".git/objects/info/commit-graph", .{}));
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    for ([_]ops.Maintenance{ .gc, .fetch, .maintenance }) |purpose| {
+        try expect.equal(@as(?Oid, null), try ops.writeConfiguredCommitGraph(gpa, io, &native, purpose));
+        for ([_][]const u8{ "commit-graph", "commit-graphs" }) |name| {
+            var path: [64]u8 = undefined;
+            try expect.failure(error.FileNotFound, repo.dir.access(io, try std.mem.print(&path, ".git/objects/info/{s}", .{name}), .{}));
+        }
+    }
+}
+
 test "a pack's bitmap is written without a loose file looked for per object, its name hashes from the entries given" {
     var opened: [2]u64 = undefined;
     for ([_]usize{ 5, 40 }, &opened) |length, *count| {
