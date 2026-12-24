@@ -41,6 +41,7 @@ const object = @import("../object/object.zig");
 const config_mod = @import("../config/config.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
+const sparse_index = @import("../index/sparse_index.zig");
 const commit_cache = @import("cache.zig");
 const refs_mod = @import("../refs/refs.zig");
 const rev_walk = @import("../walk/walk.zig");
@@ -826,9 +827,17 @@ const Resolver = struct {
         if (std.mem.startsWith(u8, path, "./") or std.mem.startsWith(u8, path, "../")) return error.RelativePathUnsupported;
         var index = index_mod.Index.read(r.gpa, r.io, r.src.index.git_dir.?.get(), "index", r.src.index) catch |err| return revisionError(err);
         defer index.deinit();
+        // A name that ends in a slash is a directory's, which an index holds
+        // only where it holds the whole of it as one entry.
+        if (path.len == 0 or path[path.len - 1] == '/') return error.BadRevision;
         for (index.entries.items) |entry| {
             if (entry.stage == stage and std.mem.eql(u8, entry.path, path)) return entry.oid;
         }
-        return error.BadRevision;
+        // A file under such an entry is one of the index's too, as git finds
+        // by expanding it, at stage 0.
+        if (stage != 0) return error.BadRevision;
+        const above = sparse_index.containing(&index, path) orelse return error.BadRevision;
+        const found = (r.src.odb.treeEntry(r.io, above.oid, path[above.path.len..]) catch |err| return revisionError(err)) orelse return error.BadRevision;
+        return if (found.mode == .tree) error.BadRevision else found.oid;
     }
 };

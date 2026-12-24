@@ -304,6 +304,25 @@ test ":/ searches from every ref and a detached HEAD, and from no other root ref
     }.run);
 }
 
+test ":<path> names a file under a directory a sparse index holds as one entry, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    for ([_][]const u8{ "top", "in/x", "out/x", "out/deep/y" }) |path| try r.writeFile(io, path, path);
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try r.exec(io, &.{ "sparse-checkout", "set", "--cone", "--sparse-index", "in" });
+    const listed_whole = try r.run(io, &.{ "ls-files", "--sparse" });
+    defer gpa.free(listed_whole);
+    try testing.expect(std.mem.find(u8, listed_whole, "out/\n") != null);
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    for ([_][]const u8{ ":top", ":in/x", ":out/x", ":0:out/x", ":out/deep/y", ":out", ":out/", ":out/deep", ":out/deep/", ":out/x/", ":out/none", ":out/x/under", ":1:out/x", ":" }) |expr| {
+        try expectAsGit(&r, &repo, expr);
+    }
+}
+
 test "an abbreviation several objects begin with is the one its place asks for, as git picks it" {
     const gpa = testing.allocator;
     const io = testing.io;
