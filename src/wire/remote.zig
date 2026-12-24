@@ -379,6 +379,26 @@ pub const Branch = struct {
     }
 };
 
+/// What a push with no refspec sends: `push.default`.
+pub const PushDefault = enum { nothing, matching, simple, upstream, current };
+
+/// Errors from `pushDefault`.
+pub const PushDefaultError = error{
+    /// `push.default` is none of git's words for it, which are matched to
+    /// the letter: git's "malformed value for push.default".
+    InvalidPushDefault,
+};
+
+/// `push.default`, `simple` where nothing sets it, `tracking` an old word
+/// for `upstream`: the one reading of it, for a push and for the names and
+/// listings that say where a push would go.
+pub fn pushDefault(config: *const Config) PushDefaultError!PushDefault {
+    const entry = config.find("push.default") orelse return .simple;
+    const text = entry.value orelse return error.InvalidPushDefault;
+    if (std.mem.eql(u8, text, "tracking")) return .upstream;
+    return std.meta.stringToEnum(PushDefault, text) orelse error.InvalidPushDefault;
+}
+
 /// The remote of a detached `HEAD`, or of a branch that names none: the
 /// only remote configured when there is just one, else `origin`, as git's
 /// `remote_for_branch` falls back. The name borrows `config`.

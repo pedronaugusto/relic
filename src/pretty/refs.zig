@@ -101,7 +101,7 @@ pub const Error = errors: {
         /// ancestry contains a cycle").
         CommitAncestryCycle,
     } || Allocator.Error || refs_mod.ReadError || odb_mod.Error || object.ParseError ||
-        rev_walk.Error || signing.Error || remote_mod.Error || worktrees.Error || mailmap_mod.LoadError || describe_mod.Error;
+        rev_walk.Error || signing.Error || remote_mod.Error || remote_mod.PushDefaultError || worktrees.Error || mailmap_mod.LoadError || describe_mod.Error;
 };
 
 /// The kinds of ref a listing takes: git's `FILTER_REFS_*`.
@@ -2106,15 +2106,6 @@ pub const Listing = struct {
         return value;
     }
 
-    fn pushDefault(l: *Listing) enum { nothing, matching, current, upstream, simple } {
-        const raw = l.repo.configuration().get("push.default") orelse return .simple;
-        if (std.mem.eql(u8, raw, "nothing")) return .nothing;
-        if (std.mem.eql(u8, raw, "matching")) return .matching;
-        if (std.mem.eql(u8, raw, "current")) return .current;
-        if (std.mem.eql(u8, raw, "upstream") or std.mem.eql(u8, raw, "tracking")) return .upstream;
-        return .simple;
-    }
-
     /// The remote a push from `branch` goes to, and whether the
     /// configuration named it: git's `pushremote_for_branch`.
     fn pushRemoteName(l: *Listing, branch: *const remote_mod.Branch) RemoteChoice {
@@ -2147,7 +2138,7 @@ pub const Listing = struct {
             return l.trackingForPushDest(&remote, dst);
         }
         if (remote.mirror) return l.trackingForPushDest(&remote, full);
-        switch (l.pushDefault()) {
+        switch (try remote_mod.pushDefault(config)) {
             .nothing => return null,
             .matching, .current => return l.trackingForPushDest(&remote, full),
             .upstream => return l.upstreamOf(short),

@@ -614,18 +614,18 @@ const Resolver = struct {
             return r.pushTracking(&remote, dst);
         }
         if (remote.mirror) return r.pushTracking(&remote, refname);
-        const mode = config.get("push.default") orelse "simple";
-        if (std.mem.eql(u8, mode, "matching") or std.mem.eql(u8, mode, "current")) return r.pushTracking(&remote, refname);
-        if (std.mem.eql(u8, mode, "upstream") or std.mem.eql(u8, mode, "tracking")) return r.upstreamOf(branch);
-        if (std.mem.eql(u8, mode, "simple")) {
-            const up = try r.upstreamOf(branch);
-            const current = try r.pushTracking(&remote, refname);
-            // git's "cannot resolve 'simple' push to a single destination".
-            if (!std.mem.eql(u8, up, current)) return error.BadRevision;
-            return current;
+        switch (remote_mod.pushDefault(config) catch return error.BadRevision) {
+            .matching, .current => return r.pushTracking(&remote, refname),
+            .upstream => return r.upstreamOf(branch),
+            .simple => {
+                const up = try r.upstreamOf(branch);
+                const current = try r.pushTracking(&remote, refname);
+                // git's "cannot resolve 'simple' push to a single destination".
+                if (!std.mem.eql(u8, up, current)) return error.BadRevision;
+                return current;
+            },
+            .nothing => return error.BadRevision,
         }
-        // `nothing`, or a value git dies on.
-        return error.BadRevision;
     }
 
     /// git's `tracking_for_push_dest`: the ref `dst` on `remote` is tracked

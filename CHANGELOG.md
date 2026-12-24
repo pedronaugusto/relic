@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `repo.hooks.anyOf` says which of some events a repository has a hook for, a file or a configured one, with no permission to run one.
 - `transport.local.personsOptions` gives what a repository on this machine is opened with on behalf of another: the person's system and global files, without the values given for one command.
+- `wire.remote.pushDefault` reads `push.default`, the one reading of it.
 
 ### Changed
 
@@ -180,6 +181,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pull` with refspecs and a `null` remote rebases as it merges, from the branch's own remote. It panicked when the configuration asked for a rebase.
 - A push refuses a short name that is both a branch and a tag, as its source, its destination or what it deletes (`error.AmbiguousRefspec`), as git does. It took the tag.
 - A push to a name the remote does not have, not under `refs/`, is refused (`error.DestinationNotFullRefname`) unless its source is a branch or a tag, as git refuses it. A detached `HEAD`, an object's name or a remote-tracking ref made a branch of it.
+- A `push.default` git does not know is refused (`error.InvalidPushDefault`), by a push and by a ref listing's `%(push)`, as git refuses it; its words are matched to the letter. A misspelled `nothing` pushed the current branch.
 
 ## [0.31.1] - 2026-12-23
 

@@ -132,7 +132,7 @@ pub const Error = error{
     /// `atomic` across several remotes: git's "--atomic can only be used
     /// when pushing to one remote".
     AtomicAcrossRemotes,
-} || hooks.InitError || sub_changes.Error || signing.Error || config_mod.ValueError || BeforeSendError || transport.Error || remote_mod.Error || refs_mod.TransactionError || object_walk.Error || rev_walk.Error || branch_mod.Error || refs_mod.Store.ReadLogError;
+} || hooks.InitError || sub_changes.Error || signing.Error || config_mod.ValueError || BeforeSendError || transport.Error || remote_mod.Error || remote_mod.PushDefaultError || refs_mod.TransactionError || object_walk.Error || rev_walk.Error || branch_mod.Error || refs_mod.Store.ReadLogError;
 
 /// What a `pre-push` hook is shown: one line of its input.
 pub const PrePushUpdate = struct {
@@ -1160,9 +1160,9 @@ fn defaultRefspecs(
     specs: *std.ArrayList(Refspec),
 ) Error!bool {
     const config = repo.configuration();
-    const mode_text = config.get("push.default") orelse "simple";
-    if (std.ascii.eqlIgnoreCase(mode_text, "nothing")) return error.NoPushDestination;
-    if (std.ascii.eqlIgnoreCase(mode_text, "matching")) {
+    const mode = try remote_mod.pushDefault(config);
+    if (mode == .nothing) return error.NoPushDestination;
+    if (mode == .matching) {
         try specs.append(arena, try Refspec.parse(":", .push, repo.objectFormat()));
         return false;
     }
@@ -1174,11 +1174,10 @@ fn defaultRefspecs(
     const auto = try config.getBool("push.autosetupremote", false);
     const same_remote = std.mem.eql(u8, remote.name orelse remote_name, branch.fetchRemote(config));
     var dst = branch_ref;
-    if (std.ascii.eqlIgnoreCase(mode_text, "upstream") or std.ascii.eqlIgnoreCase(mode_text, "tracking")) {
+    if (mode == .upstream) {
         if (!same_remote) return error.NotUpstreamRemote;
         dst = try arena.dupe(u8, try upstreamRef(&branch, branch_ref, auto));
-    } else if (!std.ascii.eqlIgnoreCase(mode_text, "current")) {
-        // `simple`, and whatever git does not know, which it takes as it.
+    } else if (mode == .simple) {
         if (same_remote and !std.mem.eql(u8, branch_ref, try upstreamRef(&branch, branch_ref, auto))) return error.UpstreamNameDiffers;
     }
     try specs.append(arena, try Refspec.parse(try arena.print("{s}:{s}", .{ branch_ref, dst }), .push, repo.objectFormat()));
@@ -1846,6 +1845,21 @@ test "a new name on the remote is guessed from a branch or a tag alone, as git p
     for ([_][]const u8{ "HEAD:brandnew", by_oid, "refs/remotes/origin/main:brandnew" }) |refspec| {
         try twins.refusedBoth(&.{ "origin", refspec }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }, error.DestinationNotFullRefname);
     }
+}
+
+test "a push.default git does not know sends nothing, as git push refuses it" {
+    const gpa = testing.allocator;
+    var twins = try PushTwins.init(gpa, testing.io);
+    defer twins.deinit();
+    // The current branch is one a `simple` push would send.
+    for ([_][]const u8{ "nothign", "Current", "" }) |word| {
+        try inBothWorks(&twins, &.{ "config", "push.default", word });
+        try twins.refusedBoth(&.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who }, error.InvalidPushDefault);
+    }
+    try inBothWorks(&twins, &.{ "config", "push.default", "tracking" });
+    var sent = try twins.pushBoth(&.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
+    defer sent.deinit();
+    try testing.expectEqualStrings("refs/heads/main", sent.refs[0].remote_ref);
 }
 
 test "git 2.56, a push to a URL moves the remote-tracking refs of the one configured remote pushing there, as git's push moves them" {
