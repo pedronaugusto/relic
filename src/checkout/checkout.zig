@@ -877,7 +877,9 @@ const Walker = struct {
     /// The name `path` joins the index under, in the directories the index
     /// has as it spells them, remembered as `markSeen` does.
     fn joining(w: *Walker, path: []const u8) Error![]const u8 {
-        const name = try w.folded.spelled(w.arena.allocator(), path);
+        const arena = w.arena.allocator();
+        // A conflict is resolved under the name its stages have.
+        const name = if (unmergedEntry(w.index, path) != null) try arena.dupe(u8, path) else try w.folded.spelled(arena, path);
         try w.seen.put(w.gpa, name, {});
         return name;
     }
@@ -4163,9 +4165,9 @@ const InTheWay = struct {
                 // A tracked one the update writes at the path itself, or
                 // removes from above it, is asked about its own changes as
                 // itself; one above it that stays has no room for the path
-                // under it. One where the index has
-                // a submodule is no entry's, and only a submodule's own
-                // directory may take its place.
+                // under it. One where the index has a submodule is no
+                // entry's, and only a submodule's own directory may take
+                // its place.
                 const name = try w.tracked(prefix);
                 const recorded = if (name) |n| w.index.find(n) else null;
                 const at_submodule = recorded != null and recorded.?.mode == .gitlink and (slash != null or want.mode != .gitlink);
