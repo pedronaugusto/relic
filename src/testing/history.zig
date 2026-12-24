@@ -795,6 +795,118 @@ test "a cherry-pick sequence stops where git's does, and each side continues the
     }.inFormat);
 }
 
+test "a pick, a rebase, a replay and a rewording copy the author's line as it stands, and an amend makes one of it, as git's do" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const replay = @import("../commit/replay.zig");
+    const rewrite = @import("../commit/history.zig");
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, cleanScript);
+    defer pair.deinit();
+    const main = try oidOf(gpa, io, &pair.ours, "main");
+    const base = try oidOf(gpa, io, &pair.ours, "clean~1");
+
+    // A name git gives no new commit, crud it would cut off a new one, and
+    // lines that are no ident at all.
+    for ([_][]const u8{
+        " <joe@host> 1000000000 +0000",
+        "\"Ada L.\" <ada@x> 1 +0000",
+        "Ada, <ada@x> 0001 -0000",
+        "Ada <ada@x>",
+        "Ada",
+    }) |line| {
+        var odd: [2]Oid = undefined;
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }, &odd) |r, *oid| {
+            const tree = try r.line(io, &.{ "rev-parse", "clean^{tree}" });
+            defer gpa.free(tree);
+            const parent = try r.line(io, &.{ "rev-parse", "clean~1" });
+            defer gpa.free(parent);
+            const text = try gpa.print("tree {s}\nparent {s}\nauthor {s}\ncommitter C <c@d> 5 +0000\n\nodd\n", .{ tree, parent, line });
+            defer gpa.free(text);
+            const made = try r.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--literally", "--stdin" }, text);
+            defer gpa.free(made);
+            oid.* = try Oid.parse(.sha1, std.mem.trimEnd(u8, made, "\r\n"));
+        }
+        try std.testing.expect(odd[0].eql(odd[1]));
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const name = odd[0].hex(&hex);
+
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "-B", "work", "main" });
+        try pair.git.exec(io, &.{ "cherry-pick", name });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try sequencer.pick(gpa, io, &repo, &.{odd[1]}, .{ .who = who, .grants = .none });
+            defer outcome.deinit();
+            try std.testing.expect(outcome.stopped == null);
+        }
+        try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "HEAD" });
+
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "-B", "work", name });
+        try pair.git.exec(io, &.{ "rebase", "main" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, main, .{ .who = who, .onto_name = "main", .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "HEAD" });
+
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "checkout", "-q", "main" });
+            try r.exec(io, &.{ "branch", "-f", "work", name });
+        }
+        try pair.git.exec(io, &.{ "replay", "--onto", "main", "clean~1..work" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var base_hex: [hash.max_hex_len]u8 = undefined;
+            var outcome = try replay.replay(gpa, io, &repo, .{ .include = &.{"work"}, .exclude = &.{base.hex(&base_hex)}, .target = .{ .onto = .{ .revision = "main" } } }, .{ .who = who, .grants = .none });
+            defer outcome.deinit();
+        }
+        try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "work" });
+
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "checkout", "-q", "-B", "work", name });
+        try pair.git.exec(io, &.{ "history", "reword", "--update-refs=head", "HEAD" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rewrite.reword(gpa, io, &repo, .{ .commit = "HEAD", .message = "odd\n" }, .{ .who = who, .update_refs = .head, .grants = .none });
+            defer outcome.deinit();
+        }
+        try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "HEAD" });
+    }
+
+    // `git commit --amend`, which rewords a rebase's commit, makes the line
+    // anew: crud goes.
+    const script = "tree {s}\nparent {s}\nauthor \"Ada\" <ada@x> 1 +0000\ncommitter C <c@d> 5 +0000\n\nodd\n";
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        const tree = try r.line(io, &.{ "rev-parse", "clean^{tree}" });
+        defer gpa.free(tree);
+        const parent = try r.line(io, &.{ "rev-parse", "clean~1" });
+        defer gpa.free(parent);
+        const text = try gpa.print(script, .{ tree, parent });
+        defer gpa.free(text);
+        const made = try r.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--literally", "--stdin" }, text);
+        defer gpa.free(made);
+        try r.exec(io, &.{ "checkout", "-q", "-B", "work", std.mem.trimEnd(u8, made, "\r\n") });
+    }
+    const work = try oidOf(gpa, io, &pair.ours, "work");
+    var work_hex: [hash.max_hex_len]u8 = undefined;
+    const sheet = try gpa.print("reword {s} odd\n", .{work.hex(&work_hex)});
+    defer gpa.free(sheet);
+    try gitRebaseInteractive(io, &pair.git, sheet, &.{"main"});
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var outcome = try rebase.start(gpa, io, &repo, main, .{ .who = who, .onto_name = "main", .todo = sheet, .grants = .none });
+        defer outcome.deinit();
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    }
+    try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "cat-file", "commit", "HEAD" });
+}
+
 test "a stopped sequence's opts, head and abort-safety are read as git reads them, and refused where git refuses them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

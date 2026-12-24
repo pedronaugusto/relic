@@ -369,7 +369,10 @@ const History = struct {
         return h.repo.writeCommit(h.io, .{
             .tree = made.tree,
             .parents = made.parents,
-            .author = source.author,
+            // The original's line as it stands; where it has none, git
+            // makes the commit the committer's.
+            .author = h.options.who,
+            .author_line = source.author_line,
             .committer = h.options.who,
             .message = made.message orelse source.message,
             .extra = extra.items,

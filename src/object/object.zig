@@ -579,6 +579,10 @@ pub const Commit = struct {
     /// the first parent.
     parents: []const Oid,
     author: Signature,
+    /// What follows `author ` on the line itself, for `Fields.author_line`:
+    /// `author` holds only what git reads out of it. `null` where the commit
+    /// has no such line.
+    author_line: ?[]const u8 = null,
     committer: Signature,
     /// The author or committer line was missing or did not read as an
     /// ident: git reads such a commit, and shows the ident it could not
@@ -615,6 +619,7 @@ pub const Commit = struct {
         var parents: std.ArrayList(Oid) = .empty;
         var extra: std.ArrayList(ExtraHeader) = .empty;
         var author: ?Signature = null;
+        var author_line: ?[]const u8 = null;
         var committer: ?Signature = null;
         var malformed_idents = false;
         var encoding: ?[]const u8 = null;
@@ -647,6 +652,7 @@ pub const Commit = struct {
 
             // The first of each is the one git reads.
             if (author == null and std.mem.eql(u8, key, "author")) {
+                if (space < line.len) author_line = line[space + 1 ..];
                 author = Signature.parse(value) catch blk: {
                     malformed_idents = true;
                     break :blk Signature.unknown;
@@ -668,6 +674,7 @@ pub const Commit = struct {
             .tree = tree,
             .parents = parents.items,
             .author = author orelse Signature.unknown,
+            .author_line = author_line,
             .committer = committer orelse Signature.unknown,
             .malformed_idents = malformed_idents or author == null or committer == null,
             .encoding = encoding,
@@ -695,6 +702,11 @@ pub const Commit = struct {
         tree: Oid,
         parents: []const Oid = &.{},
         author: Signature,
+        /// The author of an existing commit, copied byte for byte in place
+        /// of `author`: a `Commit.author_line`, which git's cherry-pick,
+        /// rebase, replay and history carry over whatever it holds, where
+        /// `author` is held to what git lets a new commit have.
+        author_line: ?[]const u8 = null,
         committer: Signature,
         encoding: ?[]const u8 = null,
         extra: []const ExtraHeader = &.{},
@@ -703,7 +715,8 @@ pub const Commit = struct {
 
     /// Errors from writing a commit.
     pub const WriteError = Io.Writer.Error || error{
-        /// An identity holding `<`, `>` or a newline.
+        /// An identity whose name is empty or all crud, or an
+        /// `author_line` holding a newline or a NUL.
         InvalidSignature,
         /// A parent, or the tree, named with a different hash than the
         /// commit.
@@ -722,7 +735,10 @@ pub const Commit = struct {
             try w.print("parent {s}\n", .{p.hex(&hex)});
         }
         try w.writeAll("author ");
-        try f.author.write(w, .strict);
+        if (f.author_line) |line| {
+            if (std.mem.findAny(u8, line, "\n\x00") != null) return error.InvalidSignature;
+            try w.writeAll(line);
+        } else try f.author.write(w, .strict);
         try w.writeAll("\ncommitter ");
         try f.committer.write(w, .strict);
         try w.writeByte('\n');
@@ -1028,6 +1044,26 @@ test "commit round trip keeps parent order and header order" {
         c.extraHeader("gpgsig").?,
     );
     try expect.equal(@as(i16, -300), c.author.offset_minutes);
+}
+
+test "an author line copied from a commit is written byte for byte, and nothing but one line" {
+    const gpa = std.testing.allocator;
+    const tree = try Oid.parse(.sha1, "496d6428b9cf92981dc9495211e6e1120fb6f2ba");
+    const who: Signature = .{ .name = "W", .email = "w@x", .when_secs = 5, .offset_minutes = 0 };
+    for ([_][]const u8{ " <joe@host> 1 +0000", "\"Ada\" <ada@x> 1 +0000", "Ada, <ada@x> 0001 -0000", "Ada <ada@x>", "Ada" }) |line| {
+        const bytes = try Commit.build(gpa, .sha1, .{ .tree = tree, .author = who, .author_line = line, .committer = who, .message = "m\n" });
+        defer gpa.free(bytes);
+        var c = try Commit.parse(gpa, .sha1, bytes);
+        defer c.deinit();
+        try std.testing.expectEqualStrings(line, c.author_line.?);
+        try expect.equal(@as(i64, 5), c.committer.when_secs);
+    }
+    for ([_][]const u8{ "A <a@b> 1 +0000\ntree x", "A\x00 <a@b> 1 +0000" }) |line| {
+        try expect.failure(error.InvalidSignature, Commit.build(gpa, .sha1, .{ .tree = tree, .author = who, .author_line = line, .committer = who, .message = "m\n" }));
+    }
+    var none = try Commit.parse(gpa, .sha1, "tree 496d6428b9cf92981dc9495211e6e1120fb6f2ba\n\nm\n");
+    defer none.deinit();
+    try std.testing.expect(none.author_line == null);
 }
 
 test "a commit's tree is its first line and its parents the lines after, as git reads them" {

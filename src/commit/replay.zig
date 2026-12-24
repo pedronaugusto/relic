@@ -407,24 +407,23 @@ const Run = struct {
             try extra.append(r.a, header);
         }
         var text: std.ArrayList(u8) = .empty;
-        const author = switch (r.mode) {
-            .pick => blk: {
-                try text.appendSlice(r.a, source.message);
-                break :blk source.author;
-            },
-            .revert => blk: {
+        switch (r.mode) {
+            .pick => try text.appendSlice(r.a, source.message),
+            .revert => {
                 const end = std.mem.findScalar(u8, source.message, '\n') orelse source.message.len;
                 var w: std.Io.Writer.Allocating = .fromArrayList(r.a, &text);
                 const written = sequencer.revertMessage(&w.writer, source.message[0..end], based_on, null);
                 text = w.toArrayList();
                 written catch return error.OutOfMemory;
-                break :blk r.options.who;
             },
-        };
+        }
         return r.repo.writeCommit(r.io, .{
             .tree = tree,
             .parents = &.{parent},
-            .author = author,
+            // A pick's author line as it stands; where it has none, git
+            // makes the commit the committer's.
+            .author = r.options.who,
+            .author_line = if (r.mode == .pick) source.author_line else null,
             .committer = r.options.who,
             .message = text.items,
             .extra = extra.items,

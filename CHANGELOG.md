@@ -90,6 +90,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `object.Commit.author_line`, `object.Commit.Fields.author_line` and `repo.Repository.CommitRequest.author_line`: a commit's author line byte for byte, to write into another commit in place of `author`.
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
 - `rev_walk.GraphUse`.
 - `odb.Odb.peelTo` with `odb.PeelWant` and `odb.PeelError`: the object, the commit or the tree a tag chain ends at.
@@ -127,6 +128,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A cherry-pick, a rebase, `commit.replay` and `commit.history` copy the author's line as it stands, as git does. A commit whose author has no name was `error.InvalidSignature`, and quotes, commas and dots around a name were dropped.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.

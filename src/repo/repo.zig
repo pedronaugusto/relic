@@ -2600,6 +2600,9 @@ pub const Repository = struct {
         tree: Oid,
         parents: []const Oid = &.{},
         author: object.Signature,
+        /// An existing commit's author line, copied in place of `author`
+        /// (`object.Commit.Fields.author_line`).
+        author_line: ?[]const u8 = null,
         committer: object.Signature,
         /// The message, in `i18n.commitEncoding` (`message.commitEncoding`),
         /// which the commit's `encoding` header names when it is not UTF-8,
@@ -2631,6 +2634,7 @@ pub const Repository = struct {
             .tree = request.tree,
             .parents = request.parents,
             .author = request.author,
+            .author_line = request.author_line,
             .committer = request.committer,
             .encoding = if (encoding.isUtf8(commit_encoding)) null else commit_encoding,
             .extra = request.extra,
@@ -2645,6 +2649,7 @@ pub const Repository = struct {
             const a = arena.allocator();
             fields.author.name = try encoding.ensureUtf8(a, fields.author.name);
             fields.author.email = try encoding.ensureUtf8(a, fields.author.email);
+            if (fields.author_line) |line| fields.author_line = try encoding.ensureUtf8(a, line);
             fields.committer.name = try encoding.ensureUtf8(a, fields.committer.name);
             fields.committer.email = try encoding.ensureUtf8(a, fields.committer.email);
             fields.message = try encoding.ensureUtf8(a, fields.message);
