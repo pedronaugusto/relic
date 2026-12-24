@@ -1035,17 +1035,19 @@ pub fn corpusCases(full: usize) usize {
     return if (builtin.sanitize_thread) @max(2, full / 8) else full;
 }
 
-/// Every directory and file under `from` copied to the same path under
-/// `to`, the same to the byte: a twin of a tree git built, for less than
-/// building it again takes. A tree with anything else in it, a symbolic
-/// link, is refused.
+/// Every directory, file and symbolic link under `from` copied to the same
+/// path under `to`, the same to the byte: a twin of a tree git built, for
+/// less than building it again takes. A link is copied as the link, its
+/// target as it is written and not followed. A tree with anything else in
+/// it is refused.
 pub fn copyTree(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir) !void {
     _ = try copyTreeCounting(gpa, io, from, to);
 }
 
 /// Whether `copyTree` copies the repository at `dir` whole, as git left it:
-/// nothing but directories and files in it, and no linked worktree, whose
-/// files name the repository's directory by its absolute path.
+/// nothing but directories, files and links in it, and nothing that names
+/// the repository's directory by its absolute path, as a linked worktree's
+/// files do and a link may.
 pub fn copiesWhole(gpa: Allocator, io: Io, dir: Io.Dir) !bool {
     var walker = try dir.walk(gpa);
     defer walker.deinit();
@@ -1053,6 +1055,10 @@ pub fn copiesWhole(gpa: Allocator, io: Io, dir: Io.Dir) !bool {
         switch (entry.kind) {
             .directory => if (std.mem.eql(u8, entry.path, ".git" ++ std.Io.Dir.path.sep_str ++ "worktrees")) return false,
             .file => {},
+            .sym_link => {
+                var target: [Io.Dir.max_path_bytes]u8 = undefined;
+                if (std.Io.Dir.path.isAbsolute(target[0..try dir.readLink(io, entry.path, &target)])) return false;
+            },
             else => return false,
         }
     }
@@ -1070,10 +1076,25 @@ fn copyTreeCounting(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir) !usize {
         switch (entry.kind) {
             .directory => try to.createDirPath(io, entry.path),
             .file => try from.copyFile(entry.path, to, entry.path, io, .{}),
+            .sym_link => {
+                var target: [Io.Dir.max_path_bytes]u8 = undefined;
+                const len = try from.readLink(io, entry.path, &target);
+                try to.symLink(io, target[0..len], entry.path, .{ .is_directory = try leadsToDirectory(io, from, entry.path) });
+            },
             else => return error.UnexpectedEntryKind,
         }
     }
     return nested;
+}
+
+/// Whether the link at `path` leads to a directory, which Windows makes
+/// another kind of link for. One that leads nowhere does not.
+fn leadsToDirectory(io: Io, dir: Io.Dir, path: []const u8) !bool {
+    const stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return false,
+        else => |e| return e,
+    };
+    return stat.kind == .directory;
 }
 
 /// `error.SkipZigTest` unless a usable `git` is on the path; on a hosted
@@ -1266,6 +1287,33 @@ test "a copy's indexes are as clean as git left the source's, a checked-out subm
         defer gpa.free(stale);
         try std.testing.expectEqualStrings("", stale);
     }
+}
+
+test "a copied tree has its links as they are written, to a directory outside it and to nothing among them" {
+    // Windows makes a link only for a person allowed to.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var from = try tmp.dir.createDirPathOpen(io, "from", .{ .open_options = .{ .iterate = true } });
+    defer from.close(io);
+    var to = try tmp.dir.createDirPathOpen(io, "to", .{ .open_options = .{ .iterate = true } });
+    defer to.close(io);
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/kept", .data = "kept\n" });
+    try from.createDirPath(io, "d");
+    const links = [_][2][]const u8{ .{ "outside", "../outside" }, .{ "d/up", "../nowhere" } };
+    for (links) |link| try from.symLink(io, link[1], link[0], .{});
+    try copyTree(gpa, io, from, to);
+    for (links) |link| {
+        var target: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(link[1], target[0..try to.readLink(io, link[0], &target)]);
+    }
+    try std.testing.expect(try copiesWhole(gpa, io, from));
+    var here: [Io.Dir.max_path_bytes]u8 = undefined;
+    try from.symLink(io, here[0..try from.realPath(io, &here)], "itself", .{});
+    try std.testing.expect(!try copiesWhole(gpa, io, from));
 }
 
 test "a git the harness runs reads no configuration but the harness's own" {

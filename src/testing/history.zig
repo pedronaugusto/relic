@@ -109,9 +109,8 @@ const Built = struct {
     script: *const fn (Io, *testgit.Repo) anyerror!void,
     format: testgit.RefFormat,
     /// Null where a copy would not be the script's repository: a linked
-    /// worktree's files name the fixture's directory by its absolute path,
-    /// and `copyTree` copies no symbolic link. Such a script runs for each
-    /// copy, as before.
+    /// worktree's files name the fixture's directory by its absolute path
+    /// (`copiesWhole`). Such a script runs for each copy.
     repo: ?testgit.Repo,
 };
 
