@@ -132,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `pretty.refs.Listing.collect` may be called again: each call's reachability filters judge its own refs alone. A second call with `merged` reached for a commit the first had not looked up, and one with other `contains` answered from the first's.
 - A broken ref (an empty file, a chain that goes round, a target that is no ref's name) is left out of `pretty.Decorations.load`, of `%(HEAD)` in a ref listing, of a rebase's `update-ref` lines, of the tips of a commit-graph or bitmap and of `info/refs`, as git leaves it out. Each failed with `MalformedRef` or `SymbolicRefLoop`.
 - A mail's subject that starts with a great many colons, `Re:` or brackets is cleaned in one pass. Each was taken off by moving the rest of the subject.
 - A `grep.patternType` git does not know is `error.UnknownPatternType`, as git dies on it. It was taken for `basic`.

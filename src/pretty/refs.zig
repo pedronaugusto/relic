@@ -711,10 +711,15 @@ pub const Listing = struct {
 
     /// Gather the refs `filter` lets through, in the order a ref iteration
     /// gives them: by name, a detached `HEAD` last. The reachability
-    /// filters are applied once every ref is in.
+    /// filters are applied once every ref is in. Collecting again adds the
+    /// refs the next filter lets through after those already held, which it
+    /// leaves as they are.
     pub fn collect(l: *Listing, filter: Filter) ErrorNamespace.Error!void {
         const gpa = l.gpa;
         const io = l.io;
+        const held = l.items.items.len;
+        // What the walk has found answers for one filter's commits.
+        for (&l.contains_found) |*found| found.clearRetainingCapacity();
         // Every ref is asked of the same globs, so they are compiled once.
         const patterns: Patterns = .{
             .include = try .compile(l.a(), filter, filter.patterns),
@@ -770,8 +775,8 @@ pub const Listing = struct {
                     try l.consider(filter, &patterns, "HEAD", target, null, false, false);
             }
         }
-        try l.reachFilter(filter.merged, true);
-        try l.reachFilter(filter.no_merged, false);
+        try l.reachFilter(held, filter.merged, true);
+        try l.reachFilter(held, filter.no_merged, false);
     }
 
     /// git's `apply_ref_filter` for one ref.
@@ -931,27 +936,28 @@ pub const Listing = struct {
         return false;
     }
 
-    /// git's `reach_filter`: keep the refs one of `bases` reaches, or
-    /// those none does.
-    fn reachFilter(l: *Listing, bases: []const Oid, include_reached: bool) ErrorNamespace.Error!void {
-        if (bases.len == 0 or l.items.items.len == 0) return;
+    /// git's `reach_filter`: of the refs after the first `held`, keep those
+    /// one of `bases` reaches, or those none does.
+    fn reachFilter(l: *Listing, held: usize, bases: []const Oid, include_reached: bool) ErrorNamespace.Error!void {
+        const items = l.items.items[held..];
+        if (bases.len == 0 or items.len == 0) return;
         const db = l.repo.objectDatabase();
         for (bases) |base| {
             if ((try db.readHeader(l.io, base)).type != .commit) return error.NotACommit;
         }
-        const tips = try l.gpa.alloc(Oid, l.items.items.len);
+        const tips = try l.gpa.alloc(Oid, items.len);
         defer l.gpa.free(tips);
-        for (l.items.items, tips) |item, *tip| tip.* = item.commit.?;
+        for (items, tips) |item, *tip| tip.* = item.commit.?;
         const reaches = try rev_walk.reachableSubset(l.gpa, l.io, db, .{ .from = bases, .to = tips, .missing = .refused }, .{});
         defer l.gpa.free(reaches);
         var kept: usize = 0;
-        for (l.items.items, reaches) |item, reached| {
+        for (items, reaches) |item, reached| {
             if (reached == include_reached) {
-                l.items.items[kept] = item;
+                items[kept] = item;
                 kept += 1;
             }
         }
-        l.items.shrinkRetainingCapacity(kept);
+        l.items.shrinkRetainingCapacity(held + kept);
     }
 
     // -- atoms ------------------------------------------------------------

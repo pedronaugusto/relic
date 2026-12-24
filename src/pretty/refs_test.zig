@@ -1004,3 +1004,44 @@ test "a listing goes on when the branch HEAD names is broken, as git's for-each-
         try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(HEAD)|%(refname)"});
     }
 }
+
+test "a listing collected twice holds what each filter lets through" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one", "two", "three" }) |name| {
+        try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", name });
+        try git.exec(io, &.{ "tag", name });
+    }
+    try git.exec(io, &.{ "branch", "old", "one" });
+    const two = try oidOf(gpa, io, &git, "two");
+    const three = try oidOf(gpa, io, &git, "three");
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+
+    // The branches, whichever they reach, and then the tags `two` reaches.
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .branches = true } },
+        .{ .kinds = .{ .tags = true }, .merged = &.{two} },
+    }, "refs/heads/main refs/heads/old refs/tags/one refs/tags/two ");
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .branches = true } },
+        .{ .kinds = .{ .tags = true }, .no_merged = &.{two} },
+    }, "refs/heads/main refs/heads/old refs/tags/three ");
+    // git tag --contains three, and then --contains two.
+    try expectCollected(gpa, io, &repo, &.{
+        .{ .kinds = .{ .tags = true }, .contains = &.{three}, .tag_walk = true },
+        .{ .kinds = .{ .tags = true }, .contains = &.{two}, .tag_walk = true },
+    }, "refs/tags/three refs/tags/three refs/tags/two ");
+}
+
+fn expectCollected(gpa: Allocator, io: Io, repo: *Repository, filters: []const filter.Filter, expected: []const u8) !void {
+    var l = filter.Listing.init(gpa, io, repo, .{});
+    defer l.deinit();
+    for (filters) |each| try l.collect(each);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (l.items.items) |item| try names.print(gpa, "{s} ", .{item.name});
+    try std.testing.expectEqualStrings(expected, names.items);
+}
