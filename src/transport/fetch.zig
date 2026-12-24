@@ -1916,10 +1916,13 @@ fn settleRemoteRoots(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository
             for (reached) |root| try needed.put(arena, root, {});
         } else entry.rejected_shallow = true;
     };
-    repo.objectDatabase().shallow.deinit(gpa);
-    repo.objectDatabase().shallow = try r.old_boundary.clone(gpa);
+    // Whole before it takes the place of the one there.
+    var boundary = try r.old_boundary.clone(gpa);
+    errdefer boundary.deinit(gpa);
     var it = needed.keyIterator();
-    while (it.next()) |root| try repo.objectDatabase().shallow.put(gpa, root.*, {});
+    while (it.next()) |root| try boundary.put(gpa, root.*, {});
+    repo.objectDatabase().shallow.deinit(gpa);
+    repo.objectDatabase().shallow = boundary;
 }
 
 /// The lines of `FETCH_HEAD`, the updates reported, and the ref writes,
@@ -3267,6 +3270,30 @@ test "the branch a working tree has checked out is not fetched into" {
     // git refuses the same.
     twins.by_relic.report_failures = false;
     try expect.failure(error.GitFailed, twins.by_relic.exec(io, &.{ "fetch", "origin", "+main:main" }));
+}
+
+test "a boundary no memory is left for stays the one that was there" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
+    defer repo.deinit(io);
+    const edge = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    try repo.objectDatabase().shallow.put(gpa, edge, {});
+    var old = try repo.objectDatabase().shallow.clone(gpa);
+    defer old.deinit(gpa);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    try expect.failure(error.OutOfMemory, settleRemoteRoots(arena.allocator(), failing.allocator(), io, &repo, .{
+        .fresh = null,
+        .passes = .{ &.{}, &.{} },
+        .remote_roots = &.{edge},
+        .old_boundary = &old,
+        .update_shallow = true,
+    }));
+    try testing.expect(repo.objectDatabase().isShallow(edge));
 }
 
 test "a branch a rebase or a bisection holds is not fetched into, as git fetch refuses it" {

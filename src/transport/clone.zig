@@ -779,8 +779,9 @@ fn receiveObjects(
     if (ask.deepen == null) try shallow_info.shallow.appendSlice(gpa, session.advertisedShallow());
     if (shallow_info.shallow.items.len != 0) {
         var empty: Oid.Set = .empty;
+        const boundary = try shallow_mod.apply(gpa, &empty, shallow_info.shallow.items, shallow_info.unshallow.items);
         repo.objectDatabase().shallow.deinit(gpa);
-        repo.objectDatabase().shallow = try shallow_mod.apply(gpa, &empty, shallow_info.shallow.items, shallow_info.unshallow.items);
+        repo.objectDatabase().shallow = boundary;
         try repo.writeShallow(io);
     }
     // A single branch's tags are those the pack brought, which is what
