@@ -2739,6 +2739,42 @@ test "a recent fetch reads the recent commits, not the history before them, and 
     try testing.expect(seen[1] < seen[0] + 20);
 }
 
+test "a recent ref whose commit cannot be read ends the fetch, and one that is not here is passed over" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "first" });
+    try git.exec(io, &.{ "branch", "other" });
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "second" });
+    const tip = try git.run(io, &.{ "rev-parse", "other" });
+    defer gpa.free(tip);
+    const loose = try gpa.print("{s}/{s}", .{ tip[0..2], std.mem.trimEnd(u8, tip[2..], "\r\n") });
+    defer gpa.free(loose);
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{ .means = .none });
+    defer server.deinit(io);
+    // The suite reads the clock; the library is handed it.
+    const now = Io.Clock.real.now(io);
+    for ([_]struct { shakedown.IoFault, anyerror }{
+        .{ .cancel, error.Canceled },
+        .{ .{ .fail = error.AccessDenied }, error.AccessDenied },
+    }) |case| {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .suffix = loose[3..] } } }, .fault = case[0], .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        try expect.failure(case[1], lfstransfer.fetch(faults.io(), server, &repo, .{ .recent = true, .now = now }));
+        try expect.equal(@as(usize, 1), faults.fired().len);
+    }
+    const path = try gpa.print(".git/objects/{s}", .{loose});
+    defer gpa.free(path);
+    try git.dir.deleteFile(io, path);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{ .recent = true, .now = now });
+    defer fetched.deinit();
+    try expect.equal(@as(usize, 0), fetched.results.len);
+}
+
 test "an LFS fetch goes through a tree within core.maxTreeDepth, and one past it is TreeTooDeep" {
     const gpa = testing.allocator;
     const io = testing.io;

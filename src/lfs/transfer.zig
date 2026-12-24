@@ -2519,7 +2519,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
                 if (!remote_refs or !std.mem.startsWith(u8, entry.name, remote_prefix)) continue;
             }
             const resolved = (try repo.refStore().resolve(arena, io, entry.name)) orelse continue;
-            const when = commitTime(arena, io, repo, resolved.oid) orelse continue;
+            const when = (try commitTime(arena, io, repo, resolved.oid)) orelse continue;
             if (when < since) continue;
             if (containsOid(unique.items, resolved.oid)) continue;
             try unique.append(arena, resolved.oid);
@@ -2531,7 +2531,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
         // The commits compared with what they replaced, for whichever tip.
         var compared: Oid.Set = .empty;
         for (unique.items) |tip| {
-            const tip_time = commitTime(arena, io, repo, tip) orelse continue;
+            const tip_time = (try commitTime(arena, io, repo, tip)) orelse continue;
             const since = daysBefore(tip_time, commits_days);
             var walk = rev_walk.Walk.init(server.gpa, repo.objectDatabase());
             defer walk.deinit();
@@ -2564,7 +2564,6 @@ fn containsOid(list: []const Oid, oid: Oid) bool {
     return false;
 }
 
-/// The committer time of `oid` when it is a commit.
 /// `days` days (above zero) before `from`, as git-lfs's
 /// `AddDate(0, 0, -days)` asks: a span past what a timestamp holds reaches
 /// back past every commit, where the product overflowed.
@@ -2573,11 +2572,17 @@ fn daysBefore(from: i64, days: i64) i64 {
     return std.math.sub(i64, from, span) catch std.math.minInt(i64);
 }
 
-fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) ?i64 {
-    const found = repo.objectDatabase().read(io, oid) catch return null;
+/// The committer time of `oid`, null when it is no commit or is not here, as
+/// git-lfs goes on past a ref whose commit is missing. One that cannot be
+/// read is an error: the fetch would leave out its objects and say nothing.
+fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) FetchError!?i64 {
+    const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
+        error.ObjectNotFound => return null,
+        else => |e| return e,
+    };
     defer repo.objectDatabase().allocator().free(found.bytes);
     if (found.type != .commit) return null;
-    var commit = object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes) catch return null;
+    var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
     defer commit.deinit();
     return commit.committer.when_secs;
 }

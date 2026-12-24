@@ -178,6 +178,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over git-lfs-transfer, a connection started in place of one that broke is closed as soon as it breaks too; each kept its ssh process and pipes until the client closed.
 - `relic_lfs.api.Client.message` keeps the status and the start of a reason too long for it; a long refusal over git-lfs-transfer, or of any request, left only what was asked.
 - A cancel that lands while a Git LFS remote on this machine is opened is `error.Canceled`, and memory that runs out `error.OutOfMemory`; both were `error.LfsLocalRemoteUnreadable`.
+- A recent Git LFS fetch (`FetchOptions.recent`) that is canceled, or cannot read a recent ref's commit, returns that error; it left that ref's objects out and succeeded.
 
 ## [0.31.1] - 2026-12-23
 
