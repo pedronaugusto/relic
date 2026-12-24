@@ -445,6 +445,18 @@ pub const Store = struct {
         }
     }
 
+    /// `resolve`, with `null` too for a ref that is broken: a file on the
+    /// way that holds no ref, a chain that goes round, or one to a name no
+    /// ref has or the file system cannot hold. git leaves such a ref out of
+    /// what it lists and decorates. A ref that could not be read is an
+    /// error still.
+    pub fn resolveUnbroken(store: *const Store, gpa: Allocator, io: Io, name: []const u8) ReadError!?Resolved {
+        return store.resolve(gpa, io, name) catch |err| switch (err) {
+            error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName, error.NameTooLong, error.BadPathName => null,
+            else => |e| return e,
+        };
+    }
+
     /// The object `name` resolves to, or `null` when the chain ends at a
     /// name that is not there: git's `refs_read_ref`.
     pub fn readOid(store: *const Store, gpa: Allocator, io: Io, name: []const u8) ReadError!?Oid {

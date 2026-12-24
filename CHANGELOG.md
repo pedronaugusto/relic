@@ -92,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `refs.Store.resolveUnbroken`: `resolve`, with `null` too for a ref that is broken.
 - `commit.signing.Verdict.unchecked` and `commit.signing.Verdict.reached_program`: why a signature could not be checked, and whether its program was to be asked.
 - `object.Commit.author_line`, `object.Commit.Fields.author_line` and `repo.Repository.CommitRequest.author_line`: a commit's author line byte for byte, to write into another commit in place of `author`.
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
@@ -131,6 +132,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A broken ref (an empty file, a chain that goes round, a target that is no ref's name) is left out of `pretty.Decorations.load`, of `%(HEAD)` in a ref listing, of a rebase's `update-ref` lines, of the tips of a commit-graph or bitmap and of `info/refs`, as git leaves it out. Each failed with `MalformedRef` or `SymbolicRefLoop`.
 - A mail's subject that starts with a great many colons, `Re:` or brackets is cleaned in one pass. Each was taken off by moving the rest of the subject.
 - A `grep.patternType` git does not know is `error.UnknownPatternType`, as git dies on it. It was taken for `basic`.
 - `grep` with `recurse_submodules` closes a submodule's repository when memory runs out right after it is opened. It stayed open.

@@ -989,3 +989,18 @@ test "--forked lists the branches git 2.56's does: an upstream named whole, by a
     try expect.failure(error.GitFailed, git.exec(io, &.{ "branch", "--forked", "v1" }));
     try expect.equal(null, try filter.forkedPattern(arena_state.allocator(), io, &repo, "v1"));
 }
+
+test "a listing goes on when the branch HEAD names is broken, as git's for-each-ref does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "branch", "side" });
+    try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(HEAD)|%(refname)"});
+    // empty, as a power loss leaves a file, and then going round
+    for ([_][]const u8{ "", "ref: refs/heads/main\n" }) |bytes| {
+        try git.writeFile(io, ".git/refs/heads/main", bytes);
+        try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(HEAD)|%(refname)"});
+    }
+}

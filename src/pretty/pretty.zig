@@ -369,7 +369,7 @@ pub const Decorations = struct {
     };
 
     /// git's `load_ref_decorations`: every ref `options.filter` admits,
-    /// `HEAD` included, and the grafts.
+    /// `HEAD` included, and the grafts. A broken ref decorates nothing.
     pub fn load(gpa: Allocator, io: Io, repo: *Repository, options: LoadOptions) LoadError!Decorations {
         var d: Decorations = .{ .arena = .init(gpa), .style = options.style };
         errdefer d.deinit();
@@ -386,7 +386,7 @@ pub const Decorations = struct {
             const oid = switch (entry.target) {
                 .direct => |oid| oid,
                 .symbolic => blk: {
-                    const resolved = try store.resolve(gpa, io, entry.name) orelse continue;
+                    const resolved = try store.resolveUnbroken(gpa, io, entry.name) orelse continue;
                     defer gpa.free(resolved.name);
                     break :blk resolved.oid;
                 },
@@ -409,7 +409,7 @@ pub const Decorations = struct {
             try d.addRef(io, repo, kindOf(entry.name), try a.dupe(u8, entry.name), oid);
         }
         const head_admitted = if (patterns) |*ps| try ps.admits(gpa, "HEAD") else true;
-        if (if (head_admitted) try store.resolve(gpa, io, "HEAD") else null) |head| {
+        if (if (head_admitted) try store.resolveUnbroken(gpa, io, "HEAD") else null) |head| {
             defer gpa.free(head.name);
             if (!std.mem.eql(u8, head.name, "HEAD") and std.mem.startsWith(u8, head.name, "refs/")) d.head_branch = try a.dupe(u8, head.name);
             try d.addRef(io, repo, .head, "HEAD", head.oid);

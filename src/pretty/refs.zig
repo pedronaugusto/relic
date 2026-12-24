@@ -788,10 +788,7 @@ pub const Listing = struct {
                 // a symbolic ref that resolves nowhere is broken, and left
                 // out, one to a name the file system cannot hold among them;
                 // one that could not be read is an error
-                const resolved = (store.resolve(gpa, io, name) catch |err| switch (err) {
-                    error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName, error.NameTooLong, error.BadPathName => return,
-                    else => |e| return e,
-                }) orelse return;
+                const resolved = (try store.resolveUnbroken(gpa, io, name)) orelse return;
                 defer gpa.free(resolved.name);
                 oid = resolved.oid;
                 symref = try l.a().dupe(u8, to);
@@ -1095,7 +1092,7 @@ pub const Listing = struct {
             else => {},
         }
         if (atom.kind == .HEAD) {
-            if (try l.repo.refStore().resolve(l.gpa, l.io, "HEAD")) |head| {
+            if (try l.repo.refStore().resolveUnbroken(l.gpa, l.io, "HEAD")) |head| {
                 defer l.gpa.free(head.name);
                 atom.head = try l.a().dupe(u8, head.name);
             } else {
@@ -2010,15 +2007,9 @@ pub const Listing = struct {
     }
 
     fn refExists(l: *Listing, name: []const u8) ErrorNamespace.Error!bool {
-        const resolved = l.repo.refStore().resolve(l.gpa, l.io, name) catch |err| switch (err) {
-            error.InvalidRefName, error.MalformedRef, error.SymbolicRefLoop => return false,
-            else => |e| return e,
-        };
-        if (resolved) |r| {
-            l.gpa.free(r.name);
-            return true;
-        }
-        return false;
+        const resolved = (try l.repo.refStore().resolveUnbroken(l.gpa, l.io, name)) orelse return false;
+        l.gpa.free(resolved.name);
+        return true;
     }
 
     fn worktreePath(l: *Listing, name: []const u8) ErrorNamespace.Error![]const u8 {

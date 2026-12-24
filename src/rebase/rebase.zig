@@ -2768,7 +2768,7 @@ fn addUpdateRefCommands(r: *Run, items: []todo.Item, options: UpdateRefLines) Er
             const oid = switch (entry.target) {
                 .direct => |oid| oid,
                 .symbolic => blk: {
-                    const resolved = (try r.repo.refStore().resolve(r.gpa, r.io, entry.name)) orelse continue;
+                    const resolved = (try r.repo.refStore().resolveUnbroken(r.gpa, r.io, entry.name)) orelse continue;
                     r.gpa.free(resolved.name);
                     break :blk resolved.oid;
                 },
