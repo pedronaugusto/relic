@@ -1906,6 +1906,10 @@ const StatusScan = struct {
     /// The tracked files the monitor does not vouch for, one by one, with
     /// no directory read: what `git status -uno` does with a monitor.
     fn checkEntries(s: *StatusScan) Error!void {
+        // Each scan reads the `.gitattributes` as they are now, whatever an
+        // operation before this one entered.
+        if (s.options.rules.attrs) |attrs| attrs.leave();
+        defer if (s.options.rules.attrs) |attrs| attrs.leave();
         var not_directories: std.StringHashMapUnmanaged(void) = .empty;
         for (s.index.entries.items) |*entry| {
             try s.io.checkCancel();
@@ -3277,6 +3281,7 @@ pub fn addResolved(
     }
     var unresolved: std.ArrayList([]const u8) = .empty;
     {
+        if (options.rules.attrs) |attrs| attrs.leave();
         defer if (options.rules.attrs) |attrs| attrs.leave();
         for (unmerged.items) |path| {
             const found = (try fs.statAt(io, wt, path)) orelse continue;
@@ -3450,6 +3455,7 @@ fn writePathsWhere(
     const db = inputs.db;
     const writes = inputs.writes;
     var outcome: CheckoutOutcome = .{};
+    if (options.rules.attrs) |attrs| attrs.leave();
     defer if (options.rules.attrs) |attrs| attrs.leave();
     // Each path as checked, for everything below to reach it by.
     const checked = try gpa.alloc(safe_path.Checked, writes.len);
@@ -4568,6 +4574,7 @@ pub fn applySparse(
     const index = inputs.index;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    if (options.rules.attrs) |attrs| attrs.leave();
     defer if (options.rules.attrs) |attrs| attrs.leave();
 
     // A sparse index is expanded as far as the new patterns reach into it,

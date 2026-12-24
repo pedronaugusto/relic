@@ -177,9 +177,10 @@ pub const Attrs = struct {
     /// has loaded any.
     entered_dir: std.ArrayList(u8) = .empty,
     entered_any: bool = false,
-    /// Every `.gitattributes` came from one tree, `attr.tree`'s: `enter`
-    /// reads no file, and a tree's own attributes are not added
-    /// (`addTreeAttributes`), as git reads none but that tree's.
+    /// Every `.gitattributes` came from one tree, `attr.tree`'s: `enter` and
+    /// `addDirectory` read no file, `popTo` takes none away, and a tree's
+    /// own attributes are not added (`addTreeAttributes`), as git reads none
+    /// but that tree's.
     from_tree: bool = false,
 
     /// An `[attr]name …` line: a name that expands to a list of
@@ -291,7 +292,8 @@ pub const Attrs = struct {
     /// cheapest over paths in sorted order: only the directories that
     /// differ from the last call's are read. A directory whose file the
     /// caller loaded itself is not read again. `leave` gives back what this
-    /// loaded.
+    /// loaded; until then a file read once is not read again, so a caller
+    /// that keeps `attrs` past an operation leaves before the next.
     pub fn enter(attrs: *Attrs, io: Io, wt: Io.Dir, path: []const u8) Self.Error!void {
         if (attrs.from_tree) return;
         const dir = std.Io.Dir.path.dirnamePosix(path) orelse "";
@@ -350,7 +352,7 @@ pub const Attrs = struct {
             if (level.precedence == depth + 1 and std.mem.eql(u8, level.base, base)) return;
         }
         const before = attrs.levels.items.len;
-        try attrs.addDirectory(io, wt, base, depth);
+        try attrs.loadDirectory(io, wt, base, depth);
         if (attrs.levels.items.len > before) attrs.levels.items[before].entered = true;
     }
 
@@ -379,11 +381,21 @@ pub const Attrs = struct {
         try attrs.addFileIfPresent(io, common_dir, "info/attributes", "", "info/attributes", info_precedence, .follow);
     }
 
-    /// Load `<base>/.gitattributes`, if it is there.
+    /// Load `<base>/.gitattributes`, if it is there, for a caller walking
+    /// the working tree, which gives it back with `popTo`. What `enter`
+    /// loaded for paths asked about before goes (`leave`): it may be older
+    /// than the files the walk reads. Nothing is read where every
+    /// `.gitattributes` came from one tree (`from_tree`).
     ///
     /// `depth` is how far `base` is below the root of the working tree;
     /// deeper wins, so the precedence rises with it.
     pub fn addDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) Self.Error!void {
+        if (attrs.from_tree) return;
+        attrs.leave();
+        try attrs.loadDirectory(io, wt, base, depth);
+    }
+
+    fn loadDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) ErrorNamespace.Error!void {
         if (base.len == 0) return attrs.addFileIfPresent(io, wt, ".gitattributes", base, ".gitattributes", depth + 1, .no_follow);
         const path = try attrs.gpa.print("{s}/.gitattributes", .{base});
         defer attrs.gpa.free(path);
@@ -526,8 +538,10 @@ pub const Attrs = struct {
 
     /// Drop every level whose precedence is at or above `precedence` and
     /// below `info_precedence`, which is what a walk does on its way back
-    /// out of a directory.
+    /// out of a directory. The levels of one tree (`from_tree`) stay: no
+    /// walk loaded them.
     pub fn popTo(attrs: *Attrs, precedence: u32) void {
+        if (attrs.from_tree) return;
         var i: usize = 0;
         while (i < attrs.levels.items.len) {
             const level = attrs.levels.items[i];
