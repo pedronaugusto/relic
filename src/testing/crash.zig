@@ -32,6 +32,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const Io = std.Io;
+const build_options = @import("build_options");
 const shakedown = @import("shakedown");
 const seam = @import("airlock.testing");
 const testgit = @import("git.zig");
@@ -869,6 +870,19 @@ fn inFormat(kind: Kind, format: testgit.RefFormat) !void {
     return inFormatWith(kind, format, .merged, .{});
 }
 
+/// The sweeps that between them reach each sync relic asks for: a loose
+/// ref's, a reftable's and its directory's, a loose object's and a
+/// checkout's files'. A reftable's keep their tables, so no merge makes up
+/// for a sync left out.
+fn few(kind: Kind, format: testgit.RefFormat, tables: Tables) bool {
+    return switch (kind) {
+        .ref_update => format == .files or tables == .kept,
+        .retried => true,
+        .checkout => format == .files,
+        else => false,
+    };
+}
+
 /// Part `part` of `count`, from 1.
 fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
     return inFormatWith(kind, format, .merged, .{ .index = part - 1, .count = count });
@@ -876,6 +890,7 @@ fn inParts(kind: Kind, format: testgit.RefFormat, part: u32, count: u32) !void {
 
 fn inFormatWith(kind: Kind, format: testgit.RefFormat, tables: Tables, shard: shakedown.EveryCrashOptions.Shard) !void {
     if (os == .windows) return error.SkipZigTest;
+    if (build_options.few_crash_sweeps and !few(kind, format, tables)) return error.SkipZigTest;
     for (try testgit.refFormats(testing.allocator, testing.io)) |found| {
         if (found == format) return everyCrash(kind, format, tables, shard);
     }

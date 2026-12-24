@@ -314,6 +314,8 @@ pub fn dev(b: *std.Build, tools: type) void {
         "The ref formats the comparisons with git run in: files, reftable or both (the default)",
     ) orelse .both;
     build_options.addOption(RefFormats, "ref_formats", ref_formats);
+    // FreeBSD runs four crash sweeps (`few` in src/testing/crash.zig): its names are Linux's, and only its syncs, a plain fsync of a file or a directory at every strength, are its own.
+    build_options.addOption(bool, "few_crash_sweeps", target.result.os.tag == .freebsd);
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
