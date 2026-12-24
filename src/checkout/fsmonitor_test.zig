@@ -440,3 +440,34 @@ test "a question to the monitor that fails is asked again, not taken for an answ
     defer gpa.free(text);
     try std.testing.expectEqualStrings(" M a\n", text);
 }
+
+test "what a status reports outlives its index, where the entries are asked for one by one too" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    try r.writeFile(io, "a", "a\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try r.writeFile(io, "a", "a changed\n");
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var feed: Feed = .{ .paths = &.{"a"} };
+    var found = found: {
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        break :found try worktree.status(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
+            .rules = state.rules(),
+            .head_tree = try repo.headTree(io),
+            .untracked = .no,
+            .fsmonitor = feed.source(),
+            .programs = null,
+        });
+    };
+    defer found.deinit();
+    const text = try porcelain(gpa, found.entries);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(" M a\n", text);
+}

@@ -2001,21 +2001,22 @@ const StatusScan = struct {
                 },
                 .unseen => if (s.seen.contains(entry.path)) continue,
             }
-            const checked = try readable(entry.path, s.options.rules.protect);
-            const found = (try fs.statAt(s.io, s.wt.get(), checked.bytes)) orelse continue;
+            const found = (try fs.statAt(s.io, s.wt.get(), (try readable(entry.path, s.options.rules.protect)).bytes)) orelse continue;
             // Behind a symlink or a file is not in the working tree at all,
             // as the walk finds it.
             if (try s.behindNonDirectory(entry.path, &not_directories)) continue;
+            // What is reported outlives the index.
+            const path = try s.arena.dupe(u8, entry.path);
             if (found.kind == .directory) {
                 if (entry.mode != .gitlink) continue;
                 try s.seen.put(s.gpa, entry.path, {});
-                try s.inspectGitlink(entry, entry.path);
+                try s.inspectGitlink(entry, path);
                 continue;
             }
             try s.seen.put(s.gpa, entry.path, {});
             if (s.monitored and entry.fsmonitor_valid) continue;
             if (s.options.rules.attrs) |attrs| try attrs.enter(s.io, s.wt.get(), entry.path);
-            try s.settle(entry, checked, found);
+            try s.settle(entry, try readable(path, s.options.rules.protect), found);
         }
     }
 
