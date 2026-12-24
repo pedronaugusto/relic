@@ -1759,6 +1759,9 @@ pub const FilePair = struct {
     modes: [2]?object.Mode = .{ null, null },
     converted: [2]bool = .{ false, false },
     binary: bool = false,
+    /// Whether a side's bytes are binary, converted or not, which a binary
+    /// patch's `index` line goes by (git's `fill_metainfo`).
+    binary_bytes: bool = false,
     rule: ?driver_mod.Rule = null,
     /// Why a function pattern's search did not end, which `finish` reports.
     failed: ?SearchError = null,
@@ -1803,6 +1806,7 @@ pub const FilePair = struct {
                 const limit = if (whole) std.math.maxInt(u64) else try sources.drivers.binaryPast(pair.drivers[i]);
                 pair.read[i] = try readUpTo(io, sources.db, e.oid, limit) orelse {
                     pair.binary = true;
+                    pair.binary_bytes = true;
                     continue;
                 };
                 pair.bytes[i] = pair.read[i].?;
@@ -1813,9 +1817,10 @@ pub const FilePair = struct {
             pair.converted[i] = true;
         }
         for (0..2) |i| {
-            if (pair.converted[i]) continue;
             const binary = if (sources.by_size) try sources.drivers.binary(pair.drivers[i], pair.bytes[i]) else try pair.drivers[i].isBinary(pair.config, pair.bytes[i]);
-            if (binary) pair.binary = true;
+            if (!binary) continue;
+            pair.binary_bytes = true;
+            if (!pair.converted[i]) pair.binary = true;
         }
         if (!pair.binary) try checkTextSize(pair.texts[0], pair.texts[1]);
     }
@@ -1918,8 +1923,9 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     // The mode is on the index line only when it did not change and the
     // file was neither created nor removed; otherwise it is on its own line
     // above. A binary patch names its objects in full, which `git apply`
-    // checks.
-    const full = options.full_index or (options.binary_patches and binary);
+    // checks, and so under `--binary` does the patch of a binary file's
+    // converted text.
+    const full = options.full_index or (options.binary_patches and pair.binary_bytes);
     var new_mode_buf: [6]u8 = undefined;
     var old_hex: [hash.max_hex_len]u8 = undefined;
     var new_hex: [hash.max_hex_len]u8 = undefined;

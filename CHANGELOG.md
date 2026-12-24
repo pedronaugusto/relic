@@ -121,6 +121,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.am.Options.rerere_autoupdate`: `git am --rerere-autoupdate` and `--no-rerere-autoupdate`, remembered by a stopped session as git remembers it.
 - `diff.textconv.Textconv.dir`: where the `textconv` programs run. Give it `repo.topDirectory()` to run them where git does, so that a command such as `./tools/words.sh` is found.
 - `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
+- `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
 
 ### Changed
 
@@ -192,6 +193,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.branch.create` takes `<a>...<b>` as its start, the merge base of the two, as `git branch` does; it was `error.NotAValidObjectName`.
 - `commit.sequencer.pick` with `allow_ff` refuses with `error.DirtyIndex` when anything is staged, before `HEAD` moves, as `git cherry-pick --ff` does. It moved the branch and left the change staged, or stopped halfway through a sequence.
 - A `commit.sequencer.pick` or `commit.sequencer.revert` that conflicts and is canceled is in progress once its conflicts are in the index, so `abort`, `skip` and `proceed` find it; a fast-forwarding one moves the index and `HEAD` both, or neither.
+- `diff.unified` writes no patch for a directory's own change, which `diff.TreeOptions.trees` and `max_depth` list, and `diff.numstat` and `diff.stat.files` count none, as git does; the tree objects' bytes were diffed. `diff.Change.isDirectory` tells one.
+- Under `diff.Options.binary_patches` the patch of a binary file's converted text names its objects in full, as `git diff --binary` does.
 
 ## [0.31.1] - 2026-12-23
 
