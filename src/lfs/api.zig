@@ -1289,8 +1289,9 @@ pub const Client = struct {
         }
         const programs = c.options.means.programs orelse return error.ProgramsNotGranted;
         const remote = try remoteCommand(arena, "git-lfs-transfer", ssh.path, operation);
-        var first = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
-        var rest = first;
+        const alone = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = null });
+        var first = alone;
+        var rest = alone;
         var control_dir: ?[]const u8 = null;
         const prog = try sshProgram(arena, programs.environ, c.settings);
         if (prog.variant == .ssh and c.settings.getBool("lfs.ssh.automultiplex", builtin.target.os.tag != .windows)) {
@@ -1301,7 +1302,7 @@ pub const Client = struct {
                 rest = try sshInvocation(arena, programs.environ, c.settings, .{ .ssh = ssh, .remote_command = remote }, .{ .multiplex = .{ .master = false, .control_path = path } });
             }
         }
-        const t = lfsssh.Transfer.open(c.gpa, io, programs, .{ .first = first, .rest = rest, .control_dir = control_dir, .failure = &shared.ssh_failure }) catch |err| switch (err) {
+        const t = lfsssh.Transfer.open(c.gpa, io, programs, .{ .first = first, .again = alone, .rest = rest, .control_dir = control_dir, .failure = &shared.ssh_failure }) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e2| return e2,
             else => {
                 // Not there, or not speaking it: git-lfs-authenticate and

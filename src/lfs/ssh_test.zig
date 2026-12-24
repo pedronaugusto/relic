@@ -467,8 +467,41 @@ test "the ssh session the other connections share is closed after them, and one 
         try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, outlived, .{}));
         const taken = try s.take();
         defer free(taken);
-        try expect.equal(@as(usize, if (broken) 2 else 1), std.mem.count(u8, taken[1], "[-oControlMaster=yes]"));
+        // The one in the first's place asks to share nothing.
+        try expect.equal(@as(usize, 1), std.mem.count(u8, taken[1], "[-oControlMaster=yes]"));
         try expect.equal(@as(usize, 2), std.mem.count(u8, taken[1], "[-oControlMaster=no]"));
+        try expect.equal(@as(usize, if (broken) 4 else 3), std.mem.count(u8, taken[1], "\n"));
+    }
+}
+
+test "a first connection that breaks again and again holds the files of two, however often" {
+    // The lowest free descriptor says about how many are open.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("");
+    defer s.deinit();
+    var d = try s.repo("ours", &.{});
+    defer d.close(io);
+    try s.fx.gitIn(d, &.{ "config", "lfs.ssh.automultiplex", "true" });
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    const server = try t.openServer(s.fx, &repo);
+    defer server.deinit(io);
+    const transfer = (try server.client.sshTransfer(io, .download)).?;
+    var free_after_one: Io.File.Handle = undefined;
+    for (0..12) |i| {
+        {
+            var line = try transfer.connection(io, 0);
+            defer line.deinit(io);
+            line.value().ended = true;
+        }
+        if (i != 1 and i != 11) continue;
+        const probe = try d.openFile(io, ".git/config", .{});
+        defer probe.close(io);
+        // Ten conversations kept open would hold thirty pipes; the holes
+        // one leaves are fewer than twelve.
+        if (i == 1) free_after_one = probe.handle else try testing.expect(probe.handle < free_after_one + 12);
     }
 }
 

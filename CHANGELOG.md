@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `relic_lfs.server.Transfer.Session` has the field `shared`, without a default. Migration: a caller that builds a session itself passes `repo.Repository.sharedPermissions()`.
+- `relic_lfs.ssh.Transfer.OpenOptions` has the field `again`, without a default: how a connection in the first's place is started. Migration: pass the invocation that asks ssh to share nothing.
 
 ### Added
 
@@ -173,6 +174,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An empty `lfs.storage`, or one with no value, is git-lfs's default store, `.git/lfs`; objects were looked for, and written, at the root of the file system.
 - `relic_lfs.locks` names the ref git-lfs names when `Options.ref` is null: `branch.<name>.merge` where `push.default` has the branch push there, and `HEAD` when it is detached. Each now shows the locks the other listed.
 - Git LFS locks taken, given back or listed at the same time, by several tasks or processes, are all kept in the lock cache; the last to write lost the others', and a file whose lock was held was made read-only.
+- Over git-lfs-transfer, a connection started in place of one that broke is closed as soon as it breaks too; each kept its ssh process and pipes until the client closed.
 
 ## [0.31.1] - 2026-12-23
 
