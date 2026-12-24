@@ -40,6 +40,8 @@ pub const Error = error{
 } || Allocator.Error;
 
 const Item = struct {
+    /// As it was given; empty for the one `parse` adds where each excludes.
+    given: []const u8,
     match: []const u8,
     nowildcard_len: usize,
     exclude: bool,
@@ -390,10 +392,10 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
             try .compile(a, match[nowildcard_len..], .{ .pathname = glob, .case_fold = icase })
         else
             null;
-        try items.append(a, .{ .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher });
+        try items.append(a, .{ .given = try a.dupe(u8, spec), .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher });
     }
     // only exclusions: everything else is named, as git adds `:/`
-    if (all_exclude) try items.append(a, .{ .match = "", .nowildcard_len = 0, .exclude = false, .icase = false, .glob = false, .literal = false, .top = false, .onestar = false, .matcher = null });
+    if (all_exclude) try items.append(a, .{ .given = "", .match = "", .nowildcard_len = 0, .exclude = false, .icase = false, .glob = false, .literal = false, .top = false, .onestar = false, .matcher = null });
     return .{ .arena = arena, .items = items.items, .has_exclude = has_exclude };
 }
 

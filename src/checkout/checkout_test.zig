@@ -1513,6 +1513,8 @@ const Under = struct {
     deletions: bool = true,
     /// Refused, naming this path.
     refused: ?[]const u8 = null,
+    /// Refused as naming nothing, as it was given.
+    unmatched: ?[]const u8 = null,
 };
 
 fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
@@ -1551,10 +1553,11 @@ fn expectStagedAsGit(gpa: std.mem.Allocator, io: Io, case: Under) !void {
             .refusal = &refusal,
             .programs = null,
         });
-        if (case.refused) |path| {
-            try expect.equal(@as(u8, 128), git.code);
-            try expect.failure(error.UnsafePath, result);
+        try expect.equal(case.refused != null or case.unmatched != null, git.code == 128);
+        if (case.refused orelse case.unmatched) |path| {
+            try expect.failure(if (case.refused != null) error.UnsafePath else error.PathspecUnmatched, result);
             try std.testing.expectEqualStrings(path, refusal.path());
+            if (case.unmatched != null) try std.testing.expect(std.mem.find(u8, git.stderr, path) != null);
         } else {
             _ = try result;
             try locked.commit(io);
@@ -1668,6 +1671,60 @@ test "pathspecs are staged as git add stages them: globs, exclusions and several
     };
     if (builtin.target.os.tag == .windows) return;
     try expectStagedAsGit(gpa, io, .{ .mine = &.{.{ .link = "ln" }}, .prefix = "keep", .also = &.{"ln/x"}, .refused = "ln" });
+}
+
+test "a path that matches nothing refuses the add and is named, and one that names what is not staged does not, as git add has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const base = [_]Step{
+        .{ .file = "a" },
+        .{ .file = "gone" },
+        .{ .file = "d/x" },
+        .{ .text = .{ .path = ".gitignore", .bytes = "*.o\n" } },
+    };
+    const mine = [_]Step{
+        .{ .text = .{ .path = "a", .bytes = "changed\n" } },
+        .{ .remove = "gone" },
+        .{ .file = "x.new" },
+        .{ .file = "z.o" },
+        .{ .file = "e/z.o" },
+    };
+    const cases = [_]Under{
+        .{ .prefix = "nosuch", .unmatched = "nosuch" },
+        .{ .prefix = "a", .also = &.{ "nosuch", "nor/this" }, .unmatched = "nosuch" },
+        .{ .prefix = "a", .also = &.{ "gone", "*.zz" }, .unmatched = "*.zz" },
+        .{ .prefix = "a/", .unmatched = "a/" },
+        .{ .prefix = "a/b", .unmatched = "a/b" },
+        .{ .prefix = ":(top)nosuch", .unmatched = ":(top)nosuch" },
+        .{ .prefix = ":!a", .also = &.{"nosuch"}, .unmatched = "nosuch" },
+        // What is ignored is found by its own name only.
+        .{ .prefix = "*.o", .unmatched = "*.o" },
+        .{ .prefix = ":(icase)Z.O", .unmatched = ":(icase)Z.O" },
+        .{ .prefix = "z.o" },
+        .{ .prefix = "a", .also = &.{"z.o"} },
+        // So is a directory with nothing to stage.
+        .{ .prefix = "e*", .unmatched = "e*" },
+        .{ .prefix = "e" },
+        .{ .prefix = "e/" },
+        // A file of the index counts though an exclusion takes it back, and
+        // a new one does not.
+        .{ .prefix = "a*", .also = &.{":!a"} },
+        .{ .prefix = "*.new", .also = &.{":!x.new"}, .unmatched = "*.new" },
+        .{ .prefix = "gone" },
+        .{ .prefix = "gone", .deletions = false },
+        .{ .prefix = "d" },
+        .{ .prefix = "x*" },
+        .{ .prefix = ":!a" },
+        .{ .prefix = ":(top)" },
+    };
+    for (cases) |case| {
+        var each = case;
+        each.base = &base;
+        each.mine = &mine;
+        errdefer std.debug.print("git add {s}, and {d} more\n", .{ case.prefix, case.also.len });
+        try expectStagedAsGit(gpa, io, each);
+    }
+    try expectStagedAsGit(gpa, io, .{ .mine = &.{.{ .repository = "lib" }}, .prefix = "lib/*" });
 }
 
 test "an untracked file in an ignored directory the index has files in is ignored, to status, list and add, as git has it" {
@@ -3414,6 +3471,16 @@ test "add --resolved stages the resolved conflicts and nothing else, and refuses
         defer paths.deinit();
         var outcome = try worktree.addResolved(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .paths = if (case.prefix.len == 0) null else &paths, .programs = null });
         defer outcome.deinit();
+        for ([_][]const u8{ "nosuch", "*.nosuch" }) |given| {
+            var nothing = try pathspec.parse(gpa, &.{ "a.txt", given });
+            defer nothing.deinit();
+            var refusal: worktree.Refusal = .{};
+            try expect.failure(error.PathspecUnmatched, worktree.addResolved(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .paths = &nothing, .refusal = &refusal, .programs = null }));
+            try std.testing.expectEqualStrings(given, refusal.path());
+            var said = try theirs.capture(io, &.{ "add", "--resolved", "a.txt", given });
+            defer said.deinit(gpa);
+            try expect.equal(@as(u8, 128), said.code);
+        }
         if (outcome.unresolved.len == 0) try locked.commit(io);
 
         expect.equal(ran.code != 0, outcome.unresolved.len != 0) catch |err| {

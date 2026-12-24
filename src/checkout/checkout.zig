@@ -81,6 +81,10 @@ pub const Error = error{
     /// gitlink for it would have nothing to record. git's `add` stops there
     /// too. `AddOptions.refusal` says which.
     NoCommitCheckedOut,
+    /// One of `AddOptions.paths` names no file on the disk and none of the
+    /// index: git's "pathspec did not match any files". `AddOptions.refusal`
+    /// says which, as it was given.
+    PathspecUnmatched,
     /// A tracked file the update changes or removes has changes of its own
     /// in the working tree: git's "your local changes would be
     /// overwritten". `Obstructions` lists them.
@@ -294,7 +298,10 @@ pub const AddOptions = struct {
     /// Each is staged as a walk of the whole tree would stage it: under the
     /// ignore and attribute files of every directory above it, an ignored
     /// one not at all, a submodule as its commit. One past a symbolic link,
-    /// or in a submodule, is `error.UnsafePath`, as git refuses it.
+    /// or in a submodule, is `error.UnsafePath`, as git refuses it. One that
+    /// names nothing is `error.PathspecUnmatched`, and nothing is staged; an
+    /// ignored file or an empty directory given by its name is something,
+    /// though it is not staged.
     paths: ?*const pathspec.Pathspec = null,
     /// The permission to run the filter programs `rules.filters` names.
     programs: ?program.Programs,
@@ -302,7 +309,8 @@ pub const AddOptions = struct {
     filter_report: ?*filter.Report = null,
     /// Where the path is written when a repository inside the working tree
     /// stops the walk with `error.NoCommitCheckedOut`, or the link or the
-    /// submodule one of `paths` is past, with `error.UnsafePath`.
+    /// submodule one of `paths` is past, with `error.UnsafePath`, or the
+    /// first of `paths` that names nothing, with `error.PathspecUnmatched`.
     refusal: ?*Refusal = null,
 };
 
@@ -352,8 +360,8 @@ pub const CheckoutMode = union(enum) {
     /// `git checkout <branch>`, `read-tree -m -u <old> <new>`: a move from
     /// the tree the index and the working tree stand on, `HEAD`'s; `null` is
     /// the empty tree, an unborn branch's or that of a clone nothing was
-    /// checked out in. What is staged otherwise than
-    /// that tree has it stays where the two trees agree, and is
+    /// checked out in. What is staged otherwise than that tree has it stays
+    /// where the two trees agree, and is
     /// `error.LocalChangesWouldBeOverwritten` where they do not, unless it
     /// is what the new tree has. `merge.three_way.fastForward` makes the
     /// same move with a repository's own settings.
@@ -496,6 +504,9 @@ fn addFrom(
     };
     if (scope.single()) |path| try walker.walkTo(path) else try walker.walk("", 0);
     try walker.takeSpelledOtherwise();
+    if (scope == .named) if (options.paths) |paths| {
+        try refuseUnmatched(arena_instance.allocator(), io, wt, .{ .index = index, .met = &seen, .fresh = fresh.items }, paths, options.refusal);
+    };
     if (filling) |open| {
         // Out of the errdefer's reach before it is closed, because closing
         // it releases it whether it succeeded or not.
@@ -655,6 +666,55 @@ fn refuseElsewhere(io: Io, wt: Io.Dir, index: *const Index, paths: *const pathsp
             return error.UnsafePath;
         }
     }
+}
+
+/// What a pathspec of an add may name besides a file on the disk.
+const Nameable = struct {
+    index: *const Index,
+    /// The paths the walk took, one it could not read among them.
+    met: ?*const std.StringHashMapUnmanaged(void) = null,
+    fresh: []const index_mod.Entry = &.{},
+};
+
+/// Refuse a pathspec that names nothing, as `git add` dies on one before it
+/// stages anything. One without a wildcard names what the disk has there,
+/// ignored or not. A file a sparse directory stands for is not looked for,
+/// nor by git.
+fn refuseUnmatched(arena: Allocator, io: Io, wt: Io.Dir, among: Nameable, paths: *const pathspec.Pathspec, refusal: ?*Refusal) Error!void {
+    const seen = try arena.alloc(pathspec.How, paths.items.len);
+    var all = true;
+    for (paths.items, seen) |item, *how| {
+        how.* = if (item.exclude or item.match.len == 0 or (!item.glob and !item.icase and try isOnDisk(io, wt, item.match))) .exactly else .none;
+        if (how.* == .none) all = false;
+    }
+    if (all) return;
+    for (among.index.entries.items) |entry| _ = paths.howSeen(entry.path, .{ .directory = entry.mode == .gitlink }, seen);
+    if (among.met) |met| {
+        var it = met.keyIterator();
+        while (it.next()) |path| _ = paths.howSeen(path.*, .{}, seen);
+    }
+    for (among.fresh) |entry| if (entry.mode == .gitlink) {
+        _ = paths.howSeen(try arena.print("{s}/", .{entry.path}), .{}, seen);
+    };
+    for (paths.items, seen) |item, how| if (how == .none) {
+        if (refusal) |r| r.set(null, item.given);
+        return error.PathspecUnmatched;
+    };
+}
+
+/// Whether the working tree has `path`, a pathspec's: `dir/` is a directory
+/// only, and one that leads out of the tree names nothing in it.
+fn isOnDisk(io: Io, wt: Io.Dir, path: []const u8) Error!bool {
+    const name = std.mem.trimEnd(u8, path, "/");
+    if (name.len == 0 or path[0] == '/') return false;
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    const found = (fs.statAt(io, wt, name) catch |err| switch (err) {
+        // No file here can be called so, as `*.txt` on Windows.
+        error.BadPathName, error.NameTooLong => return false,
+        else => |e| return e,
+    }) orelse return false;
+    return name.len == path.len or found.kind == .directory;
 }
 
 const Walker = struct {
@@ -3621,7 +3681,8 @@ pub const ResolvedOutcome = struct {
 /// names staged as `addAll` stages it, its file or its removal,
 /// and nothing else, so a local change elsewhere stays unstaged. A regular
 /// file with a line that is a conflict marker of its `conflict-marker-size`
-/// (seven unless set) stages nothing at all.
+/// (seven unless set) stages nothing at all, and so does a path that names
+/// nothing, `error.PathspecUnmatched`.
 pub fn addResolved(
     gpa: Allocator,
     io: Io,
@@ -3632,6 +3693,7 @@ pub fn addResolved(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (options.paths) |paths| try refuseUnmatched(arena, io, wt, .{ .index = inputs.index }, paths, options.refusal);
     var unmerged: std.ArrayList([]const u8) = .empty;
     for (inputs.index.entries.items) |entry| {
         if (entry.stage == 0) continue;

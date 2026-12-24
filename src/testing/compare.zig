@@ -161,7 +161,7 @@ const Pair = struct {
         // the index is then as git's own refusal leaves it.
         const brought_back = changed and op.autostashes() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
         if (changed and !brought_back) return error.ChangedByRefusal;
-        const same_end = relic == git or !op.answersAsGit();
+        const same_end = op.endsAsGit(relic, git, said.code);
         // Both refused, and relic's is as it was. git's is what git made
         // of its half, which nobody has to copy. Where git refused
         // before it stashed the two are no longer the same.
