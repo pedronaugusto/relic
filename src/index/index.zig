@@ -1376,14 +1376,25 @@ pub const Index = struct {
 
     /// The entries under the directory `dir`, which must not end in a slash.
     pub fn under(index: *const Index, dir: []const u8) []const Entry {
-        var buf: [4096]u8 = undefined;
-        if (dir.len + 1 > buf.len) return &.{};
-        @memcpy(buf[0..dir.len], dir);
-        buf[dir.len] = '/';
-        const start = index.position(buf[0 .. dir.len + 1], 0);
         // The byte after the slash sorts after everything under it.
-        buf[dir.len] = '/' + 1;
-        return index.entries.items[start..index.position(buf[0 .. dir.len + 1], 0)];
+        return index.entries.items[index.positionAfter(dir, '/')..index.positionAfter(dir, '/' + 1)];
+    }
+
+    /// `position` of the path that is `dir` and then `byte`.
+    fn positionAfter(index: *const Index, dir: []const u8, byte: u8) usize {
+        var lo: usize = 0;
+        var hi: usize = index.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const path = index.entries.items[mid].path;
+            const before = switch (std.mem.order(u8, path[0..@min(path.len, dir.len)], dir)) {
+                .lt => true,
+                .gt => false,
+                .eq => path.len == dir.len or path[dir.len] < byte,
+            };
+            if (before) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
 
     /// Errors from `add` and `addMany`.

@@ -186,6 +186,7 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         .show_ignored_too = show_ignored_too,
         .mode_matching = show_ignored_too and options.ignored == .keep,
         .skip_nested = options.force != .nested_repositories,
+        .max_depth = repo.objectDatabase().maxTreeDepth(),
     };
     defer walk.entries.deinit(gpa);
     defer walk.ignored.deinit(gpa);
@@ -201,6 +202,7 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         .dry_run = options.dry_run,
         .keep_nested = options.force != .nested_repositories,
         .precompose = precompose,
+        .max_depth = walk.max_depth,
         .out = options.out,
         .quote_fully = quote_fully,
         .cwd = try cwdUnder(a, io, wt),
@@ -273,11 +275,13 @@ const Walk = struct {
     mode_matching: bool,
     /// `DIR_SKIP_NESTED_GIT`.
     skip_nested: bool,
+    /// How deep a directory may be: `core.maxTreeDepth`, as for a tree.
+    max_depth: u32,
     entries: std.ArrayList([]const u8) = .empty,
     ignored: std.ArrayList([]const u8) = .empty,
 
     fn readDirectory(w: *Walk, base: []const u8, depth: u32, excluded: bool) Error!State {
-        if (depth > 256) return error.TreeTooDeep;
+        if (depth > w.max_depth) return error.TreeTooDeep;
         var dir = if (base.len == 0) w.wt.get() else w.wt.get().openDir(w.io, base, .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return .none,
@@ -518,6 +522,7 @@ const Remover = struct {
     keep_nested: bool,
     /// `core.precomposeUnicode` on macOS: names read composed.
     precompose: bool,
+    max_depth: u32,
     out: ?*Io.Writer,
     quote_fully: bool,
     cwd: ?[]const u8,
@@ -550,7 +555,7 @@ const Remover = struct {
     /// false when something stayed. What went is printed only then: a
     /// directory that went whole is printed by its parent, as one line.
     fn removeDirectory(r: *Remover, path: *std.ArrayList(u8), gone: *bool, depth: u32) Error!void {
-        if (depth > 256) return error.TreeTooDeep;
+        if (depth > r.max_depth) return error.TreeTooDeep;
         gone.* = true;
         const original_len = path.items.len;
         const bare = std.mem.trimEnd(u8, path.items, "/");

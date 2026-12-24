@@ -738,7 +738,7 @@ const Walker = struct {
     }
 
     fn walk(w: *Walker, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > w.db.maxTreeDepth()) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(w.io, w.wt.get(), dir_path)) orelse return;
         defer opened.deinit(w.io);
         const dir = opened.borrow().*;
@@ -1884,7 +1884,7 @@ const StatusScan = struct {
     }
 
     fn walk(s: *StatusScan, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(s.io, s.wt.get(), dir_path)) orelse return;
         defer opened.deinit(s.io);
         const dir = opened.borrow().*;
@@ -2045,6 +2045,7 @@ const StatusScan = struct {
     /// is one entry, when it holds anything at all; under `all` each file
     /// in it is, though a repository in it is still one.
     fn ignoredDirectory(s: *StatusScan, path: []const u8, as_directory: []const u8, depth: u32) Error!void {
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         if (try gitlink.isRepository(s.gpa, s.io, s.wt.get(), path)) return s.record(as_directory, .ignored);
         if (s.options.untracked == .normal) {
             if (try s.holdsAnything(path, depth + 1)) try s.record(as_directory, .ignored);
@@ -2085,7 +2086,7 @@ const StatusScan = struct {
     /// nothing but ignored paths, by its name. A repository inside counts
     /// as untracked content, whatever it holds, and is not looked into.
     fn classify(s: *StatusScan, path: []const u8, depth: u32, ignored: *std.ArrayList([]const u8)) Error!bool {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         const ignore_mark = if (s.options.rules.ignore) |rules| rules.mark() else null;
         if (s.options.rules.ignore) |rules| try ignore.addDirectory(rules, s.io, s.wt.get(), path);
         defer if (ignore_mark) |at| s.options.rules.ignore.?.popTo(at);
@@ -2132,7 +2133,7 @@ const StatusScan = struct {
     /// Whether `path` holds a file, or a repository, anywhere below it: an
     /// ignored directory that holds nothing is not listed.
     fn holdsAnything(s: *StatusScan, path: []const u8, depth: u32) Error!bool {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         var names = try s.readNames(path);
         defer names.deinit(s.gpa);
         for (names.items) |item| {
@@ -5110,7 +5111,7 @@ const ListScan = struct {
     out: *std.ArrayList([]const u8),
 
     fn walk(s: *ListScan, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > object.max_tree_depth) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(s.io, s.wt.get(), dir_path)) orelse return;
         defer opened.deinit(s.io);
         const dir = opened.borrow().*;

@@ -2226,7 +2226,7 @@ test "a directory that staging cannot open is not reported as deleted" {
     try std.testing.expect(staged.find("blocked/file") != null);
 }
 
-test "a filesystem walk that reaches its depth limit refuses a partial result" {
+test "a working tree is read as deep as core.maxTreeDepth lets a tree be, and no partial result comes from a deeper one" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var folder = std.testing.tmpDir(.{ .iterate = true });
@@ -2237,13 +2237,46 @@ test "a filesystem walk that reaches its depth limit refuses a partial result" {
     var private = std.testing.tmpDir(.{ .iterate = true });
     defer private.cleanup();
     try private.dir.createDirPath(io, "objects");
-    var db = try odb_mod.Odb.open(gpa, io, private.dir, .sha1, .{});
+    var db = try odb_mod.Odb.open(gpa, io, private.dir, .sha1, .{ .max_tree_depth = 64 });
     defer db.deinit(io);
     var staged = index_mod.Index.initEmpty(gpa, .sha1);
     defer staged.deinit();
     try expect.failure(error.TreeTooDeep, worktree.addAll(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null }));
     try expect.failure(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .head_tree = null, .programs = null }));
-    try expect.failure(error.TreeTooDeep, worktree.list(gpa, io, folder.dir, &staged, .folder(null, null, .{ .without = &.{} })));
+    for ([_]worktree.StatusOptions.Untracked{ .normal, .all }) |untracked| {
+        try expect.failure(error.TreeTooDeep, worktree.status(gpa, io, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .head_tree = null, .programs = null, .untracked = untracked }));
+    }
+
+    // git's default is 2048.
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, path, "deep\n");
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const rules: worktree.Rules = .folder(null, null, .{ .without = &.{} });
+    const inputs: worktree.Inputs = .{ .index = &index, .db = repo.objectDatabase() };
+    {
+        var listed = try worktree.list(gpa, io, git.dir, &index, rules);
+        defer listed.deinit();
+        try expect.equal(1, listed.paths.len);
+        try std.testing.expectEqualStrings(path, listed.paths[0]);
+        var found = try worktree.status(gpa, io, git.dir, inputs, .{ .rules = rules, .head_tree = null, .programs = null, .untracked = .normal });
+        defer found.deinit();
+        try expect.equal(1, found.entries.len);
+        try std.testing.expectEqualStrings("d/", found.entries[0].path);
+    }
+    _ = try worktree.addAll(gpa, io, git.dir, inputs, .{ .rules = rules, .programs = null });
+    const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
+    try git.exec(io, &.{ "add", "-A" });
+    const theirs = try git.line(io, &.{"write-tree"});
+    defer gpa.free(theirs);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    try std.testing.expectEqualStrings(theirs, tree.hex(&hex));
+    var after = try worktree.status(gpa, io, git.dir, inputs, .{ .rules = rules, .head_tree = tree, .programs = null });
+    defer after.deinit();
+    try expect.equal(0, after.entries.len);
 }
 
 test "status and listing refuse a directory they could not read" {
