@@ -801,6 +801,8 @@ pub const LockFile = struct {
     file_writer: Io.File.Writer,
     sync: Sync,
     sync_directory: bool,
+    /// How many bytes `settle` last made durable; null before it has.
+    settled: ?u64 = null,
     /// Whether the new bytes are the file. A `commit` that then fails to
     /// sync the directory fails with this set: the rename stands, and only
     /// its surviving a power cut is not known.
@@ -930,19 +932,28 @@ pub const LockFile = struct {
         lock.writer().writeByte(byte) catch |err| return lock.failure(err);
     }
 
+    /// Flush, and make the bytes written so far as durable as `commit` makes
+    /// them, the target still as it was. A commit that has to be made under
+    /// another lock then holds that one for a rename and not for a sync.
+    pub fn settle(lock: *LockFile, io: Io) Self.CommitError!void {
+        lock.file_writer.interface.flush() catch |err| return lock.failure(err);
+        if (lock.settled) |bytes| if (bytes == lock.file_writer.pos) return;
+        try syncFile(io, lock.lock.file(), .{ .policy = lock.sync });
+        lock.settled = lock.file_writer.pos;
+    }
+
     /// Flush, make durable, close and rename over the target. After this the
     /// lock is gone and the new bytes are the file. After a failure
     /// `finished` says whether they are.
     pub fn commit(lock: *LockFile, io: Io) Self.CommitError!void {
         aegis.assert.invariant(!lock.finished, "a lock is committed once");
-        lock.file_writer.interface.flush() catch |err| return lock.failure(err);
         // The lock's own descriptor is synced before the rename, which is the
         // step that prevents every corruption the field reports: an empty
         // ref, a truncated index, a zero-length loose object. A batch differs
         // from a per-file sync in what happens at the end of the batch, not
         // here. A commit that fails before the name is visible leaves the
         // lock to `deinit`, which gives it up.
-        try syncFile(io, lock.lock.file(), .{ .policy = lock.sync });
+        try lock.settle(io);
         _ = try lock.lock.commit(io, .{ .level = .none });
         lock.finished = true;
         if (lock.sync_directory) {

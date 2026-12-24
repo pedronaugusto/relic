@@ -159,6 +159,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
+- **Reftable: every ref and reflog could be lost.** A table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`. A `git pack-refs --auto` or `refs.Store.pack` beside it took the merged table for an old one and removed it, and the list then named a table that was gone.
 
 ## [0.31.1] - 2026-12-23
 

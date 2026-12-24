@@ -1018,3 +1018,69 @@ test "a table whose list was never put in place is not left behind" {
     }
     try expectWholeStack(gpa, io, tmp.dir, 3, false);
 }
+
+/// The base, where another process runs `git pack-refs --auto` twice while a
+/// compaction is in hand: as the merged table's file is made, and as each
+/// directory sync begins.
+const PackedMeanwhile = shakedown.Layer(struct { packs: usize = 0, refused: usize = 0, other: *repo_mod.Repository }, .{ .dirDeleteFile = packAtDelete, .dirOpenDir = packAtSync });
+
+fn packMeanwhile(l: *PackedMeanwhile) void {
+    const store = l.state.other.refStore();
+    if (store.pack(std.testing.allocator, l.base, .{ .auto = true, .objects = l.state.other.refObjects(), .hooks = null })) |_| {
+        l.state.packs += 1;
+    } else |err| switch (err) {
+        // The list is locked: the compaction is putting its table in place.
+        error.LockHeld => l.state.refused += 1,
+        else => std.debug.panic("the other process's pack: {t}", .{err}),
+    }
+}
+
+fn packAtDelete(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8) Io.Dir.DeleteFileError!void {
+    const l = PackedMeanwhile.of(userdata);
+    if (std.mem.endsWith(u8, name, ".ref~pid.lock")) packMeanwhile(l);
+    return l.base.vtable.dirDeleteFile(l.base.userdata, dir, name);
+}
+
+fn packAtSync(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+    const l = PackedMeanwhile.of(userdata);
+    if (std.mem.eql(u8, name, ".")) packMeanwhile(l);
+    return l.base.vtable.dirOpenDir(l.base.userdata, dir, name, options);
+}
+
+test "a table being merged is no table to a pack beside it, which cleans up what no list names" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    const store = repo.refStore();
+    try store.pack(gpa, io, .{ .objects = repo.refObjects(), .hooks = null });
+    // Each table is more than twice the one after it, so the other process
+    // finds nothing to merge and goes on to its cleaning.
+    for ([_]usize{ 60, 12, 1 }, 0..) |count, table| {
+        var tx = repo.beginRefs(null);
+        defer tx.deinit(io);
+        for (0..count) |i| {
+            var name: [32]u8 = undefined;
+            try tx.create(try std.mem.print(&name, "refs/tags/{d}-{d:0>3}", .{ table, i }), .{ .direct = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1'))) });
+        }
+        try tx.commit(io, null);
+        // The first table takes the one before it in.
+        if (table == 0) try store.pack(gpa, io, .{ .objects = repo.refObjects(), .hooks = null });
+    }
+    try std.testing.expect(!try store.packRequired(gpa, io, .{ .auto = true, .objects = repo.refObjects(), .hooks = null }));
+
+    var other = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
+    defer other.deinit(io);
+    var between: PackedMeanwhile = .init(io, .{ .other = &other });
+    try reftablestack_mod.compactIn(gpa, between.io(), store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
+    try std.testing.expect(between.state.packs != 0);
+
+    try expectWholeStack(gpa, io, tmp.dir, 1, false);
+    var after = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
+    defer after.deinit(io);
+    var tags = try after.refStore().list(gpa, io, "refs/tags/");
+    defer tags.deinit();
+    try expect.equal(@as(usize, 73), tags.entries.len);
+}
