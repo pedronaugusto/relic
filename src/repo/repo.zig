@@ -2042,7 +2042,9 @@ pub const Repository = struct {
     /// Whether the repository is bare, as its own `core.bare` said when it
     /// was opened. Where that is not set, one opened by its git directory
     /// alone is. One that is not bare may still have no `workDirectory`:
-    /// a `.git` opened as it is, whose working tree is beside it.
+    /// a `.git` opened as it is, whose working tree is beside it. No other
+    /// level, include or `-c` has a say, where git lets one answer for a
+    /// repository it was given no working tree of.
     pub fn isBare(repo: *const Repository) bool {
         return repo.data().bareness.own;
     }

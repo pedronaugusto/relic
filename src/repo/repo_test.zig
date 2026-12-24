@@ -3026,14 +3026,14 @@ test "the working tree is where core.worktree says, and none where core.bare say
         .{ .config = "[core]\n\tworktree = ../gone\n", .fails = true },
         .{ .config = "[core]\n\tworktree = HEAD\n", .fails = true },
         .{ .config = "[core]\n\tworktree =\n", .fails = true },
-        // Only the repository's own files are asked, and the last of them
-        // that says decides.
+        // Only the repository's own files say where the working tree is,
+        // and the last of them that says decides.
         .{ .config = "[include]\n\tpath = named\n" },
         .{ .config = extension, .own = "[core]\n\tworktree = ../site\n" },
         .{ .config = extension, .own = "[core]\n\tbare = true\n" },
         .{ .config = extension ++ "[core]\n\tbare = true\n", .own = "[core]\n\tbare = false\n" },
     };
-    try git.writeFile(io, ".git/named", "[core]\n\tworktree = ../site\n\tbare = true\n");
+    try git.writeFile(io, ".git/named", "[core]\n\tworktree = ../site\n");
     for (cases, 0..) |case, i| {
         const text = try std.mem.concat(gpa, u8, &.{ if (case.unsaid) unsaid else start, case.config });
         defer gpa.free(text);
