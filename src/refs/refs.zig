@@ -2494,11 +2494,15 @@ pub const Transaction = struct {
             try tx.reserve(chain.items.len - 1);
             const target_at = tx.edits.items.len;
             const final_name = try tx.ownName(final);
+            // Its words go with the edit, which every log line on the way
+            // takes them from.
+            tx.edits.items[i].message = null;
             tx.place(.{
                 .name = final_name.name,
                 .ref = final_name.ref,
                 .new = e.new,
                 .expected = e.expected,
+                .message = e.message,
                 .untold_old = e.untold_old,
                 .origin = i,
             });
