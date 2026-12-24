@@ -179,6 +179,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A ref a fetch cannot write, its name in conflict with another's or its lock held, is the only one left: the others and `FETCH_HEAD` are written, as git writes them. The fetch stopped there, and every later one stopped at the same ref.
 - `pull` with refspecs and a `null` remote rebases as it merges, from the branch's own remote. It panicked when the configuration asked for a rebase.
 - A push refuses a short name that is both a branch and a tag, as its source, its destination or what it deletes (`error.AmbiguousRefspec`), as git does. It took the tag.
+- A push to a name the remote does not have, not under `refs/`, is refused (`error.DestinationNotFullRefname`) unless its source is a branch or a tag, as git refuses it. A detached `HEAD`, an object's name or a remote-tracking ref made a branch of it.
 
 ## [0.31.1] - 2026-12-23
 

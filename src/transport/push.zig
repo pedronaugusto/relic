@@ -1267,7 +1267,13 @@ fn listedValue(gpa: Allocator, io: Io, repo: *Repository, entry: refs_mod.Named)
     return resolved.oid;
 }
 
-const Source = struct { name: ?[]const u8, oid: Oid };
+const Source = struct {
+    name: ?[]const u8,
+    oid: Oid,
+    /// The ref `name` ends at, itself when it is not symbolic: what the
+    /// source is a branch or a tag by.
+    ends_at: ?[]const u8 = null,
+};
 
 /// What a push source names here: `HEAD`, a ref as git abbreviates it, or
 /// an object name.
@@ -1279,7 +1285,7 @@ fn resolveSource(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, lo
                 defer gpa.free(target);
                 const resolved = (try repo.refStore().resolve(gpa, io, target)) orelse return error.SourceNotFound;
                 defer gpa.free(resolved.name);
-                return .{ .name = try arena.dupe(u8, target), .oid = resolved.oid };
+                return .{ .name = try arena.dupe(u8, target), .oid = resolved.oid, .ends_at = try arena.dupe(u8, resolved.name) };
             },
             .direct => |oid| return .{ .name = null, .oid = oid },
         }
@@ -1287,7 +1293,7 @@ fn resolveSource(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, lo
     if (try matchOne(text, local_names)) |name| {
         const resolved = (try repo.refStore().resolve(gpa, io, name)) orelse return error.SourceNotFound;
         defer gpa.free(resolved.name);
-        return .{ .name = name, .oid = resolved.oid };
+        return .{ .name = name, .oid = resolved.oid, .ends_at = try arena.dupe(u8, resolved.name) };
     }
     if (text.len == repo.objectFormat().hexLen()) {
         const oid = Oid.parse(repo.objectFormat(), text) catch return error.SourceNotFound;
@@ -1351,17 +1357,13 @@ fn matchRefs(
             const dst_text = spec.dst orelse break :blk src.name orelse return error.DestinationNotFullRefname;
             if (std.mem.startsWith(u8, dst_text, "refs/")) break :blk try arena.dupe(u8, dst_text);
             if (try matchOne(dst_text, remote_names.items)) |found| break :blk found;
-            // Guessed from the source, as git guesses it.
-            if (src.name) |name| {
-                if (std.mem.startsWith(u8, name, "refs/heads/")) break :blk try arena.print("refs/heads/{s}", .{dst_text});
-                if (std.mem.startsWith(u8, name, "refs/tags/")) break :blk try arena.print("refs/tags/{s}", .{dst_text});
-            }
-            const header = try repo.objectDatabase().readHeader(io, src.oid);
-            switch (header.type) {
-                .commit => break :blk try arena.print("refs/heads/{s}", .{dst_text}),
-                .tag => break :blk try arena.print("refs/tags/{s}", .{dst_text}),
-                else => return error.DestinationNotFullRefname,
-            }
+            // git's `guess_ref`: a branch from a branch, a tag from a tag.
+            // From anything else, a detached `HEAD` or an object's name, a
+            // new name is not made up, however it was meant.
+            const from = src.ends_at orelse return error.DestinationNotFullRefname;
+            if (std.mem.startsWith(u8, from, "refs/heads/")) break :blk try arena.print("refs/heads/{s}", .{dst_text});
+            if (std.mem.startsWith(u8, from, "refs/tags/")) break :blk try arena.print("refs/tags/{s}", .{dst_text});
+            return error.DestinationNotFullRefname;
         };
         if (!ref_names.checkFormat(dst, .{})) return error.DestinationNotFullRefname;
         const under_refs = src.name != null and !std.mem.eql(u8, spec.src, "HEAD");
@@ -1821,6 +1823,29 @@ test "a short name that is a branch and a tag is refused, to push, to push to an
     var one = try twins.pushBoth(&.{ "origin", "feature" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{"feature"} });
     defer one.deinit();
     try testing.expectEqualStrings("refs/heads/feature", one.refs[0].remote_ref);
+}
+
+test "a new name on the remote is guessed from a branch or a tag alone, as git push guesses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = try PushTwins.init(gpa, io);
+    defer twins.deinit();
+    try inBothWorks(&twins, &.{ "symbolic-ref", "refs/remotes/link", "refs/heads/main" });
+    // Through a symbolic ref, the branch it ends at.
+    var linked = try twins.pushBoth(&.{ "origin", "link:linked", "HEAD:headed", "refs/tags/v2:v3" }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{ "link:linked", "HEAD:headed", "refs/tags/v2:v3" } });
+    defer linked.deinit();
+    for (linked.refs) |r| try expect.equal(RefResult.Status.ok, r.status);
+
+    var work = try twins.root.borrow().dir.openDir(io, "work-git", .{});
+    defer work.close(io);
+    const tip = try twins.gitOut(work, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    const by_oid = try gpa.print("{s}:brandnew", .{std.mem.trimEnd(u8, tip, "\n")});
+    defer gpa.free(by_oid);
+    try inBothWorks(&twins, &.{ "checkout", "-q", "--detach" });
+    for ([_][]const u8{ "HEAD:brandnew", by_oid, "refs/remotes/origin/main:brandnew" }) |refspec| {
+        try twins.refusedBoth(&.{ "origin", refspec }, .{ .means = .none, .hooks = null, .who = test_who, .refspecs = &.{refspec} }, error.DestinationNotFullRefname);
+    }
 }
 
 test "git 2.56, a push to a URL moves the remote-tracking refs of the one configured remote pushing there, as git's push moves them" {
