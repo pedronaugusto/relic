@@ -995,7 +995,8 @@ pub const Index = struct {
             if (e.isSparseDirectory() != trailing_slash) return error.InvalidSparseDirectory;
             if (e.isSparseDirectory() and (!index.sparse or e.stage != 0)) return error.InvalidSparseDirectory;
         }
-        if (!index.was_split) {
+        const overlay = if (index.split) |split| split.base != null else false;
+        if (!overlay) {
             for (index.entries.items) |e| {
                 if (e.path.len == 0) return error.InvalidEntryPath;
             }
@@ -1738,15 +1739,19 @@ pub const Index = struct {
     /// git's `write_shared_index`: every entry written, with no extension
     /// but the offset tables `options.format` asks for, into `sharedindex.<hex>`
     /// in `git_dir`, named by its checksum, which becomes the split
-    /// index's base; each entry is then shared at its place. Returns the
-    /// new file's modification time, which is the time its expiry counts
-    /// from.
+    /// index's base; each entry is then shared at its place. The checksum is
+    /// taken even where `options.format.skip_hash` leaves out the main
+    /// file's: the file is found by it, and an all-zero name is no base at
+    /// all to a reader. Returns the new file's modification time, which is
+    /// the time its expiry counts from.
     pub fn writeShared(index: *Index, io: Io, git_dir: Io.Dir, options: FileOptions) Self.WriteError!Io.Timestamp {
         if (index.sparse) return error.SparseSplitIndex;
         try index.smudgeRacy(options.format);
         var bytes: Io.Writer.Allocating = .init(index.gpa);
         defer bytes.deinit();
-        index.writeBody(&bytes.writer, options.format, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
+        var format = options.format;
+        format.skip_hash = false;
+        index.writeBody(&bytes.writer, format, .{ .entries = index.entries.items, .extensions = false }) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };

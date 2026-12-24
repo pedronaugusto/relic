@@ -5,6 +5,7 @@
 //! reads relic's as its own.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const testgit = @import("../testing/git.zig");
 const fs = @import("../fs/fs.zig");
@@ -102,6 +103,45 @@ fn apply(theirs: *testgit.Repo, ours: *testgit.Repo, op: Op) !void {
         defer locked.deinit(io);
         _ = locked.index.remove(path);
         try locked.commit(io);
+    }
+}
+
+test "a split index keeps every entry where the index's checksum is skipped" {
+    for ([_][]const []const u8{
+        &.{ "core.splitIndex", "true", "index.skipHash", "true" },
+        &.{ "core.splitIndex", "true", "feature.manyFiles", "true" },
+    }) |settings| {
+        // Added whole, so the index relic splits is one no writer has split.
+        var repo = try fixture(&.{});
+        defer repo.deinit();
+        const before = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(before);
+        var at: usize = 0;
+        while (at < settings.len) : (at += 2) try repo.setConfig(io, settings[at], settings[at + 1]);
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+
+        // Twice: the second stands on what the first left.
+        for ([_][]const u8{ "a", "b" }) |path| {
+            var locked = try native.lockIndex(io);
+            defer locked.deinit(io);
+            try expect.equal(files.len, locked.index.entries.items.len);
+            locked.index.find(path).?.assume_valid = true;
+            try locked.commit(io);
+        }
+        const bytes = try repo.readFile(io, ".git/index");
+        defer gpa.free(bytes);
+        var written = try index_mod.Index.parse(gpa, .sha1, bytes);
+        defer written.deinit();
+        try std.testing.expect(written.hash_was_skipped);
+        try std.testing.expect(written.split.?.base != null);
+
+        var index = try native.openIndex(io);
+        defer index.deinit();
+        try expect.equal(files.len, index.entries.items.len);
+        const after = try repo.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
     }
 }
 

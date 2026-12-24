@@ -159,6 +159,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
+- A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: its shared file is named by its checksum, which is always taken. The all-zero name it was given reads as no shared file, so the next read found the index empty. git 2.56 loses the entries this way.
 
 ## [0.31.1] - 2026-12-23
 
