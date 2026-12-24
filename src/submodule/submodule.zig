@@ -38,7 +38,6 @@ const gitfile = @import("../discover.zig").gitfile;
 
 const std = @import("std");
 const aegis = @import("aegis");
-const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -61,6 +60,7 @@ const remote_mod = @import("../wire.zig").remote;
 const url_mod = @import("../wire.zig").url;
 const promisors = @import("../wire.zig").promisors;
 const three_way = @import("../merge/three_way.zig");
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 const branch_mod = @import("../commit/branch.zig");
 const merging = @import("../commit/merging.zig");
 const merge = @import("../merge/merge.zig");
@@ -556,37 +556,6 @@ fn setCoreWorktree(io: Io, repo: *const Repository, dir: Io.Dir, value: ?[]const
 // Layout
 //=========================================================================
 
-/// `target` relative to the directory `base`, both absolute and
-/// `/`-separated: `../` for each component of `base` below what the two
-/// share, then the rest of `target`. Two paths on different drives have
-/// nothing in common and the absolute path is the answer, as it is for git.
-fn relativePath(arena: Allocator, target: []const u8, base: []const u8) Allocator.Error![]const u8 {
-    var t = std.mem.tokenizeScalar(u8, target, '/');
-    var b = std.mem.tokenizeScalar(u8, base, '/');
-    var t_parts: std.ArrayList([]const u8) = .empty;
-    var b_parts: std.ArrayList([]const u8) = .empty;
-    while (t.next()) |part| try t_parts.append(arena, part);
-    while (b.next()) |part| try b_parts.append(arena, part);
-    var common: usize = 0;
-    while (common < t_parts.items.len and common < b_parts.items.len) : (common += 1) {
-        const same = if (builtin.target.os.tag == .windows)
-            std.ascii.eqlIgnoreCase(t_parts.items[common], b_parts.items[common])
-        else
-            std.mem.eql(u8, t_parts.items[common], b_parts.items[common]);
-        if (!same) break;
-    }
-    if (common == 0 and builtin.target.os.tag == .windows) return target;
-    var out: std.ArrayList(u8) = .empty;
-    for (b_parts.items[common..]) |_| try out.appendSlice(arena, "../");
-    for (t_parts.items[common..], 0..) |part, i| {
-        if (i > 0) try out.append(arena, '/');
-        try out.appendSlice(arena, part);
-    }
-    if (out.items.len == 0) return "./";
-    if (out.items[out.items.len - 1] == '/') out.items.len -= 1;
-    return out.items;
-}
-
 /// Point a working tree and a git directory at each other, the way git's
 /// `connect_work_tree_and_git_dir` does: `gitdir: <relative>` in the
 /// working tree's `.git` file, and `core.worktree` relative the other way.
@@ -599,11 +568,11 @@ fn connect(
     git_dir: Io.Dir,
     git_dir_abs: []const u8,
 ) Error!void {
-    const to_git_dir = try relativePath(arena, git_dir_abs, work_abs);
+    const to_git_dir = try gitfile.relativePath(arena, git_dir_abs, work_abs);
     // `gitfile.target` refuses a `.git` file with no path in it.
     aegis.assert.invariant(to_git_dir.len != 0, "the work tree and its git directory are two directories, so one is a path from the other");
     try gitfile.write(io, work, to_git_dir, repo.settings().hide_dot_files);
-    try setCoreWorktree(io, repo, git_dir, try relativePath(arena, work_abs, git_dir_abs));
+    try setCoreWorktree(io, repo, git_dir, try gitfile.relativePath(arena, work_abs, git_dir_abs));
 }
 
 /// Refuse a path that must never become a filesystem path, and one with a
@@ -1272,7 +1241,9 @@ pub const DeinitOutcome = struct {
 /// submodule is asked before anything is moved or removed, so a refusal
 /// leaves them all as they were. A `.git` directory inside a working tree
 /// that goes is moved into `modules/` first, as `absorbGitDirs` moves it,
-/// with those of the submodules inside.
+/// with those of the submodules inside. One no repository opens in, its
+/// `HEAD` damaged say, is `error.NotARepository`, `force` or not: it may be
+/// all there is of the history, and git stops there too.
 pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions) Self.Error!DeinitOutcome {
     var outcome: DeinitOutcome = .{};
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1289,6 +1260,7 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
     for (listing.entries) |entry| {
         if (entry.module == null) continue;
         try validatePath(io, wt, entry.path, entry.path, options.refusal, repo.settings().protect);
+        _ = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = entry.path }, options.refusal);
         if (options.force) continue;
         const on_disk = try fs.statAt(io, wt, entry.path);
         if (on_disk == null or on_disk.?.kind != .directory) continue;
@@ -1306,10 +1278,9 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
         const module = entry.module orelse continue;
         const on_disk = try fs.statAt(io, wt, entry.path);
         if (on_disk != null and on_disk.?.kind == .directory) {
-            const git_entry = try fs.statAt(io, wt, try arena.print("{s}/.git", .{entry.path}));
-            const in_place = git_entry != null and git_entry.?.kind == .directory;
+            const in_place = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = entry.path }, options.refusal);
             // `git rm -n` moves the ones nested in an absorbed submodule too.
-            if ((in_place or !options.force) and try gitlink.isRepository(gpa, io, wt, entry.path)) {
+            if (in_place or (!options.force and try gitlink.isRepository(gpa, io, wt, entry.path))) {
                 const absorbed = try absorbGitDirs(gpa, io, repo, .{ .paths = &.{entry.path}, .open = options.open, .refusal = options.refusal });
                 outcome.absorbed += absorbed.moved;
             }
@@ -1595,6 +1566,7 @@ fn absorbIn(
         const git_entry = (try fs.statAt(io, wt, dot_git)) orelse continue;
 
         if (git_entry.kind == .directory) {
+            _ = try inPlace(gpa, io, wt, .{ .path = entry.path, .display = display }, options.refusal);
             const module = entry.module orelse return refuse(options.refusal, display, "", error.NoSubmoduleMapping);
             try relocate(arena, io, repo, module, entry.path, display, options.refusal);
             outcome.moved += 1;
@@ -1622,6 +1594,21 @@ fn absorbIn(
         defer sub.deinit(io);
         try absorbIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome);
     }
+}
+
+/// A submodule's path in its superproject, and as a refusal names it.
+const Place = struct { path: []const u8, display: []const u8 };
+
+/// Whether the submodule's `.git` is a directory: its repository, in place.
+/// One no repository opens in is refused rather than moved or removed, as
+/// git dies there with the directory as it was.
+fn inPlace(gpa: Allocator, io: Io, wt: Io.Dir, at: Place, refusal: ?*Refusal) Error!bool {
+    const dot_git = try std.mem.concat(gpa, u8, &.{ at.path, "/.git" });
+    defer gpa.free(dot_git);
+    const found = try fs.statAt(io, wt, dot_git) orelse return false;
+    if (found.kind != .directory) return false;
+    if (!try gitlink.isRepository(gpa, io, wt, at.path)) return refuse(refusal, at.display, "", error.NotARepository);
+    return true;
 }
 
 /// Move `<path>/.git` to `modules/<name>` and connect the two.
@@ -2042,11 +2029,14 @@ pub const UpdateOptions = struct {
     /// failed `post-checkout`
     /// leaves the submodule checked out and is `error.HookRejected`, with
     /// how it failed in `hook_failure`, as git's `checkout -q` fails the
-    /// update with the hook's status. The caller of an operation on a
+    /// update with the hook's status. A hook that refuses, a ref's move, a
+    /// merge or a rebase, is `error.HookRejected` too and stops the update
+    /// there. The caller of an operation on a
     /// repository hands it a `*hooks.Runner`; a submodule's repository is
     /// opened here, so the update makes each one's. `null` runs none.
     hooks: ?hooks_mod.Options,
-    /// Filled in when a hook fails the update: see `hooks`.
+    /// Filled in when a hook fails the update, whichever runner it was run
+    /// by: see `hooks`. `refusal` says in which submodule.
     hook_failure: ?*hooks_mod.Failure = null,
     /// Where what git would print as a warning goes, as values: a
     /// submodule whose clone is tried again.
@@ -2236,6 +2226,39 @@ fn updateOne(
     defer if (runner) |*r| r.deinit();
     const hooks: ?*hooks_mod.Runner = if (runner) |*r| r else null;
 
+    const moved = bring(arena, gpa, io, repo, &sub, item, hooks, options, outcome, failed) catch |err| {
+        if (err == error.HookRejected) if (hooks) |r| hookStopped(options, display, &r.failure);
+        return err;
+    };
+    if (moved and options.recursive) {
+        try updateIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome, failed);
+    }
+}
+
+/// `failure`, unless no hook of its runner's stopped anything, as what
+/// stopped the update at the submodule `display`.
+fn hookStopped(options: UpdateOptions, display: []const u8, failure: *const hooks_mod.Failure) void {
+    if (failure.event().len == 0) return;
+    if (options.hook_failure) |out| out.* = failure.*;
+    if (options.refusal) |r| r.set(display, failure.event());
+}
+
+/// `sub`, open and with its `hooks`, brought to `item`'s commit by its
+/// strategy. Whether the update goes on into its own submodules: not where
+/// its checkout failed as git's exits 1, noted in `failed`.
+fn bring(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    repo: *Repository,
+    sub: *Repository,
+    item: *const Pending,
+    hooks: ?*hooks_mod.Runner,
+    options: UpdateOptions,
+    outcome: *UpdateOutcome,
+    failed: *Failed,
+) Error!bool {
+    const display = item.display;
     var strategy: gitmodules.Update = options.strategy orelse item.configured orelse .checkout;
     if (item.just_cloned) switch (strategy) {
         .merge, .rebase, .none => strategy = .checkout,
@@ -2244,48 +2267,52 @@ fn updateOne(
     const current: ?Oid = if (item.just_cloned)
         null
     else
-        (try headOf(gpa, io, &sub)) orelse return refuse(options.refusal, display, "HEAD", error.NoCurrentRevision);
-    const target = if (options.remote) try remoteTip(arena, gpa, io, repo, &sub, item, hooks, options) else item.recorded;
+        (try headOf(gpa, io, sub)) orelse return refuse(options.refusal, display, "HEAD", error.NoCurrentRevision);
+    const target = if (options.remote) try remoteTip(arena, gpa, io, repo, sub, item, hooks, options) else item.recorded;
 
     if (current == null or !current.?.eql(target) or options.force) {
-        var filters = try loadFilters(arena, gpa, io, &sub, options.filters);
+        var filters = try loadFilters(arena, gpa, io, sub, options.filters);
         defer if (filters) |*f| f.deinit(io);
         const using: Using = .{ .hooks = hooks, .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none };
-        try ensureCommit(arena, gpa, io, repo, &sub, item.module, target, display, hooks, options);
+        try ensureCommit(arena, gpa, io, repo, sub, item.module, target, display, hooks, options);
         switch (strategy) {
             .checkout => {
                 var refusal: Refusal = .{};
                 var own = options;
                 own.refusal = &refusal;
-                checkoutCommit(arena, gpa, io, &sub, target, current == null or options.force, display, using, own) catch |err| switch (err) {
+                const ran = checkoutCommit(arena, gpa, io, sub, target, current == null or options.force, display, using, own) catch |err| switch (err) {
                     // `git checkout` exiting 1: the update goes on, past
                     // this submodule's own.
-                    error.LocalModifications, error.HookRejected => {
+                    error.LocalModifications => {
                         try failed.items.append(gpa, .{ .err = err, .refusal = refusal });
-                        return;
+                        return false;
                     },
                     else => {
                         if (options.refusal) |r| r.* = refusal;
                         return err;
                     },
                 };
+                if (ran) |failure| {
+                    // As much an exit of 1.
+                    if (options.hook_failure) |out| out.* = failure;
+                    refusal.set(display, failure.event());
+                    try failed.items.append(gpa, .{ .err = error.HookRejected, .refusal = refusal });
+                    return false;
+                }
             },
-            .merge => try mergeCommit(arena, gpa, io, &sub, target, display, using, options),
-            .rebase => try rebaseOnto(arena, gpa, io, &sub, target, display, using, options),
-            .command => |command| try runUpdateCommand(arena, gpa, io, &sub, command, target, display, item.update_key, options),
+            .merge => try mergeCommit(arena, gpa, io, sub, target, display, using, options),
+            .rebase => try rebaseOnto(arena, gpa, io, sub, target, display, using, options),
+            .command => |command| try runUpdateCommand(arena, gpa, io, sub, command, target, display, item.update_key, options),
             .none => {
                 outcome.skipped += 1;
-                return;
+                return false;
             },
         }
         outcome.updated += 1;
     } else {
         outcome.unchanged += 1;
     }
-
-    if (options.recursive) {
-        try updateIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome, failed);
-    }
+    return true;
 }
 
 /// What a submodule is brought to its commit with: its own hooks and its
@@ -2320,11 +2347,18 @@ const NestedRun = struct {
         return each;
     }
 
-    /// Hand the caller's runner what its hooks said and which one failed.
+    /// Hand the caller's runner what its hooks said.
     fn report(n: *NestedRun) Error!void {
-        const own = if (n.own) |*own| own else return;
-        n.said.hooks.?.failure = own.failure;
         try lent_runner.takeOutput(&n.own, n.said.hooks);
+    }
+
+    /// The merge or the rebase of the submodule `display` failed with
+    /// `err`: what is returned, once the caller has been told what its
+    /// hooks said and which one stopped it.
+    fn stopped(n: *NestedRun, options: UpdateOptions, display: []const u8, err: Error) Error {
+        lent_runner.takeFailure(&n.own, n.said.hooks) catch |e| return e;
+        if (err == error.HookRejected) if (n.grants().hooks) |r| hookStopped(options, display, &r.failure);
+        return err;
     }
 };
 
@@ -2590,7 +2624,7 @@ fn correctCoreWorktree(arena: Allocator, gpa: Allocator, io: Io, repo: *const Re
     if (config.get("core.worktree") == null) return;
     var work = try wt.openDir(io, path, .{});
     defer work.close(io);
-    const wanted = try relativePath(arena, try fs.realPathAlloc(arena, io, work, "."), try fs.realPathAlloc(arena, io, found.gitDirectory(), "."));
+    const wanted = try gitfile.relativePath(arena, try fs.realPathAlloc(arena, io, work, "."), try fs.realPathAlloc(arena, io, found.gitDirectory(), "."));
     const now = try configString(arena, &config, "core.worktree");
     if (now != null and std.mem.eql(u8, now.?, wanted)) return;
     try setCoreWorktree(io, repo, found.commonDirectory(), wanted);
@@ -2613,6 +2647,9 @@ fn ensureCommit(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, sub
 
 /// `git checkout -q [-f] <commit>` inside the submodule: its index and
 /// working tree become the commit's tree and its `HEAD` is detached there.
+/// A `post-checkout` that failed, which leaves it checked out, is returned:
+/// `git checkout` exits 1 on that one, and dies on a hook that refuses to
+/// have `HEAD` moved, which is `error.HookRejected`.
 fn checkoutCommit(
     arena: Allocator,
     gpa: Allocator,
@@ -2623,7 +2660,7 @@ fn checkoutCommit(
     display: []const u8,
     using: Using,
     options: UpdateOptions,
-) Error!void {
+) Error!?hooks_mod.Failure {
     const work = sub.workDirectory() orelse return error.BareRepository;
     const tree = try sub.commitTree(io, commit);
     var locked_index = try sub.lockIndex(io);
@@ -2632,6 +2669,9 @@ fn checkoutCommit(
     var state = try sub.loadWorktree(io, .{ .filters = using.filters });
     defer state.deinit(io);
     const rules = state.rules();
+    var left_out: three_way.LeftOut = try .read(gpa, io, sub);
+    defer left_out.deinit();
+    _ = try sparse_checkout.unmarkPresent(io, sub, index);
 
     if (!force) {
         var current = try worktree.status(gpa, io, work, .{ .index = index, .db = sub.objectDatabase() }, .{
@@ -2660,6 +2700,7 @@ fn checkoutCommit(
         .obstructions = &obstructions,
         .refusal = &refusal,
         .force = force,
+        .left_out = left_out.forCheckout(),
         .programs = options.programs,
     }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => return refuse(options.refusal, display, obstructions.first() orelse "", error.LocalModifications),
@@ -2691,12 +2732,8 @@ fn checkoutCommit(
 
     // git's `remove_branch_state` drops it twice.
     for (0..2) |_| try head_mod.dropAutoMerge(io, sub, using.hooks);
-    const runner = using.hooks orelse return;
-    const ran = try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch);
-    if (ran.failure) |failure| {
-        if (options.hook_failure) |out| out.* = failure;
-        return refuse(options.refusal, display, "post-checkout", error.HookRejected);
-    }
+    const runner = using.hooks orelse return null;
+    return (try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch)).failure;
 }
 
 /// `git merge <commit>` inside the submodule, with `UpdateOptions.merge`:
@@ -2709,10 +2746,8 @@ fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commi
     given.reflog_action = options.reflog_action orelse given.reflog_action;
     var hex: [hash.max_hex_len]u8 = undefined;
     const name = try arena.dupe(u8, commit.hex(&hex));
-    var outcome = merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given) catch |err| {
-        try allowed.report();
-        return err;
-    };
+    var outcome = merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given) catch |err|
+        return allowed.stopped(options, display, err);
     defer outcome.deinit();
     try allowed.report();
     if (outcome.result == .conflicted) return refuse(options.refusal, display, name, error.MergeStopped);
@@ -2727,10 +2762,8 @@ fn rebaseOnto(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commit
     defer allowed.deinit();
     var given = withGrants(rebase_mod.Options, asked, allowed.grants());
     given.reflog_action = options.reflog_action orelse given.reflog_action;
-    var outcome = rebase_mod.start(gpa, io, sub, commit, given) catch |err| {
-        try allowed.report();
-        return err;
-    };
+    var outcome = rebase_mod.start(gpa, io, sub, commit, given) catch |err|
+        return allowed.stopped(options, display, err);
     defer outcome.deinit();
     try allowed.report();
     var hex: [hash.max_hex_len]u8 = undefined;
@@ -2912,7 +2945,9 @@ pub const Mover = struct {
         }
         var sub = try openSubmodule(m.gpa, io, m.repo, request.path, m.options.open);
         defer sub.deinit(io);
-        const from: Oid = switch (request.from) {
+        // A forced move reads nothing of where it comes from: it puts right
+        // a submodule whose `HEAD` names a branch that is gone, too.
+        const from: ?Oid = if (request.force) null else switch (request.from) {
             .head => (try headOf(m.gpa, io, &sub)) orelse return refuse(m.options.refusal, target.display, "HEAD", error.NoCurrentRevision),
             .commit => |commit| commit,
             .none => unreachable,
@@ -2989,9 +3024,13 @@ pub const Mover = struct {
             defer state.deinit(io);
             var rules = state.rules();
             rules.submodules = nested.submodules();
+            var left_out: three_way.LeftOut = try .read(m.gpa, io, sub);
+            defer left_out.deinit();
+            _ = try sparse_checkout.unmarkPresent(io, sub, index);
             _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
                 .rules = rules,
                 .force = true,
+                .left_out = left_out.forCheckout(),
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);
         } else {
@@ -3026,7 +3065,10 @@ pub const Mover = struct {
         defer tx.deinit(io);
         try tx.change("HEAD", .{ .direct = to }, .any, .{ .no_deref = true });
         const log: ?refs_mod.LogMessage = if (m.options.who) |who| .{ .who = who, .message = "", .policy = sub.reflogPolicy() } else null;
-        try tx.commit(io, log);
+        tx.commit(io, log) catch |err| {
+            try lent_runner.takeFailure(&runner, m.options.hooks);
+            return err;
+        };
         try lent_runner.takeOutput(&runner, m.options.hooks);
     }
 
@@ -3201,7 +3243,10 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
         var runner = try lent_runner.ownRunner(io, &s.repo.?, options.hooks);
         defer if (runner) |*r| r.deinit();
         own.hooks = if (runner) |*r| r else null;
-        try branchesIn(gpa, io, &s.repo.?, inner, own, false);
+        branchesIn(gpa, io, &s.repo.?, inner, own, false) catch |err| {
+            try lent_runner.takeFailure(&runner, options.hooks);
+            return err;
+        };
         try lent_runner.takeOutput(&runner, options.hooks);
     }
 }
@@ -3210,17 +3255,20 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
 const TreeSubmodule = struct { path: []const u8, name: []const u8, oid: Oid, repo: ?Repository };
 
 /// git's `submodules_of_tree`: the active gitlinks under a tree, in tree
-/// order, each with its repository, `null` where it is nowhere.
+/// order, each with its repository, `null` where it is nowhere. git's goes
+/// as deep as the trees do; this stops at `core.maxTreeDepth`, as every
+/// walk of a tree here does.
 fn submodulesOfTree(
     arena: Allocator,
     io: Io,
     repo: *Repository,
     modules: *const Gitmodules,
-    tree: struct { oid: Oid, prefix: []const u8 = "" },
+    tree: struct { oid: Oid, prefix: []const u8 = "", depth: u32 = 0 },
     open: ?Repository.OpenOptions,
     out: *std.ArrayList(TreeSubmodule),
 ) Error!void {
     const db = repo.objectDatabase();
+    if (tree.depth > db.maxTreeDepth()) return error.TreeTooDeep;
     const found = try db.read(io, tree.oid);
     defer db.allocator().free(found.bytes);
     const parsed: object.Tree = .parse(repo.objectFormat(), found.bytes);
@@ -3235,7 +3283,7 @@ fn submodulesOfTree(
                 try out.append(arena, .{ .path = path, .name = name, .oid = entry.oid, .repo = null });
                 out.items[out.items.len - 1].repo = try openRepository(repo.allocator(), io, repo, .{ .path = path, .name = name }, open);
             },
-            .tree => try submodulesOfTree(arena, io, repo, modules, .{ .oid = entry.oid, .prefix = path }, open, out),
+            .tree => try submodulesOfTree(arena, io, repo, modules, .{ .oid = entry.oid, .prefix = path, .depth = tree.depth + 1 }, open, out),
             else => {},
         }
     }

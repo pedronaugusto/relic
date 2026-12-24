@@ -237,17 +237,20 @@ const Session = struct {
 
 /// Whether every command this driver names is one git-lfs itself writes
 /// into a configuration: `git-lfs clean -- %f`, `git-lfs smudge -- %f`,
-/// `git-lfs filter-process`, or their `--skip` forms.
+/// `git-lfs filter-process`, or their `--skip` forms. One set to nothing is
+/// no one else's command.
 pub fn isGitLfs(d: native.Commands) bool {
-    if (d.clean) |line| if (!isGitLfsCommand(line, "clean")) return false;
-    if (d.smudge) |line| if (!isGitLfsCommand(line, "smudge")) return false;
-    if (d.process) |line| if (!isGitLfsCommand(line, "filter-process")) return false;
+    if (d.clean) |line| if (line.len != 0 and !isGitLfsCommand(line, "clean")) return false;
+    if (d.smudge) |line| if (line.len != 0 and !isGitLfsCommand(line, "smudge")) return false;
+    if (d.process) |line| if (line.len != 0 and !isGitLfsCommand(line, "filter-process")) return false;
     return true;
 }
 
-/// Whether the smudge git-lfs was configured with is its `--skip` form,
-/// which leaves every pointer as it is.
+/// Whether every pointer is left as it is: the smudge git-lfs was configured
+/// with is its `--skip` form, or is set to nothing, as `git lfs clone` sets
+/// it, `process` standing in for `smudge` where both are set.
 pub fn skipsSmudge(d: native.Commands) bool {
+    if (d.process orelse d.smudge) |line| if (line.len == 0) return true;
     for ([_]?[]const u8{ d.smudge, d.process }) |maybe| {
         const line = maybe orelse continue;
         var words = std.mem.tokenizeAny(u8, line, " \t");
@@ -291,6 +294,13 @@ test "git-lfs's own commands are recognised and a person's own are not" {
     const skipping: native.Commands = .{ .smudge = "git-lfs smudge --skip -- %f", .process = "git-lfs filter-process --skip" };
     try testing.expect(isGitLfs(skipping));
     try testing.expect(skipsSmudge(skipping));
+    const emptied: native.Commands = .{ .clean = "git-lfs clean -- %f", .smudge = "", .process = "" };
+    try testing.expect(isGitLfs(emptied));
+    try testing.expect(skipsSmudge(emptied));
+    try testing.expect(skipsSmudge(.{ .smudge = "" }));
+    try testing.expect(skipsSmudge(.{ .smudge = "git-lfs smudge -- %f", .process = "" }));
+    try testing.expect(!skipsSmudge(.{ .smudge = "", .process = "git-lfs filter-process" }));
+    try testing.expect(!skipsSmudge(.{}));
 }
 
 /// Borrow the settings of a collection loaded by this provider.

@@ -153,6 +153,13 @@ test "rm removes, keeps and refuses what git's does" {
         .{ .args = &.{"missing.txt"}, .options = .{ .pathspecs = &.{"missing.txt"}, .grants = .none } },
         .{ .args = &.{ "--ignore-unmatch", "missing.txt", "clean.txt" }, .options = .{ .pathspecs = &.{ "missing.txt", "clean.txt" }, .ignore_unmatch = true, .grants = .none } },
         .{ .args = &.{ "-n", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .dry_run = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!dir/a.txt" }, .options = .{ .pathspecs = &.{ "dir", ":!dir/a.txt" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!none" }, .options = .{ .pathspecs = &.{ "dir", ":!none" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!dir" }, .options = .{ .pathspecs = &.{ "dir", ":!dir" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "missing.txt", ":!dir" }, .options = .{ .pathspecs = &.{ "missing.txt", ":!dir" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "-f", ":!dir" }, .options = .{ .pathspecs = &.{":!dir"}, .recursive = true, .force = true, .grants = .none } },
+        .{ .args = &.{ "-f", ":!dir" }, .options = .{ .pathspecs = &.{":!dir"}, .force = true, .grants = .none } },
+        .{ .args = &.{ "-r", ":!*" }, .options = .{ .pathspecs = &.{":!*"}, .recursive = true, .grants = .none } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
@@ -553,6 +560,26 @@ test "rm leaves what lies outside the sparse cone, unless asked, as git's does" 
         defer theirs.deinit();
         var ours = try sparse();
         defer ours.deinit();
+        try compare(&theirs, &ours, n, case);
+    }
+}
+
+test "rm leaves a file outside the sparse cone that is on the disk after all, unless asked, as git's does" {
+    const cases = [_]Case{
+        .{ .args = &.{"out/o.txt"}, .options = .{ .pathspecs = &.{"out/o.txt"}, .grants = .none } },
+        .{ .args = &.{"*.txt"}, .options = .{ .pathspecs = &.{"*.txt"}, .grants = .none } },
+        .{ .args = &.{ "out/o.txt", ":!keep" }, .options = .{ .pathspecs = &.{ "out/o.txt", ":!keep" }, .grants = .none } },
+        .{ .args = &.{ "--sparse", "out/o.txt" }, .options = .{ .pathspecs = &.{"out/o.txt"}, .sparse = true, .grants = .none } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try sparse();
+        defer theirs.deinit();
+        var ours = try sparse();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try repo.writeFile(io, "out/o.txt", "first\n");
+            try repo.exec(io, &.{ "update-index", "--no-skip-worktree", "out/o.txt" });
+        }
         try compare(&theirs, &ours, n, case);
     }
 }

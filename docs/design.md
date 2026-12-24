@@ -151,9 +151,9 @@ hashed and summed for its entry before the buffer moves, as git's index-pack doe
 so nothing is read back for a checksum. Options.stream says whether the stream ends
 with the pack; where it does not, the reader keeps what follows the trailer.
 
-Merge strategy aliases change only the selected algorithm; an existing minimal
-policy survives bare patience/histogram. The shared algorithm grammar still
-replaces both fields for diff-algorithm= and configured values. Durability tests
+A merge's line algorithm is replaced whole, minimal with it, however it is named:
+-X patience and -X histogram as much as diff-algorithm= and a configured value, as
+git's DIFF_WITH_ALG clears the whole algorithm mask. Durability tests
 count logical directory barriers exactly, accounting for Airlock's Linux O_PATH
 EBADF/reopen recovery through its published getfl and sync_dir seam calls.
 

@@ -379,7 +379,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
     }
     const wt = repo.workDirectory() orelse return error.BareRepository;
     // `rerere.enabled` true makes the directory.
-    try repo.commonDirectory().createDirPath(io, "rr-cache");
+    try fs.makeDirs(io, repo.commonDirectory(), "rr-cache", repo.sharedPermissions());
 
     var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
@@ -425,7 +425,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
         try rr.put(arena, path, .{ .hex = n.id.? });
         _ = try r.status(n.id.?);
         const sub = try arena.print("rr-cache/{s}", .{n.id.?});
-        try repo.commonDirectory().createDirPath(io, sub);
+        try fs.makeDirs(io, repo.commonDirectory(), sub, repo.sharedPermissions());
     }
     sortRr(&rr);
 
@@ -573,7 +573,10 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
         if (try readWorktree(r, path)) |bytes| {
             const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
             if (n.conflicts == 0) {
-                try r.writeFile(try r.pathOf(id, "postimage"), bytes);
+                const postimage = try r.pathOf(id, "postimage");
+                try r.writeFile(postimage, bytes);
+                // Not the preimage: git leaves that one to the umask.
+                try fs.adjustShared(r.io, r.repo.commonDirectory(), postimage, r.repo.sharedPermissions());
                 st.items[@intCast(id.variant)] |= has_postimage;
                 return .{ .kind = .recorded_resolution, .id = null };
             }
@@ -600,7 +603,10 @@ fn oneAtPath(r: *Run, path: []const u8, id_in: Id, autoupdate: bool) Error!struc
     try fit(r.arena, st, id.variant);
     if (try readWorktree(r, path)) |bytes| {
         const n = try normalize(r.gpa, r.arena, bytes, size, r.repo.objectFormat());
-        try r.writeFile(try r.pathOf(id, "preimage"), n.text);
+        const preimage = try r.pathOf(id, "preimage");
+        // Markers that say no conflict have no preimage: what comes before
+        // them would pass for one. git's `handle_file` takes the file away.
+        if (n.conflicts < 0) try r.removeFile(preimage) else try r.writeFile(preimage, n.text);
     }
     if (st.items[@intCast(id.variant)] & has_postimage != 0) {
         try r.removeFile(try r.pathOf(id, "postimage"));

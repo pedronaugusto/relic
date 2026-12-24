@@ -37,6 +37,7 @@ const index_mod = @import("../index/index.zig");
 const fs = @import("../fs/fs.zig");
 const input = @import("input.zig");
 const sparse_index = @import("../index/sparse_index.zig");
+const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
 const pack_mod = @import("../odb/pack.zig");
 const gitlink = @import("../discover.zig").gitlink;
 const native = @import("native.zig");
@@ -283,7 +284,8 @@ pub const AddOptions = struct {
     /// Skip files that cannot be read or hashed and keep staging the rest,
     /// as `git add --ignore-errors` does. `error_report` records each path
     /// and error; `AddOutcome.skipped_errors` counts them. Without this,
-    /// the first such error stops the walk. `ignoreErrorsConfigured` is
+    /// the first such error stops the walk; a filter process that breaks
+    /// the protocol stops it all the same. `ignoreErrorsConfigured` is
     /// what `git add` takes when its command line does not say.
     ignore_errors: bool = false,
     /// Where files skipped under `ignore_errors` are reported.
@@ -439,9 +441,12 @@ fn addFrom(
     });
     defer conv.deinit(io);
 
+    var folded: FoldedNames = .init(gpa, index, options.rules.ignore_case);
+    defer folded.deinit();
     var walker: Walker = .{
         .gpa = gpa,
         .conv = &conv,
+        .folded = &folded,
         .arena = &arena_instance,
         .scratch = &scratch_instance,
         .io = io,
@@ -458,6 +463,7 @@ fn addFrom(
         .scope = scope,
     };
     if (scope.single()) |path| try walker.walkTo(path) else try walker.walk("", 0);
+    try walker.takeSpelledOtherwise();
     if (filling) |open| {
         // Out of the errdefer's reach before it is closed, because closing
         // it releases it whether it succeeded or not.
@@ -631,6 +637,8 @@ const Walker = struct {
     io: Io,
     wt: aegis.own.Unowned(Io.Dir),
     index: *Index,
+    /// The index's names under `core.ignoreCase`.
+    folded: *FoldedNames,
     db: *Odb,
     options: AddOptions,
     outcome: *AddOutcome,
@@ -690,8 +698,36 @@ const Walker = struct {
         const entry: ?*const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path);
         if (entry != null and entry.?.mode == .gitlink) return w.scope == .at;
         if (w.index.hasDirectory(path)) return true;
+        const spelled = try w.folded.find(path);
+        if (spelled.gitlink) return w.scope == .at;
+        if (spelled.directory != null) return true;
         if (w.excluded(path, .dir)) return false;
         return !try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path);
+    }
+
+    /// Take the files and submodules the disk spells in another case than
+    /// the index, which are the same under `core.ignoreCase`: the walk
+    /// passes them by, and each is looked for by its entry's name, which it
+    /// keeps, as git's refresh of an index asks for each.
+    fn takeSpelledOtherwise(w: *Walker) Error!void {
+        const rules = w.options.rules;
+        if (!rules.ignore_case) return;
+        defer if (rules.attrs) |attrs| attrs.leave();
+        for (w.index.items()) |entry| {
+            if (unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path)) continue;
+            if (!w.scope.names(entry.path, entry.mode == .gitlink)) continue;
+            try w.io.checkCancel();
+            const found = (try fs.statAt(w.io, w.wt.get(), entry.path)) orelse continue;
+            if (w.scope != .at and try notDirectoryAbove(w.io, w.wt.get(), entry.path) != null) continue;
+            switch (found.kind) {
+                .directory => if (entry.mode == .gitlink) try w.enterDirectory(entry.path, 0, found),
+                .sym_link, .file => {
+                    if (rules.attrs) |attrs| try attrs.enter(w.io, w.wt.get(), entry.path);
+                    try w.stageFile(entry.path, found);
+                },
+                else => {},
+            }
+        }
     }
 
     /// Whether the rules leave out `path`, by its own name or a directory
@@ -702,7 +738,7 @@ const Walker = struct {
     }
 
     fn walk(w: *Walker, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > w.db.maxTreeDepth()) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(w.io, w.wt.get(), dir_path)) orelse return;
         defer opened.deinit(w.io);
         const dir = opened.borrow().*;
@@ -783,7 +819,13 @@ const Walker = struct {
             // An excluded directory is not entered at all, so a negation
             // inside it cannot bring anything back — which is git's rule.
             const conflict = unmergedEntry(w.index, path);
-            if (conflict == null and w.excluded(path, .dir)) return;
+            if (conflict == null) {
+                const spelled = try w.folded.find(path);
+                // `takeSpelledOtherwise` has the submodule by its own name.
+                if (spelled.gitlink) return;
+                if (spelled.directory != null) return w.walk(path, depth + 1);
+                if (w.excluded(path, .dir)) return;
+            }
             // A conflicted submodule's directory is a submodule's still:
             // with no commit checked out in it the conflict has no
             // resolution to stage, and its stages are not a deletion.
@@ -812,9 +854,9 @@ const Walker = struct {
             if (w.options.refusal) |r| r.set(null, path);
             return error.NoCommitCheckedOut;
         };
-        try w.markSeen(path);
+        const name = try w.joining(path);
         var added: index_mod.Entry = .{
-            .path = try w.arena.allocator().dupe(u8, path),
+            .path = name,
             .oid = checked_out,
             .mode = .gitlink,
         };
@@ -832,6 +874,16 @@ const Walker = struct {
         try w.seen.put(w.gpa, owned, {});
     }
 
+    /// The name `path` joins the index under, in the directories the index
+    /// has as it spells them, remembered as `markSeen` does.
+    fn joining(w: *Walker, path: []const u8) Error![]const u8 {
+        const arena = w.arena.allocator();
+        // A conflict is resolved under the name its stages have.
+        const name = if (unmergedEntry(w.index, path) != null) try arena.dupe(u8, path) else try w.folded.spelled(arena, path);
+        try w.seen.put(w.gpa, name, {});
+        return name;
+    }
+
     fn restage(w: *Walker, entry: *index_mod.Entry, oid: Oid, mode: object.Mode, stat: fs.Stat) Error!void {
         var now = entry.*;
         now.oid = oid;
@@ -847,7 +899,11 @@ const Walker = struct {
         // whatever the ignore rules say.
         const conflicted = tracked == null and unmergedEntry(w.index, path) != null;
         if (tracked == null) {
-            if (!conflicted and w.excluded(path, .file)) return;
+            if (!conflicted) {
+                // `takeSpelledOtherwise` has the file by its entry's name.
+                if ((try w.folded.find(path)).entry != null) return;
+                if (w.excluded(path, .file)) return;
+            }
         } else if (unwatched(tracked.?.*)) {
             try w.markSeen(path);
             return;
@@ -902,7 +958,7 @@ const Walker = struct {
             w.outcome.modified += 1;
         } else {
             var added: index_mod.Entry = .{
-                .path = try w.arena.allocator().dupe(u8, path),
+                .path = try w.joining(path),
                 .oid = blob,
                 .mode = mode,
             };
@@ -914,8 +970,14 @@ const Walker = struct {
 
     fn skipFile(w: *Walker, path: []const u8, err: Error) Error!void {
         // Cancellation and allocation failure stop the operation even when
-        // individual files may be passed over.
-        if (!w.options.ignore_errors or err == error.Canceled or err == error.OutOfMemory) return err;
+        // individual files may be passed over, and so does a filter process
+        // that does not speak the protocol, which is no one file's failure
+        // and which git dies on.
+        if (!w.options.ignore_errors) return err;
+        switch (err) {
+            error.Canceled, error.OutOfMemory, error.FilterReply, error.FilterCapability => return err,
+            else => {},
+        }
         if (w.options.error_report) |report| try report.record(path, err);
         w.outcome.skipped_errors += 1;
     }
@@ -1634,9 +1696,18 @@ fn recordUnstaged(
         .options = options,
         .entries = entries,
         .monitored = index.fsmonitor_token != null and index.fsmonitor_refreshed,
+        .folded = .init(gpa, index, options.rules.ignore_case),
     };
+    defer scan.folded.deinit();
     defer scan.seen.deinit(gpa);
-    if (scan.monitored and options.untracked == .no) try scan.checkEntries() else try scan.walk("", 0);
+    if (scan.monitored and options.untracked == .no) {
+        try scan.checkEntries(.unvouched);
+    } else {
+        try scan.walk("", 0);
+        // What the disk spells in another case than the index the walk
+        // passed by, and git, which asks for each entry by its name, finds.
+        if (options.rules.ignore_case) try scan.checkEntries(.unseen);
+    }
 
     for (index.entries.items) |entry| {
         if (entry.stage != 0 or unwatched(entry) or entry.isSparseDirectory()) continue;
@@ -1792,15 +1863,20 @@ const StatusScan = struct {
     seen: std.StringHashMapUnmanaged(void) = .empty,
     /// Whether the file monitor was asked, so `Entry.fsmonitor_valid` holds.
     monitored: bool = false,
+    /// The index's names under `core.ignoreCase`.
+    folded: FoldedNames,
     /// The files of the sparse directories the walk has met on the disk,
     /// which a full index would hold with `skip-worktree` set. In `arena`.
     sparse_files: std.StringHashMapUnmanaged(TreeEntry) = .empty,
     /// The sparse directories whose files are in `sparse_files`.
     sparse_loaded: std.StringHashMapUnmanaged(void) = .empty,
 
-    /// Whether `path`, which no index entry names, is a file of a sparse
-    /// directory, and so tracked and out of the working tree.
-    fn inSparseDirectory(s: *StatusScan, path: []const u8) Error!bool {
+    /// Whether the file the disk has at `on_disk`, which no index entry
+    /// names, is one of a sparse directory, and so tracked and out of the
+    /// working tree.
+    fn inSparseDirectory(s: *StatusScan, on_disk: []const u8) Error!bool {
+        if (!s.index.sparse) return false;
+        const path = try s.folded.spelled(s.arena, on_disk);
         const dir_entry = sparse_index.containing(s.index, path) orelse return false;
         if (!s.sparse_loaded.contains(dir_entry.path)) {
             try s.sparse_loaded.put(s.arena, dir_entry.path, {});
@@ -1810,7 +1886,7 @@ const StatusScan = struct {
     }
 
     fn walk(s: *StatusScan, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(s.io, s.wt.get(), dir_path)) orelse return;
         defer opened.deinit(s.io);
         const dir = opened.borrow().*;
@@ -1852,6 +1928,12 @@ const StatusScan = struct {
                     continue;
                 }
                 if (s.options.untracked == .no) continue;
+                const spelled = try s.folded.find(path);
+                if (spelled.gitlink) continue;
+                if (spelled.directory != null) {
+                    try s.walk(path, depth + 1);
+                    continue;
+                }
                 const as_directory = try s.arena.print("{s}/", .{path});
                 if (s.excluded(path, true)) {
                     if (s.options.include_ignored) try s.ignoredDirectory(path, as_directory, depth);
@@ -1878,6 +1960,7 @@ const StatusScan = struct {
                 // `skip-worktree` entry.
                 if (try s.inSparseDirectory(path)) continue;
                 if (s.options.untracked == .no) continue;
+                if ((try s.folded.find(path)).entry != null) continue;
                 if (s.excluded(path, false)) {
                     if (s.options.include_ignored) try s.record(path, .ignored);
                     continue;
@@ -1903,35 +1986,42 @@ const StatusScan = struct {
         s.index.fsmonitor_changed = true;
     }
 
-    /// The tracked files the monitor does not vouch for, one by one, with
-    /// no directory read: what `git status -uno` does with a monitor.
-    fn checkEntries(s: *StatusScan) Error!void {
+    /// Look at the tracked files one by one, each by its entry's name, with
+    /// no directory read: `unvouched`, those the monitor does not vouch for,
+    /// as `git status -uno` does with a monitor, or those a walk has not
+    /// `seen`.
+    fn checkEntries(s: *StatusScan, which: enum { unvouched, unseen }) Error!void {
         // Each scan reads the `.gitattributes` as they are now, whatever an
         // operation before this one entered.
         if (s.options.rules.attrs) |attrs| attrs.leave();
-        defer if (s.options.rules.attrs) |attrs| attrs.leave();
         var not_directories: std.StringHashMapUnmanaged(void) = .empty;
+        defer if (s.options.rules.attrs) |attrs| attrs.leave();
         for (s.index.entries.items) |*entry| {
             try s.io.checkCancel();
             if (entry.stage != 0 or unwatched(entry.*) or entry.isSparseDirectory()) continue;
-            if (entry.fsmonitor_valid) {
-                try s.seen.put(s.gpa, entry.path, {});
-                continue;
+            switch (which) {
+                .unvouched => if (entry.fsmonitor_valid) {
+                    try s.seen.put(s.gpa, entry.path, {});
+                    continue;
+                },
+                .unseen => if (s.seen.contains(entry.path)) continue,
             }
+            const found = (try fs.statAt(s.io, s.wt.get(), (try readable(entry.path, s.options.rules.protect)).bytes)) orelse continue;
             // Behind a symlink or a file is not in the working tree at all,
             // as the walk finds it.
             if (try s.behindNonDirectory(entry.path, &not_directories)) continue;
-            const checked = try readable(entry.path, s.options.rules.protect);
-            const found = (try fs.statAt(s.io, s.wt.get(), checked.bytes)) orelse continue;
+            // What is reported outlives the index.
+            const path = try s.arena.dupe(u8, entry.path);
             if (found.kind == .directory) {
                 if (entry.mode != .gitlink) continue;
                 try s.seen.put(s.gpa, entry.path, {});
-                try s.inspectGitlink(entry, entry.path);
+                try s.inspectGitlink(entry, path);
                 continue;
             }
             try s.seen.put(s.gpa, entry.path, {});
+            if (s.monitored and entry.fsmonitor_valid) continue;
             if (s.options.rules.attrs) |attrs| try attrs.enter(s.io, s.wt.get(), entry.path);
-            try s.settle(entry, checked, found);
+            try s.settle(entry, try readable(path, s.options.rules.protect), found);
         }
     }
 
@@ -1961,6 +2051,7 @@ const StatusScan = struct {
     /// is one entry, when it holds anything at all; under `all` each file
     /// in it is, though a repository in it is still one.
     fn ignoredDirectory(s: *StatusScan, path: []const u8, as_directory: []const u8, depth: u32) Error!void {
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         if (try gitlink.isRepository(s.gpa, s.io, s.wt.get(), path)) return s.record(as_directory, .ignored);
         if (s.options.untracked == .normal) {
             if (try s.holdsAnything(path, depth + 1)) try s.record(as_directory, .ignored);
@@ -2001,7 +2092,7 @@ const StatusScan = struct {
     /// nothing but ignored paths, by its name. A repository inside counts
     /// as untracked content, whatever it holds, and is not looked into.
     fn classify(s: *StatusScan, path: []const u8, depth: u32, ignored: *std.ArrayList([]const u8)) Error!bool {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         const ignore_mark = if (s.options.rules.ignore) |rules| rules.mark() else null;
         if (s.options.rules.ignore) |rules| try ignore.addDirectory(rules, s.io, s.wt.get(), path);
         defer if (ignore_mark) |at| s.options.rules.ignore.?.popTo(at);
@@ -2048,7 +2139,7 @@ const StatusScan = struct {
     /// Whether `path` holds a file, or a repository, anywhere below it: an
     /// ignored directory that holds nothing is not listed.
     fn holdsAnything(s: *StatusScan, path: []const u8, depth: u32) Error!bool {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         var names = try s.readNames(path);
         defer names.deinit(s.gpa);
         for (names.items) |item| {
@@ -2362,6 +2453,16 @@ pub const Refusal = struct {
     }
 };
 
+/// What a sparse checkout leaves out of the working tree.
+pub const LeftOut = struct {
+    /// `info/sparse-checkout`'s, for the paths the index does not have yet;
+    /// the caller's. With none each of them is written.
+    patterns: ?*const sparse.Patterns,
+    /// `sparse.expectFilesOutsideOfPatterns`: a file on the disk that its
+    /// entry's mark says is not there is left alone.
+    strays: bool = false,
+};
+
 /// How `checkout` behaves.
 pub const CheckoutOptions = struct {
     /// Durable mode syncs selected file bytes, then all affected directories,
@@ -2381,6 +2482,11 @@ pub const CheckoutOptions = struct {
     remove_empty_directories: bool = true,
     /// Where to write the path and the rule when a tree entry is refused.
     refusal: ?*Refusal = null,
+    /// `core.sparseCheckout`: an entry marked `skip-worktree` with no file
+    /// on the disk changes in the index alone and keeps its mark, and a new
+    /// path the patterns leave out joins the index so marked. Read by
+    /// `checkout`; `null` writes every path of the tree.
+    left_out: ?LeftOut = null,
     /// The permission to run the smudge filters `rules.filters` names.
     programs: ?program.Programs,
     /// Where filters passed over, and LFS files left as pointers, are
@@ -2421,8 +2527,8 @@ pub fn checkout(
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
 
-    // Every path of the tree is written, so a sparse index is made full
-    // first, which is what this leaves behind anyway.
+    // Every path of the tree gets an entry of its own, so a sparse index is
+    // made full first, which is what this leaves behind anyway.
     try sparse_index.expand(gpa, io, index, db, null);
     var wanted = try flatten(arena, io, db, tree_oid);
 
@@ -2436,10 +2542,18 @@ pub fn checkout(
     });
     defer conv.deinit(io);
 
-    const paths = try refuseUnsafeTree(arena, &wanted, options);
+    const every_path = try refuseUnsafeTree(arena, &wanted, options);
     // Unique: a tree holds a path once.
-    std.mem.sortUnstable(safe_path.Checked, paths, {}, safe_path.Checked.lessThan);
-    const updates = try checkoutUpdates(arena, index, &wanted);
+    std.mem.sortUnstable(safe_path.Checked, every_path, {}, safe_path.Checked.lessThan);
+    var updates = try checkoutUpdates(arena, index, &wanted);
+    // What a sparse checkout leaves out is no part of what follows: only
+    // its entries change, once the files are written.
+    var staying: std.ArrayList(index_mod.Entry) = .empty;
+    const paths = if (options.left_out) |left_out|
+        try takeLeftOut(arena, io, wt, .{ .index = index, .wanted = &wanted, .left_out = left_out }, every_path, &staying)
+    else
+        every_path;
+    for (staying.items) |entry| _ = updates.swapRemove(entry.path);
     const inputs_checked: VerifyInputs = .{ .index = index, .updates = &updates, .db = db };
     var replaced: Replaced = .init(arena);
     if (options.force) {
@@ -2462,13 +2576,6 @@ pub fn checkout(
     defer if (options.rules.attrs) |attrs| attrs.restore(attrs_before.?);
     if (options.rules.attrs) |attrs| try addTreeAttributes(arena, io, db, attrs, &wanted);
 
-    try replaced.remove(io, wt);
-    var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
-
-    // Write what the tree has, in path order.
-    if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
-    try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
-
     var changes: IndexChanges = .{ .gpa = gpa, .index = index, .rules = options.rules };
     defer changes.deinit();
     const writing: CheckoutWrite = .{
@@ -2484,9 +2591,12 @@ pub fn checkout(
         .options = options,
         .outcome = &outcome,
     };
-    try changes.settle(writing.run(paths));
-    outcome.native_fallbacks = conv.fallbackCount();
+    try writing.verifyConversions(paths);
 
+    try replaced.remove(io, wt);
+    var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
+    // Before the writes, as git takes them away: a directory the tree spells
+    // in another case is made by its new name.
     if (options.remove_empty_directories) {
         var dir_it = removed_dirs.valueIterator();
         while (dir_it.next()) |dir_path| {
@@ -2494,10 +2604,54 @@ pub fn checkout(
         }
     }
 
-    if (options.durability == .durable) try syncCheckout(arena, io, wt, &wanted, &removed_dirs);
+    // Write what the tree has, in path order.
+    if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
+    try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
+    try changes.settle(writing.run(paths));
+    try index.addMany(staying.items);
+    outcome.native_fallbacks = conv.fallbackCount();
+
+    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .staying = staying.items, .removed = &removed_dirs });
 
     try index.recordTree(tree_oid);
     return outcome;
+}
+
+const LeavingOut = struct { index: *const Index, wanted: *const std.StringHashMapUnmanaged(TreeEntry), left_out: LeftOut };
+
+/// Move the paths a sparse checkout leaves out of the working tree from
+/// `paths`, which come back without them, to `staying`, as the entries they
+/// are to have.
+fn takeLeftOut(
+    arena: Allocator,
+    io: Io,
+    wt: Io.Dir,
+    inputs: LeavingOut,
+    paths: []safe_path.Checked,
+    staying: *std.ArrayList(index_mod.Entry),
+) Error![]safe_path.Checked {
+    var kept: usize = 0;
+    for (paths) |checked| {
+        const path = checked.bytes;
+        const want = inputs.wanted.get(path).?;
+        var entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode, .skip_worktree = true };
+        const out = if (inputs.index.find(path)) |old| out: {
+            if (old.oid.eql(want.oid) and old.mode == want.mode) entry = old.*;
+            entry.path = path;
+            break :out try staysOut(io, wt, old.*, inputs.left_out.strays);
+        } else if (inputs.left_out.patterns) |patterns|
+            // A conflicted path has files on the disk, and is written.
+            unmergedEntry(inputs.index, path) == null and !patterns.includes(path, .file)
+        else
+            false;
+        if (out) {
+            try staying.append(arena, entry);
+        } else {
+            paths[kept] = checked;
+            kept += 1;
+        }
+    }
+    return paths[0..kept];
 }
 
 /// Every path out of the tree is checked before it becomes a filesystem
@@ -2621,6 +2775,7 @@ fn verifyForced(
         .updates = inputs.updates,
         .ignores = if (ignores) |*checker| checker else null,
         .precompose = options.rules.precompose_unicode,
+        .folded = .init(arena_instance.allocator(), inputs.index, options.rules.ignore_case),
     };
     var leading: LeadingDirs = .{};
     for (tree.paths) |checked| {
@@ -2742,6 +2897,29 @@ const CheckoutWrite = struct {
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
     options: CheckoutOptions,
     outcome: *CheckoutOutcome,
+
+    /// Refuse a file of `paths` that no conversion can be made for
+    /// (`convert.Session.verifyToWorktree`), before anything is removed or
+    /// written.
+    fn verifyConversions(c: *const CheckoutWrite, paths: []const safe_path.Checked) Error!void {
+        const attrs = c.options.rules.attrs orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        for (paths) |checked| {
+            try c.io.checkCancel();
+            const path = checked.bytes;
+            const want = c.wanted.get(path).?;
+            if (want.mode != .file and want.mode != .exec) continue;
+            _ = scratch.reset(.retain_capacity);
+            const applied = try attrs.lookup(scratch.allocator(), path, .file);
+            // Most files have no attribute, and none of theirs is asked about.
+            if (applied.items.len == 0 or try c.unchanged(path, want)) continue;
+            c.conv.verifyToWorktree(path, applied) catch |err| {
+                if (c.options.refusal) |r| r.set(null, path);
+                return err;
+            };
+        }
+    }
 
     /// Write `paths`, sorted, and then what a filter hands over late.
     fn run(c: *const CheckoutWrite, paths: []const safe_path.Checked) Error!void {
@@ -2976,6 +3154,18 @@ pub fn realLeadingPath(io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
     return leading.real(io, wt, parent);
 }
 
+/// Whether `entry` is marked `skip-worktree` and a clean change to it
+/// leaves the working tree alone: it has no file there, it is a
+/// submodule's, or a file there is expected (`strays`, as `LeftOut` has it).
+/// Any other that is there, which the check found as the index has it,
+/// changes with the index, as git changes it.
+pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry, strays: bool) Self.Error!bool {
+    if (!entry.skip_worktree) return false;
+    if (entry.mode == .gitlink or strays) return true;
+    if (!try realLeadingPath(io, wt, entry.path)) return true;
+    return try fs.statAt(io, wt, entry.path) == null;
+}
+
 /// Make the directories above `path` for a write that replaces whatever is
 /// at it, refusing a symbolic link among them.
 fn makeLeadingDirs(io: Io, wt: Io.Dir, path: safe_path.Checked, hide: fs.HideDotFiles) Error!void {
@@ -3005,24 +3195,38 @@ fn writeLink(io: Io, wt: Io.Dir, path: safe_path.Checked, target: []const u8, sy
     return true;
 }
 
+/// What a checkout syncs: the tree's paths and the directories it took
+/// files out of. `updates` is what it changed; a path not there it left as
+/// it was, and may not be on the disk. `null` is a forced checkout, which
+/// leaves every path there but `staying`, which a sparse one leaves out.
+const CheckedOut = struct {
+    wanted: *const std.StringHashMapUnmanaged(TreeEntry),
+    updates: ?*const std.array_hash_map.String(?TreeEntry),
+    staying: []const index_mod.Entry,
+    removed: *const std.StringHashMapUnmanaged(safe_path.Checked),
+};
+
 // Sync existing paths too: a skipped write is not evidence of durability.
 // Symlink bytes live in their directory; gitlinks belong to another store.
-fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, wanted: *const std.StringHashMapUnmanaged(TreeEntry), removed: *const std.StringHashMapUnmanaged(safe_path.Checked)) Error!void {
+fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, result: CheckedOut) Error!void {
     var dirs: std.StringHashMap(bool) = .init(arena);
     try dirs.put(".", true);
     var files: std.ArrayList(fs.Named) = .empty;
-    var paths = wanted.iterator();
+    var out: std.StringHashMapUnmanaged(void) = .empty;
+    for (result.staying) |entry| try out.put(arena, entry.path, {});
+    var paths = result.wanted.iterator();
     while (paths.next()) |entry| {
         const path = entry.key_ptr.*;
-        if (entry.value_ptr.mode != .gitlink) {
-            const st = (try fs.statAt(io, wt, path)) orelse return error.FileNotFound;
+        const written = if (result.updates) |updates| updates.contains(path) else !out.contains(path);
+        const found = try fs.statAt(io, wt, path);
+        if (found) |st| {
             if (st.kind == .file) try files.append(arena, .{ .dir = .of(wt), .sub_path = path });
-        }
-        try addSyncParents(&dirs, path, true);
+        } else if (written and entry.value_ptr.mode != .gitlink) return error.FileNotFound;
+        try addSyncParents(&dirs, path, written);
     }
     // Parents of removed files may now be absent; syncing their first
     // surviving ancestor makes the deletion durable.
-    var deleted = removed.keyIterator();
+    var deleted = result.removed.keyIterator();
     while (deleted.next()) |path| {
         const slot = try dirs.getOrPut(path.*);
         if (!slot.found_existing) slot.value_ptr.* = false;
@@ -3031,12 +3235,12 @@ fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, wanted: *const std.StringH
     var directories: std.ArrayList(fs.Named) = .empty;
     var names = dirs.iterator();
     while (names.next()) |entry| {
-        // A directory the checkout removed is not there to sync; one it
-        // wanted is, and its absence is the error.
-        if (!entry.value_ptr.*) wt.access(io, entry.key_ptr.*, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => |e| return e,
-        };
+        // A directory the checkout removed, or found gone, is not there to
+        // sync; one it wrote into is, and its absence is the error.
+        if (!entry.value_ptr.*) {
+            const found = try fs.statAt(io, wt, entry.key_ptr.*) orelse continue;
+            if (found.kind != .directory) continue;
+        }
         try directories.append(arena, .{ .dir = .of(wt), .sub_path = entry.key_ptr.* });
     }
     try fs.syncAll(arena, io, files.items, directories.items);
@@ -3951,6 +4155,8 @@ const InTheWay = struct {
     /// Without rules, nothing is ignored.
     ignores: ?*ignore.Checker,
     precompose: bool,
+    /// The index's names under `core.ignoreCase`.
+    folded: FoldedNames,
     /// The ignored paths met that the update's own writes do not replace.
     /// In `arena`.
     ignored: std.ArrayList([]const u8) = .empty,
@@ -3966,13 +4172,22 @@ const InTheWay = struct {
             const prefix = if (slash) |s| path[0..s] else path;
             const found = try fs.statAt(w.io, w.wt.get(), prefix) orelse return null;
             if (found.kind != .directory) {
-                // A tracked one is the update's to remove, and is asked
-                // about its own changes as itself. One where the index has
-                // a submodule is no entry's, and only a submodule's own
-                // directory may take its place.
-                const recorded = w.index.find(prefix);
+                // A tracked one the update writes at the path itself, or
+                // removes from above it, is asked about its own changes as
+                // itself; one above it that stays has no room for the path
+                // under it. One where the index has a submodule is no
+                // entry's, and only a submodule's own directory may take
+                // its place.
+                const name = try w.tracked(prefix);
+                const recorded = if (name) |n| w.index.find(n) else null;
                 const at_submodule = recorded != null and recorded.?.mode == .gitlink and (slash != null or want.mode != .gitlink);
-                if (w.tracks(prefix) and !at_submodule) return null;
+                if (name) |n| {
+                    // Under another spelling it is this update's only where
+                    // it goes; kept, it is another file's name.
+                    const own = (slash == null and std.mem.eql(u8, n, prefix)) or w.goes(n);
+                    if (!own) return prefix;
+                    if (!at_submodule) return null;
+                }
                 if (!try w.isIgnored(prefix, .file)) return prefix;
                 // What is written at the path itself replaces it; the
                 // directory above one needs it gone.
@@ -3991,7 +4206,8 @@ const InTheWay = struct {
     /// repository in it that is not ignored, or is a submodule, is
     /// someone's.
     fn directoryGoes(w: *InTheWay, dir_path: []const u8) Error!bool {
-        if (!w.tracks(dir_path) and !w.index.hasDirectory(dir_path) and try w.isIgnored(dir_path, .dir)) {
+        const untracked = try w.tracked(dir_path) == null and !w.index.hasDirectory(dir_path) and (try w.folded.find(dir_path)).directory == null;
+        if (untracked and try w.isIgnored(dir_path, .dir)) {
             try w.giveWay(dir_path);
             return true;
         }
@@ -4005,9 +4221,8 @@ const InTheWay = struct {
                 if (!try w.directoryGoes(path)) return false;
                 continue;
             }
-            if (w.tracks(path)) {
-                const want = w.updates.get(path) orelse return false;
-                if (want != null) return false;
+            if (try w.tracked(path)) |name| {
+                if (!w.goes(name)) return false;
                 continue;
             }
             if (!try w.isIgnored(path, .file)) return false;
@@ -4016,9 +4231,18 @@ const InTheWay = struct {
         return true;
     }
 
-    /// Whether `path` is the index's, conflicted or not.
-    fn tracks(w: *const InTheWay, path: []const u8) bool {
-        return w.index.find(path) != null or unmergedEntry(w.index, path) != null;
+    /// The name the index has for `path`, conflicted or not: `path`, or
+    /// under `core.ignoreCase` one that differs in case alone, as git's
+    /// `icase_exists` finds it. `null` where it has none.
+    fn tracked(w: *InTheWay, path: []const u8) Error!?[]const u8 {
+        if (w.index.find(path) != null or unmergedEntry(w.index, path) != null) return path;
+        return (try w.folded.find(path)).entry;
+    }
+
+    /// Whether the update removes `name`, which the index has.
+    fn goes(w: *const InTheWay, name: []const u8) bool {
+        const want = w.updates.get(name) orelse return false;
+        return want == null;
     }
 
     fn isIgnored(w: *InTheWay, path: []const u8, kind: ignore.Kind) Error!bool {
@@ -4098,6 +4322,7 @@ pub fn verifyUpdates(
         .updates = updates,
         .ignores = if (ignores) |*checker| checker else null,
         .precompose = options.rules.precompose_unicode,
+        .folded = .init(arena, index, options.rules.ignore_case),
     };
     const paths = try arena.dupe([]const u8, updates.keys());
     order.bytes([]const u8, paths);
@@ -4870,9 +5095,11 @@ pub fn list(
         .io = io,
         .wt = .of(wt),
         .index = index,
+        .folded = .init(gpa, index, rules.ignore_case),
         .rules = rules,
         .out = &paths,
     };
+    defer scan.folded.deinit();
     try scan.walk("", 0);
 
     order.bytes([]const u8, paths.items[0..tracked_count]);
@@ -4892,11 +5119,13 @@ const ListScan = struct {
     io: Io,
     wt: aegis.own.Unowned(Io.Dir),
     index: *Index,
+    /// The index's names under `core.ignoreCase`.
+    folded: FoldedNames,
     rules: Rules,
     out: *std.ArrayList([]const u8),
 
     fn walk(s: *ListScan, dir_path: []const u8, depth: u32) Error!void {
-        if (depth > 64) return error.TreeTooDeep;
+        if (depth > object.max_tree_depth) return error.TreeTooDeep;
         var opened = (try openWalkDirectory(s.io, s.wt.get(), dir_path)) orelse return;
         defer opened.deinit(s.io);
         const dir = opened.borrow().*;
@@ -4924,7 +5153,14 @@ const ListScan = struct {
                 if (entry_there) |entry| {
                     if (entry.mode == .gitlink) continue;
                 }
+                // Spelled as the index has it, where it has files under it.
+                var tracked: ?[]const u8 = path;
                 if (!s.index.hasDirectory(path)) {
+                    const spelled = try s.folded.find(path);
+                    if (entry_there == null and spelled.gitlink) continue;
+                    tracked = spelled.directory;
+                }
+                if (tracked == null) {
                     if (s.rules.ignore) |rules| {
                         if (rules.matchPath(path, .dir).excluded) continue;
                     }
@@ -4936,7 +5172,7 @@ const ListScan = struct {
                     }
                 }
                 if (s.index.sparse) {
-                    const as_dir = try s.arena.print("{s}/", .{path});
+                    const as_dir = try s.arena.print("{s}/", .{tracked orelse path});
                     if (s.index.find(as_dir)) |entry| {
                         if (entry.isSparseDirectory()) continue;
                     }
@@ -4945,6 +5181,7 @@ const ListScan = struct {
                 continue;
             }
             if (s.index.find(path) != null or unmergedEntry(s.index, path) != null) continue;
+            if ((try s.folded.find(path)).entry != null) continue;
             if (s.rules.ignore) |rules| {
                 if (rules.matchPath(path, .file).excluded) continue;
             }

@@ -557,6 +557,35 @@ test "durable checkout covers unchanged files and surviving parents of deletions
     try expect.failure(error.FileNotFound, dest.dir.access(base, "old", .{}));
 }
 
+test "a durable checkout leaves a kept file that is gone from the disk gone, as one that is not durable does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var folder = testing.tmpDir(.{ .iterate = true });
+    defer folder.cleanup();
+    try folder.dir.createDirPath(io, "deep/er");
+    for ([_][]const u8{ "notes", "deep/er/kept", "deep/left", "changed" }) |path| try folder.dir.writeFile(io, .{ .sub_path = path, .data = "one" });
+    var private = testing.tmpDir(.{ .iterate = true });
+    defer private.cleanup();
+    var store = try snapshot.Store.open(gpa, io, private.dir, .{ .durability = .durable });
+    defer store.deinit(io);
+    const before = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
+    try folder.dir.writeFile(io, .{ .sub_path = "changed", .data = "another" });
+    const after = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
+    var dest = testing.tmpDir(.{ .iterate = true });
+    defer dest.cleanup();
+    const rules: @import("../checkout/checkout.zig").Rules = .folder(null, null, .{ .without = &.{} });
+    _ = try store.restore(io, before.snapshot, dest.dir, .{ .checkout = .{ .rules = rules, .programs = null } });
+    try dest.dir.deleteFile(io, "notes");
+    // A directory gone whole, and a file in the place of one.
+    try dest.dir.deleteTree(io, "deep");
+    try dest.dir.writeFile(io, .{ .sub_path = "deep", .data = "mine" });
+    _ = try store.restore(io, after.snapshot, dest.dir, .{ .from = before.snapshot, .checkout = .{ .rules = rules, .programs = null } });
+    const written = try dest.dir.readFileAlloc(io, "changed", gpa, .limited(100));
+    defer gpa.free(written);
+    try testing.expectEqualStrings("another", written);
+    try expect.failure(error.FileNotFound, dest.dir.access(io, "notes", .{}));
+}
+
 test "snapshot adoption keeps a mixed tree after the source has moved on" {
     const gpa = testing.allocator;
     const io = testing.io;

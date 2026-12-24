@@ -124,7 +124,10 @@ pub fn open(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!?Gi
 /// `<path>/.git` is a git directory, or a `.git` file naming one. This is
 /// git's `is_nonbare_repository_dir`, which is how its walk of a working
 /// tree tells a repository inside it from a directory to descend into.
-pub fn isRepository(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
+///
+/// Never inlined: such a walk asks from every level of its recursion, and
+/// the path's buffer would be on the stack once for each.
+pub noinline fn isRepository(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
     // Almost every directory has no `.git` at all, and one access says so
     // without opening anything.
     var buf: [4096]u8 = undefined;

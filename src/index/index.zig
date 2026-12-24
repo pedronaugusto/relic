@@ -1371,14 +1371,30 @@ pub const Index = struct {
     /// Whether any entry lies under the directory `dir`, which must not end
     /// in a slash.
     pub fn hasDirectory(index: *const Index, dir: []const u8) bool {
-        var buf: [4096]u8 = undefined;
-        if (dir.len + 1 > buf.len) return false;
-        @memcpy(buf[0..dir.len], dir);
-        buf[dir.len] = '/';
-        const prefix = buf[0 .. dir.len + 1];
-        const at = index.position(prefix, 0);
-        if (at >= index.entries.items.len) return false;
-        return std.mem.startsWith(u8, index.entries.items[at].path, prefix);
+        return index.under(dir).len != 0;
+    }
+
+    /// The entries under the directory `dir`, which must not end in a slash.
+    pub fn under(index: *const Index, dir: []const u8) []const Entry {
+        // The byte after the slash sorts after everything under it.
+        return index.entries.items[index.positionAfter(dir, '/')..index.positionAfter(dir, '/' + 1)];
+    }
+
+    /// `position` of the path that is `dir` and then `byte`.
+    fn positionAfter(index: *const Index, dir: []const u8, byte: u8) usize {
+        var lo: usize = 0;
+        var hi: usize = index.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const path = index.entries.items[mid].path;
+            const before = switch (std.mem.order(u8, path[0..@min(path.len, dir.len)], dir)) {
+                .lt => true,
+                .gt => false,
+                .eq => path.len == dir.len or path[dir.len] < byte,
+            };
+            if (before) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
 
     /// Errors from `add` and `addMany`.

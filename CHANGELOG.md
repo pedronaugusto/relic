@@ -92,6 +92,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.commit_graph.Graph.open`, `openUsable` and `openLayer` take every objects directory a layer may be in, the graph's own first, where they took that one. Migration: pass what `odb.Odb.objectsDirectories` gives, or `&.{dir}` for a directory without alternates.
 - `merge.three_way.staysOut` takes the `merge.three_way.LeftOut` of the repository, which has the field `strays`. Migration: pass what `LeftOut.read` gives.
 - `repo.Error` has `UnusableWorkTree`, for a `core.worktree` that cannot be opened. Migration: add it to a switch over the errors.
+- `worktree.linked.repair` takes `(gpa, io, common_dir, worktree.linked.RepairInputs)`. Migration: `repair(gpa, io, common_dir, .{ .name = name, .dest_dir = .of(dest_dir), .hide_dot_files = hide })`.
+- `merge.ort.Submodules.VTable.open` and `merge.ort.Submodules.open` return `merge.ort.Submodules.OpenError`, which has `OutOfMemory` beside `Canceled`. Migration: give your `open` that error set, and return `OutOfMemory` rather than `null`.
 
 ### Added
 
@@ -129,6 +131,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
 - `odb.Odb.replacementListing`: a number that changes when the replacements reads take do, for whoever keeps what it read.
 - `index.sparse.unmarksPresent`: whether an index is read here with `index.sparse.clearSkipFromPresent` run over it, as `core.sparseCheckout` and `sparse.expectFilesOutsideOfPatterns` say.
+- `worktree.sparse_checkout.unmarkPresent`: in a sparse checkout, the entries whose file is on the disk after all lose their `skip-worktree` mark, as git reads an index.
+- `worktree.engine.CheckoutOptions.left_out`: a checkout in a sparse checkout, which leaves the files out that `skip-worktree` and the patterns do. `merge.three_way.LeftOut.forCheckout` gives it for a repository.
+- `worktree.useRelativePaths`: `repo.Repository.useRelativeWorktreePaths` says what it asks for and sets `extensions.relativeWorktrees` as git does, and `relative_paths` in `worktree.linked.AddOptions`, `worktree.linked.MoveInputs` and `worktree.linked.RepairInputs` writes a worktree's two paths relative. A worktree git had made relative was made absolute by a move or a repair.
+- `index.Index.under`: the entries under a directory.
 
 ### Changed
 
@@ -234,6 +240,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Revision expressions find a ref's log as git does: `@{<n>}` and `@{<date>}` read `HEAD`'s own when it is detached, `<name>@{<n>}` passes over a ref of that name with no log for the next one with one, a symbolic ref without a log gives the log of the ref it ends at, and `<ref>@{0}` is what the ref holds when its log has no entry left. Each was `BadRevision`.
 - `:<path>` in a revision expression names a file under a directory that a sparse index holds as one entry, as git does; and `:<directory>/` names nothing there.
 - A reset, a stash and a merge leave a file outside the sparse patterns alone under `sparse.expectFilesOutsideOfPatterns`, as git does; `commit.reset.toTree`, and with it `rebase --abort` and `--skip`, wrote the committed bytes over it.
+- `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk after all, as `git mv --sparse` does. Moved into the cone with its directory it was written over with the index's content.
+- `commit.reset.toTree` and `commit.stash` leave the `skip-worktree` marks alone under `sparse.expectFilesOutsideOfPatterns`, as git does.
+- `worktree.remove.remove` takes exclusions as `git rm` does: with other pathspecs it was always `error.PathspecUnmatched`, and where each pathspec was an exclusion a safe build panicked.
+- `worktree.remove.remove` without `sparse` leaves a file outside the sparse cone where it is when its entry has no `skip-worktree` mark, as `git rm` does.
+- `worktree.status`, `worktree.addAll` and `worktree.list` take a file, directory or submodule the disk spells in another case than the index for the index's own under `core.ignoreCase`, as git does. It was untracked and the entry deleted, and adding everything renamed it.
+- `worktree.engine.checkout` refuses a tree with a file it cannot convert, one under a required filter that may not run or in a `working-tree-encoding` it does not have, before it changes anything, and names the file in `refusal`. It stopped there with other files already deleted and written.
+- A `worktree.engine.checkout` with `durability` `.durable`, and `worktree.snapshot.Store.restore` from a durable store, succeed where a file the checkout keeps as it is is not on the disk. They wrote everything and then returned `error.FileNotFound`.
+- `submodule.update`, and a forced move of a submodule under `--recurse-submodules`, keep what the submodule's own sparse checkout leaves out of its working tree out of it, as git does. They wrote those files and took their `skip-worktree` marks away.
+- Under `core.ignoreCase` a checkout, merge, fast-forward, reset or restore goes over a commit that renames a file or a directory by case alone, as git does. Each was refused with `error.UntrackedWouldBeOverwritten` on macOS and Windows. A changed file is refused still.
+- A `filter.<driver>.process` that writes something other than pkt-lines is stopped at once. Staging, status and checkout waited for ever for one still writing, and `worktree.addAll` with `ignore_errors` could store one file's filtered content as another's. That is `error.FilterReply` under `ignore_errors` too, as `git add --ignore-errors` dies on it.
+- A filter command set to nothing in the configuration is told from one never set, as in git: an empty `filter.<driver>.process` hides `clean` and `smudge`, which run neither then, and `filter.lfs.smudge` and `filter.lfs.process` set to nothing leave every LFS pointer as it is instead of fetching the files.
+- A merge that renormalizes gives a filter with only a `clean` the text with the line endings its blob has, as git's does. It was given CRLF under `eol=crlf`, and a filter that looks at a line's end made another blob of it, or a conflict.
+- A checkout under a filter that delays its files looks up each one the filter names instead of scanning all of them for it, so many thousands take no longer each than a few do.
+- The paths of a `worktree.status` with a file monitor and `untracked` `.no` stay readable once its `Index` is released. They were the index's own memory.
+- A file monitor whose question was canceled or failed is asked again by the next status of the same `Index`. It was taken as asked, and files changed since were reported as unchanged.
+- A cancel or a failure in the middle of `worktree.linked.move` leaves the worktree whole at the old place or at the new one. It could leave `worktrees/<id>/gitdir` at the old place, or empty, and the next prune then took the index, `HEAD` and `HEAD`'s log of a worktree in use. A `locked` file stands while the files move, so a prune running beside keeps it too.
+- One linked worktree whose `gitdir` file cannot be read, or is longer than a path can be, is left out of `worktree.linked.list`, as git leaves it out. The whole listing failed, and with it `commit.branch.delete`, `rename` and whatever else asks which branches are checked out.
+- `worktree.linked.list` is an error where the process has no file descriptor left to open a worktree with. That worktree was left out, and its branch could be deleted while checked out.
+- `worktree.linked.remove` that was canceled can be asked again and finishes. It deleted the worktree's `.git` file among the first files, and every later call was then `error.CorruptWorktree`, with `force` too.
+- A fast-forward that needs a directory where a file is staged, or a file where files under it are, is `error.DirtyIndex` naming the staged one, before anything moves. It failed half way with `error.NotDir`, files already removed and rewritten, or left both in the index. git makes that move and drops the staged file; relic does not.
+- In a sparse checkout a conflict that keeps our version (they deleted what we changed, or both changed a binary file) writes the file into the working tree, as git does. It was in conflict with no file, and the next `git add -A` or `commit -a` recorded our change as a deletion.
+- `submodule.deinit` with `force` keeps a submodule's own `.git` directory that no repository opens in, its `HEAD` cut short by a crash say: `error.NotARepository` before any submodule is touched, as git dies there. It deleted the directory with its whole history. `submodule.absorbGitDirs` and a removal of the submodule refuse it too, and leave it where it is.
+- `worktree.engine.status`, `addAll` and `list`, and `clean`, go as deep into a working tree as `core.maxTreeDepth` lets a tree be (2048), as git does. They were `error.TreeTooDeep` past 64 directories, `clean` past 256, over files a checkout had written.
+- `core.sharedRepository` reaches `rr-cache`, each conflict's directory in it and the recorded resolution, and the `info` directories `maintenance.updateServerInfo` makes, as in git. Another user of a shared repository could record no resolution there, and a merge that stopped on a new conflict returned an error once it had been written.
+- rerere drops the recorded conflict of a file whose markers it can no longer read, as git does. It kept the text before them as the conflict, which the next resolution was then paired with and tried on every later conflict of that name.
+- A merge that runs out of memory opening a submodule both sides moved is `error.OutOfMemory`. It took the submodule for one not checked out, reported a conflict where the gitlink could have moved forward, and could leak.
+- `submodule.update` stops at a submodule whose `reference-transaction` hook refuses to have `HEAD` moved, as git does. It went on and checked out the submodules after it.
+- `submodule.UpdateOptions.hook_failure` and `refusal` say which hook stopped an update and in which submodule for every hook that can: `reference-transaction`, and those of a merge and a rebase, with the update's own runner or one granted. They stayed empty for all but `post-checkout`. A hook that stops `submodule.createBranches` or a `submodule.Mover` inside a submodule is in the `failure` of the runner given.
+- A forced move by `submodule.Mover`, as in `git reset --hard --recurse-submodules`, puts right a submodule whose `HEAD` names a branch that is gone. It was `error.SubmoduleNotUpdated` with part of the working tree already written.
+- `submodule.createBranches` stops at `core.maxTreeDepth` with `error.TreeTooDeep`, as every other walk of a tree does. A commit whose trees nest tens of thousands deep ran it out of stack.
 
 ## [0.31.1] - 2026-12-23
 

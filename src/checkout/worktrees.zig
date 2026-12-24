@@ -4,8 +4,8 @@
 //! What is on the disk, measured against git rather than read from a
 //! document: `<common>/worktrees/<id>/` holding `HEAD`, `gitdir`,
 //! `commondir`, `index` and `logs/HEAD`, and a `.git` *file* in
-//! the destination whose only line is `gitdir: <absolute path>`. A worktree
-//! git added with `worktree.useRelativePaths` holds both paths relative: the
+//! the destination whose only line is `gitdir: <absolute path>`. With
+//! `worktree.useRelativePaths` both paths are relative: the
 //! `gitdir` file's to the administrative directory, the `.git` file's to
 //! the working tree; both are read either way. In a
 //! repository whose refs are a reftable stack, `HEAD` is in
@@ -67,7 +67,7 @@ pub const Error = error{
     Io.Dir.DeleteTreeError || Io.Dir.RenameError || Io.Dir.WriteFileError ||
     Io.File.OpenError || Io.Writer.Error || Io.File.SyncError ||
     Io.Dir.Iterator.Error || Io.Dir.RealPathError || refs_mod.ReadError ||
-    refs_mod.TransactionError || refs_mod.CreateError;
+    refs_mod.TransactionError || refs_mod.CreateError || fs.AtomicWriteError;
 
 /// One registered worktree.
 pub const Entry = struct {
@@ -129,7 +129,9 @@ pub const Listing = struct {
 /// `worktrees/<name>/HEAD`.
 ///
 /// The main working tree is not one of these: it has no administrative
-/// directory, and a caller that wants it in a list adds it.
+/// directory, and a caller that wants it in a list adds it. One whose
+/// `gitdir` file cannot be read is left out, as in git's list: where its
+/// working tree is, nothing says.
 pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!Listing {
     const common_dir = refs.commonDir();
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -153,13 +155,18 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
     var it: fs.Names = .init(worktrees_dir, refs.precomposeUnicode());
     while (try it.next(io)) |dir_entry| {
         if (dir_entry.kind != .directory) continue;
+        // What this process has run out of says nothing of the worktree,
+        // which is not left out for it: its branch is checked out.
         const admin = worktrees_dir.openDir(io, dir_entry.name, .{ .iterate = true }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => |e| return e,
             else => continue,
         };
         defer admin.close(io);
 
-        const named = try namedTree(arena, io, admin) orelse continue;
+        const named = (namedTree(arena, io, admin) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => |e| return e,
+            else => continue,
+        }) orelse continue;
 
         // A worktree whose `.git` file is gone is one git prunes: the
         // directory it pointed at has been deleted by hand. One that cannot
@@ -338,6 +345,10 @@ pub const AddOptions = struct {
     branch: ?[]const u8 = null,
     /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
     hide_dot_files: fs.HideDotFiles = .dot_git_only,
+    /// Write the worktree's two paths relative, as
+    /// `worktree.useRelativePaths` asks:
+    /// `Repository.useRelativeWorktreePaths` is the answer to give here.
+    relative_paths: bool = false,
 };
 
 /// Where a new worktree lives.
@@ -419,12 +430,10 @@ pub fn add(
     // makes a repository movable as a whole.
     try writeLine(io, admin_dir, "commondir", "../..");
 
-    var abs_buf: [4096]u8 = undefined;
-    const dest_abs = try fs.realPath(io, dest_dir, &abs_buf);
-    var gitdir_buf: [4200]u8 = undefined;
-    const gitfile_path = std.mem.print(&gitdir_buf, "{s}/.git", .{dest_abs}) catch
-        return error.InvalidWorktreeName;
-    try writeLine(io, admin_dir, "gitdir", gitfile_path);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const paths = try pathsBetween(arena_instance.allocator(), io, admin_dir, dest_dir, options.relative_paths);
+    try writeLine(io, admin_dir, "gitdir", paths.gitdir);
 
     try refs_mod.create(io, admin_dir, refs.refFormat(), .{ .worktree = true, .shared = refs.sharedPermissions() });
     var own = try refs.sibling(admin.borrow().*);
@@ -450,8 +459,6 @@ pub fn add(
 
     // And the `.git` file in the destination, which is what makes the
     // directory a worktree at all.
-    var admin_abs_buf: [4096]u8 = undefined;
-    const admin_abs = try fs.realPath(io, admin_dir, &admin_abs_buf);
     // Made only where there is still none, so that the one written, and
     // taken back, is this one.
     const claimed = dest_dir.createFile(io, ".git", .{ .exclusive = true }) catch |err| switch (err) {
@@ -460,7 +467,7 @@ pub fn add(
     };
     claimed.close(io);
     errdefer fs.removeLeftoverTree(io, dest_dir, ".git");
-    try gitfile.write(io, dest_dir, admin_abs, options.hide_dot_files);
+    try gitfile.write(io, dest_dir, paths.gitfile, options.hide_dot_files);
     try admin_dir.deleteFile(io, "locked");
 
     return .{ .name = owned_name, .admin_dir = admin.move(), .work_dir = opened_work_dir.move() };
@@ -472,7 +479,8 @@ fn writeLine(io: Io, dir: Io.Dir, name: []const u8, text: []const u8) Error!void
     if (std.mem.findScalar(u8, text, '\n') != null) return error.InvalidWorktreeName;
     var buf: [4300]u8 = undefined;
     const line = std.mem.print(&buf, "{s}\n", .{text}) catch return error.InvalidWorktreeName;
-    try dir.writeFile(io, .{ .sub_path = name, .data = line });
+    // Whole or not at all: a prune takes a worktree whose `gitdir` is empty.
+    try fs.atomicWrite(io, dir, name, line, .{ .prefix = "tmp_" });
 }
 
 /// How `remove` behaves.
@@ -523,7 +531,7 @@ pub fn remove(
 
     // As git's delete_git_work_tree: a working tree that will not go is
     // reported, after the administrative directory has gone all the same.
-    var files_error: ?Io.Dir.DeleteTreeError = null;
+    var files_error: ?Self.Error = null;
     if (options.delete_files or !options.force) {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         defer arena_instance.deinit();
@@ -532,12 +540,11 @@ pub fn remove(
             const standing: Standing = if (options.delete_files) try validate(arena, io, admin, named) else .gone;
             if (standing == .other) return error.CorruptWorktree;
             if (!options.force and try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
-            const cwd: Io.Dir = .cwd();
             // One that is gone has no files to delete.
-            if (standing == .ours) cwd.deleteTree(io, named.work) catch |err| switch (err) {
-                // Stopped: the worktree stays registered, for a removal
-                // asked again to finish.
-                error.Canceled => return error.Canceled,
+            if (standing == .ours) deleteFiles(arena, io, named.work) catch |err| switch (err) {
+                // Stopped: the worktree stays registered, its `.git` file
+                // too, for a removal asked again to finish.
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => files_error = err,
             };
         }
@@ -547,6 +554,33 @@ pub fn remove(
     admin_open = false;
     try worktrees_dir.deleteTree(io, name);
     if (files_error) |err| return err;
+}
+
+/// Delete the working tree at `path`, its `.git` file after everything else:
+/// that file is what says the rest is this worktree's to delete, so a
+/// removal that stopped can be asked again.
+fn deleteFiles(arena: Allocator, io: Io, path: []const u8) Self.Error!void {
+    const cwd: Io.Dir = .cwd();
+    // A link to it goes as a link, and nothing behind it.
+    const found = (try fs.statAt(io, cwd, path)) orelse return;
+    if (found.kind == .directory) {
+        var work = try cwd.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+        defer work.close(io);
+        // Read whole first: a directory losing names while it is read may
+        // pass others over.
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = work.iterate();
+        while (try it.next(io)) |entry| {
+            if (!std.mem.eql(u8, entry.name, ".git")) try names.append(arena, try arena.dupe(u8, entry.name));
+        }
+        for (names.items) |name| try work.deleteTree(io, name);
+    }
+    // The file and the directory go together, a cancel waiting: without the
+    // one, the other is nobody's.
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try cwd.deleteTree(io, path);
 }
 
 /// What `prune` is asked: git's `worktree prune` options.
@@ -755,38 +789,79 @@ pub fn unlock(io: Io, common_dir: Io.Dir, name: []const u8) Self.Error!void {
     };
 }
 
+/// What `repair` is asked.
+pub const RepairInputs = struct {
+    name: []const u8,
+    /// Where the working tree is now.
+    dest_dir: aegis.own.Unowned(Io.Dir),
+    /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
+    hide_dot_files: fs.HideDotFiles = .dot_git_only,
+    /// As `AddOptions.relative_paths`.
+    relative_paths: bool = false,
+};
+
 /// Point a worktree's administrative directory at a new location, after the
 /// working tree has been moved.
 ///
 /// Only the two files that carry a path are rewritten: `gitdir` in the
 /// administrative directory, and the `.git` file in the destination.
-pub fn repair(
-    io: Io,
-    common_dir: Io.Dir,
-    name: []const u8,
-    dest_dir: Io.Dir,
-    hide: fs.HideDotFiles,
-) Self.Error!void {
+pub fn repair(gpa: Allocator, io: Io, common_dir: Io.Dir, inputs: RepairInputs) Self.Error!void {
+    const name = inputs.name;
     try checkId(name);
     var worktrees_dir = common_dir.openDir(io, "worktrees", .{ .iterate = true }) catch |err|
         return notFound(err);
     defer worktrees_dir.close(io);
     var admin = worktrees_dir.openDir(io, name, .{}) catch |err| return notFound(err);
     defer admin.close(io);
+    try connect(gpa, io, admin, .{ .dir = inputs.dest_dir, .hide = inputs.hide_dot_files, .relative = inputs.relative_paths });
+}
 
-    var abs_buf: [4096]u8 = undefined;
-    const dest_abs = try fs.realPath(io, dest_dir, &abs_buf);
-    var gitdir_buf: [4200]u8 = undefined;
-    const gitfile_path = std.mem.print(&gitdir_buf, "{s}/.git", .{dest_abs}) catch
-        return error.InvalidWorktreeName;
-    try writeLine(io, admin, "gitdir", gitfile_path);
+/// The two paths of a worktree, as they are written.
+const Paths = struct {
+    /// The administrative directory's `gitdir`: the working tree's `.git`.
+    gitdir: []const u8,
+    /// The `.git` file's: the administrative directory.
+    gitfile: []const u8,
+};
 
-    var admin_abs_buf: [4096]u8 = undefined;
-    const admin_abs = try fs.realPath(io, admin, &admin_abs_buf);
-    try gitfile.write(io, dest_dir, admin_abs, hide);
+/// The paths `admin` and `work` name each other by: absolute, or each from
+/// the directory its file is in.
+fn pathsBetween(arena: Allocator, io: Io, admin: Io.Dir, work: Io.Dir, relative: bool) Self.Error!Paths {
+    const admin_abs = try fs.realPathAlloc(arena, io, admin, ".");
+    const git_abs = try arena.print("{s}/.git", .{try fs.realPathAlloc(arena, io, work, ".")});
+    if (!relative) return .{ .gitdir = git_abs, .gitfile = admin_abs };
+    return .{
+        .gitdir = try gitfile.relativePath(arena, git_abs, admin_abs),
+        .gitfile = try gitfile.relativePath(arena, admin_abs, std.mem.cutSuffix(u8, git_abs, "/.git").?),
+    };
+}
+
+/// A working tree to `connect`, and how.
+const Work = struct { dir: aegis.own.Unowned(Io.Dir), hide: fs.HideDotFiles, relative: bool };
+
+/// Write the two paths of the worktree of `admin`. `gitdir` is written last,
+/// whole: until then it says what it did.
+fn connect(gpa: Allocator, io: Io, admin: Io.Dir, work: Work) Self.Error!void {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const paths = try pathsBetween(arena_instance.allocator(), io, admin, work.dir.get(), work.relative);
+    // A cancel between the two waits: a `.git` file cut short is no
+    // worktree's.
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try gitfile.write(io, work.dir.get(), paths.gitfile, work.hide);
+    try writeLine(io, admin, "gitdir", paths.gitdir);
 }
 
 /// Move a worktree's files to `new_dest` and repair the two paths.
+///
+/// The worktree is whole at the old place or at the new one: a cancel that
+/// lands once the files move waits, and where the paths cannot be written
+/// the files go back. A `locked` file stands in the administrative
+/// directory meanwhile, so that no prune takes a worktree whose `gitdir`
+/// names the place it has left; one that was there already is
+/// `error.WorktreeLocked`. It stays where the files could not go back.
 ///
 /// One with submodules is `error.WorktreeHasSubmodules`, as git refuses it.
 /// The move itself is a rename, so it fails across filesystems rather than
@@ -798,6 +873,9 @@ pub const MoveInputs = struct {
     new_name: []const u8,
     /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
     hide_dot_files: fs.HideDotFiles = .dot_git_only,
+    /// As `AddOptions.relative_paths`. The paths are written as this says,
+    /// whichever way they were before, as git's move writes them.
+    relative_paths: bool = false,
 };
 
 pub fn move(
@@ -828,12 +906,39 @@ pub fn move(
     // paths this does not rewrite.
     if (try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
 
-    const cwd: Io.Dir = .cwd();
-    try cwd.rename(named.work, new_parent, new_name, io);
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const held = admin.createFile(io, "locked", .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.WorktreeLocked,
+        else => |e| return e,
+    };
+    held.close(io);
+    var settled = true;
+    defer if (settled) fs.removeLeftover(io, admin, "locked");
 
-    var moved = try new_parent.openDir(io, new_name, .{ .iterate = true });
-    defer moved.close(io);
-    try repair(io, common_dir, name, moved, inputs.hide_dot_files);
+    const cwd: Io.Dir = .cwd();
+    // `validate` read it: the path the `.git` file goes back to.
+    const pointed = try gitfile.read(arena, io, cwd, named.gitfile);
+    try cwd.rename(named.work, new_parent, new_name, io);
+    arrive(gpa, io, admin, pointed, inputs) catch |failed| {
+        new_parent.rename(new_name, cwd, named.work, io) catch {
+            settled = false;
+        };
+        return failed;
+    };
+}
+
+/// Connect the working tree `move` has put in its new place. Where that
+/// fails its `.git` file holds `pointed` again, as `gitdir` still does what
+/// it held.
+fn arrive(gpa: Allocator, io: Io, admin: Io.Dir, pointed: ?[]const u8, inputs: MoveInputs) Self.Error!void {
+    var work = try inputs.new_parent.get().openDir(io, inputs.new_name, .{});
+    defer work.close(io);
+    connect(gpa, io, admin, .{ .dir = .of(work), .hide = inputs.hide_dot_files, .relative = inputs.relative_paths }) catch |failed| {
+        if (pointed) |path| try gitfile.write(io, work, path, inputs.hide_dot_files);
+        return failed;
+    };
 }
 
 test "every entry point refuses a worktree id that is not one name under worktrees/" {

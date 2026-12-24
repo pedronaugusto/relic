@@ -65,6 +65,7 @@ const Grants = @import("../repo/grants.zig").Grants;
 const granted = @import("../repo/granted.zig");
 const state_file = @import("../repo/state.zig");
 const reset = @import("../worktree/reset.zig");
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 const losses = @import("../worktree/losses.zig");
 
 const Oid = hash.Oid;
@@ -368,7 +369,7 @@ const Ctx = struct {
         ctx.locked = try repo.lockIndex(ctx.io);
         errdefer ctx.locked.deinit(ctx.io);
         const db = repo.objectDatabase();
-        if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(ctx.gpa, ctx.io, ctx.wt.get(), &ctx.locked.index, db);
+        _ = try sparse_checkout.unmarkPresent(ctx.io, repo, &ctx.locked.index);
         try sparse_index.expand(ctx.gpa, ctx.io, &ctx.locked.index, db, null);
         ctx.holds_index = true;
     }

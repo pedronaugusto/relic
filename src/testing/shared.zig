@@ -229,6 +229,10 @@ test "core.sharedRepository reaches the shallow file, MERGE_RR, and LFS objects 
         var outcome = try relic.merge.rerere.run(gpa, io, &repo, &locked.index, .{ .grants = .none });
         outcome.deinit();
         try expect.equal(file_mode, try modeOf(io, git_dir, "MERGE_RR"));
+        // `info`, made where there was none.
+        try git_dir.deleteTree(io, "info");
+        try relic.maintenance.updateServerInfo(gpa, io, &repo);
+        try expect.equal(dir_mode, try modeOf(io, git_dir, "info"));
 
         var lfs = try relic_lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = repo.configuration() }, .{ .common_dir = .of(repo.commonDirectory()), .shared = repo.sharedPermissions() });
         defer lfs.deinit();
@@ -238,5 +242,56 @@ test "core.sharedRepository reaches the shallow file, MERGE_RR, and LFS objects 
         const object_path = try lfs.store.objectPath(&path_buf, &pointer.oid);
         try expect.equal(file_mode & 0o666, try modeOf(io, git_dir, object_path) & 0o666);
         try expect.equal(dir_mode, try modeOf(io, git_dir, std.Io.Dir.path.dirnamePosix(object_path).?));
+    }
+}
+
+test "core.sharedRepository reaches the resolutions rerere records, as git's do" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "f", "a\nbase\nc\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try source.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try source.writeFile(io, "f", "a\ntheirs\nc\n");
+    try source.exec(io, &.{ "commit", "-q", "-am", "theirs" });
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+    try source.writeFile(io, "f", "a\nours\nc\n");
+    try source.exec(io, &.{ "commit", "-q", "-am", "ours" });
+    for ([_][]const u8{ "umask", "group", "all", "0640", "0660" }) |setting| {
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &git, &ours }) |r| {
+            try r.exec(io, &.{ "config", "core.sharedRepository", setting });
+            r.report_failures = false;
+            try expect.failure(error.GitFailed, r.exec(io, &.{ "merge", "-q", "side" }));
+            r.report_failures = true;
+            try r.exec(io, &.{ "config", "rerere.enabled", "true" });
+        }
+        var repo = try Repository.open(gpa, io, ours.dir, .{});
+        defer repo.deinit(io);
+        for ([_]bool{ false, true }) |resolved| {
+            if (resolved) for ([_]*testgit.Repo{ &git, &ours }) |r| try r.writeFile(io, "f", "a\nboth\nc\n");
+            try git.exec(io, &.{"rerere"});
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            var outcome = try relic.merge.rerere.run(gpa, io, &repo, &locked.index, .{ .grants = .none });
+            outcome.deinit();
+        }
+        var cache = try git.dir.openDir(io, ".git/rr-cache", .{ .iterate = true });
+        defer cache.close(io);
+        var our_cache = try ours.dir.openDir(io, ".git/rr-cache", .{});
+        defer our_cache.close(io);
+        try expect.equal(try modeOf(io, git.dir, ".git/rr-cache"), try modeOf(io, ours.dir, ".git/rr-cache"));
+        var walker = try cache.walk(gpa);
+        defer walker.deinit();
+        // The conflict's directory, its preimage and its postimage.
+        var seen: usize = 0;
+        while (try walker.next(io)) |entry| : (seen += 1) try expect.equal(try modeOf(io, cache, entry.path), try modeOf(io, our_cache, entry.path));
+        try expect.equal(3, seen);
     }
 }

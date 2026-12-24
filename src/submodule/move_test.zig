@@ -68,7 +68,7 @@ pub fn fixture(nested: bool) !testgit.Repo {
 }
 
 /// What a case does to the fixture before it moves.
-const Change = enum { none, modified, modified_moved, staged, untracked, ignored, inactive, filtered };
+const Change = enum { none, modified, modified_moved, staged, untracked, ignored, inactive, filtered, sparse, unborn };
 
 fn change(repo: *testgit.Repo, what: Change) !void {
     switch (what) {
@@ -99,6 +99,14 @@ fn change(repo: *testgit.Repo, what: Change) !void {
             }
             try repo.exec(io, &.{ "-C", "sub", "config", "filter.up.required", "true" });
         },
+        // `s`, which `two` changes, and `u`, which it adds, left out of the
+        // submodule's working tree.
+        .sparse => try repo.exec(io, &.{ "-C", "sub", "sparse-checkout", "set", "--no-cone", "/t" }),
+        // On a branch whose ref is gone.
+        .unborn => {
+            try repo.exec(io, &.{ "-C", "sub", "checkout", "-q", "-b", "gone" });
+            try repo.exec(io, &.{ "-C", "sub", "update-ref", "--no-deref", "-d", "refs/heads/gone" });
+        },
     }
 }
 
@@ -124,7 +132,7 @@ fn state(repo: *testgit.Repo) ![]u8 {
         repo.dir.access(io, dot_git, .{}) catch continue;
         repo.report_failures = false;
         defer repo.report_failures = true;
-        for ([_][]const []const u8{ &.{ "rev-parse", "HEAD" }, &.{ "ls-files", "-s" }, &.{ "status", "--porcelain", "--ignore-submodules=none" } }) |args| {
+        for ([_][]const []const u8{ &.{ "rev-parse", "HEAD" }, &.{ "ls-files", "-s", "-t" }, &.{ "status", "--porcelain", "--ignore-submodules=none" } }) |args| {
             var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(gpa);
             try argv.appendSlice(gpa, &.{ "-C", path });
@@ -231,6 +239,7 @@ const cases = [_]Case{
     .{ .to = "two", .change = .untracked },
     .{ .to = "two", .change = .inactive },
     .{ .to = "two", .change = .filtered },
+    .{ .to = "two", .change = .sparse },
     .{ .to = "none" },
     .{ .to = "none", .change = .modified },
     .{ .from = "none", .to = "one" },
@@ -241,6 +250,9 @@ const cases = [_]Case{
     .{ .to = "one", .command = .reset_hard, .change = .modified },
     .{ .to = "two", .command = .reset_hard, .change = .ignored },
     .{ .to = "two", .command = .reset_hard, .change = .filtered },
+    .{ .to = "two", .command = .reset_hard, .change = .sparse },
+    .{ .to = "two", .command = .reset_hard, .change = .unborn },
+    .{ .to = "none", .command = .reset_hard, .change = .unborn },
     .{ .to = "none", .command = .reset_hard },
     .{ .to = "two", .nested = true },
     .{ .to = "none", .nested = true },

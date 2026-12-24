@@ -26,3 +26,12 @@ pub fn takeOutput(own: *?hooks_mod.Runner, given: ?*hooks_mod.Runner) Allocator.
     try caller.captured.appendSlice(caller.gpa, runner.captured.items);
     runner.captured.clearRetainingCapacity();
 }
+
+/// The operation `own` was made for failed: what its hooks printed handed
+/// to `given`, the caller's, and the one that stopped it where one did.
+pub fn takeFailure(own: *?hooks_mod.Runner, given: ?*hooks_mod.Runner) Allocator.Error!void {
+    const caller = given orelse return;
+    const runner = if (own.*) |*r| r else return;
+    if (runner.failure.event().len != 0) caller.failure = runner.failure;
+    try takeOutput(own, given);
+}

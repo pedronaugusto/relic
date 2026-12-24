@@ -33,7 +33,7 @@ const hash = @import("hash/hash.zig");
 const object = @import("object/object.zig");
 const repo_mod = @import("repo/repo.zig");
 const index_mod = @import("index/index.zig");
-const sparse_index = @import("index/sparse_index.zig");
+const sparse_checkout = @import("worktree/sparse_checkout.zig");
 const odb_mod = @import("odb/odb.zig");
 const LockedAllocator = @import("odb/locked_allocator.zig").LockedAllocator;
 const attributes = @import("patterns.zig").attributes;
@@ -82,7 +82,7 @@ pub const Error = error{
     TreeTooDeep,
 } || pathspec_mod.Error || index_mod.ReadError || repo_mod.Error || attributes.Error || Io.Writer.Error ||
     odb_mod.Error || object.TreeParseError || textconv_mod.Error || driver_mod.Error || submodule_mod.Error ||
-    sparse_index.ClearSkipFromPresentError;
+    sparse_checkout.UnmarkPresentError;
 
 /// How patterns are read: `-G`, `-E`, `-F`, `-P`.
 pub const Syntax = enum { basic, extended, fixed, perl };
@@ -1097,7 +1097,7 @@ const Collector = struct {
     fn index(c: *const Collector, at: At, cached: bool) Error!void {
         var idx = try c.repo(at).openIndex(c.io);
         defer idx.deinit();
-        if (!cached) try c.unskipPresent(c.repo(at), &idx);
+        if (!cached) _ = try sparse_checkout.unmarkPresent(c.io, c.repo(at), &idx);
         var modules: ?gitmodules_mod.Gitmodules = null;
         defer if (modules) |*m| m.deinit();
         const entries = idx.items();
@@ -1126,16 +1126,6 @@ const Collector = struct {
                 while (i + 1 < entries.len and std.mem.eql(u8, entries[i + 1].path, e.path)) i += 1;
             }
         }
-    }
-
-    /// git's `clear_skip_worktree_from_present_files`, which it runs over
-    /// each index it reads: in a sparse checkout, a file the patterns leave
-    /// out and the working tree has anyway is a file like any other, the
-    /// index made full where a directory it holds whole is there.
-    fn unskipPresent(c: *const Collector, r: *Repository, idx: *index_mod.Index) Error!void {
-        if (!try sparse_index.unmarksPresent(r.configuration())) return;
-        const wt = r.workDirectory() orelse return;
-        _ = try sparse_index.clearSkipFromPresent(r.allocator(), c.io, wt, idx, r.objectDatabase());
     }
 
     fn tree(c: *const Collector, at: At, t: TreeAt) Error!void {

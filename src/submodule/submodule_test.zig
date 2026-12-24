@@ -29,6 +29,7 @@ const Grants = @import("../repo/grants.zig").Grants;
 const merging = @import("../commit/merging.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
 const pull = @import("../transport/pull.zig");
+const remove = @import("../stage/remove.zig");
 const order = @import("../text.zig").order;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -1397,6 +1398,13 @@ fn recordUpstream(f: *Fixture, io: Io, path: []const u8, bytes: []const u8) !voi
 /// The hooks `names` in the repository of the clone's submodule `lib`, each
 /// logging to `log`.
 fn logHooks(c: *Clone, gpa: Allocator, io: Io, log: []const u8, names: []const []const u8) !void {
+    const data = try gpa.print("{s}\n", .{log});
+    defer gpa.free(data);
+    for (names) |name| try libHook(c, gpa, io, name, "log_run", data);
+}
+
+/// The hook `name` in the repository of the clone's submodule `lib`.
+fn libHook(c: *Clone, gpa: Allocator, io: Io, name: []const u8, action: []const u8, data: []const u8) !void {
     var lib = c.git;
     lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
     defer lib.dir.close(io);
@@ -1404,13 +1412,9 @@ fn logHooks(c: *Clone, gpa: Allocator, io: Io, log: []const u8, names: []const [
     defer gpa.free(git_dir);
     var dir = try Io.Dir.cwd().openDir(io, git_dir, .{});
     defer dir.close(io);
-    const data = try gpa.print("{s}\n", .{log});
-    defer gpa.free(data);
-    for (names) |name| {
-        const path = try gpa.print("hooks/{s}", .{name});
-        defer gpa.free(path);
-        try testgit.fixtureHook(gpa, io, dir, path, "log_run", data);
-    }
+    const path = try gpa.print("hooks/{s}", .{name});
+    defer gpa.free(path);
+    try testgit.fixtureHook(gpa, io, dir, path, action, data);
 }
 
 /// Whether a hook that logs to `name` in `dir` ran.
@@ -1474,6 +1478,123 @@ test "a merge and a rebase inside a submodule run the update's hooks when their 
         });
         try expect.equal(@as(u32, 1), outcome.updated);
         try expect.equal(granted != .none, try hookRan(io, c.owner.dir, "hook.log"));
+    };
+}
+
+test "a hook that refuses a merge or a rebase inside a submodule is named with the submodule, by whichever runner it ran" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { strategy: gitmodules_mod.Update, hook: []const u8 };
+    for ([_]Case{ .{ .strategy = .merge, .hook = "pre-merge-commit" }, .{ .strategy = .rebase, .hook = "pre-rebase" } }) |case| for ([_]bool{ false, true }) |own| {
+        errdefer std.debug.print("{s}, own {}\n", .{ case.hook, own });
+        var f = try Fixture.init(gpa, io);
+        defer f.deinit();
+        var env = try testgit.datedEnv(gpa, who.when_secs);
+        defer env.deinit();
+        var c = try Clone.init(gpa, io, &f.super, true);
+        defer c.deinit(io);
+        try recordUpstream(&f, io, "u.txt", "upstream\n");
+        {
+            var lib = c.git;
+            lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+            defer lib.dir.close(io);
+            try lib.exec(io, &.{ "checkout", "-q", "-b", "work" });
+            try lib.writeFile(io, "l.txt", "local\n");
+            try lib.exec(io, &.{ "commit", "-q", "-am", "local" });
+            try lib.exec(io, &.{ "fetch", "-q", "origin" });
+        }
+        try c.git.exec(io, &.{ "pull", "-q", "--no-rebase", "--no-recurse-submodules", "origin" });
+        try libHook(&c, gpa, io, case.hook, "status", "3\n");
+
+        var repo = try c.open(gpa, io);
+        defer repo.deinit(io);
+        const programs: program.Programs = .{ .environ = &env };
+        var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+        defer runner.deinit();
+        const grants: ?Grants = if (own) .{ .programs = null, .hooks = &runner, .filters = .none } else null;
+        var refusal: submodule.Refusal = .{};
+        var failure: hooks_mod.Failure = .{};
+        try expect.failure(error.HookRejected, submodule.update(gpa, io, &repo, .{
+            .strategy = case.strategy,
+            .who = who,
+            .merge = .{ .who = who, .grants = grants },
+            .rebasing = .{ .who = who, .grants = grants },
+            .programs = programs,
+            .hooks = .{ .output = .ignore },
+            .hook_failure = &failure,
+            .refusal = &refusal,
+        }));
+        try testing.expectEqualStrings("vendor/lib", refusal.path());
+        try testing.expectEqualStrings(case.hook, refusal.setting());
+        try testing.expectEqualStrings(case.hook, failure.event());
+        try expect.equal(@as(?u32, 3), failure.status());
+        if (own) try testing.expectEqualStrings(case.hook, runner.failure.event());
+    };
+}
+
+test "an update stops at a submodule whose reference-transaction hook refuses its HEAD, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var built = try testgit.Repo.init(gpa, io, &.{});
+    defer built.deinit();
+    for ([_][]const u8{ "a", "b" }) |name| {
+        const file = try gpa.print("{s}/f", .{name});
+        defer gpa.free(file);
+        const url = try gpa.print("./{s}", .{name});
+        defer gpa.free(url);
+        try built.exec(io, &.{ "init", "-q", "-b", "main", name });
+        try built.writeFile(io, file, "1\n");
+        try built.exec(io, &.{ "-C", name, "add", "-A" });
+        try built.exec(io, &.{ "-C", name, "commit", "-q", "-m", "one" });
+        try built.exec(io, &.{ "submodule", "add", "-q", url, name });
+        try built.writeFile(io, file, "2\n");
+        try built.exec(io, &.{ "-C", name, "commit", "-q", "-am", "two" });
+        try built.exec(io, &.{ "add", name });
+    }
+    try built.exec(io, &.{ "submodule", "absorbgitdirs" });
+    try built.exec(io, &.{ "commit", "-q", "-m", "both at two" });
+    for ([_][]const u8{ "a", "b" }) |name| try built.exec(io, &.{ "-C", name, "checkout", "-q", "--detach", "HEAD~1" });
+
+    var theirs = try testgit.Repo.copyOf(gpa, io, &built);
+    defer theirs.deinit();
+    var ours = try testgit.Repo.copyOf(gpa, io, &built);
+    defer ours.deinit();
+    for ([_]*testgit.Repo{ &theirs, &ours }) |g| {
+        try testgit.fixtureHook(gpa, io, g.dir, ".git/modules/a/hooks/reference-transaction", "status", "1\n");
+        g.defaults = &testgit.settings_with_hooks;
+    }
+    theirs.report_failures = false;
+    try expect.failure(error.GitFailed, theirs.exec(io, &.{ "submodule", "update", "-q" }));
+
+    var repo = try Repository.open(gpa, io, ours.dir, .{ .discover = false });
+    defer repo.deinit(io);
+    var refusal: submodule.Refusal = .{};
+    var failure: hooks_mod.Failure = .{};
+    var failed: submodule.Failed = .init(gpa);
+    defer failed.deinit();
+    try expect.failure(error.HookRejected, submodule.update(gpa, io, &repo, .{
+        .who = who,
+        .programs = .{ .environ = ours.environMap() },
+        .hooks = .{ .output = .ignore },
+        .hook_failure = &failure,
+        .refusal = &refusal,
+        .failed = &failed,
+    }));
+    try testing.expectEqualStrings("a", refusal.path());
+    try testing.expectEqualStrings("reference-transaction", failure.event());
+    try expect.equal(@as(?u32, 1), failure.status());
+    // Not one the update went on past: `b` is where it was.
+    try expect.equal(@as(usize, 0), failed.items.items.len);
+    for ([_][]const u8{ "a", "b" }) |name| for ([_][]const []const u8{ &.{ "log", "-1", "--format=%s" }, &.{ "status", "--porcelain" } }) |args| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "-C", name });
+        try argv.appendSlice(gpa, args);
+        const wanted = try theirs.run(io, argv.items);
+        defer gpa.free(wanted);
+        const found = try ours.run(io, argv.items);
+        defer gpa.free(found);
+        try testing.expectEqualStrings(wanted, found);
     };
 }
 
@@ -2243,4 +2364,153 @@ test "the submodules a history moves are found reading each tree once, in memory
         bytes.* = result.queryCapacity();
     }
     try expect.equal(kept[0], kept[1]);
+}
+
+/// `worktree.addAll` of everything, read as the tree it makes, against
+/// `git add -A` after it, and `worktree.list` against `git ls-files`.
+fn expectAddAgrees(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
+    var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    {
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, state.rules());
+        defer listing.deinit();
+        const ours = try std.mem.join(gpa, "\n", listing.untracked());
+        defer gpa.free(ours);
+        const theirs = try git.run(io, &.{ "ls-files", "--others", "--exclude-standard" });
+        defer gpa.free(theirs);
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, theirs, "\n"), ours);
+    }
+    _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null });
+    const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
+    try git.exec(io, &.{ "add", "-A" });
+    const theirs = try git.line(io, &.{"write-tree"});
+    defer gpa.free(theirs);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    if (std.mem.eql(u8, theirs, tree.hex(&hex))) return;
+    const ours = try git.run(io, &.{ "ls-tree", "-r", tree.hex(&hex) });
+    defer gpa.free(ours);
+    const listed = try git.run(io, &.{ "ls-tree", "-r", theirs });
+    defer gpa.free(listed);
+    try testing.expectEqualStrings(listed, ours);
+}
+
+test "status, add and list take what the disk spells in another case for the index's under core.ignoreCase, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Where the filesystem tells the cases apart, the index's names are gone
+    // and the disk's are the index's still, for git as here.
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "core.ignorecase", "true");
+    try git.writeFile(io, "README.md", "readme\n");
+    try git.writeFile(io, "Kept", "kept\n");
+    try git.writeFile(io, "Src/a.c", "int a;\n");
+    try git.writeFile(io, "Src/Deep/b.c", "int b;\n");
+    try git.writeFile(io, "Src/.gitattributes", "*.c text\n");
+    try git.writeFile(io, "Sub/s", "in a repository of its own\n");
+    try git.exec(io, &.{ "init", "-q", "Sub" });
+    try git.exec(io, &.{ "-C", "Sub", "add", "s" });
+    try git.exec(io, &.{ "-C", "Sub", "commit", "-q", "-m", "s" });
+    try git.exec(io, &.{ "-c", "advice.addEmbeddedRepo=false", "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][2][]const u8{ .{ "README.md", "readme.md" }, .{ "Kept", "kept" }, .{ "Src/Deep", "Src/deep" }, .{ "Src", "src" }, .{ "Sub", "sub" } }) |names| {
+        try git.dir.rename(names[0], git.dir, names[1], io);
+    }
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+
+    try git.writeFile(io, "readme.md", "edited\n");
+    try git.writeFile(io, "src/new.c", "untracked\n");
+    try git.writeFile(io, "src/deep/more/new.c", "untracked\n");
+    try git.writeFile(io, "other/new.c", "untracked\n");
+    try git.exec(io, &.{ "-C", "sub", "commit", "-q", "--allow-empty", "-m", "moved" });
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+    // The same content as stored, through the attributes beside it.
+    try git.writeFile(io, "src/a.c", "int a;\r\n");
+    try expectAddAgrees(gpa, io, &git);
+    try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
+}
+
+test "update keeps out of a submodule's working tree what its sparse checkout leaves out, forced or not, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    try f.lib.writeFile(io, "l.txt", "changed\n");
+    try f.lib.writeFile(io, "more.txt", "new\n");
+    try f.lib.writeFile(io, "in/kept", "new\n");
+    try f.lib.exec(io, &.{ "add", "-A" });
+    try f.lib.exec(io, &.{ "commit", "-q", "-m", "more" });
+    try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
+    try f.super.exec(io, &.{ "commit", "-q", "-am", "lib moved" });
+    for ([_]bool{ false, true }) |force| {
+        var ours = try Clone.init(gpa, io, &f.super, true);
+        defer ours.deinit(io);
+        var theirs = try Clone.init(gpa, io, &f.super, true);
+        defer theirs.deinit(io);
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.exec(io, &.{ "checkout", "-q", "HEAD~1" });
+            try g.exec(io, &.{ "submodule", "update", "-q" });
+            try g.exec(io, &.{ "-C", "vendor/lib", "sparse-checkout", "set", "--no-cone", "/.gitmodules", "/deep/", "/in/" });
+            try g.exec(io, &.{ "checkout", "-q", "-" });
+        }
+        var repo = try ours.open(gpa, io);
+        defer repo.deinit(io);
+        _ = try submodule.update(gpa, io, &repo, .{ .hooks = null, .who = who, .force = force, .programs = null });
+        try theirs.git.exec(io, if (force) &.{ "submodule", "update", "-q", "--force" } else &.{ "submodule", "update", "-q" });
+        const listed = try ours.git.run(io, &.{ "-C", "vendor/lib", "ls-files", "-s", "-t" });
+        defer gpa.free(listed);
+        const wanted = try theirs.git.run(io, &.{ "-C", "vendor/lib", "ls-files", "-s", "-t" });
+        defer gpa.free(wanted);
+        try testing.expectEqualStrings(wanted, listed);
+        try testing.expect(std.mem.find(u8, listed, "S 100644") != null);
+        for ([_][]const u8{ "vendor/lib/l.txt", "vendor/lib/more.txt" }) |path| {
+            try expect.failure(error.FileNotFound, ours.git.dir.access(io, path, .{}));
+        }
+        try expectContent(gpa, io, ours.git.dir, "vendor/lib/in/kept", "new\n");
+    }
+}
+
+test "a submodule's .git directory that no repository opens in is kept by deinit and rm, forced too, as git keeps it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    const lib_url = try absolute(gpa, io, f.lib.dir);
+    defer gpa.free(lib_url);
+    for ([_][]const u8{ "HEAD", "refs" }) |damaged| {
+        var ours = try Clone.init(gpa, io, &f.super, false);
+        defer ours.deinit(io);
+        var theirs = try Clone.init(gpa, io, &f.super, false);
+        defer theirs.deinit(io);
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.dir.deleteDir(io, "vendor/lib");
+            try g.exec(io, &.{ "clone", "-q", lib_url, "vendor/lib" });
+            try g.exec(io, &.{ "submodule", "init", "-q" });
+            const path = try std.mem.concat(gpa, u8, &.{ "vendor/lib/.git/", damaged });
+            defer gpa.free(path);
+            try g.dir.deleteTree(io, path);
+            if (std.mem.eql(u8, damaged, "HEAD")) try g.writeFile(io, path, "");
+        }
+        var repo = try ours.open(gpa, io);
+        defer repo.deinit(io);
+        var refusal: submodule.Refusal = .{};
+        try expect.failure(error.NotARepository, submodule.deinit(gpa, io, &repo, .{ .force = true, .refusal = &refusal, .programs = null }));
+        try testing.expectEqualStrings("vendor/lib", refusal.path());
+        try expect.failure(error.NotARepository, remove.remove(gpa, io, &repo, .{ .pathspecs = &.{"vendor/lib"}, .force = true, .grants = .none }));
+        theirs.git.report_failures = false;
+        try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "submodule", "deinit", "-q", "-f", "--all" }));
+        try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "rm", "-q", "-f", "vendor/lib" }));
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.dir.access(io, "vendor/lib/.git/objects", .{});
+            try expect.failure(error.FileNotFound, g.dir.access(io, ".git/modules/vendor/lib", .{}));
+            const staged = try g.line(io, &.{ "ls-files", "-s", "vendor/lib" });
+            defer gpa.free(staged);
+            try testing.expect(std.mem.startsWith(u8, staged, "160000 "));
+        }
+        try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
+    }
 }

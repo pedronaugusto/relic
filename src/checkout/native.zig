@@ -42,6 +42,7 @@ pub const Observer = struct {
 
 /// The commands configured for a named filter. The native provider decides
 /// whether these name its own implementation; custom commands remain programs.
+/// Each is null when unset and empty when set to nothing, which runs nothing.
 pub const Commands = struct {
     clean: ?[]const u8 = null,
     smudge: ?[]const u8 = null,

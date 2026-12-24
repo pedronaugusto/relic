@@ -283,6 +283,7 @@ test {
     _ = @import("odb/rev_index_test.zig");
     _ = @import("index/cache_tree_test.zig");
     _ = @import("index/sparse_index_test.zig");
+    _ = @import("index/folded_names.zig");
     _ = @import("index/untracked.zig");
     _ = @import("index/untracked_test.zig");
     _ = @import("index/split_test.zig");

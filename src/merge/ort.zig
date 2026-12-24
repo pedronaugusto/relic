@@ -109,13 +109,16 @@ pub const Submodules = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        open: *const fn (submodules: *Submodules, path: []const u8) Io.Cancelable!?SubmoduleHistory,
+        open: *const fn (submodules: *Submodules, path: []const u8) OpenError!?SubmoduleHistory,
     };
+
+    /// What says nothing about whether the submodule is there.
+    pub const OpenError = Allocator.Error || Io.Cancelable;
 
     /// The submodule at `path`, or `null` when it is not checked out,
     /// which git reports as a conflict of its own. A cancel that lands in
-    /// looking is returned.
-    pub fn open(submodules: *Submodules, path: []const u8) Io.Cancelable!?SubmoduleHistory {
+    /// looking is returned, and so is running out of memory.
+    pub fn open(submodules: *Submodules, path: []const u8) OpenError!?SubmoduleHistory {
         return submodules.vtable.open(submodules, path);
     }
 };

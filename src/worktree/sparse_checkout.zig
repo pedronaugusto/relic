@@ -124,6 +124,23 @@ pub fn settings(io: Io, repo: *Repository) Self.Error!Settings {
     return settingsOf(repo.configuration());
 }
 
+/// Errors from `unmarkPresent`.
+pub const UnmarkPresentError = sparse_index.ClearSkipFromPresentError || config_mod.ValueError;
+
+/// What git does to each index it reads
+/// (`clear_skip_worktree_from_present_files`): in a sparse checkout, an entry
+/// marked `skip-worktree` whose file is on the disk after all is an entry
+/// like any other, the index made full where a directory it holds whole is
+/// there. Nothing without `core.sparseCheckout`, nor where
+/// `sparse.expectFilesOutsideOfPatterns` says such files are meant to be
+/// there. How many entries lost the mark. An operation that moves, removes
+/// or writes files by the index's marks asks this first.
+pub fn unmarkPresent(io: Io, repo: *Repository, index: *index_mod.Index) UnmarkPresentError!u32 {
+    if (!try sparse_index.unmarksPresent(repo.configuration())) return 0;
+    const wt = repo.workDirectory() orelse return 0;
+    return sparse_index.clearSkipFromPresent(index.gpa, io, wt, index, repo.objectDatabase());
+}
+
 fn settingsOf(config: *const Config) Error!Settings {
     return .{
         .enabled = try config.getBool("core.sparsecheckout", false),
@@ -489,10 +506,7 @@ const Op = struct {
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
         const index = &locked.index;
-        var unmarked: u32 = 0;
-        if (try sparse_index.unmarksPresent(repo.configuration())) {
-            unmarked = try sparse_index.clearSkipFromPresent(repo.allocator(), io, repo.workDirectory().?, index, repo.objectDatabase());
-        }
+        const unmarked = try unmarkPresent(io, repo, index);
 
         var state = try repo.loadWorktree(io, .{ .filters = op.options.grants.filters });
         defer state.deinit(io);

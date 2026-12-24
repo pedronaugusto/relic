@@ -100,6 +100,9 @@ pub const Session = struct {
     /// handed over.
     arena: std.heap.ArenaAllocator,
     delayed: std.ArrayList(Delayed) = .empty,
+    /// Where in `delayed` each path is, its keys the paths there: a filter
+    /// names the files it has ready, all of a checkout's perhaps.
+    delayed_at: std.StringHashMapUnmanaged(usize) = .empty,
     /// The filter commands that delayed a file, each asked what is
     /// available until it says nothing is.
     delaying: std.ArrayList(Delaying) = .empty,
@@ -155,6 +158,7 @@ pub const Session = struct {
         for (s.processes.items) |p| p.deinit(io);
         s.processes.deinit(s.gpa);
         s.delayed.deinit(s.gpa);
+        s.delayed_at.deinit(s.gpa);
         s.delaying.deinit(s.gpa);
         if (s.native_session) |implementation| implementation.deinit(io);
         s.available.deinit(s.gpa);
@@ -340,7 +344,7 @@ pub const Session = struct {
         if (!driver.required) return;
         if (s.options.programs == null) {
             _ = try s.passOver(path, driver, .needs_program, "");
-        } else if (driver.process == null and driver.smudge == null) {
+        } else if (driver.processCommand() == null and driver.fileCommand(.smudge) == null) {
             _ = try s.passOver(path, driver, .no_command, "");
         }
     }
@@ -365,7 +369,8 @@ pub const Session = struct {
     /// taken out to the working tree and back in with the attributes
     /// `applied`, so that a blob stored before an attribute changed
     /// compares with one stored after. On the way out `ident` is expanded,
-    /// and line endings are converted only when a filter will see them; on
+    /// and line endings are converted only for a driver that has a `smudge`
+    /// or a `process`, set to nothing too, as git asks it; on
     /// the way in the index is not asked whether the stored version kept
     /// its CRLF endings, which is what renormalizing means. A relic LFS
     /// pointer comes back as its canonical form, which is what the round
@@ -377,7 +382,11 @@ pub const Session = struct {
         if (identOn(applied)) {
             if (try identToWorktree(a, s.options.kind, out)) |expanded| out = expanded;
         }
-        if (resolved == .program) out = (try attributes.toWorktree(a, out, applied, s.options.core)).bytes;
+        const smudges = switch (resolved) {
+            .none, .native => false,
+            .program => |driver| driver.smudge != null or driver.process != null,
+        };
+        if (smudges) out = (try attributes.toWorktree(a, out, applied, s.options.core)).bytes;
         if (resolved != .native) out = try encodeForWorktree(a, out, applied);
         switch (resolved) {
             .none => {},
@@ -469,14 +478,14 @@ pub const Session = struct {
 
     fn clean(s: *Session, a: Allocator, path: []const u8, driver: *const filter.Driver, bytes: []const u8) ErrorNamespace.Error!?[]const u8 {
         const programs = s.options.programs orelse return s.passOver(path, driver, .needs_program, "");
-        if (driver.process) |command| {
+        if (driver.processCommand()) |command| {
             return switch (try s.processRequest(a, path, driver, command, .clean, bytes, .{})) {
                 .content => |out| out,
                 .passed_over => null,
                 .delayed => unreachable,
             };
         }
-        const line = driver.clean orelse {
+        const line = driver.fileCommand(.clean) orelse {
             if (driver.required) return s.passOver(path, driver, .no_command, "");
             return null;
         };
@@ -497,14 +506,14 @@ pub const Session = struct {
     ) ErrorNamespace.Error!Smudged {
         const programs = s.options.programs orelse
             return .{ .bytes = (try s.passOver(path, driver, .needs_program, "")) orelse bytes };
-        if (driver.process) |command| {
+        if (driver.processCommand()) |command| {
             return switch (try s.processRequest(a, path, driver, command, .smudge, bytes, meta)) {
                 .content => |out| .{ .bytes = out },
                 .passed_over => .{ .bytes = bytes },
                 .delayed => .delayed,
             };
         }
-        const line = driver.smudge orelse {
+        const line = driver.fileCommand(.smudge) orelse {
             if (driver.required) _ = try s.passOver(path, driver, .no_command, "");
             return .{ .bytes = bytes };
         };
@@ -548,6 +557,18 @@ pub const Session = struct {
             if (std.mem.eql(u8, p.command, command)) return p;
         }
         return null;
+    }
+
+    /// An exchange with `p` that failed. Where in an answer it stopped is
+    /// not known: what is left of it would be read as the next file's, and a
+    /// process still writing it is never done. So `p` is stopped, whatever
+    /// the failure. What the operation cannot go on from is returned.
+    fn exchangeFailed(s: *Session, p: *filter.Process, err: filter.ProtocolError) ErrorNamespace.Error!void {
+        s.dropProcess(p);
+        return switch (err) {
+            error.OutOfMemory, error.Canceled, error.FilterReply, error.FilterCapability => |e| e,
+            error.FilterGone, error.FilterPathTooLong, error.FilterHandshake => {},
+        };
     }
 
     /// Stop a process that broke the protocol. The next file that needs the
@@ -603,19 +624,10 @@ pub const Session = struct {
             .blob = if (meta.blob) |oid| oid.hex(&blob_hex) else null,
             .treeish = if (meta.treeish) |oid| oid.hex(&tree_hex) else null,
             .can_delay = can_delay,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => {
-                s.dropProcess(p);
-                return error.Canceled;
-            },
-            error.FilterReply => return error.FilterReply,
-            error.FilterCapability => return error.FilterCapability,
-            error.FilterGone, error.FilterPathTooLong, error.FilterHandshake => {
-                s.dropProcess(p);
-                _ = try s.passOver(path, driver, .broken, "");
-                return .passed_over;
-            },
+        }) catch |err| {
+            try s.exchangeFailed(p, err);
+            _ = try s.passOver(path, driver, .broken, "");
+            return .passed_over;
         };
         switch (reply) {
             .content => |out| return .{ .content = out },
@@ -624,11 +636,11 @@ pub const Session = struct {
                 for (s.delaying.items) |d| {
                     if (std.mem.eql(u8, d.command, command)) break;
                 } else try s.delaying.append(s.gpa, .{ .command = try arena.dupe(u8, command), .driver = driver });
-                try s.delayed.append(s.gpa, .{
-                    .path = try arena.dupe(u8, path),
-                    .driver = driver,
-                    .blob = if (meta.blob) |oid| try arena.dupe(u8, oid.hex(&blob_hex)) else null,
-                });
+                const kept = try arena.dupe(u8, path);
+                const blob = if (meta.blob) |oid| try arena.dupe(u8, oid.hex(&blob_hex)) else null;
+                try s.delayed.ensureUnusedCapacity(s.gpa, 1);
+                try s.delayed_at.put(s.gpa, kept, s.delayed.items.len);
+                s.delayed.appendAssumeCapacity(.{ .path = kept, .driver = driver, .blob = blob });
                 return .delayed;
             },
             .failed => {
@@ -701,18 +713,10 @@ pub const Session = struct {
                 s.giveUp(command);
                 continue;
             };
-            const listed = p.protocol.listAvailable(a) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => {
-                    s.dropProcess(p);
-                    return error.Canceled;
-                },
-                error.FilterReply => return error.FilterReply,
-                else => {
-                    s.dropProcess(p);
-                    s.giveUp(command);
-                    continue;
-                },
+            const listed = p.protocol.listAvailable(a) catch |err| {
+                try s.exchangeFailed(p, err);
+                s.giveUp(command);
+                continue;
             };
             if (!listed.ok) {
                 s.giveUp(command);
@@ -724,19 +728,19 @@ pub const Session = struct {
             }
             asked = true;
             for (listed.paths) |path| {
-                for (s.delayed.items, 0..) |*d, i| {
-                    if (d.delivered or !std.mem.eql(u8, d.path, path)) continue;
-                    if (!std.mem.eql(u8, d.driver.process.?, command)) continue;
-                    d.delivered = true;
-                    try s.available.append(s.gpa, i);
-                    break;
-                } else {
-                    // Named but never delayed: the filter is not asked
-                    // again, and the operation fails at the end.
-                    if (s.options.report) |r| try r.fail(path, delaying.driver.name, .never_delivered, "");
-                    s.delay_failed = true;
-                    s.giveUp(command);
+                if (s.delayed_at.get(path)) |i| {
+                    const d = &s.delayed.items[i];
+                    if (!d.delivered and std.mem.eql(u8, d.driver.process.?, command)) {
+                        try s.available.append(s.gpa, i);
+                        d.delivered = true;
+                        continue;
+                    }
                 }
+                // Named but never delayed: the filter is not asked again,
+                // and the operation fails at the end.
+                if (s.options.report) |r| try r.fail(path, delaying.driver.name, .never_delivered, "");
+                s.delay_failed = true;
+                s.giveUp(command);
             }
         }
         return asked;
@@ -764,19 +768,10 @@ pub const Session = struct {
             .path = d.path,
             .content = "",
             .blob = d.blob,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => {
-                s.dropProcess(p);
-                return error.Canceled;
-            },
-            error.FilterReply => return error.FilterReply,
-            error.FilterCapability => return error.FilterCapability,
-            else => {
-                s.dropProcess(p);
-                _ = try s.passOver(d.path, d.driver, .broken, "");
-                return .{ .path = d.path, .content = .{ .bytes = "" } };
-            },
+        }) catch |err| {
+            try s.exchangeFailed(p, err);
+            _ = try s.passOver(d.path, d.driver, .broken, "");
+            return .{ .path = d.path, .content = .{ .bytes = "" } };
         };
         switch (reply) {
             .content => |out| return .{ .path = d.path, .content = .{ .bytes = out } },

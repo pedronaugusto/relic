@@ -46,14 +46,33 @@ pub const Error = Drivers.LoadError || RunCommandError || ProtocolError || Proce
 /// One `filter.<name>` section.
 pub const Driver = struct {
     name: []const u8,
-    /// `filter.<name>.clean`, or null when unset or empty.
+    /// `filter.<name>.clean`, or null when unset. One set to nothing is
+    /// empty, and runs nothing.
     clean: ?[]const u8 = null,
-    /// `filter.<name>.smudge`, or null when unset or empty.
+    /// `filter.<name>.smudge`, or null when unset; empty as `clean` is.
     smudge: ?[]const u8 = null,
-    /// `filter.<name>.process`, or null when unset or empty.
+    /// `filter.<name>.process`, or null when unset. Set, to nothing too, it
+    /// stands in for `clean` and `smudge`.
     process: ?[]const u8 = null,
     /// `filter.<name>.required`.
     required: bool = false,
+
+    /// The long-running command to ask, or null.
+    pub fn processCommand(d: *const Driver) ?[]const u8 {
+        const line = d.process orelse return null;
+        return if (line.len == 0) null else line;
+    }
+
+    /// The command to run for one file, or null: none where `process` is
+    /// set, as git's `apply_filter` picks it.
+    pub fn fileCommand(d: *const Driver, which: Protocol.Command) ?[]const u8 {
+        if (d.process != null) return null;
+        const line = switch (which) {
+            .clean => d.clean,
+            .smudge => d.smudge,
+        } orelse return null;
+        return if (line.len == 0) null else line;
+    }
 };
 
 /// Configured program filters and an optional caller-selected native driver.
@@ -109,8 +128,7 @@ pub const Drivers = struct {
                 &driver.process
             else
                 continue;
-            const decoded = try a.dupe(u8, raw);
-            slot.* = if (decoded.len == 0) null else decoded;
+            slot.* = try a.dupe(u8, raw);
         }
         return .{ .gpa = gpa, .arena = arena_instance.state, .items = list.items };
     }
