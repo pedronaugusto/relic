@@ -124,6 +124,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.filter_spec.written`: `sendForm` of a filter already read; `transport.filter_spec.max_nesting`.
 - `odb.Odb.borrowedDirectories`: every object directory a database borrows from, the alternates' own alternates included.
 - `transport.fetch_pack.Request.refs`: every ref tip, where `tips` are fewer.
+- `transport.push.RefResult.expected`, what the ref's lease expected the remote to hold; `transport.Session.PushRequest.expected` and `transport.remote_helper.PushCommand.expected` carry it to a remote helper.
 
 ### Changed
 
@@ -204,6 +205,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push that names a ref whose name no ref can have, or whose file on the server is damaged, is answered with a report that refuses that ref, as git answers it, where the conversation ended without a word.
 - A remote helper that fails after its first `refspec` line and before it is ready no longer leaks the list of them.
 - A push through a remote helper that the remote took is returned as done when a private ref could not be moved -- its lock held, or refused by a `reference-transaction` hook -- with the warning `private_ref_not_moved`, and the refs after it follow; it was returned as an error, the remote's report lost.
+- A push with a lease through a remote helper's `push` tells the helper what the lease expects (`option cas <ref>:<oid>`), as git does, so a helper that knows the option refuses a ref that moved since it was listed.
 
 ## [0.31.1] - 2026-12-23
 

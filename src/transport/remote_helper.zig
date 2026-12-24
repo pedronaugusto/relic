@@ -187,6 +187,9 @@ pub const PushCommand = struct {
     new: Oid,
     /// `+`: update it whether or not the new value descends from the old.
     force: bool = false,
+    /// What a lease expects the remote to hold when the helper gets there,
+    /// zero for no ref: `option cas`, for a helper that knows it.
+    expected: ?Oid = null,
 };
 
 /// How a push through a helper runs.
@@ -669,6 +672,14 @@ pub const Helper = struct {
             w.print(":{s}\n", .{c.dst}) catch return error.OutOfMemory;
         }
         if (buf.written().len == 0) return .{ .arena = .init(gpa), .unpack_ok = true, .unpack_message = null, .refs = &.{} };
+        // As in git, whatever the answer: the lease held when the refs were
+        // listed, and a helper that knows no `cas` can promise no more.
+        for (commands) |c| {
+            const expected = c.expected orelse continue;
+            const value = try h.gpa.print("{s}:{f}", .{ c.dst, expected });
+            defer h.gpa.free(value);
+            _ = try h.option("cas", value, .raw);
+        }
         try h.commonPushOptions(options);
         w.writeByte('\n') catch return error.OutOfMemory;
         try h.send(buf.written());

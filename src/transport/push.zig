@@ -301,6 +301,9 @@ pub const RefResult = struct {
     status: Status, // a ref's report, as git's push_refs sets it: each value an outcome
     /// Whether an update that would otherwise be refused was forced.
     forced: bool = false,
+    /// What the ref's lease expected the remote to hold, zero for no ref,
+    /// or `null` where no lease is on it.
+    expected: ?Oid = null,
     /// The remote's reason, for `rejected_by_remote`, or what it added to
     /// an update it took.
     message: ?[]const u8 = null,
@@ -541,9 +544,11 @@ fn pushTo(
     assert.invariant(results.len == updates.len, "judgeAll gives one result per update");
 
     var commands: std.ArrayList(send_pack.Command) = .empty;
-    // What a remote helper is told beside: the local ref and the `+`.
+    // What a remote helper is told beside: the local ref, the `+` and what
+    // a lease expects.
     var sources: std.ArrayList(?[]const u8) = .empty;
     var forced: std.ArrayList(bool) = .empty;
+    var expected: std.ArrayList(?Oid) = .empty;
     const order = try sendOrder(arena, results, &remote_refs);
     assert.invariant(order.len == results.len, "matchRefs refuses two updates of one ref");
     for (order) |i| {
@@ -553,6 +558,7 @@ fn pushTo(
         try commands.append(arena, .{ .name = r.remote_ref, .old = r.old, .new = r.new });
         try sources.append(arena, r.local_ref);
         try forced.append(arena, u.force or options.force);
+        try expected.append(arena, r.expected);
     }
 
     if (options.pre_push) |hook| try runPrePush(arena, hook, remote.name orelse url, url, results);
@@ -609,6 +615,7 @@ fn pushTo(
             .progress = options.progress,
             .sources = sources.items,
             .force = forced.items,
+            .expected = expected.items,
             .certificate = certificate,
             .push_cert = helper_cert,
         }, options, results, outcome);
@@ -1498,6 +1505,7 @@ fn judge(
         if (!std.mem.eql(u8, lease.ref, result.remote_ref)) continue;
         const tracking = if (lease.expect == null) try trackingValue(gpa, io, repo, remote, result.remote_ref) else null;
         const expected = lease.expect orelse tracking orelse Oid.zero(repo.objectFormat());
+        result.expected = expected;
         if (!result.old.eql(expected)) {
             reject = .rejected_stale;
         } else if (how.if_includes and tracking != null and !try includesRemote(gpa, io, repo, remote, result)) {

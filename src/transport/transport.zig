@@ -752,6 +752,9 @@ pub const Session = struct {
         sources: []const ?[]const u8 = &.{},
         /// For a remote helper: each command's `+`, by position.
         force: []const bool = &.{},
+        /// For a remote helper: what each command's lease expects the
+        /// remote to hold, by position, `null` where it has none.
+        expected: []const ?Oid = &.{},
         /// For a smart server: the signed certificate sent in place of the
         /// commands (`certificateNonce`).
         certificate: ?[]const u8 = null,
@@ -780,6 +783,7 @@ pub const Session = struct {
         // A helper's sources and `+`s go with the commands by position.
         assert.invariant(request.sources.len == 0 or request.sources.len == request.commands.len, "sources are given with every command or not at all");
         assert.invariant(request.force.len == 0 or request.force.len == request.commands.len, "force flags are given with every command or not at all");
+        assert.invariant(request.expected.len == 0 or request.expected.len == request.commands.len, "leases are given with every command or not at all");
         switch (s.impl) {
             // A repository on this machine is pushed to through its
             // receive-pack, and a bundle is only ever fetched from.
@@ -795,6 +799,7 @@ pub const Session = struct {
                     .old = c.old,
                     .new = c.new,
                     .force = i < request.force.len and request.force[i],
+                    .expected = if (i < request.expected.len) request.expected[i] else null,
                 };
                 return helper.h.push(gpa, commands, .{
                     .repo = helper.repository,
