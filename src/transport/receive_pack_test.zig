@@ -1254,6 +1254,55 @@ test "a request that ends before its commands do is refused whole, and one that 
     }
 }
 
+test "a push onto objects no ref names is refused when anything below them is missing, as git's receive-pack refuses it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var source = try testremote.commitsRepo(gpa, io, 0, 3);
+    defer source.deinit();
+    var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
+    defer target.deinit();
+    const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try source.exec(io, &.{ "push", "-q", path, "main~2:refs/heads/main" });
+    // What a refused push leaves behind: a commit and its tree, and not
+    // what the tree names.
+    for ([_][2][]const u8{ .{ "main~1^{tree}", "tree" }, .{ "main~1", "commit" } }) |left| {
+        const bytes = try source.run(io, &.{ "cat-file", left[1], left[0] });
+        defer gpa.free(bytes);
+        const name = try target.runInput(io, &.{ "hash-object", "-w", "--literally", "--stdin", "-t", left[1] }, bytes);
+        gpa.free(name);
+    }
+    const broken = try source.line(io, &.{ "rev-parse", "main~1" });
+    defer gpa.free(broken);
+    const tip = try source.line(io, &.{ "rev-parse", "main" });
+    defer gpa.free(tip);
+    // The newest commit with everything its own tree names, so that only
+    // what its parent names is wanting.
+    const listed = try source.run(io, &.{ "rev-list", "--objects", "--no-object-names", "--no-walk", "main" });
+    defer gpa.free(listed);
+    const packed_objects = try source.runInput(io, &.{ "pack-objects", "-q", "--stdout" }, listed);
+    defer gpa.free(packed_objects);
+    var request: Io.Writer.Allocating = .init(gpa);
+    defer request.deinit();
+    try pkt_line.print(&request.writer, "{s} {s} refs/heads/onto\x00report-status\n", .{ zero, tip });
+    try pkt_line.print(&request.writer, "{s} {s} refs/heads/broken\n", .{ zero, broken });
+    try pkt_line.flush(&request.writer);
+    try request.writer.writeAll(packed_objects);
+
+    const theirs = try target.runInput(io, &.{ "receive-pack", "--stateless-rpc", "." }, request.written());
+    defer gpa.free(theirs);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    const ours = try answered(gpa, io, &remote, request.written());
+    defer gpa.free(ours);
+    try testing.expectEqualStrings(theirs, ours);
+    try testing.expect(std.mem.find(u8, ours, "ng refs/heads/broken missing necessary objects\n") != null);
+    try testing.expect(std.mem.find(u8, ours, "ng refs/heads/onto missing necessary objects\n") != null);
+    const refs = try target.line(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer gpa.free(refs);
+    try testing.expectEqualStrings("refs/heads/main", refs);
+}
+
 /// A repository whose `main` is `commits` commits long, a day apart, each
 /// object loose.
 fn longHistory(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {

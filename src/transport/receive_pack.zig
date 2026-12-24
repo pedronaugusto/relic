@@ -77,6 +77,7 @@ const input = @import("input.zig");
 const in_process = @import("in_process.zig");
 const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
+const partial_mod = @import("partial.zig");
 const fs = @import("../fs/fs.zig");
 const head_mod = @import("../repo/head.zig");
 
@@ -1046,67 +1047,113 @@ pub const Server = struct {
     }
 
     /// Every new tip connected, as git's `check_connected` checks the
-    /// whole push and, when that fails, each command alone. The history of
-    /// each ends at this repository's boundary and at the commits the push
-    /// adds to it.
+    /// whole push -- `rev-list --objects <tips> --not --all` -- and, when
+    /// that fails, each command alone. The history of each ends at this
+    /// repository's boundary and at the commits the push adds to it.
+    ///
+    /// The pack that came is looked over by the names it holds. Where the
+    /// history leaves it, at a tip or a commit's parent that did not come,
+    /// only what this repository's refs reach, and those of the
+    /// repositories it borrows from, is taken to be whole: an object that is
+    /// here from a push that was refused, or half pruned, says nothing of
+    /// what is below it, and is walked.
     fn checkConnected(s: *Server, commands: []Command, q: *Quarantine, received: *Received) Self.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var tips: std.ArrayList(Oid) = .empty;
-        defer tips.deinit(s.gpa);
         for (commands) |cmd| {
-            if (cmd.standing() and !cmd.new.isZero()) try tips.append(s.gpa, cmd.new);
+            if (cmd.standing() and !cmd.new.isZero()) try tips.append(arena, cmd.new);
         }
         if (tips.items.len == 0) return;
         var roots = s.new_shallow.keyIterator();
         while (roots.next()) |root| try q.db.shallow.put(q.gpa, root.*, {});
-        const index = if (received.index) |*came| came else return s.checkHeld(commands, &q.db, tips.items);
-        object_walk.checkReceived(s.gpa, s.io, &q.db, tips.items, .{ .fresh = index, .links = &received.links }) catch |err| switch (err) {
+        var check: Connected = .{
+            .db = &q.db,
+            .index = if (received.index) |*came| came else null,
+            .partial = partial_mod.promisorRemote(s.remote.repo.configuration()) != null,
+        };
+        if (try s.stands(arena, &check, tips.items, &received.links)) return;
+        for (commands) |*cmd| {
+            if (!cmd.standing() or cmd.new.isZero()) continue;
+            if (!try s.stands(arena, &check, &.{cmd.new}, null)) cmd.error_string = "missing necessary objects";
+        }
+    }
+
+    /// What `checkConnected` asks its tips against.
+    const Connected = struct {
+        /// The repository with what the push brought.
+        db: *odb_mod.Odb,
+        /// The pack that came, if one did.
+        index: ?*const pack.Index,
+        /// The repository is a partial clone: what it lacks may be its
+        /// remote's to send, and only what the pack itself names is asked
+        /// for.
+        partial: bool,
+        /// Read when it is first asked for.
+        known: ?Known = null,
+
+        const Known = struct {
+            /// What this repository's refs name, then its alternates'.
+            oids: []const Oid,
+            /// This repository's alone.
+            own: Oid.Set,
+        };
+    };
+
+    /// Whether everything `tips` reach is there. `links` are the names the
+    /// pack holds, given where `tips` are all the push brings: they spare
+    /// walking it.
+    fn stands(s: *Server, arena: Allocator, check: *Connected, tips: []const Oid, links: ?*const index_pack.Links) Self.Error!bool {
+        return s.reachesWhole(arena, check, tips, links) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
-            else => for (commands) |*cmd| {
-                if (!cmd.standing() or cmd.new.isZero()) continue;
-                object_walk.checkConnected(s.gpa, s.io, &q.db, &.{cmd.new}, .{ .fresh = index }) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Canceled => return error.Canceled,
-                    else => cmd.error_string = "missing necessary objects",
-                };
-            },
+            else => false,
         };
     }
 
-    /// `checkConnected` for a push whose pack brought nothing, as git's
-    /// `rev-list --objects --not --all` checks one: what this repository's
-    /// refs reach, and those of the repositories it borrows from, is whole,
-    /// and only what `tips` reach past it is walked.
-    fn checkHeld(s: *Server, commands: []Command, held: *odb_mod.Odb, tips: []const Oid) Self.Error!void {
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const own = try s.ownTips(arena);
-        var named: Oid.Set = .empty;
-        for (own) |oid| try named.put(arena, oid, {});
+    fn reachesWhole(s: *Server, arena: Allocator, check: *Connected, tips: []const Oid, links: ?*const index_pack.Links) !bool {
+        var start = tips;
+        if (check.index) |index| {
+            if (links) |l| {
+                try object_walk.checkReceived(s.gpa, s.io, check.db, tips, .{ .fresh = index, .links = l });
+                // Where an object did not read as its type says, the names
+                // are not all there, and the walk goes through the pack.
+                if (!l.unreadable) start = try outsidePack(arena, check.db, index, tips, l);
+            } else if (check.partial) try object_walk.checkConnected(s.gpa, s.io, check.db, tips, .{ .fresh = index });
+        }
+        if (check.partial) {
+            for (tips) |tip| if (!try check.db.exists(s.io, tip)) return false;
+            return true;
+        }
+        if (start.len == 0) return true;
+        if (check.known == null) {
+            const own = try s.ownTips(arena);
+            var named: Oid.Set = .empty;
+            for (own) |oid| try named.put(arena, oid, {});
+            var lent = try s.alternateTips();
+            defer lent.deinit(s.gpa);
+            check.known = .{ .oids = try std.mem.concat(arena, Oid, &.{ own, lent.items }), .own = named };
+        }
+        const known = &check.known.?;
         var beyond: std.ArrayList(Oid) = .empty;
-        for (tips) |tip| if (!named.contains(tip)) try beyond.append(arena, tip);
-        if (beyond.items.len == 0) return;
-        var lent = try s.alternateTips();
-        defer lent.deinit(s.gpa);
-        const known = try std.mem.concat(arena, Oid, &.{ own, lent.items });
-        s.checkBeyond(held, beyond.items, known) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => for (commands) |*cmd| {
-                if (!cmd.standing() or cmd.new.isZero() or named.contains(cmd.new)) continue;
-                s.checkBeyond(held, &.{cmd.new}, known) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Canceled => return error.Canceled,
-                    else => cmd.error_string = "missing necessary objects",
-                };
-            },
-        };
+        for (start) |oid| if (!known.own.contains(oid)) try beyond.append(arena, oid);
+        if (beyond.items.len == 0) return true;
+        return connected.whole(s.gpa, s.io, check.db, beyond.items, known.oids);
     }
 
-    /// Everything `tips` reach and `known` do not is in `held`.
-    fn checkBeyond(s: *Server, held: *odb_mod.Odb, tips: []const Oid, known: []const Oid) Self.Error!void {
-        if (!try connected.whole(s.gpa, s.io, held, tips, known)) return error.MissingObject;
+    /// Where the history of `tips` leaves the pack `index`, whose names are
+    /// `links`: a tip that did not come in it, and a parent, above the
+    /// boundary, of a commit that did. In `arena`.
+    fn outsidePack(arena: Allocator, held: *odb_mod.Odb, index: *const pack.Index, tips: []const Oid, links: *const index_pack.Links) ![]const Oid {
+        var out: std.ArrayList(Oid) = .empty;
+        for (tips) |tip| if ((try index.find(tip)) == null) try out.append(arena, tip);
+        for (links.parents.items) |pair| {
+            const child, const parent = pair;
+            if (held.isShallow(child) or (try index.find(parent)) != null) continue;
+            try out.append(arena, parent);
+        }
+        return out.items;
     }
 
     /// git's `execute_commands_non_atomic`: the deletions in one
