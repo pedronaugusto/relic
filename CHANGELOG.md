@@ -90,6 +90,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
 - `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
+- `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
 
 ### Added
 
@@ -215,6 +216,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The credential cache daemon looks at its socket's directory again when another made it first, and refuses one that is open to others (`error.SocketDirectoryTooOpen`), where it took any.
 - `transport.fetch.negotiateOnly`, and a push under `push.negotiate`, return `error.RemoteError` with the server's words when it gives up among its acknowledgments, as a fetch does, where they returned `error.ProtocolError` with none.
 - A colour sequence in a remote's progress text is shown as it came wherever it falls, where one at the end of what an event holds came out as `^[[31m`.
+- An HTTP redirect is not followed to a transport `protocol.<name>.allow` leaves to `user`, the one it came over included, as git refuses it: where a redirect leads is not what the person named. `error.TransportNotAllowed`.
 
 ## [0.31.1] - 2026-12-23
 

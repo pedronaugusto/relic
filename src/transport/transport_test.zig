@@ -184,6 +184,42 @@ test "the first request's redirect is followed, and the requests after it go whe
     try testing.expect(std.mem.find(u8, log, "POST /repo.git/git-upload-pack") != null);
 }
 
+test "a transport allowed to the person alone is not reached through a redirect, as git's is not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 1);
+    const other = try testremote.HttpServer.start(gpa, io, root.dir, .{});
+    defer other.stop();
+    const other_base = try gpa.print("http://127.0.0.1:{d}", .{other.port});
+    defer gpa.free(other_base);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var config = try config_mod.Config.parseText(gpa, "[protocol \"http\"]\n\tallow = user\n", .local);
+    defer config.deinit();
+    // To a path of the same server, and to another.
+    for ([_]?[]const u8{ null, other_base }) |redirect_to| {
+        const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .redirect = true, .redirect_to = redirect_to });
+        defer server.stop();
+        for ([_][]const u8{ "repo.git", "moved/repo.git" }, [_]bool{ true, false }) |path, reached| {
+            const url = try server.url(gpa, path);
+            defer gpa.free(url);
+            const theirs: ?[]u8 = testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "-c", "protocol.http.allow=user", "ls-remote", url }, "", false) catch null;
+            defer if (theirs) |text| gpa.free(text);
+            try testing.expectEqual(reached, theirs != null);
+            // Whether or not the person is said to have named the URL.
+            for ([_]?bool{ null, true }) |from_user| {
+                const opened = transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = &config, .from_user = from_user });
+                if (reached) {
+                    var session = try opened;
+                    session.deinit(io);
+                } else try expect.failure(error.TransportNotAllowed, opened);
+            }
+        }
+    }
+}
+
 test "a redirect to another server takes no credential with it, an extraHeader's Authorization included, as curl takes none for git" {
     const gpa = testing.allocator;
     const io = testing.io;

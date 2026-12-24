@@ -537,7 +537,6 @@ pub const Session = struct {
             .message = options.message,
             .warnings = options.warnings,
             .now = options.now,
-            .from_user = options.from_user,
         };
     }
 
