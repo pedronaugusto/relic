@@ -30,6 +30,7 @@ const Io = std.Io;
 const program = @import("../process.zig").program;
 const config_mod = @import("../config/config.zig");
 const url_mod = @import("url.zig");
+const quote = @import("../text.zig").quote;
 const connection = @import("connection.zig");
 const auth = @import("auth.zig");
 const warning = @import("../report.zig").warning;
@@ -137,14 +138,14 @@ pub fn connect(
     if (programs.environ.get("GIT_SSH_COMMAND")) |line| {
         command = line;
         shell = true;
-    } else if (configValue(arena, options.config, "core.sshcommand")) |line| {
+    } else if (configValue(options.config, "core.sshcommand")) |line| {
         command = line;
         shell = true;
     } else if (programs.environ.get("GIT_SSH")) |path| {
         command = path;
     }
 
-    var variant = variantOf(arena, programs, options.config, command, shell);
+    var variant = try variantOf(arena, programs, options.config, command, shell);
     const v2 = options.protocol_v2 and service == .upload_pack;
 
     if (variant == .auto) {
@@ -239,23 +240,25 @@ pub fn explain(gpa: Allocator, io: Io, conn: *Connection, err: anyerror, options
     };
 }
 
-fn configValue(arena: Allocator, config: ?*const config_mod.Config, key: []const u8) ?[]const u8 {
+fn configValue(config: ?*const config_mod.Config, key: []const u8) ?[]const u8 {
     const c = config orelse return null;
-    const raw = c.get(key) orelse return null;
-    return arena.dupe(u8, raw) catch null;
+    return c.get(key);
 }
 
-/// git's `determine_ssh_variant`.
-fn variantOf(arena: Allocator, programs: program.Programs, config: ?*const config_mod.Config, command: []const u8, shell: bool) Variant {
-    if (programs.environ.get("GIT_SSH_VARIANT")) |text| return Variant.parse(text);
-    if (configValue(arena, config, "ssh.variant")) |text| return Variant.parse(text);
-    // For a command line, the variant is its first word's.
-    var first = command;
-    if (shell) {
-        const trimmed = std.mem.trim(u8, command, " \t");
-        const end = std.mem.findAny(u8, trimmed, " \t") orelse trimmed.len;
-        first = std.mem.trim(u8, trimmed[0..end], "'\"");
+/// git's `determine_ssh_variant`: what the environment, or else the
+/// configuration, names, unless that is `auto`; then what the program is
+/// called.
+fn variantOf(arena: Allocator, programs: program.Programs, config: ?*const config_mod.Config, command: []const u8, shell: bool) Allocator.Error!Variant {
+    if (programs.environ.get("GIT_SSH_VARIANT") orelse configValue(config, "ssh.variant")) |text| {
+        const named = Variant.parse(text);
+        if (named != .auto) return named;
     }
+    // For a command line, the variant is its first word's, as git's
+    // `split_cmdline` reads the words; one it cannot read names none.
+    const first = if (shell) blk: {
+        const words = try quote.splitCmdline(arena, command) orelse return .auto;
+        break :blk if (words.len == 0) return .auto else words[0];
+    } else command;
     const base_start = if (std.mem.findLastAny(u8, first, "/\\")) |slash| slash + 1 else 0;
     const base = first[base_start..];
     if (std.ascii.eqlIgnoreCase(base, "ssh") or std.ascii.eqlIgnoreCase(base, "ssh.exe")) return .ssh;
@@ -303,6 +306,43 @@ test "a path is quoted as git's sq_quote quotes it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("git-upload-pack '/srv/it'\\''s'\\!''", try remoteCommand(arena, "git-upload-pack", "/srv/it's!"));
+}
+
+test "git 2.56, the variant is the program's, however the command line quotes it, unless one other than auto is named" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const programs: program.Programs = .{ .environ = &env };
+    for ([_]struct { []const u8, bool, Variant }{
+        .{ "\"/opt/My Tools/plink\" -v", true, .plink },
+        .{ "'/opt/My Tools/TortoisePlink.exe'", true, .tortoiseplink },
+        .{ "/opt/My\\ Tools/plink", true, .plink },
+        .{ "\"C:/Program Files/PuTTY/plink.exe\"", true, .plink },
+        .{ "ssh -i 'a key'", true, .ssh },
+        // An empty first word, and a quote left open: no program named.
+        .{ " /usr/bin/plink", true, .auto },
+        .{ "'/usr/bin/plink", true, .auto },
+        .{ "", true, .auto },
+        // Not a command line: a path as it is.
+        .{ "/opt/My Tools/plink", false, .plink },
+        .{ "/usr/bin/other", false, .auto },
+    }) |case| {
+        const command, const shell, const want = case;
+        try testing.expectEqual(want, try variantOf(arena, programs, null, command, shell));
+    }
+    var named = try config_mod.Config.parseText(gpa, "[ssh]\nvariant = putty\n", .local);
+    defer named.deinit();
+    try testing.expectEqual(.putty, try variantOf(arena, programs, &named, "/usr/bin/plink", false));
+    var auto = try config_mod.Config.parseText(gpa, "[ssh]\nvariant = auto\n", .local);
+    defer auto.deinit();
+    try testing.expectEqual(.plink, try variantOf(arena, programs, &auto, "/usr/bin/plink", false));
+    // The environment's word stands, `auto` included, whatever is configured.
+    try env.put("GIT_SSH_VARIANT", "auto");
+    try testing.expectEqual(.plink, try variantOf(arena, programs, &named, "/usr/bin/plink", false));
+    try testing.expectEqual(.auto, try variantOf(arena, programs, &named, "/usr/bin/other", false));
 }
 
 test "ssh without the permission to run it, or a port a simple ssh cannot take, is refused by name" {

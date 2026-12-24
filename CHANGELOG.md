@@ -217,6 +217,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch.negotiateOnly`, and a push under `push.negotiate`, return `error.RemoteError` with the server's words when it gives up among its acknowledgments, as a fetch does, where they returned `error.ProtocolError` with none.
 - A colour sequence in a remote's progress text is shown as it came wherever it falls, where one at the end of what an event holds came out as `^[[31m`.
 - An HTTP redirect is not followed to a transport `protocol.<name>.allow` leaves to `user`, the one it came over included, as git refuses it: where a redirect leads is not what the person named. `error.TransportNotAllowed`.
+- The ssh program's kind is read from its name as git reads it where `GIT_SSH_COMMAND` or `core.sshCommand` quotes a path with a space, and where `GIT_SSH_VARIANT` or `ssh.variant` is `auto`: PuTTY's plink so given was refused a URL with a port.
 
 ## [0.31.1] - 2026-12-23
 
