@@ -196,12 +196,14 @@ test "property: a configured boolean is git's spellings, else an int, zero false
 }
 
 // unquote: "A value as git's parse_value reads it ... quotes removed, the
-// escapes \n, \t, \b, \\ and \" applied, and a backslash before a line
-// break joining the lines. Any other escape is error.MalformedValue".
+// escapes \n, \t, \b, \\ and \" applied, a backslash before a line break
+// joining the lines, and the unquoted blanks before the value's first byte
+// dropped. Any other escape is error.MalformedValue".
 
 /// git's `parse_value` over text with no comment and no line break of its
 /// own: `get_next_char` folds CR LF to LF, so a backslash before a bare
-/// CR is an unknown escape.
+/// CR is an unknown escape. An unquoted blank is kept only once the value
+/// holds a byte.
 fn parseValue(raw: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !bool {
     var quote = false;
     var i: usize = 0;
@@ -212,7 +214,8 @@ fn parseValue(raw: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) 
             continue;
         }
         if (c != '\\') {
-            try out.append(gpa, c);
+            const blank = c == ' ' or c == '\t' or c == '\r';
+            if (quote or !blank or out.items.len != 0) try out.append(gpa, c);
             continue;
         }
         i += 1;

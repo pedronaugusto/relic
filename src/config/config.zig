@@ -2488,8 +2488,9 @@ pub const UnquoteError = Allocator.Error || ParseError;
 
 /// A value as git's `parse_value` reads it, from the text between the `=`
 /// and the line's end, ends already trimmed: quotes removed, the escapes
-/// `\n`, `\t`, `\b`, `\\` and `\"` applied, and a backslash before a
-/// line break joining the lines. Any other escape is
+/// `\n`, `\t`, `\b`, `\\` and `\"` applied, a backslash before a line
+/// break joining the lines, and the unquoted blanks before the value's
+/// first byte dropped. Any other escape is
 /// `error.MalformedValue`, as git refuses it. The result is the caller's.
 ///
 /// `get` hands back values read this way already; this is for text that
@@ -2526,6 +2527,9 @@ pub fn unquote(gpa: Allocator, raw: []const u8) UnquoteError![]u8 {
             out.writer.writeByte(escaped) catch return error.OutOfMemory;
             continue;
         }
+        // An unquoted blank before the value's first byte is none of it,
+        // past an empty pair of quotes or a line continued too.
+        if (!in_quotes and isValueSpace(c) and out.written().len == 0) continue;
         out.writer.writeByte(c) catch return error.OutOfMemory;
     }
     if (in_quotes) return error.MalformedValue;
@@ -3276,10 +3280,14 @@ test "a value reads as git reads it, carriage returns and all" {
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
     const lines = [_][]const u8{
-        "\ty = p\rq\n",      "\ty = p\r",           "\ty = p\r \n",       "\ty = \rp\n",
-        "\ty = p\r\r\n",     "\ty = p \r q\n",      "\ty = p\t\n",        "\ty = p\rq # c\n",
-        "\ty = p\tq  r\n",   "\ty = \"q\r\" x\r\n", "\ty = a\\\r\nb\r\n", "\ty = a\\\nb\n",
-        "\ty = \" p \"\t\n", "\ty = p;q\n",         "\ty = \"p;q\"\n",    "\ty =\r\n",
+        "\ty = p\rq\n",        "\ty = p\r",           "\ty = p\r \n",         "\ty = \rp\n",
+        "\ty = p\r\r\n",       "\ty = p \r q\n",      "\ty = p\t\n",          "\ty = p\rq # c\n",
+        "\ty = p\tq  r\n",     "\ty = \"q\r\" x\r\n", "\ty = a\\\r\nb\r\n",   "\ty = a\\\nb\n",
+        "\ty = \" p \"\t\n",   "\ty = p;q\n",         "\ty = \"p;q\"\n",      "\ty =\r\n",
+        // Blanks before the value's first byte, whatever stands between.
+        "\ty = \\\n\t\tp q\n", "\ty = \\\r\n  p\r\n", "\ty = \"\"  p\n",      "\ty = \"\" \\\n p\n",
+        "\ty = \\\n \\\n p\n", "\ty = \\\n  \n",      "\ty = \"\" \"  p\"\n", "\ty = \\\n # c\n",
+        "\ty = a \\\n  b\n",   "\ty = a \"\" \n",
     };
     for (lines) |line| {
         const text = try gpa.print("[a]\n{s}", .{line});
