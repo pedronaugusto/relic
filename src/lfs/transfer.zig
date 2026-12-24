@@ -64,6 +64,7 @@ const odb_mod = core.odb;
 const index_mod = core.index;
 const repo_mod = core.repo;
 const fs = core.fs.engine;
+const worktree = core.worktree.engine;
 const lfs = @import("lfs.zig");
 const lfs_input = @import("input.zig");
 const lfsapi = @import("api.zig");
@@ -2732,8 +2733,10 @@ const PointerFile = struct {
     pointer: *const lfs.Pointer,
 
     /// Whether the file is exactly its pointer now, as the blob has it or
-    /// as git-lfs writes it.
+    /// as git-lfs writes it. A file behind a symbolic link is not the
+    /// working tree's, whatever it holds.
     fn stands(p: *const PointerFile, gpa: Allocator, io: Io, wt: Io.Dir) FetchError!bool {
+        if (!try worktree.realLeadingPath(io, wt, p.path)) return false;
         const disk = (try fs.statAt(io, wt, p.path)) orelse return false;
         if (disk.kind != .file or disk.size >= lfs.pointer_size_cutoff) return false;
         // Bounded too: the file may have grown since.

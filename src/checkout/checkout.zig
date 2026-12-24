@@ -2931,7 +2931,7 @@ const LeadingDirs = struct {
     /// Whether `dir` and every directory above it is a directory on the
     /// disk: `false` for a symbolic link or a missing one, under which
     /// nothing of the working tree's is to be removed.
-    fn real(l: *LeadingDirs, io: Io, wt: Io.Dir, dir: []const u8) Error!bool {
+    fn real(l: *LeadingDirs, io: Io, wt: Io.Dir, dir: []const u8) fs.StatError!bool {
         var start = l.provenUpTo(dir);
         while (start < dir.len) {
             const end = std.mem.findScalarPos(u8, dir, start, '/') orelse dir.len;
@@ -2966,7 +2966,7 @@ const LeadingDirs = struct {
 /// symbolic link and none missing: git's `has_symlink_or_noent_leading_path`
 /// turned around. A caller about to remove or replace `path` itself, as
 /// relic's merge and patch do, removes nothing when this is `false`.
-pub fn realLeadingPath(io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
+pub fn realLeadingPath(io: Io, wt: Io.Dir, path: []const u8) fs.StatError!bool {
     const parent = std.Io.Dir.path.dirnamePosix(path) orelse return true;
     var leading: LeadingDirs = .{};
     return leading.real(io, wt, parent);

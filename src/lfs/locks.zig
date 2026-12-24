@@ -43,6 +43,7 @@ const core = @import("relic_core");
 const repo_mod = core.repo;
 const attributes = core.patterns.attributes;
 const fs = core.fs.engine;
+const worktree = core.worktree.engine;
 const lfs = @import("lfs.zig");
 const lfsapi = @import("api.zig");
 const lfs_settings = @import("settings.zig");
@@ -1389,9 +1390,11 @@ pub fn fixWriteFlags(gpa: Allocator, io: Io, repo: *Repository, fix: Fix) Self.E
 }
 
 /// Give the file at `path` its owner's write bit, or take every write bit
-/// away, as git-lfs does; a file that is not there is left alone. Returns
+/// away, as git-lfs does; a file that is not there is left alone, and so is
+/// one behind a symbolic link, which is not the working tree's. Returns
 /// whether a file was there.
 fn setWritable(io: Io, wt: Io.Dir, path: []const u8, writable: bool) Error!bool {
+    if (!try worktree.realLeadingPath(io, wt, path)) return false;
     const found = (try fs.permissionsAt(io, wt, path)) orelse return false;
     if (found.kind != .file) return false;
     const now = found.permissions;

@@ -2682,6 +2682,49 @@ test "a pull leaves a read-only pointer's file read-only, as git-lfs's does" {
     try testing.expectEqualStrings("", status);
 }
 
+test "a pointer behind a symbolic link is not the working tree's, and is left as it is" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try committed(fx, "ours", nobody, &.{ .{ "assets/a.bin", "an asset\n" }, .{ "b.bin", "beside it\n" } });
+    defer ours.close(io);
+    // The files as their pointers, and `assets` moved out of the tree with a
+    // link left in its place.
+    for ([_][]const u8{ "assets/a.bin", "b.bin" }) |name| try ours.deleteFile(io, name);
+    try fx.gitWith(ours, &.{.{ "GIT_LFS_SKIP_SMUDGE", "1" }}, &.{ "checkout", "-q", "--", "." });
+    const pointer = try ours.readFileAlloc(io, "assets/a.bin", gpa, .limited(1024));
+    defer gpa.free(pointer);
+    try testing.expect(std.mem.startsWith(u8, pointer, "version https://git-lfs"));
+    try fx.tmp.dir.createDir(io, "elsewhere", .default_dir);
+    try ours.deleteTree(io, "assets");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/a.bin", .data = pointer });
+    const elsewhere = try fx.path("elsewhere");
+    defer gpa.free(elsewhere);
+    ours.symLink(io, elsewhere, "assets", .{ .is_directory = true }) catch |err| switch (err) {
+        // Windows gives links to those who may make them.
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    const counts = try lfstransfer.checkoutPointers(gpa, io, &repo, server.store());
+    try expect.equal(@as(u32, 1), counts.replaced);
+    try expectFile(fx, ours, "b.bin", "beside it\n");
+    try expectFile(fx, fx.tmp.dir, "elsewhere/a.bin", pointer);
+    var there = try fx.dir("elsewhere");
+    defer there.close(io);
+    var it = there.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |_| names += 1;
+    try expect.equal(@as(usize, 1), names);
+}
+
 test "a recent fetch reads the recent commits, not the history before them, and what two refs share once" {
     const gpa = testing.allocator;
     const io = testing.io;

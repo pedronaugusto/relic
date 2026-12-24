@@ -571,6 +571,33 @@ test "the write bits of named files are set without reading the index" {
     try testing.expect(try writable(io, tmp.dir, ".gitattributes"));
 }
 
+test "the write bits of a file behind a symbolic link are not the working tree's to change" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "tree", .default_dir);
+    try tmp.dir.createDir(io, "elsewhere", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/x.bin", .data = "x\n" });
+    var tree = try tmp.dir.openDir(io, "tree", .{});
+    defer tree.close(io);
+    var made = try repo_mod.Repository.create(gpa, io, tree, .{ .default_branch = "main" });
+    made.deinit(io);
+    try tree.writeFile(io, .{ .sub_path = ".gitattributes", .data = lockable_attributes });
+    tree.symLink(io, "../elsewhere", "assets", .{ .is_directory = true }) catch |err| switch (err) {
+        // Windows gives links to those who may make them.
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, tree, .{ .discover = false });
+    defer repo.deinit(io);
+    const fixed = try lfslocks.fixWriteFlags(gpa, io, &repo, .{ .paths = &.{"assets/x.bin"}, .environ = &environ });
+    try expect.equal(@as(u32, 0), fixed.read_only);
+    try testing.expect(try writable(io, tmp.dir, "elsewhere/x.bin"));
+}
+
 test "a lock is held whatever branch is checked out, until it is given back from any" {
     const gpa = testing.allocator;
     const io = testing.io;
