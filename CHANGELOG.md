@@ -169,6 +169,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The locks of a repository served by `relic_lfs.server` are made with `core.sharedRepository`'s permissions; the first to take one could shut the rest of the group out.
 - `relic_lfs.server.Transfer` asks for an object again when the store holds it at another length, as the HTTP API did; the push succeeded and left the damaged file.
 - `relic_lfs.server` refuses a lock on a path longer than 4096 bytes, and one more lock than its list can hold; a path over 64 KiB ended every listing over ssh, and a list past 64 MiB could not be read again.
+- An empty `lfs.storage`, or one with no value, is git-lfs's default store, `.git/lfs`; objects were looked for, and written, at the root of the file system.
 
 ## [0.31.1] - 2026-12-23
 
