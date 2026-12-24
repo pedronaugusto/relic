@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `commit.trailer.process` and `commit.trailer.amend`, and so a commit whose message is kept verbatim, put a trailer after a blank line where the text has no final newline, as `git interpret-trailers` and `git commit -m` do. It became the last line of the paragraph above.
 - An SSH signature verifies with OpenSSH older than 9.1, which does not take the UTC mark in `-Overify-time`, and where the object is dated at the epoch. Both were a bad signature.
 - A log, a ref listing or an archive goes on past a commit whose signature cannot be checked, for want of `gpg.ssh.allowedSignersFile`, of the program or of a committer to date it, and says of it what git says: `N`, `No signature`. It ended with an error.
 - `pretty.log.writeEntry` with `show_signature` shows a good signature in the colour of one though its key has no trust or has expired, as `git log` does.

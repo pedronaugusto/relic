@@ -809,11 +809,12 @@ fn ruleFor(settings: Settings, parsed: Parsed) Rule {
 /// `new` names and the configured commands add placed as `trailer.*` and
 /// the arguments say, and the block written back: git's
 /// `process_trailers`. A `--trailer` with no token before its separator is
-/// left out, as git reports and leaves it. `commands` runs
+/// left out, as git reports and leaves it. A last line with no newline is
+/// read as if it had one, as git ends its input. `commands` runs
 /// `trailer.<name>.command` and `.cmd`; without it, one that applies is
 /// `error.TrailerCommandNeedsPrograms`.
 pub const ProcessOptions = struct { settings: Settings = .{}, commands: ?Commands = null, formatting: Options = .{}, new: []const New = &.{} };
-pub fn process(gpa: Allocator, io: Io, w: *std.Io.Writer, input: []const u8, request: ProcessOptions) (Error || std.Io.Writer.Error)!void {
+pub fn process(gpa: Allocator, io: Io, w: *std.Io.Writer, text: []const u8, request: ProcessOptions) (Error || std.Io.Writer.Error)!void {
     const settings = request.settings;
     const commands = request.commands;
     const options = request.formatting;
@@ -821,6 +822,9 @@ pub fn process(gpa: Allocator, io: Io, w: *std.Io.Writer, input: []const u8, req
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    // git's `strbuf_complete_line`: on an unfinished line a trailer would
+    // join the paragraph above it.
+    const input = if (text.len == 0 or text[text.len - 1] == '\n') text else try std.mem.concat(arena, u8, &.{ text, "\n" });
     const b = try block(arena, settings, input, .{ .no_divider = options.no_divider });
     var items = try parseItems(arena, settings, options, b);
     if (!options.only_trailers) try w.writeAll(input[0..b.start]);
@@ -855,10 +859,10 @@ pub const FileError = errors: {
         Io.File.StatError || Io.Dir.SetFilePermissionsError;
 };
 
-/// `git interpret-trailers <file>`, or `--in-place`: the file read, ended
-/// with a newline as git ends it, and processed; with `in_place` the result
-/// replaces the file, keeping its permissions, through a new file beside it,
-/// and otherwise it is written to `out`.
+/// `git interpret-trailers <file>`, or `--in-place`: the file read and
+/// processed; with `in_place` the result replaces the file, keeping its
+/// permissions, through a new file beside it, and otherwise it is written
+/// to `out`.
 pub const FileOptions = struct { settings: Settings = .{}, commands: ?Commands = null, processing: Options = .{}, new: []const New = &.{}, in_place: bool = false, out: *std.Io.Writer };
 pub fn processFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file_options: FileOptions) FileError!void {
     const settings = file_options.settings;
@@ -867,13 +871,12 @@ pub fn processFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file_o
     const new = file_options.new;
     const in_place = file_options.in_place;
     const out = file_options.out;
-    var input: std.ArrayList(u8) = .fromOwnedSlice(try input_seam.file(io, dir, path, gpa, .message));
-    defer input.deinit(gpa);
-    try completeLine(gpa, &input);
-    if (!in_place) return process(gpa, io, out, input.items, .{ .settings = settings, .commands = commands, .formatting = options, .new = new });
+    const input = try input_seam.file(io, dir, path, gpa, .message);
+    defer gpa.free(input);
+    if (!in_place) return process(gpa, io, out, input, .{ .settings = settings, .commands = commands, .formatting = options, .new = new });
     var result: std.Io.Writer.Allocating = .init(gpa);
     defer result.deinit();
-    process(gpa, io, &result.writer, input.items, .{ .settings = settings, .commands = commands, .formatting = options, .new = new }) catch |err| switch (err) {
+    process(gpa, io, &result.writer, input, .{ .settings = settings, .commands = commands, .formatting = options, .new = new }) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
@@ -883,14 +886,9 @@ pub fn processFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file_o
     try fs.atomicWrite(io, parent, std.Io.Dir.path.basename(path), result.written(), .{ .prefix = "git-interpret-trailers-", .permissions = .destination });
 }
 
-/// git's `strbuf_complete_line`.
-fn completeLine(gpa: Allocator, buf: *std.ArrayList(u8)) Allocator.Error!void {
-    if (buf.items.len != 0 and buf.items[buf.items.len - 1] != '\n') try buf.append(gpa, '\n');
-}
-
-/// What `git commit --trailer` does to a message: git's
-/// `amend_strbuf_with_trailers`, which reads no `---` divider. The result
-/// is `gpa`'s.
+/// What `git commit -m <message> --trailer` does to the message: git's
+/// `amend_strbuf_with_trailers`, which reads no `---` divider, of a message
+/// that ends in a newline or is given one. The result is `gpa`'s.
 pub const AmendOptions = struct { settings: Settings = .{}, commands: ?Commands = null, trailers: []const []const u8 = &.{} };
 pub fn amend(gpa: Allocator, io: Io, message: []const u8, request: AmendOptions) Error![]u8 {
     const settings = request.settings;
