@@ -135,7 +135,7 @@ fn intendedStashed(met: Met) bool {
 /// Whether git refused to stash because of a path staged with `add -N`
 /// whose file is there, whatever that file holds and whether `HEAD` has the
 /// path or not, and relic went on.
-fn gitRefusesIntended(met: Met) bool {
+pub fn gitRefusesIntended(met: Met) bool {
     if (met.op != .stash_push and !met.op.autostashes()) return false;
     if (met.git != .refused or met.relic == .refused) return false;
     for (met.before.staged) |entry| {
