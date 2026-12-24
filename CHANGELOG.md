@@ -97,11 +97,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.checkHooks` takes an allocator first and returns `transport.receive_pack.Error`. Migration: `checkHooks(gpa, io, repo)`.
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
 - `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
+- `maintenance.migrateRefs` returns `error.UnreadableRefs`, before it changes anything, where a ref cannot be read; the ref went with the old store, and so did the value `packed-refs` had for it. `maintenance.MigrateOptions.unreadable` names each. Migration: mend or delete the refs it names, or set `pass_over_unreadable` to go on without them.
 - `commit.stash.Restored` has `applied_and_stored`: an autostash whose index has a content that no file it brought back has, nor `HEAD`, stays on the stash list after it applied, where git drops that content. Migration: add it to a switch, and tell the person the stash is still there.
 - `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
 
 ### Added
 
+- `maintenance.MigrateUnreadable`, with `MigrateOptions.unreadable`: the refs a migration cannot read, each with why.
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
 - `rev_walk.GraphUse`.
 - `odb.Odb.peelTo` with `odb.PeelWant` and `odb.PeelError`: the object, the commit or the tree a tag chain ends at.
