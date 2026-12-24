@@ -1202,7 +1202,10 @@ const Importer = struct {
         var path_buf: [hash.max_hex_len * 3 / 2]u8 = undefined;
         if (try imp.removePath(&b.root, fanoutPath(hex, old_fanout.*, &path_buf), null, false)) b.num_notes -%= 1;
         if (oid.isZero()) return;
-        b.num_notes += 1;
+        // A note deleted and added again in one commit is counted out twice,
+        // as its entry stands until the tree is written: git's count wraps
+        // below nothing and back.
+        b.num_notes +%= 1;
         _ = try imp.setPath(b.root, fanoutPath(hex, fanoutFor(b.num_notes), &path_buf), oid, 0o100644, null);
     }
 

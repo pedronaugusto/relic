@@ -332,6 +332,31 @@ test "a notes ref changes its fanout as git's does, both ways" {
     try std.testing.expect(std.mem.findScalar(u8, notes, '/') != null);
 }
 
+test "a note deleted and added again in one commit is the note git leaves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const zero = "0000000000000000000000000000000000000000";
+    const begin = "commit refs/notes/commits\ncommitter N <n@example.com> 1700009000 +0000\ndata 0\n";
+    const one = "N inline :1\ndata 4\none\n";
+    const two = "N inline :1\ndata 4\ntwo\n";
+    const gone = "N " ++ zero ++ " :1\n";
+    for ([_][]const u8{
+        begin ++ one ++ gone ++ two ++ "\n",
+        begin ++ one ++ "\n" ++ begin ++ gone ++ two ++ "\n",
+        begin ++ one ++ gone ++ gone ++ "\n" ++ begin ++ two ++ "\n",
+    }) |notes| {
+        var pair: Pair = try .init(gpa, io);
+        defer pair.deinit();
+        const stream = try std.mem.concat(gpa, u8, &.{ "commit refs/heads/main\nmark :1\ncommitter C <c@example.com> 1700000000 +0000\ndata 0\n\n", notes });
+        defer gpa.free(stream);
+        var report = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
+        report.deinit();
+        const left = try pair.mine.run(io, &.{ "notes", "show", "main" });
+        defer gpa.free(left);
+        try std.testing.expectEqualStrings("two\n", left);
+    }
+}
+
 test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode says" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
