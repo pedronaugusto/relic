@@ -114,6 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `worktree.sparse_checkout.unmarkPresent`: in a sparse checkout, the entries whose file is on the disk after all lose their `skip-worktree` mark, as git reads an index.
 
 ### Changed
 
@@ -159,6 +160,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
+- `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk after all, as `git mv --sparse` does. Moved into the cone with its directory it was written over with the index's content.
+- `commit.reset.toTree` and `commit.stash` leave the `skip-worktree` marks alone under `sparse.expectFilesOutsideOfPatterns`, as git does.
 
 ## [0.31.1] - 2026-12-23
 

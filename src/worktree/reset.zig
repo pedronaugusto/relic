@@ -33,6 +33,7 @@ const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const three_way = @import("../merge/three_way.zig");
 const losses = @import("losses.zig");
+const sparse_checkout = @import("sparse_checkout.zig");
 const object = @import("../object/object.zig");
 const order = @import("../text.zig").order;
 
@@ -106,7 +107,7 @@ pub fn toTree(
     defer left_out.deinit();
     // As git reads the index: full, with no entry marked `skip-worktree` in
     // a sparse checkout whose file is there after all.
-    if (left_out.enabled) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
+    _ = try sparse_checkout.unmarkPresent(io, repo, index);
     try sparse_index.expand(gpa, io, index, db, null);
     try readCurrent(arena, index, &plan.current);
     try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
