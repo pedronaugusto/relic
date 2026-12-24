@@ -1033,8 +1033,9 @@ const Repos = struct {
 
     /// Each repository's attributes, where it has a working tree.
     fn loadAttrs(r: *Repos, a: Allocator, io: Io) Error!void {
+        try r.attrs.ensureUnusedCapacity(a, r.list.items.len);
         for (r.list.items) |repo| {
-            try r.attrs.append(a, if (repo.workDirectory() != null) try repo.loadAttrs(io) else null);
+            r.attrs.appendAssumeCapacity(if (repo.workDirectory() != null) try repo.loadAttrs(io) else null);
         }
     }
 
@@ -1187,10 +1188,12 @@ const Collector = struct {
         const r = c.repo(at);
         const module = modules.byPath(link.path) orelse return;
         if (!try submodule_mod.isActive(c.a, r, module.name, link.path)) return;
-        const opened = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, null)) orelse return;
+        // The list closes what it holds: its room is there before the
+        // repository is open.
         const sub = try c.a.create(Repository);
-        sub.* = opened;
-        try c.repos.list.append(c.a, sub);
+        try c.repos.list.ensureUnusedCapacity(c.a, 1);
+        sub.* = (try submodule_mod.openRepository(c.gpa, c.io, r, .{ .path = link.path, .name = module.name }, null)) orelse return;
+        c.repos.list.appendAssumeCapacity(sub);
         const inner: At = .{
             .owner = @intCast(c.repos.list.items.len - 1),
             .prefix = try std.mem.concat(c.a, u8, &.{ link.full, "/" }),

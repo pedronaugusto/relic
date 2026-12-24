@@ -750,3 +750,28 @@ test "grep --recurse-submodules searches submodules as git's does" {
     _ = try repo.refreshConfig(io, .{});
     try compare(gpa, io, &git, &repo, &.{"1"}, .{ .patterns = &.{"1"} });
 }
+
+test "a grep into a submodule closes its repository wherever memory runs out" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try @import("submodule/move_test.zig").fixture(true);
+    defer git.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var no_resize = shakedown.alloc.NoResize.init(gpa);
+    // The testing allocator under it tells of a repository left open.
+    var failing: std.testing.FailingAllocator = .init(no_resize.allocator(), .{});
+    var allowed: usize = 0;
+    while (allowed < 100_000) : (allowed += 1) {
+        failing.has_induced_failure = false;
+        failing.fail_index = failing.alloc_index + allowed;
+        var out: Io.Writer.Discarding = .init(&.{});
+        const outcome = grep_mod.grep(failing.allocator(), io, &out.writer, &repo, .{ .patterns = &.{"1"}, .recurse_submodules = true, .source = .index, .threads = 1 }) catch |err| {
+            try expect.equal(@as(anyerror, error.OutOfMemory), err);
+            continue;
+        };
+        try std.testing.expect(outcome.matched);
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(allowed != 0);
+}
