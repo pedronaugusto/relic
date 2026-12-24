@@ -191,6 +191,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A push whose pack holds something is refused, with git's "missing necessary objects", when a ref would name history that is not whole: a tip or a parent that was already here but that no ref reaches -- what a refused push or a prune cut short leaves -- was taken for whole.
 - A request to `transport.upload_pack` names one filter, as git holds it to ("multiple filter-specs cannot be combined"), and `transport.filter_spec.parse` reads a `combine:` at most `max_nesting` (32) deep, where one 64 KB line could cost hundreds of megabytes and be sent again and again. A filter is read once.
 - `transport.fetch` refuses to write a branch a worktree is rebasing or bisecting (`error.WouldUpdateCheckedOutBranch`), as git does. A repository whose `core.bare` nothing sets is bare to `repo.head.checkedOutBranches` when it was opened without a working tree.
+- A clone with a depth and a `reference` that holds the tips already is shallow, as in git: it asks the server where to cut, where it asked for nothing and showed the whole history.
 
 ## [0.31.1] - 2026-12-23
 

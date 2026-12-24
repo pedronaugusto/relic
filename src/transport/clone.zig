@@ -737,10 +737,12 @@ fn receiveObjects(
     for (lent) |oid| if (try repo.objectDatabase().exists(io, oid)) try tips.append(arena, oid);
     // What a lender or a bundle holds already is not asked for, as git's
     // fetch-pack leaves out a want it has; with nothing left, nothing is.
+    // Where the history is to be cut every one is, for the server to say
+    // where: having a tip is not having its boundary.
     var wants: std.ArrayList(Oid) = .empty;
     var want_names: std.ArrayList([]const u8) = .empty;
     for (chosen.wants.items, chosen.want_names.items) |oid, name| {
-        if (try repo.objectDatabase().exists(io, oid)) continue;
+        if (ask.deepen == null and try repo.objectDatabase().exists(io, oid)) continue;
         try wants.append(arena, oid);
         try want_names.append(arena, name);
     }
@@ -2954,10 +2956,13 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
     var settings = try config_mod.Config.parseText(gpa, settings_text, .command);
     defer settings.deinit();
 
-    const Case = struct { git_args: []const []const u8, references: []const Reference, dissociate: bool = false, refused: ?anyerror = null };
+    const Case = struct { git_args: []const []const u8, references: []const Reference, dissociate: bool = false, depth: ?u32 = null, refused: ?anyerror = null };
     const cases = [_]Case{
         .{ .git_args = &.{ "--reference", lender }, .references = &.{.{ .path = lender }} },
         .{ .git_args = &.{ "--reference", older }, .references = &.{.{ .path = older }} },
+        // The history cut, whatever the lender holds.
+        .{ .git_args = &.{ "--reference", lender, "--depth", "1" }, .references = &.{.{ .path = lender }}, .depth = 1 },
+        .{ .git_args = &.{ "--reference", older, "--depth", "1" }, .references = &.{.{ .path = older }}, .depth = 1 },
         .{ .git_args = &.{ "--reference", lender_git, "--dissociate" }, .references = &.{.{ .path = lender_git }}, .dissociate = true },
         .{ .git_args = &.{ "--reference-if-able", missing, "--reference", lender }, .references = &.{ .{ .path = missing, .if_able = true }, .{ .path = lender } } },
         .{ .git_args = &.{ "--reference", missing }, .references = &.{.{ .path = missing }}, .refused = error.ReferenceNotFound },
@@ -2976,7 +2981,7 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         try argv.appendSlice(gpa, &.{ served, by_git.path });
         var warnings: warning.Warnings = .init(gpa);
         defer warnings.deinit();
-        const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .warnings = &warnings });
+        const made = clone(gpa, io, served, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network }, .config = &settings, .reference = case.references, .dissociate = case.dissociate, .depth = case.depth, .warnings = &warnings });
         if (case.refused) |err| {
             try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, by_git.tmp.borrow().dir, &env, argv.items, "", false));
             try expect.failure(err, made);
@@ -2987,6 +2992,13 @@ test "a clone borrows from --reference and --reference-if-able as git's does, an
         var repo = try made;
         repo.deinit(io);
         try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
+        for ([_][]const []const u8{ &.{ "rev-list", "--count", "HEAD" }, &.{ "rev-parse", "--is-shallow-repository" } }) |args| {
+            const cut_theirs = try git(gpa, io, &env, by_git.dir.borrow().*, args);
+            defer gpa.free(cut_theirs);
+            const cut_ours = try git(gpa, io, &env, by_relic.dir.borrow().*, args);
+            defer gpa.free(cut_ours);
+            try testing.expectEqualStrings(cut_theirs, cut_ours);
+        }
         // The same lenders, and as few objects of its own.
         const alternates_theirs = by_git.dir.borrow().*.readFileAlloc(io, ".git/objects/info/alternates", gpa, .unlimited) catch |e| switch (e) {
             error.FileNotFound => try gpa.dupe(u8, "(none)"),
