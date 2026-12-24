@@ -85,7 +85,7 @@ pub const Left = struct {
     }
 
     /// Whether the entry at `path` is one of such a pair.
-    pub fn isBesideItsDirectory(l: *const Left, path: []const u8) bool {
+    fn isBesideItsDirectory(l: *const Left, path: []const u8) bool {
         for (l.staged) |other| {
             if (other.stage != 0 or std.mem.eql(u8, other.path, path)) continue;
             if (drawn.isUnder(path, other.path) or drawn.isUnder(other.path, path)) return true;

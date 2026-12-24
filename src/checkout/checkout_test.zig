@@ -1745,6 +1745,60 @@ test "a change, a deletion or a moved submodule at an assume-unchanged path is n
     try std.testing.expectEqualStrings(theirs, ours);
 }
 
+test "a path restored to what the index has keeps its assume-unchanged mark, and one restored to other content loses it, as git's does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "a", "one\n");
+    try source.exec(io, &.{ "add", "a" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try source.exec(io, &.{ "tag", "same" });
+    try source.writeFile(io, "a", "two\n");
+    try source.exec(io, &.{ "commit", "-q", "-am", "two" });
+    try source.exec(io, &.{ "tag", "other" });
+    try source.exec(io, &.{ "checkout", "-q", "same" });
+    try source.exec(io, &.{ "update-index", "--assume-unchanged", "a" });
+
+    const Disk = enum { same, changed, gone };
+    // From the index, from `HEAD`, and from two other commits.
+    for ([_]?[]const u8{ null, "HEAD", "same", "other" }) |from| for (std.enums.values(Disk)) |disk| {
+        errdefer std.debug.print("from {s}, the file {t}\n", .{ from orelse "the index", disk });
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &git, &ours }) |r| switch (disk) {
+            .same => {},
+            .changed => try r.writeFile(io, "a", "mine\n"),
+            .gone => try r.dir.deleteFile(io, "a"),
+        };
+        try git.exec(io, if (from) |rev| &.{ "checkout", "-q", rev, "--", "a" } else &.{ "checkout", "-q", "--", "a" });
+
+        const named = try gpa.print("{s}:a", .{from orelse ""});
+        defer gpa.free(named);
+        const blob = try ours.line(io, &.{ "rev-parse", named });
+        defer gpa.free(blob);
+        var repo = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer repo.deinit(io);
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        _ = try worktree.writePaths(gpa, io, ours.dir, .{ .index = &locked.index, .db = repo.objectDatabase(), .writes = &.{
+            .{ .path = "a", .blob = .{ .mode = .file, .oid = try Oid.parse(.sha1, blob) } },
+        } }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
+        try locked.commit(io);
+
+        const theirs_index = try git.run(io, &.{ "ls-files", "-v", "-s" });
+        defer gpa.free(theirs_index);
+        const our_index = try ours.run(io, &.{ "ls-files", "-v", "-s" });
+        defer gpa.free(our_index);
+        try std.testing.expectEqualStrings(theirs_index, our_index);
+        const bytes = try ours.readFile(io, "a");
+        defer gpa.free(bytes);
+        try std.testing.expectEqualStrings(if (from != null and std.mem.eql(u8, from.?, "other")) "two\n" else "one\n", bytes);
+    };
+}
+
 /// What git and relic are asked to go through: a commit, the change to the
 /// one that is checked out, and what the user did in between.
 const Way = struct {

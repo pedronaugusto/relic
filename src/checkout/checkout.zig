@@ -3427,10 +3427,19 @@ const IndexChanges = struct {
         try c.record(path, want, if (after) |found| found.stat else null);
     }
 
-    /// Record a path just written with the stat it was found with. `path`
-    /// is kept until `apply`.
+    /// Record a path just written with the stat it was found with. Where the
+    /// index has what was written its entry stays, an assume-unchanged mark
+    /// with it, as git's does. `path` is kept until `apply`.
     fn record(c: *IndexChanges, path: []const u8, want: TreeEntry, stat: ?fs.Stat) Error!void {
         var entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode };
+        if (c.index.find(path)) |old| if (old.mode == want.mode and old.oid.eql(want.oid)) {
+            entry = old.*;
+            entry.path = path;
+            // It is on the disk now, with content, and no monitor has seen it.
+            entry.skip_worktree = false;
+            entry.intent_to_add = false;
+            entry.fsmonitor_valid = false;
+        };
         if (stat) |found| c.rules.fillStat(&entry, found);
         if (c.index.find(path) != null) return c.index.add(entry);
         // Refused here, so that one path no index takes keeps no other out.

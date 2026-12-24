@@ -7,8 +7,7 @@
 //!
 //! Beside git's answer stands a rule that asks git nothing: no content of
 //! the person's disappears without force (`compare/kept.zig`). Where relic
-//! refuses on purpose what git does is a list (`compare/on_purpose.zig`),
-//! and so is what is known to be wrong still (`compare/open_faults.zig`).
+//! refuses on purpose what git does is a list (`compare/on_purpose.zig`).
 //!
 //! A failure is shrunk and printed as the steps a person types to see it,
 //! with `SHAKEDOWN_TAPE` to run that case alone. `SHAKEDOWN_SEED` and
@@ -26,7 +25,6 @@ const operation = @import("compare/operation.zig");
 const lefts = @import("compare/left.zig");
 const kept = @import("compare/kept.zig");
 const on_purpose = @import("compare/on_purpose.zig");
-const open_faults = @import("compare/open_faults.zig");
 const Repository = @import("../repo/repo.zig").Repository;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -106,7 +104,7 @@ const Pair = struct {
 
     /// `op` by git in one and by relic in the other, compared. relic runs
     /// on `handle`, or opens the repository for this alone. Null where it
-    /// ended in a difference that is meant or known, after which the two are
+    /// ended in a difference that is meant, after which the two are
     /// no longer the same.
     fn step(p: *Pair, case: *shakedown.Case, op: Op, handle: ?*Repository) !?Ended {
         const io = testing.io;
@@ -150,43 +148,39 @@ const Pair = struct {
             .why = why,
             .said = said.stderr,
         };
-        const failure: anyerror = failure: {
-            if (try kept.lost(case, .{
-                .state = &p.state,
-                .before = &before,
-                .after = &p.ours_now,
-                .model = &p.theirs_now,
-                .gives = op.gives(),
-            })) break :failure error.ContentLost;
-            if (p.ours_now.hasFileAndDirectory() and !before.hasFileAndDirectory()) break :failure error.IndexOfNoTree;
-            const changed = relic == .refused and p.changedByRefusal(case, &before);
-            // Refused with the work already stashed, it is brought back, and
-            // the index is then as git's own refusal leaves it.
-            const brought_back = changed and op.autostashes() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
-            if (changed and !brought_back) break :failure error.ChangedByRefusal;
-            const same_end = relic == git or !op.answersAsGit();
-            // Both refused, and relic's is as it was. git's is what git made
-            // of its half, which nobody has to copy. Where git refused
-            // before it stashed the two are no longer the same.
-            if (same_end and relic == .refused and git == .refused) return if (brought_back) null else .refused;
-            const differs = p.partsDiffer(case, op);
-            if (same_end and !differs) return relic;
-            if (on_purpose.found(met)) |_| return null;
-            // Where git itself loses what nobody gave up, relic, which lost
-            // nothing, is not measured by it as far as that goes.
-            const gone = try kept.losses(arena, .{
-                .state = &p.state,
-                .before = &theirs_before,
-                .after = &p.theirs_now,
-                .model = &p.theirs_now,
-                .gives = op.gives(),
-            });
-            if (on_purpose.keepsWhatGitLoses(met, gone)) return null;
-            for (gone) |loss| case.note("lost by git: {s}", .{loss.what});
-            break :failure if (same_end) error.LeavesOtherThanGit else error.EndsOtherThanGit;
-        };
-        if (open_faults.found(met, failure)) |_| return null;
-        return failure;
+        if (try kept.lost(case, .{
+            .state = &p.state,
+            .before = &before,
+            .after = &p.ours_now,
+            .model = &p.theirs_now,
+            .gives = op.gives(),
+        })) return error.ContentLost;
+        if (p.ours_now.hasFileAndDirectory() and !before.hasFileAndDirectory()) return error.IndexOfNoTree;
+        const changed = relic == .refused and p.changedByRefusal(case, &before);
+        // Refused with the work already stashed, it is brought back, and
+        // the index is then as git's own refusal leaves it.
+        const brought_back = changed and op.autostashes() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
+        if (changed and !brought_back) return error.ChangedByRefusal;
+        const same_end = relic == git or !op.answersAsGit();
+        // Both refused, and relic's is as it was. git's is what git made
+        // of its half, which nobody has to copy. Where git refused
+        // before it stashed the two are no longer the same.
+        if (same_end and relic == .refused and git == .refused) return if (brought_back) null else .refused;
+        const differs = p.partsDiffer(case, op);
+        if (same_end and !differs) return relic;
+        if (on_purpose.found(met)) |_| return null;
+        // Where git itself loses what nobody gave up, relic, which lost
+        // nothing, is not measured by it as far as that goes.
+        const gone = try kept.losses(arena, .{
+            .state = &p.state,
+            .before = &theirs_before,
+            .after = &p.theirs_now,
+            .model = &p.theirs_now,
+            .gives = op.gives(),
+        });
+        if (on_purpose.keepsWhatGitLoses(met, gone)) return null;
+        for (gone) |loss| case.note("lost by git: {s}", .{loss.what});
+        return if (same_end) error.LeavesOtherThanGit else error.EndsOtherThanGit;
     }
 
     /// Whether relic, having refused, left something other than it found.
