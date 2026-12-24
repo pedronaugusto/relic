@@ -199,6 +199,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Odb.packLoose` in a repository without `objects/pack` makes that directory durable before the loose objects go.
 - A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
 - A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
+- Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
 
 ## [0.31.1] - 2026-12-23
 

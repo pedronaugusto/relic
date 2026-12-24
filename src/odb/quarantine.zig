@@ -174,7 +174,8 @@ pub const Quarantine = struct {
             while (try pit.next(io)) |entry| {
                 if (entry.kind == .directory) continue;
                 if (std.mem.endsWith(u8, entry.name, ".keep")) continue;
-                try names.append(q.gpa, try q.gpa.dupe(u8, entry.name));
+                try names.ensureUnusedCapacity(q.gpa, 1);
+                names.appendAssumeCapacity(try q.gpa.dupe(u8, entry.name));
             }
             try sorting.stable([]u8, q.gpa, names.items, {}, struct {
                 fn lessThan(_: void, a: []u8, b: []u8) bool {
@@ -183,7 +184,12 @@ pub const Quarantine = struct {
             }.lessThan);
             for (names.items) |n| {
                 if (std.mem.endsWith(u8, n, ".idx")) {
-                    if (packName(main.objectFormat(), n)) |oid| try keeps.append(q.gpa, try keep.Token.open(q.gpa, io, pack_out, oid));
+                    if (packName(main.objectFormat(), n)) |oid| {
+                        // Room first: a token nobody has would hold its
+                        // pack for good.
+                        try keeps.ensureUnusedCapacity(q.gpa, 1);
+                        keeps.appendAssumeCapacity(try keep.Token.open(q.gpa, io, pack_out, oid));
+                    }
                 }
                 try moveFile(io, pack_in, n, pack_out, n);
             }
@@ -331,6 +337,48 @@ test "a repository's path is quoted among the alternates where the list would be
         try std.testing.expectEqualStrings(case[1], written);
         if (written[0] == '"') try std.testing.expectEqualStrings(case[0], (try c_quote.unquote(arena, written)).?.name);
     }
+}
+
+test "a quarantine whose migration runs out of memory leaves no pack held" {
+    const io = std.testing.io;
+    var no_resize = shakedown.alloc.NoResize.init(std.testing.allocator);
+    var fails_at: usize = 0;
+    while (true) : (fails_at += 1) {
+        var failing = std.testing.FailingAllocator.init(no_resize.allocator(), .{});
+        const gpa = failing.allocator();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "objects/pack");
+        const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
+        defer objects.close(io);
+        var main = try Odb.openAt(std.testing.allocator, io, objects, .sha1, .{});
+        defer main.deinit(io);
+        var q = try Quarantine.begin(gpa, io, &main, .incoming);
+        defer q.deinit(io);
+        {
+            var opened = try q.db.openPackDirectory(io);
+            defer opened.deinit(io);
+            var w = try pack.Writer.open(gpa, io, opened.borrow().*, .{ .kind = .sha1, .object_count = 1 }, .{});
+            defer w.deinit(io);
+            _ = try w.add(hash.Hasher.object(.sha1, "blob", "packed\n"), .blob, "packed\n");
+            _ = try w.finish(io);
+        }
+
+        var keeps: std.ArrayList(keep.Token) = .empty;
+        defer keeps.deinit(gpa);
+        failing.fail_index = failing.alloc_index + fails_at;
+        const migrated = q.migrate(io, &main, &keeps);
+        failing.fail_index = std.math.maxInt(usize);
+        // As its caller lets them go.
+        for (keeps.items) |*token| token.deinit(io);
+        var pack_dir = try objects.openDir(io, "pack", .{ .iterate = true });
+        defer pack_dir.close(io);
+        var it = pack_dir.iterate();
+        while (try it.next(io)) |entry| try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".keep"));
+        if (migrated) |_| break else |err| if (err != error.OutOfMemory) return err;
+    }
+    // It allocates, so there was somewhere to fail.
+    try std.testing.expect(fails_at != 0);
 }
 
 test "a cancel at any step of a discarded quarantine leaves nothing of it, and is not dropped" {
