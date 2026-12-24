@@ -374,6 +374,13 @@ pub fn dev(b: *std.Build, tools: type) void {
         "large-objects",
         "Run the test of a blob past 4 GiB (with -Doptimize=safe), which takes minutes and gigabytes of disk",
     ) orelse false;
+    // The generated comparison with git (src/testing/compare.zig) draws some
+    // dozen cases a test; this draws hundreds. The run is told, as above.
+    const long_comparison = b.option(
+        bool,
+        "long-comparison",
+        "Draw many times the cases of the generated comparison with git, which takes minutes a test (with a longer --test-timeout)",
+    ) orelse false;
     // The ref formats the comparisons with git run in: both by default, and
     // a tier that leaves one to another tier says which it runs.
     const ref_formats = b.option(
@@ -521,6 +528,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         }
         // Told by its presence: `--preflight-env` hands a path, and this one is nobody's.
         if (large_objects) run_tests.addArg("--preflight-env=RELIC_LARGE_OBJECTS=.");
+        if (long_comparison) run_tests.addArg("--preflight-env=RELIC_LONG_COMPARISON=.");
         suite_compiles[part] = tests;
         if (last_tests) |before| run_tests.step.dependOn(before);
         last_tests = &run_tests.step;
