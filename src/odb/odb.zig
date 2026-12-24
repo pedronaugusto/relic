@@ -488,6 +488,17 @@ pub const Odb = struct {
         unreachable;
     }
 
+    /// Every objects directory the database reads, `objectsDirectory` first
+    /// and then the alternates' in the order they are looked in, each lent
+    /// until this database is closed; the slice is the caller's.
+    pub fn objectsDirectories(db: *const Odb, gpa: Allocator) Allocator.Error![]Io.Dir {
+        const sources = db.backendData().sources.items;
+        const dirs = try gpa.alloc(Io.Dir, sources.len);
+        aegis.assert.invariant(sources[0].writable, "the first source is the writable one");
+        for (dirs, sources) |*dir, source| dir.* = source.directory();
+        return dirs;
+    }
+
     /// The optional reachability bitmap, opened on first use and kept while
     /// the packs and the multi-pack index it was found beside are the ones
     /// there.
@@ -761,6 +772,8 @@ pub const Odb = struct {
         odb.backendData().cache.clear();
         // The names listed are of the alternates that were, too.
         odb.backendData().loose_list.forgetAll();
+        // As may the layers of the commit-graph be.
+        odb.dropCommitGraph();
         try odb.readAlternates(io, odb.backendData().sources.items[0].directory(), 0);
         odb.backendData().generation += 1;
     }
@@ -2439,12 +2452,14 @@ pub const Odb = struct {
         var found: [3]storage.Seen = .{
             try storage.Seen.look(io, dir, commit_graph_mod.single_path),
             try storage.Seen.look(io, dir, commit_graph_mod.chain_path),
-            try lookAtLayer(io, dir, data.commit_graph_status),
+            try db.lookAtLayer(io, data.commit_graph_status),
         };
         if (!std.meta.eql(found, data.commit_graph_seen)) {
             db.dropCommitGraph();
             var status: commit_graph_mod.Status = .absent;
-            if (try commit_graph_mod.Graph.openUsable(data.gpa, io, dir, data.kind, &status)) |read_now| {
+            const dirs = try db.objectsDirectories(data.gpa);
+            defer data.gpa.free(dirs);
+            if (try commit_graph_mod.Graph.openUsable(data.gpa, io, dirs, data.kind, &status)) |read_now| {
                 var graph = read_now;
                 errdefer graph.deinit();
                 data.commit_graph = try commit_graph_mod.Held.create(data.gpa, graph);
@@ -2452,7 +2467,7 @@ pub const Odb = struct {
             errdefer db.dropCommitGraph();
             // The list names its layers by what is in them, so one made
             // readable again changes neither file above.
-            found[2] = try lookAtLayer(io, dir, status);
+            found[2] = try db.lookAtLayer(io, status);
             data.commit_graph_status = status;
             data.commit_graph_seen = found;
         }
@@ -2460,14 +2475,16 @@ pub const Odb = struct {
     }
 
     /// The layer of the split graph that `status` says is at fault, as it
-    /// is now.
-    fn lookAtLayer(io: Io, dir: Io.Dir, status: commit_graph_mod.Status) Io.Cancelable!storage.Seen {
+    /// is now, where `openUsable` finds it.
+    fn lookAtLayer(db: *Odb, io: Io, status: commit_graph_mod.Status) Io.Cancelable!storage.Seen {
         const layer = switch (status) {
             .unreadable, .damaged => |fault| fault.layer orelse return .absent,
             .used, .absent, .turned_off, .shallow, .replaced => return .absent,
         };
         var path: commit_graph_mod.LayerPath = undefined;
-        return storage.Seen.look(io, dir, commit_graph_mod.layerPath(&path, layer));
+        const sub_path = commit_graph_mod.layerPath(&path, layer);
+        const holder = try db.layerSource(io, db.writableSource(), sub_path);
+        return storage.Seen.look(io, holder.directory(), sub_path);
     }
 
     /// Let the commit-graph go, which the next `commitGraph` then reads.
@@ -2984,7 +3001,7 @@ pub const Odb = struct {
                 continue;
             }
             try holders.ensureUnusedCapacity(gpa, 1);
-            top = Graph.openLayer(gpa, io, holder.directory(), .{ .layer = layer, .base = top, .depth = depth }) catch |err| {
+            top = Graph.openLayer(gpa, io, &.{holder.directory()}, .{ .layer = layer, .base = top, .depth = depth }) catch |err| {
                 try found.take(holder, place, err);
                 continue;
             };

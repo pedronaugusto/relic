@@ -89,6 +89,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `index.Index.removeSharedBefore` is gone. Migration: ask `index.Index.expiredShared` before the main file is written, and call its `remove` once the file is in place.
 - `odb.pack.default_max_chain_bytes`, `odb.pack.Pack.max_chain_bytes` and `odb.pack.Pack.OpenOptions.max_chain_bytes` are gone, as git has no such limit; `Pack.ReadOptions.max_bytes` bounds each delta, as it bounds each object. Migration: delete the line, or set `max_bytes`.
+- `odb.commit_graph.Graph.open`, `openUsable` and `openLayer` take every objects directory a layer may be in, the graph's own first, where they took that one. Migration: pass what `odb.Odb.objectsDirectories` gives, or `&.{dir}` for a directory without alternates.
 
 ### Added
 
@@ -119,6 +120,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `index.Index.freshenShared`: the shared file of a split index dated now.
 - `repo.Repository.checkShallow`: whether `.git/shallow` is still as the repository read it.
 - `odb.pack.isDamage` and `Pack.ReadOptions.elsewhere`, a `Pack.Elsewhere`: where `Pack.readAt` gets a delta's base whose own entry is damaged.
+- `odb.Odb.objectsDirectories`, and `odb.commit_graph.Graph.lent`, a layer read from an alternate.
 
 ### Changed
 
@@ -191,6 +193,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pack whose `.keep` this user may not read, as the one another user of a shared repository holds, is kept, where `Odb.listPacks`, `prunePacked`, `repack` and `own` and every maintenance task failed with `AccessDenied`.
 - `maintenance.gc` and a fetch with `fetch.writeCommitGraph` write no commit-graph while `core.commitGraph` is false, as git writes none.
 - A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
+- A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
 
 ## [0.31.1] - 2026-12-23
 

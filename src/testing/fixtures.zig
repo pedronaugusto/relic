@@ -705,7 +705,7 @@ test "the commit-graph and the multi-pack index read what git wrote" {
     const objects = try git_dir.openDir(io, "objects", .{ .iterate = true });
     defer objects.close(io);
 
-    var graph = (try commitgraph_mod.Graph.open(gpa, io, objects, .sha1)) orelse return error.SkipZigTest;
+    var graph = (try commitgraph_mod.Graph.open(gpa, io, &.{objects}, .sha1)) orelse return error.SkipZigTest;
     defer graph.deinit();
 
     // Every commit git lists is in the graph, with the parents the object

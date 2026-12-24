@@ -149,6 +149,9 @@ pub const Graph = struct {
     bloom_index: ?[]const u8 = null,
     bloom_data: ?[]const u8 = null,
     bloom_settings: bloom.Settings = .{},
+    /// Whether its file is another objects directory's than its chain's: a
+    /// layer an alternate holds, which is not a writer's to merge.
+    lent: bool = false,
     /// Private: this reader's hold of a graph others read too, whose tables
     /// this one's are.
     held: ?Held = null,
@@ -160,15 +163,19 @@ pub const Graph = struct {
     /// used; the single file is used where the split one is at fault. What
     /// was passed over is told in `status`: `used`, `absent`, `unreadable`
     /// or `damaged`. A check of the files is `open` and `verify`.
-    pub fn openUsable(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind, status: ?*Status) (Allocator.Error || Io.Cancelable)!?Graph {
+    ///
+    /// The graph is that of the first of `objects_dirs`, one at least; the
+    /// others are its alternates' (`odb.Odb.objectsDirectories`), where git
+    /// leaves the layers that one of them holds.
+    pub fn openUsable(gpa: Allocator, io: Io, objects_dirs: []const Io.Dir, kind: hash.Kind, status: ?*Status) (Allocator.Error || Io.Cancelable)!?Graph {
         var fault: ?Status.Fault = null;
-        var chain = openChain(gpa, io, objects_dir, kind, &fault) catch |err| none: {
+        var chain = openChain(gpa, io, objects_dirs, kind, &fault) catch |err| none: {
             fault = try passedOver(err, null);
             break :none null;
         };
         errdefer if (chain) |*graph| graph.deinit();
         if (chain == null or fault != null) {
-            if (openSingle(gpa, io, objects_dir, kind)) |single| {
+            if (openSingle(gpa, io, objects_dirs[0], kind)) |single| {
                 if (single) |whole| {
                     if (chain) |*graph| graph.deinit();
                     chain = whole;
@@ -210,9 +217,9 @@ pub const Graph = struct {
     /// `objects/info/commit-graph` where there is none, or `null` when there
     /// is neither. For a check: any file of it that cannot be read or does
     /// not read as a graph is an error. A reader that can go on without one
-    /// asks `openUsable`.
-    pub fn open(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind) Self.Error!?Graph {
-        return (try openChain(gpa, io, objects_dir, kind, null)) orelse try openSingle(gpa, io, objects_dir, kind);
+    /// asks `openUsable`, which says what `objects_dirs` are.
+    pub fn open(gpa: Allocator, io: Io, objects_dirs: []const Io.Dir, kind: hash.Kind) Self.Error!?Graph {
+        return (try openChain(gpa, io, objects_dirs, kind, null)) orelse try openSingle(gpa, io, objects_dirs[0], kind);
     }
 
     /// The single file, or `null` when there is none.
@@ -238,8 +245,8 @@ pub const Graph = struct {
     /// The split graph, or `null` when there is none. With `fault`, a layer
     /// that does not open ends it, told there, and the layers below it are
     /// the graph.
-    fn openChain(gpa: Allocator, io: Io, objects_dir: Io.Dir, kind: hash.Kind, fault: ?*?Status.Fault) ErrorNamespace.Error!?Graph {
-        const chain = (try readChain(gpa, io, objects_dir, kind)) orelse return null;
+    fn openChain(gpa: Allocator, io: Io, objects_dirs: []const Io.Dir, kind: hash.Kind, fault: ?*?Status.Fault) ErrorNamespace.Error!?Graph {
+        const chain = (try readChain(gpa, io, objects_dirs[0], kind)) orelse return null;
         defer gpa.free(chain);
         var base: ?*Graph = null;
         errdefer if (base) |g| {
@@ -250,7 +257,7 @@ pub const Graph = struct {
         var depth: usize = 0;
         while (names.next()) |name| : (depth += 1) {
             const layer: ?Oid = Oid.parse(kind, name) catch null;
-            base = openLayer(gpa, io, objects_dir, .{ .layer = layer, .base = base, .depth = depth }) catch |err| {
+            base = openLayer(gpa, io, objects_dirs, .{ .layer = layer, .base = base, .depth = depth }) catch |err| {
                 const told = fault orelse return err;
                 told.* = try passedOver(err, layer);
                 break;
@@ -276,11 +283,14 @@ pub const Graph = struct {
         depth: usize,
     };
 
-    /// The layer `placed` names, allocated with `gpa`, on its base, which it
-    /// owns once it is returned and not before.
-    pub fn openLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, placed: Placed) Self.Error!*Graph {
+    /// The layer `placed` names, from the first of `objects_dirs` that has
+    /// it, allocated with `gpa`, on its base, which it owns once it is
+    /// returned and not before.
+    pub fn openLayer(gpa: Allocator, io: Io, objects_dirs: []const Io.Dir, placed: Placed) Self.Error!*Graph {
         const named = placed.layer orelse return error.CorruptCommitGraph;
-        const content = try readLayer(gpa, io, objects_dir, named);
+        const at, const content = for (objects_dirs, 0..) |dir, i| {
+            if (try layerBytes(gpa, io, dir, named)) |bytes| break .{ i, bytes };
+        } else return error.CorruptCommitGraph;
         const next = gpa.create(Graph) catch |err| {
             gpa.free(content);
             return err;
@@ -291,20 +301,22 @@ pub const Graph = struct {
             gpa.free(content);
             return error.CorruptCommitGraph;
         }
+        next.lent = at != 0;
         return next;
     }
 
-    /// The file of the layer `layer`, the caller's; one that is not there
-    /// is `error.CorruptCommitGraph`, since the list names it.
-    fn readLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: Oid) ErrorNamespace.Error![]const u8 {
+    /// The file of the layer `layer`, the caller's, or `null` when it is
+    /// not in `objects_dir`.
+    fn layerBytes(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: Oid) ErrorNamespace.Error!?[]const u8 {
         var path: LayerPath = undefined;
-        return (try fs.readFileAlloc(gpa, io, objects_dir, layerPath(&path, layer), std.math.maxInt(usize))) orelse return error.CorruptCommitGraph;
+        return try fs.readFileAlloc(gpa, io, objects_dir, layerPath(&path, layer), std.math.maxInt(usize));
     }
 
     /// Check the layer `layer` by itself, for a layer above one that does
     /// not open: that its file holds the bytes it is named by.
     pub fn checkLayer(gpa: Allocator, io: Io, objects_dir: Io.Dir, layer: Oid) Self.Error!void {
-        const bytes = try readLayer(gpa, io, objects_dir, layer);
+        // The list names it.
+        const bytes = (try layerBytes(gpa, io, objects_dir, layer)) orelse return error.CorruptCommitGraph;
         defer gpa.free(bytes);
         if (!format.whole(layer.kind, bytes)) return error.CorruptCommitGraph;
         if (!std.mem.eql(u8, bytes[bytes.len - layer.kind.rawLen() ..], layer.raw())) return error.CorruptCommitGraph;
@@ -758,7 +770,7 @@ test "a refused on-disk commit graph releases its bytes once" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "info");
     try tmp.dir.writeFile(io, .{ .sub_path = "info/commit-graph", .data = "nope" });
-    try expect.failure(error.NotACommitGraph, Graph.open(gpa, io, tmp.dir, .sha1));
+    try expect.failure(error.NotACommitGraph, Graph.open(gpa, io, &.{tmp.dir}, .sha1));
 }
 
 test "commit graph chain discovery preserves filesystem refusals" {
@@ -771,7 +783,7 @@ test "commit graph chain discovery preserves filesystem refusals" {
     for ([_]Io.Dir.AccessError{ error.AccessDenied, error.InputOutput, error.Canceled }) |err| {
         const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = 1 } }, .fault = .{ .fail = err }, .times = 0 }};
         try faults.setPlan(&plan);
-        try expect.failure(err, Graph.open(std.testing.allocator, io, tmp.dir, .sha1));
+        try expect.failure(err, Graph.open(std.testing.allocator, io, &.{tmp.dir}, .sha1));
     }
 }
 
