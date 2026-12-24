@@ -3246,17 +3246,20 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
 const TreeSubmodule = struct { path: []const u8, name: []const u8, oid: Oid, repo: ?Repository };
 
 /// git's `submodules_of_tree`: the active gitlinks under a tree, in tree
-/// order, each with its repository, `null` where it is nowhere.
+/// order, each with its repository, `null` where it is nowhere. git's goes
+/// as deep as the trees do; this stops at `core.maxTreeDepth`, as every
+/// walk of a tree here does.
 fn submodulesOfTree(
     arena: Allocator,
     io: Io,
     repo: *Repository,
     modules: *const Gitmodules,
-    tree: struct { oid: Oid, prefix: []const u8 = "" },
+    tree: struct { oid: Oid, prefix: []const u8 = "", depth: u32 = 0 },
     open: ?Repository.OpenOptions,
     out: *std.ArrayList(TreeSubmodule),
 ) Error!void {
     const db = repo.objectDatabase();
+    if (tree.depth > db.maxTreeDepth()) return error.TreeTooDeep;
     const found = try db.read(io, tree.oid);
     defer db.allocator().free(found.bytes);
     const parsed: object.Tree = .parse(repo.objectFormat(), found.bytes);
@@ -3271,7 +3274,7 @@ fn submodulesOfTree(
                 try out.append(arena, .{ .path = path, .name = name, .oid = entry.oid, .repo = null });
                 out.items[out.items.len - 1].repo = try openRepository(repo.allocator(), io, repo, .{ .path = path, .name = name }, open);
             },
-            .tree => try submodulesOfTree(arena, io, repo, modules, .{ .oid = entry.oid, .prefix = path }, open, out),
+            .tree => try submodulesOfTree(arena, io, repo, modules, .{ .oid = entry.oid, .prefix = path, .depth = tree.depth + 1 }, open, out),
             else => {},
         }
     }

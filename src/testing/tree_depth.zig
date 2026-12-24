@@ -27,6 +27,7 @@ const pathspec = @import("../patterns/pathspec.zig");
 const fast_import = @import("../fast/importer.zig");
 const archive = @import("../archive/archive.zig");
 const grep = @import("../grep.zig");
+const submodule = @import("../submodule/submodule.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -105,6 +106,7 @@ const Command = enum {
     archive,
     archive_pathspec,
     grep,
+    submodule_branches,
 };
 
 fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !void {
@@ -215,6 +217,10 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
         },
         .archive => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } }),
         .archive_pathspec => try archive.archive(gpa, io, &out.writer, .{ .repo = repo, .treeish = d.main }, .{ .pathspecs = &.{deep}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }),
+        .submodule_branches => try submodule.createBranches(gpa, io, repo, .{ .name = "made", .start = "main" }, .{
+            .hooks = null,
+            .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 },
+        }),
         .grep => _ = try grep.grep(gpa, io, &out.writer, repo, .{ .patterns = &.{"two"}, .source = .{ .tree = .{ .oid = d.main } }, .threads = 1 }),
     }
 }

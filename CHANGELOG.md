@@ -192,6 +192,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.update` stops at a submodule whose `reference-transaction` hook refuses to have `HEAD` moved, as git does. It went on and checked out the submodules after it.
 - `submodule.UpdateOptions.hook_failure` and `refusal` say which hook stopped an update and in which submodule for every hook that can: `reference-transaction`, and those of a merge and a rebase, with the update's own runner or one granted. They stayed empty for all but `post-checkout`. A hook that stops `submodule.createBranches` or a `submodule.Mover` inside a submodule is in the `failure` of the runner given.
 - A forced move by `submodule.Mover`, as in `git reset --hard --recurse-submodules`, puts right a submodule whose `HEAD` names a branch that is gone. It was `error.SubmoduleNotUpdated` with part of the working tree already written.
+- `submodule.createBranches` stops at `core.maxTreeDepth` with `error.TreeTooDeep`, as every other walk of a tree does. A commit whose trees nest tens of thousands deep ran it out of stack.
 
 ## [0.31.1] - 2026-12-23
 
