@@ -2035,10 +2035,11 @@ const config_mod = @import("../config/config.zig");
 ///
 /// With `allow_failure`, git's `REF_TRANSACTION_ALLOW_FAILURE`, an edit
 /// refused for what it asks -- its expected value not met, its name in
-/// conflict with a ref or with another edit -- is left out and listed in
-/// `rejected`, in git's words, and the rest go ahead; `reference-transaction`
-/// is still shown it, as git shows it. A failure that is not the edit's
-/// own (a lock held, a write failing) still fails them all.
+/// conflict with a ref or with another edit, its loose ref's lock held by
+/// another writer -- is left out and listed in `rejected`, in git's words,
+/// and the rest go ahead; `reference-transaction` is still shown it, as git
+/// shows it. A failure that is not the edit's own (a write failing, a
+/// reftable stack's one lock held) still fails them all.
 pub const Transaction = struct {
     pub const Error = ErrorNamespace.Error;
 
@@ -2275,7 +2276,13 @@ pub const Transaction = struct {
                 }
             }
             edit.lock_buffer = try tx.gpa.alloc(u8, 4096);
-            edit.lock = try tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer, tx.waits);
+            edit.lock = tx.store.lockRef(tx.gpa, io, edit.name, edit.lock_buffer, tx.waits) catch |err| {
+                // git's `lock_raw_ref`: a lock file that is there is one
+                // ref's refusal.
+                if (err != error.LockHeld or !own or !tx.allow_failure) return err;
+                try value_mod.reject(tx, i, .create_exists, "cannot lock ref '{s}': another writer holds its lock", .{value_mod.originalName(tx, i)});
+                continue;
+            };
             // A ref only logged through is held, not checked.
             if (!own) continue;
 

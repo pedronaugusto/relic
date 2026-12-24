@@ -291,11 +291,19 @@ pub const Update = struct {
         /// fetch did not ask to take that boundary on. git leaves the ref,
         /// warns, and does not fail the fetch.
         rejected_shallow,
+        /// It was to be written and could not be: its name in conflict with
+        /// another ref's, its lock held, or its value moved since it was
+        /// read. git's "unable to update local ref", which fails the fetch
+        /// and leaves every other ref written.
+        not_written,
     };
 
     /// Whether the ref was left alone because updating it was refused.
     pub fn rejected(u: Update) bool {
-        return u.result == .rejected_non_fast_forward or u.result == .rejected_would_clobber_tag;
+        return switch (u.result) {
+            .rejected_non_fast_forward, .rejected_would_clobber_tag, .not_written => true,
+            .created, .fast_forward, .forced, .tag_updated, .up_to_date, .rejected_shallow => false,
+        };
     }
 };
 
@@ -345,7 +353,7 @@ pub const Outcome = struct {
     /// Whether a submodule's fetch failed: git's "Errors during submodule
     /// fetch", and its exit status of 1.
     pub fn anySubmoduleFailed(outcome: *const Outcome) bool {
-        for (outcome.submodules) |s| if (s.failed != null) return true;
+        for (outcome.submodules) |s| if (s.failed != null or s.rejected) return true;
         return false;
     }
 };
@@ -357,6 +365,8 @@ pub const SubmoduleFetch = struct {
     name: []const u8,
     /// Why its fetch failed, or `null`.
     failed: ?Error = null,
+    /// Whether its fetch refused an update, `Outcome.anyRejected` there.
+    rejected: bool = false,
 };
 
 const HeadStatus = enum { merge, not_for_merge, ignore };
@@ -598,6 +608,12 @@ const SubmoduleRun = struct {
         if (run.failed == null) run.failed = err;
     }
 
+    /// Whether either pass refused an update.
+    fn anyRejected(run: *const SubmoduleRun) bool {
+        for (&run.outcomes) |*o| if (o.*) |*outcome| if (outcome.anyRejected()) return true;
+        return false;
+    }
+
     /// A submodule's fetch that met a cancel stops the others: it is
     /// returned.
     fn canceled(run: *const SubmoduleRun) Io.Cancelable!void {
@@ -657,11 +673,12 @@ fn fetchSubmodules(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, 
     try runSubmoduleFetches(gpa, io, runs, plan.jobs, child, 1);
     for (runs) |*run| {
         try lent_runner.takeOutput(&run.runner, options.hooks);
-        try out.append(arena, .{ .path = try arena.dupe(u8, run.task.path), .name = try arena.dupe(u8, run.task.name), .failed = run.failed });
+        try out.append(arena, .{ .path = try arena.dupe(u8, run.task.path), .name = try arena.dupe(u8, run.task.name), .failed = run.failed, .rejected = run.anyRejected() });
         for (run.outcomes) |maybe| if (maybe) |o| for (o.submodules) |nested| try out.append(arena, .{
             .path = try arena.print("{s}/{s}", .{ run.task.path, nested.path }),
             .name = try arena.dupe(u8, nested.name),
             .failed = nested.failed,
+            .rejected = nested.rejected,
         });
     }
     return out.items;
@@ -1909,7 +1926,12 @@ fn settleRemoteRoots(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository
 
 /// The lines of `FETCH_HEAD`, the updates reported, and the ref writes,
 /// all in `arena`.
-const Plan = struct { fetch_head: []const HeadEntry, updates: []const Update, pending: []const Pending };
+const Plan = struct {
+    fetch_head: []const HeadEntry,
+    /// `writeRefs` marks the ones it could not write.
+    updates: []Update,
+    pending: []const Pending,
+};
 
 /// git's `store_updated_refs`: each pass's refs, those for merging first,
 /// into `FETCH_HEAD` and the refs they are kept in, each decided by
@@ -1969,6 +1991,7 @@ fn planUpdates(
                 });
                 const message = decision.message orelse continue;
                 try pending.append(arena, .{
+                    .update = updates.items.len - 1,
                     .name = dst,
                     .old = decision.old,
                     .new = entry.oid,
@@ -1984,6 +2007,8 @@ fn planUpdates(
 
 /// A ref to be written, and the reflog line it gets.
 const Pending = struct {
+    /// Its place in `Plan.updates`.
+    update: usize,
     name: []const u8,
     old: ?Oid,
     new: Oid,
@@ -1992,19 +2017,23 @@ const Pending = struct {
     message: []const u8,
 };
 
-/// Write the updates: each under its own lock, or all under one when
-/// `atomic` asks, with the stale refs deleted in it — in which case a
-/// refused update anywhere leaves every ref as it was, as git's `--atomic`
-/// does. When a hook is told of them they are one transaction either way,
-/// as git makes one, where without `atomic` a ref refused for its own sake
-/// leaves the others to be written. Whether the refs were written.
-fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Options, updates: []const Update, stale: []const Stale) Error!bool {
+/// Write the updates. With `atomic` they are one transaction, the stale refs
+/// deleted in it, and a refused update anywhere leaves every ref as it was,
+/// as git's `--atomic` does. Without it a ref that cannot be written for its
+/// own sake -- its name, its lock, its value moved -- is marked
+/// `not_written` in `updates` and the others are written, as git writes
+/// them: one transaction when a hook is told of them, as git makes one, and
+/// otherwise one each, so a fetch of many refs holds one lock at a time.
+/// Whether the refs were written.
+fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Options, updates: []Update, stale: []const Stale) Error!bool {
     if (!options.atomic and options.hooks == null) {
         for (pending) |p| {
             var tx = repo.beginRefs(null);
             defer tx.deinit(io);
+            tx.allow_failure = true;
             try tx.update(p.name, .{ .direct = p.new }, expectation(p.old));
             try tx.commit(io, .{ .who = options.who, .message = p.message, .policy = repo.reflogPolicy() });
+            if (tx.rejected.items.len != 0) updates[p.update].result = .not_written;
         }
         return true;
     }
@@ -2029,9 +2058,12 @@ fn writeRefs(io: Io, repo: *Repository, pending: []const Pending, options: Optio
     }
     // git commits it with nothing in it too, and its hook is told.
     try tx.commit(io, .{ .who = options.who, .policy = repo.reflogPolicy() });
-    if (tx.rejected.items.len == 0) return true;
-    const first = tx.rejected.items[0];
-    return first.reason.err(tx.edits.items[tx.by_name.get(first.name).?].expected);
+    if (tx.rejected.items.len != 0) for (pending) |p| {
+        for (tx.rejected.items) |refused_edit| {
+            if (std.mem.eql(u8, refused_edit.name, p.name)) updates[p.update].result = .not_written;
+        }
+    };
+    return true;
 }
 
 fn expectation(old: ?Oid) refs_mod.Expected {
@@ -3379,6 +3411,52 @@ test "a fetch that fails after it wrote the shallow boundary leaves the open rep
     defer gpa.free(at.name);
     try testing.expect(repo.objectDatabase().shallow.contains(at.oid));
     try here.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
+}
+
+test "a ref that cannot be written is the only one a fetch leaves, with a hook to tell and without, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    for ([_]bool{ false, true }) |hooked| {
+        var twins = try Twins.init(gpa, io, 2);
+        defer twins.deinit(gpa);
+        for ([_][]const u8{ "held", "topic", "zeta" }) |name| try twins.source.exec(io, &.{ "branch", name });
+        var first = try twins.fetchBoth(gpa, io, &.{"origin"}, .{ .means = .none, .hooks = null, .who = test_who });
+        first.deinit();
+        // `topic` gives way to a branch below it, which the one kept here
+        // stands in the way of; `held` is another writer's just now.
+        try twins.source.exec(io, &.{ "branch", "-q", "-D", "topic" });
+        try testremote.addCommits(gpa, io, &twins.source, 2, 1);
+        for ([_][]const u8{ "held", "topic/a", "zeta" }) |name| try twins.source.exec(io, &.{ "branch", "-f", name });
+        for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.writeFile(io, ".git/refs/remotes/origin/held.lock", "");
+
+        twins.by_git.report_failures = false;
+        try expect.failure(error.GitFailed, twins.by_git.exec(io, &.{ "fetch", "origin" }));
+        var repo = try Repository.open(gpa, io, twins.by_relic.dir, .{});
+        defer repo.deinit(io);
+        var runner = try hooks_mod.Runner.init(gpa, io, .{
+            .config = repo.configuration(),
+            .git_dir = .of(repo.gitDirectory()),
+            .common_dir = .of(repo.commonDirectory()),
+            .work_dir = null,
+        }, .{ .environ = &env }, .{ .output = .capture });
+        defer runner.deinit();
+        var outcome = try fetch(gpa, io, &repo, "origin", .{ .means = .none, .hooks = if (hooked) &runner else null, .who = test_who });
+        defer outcome.deinit();
+        try testing.expect(outcome.anyRejected());
+        for (outcome.updates) |u| {
+            const refused = std.mem.eql(u8, u.remote_ref, "refs/heads/held") or std.mem.eql(u8, u.remote_ref, "refs/heads/topic/a");
+            try expect.equal(refused, u.result == .not_written);
+        }
+        for ([_]*testgit.Repo{ &twins.by_git, &twins.by_relic }) |twin| try twin.dir.deleteFile(io, ".git/refs/remotes/origin/held.lock");
+        try expectSameRefs(gpa, io, &twins.by_git, &twins.by_relic);
+        const theirs = try twins.by_git.readFile(io, ".git/FETCH_HEAD");
+        defer gpa.free(theirs);
+        const ours = try twins.by_relic.readFile(io, ".git/FETCH_HEAD");
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+    }
 }
 
 test "a prune leaves the refs a negative refspec excludes, as git's does" {
