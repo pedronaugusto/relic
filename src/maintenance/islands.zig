@@ -44,7 +44,8 @@ pub fn load(gpa: Allocator, io: Io, repo: *Repository) Self.Error!?islands_mod.I
         const value = entry.value orelse return error.MissingValue;
         // `island_config_callback`: anchored at the start.
         const text = if (std.mem.startsWith(u8, value, "^")) value else try arena.print("^{s}", .{value});
-        try patterns.append(gpa, try ere.Regex.compile(gpa, text, .{ .syntax = .extended, .newline = false }));
+        try patterns.ensureUnusedCapacity(gpa, 1);
+        patterns.appendAssumeCapacity(try ere.Regex.compile(gpa, text, .{ .syntax = .extended, .newline = false }));
     }
     if (patterns.items.len == 0) return null;
 

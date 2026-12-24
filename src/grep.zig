@@ -501,12 +501,15 @@ fn compile(a: Allocator, gpa: Allocator, options: Options, syntax: Syntax, colum
         if (fixed) {
             try pats.append(a, .{ .kind = .{ .fixed = text } });
         } else {
+            // Its place first: a compiled pattern is `gpa`'s until it is in
+            // the list.
+            try pats.ensureUnusedCapacity(a, 1);
             const re = ere.Regex.compile(gpa, text, .{ .syntax = if (syntax == .extended) .extended else .basic, .icase = options.ignore_case }) catch |err| switch (err) {
                 error.InvalidPattern => return error.InvalidPattern,
                 error.PatternTooComplex => return error.PatternTooComplex,
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            try pats.append(a, .{ .kind = .{ .regex = re } });
+            pats.appendAssumeCapacity(.{ .kind = .{ .regex = re } });
         }
     }
     var top: std.ArrayList(*const Expr) = .empty;

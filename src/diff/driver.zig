@@ -7,6 +7,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -382,11 +383,14 @@ pub const Rule = struct {
                 if (lines.index == null) return error.InvalidFunctionPattern;
                 line = line[1..];
             }
+            // Its place first: a compiled pattern is `gpa`'s until it is in
+            // the list.
+            try regs.ensureUnusedCapacity(a, 1);
             const re = ere.Regex.compile(gpa, line, flags) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidPattern, error.PatternTooComplex => return error.InvalidFunctionPattern,
             };
-            try regs.append(a, .{ .re = re, .negate = negate });
+            regs.appendAssumeCapacity(.{ .re = re, .negate = negate });
         }
         return regs.items;
     }
@@ -450,6 +454,16 @@ test "every built-in driver's pattern compiles" {
         defer rule.deinit();
         try std.testing.expect(rule.regs.len > 0);
     }
+}
+
+test "a driver's rule frees every pattern it compiled, whatever allocation fails" {
+    var no_resize = shakedown.alloc.NoResize.init(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), struct {
+        fn exercise(gpa: Allocator) !void {
+            var rule = try Rule.init(gpa, null, "csharp");
+            rule.deinit();
+        }
+    }.exercise, .{});
 }
 
 test "a driver's lines are tried in turn, a negated one refusing the line" {

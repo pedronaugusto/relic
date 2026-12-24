@@ -195,6 +195,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `commit.sequencer.pick` or `commit.sequencer.revert` that conflicts and is canceled is in progress once its conflicts are in the index, so `abort`, `skip` and `proceed` find it; a fast-forwarding one moves the index and `HEAD` both, or neither.
 - `diff.unified` writes no patch for a directory's own change, which `diff.TreeOptions.trees` and `max_depth` list, and `diff.numstat` and `diff.stat.files` count none, as git does; the tree objects' bytes were diffed. `diff.Change.isDirectory` tells one.
 - Under `diff.Options.binary_patches` the patch of a binary file's converted text names its objects in full, as `git diff --binary` does.
+- No compiled pattern is leaked when memory runs out as a diff driver's, a grep's or `pack.island`'s patterns are read.
 
 ## [0.31.1] - 2026-12-23
 
