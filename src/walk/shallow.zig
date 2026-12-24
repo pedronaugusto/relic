@@ -77,6 +77,15 @@ pub fn seen(io: Io, common_dir: Io.Dir) fs.StatError!Seen {
     return fs.validityAt(io, common_dir, file_name);
 }
 
+/// Errors from `check`.
+pub const CheckError = error{ShallowChanged} || fs.StatError;
+
+/// Refuse (`ShallowChanged`) where the file is no longer what it was when
+/// it was read, as git's `check_shallow_file_for_update` dies on it.
+pub fn check(io: Io, common_dir: Io.Dir, was: Seen) Self.CheckError!void {
+    if (!same(try seen(io, common_dir), was)) return error.ShallowChanged;
+}
+
 /// How `write` takes its lock.
 pub const WriteOptions = struct {
     /// The file as it was read; another writer's change since is
@@ -96,7 +105,7 @@ pub fn write(gpa: Allocator, io: Io, common_dir: Io.Dir, set: *const Oid.Set, op
     var buffer: [4096]u8 = undefined;
     var lock = try fs.LockFile.open(gpa, io, common_dir, .{ .sub_path = file_name, .buffer = &buffer }, .{ .sync = .none, .shared = options.shared, .write_pid = options.pid_file });
     defer lock.deinit(io);
-    if (!same(try seen(io, common_dir), options.seen)) return error.ShallowChanged;
+    try check(io, common_dir, options.seen);
     if (set.count() == 0) {
         common_dir.deleteFile(io, file_name) catch |err| switch (err) {
             error.FileNotFound => {},

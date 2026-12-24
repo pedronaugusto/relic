@@ -2392,6 +2392,8 @@ pub const Repository = struct {
     /// Take the shallow boundary `.git/shallow` holds now, after another
     /// handle on the repository wrote it, as opening the repository again
     /// would. What this handle holds stays when the file cannot be read.
+    /// `maintenance`'s repack, prune, gc and reflog expiry ask it
+    /// themselves.
     pub fn rereadShallow(repo: *Repository, io: Io) RereadShallowError!void {
         const d = repo.data();
         const seen = try shallow.seen(io, repo.commonDirectory());
@@ -2399,6 +2401,17 @@ pub const Repository = struct {
         d.odb.shallow.deinit(d.gpa);
         d.odb.shallow = boundary;
         d.shallow_seen = seen;
+    }
+
+    /// Errors from `checkShallow`.
+    pub const CheckShallowError = shallow.CheckError;
+
+    /// Refuse (`ShallowChanged`) where another writer changed
+    /// `.git/shallow` since this repository read or wrote it. A walk ends at
+    /// the boundary, so what it did not reach may be history that a fetch
+    /// has deepened to since: asked before any of it is taken away.
+    pub fn checkShallow(repo: *const Repository, io: Io) CheckShallowError!void {
+        try shallow.check(io, repo.commonDirectory(), repo.data().shallow_seen);
     }
 
     /// Errors from `lockIndex`.

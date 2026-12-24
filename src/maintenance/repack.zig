@@ -250,7 +250,10 @@ const Existing = struct {
 };
 
 /// git's `repack`, as `options` asks. In a partial clone what its promisor
-/// remotes can send again may be missing, and nothing is fetched.
+/// remotes can send again may be missing, and nothing is fetched. The
+/// shallow boundary is read again first; with `delete`, a fetch that moves
+/// it while the packs are written is `error.ShallowChanged`, the new packs
+/// left beside the old ones.
 pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Error!Report {
     // git's repack, by its pack-objects, runs with replace refs off.
     const followed = repo.objectDatabase().pauseReplacements();
@@ -296,8 +299,6 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     // `pack.writeReverseIndex`, as pack-objects reads it.
     pack_options.reverse_index = pack_options.reverse_index or try rev_index.wanted(config);
 
-    var islands: ?islands_odb.Islands = if (options.delta_islands orelse try config.getBool("repack.usedeltaislands", false)) try islands_mod.load(gpa, io, repo) else null;
-    defer if (islands) |*i| i.deinit();
     try db.refresh(io);
     var opened_pack_dir = try db.openPackDirectory(io);
     defer opened_pack_dir.deinit(io);
@@ -320,7 +321,13 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     };
     defer run.deinit();
     run.report.dropped = drop.count();
+    // After the packs are listed: a fetch puts its pack in place, held,
+    // then moves the boundary and lets the pack go, so what a pack listed
+    // free was fetched for is reached from the boundary read here.
+    try repo.rereadShallow(io);
     // `--delta-islands` goes to the pack of what is reachable alone.
+    var islands: ?islands_odb.Islands = if (options.delta_islands orelse try config.getBool("repack.usedeltaislands", false)) try islands_mod.load(gpa, io, repo) else null;
+    defer if (islands) |*i| i.deinit();
     if (islands) |*i| run.main_options.islands = i;
     for (run.existing.promisor.items) |name| try addPackObjects(gpa, db, name, &run.promised);
     try addKeptObjects(gpa, db, &run.existing, &run.kept_objects);
@@ -693,6 +700,7 @@ const Run = struct {
     /// commits that are gone.
     fn removeRedundant(run: *Run, g: ?*const Geometry) Self.Error!void {
         const db = run.db;
+        try run.repo.checkShallow(run.io);
         var doomed_packs: std.ArrayList([]const u8) = .empty;
         for ([_][]const []const u8{ run.existing.non_kept.items, run.existing.cruft.items }) |names| for (names) |name| {
             if (run.doomed(name)) try doomed_packs.append(run.arena, name);

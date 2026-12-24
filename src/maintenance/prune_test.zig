@@ -10,6 +10,7 @@ const testing_io = @import("../testing/io.zig");
 const fs = @import("../fs/fs.zig");
 const prune_mod = @import("prune.zig");
 const repack_mod = @import("repack.zig");
+const gc = @import("gc.zig");
 const repo_mod = @import("../repo/repo.zig");
 const order = @import("../text.zig").order;
 const io = std.testing.io;
@@ -508,4 +509,46 @@ test "prune keeps what a loose ref names however deep its name goes" {
     defer native.deinit(io);
     _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null });
     try repo.exec(io, &.{ "rev-list", "--objects", name });
+}
+
+test "repack, prune and a reflog's expiry end at the boundary a fetch has moved, not the one the repository was opened on" {
+    const Op = enum { repack, repack_cruft, prune, reflog };
+    for (std.enums.values(Op)) |op| {
+        var remote = try testgit.Repo.init(gpa, io, &.{});
+        defer remote.deinit();
+        for ([_][]const u8{ "one", "two", "three" }, 0..) |message, i| try commitAt(&remote, testgit.fixture_date + @as(i64, @intCast(i)) * 60, message);
+        const url = try remote.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(url);
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        // Fetched, since a clone from a path makes no boundary; loose or
+        // packed, as the operation takes them.
+        const unpack = if (op == .prune) "fetch.unpackLimit=1000" else "fetch.unpackLimit=1";
+        const from = [_][]const u8{ "-c", unpack, "fetch", "-q", "--update-head-ok" };
+        try repo.exec(io, &(from ++ [_][]const u8{ "--depth=1", url, "+refs/heads/main:refs/heads/main" }));
+        try repo.exec(io, &.{ "reset", "-q", "--hard" });
+
+        var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+        defer native.deinit(io);
+        try expect.equal(@as(usize, 1), native.objectDatabase().shallow.count());
+        try repo.exec(io, &(from ++ [_][]const u8{ "--unshallow", url }));
+        if (op == .reflog) try repo.exec(io, &.{ "update-ref", "-m", "back", "refs/heads/main", "HEAD~2" });
+        if (op == .reflog) try repo.exec(io, &.{ "update-ref", "-m", "on", "refs/heads/main", "HEAD@{1}" });
+        const logged = try repo.run(io, &.{ "reflog", "show", "main" });
+        defer gpa.free(logged);
+
+        switch (op) {
+            .repack => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .all, .delete = true, .programs = null }),
+            .repack_cruft => _ = try repack_mod.repack(gpa, io, &native, .{ .mode = .cruft, .delete = true, .cruft_expiration = date.expire_all, .programs = null }),
+            .prune => _ = try prune_mod.prune(gpa, io, &native, .{ .programs = null }),
+            .reflog => try gc.expireReflogs(gpa, io, &native, .{ .clock = .{ .now = std.Io.Clock.real.now(io) }, .expire = .fromRaw(0), .expire_unreachable = date.expire_all }),
+        }
+        const count = try repo.line(io, &.{ "rev-list", "--count", "--objects", "main" });
+        defer gpa.free(count);
+        try std.testing.expectEqualStrings("9", count);
+        try repo.exec(io, &.{ "fsck", "--strict", "--no-dangling", "--no-progress" });
+        const kept = try repo.run(io, &.{ "reflog", "show", "main" });
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings(logged, kept);
+    }
 }

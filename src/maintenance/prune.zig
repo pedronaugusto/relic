@@ -49,7 +49,9 @@ pub const Report = struct {
 /// that `reachableObjects` does not keep and whose time is not after
 /// `expire` goes, then those a pack also holds, then stale temporary files;
 /// in a shallow repository the boundary commits nothing reaches leave
-/// `.git/shallow`. A ref that does not read is an error, as git dies on
+/// `.git/shallow`, which is read again first; a fetch that moves the
+/// boundary while the walk is under way is `error.ShallowChanged`, and
+/// nothing goes. A ref that does not read is an error, as git dies on
 /// it, and nothing goes. In a partial clone what its promisor remotes can
 /// send again may be missing, and nothing is fetched.
 pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) Self.Error!Report {
@@ -61,8 +63,10 @@ pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) S
     repo.objectDatabase().lazy = null;
     defer repo.objectDatabase().lazy = lazy;
     if (try repo.configuration().getBool("extensions.preciousobjects", false)) return error.PreciousObjects;
+    try repo.rereadShallow(io);
     var keep = try reach.reachableObjects(gpa, io, repo, .{ .heads = options.heads, .recent = options.expire, .programs = options.programs });
     defer keep.deinit(gpa);
+    try repo.checkShallow(io);
     var report: Report = .{ .objects = try repo.objectDatabase().prune(io, .{ .keep = &keep, .expire = options.expire, .dry_run = options.dry_run }) };
     const db = repo.objectDatabase();
     if (db.shallow.count() != 0) {

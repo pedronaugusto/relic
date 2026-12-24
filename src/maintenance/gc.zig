@@ -22,7 +22,7 @@ const glob = text.glob;
 const Repository = repo_mod.Repository;
 
 /// Failures of the ref housekeeping.
-pub const Error = repo_mod.Error || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || error{
+pub const Error = repo_mod.Error || Repository.RereadShallowError || refs_mod.Store.ExpireLogError || refs_mod.Store.ReadLogError || error{
     /// A `gc.*reflogExpire*` value, or an expiry the caller gave, that is
     /// no date git reads: git dies on it.
     InvalidExpiryDate,
@@ -153,6 +153,8 @@ pub fn expireReflogs(gpa: Allocator, io: Io, repo: *Repository, options: ReflogE
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
     const settings = try Settings.read(arena, repo.configuration(), options.clock);
+    // What a ref reaches ends at the boundary, which a fetch may have moved.
+    try repo.rereadShallow(io);
     const names = options.refs orelse try repo.refStore().logNames(gpa, arena, io, .{ .every_worktree = !options.single_worktree });
     var history: History = .init(gpa, repo);
     defer history.deinit();
