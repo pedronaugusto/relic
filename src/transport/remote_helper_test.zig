@@ -410,6 +410,52 @@ test "a helper's ref list is read as git reads it: values, symrefs, `?`, `unchan
     }
 }
 
+test "a push a helper's remote took is done, whatever becomes of a private ref, as in git" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try Scripted.init(gpa, io);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.script(io,
+        \\== capabilities
+        \\push
+        \\refspec refs/heads/*:refs/testscript/heads/*
+        \\
+        \\== list
+        \\
+        \\== push
+        \\ok refs/heads/main
+        \\ok refs/heads/side
+        \\
+        \\
+    );
+    // Another process holds the first ref's lock.
+    try s.scratch.dir.createDirPath(io, ".git/refs/testscript/heads");
+    try s.scratch.writeFile(io, ".git/refs/testscript/heads/main.lock", "");
+    const private: []const []const u8 = &.{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/testscript/" };
+    try s.scratch.exec(io, &.{ "push", "-q", "testscript::x", "main", "side" });
+    const theirs = try s.scratch.run(io, private);
+    defer gpa.free(theirs);
+    try s.scratch.exec(io, &.{ "update-ref", "-d", "refs/testscript/heads/side" });
+
+    var repo = try Repository.open(gpa, io, s.scratch.dir, .{});
+    defer repo.deinit(io);
+    var warnings: warning.Warnings = .init(gpa);
+    defer warnings.deinit();
+    var outcome = try push_mod.push(gpa, io, &repo, "testscript::x", .{ .hooks = null, .who = who, .means = .{ .programs = s.helpers.programs(), .network = &testnet.network }, .refspecs = &.{ "main", "side" }, .warnings = &warnings });
+    defer outcome.deinit();
+    for (outcome.refs) |r| try expect.equal(.ok, r.status);
+    const ours = try s.scratch.run(io, private);
+    defer gpa.free(ours);
+    try std.testing.expectEqualStrings(theirs, ours);
+    try std.testing.expect(ours.len != 0);
+    try expect.equal(1, warnings.items.items.len);
+    try std.testing.expectEqualStrings("refs/testscript/heads/main", warnings.items.items[0].private_ref_not_moved.ref);
+    try std.testing.expect(std.mem.startsWith(u8, try warnings.items.items[0].message(arena), "update_ref failed for ref 'refs/testscript/heads/main'"));
+}
+
 test "a helper that fails while it starts leaves nothing behind" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

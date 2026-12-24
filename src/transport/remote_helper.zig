@@ -632,7 +632,8 @@ pub const Helper = struct {
     }
 
     /// Push `commands` through the helper's `push` or, failing that, its
-    /// `export`, and its report.
+    /// `export`, and its report. A private ref that cannot follow what the
+    /// remote took is a warning: the push is done.
     pub fn push(h: *Helper, gpa: Allocator, commands: []const PushCommand, options: PushOptions) Self.Error!send_pack.Report {
         if (!h.caps.push and !h.caps.@"export") return error.HelperCannotPush;
         const repo = options.repo orelse return error.RepositoryNeeded;
@@ -852,6 +853,16 @@ pub const Helper = struct {
     fn movePrivate(h: *Helper, repo: *Repository, name: []const u8, new: Oid, options: PushOptions) ErrorNamespace.Error!void {
         const private = try h.privateName(name) orelse return;
         defer h.gpa.free(private);
+        h.writePrivate(repo, private, new, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // The remote has moved whatever this ref does, and the next one
+            // still follows, as after git's `UPDATE_REFS_MSG_ON_ERR`.
+            else => |e| try warning.note(h.warnings, .{ .private_ref_not_moved = .{ .ref = private, .reason = @errorName(e) } }),
+        };
+    }
+
+    fn writePrivate(h: *Helper, repo: *Repository, private: []const u8, new: Oid, options: PushOptions) ErrorNamespace.Error!void {
         var tx = repo.beginRefs(options.hooks);
         defer tx.deinit(h.io);
         if (new.isZero()) {
