@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `patch.am.Options.rerere_autoupdate`: `git am --rerere-autoupdate` and `--no-rerere-autoupdate`, remembered by a stopped session as git remembers it.
 
 ### Changed
 
@@ -182,6 +183,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.rebase.start` and `commit.rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
 - A `rebase.instructionFormat` with a line break in it, `%s%nexec make` for one, puts lines of its own on the sheet, as git's does; `commit.rebase.start` and `commit.rebase.plan` panicked. A line that is no instruction is `error.InvalidTodoLine`.
 - `commit.rebase.start` with `rebase_merges`: a merge left out because `HEAD` has all of it already is in `commit.rebase.Outcome.rewritten` as what `HEAD` is, its notes are copied and `post-rewrite` is told, as git does.
+- `commit.rebase.Options.rerere_autoupdate` counts with the apply backend too; there only `rerere.autoUpdate` decided whether a resolution rerere knew was staged.
 
 ## [0.31.1] - 2026-12-23
 

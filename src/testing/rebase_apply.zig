@@ -22,21 +22,21 @@ const Pair = history.Pair;
 const who = history.who;
 
 const apply_state = [_][]const u8{
-    "rebase-apply/next",            "rebase-apply/last",
-    "rebase-apply/threeway",        "rebase-apply/quiet",
-    "rebase-apply/sign",            "rebase-apply/utf8",
-    "rebase-apply/keep",            "rebase-apply/messageid",
-    "rebase-apply/scissors",        "rebase-apply/quoted-cr",
-    "rebase-apply/apply-opt",       "rebase-apply/rebasing",
-    "rebase-apply/applying",        "rebase-apply/abort-safety",
-    "rebase-apply/original-commit", "rebase-apply/author-script",
-    "rebase-apply/final-commit",    "rebase-apply/patch",
-    "rebase-apply/head-name",       "rebase-apply/onto",
-    "rebase-apply/orig-head",       "rebase-apply/rewritten",
-    "rebase-apply/dirtyindex",      "rebase-apply/signoff",
-    "rebase-apply/gpg_sign_opt",    "rebase-apply/allow_rerere_autoupdate",
-    "REBASE_HEAD",                  "ORIG_HEAD",
-    "AUTO_MERGE",
+    "rebase-apply/next",              "rebase-apply/last",
+    "rebase-apply/threeway",          "rebase-apply/quiet",
+    "rebase-apply/sign",              "rebase-apply/utf8",
+    "rebase-apply/keep",              "rebase-apply/messageid",
+    "rebase-apply/scissors",          "rebase-apply/quoted-cr",
+    "rebase-apply/apply-opt",         "rebase-apply/rebasing",
+    "rebase-apply/applying",          "rebase-apply/abort-safety",
+    "rebase-apply/original-commit",   "rebase-apply/author-script",
+    "rebase-apply/final-commit",      "rebase-apply/patch",
+    "rebase-apply/head-name",         "rebase-apply/onto",
+    "rebase-apply/orig-head",         "rebase-apply/rewritten",
+    "rebase-apply/dirtyindex",        "rebase-apply/signoff",
+    "rebase-apply/gpg_sign_opt",      "rebase-apply/allow_rerere_autoupdate",
+    "rebase-apply/rerere-autoupdate", "REBASE_HEAD",
+    "ORIG_HEAD",                      "AUTO_MERGE",
 };
 
 fn commitFile(io: Io, repo: *testgit.Repo, name: []const u8, text: []const u8, subject: []const u8) !void {
@@ -251,6 +251,53 @@ test "an apply rebase that stops leaves git's rebase-apply, and each side contin
                 return err;
             };
         }
+    }
+}
+
+test "an apply rebase stages what rerere resolves as its caller says, and as rerere.autoUpdate says only where nobody did, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { arg: []const u8, given: ?bool, config: []const u8 };
+    for ([_]Case{
+        .{ .arg = "--rerere-autoupdate", .given = true, .config = "false" },
+        .{ .arg = "--no-rerere-autoupdate", .given = false, .config = "true" },
+        .{ .arg = "--apply", .given = null, .config = "true" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.arg});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, conflictScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "rerere.enabled", "true");
+            try r.setConfig(io, "rerere.autoUpdate", case.config);
+            // The resolution, recorded once.
+            try history.gitMayFail(io, r, &.{ "rebase", "--apply", "main" });
+            try r.writeFile(io, "shared", "1\n2\nboth\n4\n5\n6\n7\n8\n9\n");
+            try r.exec(io, &.{ "add", "shared" });
+            try r.exec(io, &.{ "rebase", "--continue" });
+            try r.exec(io, &.{ "reset", "-q", "--hard", "ORIG_HEAD" });
+        }
+        try history.gitMayFail(io, &pair.git, &.{ "rebase", "--apply", case.arg, "main" });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        {
+            var outcome = try rebase.start(gpa, io, &repo, try main(&pair, io), .{ .who = who, .onto_name = "main", .backend = .apply, .rerere_autoupdate = case.given, .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(rebase.Stop.conflict, outcome.stopped.?);
+        }
+        try expectSame(&pair, io);
+        const left = try pair.git.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(left);
+        const right = try pair.ours.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(right);
+        try std.testing.expectEqualStrings(left, right);
+        if (case.given == false) continue;
+        // Staged, it goes on as it is.
+        try pair.git.exec(io, &.{ "rebase", "--continue" });
+        var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
+        defer outcome.deinit();
+        try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        try expectSame(&pair, io);
     }
 }
 

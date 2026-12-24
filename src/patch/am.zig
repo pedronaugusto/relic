@@ -152,6 +152,10 @@ pub const Options = struct {
     quiet: bool = false,
     /// What is passed to `apply`.
     apply: ApplyOptions = .{},
+    /// `--rerere-autoupdate` / `--no-rerere-autoupdate`: whether a conflict
+    /// of the three-way fallback that rerere resolves is staged too; `null`
+    /// reads `rerere.autoUpdate`. A stopped session remembers it.
+    rerere_autoupdate: ?bool = null,
     /// The hooks, `reference-transaction` told of every ref the session
     /// moves among them, and the filters the mails' files are read and written
     /// through. With none a required one is refused and any other passed
@@ -247,6 +251,7 @@ const Session = struct {
     scissors: ?bool = null,
     quoted_cr: ?mailinfo.QuotedCr = null,
     apply_opt: []const []const u8 = &.{},
+    rerere_autoupdate: ?bool = null,
     author_name: ?[]const u8 = null,
     author_email: ?[]const u8 = null,
     author_date: ?[]const u8 = null,
@@ -468,6 +473,7 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     s.scissors = options.scissors;
     s.quoted_cr = options.quoted_cr;
     s.apply_opt = try applyWords(a, options.apply);
+    s.rerere_autoupdate = options.rerere_autoupdate;
 
     try s.writeBool("threeway", s.three_way);
     try s.writeBool("quiet", s.quiet);
@@ -484,6 +490,7 @@ pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []con
     var opt_text: std.Io.Writer.Allocating = .init(a);
     quote.sqArgv(&opt_text.writer, s.apply_opt) catch return error.OutOfMemory;
     try s.writeText("apply-opt", opt_text.written());
+    if (s.rerere_autoupdate) |on| try s.writeBool("rerere-autoupdate", on);
     try s.writeText(if (s.rebasing) "rebasing" else "applying", "");
 
     var head = try head_mod.read(gpa, io, repo);
@@ -565,6 +572,7 @@ fn reload(s: *Session) Error!void {
     const qcr = try s.readTrim("quoted-cr");
     s.quoted_cr = if (qcr.len == 0) null else std.meta.stringToEnum(mailinfo.QuotedCr, qcr) orelse return error.MalformedState;
     s.apply_opt = (try quote.sqDequoteWords(s.kept, try s.readTrim("apply-opt"))) orelse return error.MalformedState;
+    s.rerere_autoupdate = s.options.rerere_autoupdate orelse if (try s.exists("rerere-autoupdate")) std.mem.eql(u8, try s.readTrim("rerere-autoupdate"), "t") else null;
     s.rebasing = try s.exists("rebasing");
     s.orig_commit = null;
     if (try s.read("original-commit")) |text| {
@@ -909,7 +917,7 @@ fn fallBackThreeway(s: *Session, patch: []const u8, apply_options: apply_mod.Opt
         // merge-ort's `merge_switch_to_result` records the conflicted
         // result; `am` never removes it.
         try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = s.options.grants.hooks });
-        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = null, .grants = s.options.grants });
+        _ = try rerere.afterStop(gpa, io, repo, .{ .arena = s.a, .autoupdate = s.rerere_autoupdate, .grants = s.options.grants });
         var paths: std.ArrayList([]const u8) = .empty;
         for (outcome.conflicts) |c| try paths.append(s.kept, try s.kept.dupe(u8, c.path));
         conflicts.* = paths.items;

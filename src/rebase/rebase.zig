@@ -3372,6 +3372,7 @@ fn amOptions(r: *Run) Error!am.Options {
         .grants = r.options.grants,
         .signing = r.options.signing,
         .signoff = r.options.signoff,
+        .rerere_autoupdate = r.options.rerere_autoupdate,
     };
 }
 
