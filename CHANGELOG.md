@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `merge.three_way.staysOut` takes the `merge.three_way.LeftOut` of the repository, which has the field `strays`. Migration: pass what `LeftOut.read` gives.
+- `repo.Error` has `UnusableWorkTree`, for a `core.worktree` that cannot be opened. Migration: add it to a switch over the errors.
 
 ### Added
 
