@@ -818,7 +818,7 @@ const Room = struct {
             const above = name[0..slash];
             if (index.find(above) != null and (intent or !room.leaving.contains(above))) return .already_in_index;
         }
-        const under = try st.a.print("{s}/", .{name});
+        const under: []const u8 = try st.a.print("{s}/", .{name});
         const items = index.items();
         const from = std.sort.lowerBound(index_mod.Entry, items, under, pathOrder);
         for (items[from..]) |held| {
@@ -2295,11 +2295,13 @@ fn verifyConversions(st: *State, list: []const *Entry) Error!void {
 fn writeOutResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
     try moveResults(st, list, conflicted);
     // The files are the patch's by now: a cancel comes too late to leave old
-    // ones standing aside, or the index behind them.
+    // ones standing aside, or the index behind them. An old file that will
+    // not go is reported with the index written, as git warns of one.
     const protection = st.io.swapCancelProtection(.blocked);
     defer _ = st.io.swapCancelProtection(protection);
-    if (!st.cached) try dropAside(st);
+    const dropped: Error!void = if (st.cached) {} else dropAside(st);
     if (st.locked_index) |*locked| if (st.update_index) try locked.commit(st.io);
+    return dropped;
 }
 
 fn moveResults(st: *State, list: []const *Entry, conflicted: *std.ArrayList([]const u8)) Error!void {
