@@ -117,6 +117,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `config.Sources.xdg_dir` and `config.user.Locations.xdg_dir`: the person's git directory, `$XDG_CONFIG_HOME/git` or `~/.config/git`, which `Locations.sources` fills. `config.Config.getPathOrDefault` reads a path setting whose default file stands there.
 - `patterns.attributes.Attrs.skipped`: the attributes files that are there and were passed over, and why (`patterns.attributes.Skipped`), as `patterns.ignore.Stack.skipped` gives for the ignore files.
 - `repo.Repository.isMainBare`: whether the main worktree is bare, whichever worktree the repository was opened from. `commit.head.mainWorktreePath` is where it is.
+- `odb.Odb.replacementListing`: a number that changes when the replacements reads take do, for whoever keeps what it read.
 
 ### Changed
 
@@ -183,6 +184,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Store.writeInitial` into a reftable refuses a name beside one under it, `refs/heads/a` and `refs/heads/a/b`, with `RefNameConflict`, as git does cloning or migrating into one; `packed-refs` takes both, as git has it there.
 - A push to `<clone>/.git`, or to a linked worktree, is refused where it would move the branch the main working tree has checked out, and `receive.denyCurrentBranch=updateInstead` brings that tree along; the branch was moved under it.
 - `repo.Repository.openAgain`, and with it a fetch from several remotes at once, no longer checks `safe.bareRepository` a second time for a repository opened with `explicit`.
+- `repo.Repository.commitTree`, `commitInfo`, `headTree` and revision expressions read a commit again after the replace refs change or `core.useReplaceRefs` does; they kept the replacement's tree and parents.
 
 ## [0.31.1] - 2026-12-23
 

@@ -356,3 +356,47 @@ test "a tag made to point at itself by a replace ref is TagDepthExceeded" {
         try expect.failure(error.TagDepthExceeded, repo.objectDatabase().peelTo(io, inner, want));
     }
 }
+
+test "a commit kept from an earlier read is read again once the replacements it was read under change" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    for ([_][]const u8{ "one", "two" }) |text| {
+        try git.writeFile(io, "file", text);
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", text });
+    }
+    const head = try oidOf(gpa, io, &git, "HEAD");
+    const replaced = try oidOf(gpa, io, &git, "HEAD^{tree}");
+    try git.exec(io, &.{ "replace", "HEAD", "HEAD~1" });
+    const replacement = try oidOf(gpa, io, &git, "HEAD^{tree}");
+    try std.testing.expect(!replaced.eql(replacement));
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    try expect.equal(replacement, (try repo.headTree(io)).?);
+    try expect.equal(@as(usize, 0), (try readParents(gpa, io, &repo, head)));
+    // Switched off, for a while and in the configuration.
+    {
+        const was = repo.objectDatabase().pauseReplacements();
+        defer repo.objectDatabase().resumeReplacements(was);
+        try expect.equal(replaced, (try repo.headTree(io)).?);
+    }
+    try expect.equal(replacement, (try repo.headTree(io)).?);
+    try repo.editConfig(io, &.{.{ .name = "core.useReplaceRefs", .value = "false" }}, .{});
+    const stored = try git.line(io, &.{ "--no-replace-objects", "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(stored);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    try std.testing.expectEqualStrings(stored, (try repo.headTree(io)).?.hex(&hex));
+    try expect.equal(@as(usize, 1), (try readParents(gpa, io, &repo, head)));
+    try repo.editConfig(io, &.{.{ .name = "core.useReplaceRefs", .value = "true" }}, .{});
+    try expect.equal(replacement, (try repo.headTree(io)).?);
+}
+
+/// How many parents the repository's kept commits give `commit`.
+fn readParents(gpa: Allocator, io: Io, repo: *repo_mod.Repository, commit: Oid) !usize {
+    const info = try repo.commitInfo(io, commit, gpa);
+    defer gpa.free(info.parents);
+    return info.parents.len;
+}
