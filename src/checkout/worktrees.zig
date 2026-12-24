@@ -155,14 +155,16 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
     var it: fs.Names = .init(worktrees_dir, refs.precomposeUnicode());
     while (try it.next(io)) |dir_entry| {
         if (dir_entry.kind != .directory) continue;
+        // What this process has run out of says nothing of the worktree,
+        // which is not left out for it: its branch is checked out.
         const admin = worktrees_dir.openDir(io, dir_entry.name, .{ .iterate = true }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => |e| return e,
             else => continue,
         };
         defer admin.close(io);
 
         const named = (namedTree(arena, io, admin) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory, error.SystemResources => |e| return e,
+            error.Canceled, error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => |e| return e,
             else => continue,
         }) orelse continue;
 
