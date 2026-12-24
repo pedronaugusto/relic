@@ -529,6 +529,35 @@ test "a transaction that allows failure refuses an edit alone, in git's words, a
     }.inFormat);
 }
 
+test "an edit refused at the ref a symbolic one names is listed by the name it was given" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var r = try twoCommits(gpa, io, format);
+            defer r.deinit();
+            try r.exec(io, &.{ "symbolic-ref", "refs/heads/named", "refs/heads/main" });
+            const tip = try oidOf(gpa, io, &r, "main");
+            const side = try oidOf(gpa, io, &r, "side");
+            var repo = try Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+
+            var tx = repo.beginRefs(null);
+            defer tx.deinit(io);
+            tx.allow_failure = true;
+            try tx.update("refs/heads/named", .{ .direct = side }, .{ .matches = side });
+            try tx.create("refs/heads/fresh", .{ .direct = tip });
+            try tx.commit(io, .{ .who = who, .message = "batch", .policy = repo.reflogPolicy() });
+
+            try expect.equal(1, tx.rejected.items.len);
+            try std.testing.expectEqualStrings("refs/heads/named", tx.rejected.items[0].name);
+            try expect.equal(.incorrect_old_value, tx.rejected.items[0].reason);
+            try std.testing.expect((try oidOf(gpa, io, &r, "main")).eql(tip));
+            try std.testing.expect((try oidOf(gpa, io, &r, "fresh")).eql(tip));
+        }
+    }.inFormat);
+}
+
 test "a ref is renamed and copied with its log as git's rename_ref and copy_existing_ref move it" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
