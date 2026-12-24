@@ -1853,9 +1853,8 @@ fn modeFromStat(st: *State, found: fs.Entry, ce: ?index_mod.Entry) Mode {
 
 fn checkoutTarget(st: *State, ce: index_mod.Entry) Error!?fs.Entry {
     const wt = st.workTree().?;
-    var written = try worktree.writeEntry(st.gpa, st.io, wt, .{ .db = st.repo.objectDatabase(), .conv = &st.conv, .path = ce.path, .mode = ce.mode, .oid = ce.oid, .rules = st.rules });
+    const written = try worktree.writeEntry(st.gpa, st.io, wt, .{ .db = st.repo.objectDatabase(), .conv = &st.conv, .path = ce.path, .mode = ce.mode, .oid = ce.oid, .rules = st.rules });
     if (st.index.?.find(ce.path)) |e| st.rules.fillStat(e, written.stat);
-    _ = &written;
     return fs.statAt(st.io, wt, ce.path);
 }
 

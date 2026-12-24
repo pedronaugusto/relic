@@ -267,6 +267,36 @@ test "a file is not put in the index beside a directory of its name, nor the oth
     try compare(&p, io, gone ++ below, &.{"--cached"}, .{ .target = .cached, .grants = .none });
 }
 
+test "a file missing from the working tree comes back as its own directory's attributes have it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "enc/.gitattributes", "*.txt working-tree-encoding=UTF-16BE\n*.crlf text eol=crlf\n");
+    try p.write(io, "enc/a.txt", "\x00o\x00n\x00e\x00\n");
+    try p.write(io, "enc/b.crlf", "one\r\n");
+    try p.write(io, "z.txt", "one\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    // The last file of the patch is in another directory than those.
+    const patch = try makePatch(&p, io, &.{}, struct {
+        fn change(q: *Pair, i: Io) anyerror!void {
+            try q.git.writeFile(i, "enc/a.txt", "\x00t\x00w\x00o\x00\n");
+            try q.git.writeFile(i, "enc/b.crlf", "two\r\n");
+            try q.git.writeFile(i, "z.txt", "two\n");
+        }
+    }.change);
+    defer gpa.free(patch);
+    for ([_]bool{ true, false }) |check| {
+        for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+            for ([_][]const u8{ "enc/a.txt", "enc/b.crlf" }) |name| try r.dir.deleteFile(io, name);
+        }
+        const args: []const []const u8 = if (check) &.{ "--index", "--check" } else &.{"--index"};
+        try compare(&p, io, patch, args, .{ .target = .index, .check = check, .grants = .none });
+    }
+}
+
 test "a patch with every kind of change applies as git applies it, to the working tree, the index or the index alone" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

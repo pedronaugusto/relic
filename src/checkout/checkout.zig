@@ -3672,12 +3672,12 @@ pub const Written = struct {
 
 /// Write one tree entry into the working tree the way `checkout` writes it:
 /// a file through `conv` -- `ident`, line endings and the smudge filter or
-/// relic's own LFS, as the attributes say -- with the executable bit set
-/// where the platform has one, a symlink made or written as a file
-/// holding its target, a gitlink's submodule moved by `rules.submodules` or
-/// else made as an empty directory. Whatever is at
-/// `path` is replaced; the directories above it are made. `conv` must not
-/// be one that may hand a file over late.
+/// relic's own LFS, as the attributes say, those of the directories above
+/// `path` read here -- with the executable bit set where the platform has
+/// one, a symlink made or written as a file holding its target, a gitlink's
+/// submodule moved by `rules.submodules` or else made as an empty
+/// directory. Whatever is at `path` is replaced; the directories above it
+/// are made. `conv` must not be one that may hand a file over late.
 pub const WriteEntryOptions = struct { db: *Odb, conv: *convert.Session, path: []const u8, mode: object.Mode, oid: Oid, rules: Rules };
 pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions) Self.Error!Written {
     const db = options.db;
@@ -3704,7 +3704,10 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
             var scratch: std.heap.ArenaAllocator = .init(gpa);
             defer scratch.deinit();
             const a = scratch.allocator();
-            const applied: attributes.Attributes = if (rules.attrs) |attrs| try attrs.lookup(a, path, .file) else .{ .items = &.{} };
+            const applied: attributes.Attributes = if (rules.attrs) |attrs| blk: {
+                try attrs.enter(io, wt, path);
+                break :blk try attrs.lookup(a, path, .file);
+            } else .{ .items = &.{} };
             const executable = mode == .exec;
             var blob = try FileBlob.open(gpa, io, db, conv, path, oid, applied);
             defer blob.deinit(gpa, io, db);
@@ -3716,6 +3719,7 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
                 .filtered => |bytes| try writeFile(io, wt, checked, .{ .bytes = bytes }, executable),
                 .streamed => |*streamed| try writeFile(io, wt, checked, .{ .stream = streamed }, executable),
             }
+            if (rules.attrs) |attrs| attrs.written(path);
         },
         .tree => return error.UnsupportedEntry,
     }
