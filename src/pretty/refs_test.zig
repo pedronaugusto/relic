@@ -1045,3 +1045,22 @@ fn expectCollected(gpa: Allocator, io: Io, repo: *Repository, filters: []const f
     for (l.items.items) |item| try names.print(gpa, "{s} ", .{item.name});
     try std.testing.expectEqualStrings(expected, names.items);
 }
+
+test "a commit at a shallow boundary has no parents in a listing, as git's for-each-ref shows it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "beside" });
+    try git.exec(io, &.{ "checkout", "-q", "main" });
+    try git.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "merged", "side" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "annotated", "v1" });
+    const args = [_][]const u8{ "--sort=numparent", "--format=%(refname)|%(numparent)|%(parent)|%(*numparent)|%(*parent:short)" };
+    try compare(gpa, io, &git, .for_each_ref, &args);
+    const merged = try git.run(io, &.{ "rev-parse", "main" });
+    defer gpa.free(merged);
+    try git.writeFile(io, ".git/shallow", merged);
+    try compare(gpa, io, &git, .for_each_ref, &args);
+}

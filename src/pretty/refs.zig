@@ -1724,18 +1724,22 @@ pub const Listing = struct {
             .commit => switch (atom.kind) {
                 .tree => return .{ .s = try l.showOid(atom.oid, Oid.parse(l.repo.objectFormat(), headerValue(buf, "tree") orelse "") catch return .{}) },
                 .numparent, .parent => {
-                    var text: std.ArrayList(u8) = .empty;
-                    var count: u64 = 0;
+                    var named: std.ArrayList(Oid) = .empty;
+                    defer named.deinit(l.gpa);
                     var lines = std.mem.splitScalar(u8, headerBlock(buf), '\n');
                     while (lines.next()) |line| {
                         if (!std.mem.startsWith(u8, line, "parent ")) continue;
                         // A parent line that names no object is no parent.
                         const oid = (Oid.parse(l.repo.objectFormat(), line["parent ".len..]) catch null) orelse continue;
-                        if (count != 0) try text.append(ar, ' ');
-                        try text.appendSlice(ar, try l.showOid(atom.oid, oid));
-                        count += 1;
+                        try named.append(l.gpa, oid);
                     }
-                    if (atom.kind == .numparent) return .{ .s = try ar.print("{d}", .{count}), .num = count };
+                    const parents = walk_commit.parentsOf(l.repo.objectDatabase(), data.oid, named.items);
+                    if (atom.kind == .numparent) return .{ .s = try ar.print("{d}", .{parents.len}), .num = parents.len };
+                    var text: std.ArrayList(u8) = .empty;
+                    for (parents, 0..) |oid, i| {
+                        if (i != 0) try text.append(ar, ' ');
+                        try text.appendSlice(ar, try l.showOid(atom.oid, oid));
+                    }
                     return .{ .s = text.items };
                 },
                 .author, .authorname, .authoremail, .authordate => return l.person(atom, buf, "author"),
