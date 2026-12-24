@@ -45,15 +45,10 @@ pub const idx_magic = "\xfftOc";
 /// git's own packer defaults to 50 and a real pack measured here had exactly
 /// one object at that depth, with a median of 3. But `pack.depth` is a
 /// setting and the format's own field allows 4 095, so the cap is the
-/// format's limit and the byte budget below is what actually bounds the work.
+/// format's limit. What a chain adds up to is not bounded, as git bounds it
+/// not: a delta and what it is applied to are let go before the next, so
+/// `Pack.ReadOptions.max_bytes` bounds what is held at once.
 pub const default_max_depth: u32 = 4095;
-
-/// How many bytes one delta chain may produce in total before it is refused.
-///
-/// The depth cap alone does not bound memory: a hundred-deep chain of
-/// hundred-megabyte objects is within every other limit. One gigabyte is far
-/// above anything a real pack asks for.
-pub const default_max_chain_bytes: u64 = 1 << 30;
 
 /// The unit a positional pack read is made in. Every read of a block starts
 /// at a multiple of this many bytes into the file and covers one block, so
@@ -555,7 +550,6 @@ pub const Pack = struct {
     count: u32,
     index: Index,
     max_depth: u32,
-    max_chain_bytes: u64,
     /// Scratch for one inflate at a time. A pack is read by one task at a
     /// time, and a delta chain is resolved one entry after another, so one
     /// Warp decoder serves both partial header and whole-entry reads.
@@ -571,7 +565,6 @@ pub const Pack = struct {
     pub const OpenOptions = struct {
         access: Access = .read,
         max_depth: u32 = default_max_depth,
-        max_chain_bytes: u64 = default_max_chain_bytes,
         /// The longest index read, past which it is `error.StreamTooLong`.
         /// One longer than the pack's objects ask is another pack's, and is
         /// `error.PackIndexMismatch`, whatever this says.
@@ -660,7 +653,6 @@ pub const Pack = struct {
             .count = count,
             .index = index,
             .max_depth = options.max_depth,
-            .max_chain_bytes = options.max_chain_bytes,
             .decoder = decoder,
             .blocks = .init(gpa, file, stat.size, options.read_cache_bytes),
         };
@@ -946,9 +938,9 @@ pub const Pack = struct {
     pub const ReadOptions = struct {
         cache: ?*Cache = null,
         pack_id: u32 = 0,
-        /// The longest object, or delta base on the way to it, that is
-        /// read: one longer is `error.ObjectTooLarge` before it is inflated
-        /// or a delta is applied to make it.
+        /// The longest object, or delta or delta base on the way to it, that
+        /// is read: one longer is `error.ObjectTooLarge` before it is
+        /// inflated or a delta is applied to make it.
         max_bytes: u64 = std.math.maxInt(u64),
         /// Where a delta's base is had from when its own entry is damaged;
         /// with `null` the damage is the read's error.
@@ -993,7 +985,6 @@ pub const Pack = struct {
         defer chain.deinit(p.gpa);
 
         var current = offset;
-        var chain_bytes: u64 = 0;
         var base_bytes: []u8 = undefined;
         var base_type: object.Type = undefined;
 
@@ -1019,9 +1010,9 @@ pub const Pack = struct {
                 base_type = other.type;
                 break;
             };
+            if (step.header.size > options.max_bytes) return error.ObjectTooLarge;
             switch (step.on) {
                 .nothing => |t| {
-                    if (step.header.size > options.max_bytes) return error.ObjectTooLarge;
                     if (chain.items.len == 0) if (into) |out| {
                         try p.inflateInto(io, step.header.data_at, step.header.size, out);
                         return .{ .type = t, .bytes = out.items };
@@ -1050,8 +1041,6 @@ pub const Pack = struct {
                 },
             }
             if (chain.items.len > p.max_depth) return error.DeltaChainTooDeep;
-            chain_bytes = std.math.add(u64, chain_bytes, step.header.size) catch return error.DeltaChainTooDeep;
-            if (chain_bytes > p.max_chain_bytes) return error.DeltaChainTooDeep;
         }
         errdefer p.gpa.free(base_bytes);
 
@@ -1766,8 +1755,13 @@ const TestPack = struct {
     /// A delta against an entry `back` bytes earlier, in the biased offset
     /// encoding.
     fn addOfsDelta(p: *TestPack, name: Oid, back: u64, delta_bytes: []const u8) !u64 {
+        return p.addOfsDeltaStating(name, back, delta_bytes, delta_bytes.len);
+    }
+
+    /// `addOfsDelta`, its header saying the delta is `size` bytes long.
+    fn addOfsDeltaStating(p: *TestPack, name: Oid, back: u64, delta_bytes: []const u8, size: u64) !u64 {
         const start = p.body.items.len;
-        try p.writeTypeAndSize(6, delta_bytes.len);
+        try p.writeTypeAndSize(6, size);
         var buf: [16]u8 = undefined;
         var pos: usize = buf.len - 1;
         var value = back;
@@ -2018,6 +2012,30 @@ test "a chain deeper than the cap is refused, and one inside it resolves" {
         defer p.deinit(io);
         try expect.failure(error.DeltaChainTooDeep, p.readAt(io, last, .{}));
     }
+}
+
+test "a chain is walked to its base whatever its deltas add up to, and each is held to the reader's limit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const wrong = try identityDelta(gpa, 7);
+    defer gpa.free(wrong);
+
+    // Two deltas of 600 MiB by their headers, on one made for another base:
+    // the read comes to that one, which is applied first, and no further.
+    var builder = try TestPack.init(gpa);
+    defer builder.deinit();
+    const base = try builder.addObject(testName(0), "abcdefgh");
+    const nearest = try builder.addOfsDelta(testName(1), builder.body.items.len - base, wrong);
+    const middle = try builder.addOfsDeltaStating(testName(2), builder.body.items.len - nearest, wrong, 600 << 20);
+    const last = try builder.addOfsDeltaStating(testName(3), builder.body.items.len - middle, wrong, 600 << 20);
+    try builder.write(io, tmp.dir, "long");
+
+    var p = try Pack.open(gpa, io, tmp.dir, .{ .base = "long", .kind = .sha1 }, .{});
+    defer p.deinit(io);
+    try expect.failure(error.DeltaBaseSizeMismatch, p.readAt(io, last, .{}));
+    try expect.failure(error.ObjectTooLarge, p.readAt(io, last, .{ .max_bytes = 500 << 20 }));
 }
 
 test "an offset delta pointing forwards is refused" {

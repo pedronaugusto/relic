@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
 - `index.Index.removeSharedBefore` is gone. Migration: ask `index.Index.expiredShared` before the main file is written, and call its `remove` once the file is in place.
+- `odb.pack.default_max_chain_bytes`, `odb.pack.Pack.max_chain_bytes` and `odb.pack.Pack.OpenOptions.max_chain_bytes` are gone, as git has no such limit; `Pack.ReadOptions.max_bytes` bounds each delta, as it bounds each object. Migration: delete the line, or set `max_bytes`.
 
 ### Added
 
@@ -186,6 +187,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `maintenance.repack` that drops old unreachable objects keeps those a commit made while it ran stands on, as git does. The refs were read a second time, and such a commit then counted as one the new pack held.
 - A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
 - An object whose entry in a pack is damaged is read from another pack or its loose file when one holds it, and a delta whose base is damaged from another copy of the base, as git reads them; `Odb.read`, `readInto`, `readHeader`, `readOrStream` and `stream` failed with the damage however many good copies there were, and so did a repack. Writing such an object writes it loose.
+- An object whose delta chain adds up to more than 1 GiB of deltas is read, where it was `DeltaChainTooDeep` though each object and delta was within the limits.
 
 ## [0.31.1] - 2026-12-23
 
