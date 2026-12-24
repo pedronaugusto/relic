@@ -15,6 +15,7 @@ const testgit = @import("git.zig");
 const suite = @import("helpers.zig");
 const history = @import("history.zig");
 const rebase = @import("../rebase/rebase.zig");
+const program = @import("../process/program.zig");
 
 const Pair = history.Pair;
 const who = history.who;
@@ -157,4 +158,63 @@ test "rebase.rebaseMerges decides when nothing is given, and a mode git does not
     defer repo.deinit(io);
     try expect.failure(error.InvalidRebaseMergesSetting, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .rebase_merges = .no_rebase_cousins, .grants = .none }));
     try expectSame(&pair, io);
+}
+
+/// `side` merges `topic`, whose one commit `main` has as well by its change.
+fn upstreamTopicScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try commitFile(io, repo, "a", "base");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try commitFile(io, repo, "t", "topic work");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side", "main" });
+    try commitFile(io, repo, "s", "side work");
+    try repo.exec(io, &.{ "merge", "-q", "--no-ff", "-m", "Bring in the topic", "topic" });
+    try repo.exec(io, &.{ "notes", "add", "-m", "about the merge" });
+    try commitFile(io, repo, "e", "side last");
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try commitFile(io, repo, "m", "main work");
+    try repo.exec(io, &.{ "cherry-pick", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+    try repo.setConfig(io, "notes.rewriteRef", "refs/notes/commits");
+}
+
+test "a merge with nothing left to bring in became HEAD: its notes go there and post-rewrite is told, as git's does" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, upstreamTopicScript);
+            defer pair.deinit();
+            try history.installRecorders(&pair, io);
+            const merged = try history.oidOf(gpa, io, &pair.ours, "side~1");
+            try history.gitWithHooks(&pair, io, &.{ "rebase", "--rebase-merges", "main" });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                const programs: program.Programs = .{ .environ = &pair.env };
+                var runner = try repo.hookRunner(io, programs, .{ .output = .ignore });
+                defer runner.deinit();
+                var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{
+                    .who = who,
+                    .upstream_name = "main",
+                    .onto_name = "main",
+                    .rebase_merges = .no_rebase_cousins,
+                    .grants = .{ .programs = programs, .hooks = &runner, .filters = .none },
+                });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result);
+                const became = for (outcome.rewritten) |pair_of| {
+                    if (pair_of.old.eql(merged)) break pair_of.new;
+                } else return error.TestUnexpectedResult;
+                try std.testing.expect(became.eql(try history.oidOf(gpa, io, &pair.ours, "side~1")));
+            }
+            try expectSame(&pair, io);
+            try history.expectSameHooks(&pair, io);
+            const theirs = try pair.git.run(io, &.{ "notes", "list" });
+            defer gpa.free(theirs);
+            const ours = try pair.ours.run(io, &.{ "notes", "list" });
+            defer gpa.free(ours);
+            try std.testing.expectEqualStrings(theirs, ours);
+        }
+    }.f);
 }

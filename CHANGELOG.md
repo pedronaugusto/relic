@@ -181,6 +181,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.rebase.proceed` and `commit.rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `commit.rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
 - `commit.rebase.start` and `commit.rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
 - A `rebase.instructionFormat` with a line break in it, `%s%nexec make` for one, puts lines of its own on the sheet, as git's does; `commit.rebase.start` and `commit.rebase.plan` panicked. A line that is no instruction is `error.InvalidTodoLine`.
+- `commit.rebase.start` with `rebase_merges`: a merge left out because `HEAD` has all of it already is in `commit.rebase.Outcome.rewritten` as what `HEAD` is, its notes are copied and `post-rewrite` is told, as git does.
 
 ## [0.31.1] - 2026-12-23
 

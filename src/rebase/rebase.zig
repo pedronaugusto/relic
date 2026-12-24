@@ -2990,7 +2990,11 @@ fn doMerge(r: *Run, item: todo.Item) Error!?Outcome {
 
     const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = head_oid, .b = merge_head }, .{});
     defer gpa.free(bases);
-    if (bases.len != 0 and bases[0].eql(merge_head)) return null;
+    if (bases.len != 0 and bases[0].eql(merge_head)) {
+        // `HEAD` has it all: what the original became is `HEAD`.
+        if (item.commit) |original| try recordInRewritten(r, original, peekCommand(r, 1));
+        return null;
+    }
 
     // With strategy options git hands the merge to `git merge -s ort -X...
     // --no-ff -F MERGE_MSG <commit>`, which names it by its object name and
