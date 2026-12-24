@@ -1912,6 +1912,8 @@ pub const Client = struct {
                     left -= n;
                     if (request.sent) |count| count.* += n;
                     if (request.on_bytes) |cb| cb.add(n);
+                    // Answered without the rest: it is not read for nothing.
+                    if (outgoing.answered()) break;
                 }
                 UplinkExchange.state(ex).response = outgoing.finish(io) catch |err| return c.clientFailed(io, &UplinkExchange.state(ex).diagnostics, err, request_url);
             },

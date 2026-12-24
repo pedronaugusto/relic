@@ -1723,18 +1723,30 @@ const Http = struct {
         const h: *Http = @alignCast(@fieldParentPtr("post", w)); // this function is installed only on a Http's post
         // A request that failed is not begun again: `failure` says why.
         if (h.write_error != null) return error.WriteFailed;
+        // Answered with a success already: the rest is not wanted.
+        if (h.in_flight != null) {
+            w.end = 0;
+            return Io.Writer.countSplat(data, splat);
+        }
         if (h.streaming == null) {
             h.startStreaming() catch |err| {
                 h.write_error = err;
                 return error.WriteFailed;
             };
         }
-        return streamPost(h, w, data, splat) catch {
+        const taken = streamPost(h, w, data, splat) catch {
             // Why a write failed is `finish`'s answer, a cancel among the
             // reasons, or the server's refusal, kept for `failure`.
             h.write_error = if (h.finishStreaming()) |_| h.fail(error.ConnectionFailed, "write failed") else |err| err;
             return error.WriteFailed;
         };
+        // A server that answered without the rest ends the request here: no
+        // more of a pack is made for one that refused it.
+        if (h.streaming.?.answered()) h.finishStreaming() catch |err| {
+            h.write_error = err;
+            return error.WriteFailed;
+        };
+        return taken;
     }
 
     fn streamPost(h: *Http, w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
@@ -1831,6 +1843,9 @@ const Http = struct {
             if (s.writer().writeAll(h.post.buffered())) |_| {} else |_| {}
             h.post.end = 0;
             try h.finishStreaming();
+        } else if (h.in_flight != null) {
+            // Answered before the request was whole.
+            h.post.end = 0;
         } else {
             const body = h.post.buffered();
             if (h.service == .upload_pack and body.len > gzip_threshold) {
