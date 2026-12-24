@@ -167,6 +167,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fast.importer.import` takes a stream that deletes a note and adds it again in one commit; it panicked.
 - `fast.importer.import`: an `ls` of a changed tree that is canceled, or cannot be written, no longer frees a tree it holds twice.
 - `fast.importer.import`: a marks file is where the `relative-marks` in force at its name puts it, as git has it, and `fast.importer.Options.relative_marks` goes for the options' names alone. A `no-relative-marks` later in the stream moved it from `.git/info/fast-import` to the working directory.
+- `fast.exporter.write` over many refs looks each commit's ref up by name rather than going through every ref for every commit.
 
 ## [0.31.1] - 2026-12-23
 
