@@ -2,7 +2,8 @@
 //! same bytes.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const repeat = @import("shakedown").corpus.repeat;
 const warp = @import("warp");
 const builtin = @import("builtin");
@@ -14,6 +15,7 @@ const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
 
+const Grants = @import("../repo/grants.zig").Grants;
 const Repository = repo_mod.Repository;
 const Oid = hash.Oid;
 
@@ -447,6 +449,44 @@ test "a file past core.bigFileThreshold is archived as git streams it: its blob 
     }
     try expect.equal(@as(usize, 3), streamed);
     try expectEntriesRead(gpa, mine, b_entries.items);
+}
+
+test "a tar filter's command reads the tar as it is made, and one that stops reading fails the archive" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "core.bigFileThreshold", "100");
+    try git.setConfig(io, "tar.cat.command", "cat");
+    try git.setConfig(io, "tar.short.command", "head -c 10");
+    const blob = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(blob);
+    var prng: std.Random.DefaultPrng = .init(6);
+    prng.random().bytes(blob);
+    try git.writeFile(io, "big.dat", blob);
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "a big file" });
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const head = try oidOf(gpa, io, &git, "HEAD");
+    const grants: Grants = .{ .programs = .{ .environ = &environ }, .hooks = null, .filters = .configured };
+    try compare(gpa, io, &git, &repo, &.{ "--format=cat", "HEAD" }, head, .{ .format = .{ .filtered = "cat" }, .grants = grants });
+
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var out: Io.Writer.Discarding = .init(&.{});
+    try archive_mod.archive(counting.allocator(), io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .format = .{ .filtered = "cat" }, .grants = grants });
+    try std.testing.expect(out.fullCount() > blob.len);
+    try std.testing.expect(counting.peak_bytes < blob.len / 4);
+
+    var theirs = try git.capture(io, &.{ "archive", "--format=short", "HEAD" });
+    defer theirs.deinit(gpa);
+    try std.testing.expect(theirs.code != 0);
+    var short: Io.Writer.Allocating = .init(gpa);
+    defer short.deinit();
+    try expect.failure(error.FilterFailed, archive_mod.archive(gpa, io, &short.writer, .{ .repo = &repo, .treeish = head }, .{ .format = .{ .filtered = "short" }, .grants = grants }));
+    try std.testing.expectEqualStrings(theirs.stdout, short.written());
 }
 
 test "a file's smudge filter is run as git archive runs it, and a required one that cannot be refuses the archive" {

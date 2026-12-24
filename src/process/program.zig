@@ -117,6 +117,8 @@ pub const Invocation = struct {
     /// the cancel loses no byte. Such a program is not for `run`, which
     /// conduit refuses it.
     stderr_on_own_task: bool = false,
+    /// `stderr_on_own_task`, of a captured standard output.
+    stdout_on_own_task: bool = false,
     /// Where the program's standard output goes. `to_stderr` is this
     /// process's own standard error, which is where git sends most hooks'
     /// output so that it never mixes with what git itself prints; `inherit`
@@ -336,7 +338,10 @@ pub fn start(gpa: Allocator, io: Io, programs: Programs, invocation: Invocation)
                 .to_stdout => .stdout,
             },
         } },
-        .synchronous_reads = .{ .stderr = invocation.stderr == .capture and invocation.stderr_on_own_task },
+        .synchronous_reads = .{
+            .stdout = invocation.stdout == .capture and invocation.stdout_on_own_task,
+            .stderr = invocation.stderr == .capture and invocation.stderr_on_own_task,
+        },
     };
     const child = spawnChild(gpa, io, programs, options) catch |err| again: {
         // git's `start_command` on `ENOEXEC`, for a script with no `#!` line.
@@ -356,6 +361,242 @@ pub fn start(gpa: Allocator, io: Io, programs: Programs, invocation: Invocation)
 fn spawnChild(gpa: Allocator, io: Io, programs: Programs, options: Child.SpawnOptions) Child.SpawnError!Child {
     return if (programs.spawn) |hook| hook.start(gpa, io, options) else Child.spawn(gpa, io, options);
 }
+
+/// A program fed while its input is still being made, for input too long to
+/// gather first: what is written to `interface` goes to its standard input a
+/// buffer at a time, and what it writes meanwhile goes to the caller's
+/// `Sinks`, so neither side waits on a full pipe and neither stream is ever
+/// held whole. The sinks are written on the calling task alone, and nothing
+/// is allocated on another, so an allocator behind them need not be
+/// thread-safe.
+///
+/// `start` fills it in where it stands; it must not move after that. A write
+/// that fails is `error.WriteFailed`, as every writer's is, and `finish`
+/// says why.
+pub const Fed = struct {
+    interface: Io.Writer,
+    io: Io,
+    gpa: Allocator,
+    running: Running,
+    buffers: []u8,
+    stdout: Stream,
+    stderr: Stream,
+    select: Io.Select(Event),
+    events: [3]Event,
+    /// Why nothing more is written, once something failed.
+    failure: ?Self.Error,
+
+    const piece = 64 * 1024;
+
+    const Event = union(enum) {
+        fed: Io.File.Writer.Error!void,
+        stdout: Io.File.ReadStreamingError!usize,
+        stderr: Io.File.ReadStreamingError!usize,
+        ended: Child.WaitError!Term,
+    };
+
+    /// One of the program's output streams, read a buffer at a time.
+    const Stream = struct {
+        state: enum { idle, reading, ended },
+        file: ?Io.File,
+        sink: *Io.Writer,
+        buffer: []u8,
+
+        fn init(file: ?Io.File, sink: *Io.Writer, buffer: []u8) Stream {
+            return .{ .state = if (file == null) .ended else .idle, .file = file, .sink = sink, .buffer = buffer };
+        }
+
+        fn took(s: *Stream, result: Io.File.ReadStreamingError!usize) Self.Error!void {
+            s.state = .idle;
+            const n = result catch |err| switch (err) {
+                error.EndOfStream => {
+                    s.state = .ended;
+                    return;
+                },
+                else => |e| return e,
+            };
+            try s.sink.writeAll(s.buffer[0..n]);
+        }
+
+        /// What the pipe still holds of an ended program, without waiting
+        /// for whatever else holds it open, and never more than a pipe
+        /// holds, however fast that writes.
+        fn rest(s: *Stream, io: Io) Self.Error!void {
+            var left: usize = pipe_holds;
+            while (s.state != .ended and left != 0) {
+                const n = readAvailable(io, s.file.?, s.buffer) catch |err| switch (err) {
+                    error.EndOfStream => return,
+                    error.EmptyBuffer => aegis.assert.never("a stream's buffer has room"),
+                    else => |e| return e,
+                };
+                if (n == 0) return;
+                try s.sink.writeAll(s.buffer[0..n]);
+                left -|= n;
+            }
+        }
+
+        /// The most a pipe holds unread: Linux's sixteen pages, of 64 KiB
+        /// where they are largest.
+        const pipe_holds = 1024 * 1024;
+    };
+
+    /// How the program ended.
+    pub const Ended = struct {
+        term: Term,
+        /// It closed its input, or ended, before taking all of it.
+        unread: bool,
+    };
+
+    /// Start the program. A stream `invocation` does not capture leaves its
+    /// sink untouched.
+    pub fn start(f: *Fed, gpa: Allocator, io: Io, programs: Programs, invocation: Invocation, sinks: Child.Sinks) Self.Error!void {
+        const buffers = try gpa.alloc(u8, 3 * piece);
+        errdefer gpa.free(buffers);
+        // Each stream is read on a task of its own, canceled once the program
+        // has ended.
+        var alone = invocation;
+        alone.stdout_on_own_task = true;
+        alone.stderr_on_own_task = true;
+        const running = try Self.start(gpa, io, programs, alone);
+        f.* = .{
+            .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffers[0..piece] },
+            .io = io,
+            .gpa = gpa,
+            .running = running,
+            .buffers = buffers,
+            .stdout = .init(running.child.stdoutFile(), sinks.stdout, buffers[piece..][0..piece]),
+            .stderr = .init(running.child.stderrFile(), sinks.stderr, buffers[2 * piece ..][0..piece]),
+            .select = undefined,
+            .events = undefined,
+            .failure = null,
+        };
+        f.select = .init(io, &f.events);
+    }
+
+    /// Hand over what is still buffered, close the program's input and wait
+    /// for its end, the rest of its output written to the sinks and those
+    /// flushed. Something the program started and left running is not waited
+    /// for, though it holds a stream open. An error a write met before is
+    /// returned here; a program that stopped reading is not one, and
+    /// `Ended.unread` says so.
+    pub fn finish(f: *Fed) Self.Error!Ended {
+        f.interface.flush() catch aegis.assert.invariant(f.failure != null, "a write that failed said why");
+        const unread = if (f.failure) |err| switch (err) {
+            error.BrokenPipe => true,
+            else => return err,
+        } else false;
+        try f.select.concurrent(.ended, Running.wait, .{ &f.running, f.io });
+        const term = while (true) {
+            try f.read();
+            switch (try f.select.await()) {
+                .fed => aegis.assert.never("every piece fed was waited for"),
+                .ended => |result| break try result,
+                inline .stdout, .stderr => |result, stream| try @field(f, @tagName(stream)).took(result),
+            }
+        };
+        // All the program wrote is in its pipes by now. A read still waiting
+        // is canceled, which loses nothing it had read, and the rest is read
+        // here.
+        while (f.select.cancel()) |event| switch (event) {
+            .fed, .ended => aegis.assert.never("both were waited for"),
+            inline .stdout, .stderr => |result, stream| @field(f, @tagName(stream)).took(result) catch |err| switch (err) {
+                error.Canceled => {},
+                else => |e| return e,
+            },
+        };
+        for ([_]*Stream{ &f.stdout, &f.stderr }) |stream| {
+            if (stream.file == null) continue;
+            try stream.rest(f.io);
+            try stream.sink.flush();
+        }
+        return .{ .term = term, .unread = unread };
+    }
+
+    /// Stop the program if it is still running and release everything.
+    pub fn deinit(f: *Fed) void {
+        f.select.cancelDiscard();
+        f.running.deinit(f.io);
+        f.gpa.free(f.buffers);
+        f.* = undefined;
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const f: *Fed = @alignCast(@fieldParentPtr("interface", w));
+        if (w.end != 0) {
+            try f.feed(w.buffer[0..w.end]);
+            w.end = 0;
+            return 0;
+        }
+        for (data[0 .. data.len - 1]) |bytes| {
+            if (bytes.len == 0) continue;
+            try f.feed(bytes);
+            return bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        if (pattern.len == 0 or splat == 0) return 0;
+        if (pattern.len > w.buffer.len) {
+            try f.feed(pattern);
+            return pattern.len;
+        }
+        // The pattern repeated is gathered, for the next call to hand over.
+        const count = @min(splat, w.buffer.len / pattern.len);
+        for (0..count) |i| @memcpy(w.buffer[i * pattern.len ..][0..pattern.len], pattern);
+        w.end = count * pattern.len;
+        return w.end;
+    }
+
+    fn feed(f: *Fed, bytes: []const u8) Io.Writer.Error!void {
+        if (f.failure != null) return error.WriteFailed;
+        f.feedReading(bytes) catch |err| {
+            f.failure = err;
+            // `bytes` is the caller's again, so nothing may still write it.
+            // A program that stopped reading leaves only reads waiting, whose
+            // bytes `finish` still wants.
+            if (err != error.BrokenPipe) f.select.cancelDiscard();
+            return error.WriteFailed;
+        };
+    }
+
+    /// Write `bytes` to the program, reading what it writes until it has
+    /// taken them.
+    fn feedReading(f: *Fed, bytes: []const u8) Self.Error!void {
+        try f.select.concurrent(.fed, writeAll, .{ f.io, f.running.child.stdinFile().?, bytes });
+        while (true) {
+            try f.read();
+            switch (try f.select.await()) {
+                .fed => |result| return result,
+                .ended => aegis.assert.never("the program's end is waited for once it is fed"),
+                inline .stdout, .stderr => |result, stream| try @field(f, @tagName(stream)).took(result),
+            }
+        }
+    }
+
+    /// A read of each open stream, where none is waiting.
+    fn read(f: *Fed) Io.ConcurrentError!void {
+        inline for (.{ .stdout, .stderr }) |name| {
+            const stream = &@field(f, @tagName(name));
+            if (stream.state == .idle) {
+                try f.select.concurrent(name, readSome, .{ f.io, stream.file.?, stream.buffer });
+                stream.state = .reading;
+            }
+        }
+    }
+
+    /// Every byte, with a look at cancelation where a write makes no
+    /// progress, which std's own loop leaves out.
+    fn writeAll(io: Io, file: Io.File, bytes: []const u8) Io.File.Writer.Error!void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const n = try file.writeStreaming(io, &.{}, &.{rest}, 1);
+            if (n == 0) try Io.checkCancel(io);
+            rest = rest[n..];
+        }
+    }
+
+    fn readSome(io: Io, file: Io.File, buffer: []u8) Io.File.ReadStreamingError!usize {
+        return file.readStreaming(io, &.{buffer});
+    }
+};
 
 /// The argv a process is started with. A command line with nothing a shell
 /// interprets runs directly; otherwise `sh -c '<line> "$@"' '<line>' args…`,
@@ -600,6 +841,41 @@ test "a command line reaches the shell as git hands it one, and its arguments st
     defer outcome.deinit(gpa);
     try testing.expect(outcome.succeeded());
     try testing.expectEqualStrings("set|kept||a b|$HOME;x|", outcome.stdout);
+}
+
+test "a program fed as its input is made writes as it reads, and one that stops reading is heard to its end" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    // Several times what the pipes and the buffers hold, so a side that
+    // waited on the other would wait for ever.
+    const line = "a line fed to a program\n";
+    const lines = 100_000;
+    for ([_]struct { command: []const u8, unread: bool, code: u8, said: []const u8 }{
+        .{ .command = "cat; echo said >&2", .unread = false, .code = 0, .said = "said\n" },
+        .{ .command = "echo gone >&2; exit 3", .unread = true, .code = 3, .said = "gone\n" },
+    }) |case| {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var said: Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        var fed: Fed = undefined;
+        try fed.start(gpa, io, .{ .environ = &environ }, .{ .argv = &.{case.command}, .shell = true, .stderr = .capture }, .{ .stdout = &out.writer, .stderr = &said.writer });
+        defer fed.deinit();
+        const wrote = for (0..lines) |_| {
+            fed.interface.writeAll(line) catch break false;
+        } else if (fed.interface.splatByteAll('.', 3 * Fed.piece)) |_| true else |_| false;
+        try expect.equal(!case.unread, wrote);
+        const ended = try fed.finish();
+        try expect.equal(case.unread, ended.unread);
+        try expect.equal(Term{ .exited = case.code }, ended.term);
+        try testing.expectEqualStrings(case.said, said.written());
+        if (case.unread) continue;
+        try expect.equal(@as(usize, line.len * lines + 3 * Fed.piece), out.written().len);
+        for (0..lines) |i| try testing.expectEqualStrings(line, out.written()[i * line.len ..][0..line.len]);
+        try testing.expect(std.mem.allEqual(u8, out.written()[line.len * lines ..], '.'));
+    }
 }
 
 test "what Programs.unset names is gone from every program, before its own set" {

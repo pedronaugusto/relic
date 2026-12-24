@@ -90,7 +90,8 @@ pub const Error = error{
     /// given to run it with.
     FilterNotRun,
     /// The filter's command failed: git's "'<command>' filter reported
-    /// error".
+    /// error". One that stopped reading before the archive's end failed too,
+    /// whatever its exit status: git dies of it.
     FilterFailed,
 } || program.Error || config_mod.ValueError || Repository.LoadFiltersError || pretty.Error || pretty.Decorations.LoadError || mailmap_mod.LoadError || pathspec_mod.Error || worktree.Error || convert.Error || attributes.Error ||
     repo_mod.Error || Io.Writer.Error || object.TreeParseError;
@@ -1172,13 +1173,15 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     defer wk.deinit();
     var tar: Tar = undefined;
     var zip: Zip = undefined;
-    var filter: Filter = .{ .piped = .init(gpa) };
+    var filter: Filter = .{ .gpa = gpa };
     defer filter.deinit();
     switch (options.format) {
         .tar, .filtered => {
-            tar = .{ .w = try filter.open(gpa, repo.configuration(), options, w), .umask = try tarUmask(repo, options.user_umask), .time = @bitCast(time) };
-            try tarGlobalHeader(&tar, a, commit);
+            const umask = try tarUmask(repo, options.user_umask);
+            tar = .{ .w = try filter.open(io, repo.configuration(), options, w), .umask = umask, .time = @bitCast(time) };
             wk.tar = &tar;
+            tarEntries(&wk, tree) catch |err| return filter.refused(err);
+            return filter.finish();
         },
         .zip => {
             if (options.level) |level| if (level > 9) return error.LevelNotSupported;
@@ -1202,47 +1205,70 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
                 .level = options.level,
             };
             wk.zip = &zip;
+            try entries(&wk, tree);
+            return zipTrailer(&zip, commit);
         },
-    }
-    // a prefix that is a directory is an entry of its own
-    if (options.prefix.len > 0 and options.prefix[options.prefix.len - 1] == '/') {
-        var len = options.prefix.len;
-        while (len > 1 and options.prefix[len - 2] == '/') len -= 1;
-        try wk.emit(tree, options.prefix[0..len], 0o040777, .{});
-    }
-    try wk.walk(tree, "");
-    switch (options.format) {
-        .tar, .filtered => {
-            try tar.trailer();
-            try filter.finish(gpa, io, options, w);
-        },
-        .zip => try zipTrailer(&zip, commit),
     }
 }
 
+/// A tar from its first header to its trailer.
+fn tarEntries(wk: *Walk, tree: Oid) Self.Error!void {
+    try tarGlobalHeader(wk.tar.?, wk.a, wk.commit);
+    try entries(wk, tree);
+    try wk.tar.?.trailer();
+}
+
+/// Every entry, first the prefix where it is a directory, which is an entry
+/// of its own.
+fn entries(wk: *Walk, tree: Oid) Self.Error!void {
+    const prefix = wk.options.prefix;
+    if (prefix.len > 0 and prefix[prefix.len - 1] == '/') {
+        var len = prefix.len;
+        while (len > 1 and prefix[len - 2] == '/') len -= 1;
+        try wk.emit(tree, prefix[0..len], 0o040777, .{});
+    }
+    try wk.walk(tree, "");
+}
+
 /// Where a tar goes: to the archive's writer as it is, through gzip made
-/// here, or gathered for its filter's command.
+/// here, or through its filter's command, `<command> [-<level>]` run by the
+/// shell from the start of the archive to its end, with the tar on its input
+/// as it is made and its output the archive.
 const Filter = struct {
+    gpa: Allocator,
     gzip: ?warp.Deflate = null,
     gzip_writer: warp.Deflate.Writer = undefined,
     gzip_buffer: [16384]u8 = undefined,
-    piped: Io.Writer.Allocating,
-    command: ?[]const u8 = null,
+    /// The command's line, which `fed` borrows.
+    command: std.ArrayList(u8) = .empty,
+    fed: program.Fed = undefined,
+    running: bool = false,
+    /// Not written when nothing is captured.
+    unheard: Io.Writer.Discarding = undefined,
 
     /// Where the tar is written.
-    fn open(f: *Filter, gpa: Allocator, config: *const config_mod.Config, options: Options, w: *Io.Writer) Error!*Io.Writer {
+    fn open(f: *Filter, io: Io, config: *const config_mod.Config, options: Options, w: *Io.Writer) Error!*Io.Writer {
         const name = switch (options.format) {
             .filtered => |name| name,
             else => return w,
         };
         const line = filterCommand(config, name) orelse return error.UnknownFormat;
         if (!std.mem.eql(u8, line, internal_gzip)) {
-            f.command = line;
-            return &f.piped.writer;
+            const programs = options.grants.programs orelse return error.FilterNotRun;
+            try f.command.appendSlice(f.gpa, line);
+            if (options.level) |l| try f.command.print(f.gpa, " -{d}", .{l});
+            f.unheard = .init(&.{});
+            try f.fed.start(f.gpa, io, programs, .{
+                .argv = &.{f.command.items},
+                .shell = true,
+                .stderr = if (options.filter_messages != null) .capture else .inherit,
+            }, .{ .stdout = w, .stderr = options.filter_messages orelse &f.unheard.writer });
+            f.running = true;
+            return &f.fed.interface;
         }
         const level = options.level orelse 6;
         if (level > 9) return error.LevelNotSupported;
-        f.gzip = warp.Deflate.init(gpa, .{ .level = level, .container = .gzip, .gzip = .{ .os = 3, .xfl = zlibXfl(level) } }) catch |err| switch (err) {
+        f.gzip = warp.Deflate.init(f.gpa, .{ .level = level, .container = .gzip, .gzip = .{ .os = 3, .xfl = zlibXfl(level) } }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidOptions => aegis.assert.never("the default window and hash bits are valid"),
         };
@@ -1250,37 +1276,30 @@ const Filter = struct {
         return &f.gzip_writer.interface;
     }
 
-    /// The archive's end: gzip's, or `<command> [-<level>]` run through
-    /// the shell with the tar on its input and its output the archive,
-    /// written as it is read.
-    fn finish(f: *Filter, gpa: Allocator, io: Io, options: Options, w: *Io.Writer) Error!void {
+    /// The archive's end: gzip's, or the command's, which has to have read
+    /// the whole tar and succeeded.
+    fn finish(f: *Filter) Error!void {
         if (f.gzip != null) return f.gzip_writer.finish();
-        const line = f.command orelse return;
-        const programs = options.grants.programs orelse return error.FilterNotRun;
-        var command: std.ArrayList(u8) = .empty;
-        defer command.deinit(gpa);
-        try command.appendSlice(gpa, line);
-        if (options.level) |l| try command.print(gpa, " -{d}", .{l});
-        // Not written when nothing is captured.
-        var unheard = Io.Writer.Discarding.init(&.{});
-        const term = try program.runInto(gpa, io, programs, .{
-            .argv = &.{command.items},
-            .shell = true,
-            .stderr = if (options.filter_messages != null) .capture else .inherit,
-        }, .{
-            .sinks = .{ .stdout = w, .stderr = options.filter_messages orelse &unheard.writer },
-            .run = .{ .input = f.piped.written() },
-        });
-        const succeeded = switch (term) {
+        if (!f.running) return;
+        const ended = try f.fed.finish();
+        const succeeded = switch (ended.term) {
             .exited => |code| code == 0,
             else => false,
         };
-        if (!succeeded) return error.FilterFailed;
+        if (!succeeded or ended.unread) return error.FilterFailed;
+    }
+
+    /// Why the tar was not written to its end, `err` where the filter's
+    /// command is not why.
+    fn refused(f: *Filter, err: Error) Error {
+        if (err != error.WriteFailed or !f.running) return err;
+        return if (f.finish()) |_| err else |why| why;
     }
 
     fn deinit(f: *Filter) void {
         if (f.gzip) |*d| d.deinit();
-        f.piped.deinit();
+        if (f.running) f.fed.deinit();
+        f.command.deinit(f.gpa);
     }
 };
 

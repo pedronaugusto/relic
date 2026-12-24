@@ -119,6 +119,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
 - `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
 - `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
+- `process.program.Fed`: a program fed as its input is made, its output written to the caller's writers meanwhile, for input too long to hold.
+- `process.program.Invocation.stdout_on_own_task`: a captured standard output the caller reads on a task of its own, as `stderr_on_own_task` has standard error.
 
 ### Changed
 
@@ -180,6 +182,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cancel that lands while a Git LFS remote on this machine is opened is `error.Canceled`, and memory that runs out `error.OutOfMemory`; both were `error.LfsLocalRemoteUnreadable`.
 - A recent Git LFS fetch (`FetchOptions.recent`) that is canceled, or cannot read a recent ref's commit, returns that error; it left that ref's objects out and succeeded.
 - `relic_lfs.transfer.pull` and `checkoutPointers` leave a pointer behind a symbolic link as it is, as git-lfs does, and `relic_lfs.locks` its write bits; they wrote the content to wherever the link leads.
+- An archive through a `tar.<name>.command` runs the command from the start and feeds it the tar as it is made, as git does, in the memory a plain tar takes; it built the whole tar in memory first. A command that stops reading before the end is `error.FilterFailed`, where git dies of it.
 
 ## [0.31.1] - 2026-12-23
 
