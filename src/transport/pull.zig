@@ -459,7 +459,9 @@ fn indexEmpty(io: Io, repo: *Repository) Self.Error!bool {
 fn forkPointFor(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, plan: Plan, remote: ?[]const u8, refspecs: []const []const u8) Self.Error!?Oid {
     const branch = if (plan.branch) |*b| b else return null;
     const tracking = if (refspecs.len != 0)
-        try trackingRef(arena, remote.?, refspecs[0], repo.objectFormat())
+        // Refspecs with no remote named are the branch's own remote's, as
+        // the fetch takes them.
+        try trackingRef(arena, remote orelse branch.fetchRemote(repo.configuration()), refspecs[0], repo.objectFormat())
     else
         try upstreamRef(gpa, arena, repo, branch, remote);
     const ref = tracking orelse return null;

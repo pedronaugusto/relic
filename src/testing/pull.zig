@@ -235,6 +235,18 @@ test "a pull rebases onto what it fetched, from where the branch forked when the
                 try std.testing.expect(outcome.result.?.rebased.restored != null);
             }
             try c.expectSame(io);
+
+            // A branch named with no remote: git has no words for it, and it
+            // is the branch's own remote's.
+            try c.upstreamCommit(io, "a", "1\n2\nlast\n", "last a");
+            try c.localCommit(io, "b", "mine at last\n", "mine b at last");
+            try c.pair.git.exec(io, &.{ "pull", "--rebase", "origin", "main" });
+            {
+                var outcome = try c.pullHere(io, null, .{ .mode = .rebase, .refspecs = &.{"main"}, .action = "pull --rebase origin main" });
+                defer outcome.deinit();
+                try expect.equal(rebase.Outcome.Result.done, outcome.result.?.rebased.result);
+            }
+            try c.expectSame(io);
         }
     }.inFormat);
 }

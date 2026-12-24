@@ -177,6 +177,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fetch that fails after `.git/shallow` was written leaves the open repository with the boundary the file holds. It went back to the old one, and the next fetch through the same handle could write that over the new.
 - `fetch` with `prune` leaves the local refs whose remote ref a negative refspec excludes, as git does. They were deleted with their logs.
 - A ref a fetch cannot write, its name in conflict with another's or its lock held, is the only one left: the others and `FETCH_HEAD` are written, as git writes them. The fetch stopped there, and every later one stopped at the same ref.
+- `pull` with refspecs and a `null` remote rebases as it merges, from the branch's own remote. It panicked when the configuration asked for a rebase.
 
 ## [0.31.1] - 2026-12-23
 
