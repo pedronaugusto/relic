@@ -39,7 +39,7 @@ fn caseRename(met: Met, failure: anyerror) bool {
 }
 
 fn stagedFileAbove(met: Met, failure: anyerror) bool {
-    _ = failure;
+    if (failure != error.EndsOtherThanGit) return false;
     return (met.op == .change or met.op == .merge) and refusedWith(met, error.NotDir);
 }
 
