@@ -736,7 +736,8 @@ fn absolutePath(s: *Session, name: []const u8) Error![]const u8 {
 
 fn runHook(s: *Session, event: []const u8, args: []const []const u8) Error!bool {
     const runner = s.options.grants.hooks orelse return true;
-    const ran = try runner.run(s.io, event, .{ .args = args });
+    // git keeps to one at a time the hooks that may rewrite the message.
+    const ran = try runner.run(s.io, event, .{ .args = args, .jobs = if (std.mem.eql(u8, event, "applypatch-msg")) 1 else null });
     return ran.failure == null;
 }
 

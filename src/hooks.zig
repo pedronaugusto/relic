@@ -472,7 +472,10 @@ pub const Runner = struct {
         stdout_to_stderr: bool = true,
         /// How many of the event's hooks run at once, over what the
         /// configuration says: git's `run_hooks_opt.jobs`, which `1` keeps
-        /// to one at a time.
+        /// to one at a time, as git keeps the hooks that may write one file
+        /// or the index between them: `applypatch-msg`, `pre-commit`,
+        /// `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`,
+        /// `post-commit`, `post-checkout` and `push-to-checkout`.
         jobs: ?u32 = null,
     };
 
@@ -808,7 +811,7 @@ pub const Runner = struct {
             vars[n + 2] = .{ .name = "GIT_AUTHOR_DATE", .value = date };
             n += 3;
         }
-        return .{ .args = args, .set = vars[0..n] };
+        return .{ .args = args, .set = vars[0..n], .jobs = 1 };
     }
 
     /// `pre-commit`, before anything is written. It may change the index,
@@ -873,7 +876,9 @@ pub const Runner = struct {
     pub const CheckoutKind = enum { paths, branch };
 
     /// `post-checkout <old> <new> <flag>`. It cannot undo the checkout; git
-    /// makes its status the command's own, which `Ran.failure` carries.
+    /// makes its status the command's own, which `Ran.failure` carries. One
+    /// at a time after every checkout, where git's rebase lets
+    /// `hook.jobs` of them run at once.
     pub fn postCheckout(runner: *Runner, io: Io, old: Oid, new: Oid, kind: CheckoutKind) Self.Error!Ran {
         var old_hex: [hash.max_hex_len]u8 = undefined;
         var new_hex: [hash.max_hex_len]u8 = undefined;
@@ -881,7 +886,7 @@ pub const Runner = struct {
             old.hex(&old_hex),
             new.hex(&new_hex),
             if (kind == .branch) "1" else "0",
-        } });
+        }, .jobs = 1 });
     }
 
     /// `post-merge <squash>`, after a merge that succeeded.
@@ -1609,6 +1614,38 @@ test "an event's hooks run hook.jobs at once when each may, their output whole i
             return err;
         };
     }
+}
+
+test "commit-msg and post-checkout hooks run one at a time whatever hook.jobs says, as under git commit and git checkout" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The first gives the second a second to show itself beside it.
+    const text = "[hook]\n\tjobs = 2\n" ++
+        "[hook \"first\"]\n\tparallel = true\n\tevent = commit-msg\n\tevent = post-checkout\n\tcommand = \"n=0; " ++
+        "while [ ! -e second.started ] && [ $n -lt 20 ]; do sleep 0.05; n=$((n+1)); done; " ++
+        "if [ -e second.started ]; then echo together >> saw; else echo alone >> saw; fi; : \"\n" ++
+        "[hook \"second\"]\n\tparallel = true\n\tevent = commit-msg\n\tevent = post-checkout\n\tcommand = \": > second.started; : \"\n";
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, ".git/config-hooks", text);
+    try repo.exec(io, &.{ "config", "include.path", "config-hooks" });
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try repo.dir.deleteFile(io, "second.started");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "other" });
+    try repo.dir.deleteFile(io, "second.started");
+
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    var opened = try openRunner(gpa, io, &repo, &environ, text);
+    defer opened.git_dir.deinit(io);
+    defer opened.config.deinit();
+    defer opened.runner.deinit();
+    _ = try opened.runner.commitMsg(io, .{ .index_path = "index" }, "message");
+    try repo.dir.deleteFile(io, "second.started");
+    _ = try opened.runner.postCheckout(io, .zero(.sha1), .zero(.sha1), .branch);
+    const saw = try repo.readFile(io, "saw");
+    defer gpa.free(saw);
+    try testing.expectEqualStrings("alone\nalone\nalone\nalone\n", saw);
 }
 
 /// What stands in for git-lfs's hooks in the tests: it says yes.

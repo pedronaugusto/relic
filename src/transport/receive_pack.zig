@@ -1683,7 +1683,7 @@ pub const Server = struct {
         if (s.runner) |*runner| if (runner.exists(s.io, "push-to-checkout")) {
             var hex: [hash.max_hex_len]u8 = undefined;
             const set = [_]program.Var{ .{ .name = "GIT_DIR", .value = wt.git_dir }, .{ .name = "GIT_WORK_TREE", .value = wt.path } };
-            const ran = try runner.run(s.io, "push-to-checkout", .{ .args = &.{new.hex(&hex)}, .set = &set });
+            const ran = try runner.run(s.io, "push-to-checkout", .{ .args = &.{new.hex(&hex)}, .set = &set, .jobs = 1 });
             // Not on the side band: git runs this hook without it.
             defer runner.captured.clearRetainingCapacity();
             try s.diagnostics(runner.captured.items);

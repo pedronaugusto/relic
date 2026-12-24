@@ -165,6 +165,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fetch over dumb HTTP checks loose commits, trees and tags with the same rules as a pack's, and the `.gitmodules` and `.gitattributes` trees name once every object is here. The first went unchecked, and a clone failed with `error.MalformedBlob` where such a file was in another pack than the tree that names it.
 - An empty `core.hooksPath` runs no hook, as in git. An executable at the top of the working tree named for one, `post-checkout` say, ran: on a clone, a file of the repository cloned.
 - A push to a repository on this machine without `means.programs` is refused (`error.RemoteHooksNotRun`) for a hook a relative or `~/` `core.hooksPath` holds, taken from the git directory, and for one `hook.<name>.event` declares. The push was applied and the hook never ran.
+- The hooks of `applypatch-msg`, `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout` and `push-to-checkout` run one at a time whatever `hook.jobs` says, as in git.
 
 ## [0.31.1] - 2026-12-23
 
