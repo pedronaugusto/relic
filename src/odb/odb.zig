@@ -215,7 +215,7 @@ pub const Odb = struct {
     /// are not.
     replacements: Replacements = .{},
     /// What `index_pack` reads this database's objects through.
-    reception: database.Source = .{ .vtable = &.{ .read = receptionRead, .header = receptionHeader, .exists = receptionExists, .same = receptionSame, .in_pack = receptionInPack, .loose_fans = receptionLooseFans, .loose_names = receptionLooseNames } },
+    reception: database.Source = .{ .vtable = &.{ .read = receptionRead, .header = receptionHeader, .exists = receptionExists, .bring = receptionBring, .same = receptionSame, .in_pack = receptionInPack, .loose_fans = receptionLooseFans, .loose_names = receptionLooseNames } },
 
     /// What reads take in place of what.
     pub const Replacements = struct {
@@ -300,6 +300,19 @@ pub const Odb = struct {
     fn receptionExists(source: *database.Source, io: Io, oid: Oid) policy_mod.Error!bool {
         const odb: *Odb = @fieldParentPtr("reception", source);
         return odb.exists(io, oid);
+    }
+
+    fn receptionBring(source: *database.Source, io: Io, oids: []const Oid) policy_mod.Error!void {
+        const odb: *Odb = @fieldParentPtr("reception", source);
+        try odb.refresh(io);
+        if (odb.lazy == null) return;
+        const gpa = odb.backendData().gpa;
+        var missing: std.ArrayList(Oid) = .empty;
+        defer missing.deinit(gpa);
+        for (oids) |oid| {
+            if (!try odb.exists(io, oid)) try missing.append(gpa, oid);
+        }
+        if (missing.items.len != 0) try odb.fetchMissing(io, missing.items);
     }
 
     fn receptionSame(source: *database.Source, io: Io, oid: Oid, ours: *Io.Reader, size: u64) policy_mod.Error!bool {

@@ -77,7 +77,8 @@ pub const Error = error{
     /// entry's beginning.
     BadDeltaOffset,
     /// A reference delta whose base is neither in the pack nor, for a thin
-    /// pack, in the object database. `Diagnostic.oid` names the base.
+    /// pack, in the object database or, in a partial clone, at its promisor
+    /// remote. `Diagnostic.oid` names the base.
     DeltaBaseMissing,
     /// A chain deeper than `Options.max_delta_depth`.
     DeltaChainTooDeep,
@@ -1614,7 +1615,9 @@ const Indexer = struct {
     /// carry, a thin pack's, completed from the database. A base may also be
     /// a delta in the pack that hangs off such a base, so they are gone
     /// through in the pack's order, as git's `fix_unresolved_deltas` goes:
-    /// one resolved on the way is not looked for.
+    /// one resolved on the way is not looked for. What the database does not
+    /// hold is asked for once, all of it together: a partial clone's
+    /// promisor remote has the base of a delta another remote sent.
     fn complete(x: *Indexer, w: *Worker) Error!void {
         var pending: std.ArrayList(RefBase) = .empty;
         defer pending.deinit(x.gpa);
@@ -1627,7 +1630,22 @@ const Indexer = struct {
             if (!(try x.entryOf(first.child)).resolved) try pending.append(x.gpa, first);
         }
         try sorting.stable(RefBase, x.gpa, pending.items, {}, RefBase.inPackOrder);
+        try x.completeHeld(w, pending.items);
+        var missing: std.ArrayList(Oid) = .empty;
+        defer missing.deinit(x.gpa);
         for (pending.items) |ref| {
+            if (!(try x.entryOf(ref.child)).resolved) try missing.append(x.gpa, ref.base);
+        }
+        if (missing.items.len != 0) {
+            try x.db.bring(x.io, missing.items);
+            try x.completeHeld(w, pending.items);
+        }
+        try x.dropCarried();
+    }
+
+    /// Resolve the unresolved among `pending` whose base the database holds.
+    fn completeHeld(x: *Indexer, w: *Worker, pending: []const RefBase) Error!void {
+        for (pending) |ref| {
             try x.io.checkCancel();
             if ((try x.entryOf(ref.child)).resolved) continue;
             if (!try x.db.exists(x.io, ref.base)) continue;
@@ -1647,7 +1665,6 @@ const Indexer = struct {
             try w.walk(x.frameOf(.{ .at = .{ .thin = thin }, .oid = ref.base, .type = found.type, .bytes = bytes, .depth = 0 }));
             x.thin_bases.items[thin].deepest = w.deepest;
         }
-        try x.dropCarried();
     }
 
     /// Let the pack's own copy of an object stand for the one read from the
@@ -2464,6 +2481,72 @@ test "a thin pack is completed from the database, and git indexes the result ide
     try target.exec(io, &.{ "verify-pack", idx_path });
     try target.exec(io, &.{ "update-ref", "refs/heads/main", new });
     try target.exec(io, &.{ "fsck", "--strict", "--no-dangling" });
+}
+
+test "a thin pack's bases a partial clone does not hold are asked of its promisor remote, all at once" {
+    // A promisor remote that has every blob it is asked for.
+    const Promisor = struct {
+        repo: *odb_mod.Odb,
+        blobs: []const []const u8,
+        requests: u32 = 0,
+        asked: usize = 0,
+        interface: odb_mod.Odb.Lazy = .{ .vtable = &.{ .fetch = fetch } },
+
+        fn fetch(lazy: *odb_mod.Odb.Lazy, io: Io, oids: []const Oid) odb_mod.Odb.Lazy.FetchError!void {
+            const p: *@This() = @fieldParentPtr("interface", lazy);
+            p.requests += 1;
+            p.asked += oids.len;
+            for (oids) |oid| {
+                for (p.blobs) |blob| {
+                    if (!hash.Hasher.object(.sha1, "blob", blob).eql(oid)) continue;
+                    _ = p.repo.write(io, .blob, blob) catch return error.PromisorFetchFailed;
+                    break;
+                } else return error.PromisorFetchFailed;
+            }
+        }
+    };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const olds = [_][]const u8{ "the first file as it was\n", "the second file as it was\n", "a third, which is here\n" };
+    var entries: [olds.len]TestEntry = undefined;
+    for (olds, &entries) |old, *entry| entry.* = .{ .ref_delta = .{ .base = hash.Hasher.object(.sha1, "blob", old), .patch = try appendDelta(arena, old.len, "and more\n") } };
+    const thin = try buildPack(arena, .sha1, &entries);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try emptyDatabase(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    _ = try repo.write(io, .blob, olds[2]);
+    var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+
+    // One that cannot give them all: the pack is refused.
+    var short: Promisor = .{ .repo = &repo, .blobs = olds[1..2] };
+    repo.lazy = &short.interface;
+    var refused_in: Io.Reader = .fixed(thin);
+    try expect.failure(error.PromisorFetchFailed, receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &refused_in }, .{}));
+    try expect.equal(@as(u32, 1), short.requests);
+    try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+
+    var full: Promisor = .{ .repo = &repo, .blobs = &olds };
+    const already = try repo.exists(io, hash.Hasher.object(.sha1, "blob", olds[1]));
+    repo.lazy = &full.interface;
+    var in: Io.Reader = .fixed(thin);
+    var result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{});
+    defer result.deinit(io);
+    repo.lazy = null;
+    try expect.equal(@as(u32, 1), full.requests);
+    try expect.equal(@as(usize, if (already) 1 else 2), full.asked);
+    try expect.equal(@as(u32, olds.len), result.appended);
+    for (olds) |old| {
+        const new = try std.mem.concat(arena, u8, &.{ old, "and more\n" });
+        const read = try repo.read(io, hash.Hasher.object(.sha1, "blob", new));
+        defer gpa.free(read.bytes);
+        try testing.expectEqualStrings(new, read.bytes);
+    }
 }
 
 test "a malformed tree is refused by name, and nothing is kept" {

@@ -183,6 +183,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
 - Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
 - A `maintenance.repack` that drops old unreachable objects keeps those a commit made while it ran stands on, as git does. The refs were read a second time, and such a commit then counted as one the new pack held.
+- A fetch into a partial clone from a remote that is not its promisor remote no longer fails with `DeltaBaseMissing` when the pack holds deltas on objects the clone does not hold: the promisor remote is asked for them all in one request, as git does. A thin pack whose base another process packed meanwhile is completed too.
 
 ## [0.31.1] - 2026-12-23
 
