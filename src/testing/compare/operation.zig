@@ -188,6 +188,15 @@ pub const Op = union(enum) {
         };
     }
 
+    /// Whether it stashes the work in its way first, and brings it back.
+    pub fn autostashes(op: Op) bool {
+        return switch (op) {
+            .merge => |o| o.autostash,
+            .rebase => |o| o.autostash,
+            else => false,
+        };
+    }
+
     /// Whether what it keeps and drops of the object database is its work.
     pub fn isMaintenance(op: Op) bool {
         return switch (op) {

@@ -148,6 +148,7 @@ const Pair = struct {
             .git = git,
             .relic = relic,
             .why = why,
+            .said = said.stderr,
         };
         const failure: anyerror = failure: {
             if (try kept.lost(case, .{
@@ -157,11 +158,16 @@ const Pair = struct {
                 .model = &p.theirs_now,
                 .gives = op.gives(),
             })) break :failure error.ContentLost;
-            if (relic == .refused and p.changedByRefusal(case, &before)) break :failure error.ChangedByRefusal;
+            const changed = relic == .refused and p.changedByRefusal(case, &before);
+            // Refused with the work already stashed, it is brought back, and
+            // the index is then as git's own refusal leaves it.
+            const brought_back = changed and op.autostashes() and !p.ours_now.hasFileAndDirectory() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
+            if (changed and !brought_back) break :failure error.ChangedByRefusal;
             const same_end = relic == git or !op.answersAsGit();
             // Both refused, and relic's is as it was. git's is what git made
-            // of its half, which nobody has to copy.
-            if (same_end and relic == .refused and git == .refused) return .refused;
+            // of its half, which nobody has to copy. Where git refused
+            // before it stashed the two are no longer the same.
+            if (same_end and relic == .refused and git == .refused) return if (brought_back) null else .refused;
             const differs = p.partsDiffer(case, op);
             if (same_end and !differs) return relic;
             if (on_purpose.found(met)) |_| return null;

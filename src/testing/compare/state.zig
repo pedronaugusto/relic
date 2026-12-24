@@ -58,6 +58,9 @@ pub const Place = enum {
 
 pub const places = std.enums.values(Place);
 
+/// The longest path of a file drawn: `d/b/f`.
+pub const max_file_path = 5;
+
 /// What a tree or the index holds at a path.
 pub const Held = enum {
     one,
@@ -321,6 +324,21 @@ pub const State = struct {
             .head => drawn.head,
             .target => drawn.target,
             .base => if (drawn.base_as_target) drawn.target else drawn.head,
+        };
+    }
+
+    /// The path of the file or link `side` has at `place`, written into
+    /// `buffer`; null where it has none, and for a submodule.
+    pub fn filePath(state: *const State, place: Place, side: Side, buffer: *[max_file_path]u8) ?[]const u8 {
+        return switch (state.held(place, side)) {
+            .absent, .submodule, .submodule_moved => null,
+            .directory => {
+                const top = place.path();
+                @memcpy(buffer[0..top.len], top);
+                @memcpy(buffer[top.len..][0..2], "/f");
+                return buffer[0 .. top.len + 2];
+            },
+            else => place.path(),
         };
     }
 

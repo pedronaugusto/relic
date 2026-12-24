@@ -77,6 +77,21 @@ pub const Left = struct {
         return null;
     }
 
+    /// Whether the index has a file at a path and another below it, which
+    /// no tree can hold. The sides of a conflict may.
+    pub fn hasFileAndDirectory(l: *const Left) bool {
+        for (l.staged) |entry| if (entry.stage == 0 and l.isBesideItsDirectory(entry.path)) return true;
+        return false;
+    }
+
+    fn isBesideItsDirectory(l: *const Left, path: []const u8) bool {
+        for (l.staged) |other| {
+            if (other.stage != 0 or std.mem.eql(u8, other.path, path)) continue;
+            if (drawn.isUnder(path, other.path) or drawn.isUnder(other.path, path)) return true;
+        }
+        return false;
+    }
+
     pub fn conflictAt(l: *const Left, path: []const u8) bool {
         for (l.staged) |entry| if (entry.stage != 0 and std.mem.eql(u8, entry.path, path)) return true;
         return false;
@@ -371,6 +386,50 @@ pub fn pathOf(part: Part, line: []const u8) ?[]const u8 {
     }
 }
 
+/// Whether what `after` has other than `before` is what git too leaves when
+/// it refuses a merge or a rebase with the work already stashed: the stash
+/// is brought back without what was staged apart, as `git stash pop` brings
+/// it without `--index`. Each entry that is other then has a content that was
+/// named before, or its file's; one is gone only with its file; and
+/// the merge that brought it back is named by `AUTO_MERGE`. What `theirs`,
+/// git's of the same moment, has changed too is not asked about.
+pub fn isStashBroughtBack(before: *const Left, after: *const Left, theirs: *const Left) bool {
+    for (std.enums.values(Part)) |part| {
+        if (part == .objects) continue;
+        const was = before.parts.get(part);
+        const now = after.parts.get(part);
+        const git = theirs.parts.get(part);
+        for (now) |line| if (!has(was, line) and !has(git, line)) switch (part) {
+            .index => if (!isUnstaged(before, after, line)) return false,
+            .refs, .underway => if (!std.mem.startsWith(u8, line, "AUTO_MERGE ")) return false,
+            else => return false,
+        };
+        for (was) |line| if (!has(now, line) and has(git, line)) switch (part) {
+            .index => {
+                const path = pathOf(.index, line) orelse return false;
+                if (after.entryAt(path) == null and before.fileAt(path) != null) return false;
+            },
+            .refs, .underway => if (!std.mem.startsWith(u8, line, "AUTO_MERGE ")) return false,
+            else => return false,
+        };
+    }
+    return true;
+}
+
+/// Whether `line` of the index `after` has is an entry a stash brought back
+/// leaves: at stage 0, other than before by more than its mark, with a
+/// content that was named before or the path's file.
+fn isUnstaged(before: *const Left, after: *const Left, line: []const u8) bool {
+    const path = pathOf(.index, line) orelse return false;
+    const entry = after.entryAt(path) orelse return false;
+    if (entry.stage != 0) return false;
+    // `H 100644 ...`: the same but for its first letter lost a mark, or
+    // gained one.
+    for (before.parts.get(.index)) |was| if (std.mem.eql(u8, was[1..], line[1..])) return false;
+    if (after.fileAt(path)) |file| if (std.mem.eql(u8, file.name, entry.name)) return true;
+    return before.named.contains(entry.name);
+}
+
 /// Whether `lines` has `line`.
 pub fn has(lines: []const []const u8, line: []const u8) bool {
     for (lines) |other| if (std.mem.eql(u8, other, line)) return true;
@@ -407,3 +466,24 @@ pub fn differ(case: *shakedown.Case, part: []const u8, a: Lines, b: Lines) bool 
 
 /// One side's lines, and what to call it.
 pub const Lines = struct { name: []const u8, lines: []const []const u8 };
+
+test "a stash brought back unstages what was staged, and changes nothing else" {
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const file: File = .{ .path = "a", .area = .tree, .name = "own" };
+    var before = try made(arena, &.{file}, &.{.{ .path = "a", .name = "staged", .stage = 0, .submodule = false }});
+    try before.named.put(arena, "head", .blob);
+    const as_head = try made(arena, &.{file}, &.{.{ .path = "a", .name = "head", .stage = 0, .submodule = false }});
+    try std.testing.expect(isStashBroughtBack(&before, &as_head, &before));
+    const as_file = try made(arena, &.{file}, &.{.{ .path = "a", .name = "own", .stage = 0, .submodule = false }});
+    try std.testing.expect(isStashBroughtBack(&before, &as_file, &before));
+    // A content from nowhere, a path taken out with its file there, and
+    // another file.
+    const other = try made(arena, &.{file}, &.{.{ .path = "a", .name = "other", .stage = 0, .submodule = false }});
+    try std.testing.expect(!isStashBroughtBack(&before, &other, &before));
+    const taken_out = try made(arena, &.{file}, &.{});
+    try std.testing.expect(!isStashBroughtBack(&before, &taken_out, &before));
+    const without_file = try made(arena, &.{}, &.{.{ .path = "a", .name = "head", .stage = 0, .submodule = false }});
+    try std.testing.expect(!isStashBroughtBack(&before, &without_file, &before));
+}
