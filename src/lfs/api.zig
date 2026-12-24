@@ -1905,7 +1905,10 @@ pub const Client = struct {
                         error.ReadFailed => return c.fail("upload: reading the object", io, .{}, error.ConnectionFailed),
                     };
                     if (n == 0) return c.fail("upload: the object is shorter than its pointer", io, .{}, error.ConnectionFailed);
-                    outgoing.writer().writeAll(chunk[0..n]) catch return c.uploadBroke(io, ex, &outgoing, request_url);
+                    // A write that failed is `finish`'s to answer: by the
+                    // server's answer where one came before it, or by its
+                    // reason, a cancel among them.
+                    outgoing.writer().writeAll(chunk[0..n]) catch break;
                     left -= n;
                     if (request.sent) |count| count.* += n;
                     if (request.on_bytes) |cb| cb.add(n);
@@ -1935,14 +1938,6 @@ pub const Client = struct {
     /// An error of the HTTP client's, as this module names it, with why in
     /// the message. A timeout is a connection that failed, which git-lfs
     /// retries as it retries any.
-    /// A write of an upload's body that failed: `finish` says why, a
-    /// cancel among the reasons.
-    fn uploadBroke(c: *Client, io: Io, ex: *Exchange, outgoing: *uplink.Outgoing, url: []const u8) ErrorNamespace.Error {
-        var res = outgoing.finish(io) catch |err| return c.clientFailed(io, &UplinkExchange.state(ex).diagnostics, err, url);
-        res.deinit(io);
-        return c.fail("upload: the connection broke", io, .{}, error.ConnectionFailed);
-    }
-
     fn clientFailed(c: *Client, io: Io, diagnostics: *const uplink.Diagnostics, err: ClientError, url: []const u8) ErrorNamespace.Error {
         const where = stripQuery(url);
         return switch (err) {

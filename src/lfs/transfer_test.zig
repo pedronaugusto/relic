@@ -2009,6 +2009,41 @@ test "an upload the server refuses, then sends elsewhere, adds up to the object'
     try expect.equal(@as(u64, content.len), heard.most);
 }
 
+test "an upload the server answers before the object is whole ends with that answer: a 413 by its status, a 401 with a credential" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const helper = try testlfs.credentialHelper(gpa, io, fx.tools, "helper", "ada", "secret");
+    defer gpa.free(helper);
+    // More than the sockets take from a client whose server reads nothing.
+    const content = try noise(gpa, 4 << 20, 24);
+    defer gpa.free(content);
+    var ours = try committed(fx, "ours", helper, &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    // One retry, refused as the first is.
+    try fx.config(ours, "lfs.transfer.maxretries", "1");
+    for (0..2) |_| try fx.server.fail(.{ .route = .upload, .status = 413, .after = 256 << 10 });
+    {
+        var outcome = try relicUploadHead(fx, ours, .{});
+        defer outcome.deinit();
+        try expect.equal(lfstransfer.Result.Status.failed, outcome.results[0].status);
+        try testing.expect(std.mem.startsWith(u8, outcome.results[0].message.?, "HTTP 413 from "));
+    }
+    try expect.equal(@as(usize, 0), fx.server.objectCount());
+
+    try fx.server.fail(.{ .route = .upload, .status = 401, .after = 256 << 10 });
+    var heard: BytesHeard = .{};
+    var outcome = try relicUploadHead(fx, ours, .{ .progress = .{ .reporter = &heard.interface } });
+    defer outcome.deinit();
+    try expectNoFailures(&outcome);
+    try expect.equal(@as(usize, 1), fx.server.objectCount());
+    try expect.equal(@as(u64, content.len), heard.bytes);
+    const asked = try fx.tools.readFileAlloc(io, "helper.log", gpa, .unlimited);
+    defer gpa.free(asked);
+    try expect.equal(@as(usize, 1), std.mem.count(u8, asked, "== get\n"));
+}
+
 test "a git-lfs-authenticate token a batch is refused with is asked for again for the operation it was for" {
     const gpa = testing.allocator;
     const io = testing.io;
