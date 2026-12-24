@@ -2176,6 +2176,16 @@ const SshData = struct {
 // A remote on this machine
 //=====================================================================
 
+/// Why a remote on this machine did not open: it cannot be read, unless
+/// it was not the remote that failed.
+fn localUnreadable(err: anyerror) error{ Canceled, OutOfMemory, LfsLocalRemoteUnreadable } {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LfsLocalRemoteUnreadable,
+    };
+}
+
 /// Copy objects between this store and the store of the repository a
 /// `file://` endpoint names.
 fn copyLocal(
@@ -2191,14 +2201,14 @@ fn copyLocal(
 ) Error!void {
     const gpa = server.gpa;
     const path = endpoint.localPath().?;
-    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return error.LfsLocalRemoteUnreadable;
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| return localUnreadable(err);
     defer dir.close(io);
-    var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch return error.LfsLocalRemoteUnreadable;
+    var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
     defer remote.deinit(io);
     var remote_lfs = lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = remote.configuration() }, .{
         .common_dir = .of(remote.commonDirectory()),
         .shared = remote.sharedPermissions(),
-    }) catch return error.LfsLocalRemoteUnreadable;
+    }) catch |err| return localUnreadable(err);
     defer remote_lfs.deinit();
     const here = server.store();
     const there = &remote_lfs.store;

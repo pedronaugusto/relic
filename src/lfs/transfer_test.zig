@@ -505,6 +505,36 @@ test "a remote on this machine has its objects copied store to store, and git-lf
     try expectFile(fx, ours, "more.bin", more);
 }
 
+test "a cancel that lands as a remote on this machine is opened is Canceled, not a remote that cannot be read" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", "copied\n" }});
+    defer ours.close(io);
+    const bare = try fx.path("served/local.git");
+    defer gpa.free(bare);
+    try fx.gitIn(fx.served, &.{ "init", "-q", "--bare", "-b", "main", "local.git" });
+    try fx.gitIn(ours, &.{ "remote", "set-url", "origin", bare });
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    const object: lfstransfer.Object = .{ .oid = testlfs.sha256Hex("copied\n"), .size = "copied\n".len };
+    for ([_]struct { shakedown.IoFault, lfstransfer.Error }{
+        .{ .cancel, error.Canceled },
+        .{ .{ .fail = error.AccessDenied }, error.LfsLocalRemoteUnreadable },
+    }) |case| {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "local.git" } } }, .fault = case[0], .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        try expect.failure(case[1], lfstransfer.upload(faults.io(), server, &.{object}, .{}));
+        try expect.equal(@as(usize, 1), faults.fired().len);
+    }
+}
+
 test "checkout fetches what the store lacks through the server, many at once, and says so on the calling task" {
     const gpa = testing.allocator;
     const io = testing.io;
