@@ -93,9 +93,12 @@ const Session = struct {
     deferred: std.ArrayList(Deferred) = .empty,
     fetched: bool = false,
     next_deferred: usize = 0,
+    /// The objects the fetcher was asked for: one it left missing is not
+    /// asked for again.
+    asked: std.AutoHashMapUnmanaged([64]u8, void) = .empty,
     lfs_pointers: u32 = 0,
     const Deferred = struct { path: []const u8, pointer: lfs.Pointer, pointer_bytes: []const u8 };
-    const vtable: native.Session.VTable = .{ .clean = clean, .clean_file = cleanFile, .smudge = smudge, .canonical = canonical, .next_ready = nextReady, .fallbacks = fallbacks, .deinit = releaseContext };
+    const vtable: native.Session.VTable = .{ .clean = clean, .clean_file = cleanFile, .smudge = smudge, .canonical = canonical, .next_ready = nextReady, .fetch_ahead = fetchAhead, .fallbacks = fallbacks, .deinit = releaseContext };
     fn get(context: *anyopaque) *Session {
         const s: *Session = @ptrCast(@alignCast(context)); // the session context is the Session open created
         return s;
@@ -118,6 +121,9 @@ const Session = struct {
     fn nextReady(_: Allocator, io: Io, context: *anyopaque) native.Error!?native.Ready {
         return get(context).nextDeferred(io);
     }
+    fn fetchAhead(io: Io, context: *anyopaque, files: []const native.SmudgeInput) native.Error!bool {
+        return get(context).fetchMissing(io, files);
+    }
     fn fallbacks(context: *const anyopaque) u32 {
         const s: *const Session = @ptrCast(@alignCast(context)); // the session context is the Session open created
         return s.lfs_pointers;
@@ -126,6 +132,7 @@ const Session = struct {
         const s: *Session = @ptrCast(@alignCast(context)); // the session context is the Session open created
         const gpa = s.gpa;
         s.deferred.deinit(gpa);
+        s.asked.deinit(gpa);
         s.arena.deinit();
         gpa.destroy(s);
     }
@@ -178,10 +185,40 @@ const Session = struct {
         return a.dupe(u8, pointer.encodeBuf(&buf) catch aegis.assert.never("a pointer clean makes carries no extensions, and its version, oid and size lines always fit"));
     }
 
+    /// Fetch, in one batch, what the store lacks of the objects `files` are
+    /// pointers to. Whether the fetcher was asked.
+    fn fetchMissing(s: *Session, io: Io, files: []const native.SmudgeInput) native.Error!bool {
+        if (s.backend.fetch == null) return false;
+        const l = &s.backend.lfs;
+        var wanted: std.ArrayList(lfs.Wanted) = .empty;
+        defer wanted.deinit(s.gpa);
+        for (files) |file| {
+            const pointer = lfs.Pointer.recognize(file.bytes) orelse continue;
+            if (pointer.size == 0 or pointer.extension_count != 0 or !l.settings.fetchAllowed(file.path)) continue;
+            if (s.asked.contains(pointer.oid) or try l.store.contains(io, &pointer)) continue;
+            try s.asked.put(s.gpa, pointer.oid, {});
+            try wanted.append(s.gpa, .{ .path = file.path, .pointer = pointer });
+        }
+        if (wanted.items.len == 0) return false;
+        try s.fetchWanted(io, wanted.items);
+        return true;
+    }
+
+    fn fetchWanted(s: *Session, io: Io, wanted: []const lfs.Wanted) native.Error!void {
+        const l = &s.backend.lfs;
+        s.backend.fetch.?.fetch(io, &l.store, &l.settings, wanted) catch |err| switch (err) {
+            error.LfsFetchFailed => return error.NativeFilterFetchFailed,
+            else => |e| return e,
+        };
+    }
+
     /// Content that is not a pointer is passed through, and a pointer to
     /// nothing is the empty file. A pointer whose object is here is the
-    /// object; one whose object is not is written as the canonical pointer,
-    /// which is git-lfs's own fallback.
+    /// object. One whose object is not is delayed where it may be, its
+    /// object fetched with every other's, and has it fetched at once where
+    /// not, as git-lfs's own smudge does; what is still missing then, or is
+    /// not to be fetched, is written as the canonical pointer, which is
+    /// git-lfs's own fallback.
     fn lfsSmudge(s: *Session, a: Allocator, io: Io, path: []const u8, bytes: []const u8, can_delay: bool) native.Error!native.Content {
         const pointer = lfs.Pointer.recognize(bytes) orelse return .{ .bytes = bytes };
         if (pointer.size == 0) return .{ .bytes = "" };
@@ -190,6 +227,9 @@ const Session = struct {
         if (try l.store.open(io, &pointer)) |file| return .{ .file = file };
 
         const delayed = s.backend.fetch != null and can_delay and l.settings.fetchAllowed(path);
+        if (!delayed and try s.fetchMissing(io, &.{.{ .path = path, .bytes = bytes }})) {
+            if (try l.store.open(io, &pointer)) |file| return .{ .file = file };
+        }
         const content_allocator = if (delayed) s.arena.allocator() else a;
         const canonical_bytes = try encodePointer(content_allocator, &pointer);
         errdefer content_allocator.free(canonical_bytes);
@@ -219,10 +259,7 @@ const Session = struct {
             s.fetched = true;
             const wanted = try s.arena.allocator().alloc(lfs.Wanted, s.deferred.items.len);
             for (s.deferred.items, wanted) |d, *w| w.* = .{ .path = d.path, .pointer = d.pointer };
-            s.backend.fetch.?.fetch(io, &l.store, &l.settings, wanted) catch |err| switch (err) {
-                error.LfsFetchFailed => return error.NativeFilterFetchFailed,
-                else => |e| return e,
-            };
+            try s.fetchWanted(io, wanted);
         }
         aegis.assert.invariant(s.next_deferred <= s.deferred.items.len, "the next deferred file is at most one past the last");
         if (s.next_deferred == s.deferred.items.len) return null;
@@ -383,6 +420,59 @@ test "native LFS batches delayed files once and isolates session state" {
     defer fresh.deinit(io);
     try testing.expect((try fresh.nextReady(gpa, io)) == null);
     try testing.expectEqual(@as(u32, 0), fresh.fallbacks());
+}
+
+test "a file that cannot come late has its object fetched at once, and one left missing is asked for once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try config.Config.parseText(gpa, "[lfs]\n\tfetchexclude = kept.bin\n", .local);
+    defer cfg.deinit();
+    const Fetch = struct {
+        const Self = @This();
+        calls: usize = 0,
+        interface: lfs.Fetcher = .{ .vtable = &.{ .fetch = fetch } },
+        /// Has `payload` and nothing else, and says nothing of the rest.
+        fn fetch(seam: *lfs.Fetcher, io_: Io, store: *const lfs.Store, _: *const lfs.Settings, wanted: []const lfs.Wanted) lfs.FetchError!void {
+            const f: *Self = @fieldParentPtr("interface", seam);
+            f.calls += 1;
+            for (wanted) |w| {
+                var source: Io.Reader = .fixed("payload");
+                _ = store.install(io_, &source, &w.pointer) catch |err| switch (err) {
+                    error.LfsObjectMismatch => continue,
+                    else => return error.LfsFetchFailed,
+                };
+            }
+        }
+    };
+    var fetch: Fetch = .{};
+    const options: Options = .{ .fetch = &fetch.interface };
+    var drivers = try filter.Drivers.load(gpa, io, &cfg, .{ .common = .of(tmp.dir), .work = .of(tmp.dir), .shared = .umask }, .{ .native_provider = provider(&options) });
+    defer drivers.deinit(io);
+    const session = try drivers.native_driver.?.open(gpa, io, .{ .wt = .of(tmp.dir) });
+    defer session.deinit(io);
+    for ([_]struct { path: []const u8, content: []const u8, here: bool, calls: usize }{
+        .{ .path = "kept.bin", .content = "payload", .here = false, .calls = 0 },
+        .{ .path = "one.bin", .content = "payload", .here = true, .calls = 1 },
+        .{ .path = "gone.bin", .content = "nobody has it", .here = false, .calls = 2 },
+        .{ .path = "gone too.bin", .content = "nobody has it", .here = false, .calls = 2 },
+    }) |case| {
+        var source: Io.Reader = .fixed(case.content);
+        const pointer = try lfs.hashOnly(&source);
+        var buffer: [lfs.Pointer.max_encoded_len]u8 = undefined;
+        const bytes = try pointer.encodeBuf(&buffer);
+        var content = try session.smudge(gpa, io, .{ .path = case.path, .bytes = bytes });
+        defer switch (content) {
+            .file => |*file| file.deinit(io),
+            .bytes => |text| gpa.free(text),
+            .delayed => {},
+        };
+        try testing.expectEqual(case.here, content == .file);
+        if (!case.here) try testing.expectEqualStrings(bytes, content.bytes);
+        try testing.expectEqual(case.calls, fetch.calls);
+    }
+    try testing.expectEqual(@as(u32, 3), session.fallbacks());
 }
 
 test "native LFS propagates batched cancellation and releases pending state" {

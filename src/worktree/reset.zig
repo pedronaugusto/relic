@@ -113,20 +113,8 @@ pub fn toTree(
     const updates = try plan.updates(arena);
     var replaced: worktree.Replaced = .init(gpa);
     defer replaced.deinit();
-    if (options.mode == .merge) try losses.refuse(gpa, io, repo, .{ .index = index, .updates = &updates, .db = db }, .{
-        .rules = rules,
-        .programs = options.grants.programs,
-        .replaced = &replaced,
-        .blocked = options.blocked,
-    });
-    if (rules.submodules) |mover| {
-        try worktree.verifySubmoduleMoves(gpa, io, wt, .{ .index = index, .updates = &updates }, .{
-            .mover = mover,
-            .force = options.mode == .hard,
-            .obstructions = options.obstructions,
-        });
-        worktree.gitmodulesFirst([]const u8, plan.rewrite.items);
-    }
+    try verify(gpa, io, repo, &updates, rules, &replaced, options);
+    if (rules.submodules != null) worktree.gitmodulesFirst([]const u8, plan.rewrite.items);
 
     // Git's checkout reads attributes from the index it is installing.
     // Keep the old rules for the local-change checks above, then use the
@@ -134,6 +122,7 @@ pub fn toTree(
     var write_attrs = try repo.loadAttrs(io);
     defer write_attrs.deinit();
     try worktree.addTreeAttributes(arena, io, db, &write_attrs, &plan.wanted);
+    const check_rules = rules;
     rules.attrs = &write_attrs;
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(wt),
@@ -144,13 +133,22 @@ pub fn toTree(
     });
     defer conv.deinit(io);
     // A required filter that cannot run is found before anything goes.
+    var files: std.ArrayList(convert.Session.Coming) = .empty;
     for (plan.rewrite.items) |path| {
-        const mode = plan.wanted.get(path).?.mode;
-        if (mode == .gitlink or mode == .symlink) continue;
+        const want = plan.wanted.get(path).?;
+        if (want.mode == .gitlink or want.mode == .symlink) continue;
+        try files.append(arena, .{ .path = path, .blob = want.oid });
         conv.verifyToWorktree(path, try write_attrs.lookup(arena, path, .file)) catch |err| {
             if (options.blocked) |b| b.set(path);
             return err;
         };
+    }
+    if (try conv.fetchAhead(db, &write_attrs, files.items)) {
+        // A download takes its time, and what was checked before it may
+        // have changed.
+        replaced.deinit();
+        replaced = .init(gpa);
+        try verify(gpa, io, repo, &updates, check_rules, &replaced, options);
     }
 
     try replaced.remove(io, wt);
@@ -165,6 +163,25 @@ pub fn toTree(
     }
 
     try install(arena, index, tree, &plan, &stats);
+}
+
+/// Refuse a reset that would lose work, or move a submodule that will not
+/// go, with nothing touched. `replaced` is given the ignored files in the
+/// way.
+fn verify(gpa: Allocator, io: Io, repo: *Repository, updates: *const losses.Updates, rules: worktree.Rules, replaced: *worktree.Replaced, options: Options) Error!void {
+    const index = options.index;
+    if (options.mode == .merge) try losses.refuse(gpa, io, repo, .{ .index = index, .updates = updates, .db = repo.objectDatabase() }, .{
+        .rules = rules,
+        .programs = options.grants.programs,
+        .replaced = replaced,
+        .blocked = options.blocked,
+    });
+    const mover = rules.submodules orelse return;
+    try worktree.verifySubmoduleMoves(gpa, io, repo.workDirectory().?, .{ .index = index, .updates = updates }, .{
+        .mover = mover,
+        .force = options.mode == .hard,
+        .obstructions = options.obstructions,
+    });
 }
 
 /// What a reset does to each path. Everything in it lives in the reset's

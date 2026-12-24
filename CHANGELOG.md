@@ -114,6 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
 
 ### Changed
 
@@ -162,6 +163,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Git LFS over ssh asks a remote written `git@host:/srv/repo.git` for `/srv/repo.git`, as git and git-lfs do; it asked for `srv/repo.git`, below the login directory.
 - An `Authorization` in `http.<url>.extraHeader` is what a Git LFS request goes with, and no helper is asked, as with git-lfs. With `lfs.<url>.access=basic` the request failed for want of a credential, or went with two.
 - A Git LFS redirect to `//host/path` goes to that host, and takes no `Authorization` with it.
+- A merge, pull, rebase, pick, reset, stash, `archive` and applied patch given `relic_lfs.filter` with a `fetch` download the Git LFS objects of the files they write, as git with git-lfs does; they wrote the pointer and said nothing. A merge, a pick and a reset fetch them all at once, before a file is touched, so a fetch that fails leaves everything as it was.
 
 ## [0.31.1] - 2026-12-23
 

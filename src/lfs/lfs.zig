@@ -600,8 +600,10 @@ pub const Wanted = struct {
 pub const FetchError = error{LfsFetchFailed} || Allocator.Error || Io.Cancelable;
 
 /// Where the network plugs in: a caller that can fetch objects hands one to
-/// checkout, which calls it once with every object it found missing and then
-/// looks in the store again. A fetcher puts what it gets with
+/// checkout, a merge or whatever else writes files, which calls it once with
+/// every object it found missing and then looks in the store again. One that
+/// cannot know them all beforehand, an archive or an applied patch, calls it
+/// for each file it comes to. A fetcher puts what it gets with
 /// `Store.install`, naming the pointer it expected. A node its owner
 /// embeds, found again from the node by `@fieldParentPtr`.
 pub const Fetcher = struct {
