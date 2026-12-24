@@ -47,7 +47,7 @@ pub const Found = struct { username: []u8, password: SecretBytes };
 
 /// Which files, and how long a lock is waited for.
 pub const Files = struct {
-    /// Absolute paths, in git's order.
+    /// In git's order; a relative one is from the process's directory.
     paths: []const []const u8,
     /// Zero or less tries the lock once.
     lock_timeout: Io.Duration = .fromMilliseconds(1000),
@@ -60,12 +60,12 @@ pub const Files = struct {
 pub fn defaultFiles(arena: Allocator, environ: *const std.process.Environ.Map) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const home = environ.get("HOME");
-    if (home) |h| try out.append(arena, try Io.Dir.path.join(arena, &.{ h, ".git-credentials" }));
+    if (home) |h| try out.append(arena, try fs.beneath(arena, h, ".git-credentials"));
     if (environ.get("XDG_CONFIG_HOME")) |xdg| if (xdg.len != 0) {
-        try out.append(arena, try Io.Dir.path.join(arena, &.{ xdg, "git", "credentials" }));
+        try out.append(arena, try fs.beneath(arena, xdg, "git/credentials"));
         return out.items;
     };
-    if (home) |h| try out.append(arena, try Io.Dir.path.join(arena, &.{ h, ".config", "git", "credentials" }));
+    if (home) |h| try out.append(arena, try fs.beneath(arena, h, ".config/git/credentials"));
     return out.items;
 }
 

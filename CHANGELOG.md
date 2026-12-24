@@ -164,6 +164,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A reftable takes refs whose names are too long for two to share a block. Four of them, from a remote for one, made the writer fill memory; `git` still does.
 - A configuration value that starts on a continued line, or after an empty pair of quotes, has no blanks before it, as git reads it.
 - A `.gitmodules` of many thousands of submodules is read, and a submodule found in it, in proportion to its size.
+- An empty `HOME` names the root of the file system, as git has it: `config.user.locate` looks for `/.config/git/config` and `/.gitconfig`, and the credential store and cache for their files there, where all of them took the ones in the current directory of the process.
 
 ## [0.31.1] - 2026-12-23
 

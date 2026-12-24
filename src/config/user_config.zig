@@ -36,6 +36,7 @@ const Environ = std.process.Environ;
 
 const program = @import("../process.zig").program;
 const config_mod = @import("config.zig");
+const fs = @import("../fs/fs.zig");
 
 /// Errors from finding the configuration.
 pub const Error = error{
@@ -85,7 +86,9 @@ pub const Locations = struct {
     /// `config.Sources` for these files, values and home, without a
     /// repository's own: the `user_config` of `Repository.OpenOptions`,
     /// `Repository.CreateOptions` and `transport.clone.Options`. The paths
-    /// are absolute and borrowed from `l`.
+    /// are borrowed from `l`, and as the environment gives them: one that is
+    /// relative there is taken from the process's current directory, as
+    /// git takes it.
     pub fn sources(l: *const Locations) config_mod.Sources {
         const cwd = Io.Dir.cwd();
         return .{
@@ -139,9 +142,9 @@ pub fn locate(gpa: Allocator, io: Io, environ: *const Environ.Map, programs: ?pr
         // An empty one is as good as unset, git's `xdg_config_home`.
         const base = environ.get("XDG_CONFIG_HOME") orelse "";
         const xdg: ?[]const u8 = if (base.len != 0)
-            try std.Io.Dir.path.join(arena, &.{ base, "git", "config" })
+            try fs.beneath(arena, base, "git/config")
         else if (l.home) |home|
-            try std.Io.Dir.path.join(arena, &.{ home, ".config", "git", "config" })
+            try fs.beneath(arena, home, ".config/git/config")
         else
             null;
         if (xdg) |path| if (try exists(io, path)) {
@@ -149,7 +152,7 @@ pub fn locate(gpa: Allocator, io: Io, environ: *const Environ.Map, programs: ?pr
             l.xdg = path;
         };
         if (l.home) |home| {
-            const path = try std.Io.Dir.path.join(arena, &.{ home, ".gitconfig" });
+            const path = try fs.beneath(arena, home, ".gitconfig");
             if (try exists(io, path)) try global.append(arena, path);
         }
     }
@@ -324,6 +327,45 @@ test "the files are the ones git names, found from the person's environment" {
     defer none.deinit();
     try testing.expect(none.system == null);
     try testing.expect(none.system_known);
+}
+
+test "an empty HOME is the root of the file system, never the current directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    // What `git var GIT_CONFIG_GLOBAL` prints for each HOME.
+    const cases = [_]struct { home: []const u8, xdg: []const u8, own: []const u8 }{
+        .{ .home = "", .xdg = "/.config/git/config", .own = "/.gitconfig" },
+        .{ .home = "/", .xdg = "/.config/git/config", .own = "/.gitconfig" },
+        .{ .home = "/home/ada", .xdg = "/home/ada/.config/git/config", .own = "/home/ada/.gitconfig" },
+        .{ .home = "/home/ada/", .xdg = "/home/ada/.config/git/config", .own = "/home/ada/.gitconfig" },
+    };
+    for (cases) |case| {
+        try testing.expectEqualStrings(case.xdg, try fs.beneath(arena, case.home, ".config/git/config"));
+        try testing.expectEqualStrings(case.own, try fs.beneath(arena, case.home, ".gitconfig"));
+    }
+    if (builtin.target.os.tag == .windows) return;
+
+    try testgit.requireGit(gpa, io);
+    var env: Environ.Map = .init(gpa);
+    defer env.deinit();
+    const path = try testgit.searchPath(gpa);
+    defer gpa.free(path);
+    try env.put("PATH", path);
+    try testgit.keepSystemVariables(gpa, &env);
+    try testgit.noRepositoryAboveTests(&env);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", "");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var outcome = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = &.{ "git", "var", "GIT_CONFIG_GLOBAL" }, .cwd = .{ .dir = .of(tmp.dir) } }, .{});
+    defer outcome.deinit(gpa);
+    if (!outcome.succeeded()) return;
+    var lines = std.mem.tokenizeScalar(u8, outcome.stdout, '\n');
+    try testing.expectEqualStrings(cases[0].xdg, lines.next().?);
+    try testing.expectEqualStrings(cases[0].own, lines.next().?);
 }
 
 /// `git config --list` in `env`, the command-line values alone, one per

@@ -1864,6 +1864,15 @@ pub const readFileStated = input.readFileStated;
 /// `null` if it is not there (`input.readSecretFile`).
 pub const readSecretFile = input.readSecretFile;
 
+/// `name` under the directory `base` an environment variable gives, as git
+/// puts the two together: a `/` between them unless `base` ends in one. So
+/// with an empty `HOME` a path is one from the root of the file system, not
+/// one in the current directory of the process, which `join` would make it.
+pub fn beneath(gpa: Allocator, base: []const u8, name: []const u8) Allocator.Error![]u8 {
+    const between = if (base.len != 0 and Io.Dir.path.isSep(base[base.len - 1])) "" else "/";
+    return gpa.print("{s}{s}{s}", .{ base, between, name });
+}
+
 /// Join path components with `/`, which is the separator every git format
 /// uses whatever the platform underneath. The result is the caller's.
 pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
