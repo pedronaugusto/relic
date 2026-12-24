@@ -194,6 +194,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `maintenance.gc` and a fetch with `fetch.writeCommitGraph` write no commit-graph while `core.commitGraph` is false, as git writes none.
 - A version 1 multi-pack index that names a pack whose name begins with another's, `big.idx` and `big-2.idx`, is read; it was `CorruptMultiPackIndex` to `Odb.verify` and lookups went without it.
 - A split commit-graph on layers an alternate holds is read, where `Odb.commitGraphStatus` was `.damaged` and every walk went without it. A split write goes on from it as git does, leaving the alternate's layers where they are and unmerged.
+- A cancel as `Odb.writeStream` sets a new temporary's shared permissions no longer leaves the file open and `objects/tmp_obj_*` behind.
 
 ## [0.31.1] - 2026-12-23
 

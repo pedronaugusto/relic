@@ -2615,12 +2615,12 @@ pub const Odb = struct {
         // `out.abort`.
         out.* = begun: {
             const file = try source.directory().createFile(io, temp, .{ .exclusive = true, .permissions = object_permissions });
-            try fs.adjustShared(io, source.directory(), temp, odb.backendData().options.shared);
             errdefer {
                 file.close(io);
                 // The write's error is the one to report; a temporary object left behind is what git gc prunes.
                 fs.removeLeftover(io, source.directory(), temp);
             }
+            try fs.adjustShared(io, source.directory(), temp, odb.backendData().options.shared);
             const window = try odb.allocator().alloc(u8, 4096);
             errdefer odb.allocator().free(window);
             var compress = warp.Deflate.init(odb.allocator(), .{ .level = odb.backendData().options.packing.loose_compression.level() }) catch |err| switch (err) {
@@ -7397,7 +7397,9 @@ test "a cancel that lands in a streamed object's file writes is returned, not ta
         bytes: []const u8,
         pub fn setUp(_: *@This(), _: *shakedown.FaultIo) !void {}
         pub fn run(w: *@This(), task_io: Io) !void {
-            var odb = try Odb.openAt(std.testing.allocator, std.testing.io, w.objects, .sha1, .{});
+            // Shared, so that the temporary's permissions are set as it is
+            // begun.
+            var odb = try Odb.openAt(std.testing.allocator, std.testing.io, w.objects, .sha1, .{ .shared = .group });
             defer odb.deinit(std.testing.io);
             var stream: ObjectStream = undefined;
             try odb.writeStream(task_io, .blob, w.bytes.len, &stream);
@@ -7405,11 +7407,15 @@ test "a cancel that lands in a streamed object's file writes is returned, not ta
             stream.writer().writeAll(w.bytes) catch return stream.failure orelse error.WriteFailed;
             _ = try stream.finish(task_io);
         }
-        pub fn check(_: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        pub fn check(w: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
             try io_mod.cancelKept(task_io, result, injected);
+            var it = w.objects.iterate();
+            while (try it.next(std.testing.io)) |entry| {
+                try std.testing.expect(!std.mem.startsWith(u8, entry.name, "tmp_obj_"));
+            }
         }
-        /// The object, its fan-out directory and any temporary a canceled
-        /// run left go, so each run writes it afresh.
+        /// The object and its fan-out directory go, so each run writes it
+        /// afresh.
         pub fn tearDown(w: *@This()) void {
             var names: [8][64]u8 = undefined;
             var lens: [8]usize = undefined;
