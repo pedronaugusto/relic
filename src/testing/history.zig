@@ -5329,14 +5329,15 @@ test "a merge verifying signatures takes a key nobody certified only where gpg.m
         try r.exec(io, &.{ "checkout", "-q", "main" });
         try r.setConfig(io, "commit.gpgSign", "false");
     }
-    // The key stays, and that it is the person's own is forgotten.
+    // The key stays, and that it is the person's own is forgotten: gpg says
+    // `TRUST_UNDEFINED`, which git ranks below `never`.
     {
         var keys = try Io.Dir.openDirAbsolute(io, gnupg.path(), .{});
         defer keys.close(io);
         try keys.deleteFile(io, "trustdb.gpg");
     }
     const programs: program.Programs = .{ .environ = &pair.env };
-    for ([_]?[]const u8{ null, "never", "undefined", "marginal" }, [_]bool{ false, true, true, false }) |level, taken| {
+    for ([_]?[]const u8{ null, "undefined", "never", "marginal" }, [_]bool{ false, true, false, false }) |level, taken| {
         errdefer std.debug.print("gpg.minTrustLevel {s}\n", .{level orelse "unset"});
         for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
             try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
