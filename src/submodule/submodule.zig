@@ -2936,7 +2936,9 @@ pub const Mover = struct {
         }
         var sub = try openSubmodule(m.gpa, io, m.repo, request.path, m.options.open);
         defer sub.deinit(io);
-        const from: Oid = switch (request.from) {
+        // A forced move reads nothing of where it comes from: it puts right
+        // a submodule whose `HEAD` names a branch that is gone, too.
+        const from: ?Oid = if (request.force) null else switch (request.from) {
             .head => (try headOf(m.gpa, io, &sub)) orelse return refuse(m.options.refusal, target.display, "HEAD", error.NoCurrentRevision),
             .commit => |commit| commit,
             .none => unreachable,

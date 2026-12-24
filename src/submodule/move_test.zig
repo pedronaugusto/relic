@@ -68,7 +68,7 @@ pub fn fixture(nested: bool) !testgit.Repo {
 }
 
 /// What a case does to the fixture before it moves.
-const Change = enum { none, modified, modified_moved, staged, untracked, ignored, inactive, filtered, sparse };
+const Change = enum { none, modified, modified_moved, staged, untracked, ignored, inactive, filtered, sparse, unborn };
 
 fn change(repo: *testgit.Repo, what: Change) !void {
     switch (what) {
@@ -102,6 +102,11 @@ fn change(repo: *testgit.Repo, what: Change) !void {
         // `s`, which `two` changes, and `u`, which it adds, left out of the
         // submodule's working tree.
         .sparse => try repo.exec(io, &.{ "-C", "sub", "sparse-checkout", "set", "--no-cone", "/t" }),
+        // On a branch whose ref is gone.
+        .unborn => {
+            try repo.exec(io, &.{ "-C", "sub", "checkout", "-q", "-b", "gone" });
+            try repo.exec(io, &.{ "-C", "sub", "update-ref", "--no-deref", "-d", "refs/heads/gone" });
+        },
     }
 }
 
@@ -246,6 +251,8 @@ const cases = [_]Case{
     .{ .to = "two", .command = .reset_hard, .change = .ignored },
     .{ .to = "two", .command = .reset_hard, .change = .filtered },
     .{ .to = "two", .command = .reset_hard, .change = .sparse },
+    .{ .to = "two", .command = .reset_hard, .change = .unborn },
+    .{ .to = "none", .command = .reset_hard, .change = .unborn },
     .{ .to = "none", .command = .reset_hard },
     .{ .to = "two", .nested = true },
     .{ .to = "none", .nested = true },
