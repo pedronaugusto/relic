@@ -4409,6 +4409,47 @@ test "a merge renormalizes when asked and writes its files through their attribu
     }.inFormat);
 }
 
+/// `f.txt` with spaces at the end of a line, `topic` changing the line after
+/// it; `main` stores it through a filter that has only a `clean`, which
+/// takes them off, and gives it CRLF endings on the disk.
+fn cleanOnlyScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "f.txt", "a  \nb\nc\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "f.txt", "a  \nB\nc\n");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    const trim = try testgit.fixtureCommand(repo.gpa, suite.path(.process_fixture), "trim");
+    defer repo.gpa.free(trim);
+    try repo.setConfig(io, "filter.trim.clean", trim);
+    try repo.setConfig(io, "merge.renormalize", "true");
+    try repo.writeFile(io, ".gitattributes", "*.txt text eol=crlf filter=trim\n");
+    try repo.exec(io, &.{ "add", "--renormalize", "." });
+    try repo.exec(io, &.{ "add", ".gitattributes" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "filtered" });
+}
+
+test "a renormalizing merge gives a filter with no smudge the blob's own line endings, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, cleanOnlyScript);
+    defer pair.deinit();
+    try pair.git.exec(io, &.{ "merge", "-q", "--no-edit", "topic" });
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var drivers = try repo.loadFilters(io, .{});
+        defer drivers.deinit(io);
+        const target = try merging.resolve(gpa, io, &repo, "topic");
+        var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .{ .drivers = &drivers } } });
+        defer outcome.deinit();
+        try std.testing.expect(outcome.result != .conflicted);
+    }
+    try expectSameState(&pair, io, &merge_state, &main_logs);
+}
+
 /// `main` and `topic` each adding a line at the end of `x.lock`, `topic`
 /// with a `.gitattributes` that would keep both, and `plain` with none.
 fn unionScript(io: Io, repo: *testgit.Repo) anyerror!void {

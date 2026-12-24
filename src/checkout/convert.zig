@@ -365,7 +365,8 @@ pub const Session = struct {
     /// taken out to the working tree and back in with the attributes
     /// `applied`, so that a blob stored before an attribute changed
     /// compares with one stored after. On the way out `ident` is expanded,
-    /// and line endings are converted only when a filter will see them; on
+    /// and line endings are converted only for a driver that has a `smudge`
+    /// or a `process`, set to nothing too, as git asks it; on
     /// the way in the index is not asked whether the stored version kept
     /// its CRLF endings, which is what renormalizing means. A relic LFS
     /// pointer comes back as its canonical form, which is what the round
@@ -377,7 +378,11 @@ pub const Session = struct {
         if (identOn(applied)) {
             if (try identToWorktree(a, s.options.kind, out)) |expanded| out = expanded;
         }
-        if (resolved == .program) out = (try attributes.toWorktree(a, out, applied, s.options.core)).bytes;
+        const smudges = switch (resolved) {
+            .none, .native => false,
+            .program => |driver| driver.smudge != null or driver.process != null,
+        };
+        if (smudges) out = (try attributes.toWorktree(a, out, applied, s.options.core)).bytes;
         if (resolved != .native) out = try encodeForWorktree(a, out, applied);
         switch (resolved) {
             .none => {},

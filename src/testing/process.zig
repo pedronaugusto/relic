@@ -132,7 +132,7 @@ fn extDiff(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ
     try out.print("pair={s}/{s}\n", .{ environ.get("GIT_DIFF_PATH_COUNTER") orelse "?", environ.get("GIT_DIFF_PATH_TOTAL") orelse "?" });
 }
 
-const transforms = [_][]const u8{ "upper", "upper-file", "lower", "tag", "drop-first-line", "crlf" };
+const transforms = [_][]const u8{ "upper", "upper-file", "lower", "tag", "drop-first-line", "trim", "crlf" };
 
 fn isTransform(mode: []const u8) bool {
     for (transforms) |t| if (std.mem.eql(u8, t, mode)) return true;
@@ -163,6 +163,14 @@ fn transform(arena: std.mem.Allocator, io: Io, args: []const []const u8, out: *I
         try out.writeAll(input.items);
     } else if (std.mem.eql(u8, args[1], "drop-first-line")) {
         if (std.mem.findScalar(u8, input.items, '\n')) |at| try out.writeAll(input.items[at + 1 ..]);
+    } else if (std.mem.eql(u8, args[1], "trim")) {
+        // The spaces at the end of each line, which one before a carriage
+        // return is not.
+        var lines = std.mem.splitScalar(u8, input.items, '\n');
+        while (lines.next()) |line| {
+            try out.writeAll(std.mem.trimEnd(u8, line, " "));
+            if (lines.peek() != null) try out.writeByte('\n');
+        }
     } else {
         var start: usize = 0;
         while (start < input.items.len) {
