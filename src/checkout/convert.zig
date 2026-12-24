@@ -100,6 +100,9 @@ pub const Session = struct {
     /// handed over.
     arena: std.heap.ArenaAllocator,
     delayed: std.ArrayList(Delayed) = .empty,
+    /// Where in `delayed` each path is, its keys the paths there: a filter
+    /// names the files it has ready, all of a checkout's perhaps.
+    delayed_at: std.StringHashMapUnmanaged(usize) = .empty,
     /// The filter commands that delayed a file, each asked what is
     /// available until it says nothing is.
     delaying: std.ArrayList(Delaying) = .empty,
@@ -155,6 +158,7 @@ pub const Session = struct {
         for (s.processes.items) |p| p.deinit(io);
         s.processes.deinit(s.gpa);
         s.delayed.deinit(s.gpa);
+        s.delayed_at.deinit(s.gpa);
         s.delaying.deinit(s.gpa);
         if (s.native_session) |implementation| implementation.deinit(io);
         s.available.deinit(s.gpa);
@@ -632,11 +636,11 @@ pub const Session = struct {
                 for (s.delaying.items) |d| {
                     if (std.mem.eql(u8, d.command, command)) break;
                 } else try s.delaying.append(s.gpa, .{ .command = try arena.dupe(u8, command), .driver = driver });
-                try s.delayed.append(s.gpa, .{
-                    .path = try arena.dupe(u8, path),
-                    .driver = driver,
-                    .blob = if (meta.blob) |oid| try arena.dupe(u8, oid.hex(&blob_hex)) else null,
-                });
+                const kept = try arena.dupe(u8, path);
+                const blob = if (meta.blob) |oid| try arena.dupe(u8, oid.hex(&blob_hex)) else null;
+                try s.delayed.ensureUnusedCapacity(s.gpa, 1);
+                try s.delayed_at.put(s.gpa, kept, s.delayed.items.len);
+                s.delayed.appendAssumeCapacity(.{ .path = kept, .driver = driver, .blob = blob });
                 return .delayed;
             },
             .failed => {
@@ -724,19 +728,19 @@ pub const Session = struct {
             }
             asked = true;
             for (listed.paths) |path| {
-                for (s.delayed.items, 0..) |*d, i| {
-                    if (d.delivered or !std.mem.eql(u8, d.path, path)) continue;
-                    if (!std.mem.eql(u8, d.driver.process.?, command)) continue;
-                    d.delivered = true;
-                    try s.available.append(s.gpa, i);
-                    break;
-                } else {
-                    // Named but never delayed: the filter is not asked
-                    // again, and the operation fails at the end.
-                    if (s.options.report) |r| try r.fail(path, delaying.driver.name, .never_delivered, "");
-                    s.delay_failed = true;
-                    s.giveUp(command);
+                if (s.delayed_at.get(path)) |i| {
+                    const d = &s.delayed.items[i];
+                    if (!d.delivered and std.mem.eql(u8, d.driver.process.?, command)) {
+                        try s.available.append(s.gpa, i);
+                        d.delivered = true;
+                        continue;
+                    }
                 }
+                // Named but never delayed: the filter is not asked again,
+                // and the operation fails at the end.
+                if (s.options.report) |r| try r.fail(path, delaying.driver.name, .never_delivered, "");
+                s.delay_failed = true;
+                s.giveUp(command);
             }
         }
         return asked;

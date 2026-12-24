@@ -173,6 +173,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `filter.<driver>.process` that writes something other than pkt-lines is stopped at once. Staging, status and checkout waited for ever for one still writing, and `worktree.addAll` with `ignore_errors` could store one file's filtered content as another's. That is `error.FilterReply` under `ignore_errors` too, as `git add --ignore-errors` dies on it.
 - A filter command set to nothing in the configuration is told from one never set, as in git: an empty `filter.<driver>.process` hides `clean` and `smudge`, which run neither then, and `filter.lfs.smudge` and `filter.lfs.process` set to nothing leave every LFS pointer as it is instead of fetching the files.
 - A merge that renormalizes gives a filter with only a `clean` the text with the line endings its blob has, as git's does. It was given CRLF under `eol=crlf`, and a filter that looks at a line's end made another blob of it, or a conflict.
+- A checkout under a filter that delays its files looks up each one the filter names instead of scanning all of them for it, so many thousands take no longer each than a few do.
 
 ## [0.31.1] - 2026-12-23
 
