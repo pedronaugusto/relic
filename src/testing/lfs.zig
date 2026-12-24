@@ -57,6 +57,7 @@ pub fn environ(gpa: Allocator, home: []const u8) !Environ.Map {
     try map.put("GIT_CONFIG_NOSYSTEM", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try testgit.noRepositoryAboveTests(&map);
+    try testgit.fixLocale(&map);
     try map.put("GIT_LFS_SKIP_PUSH", "0");
     // The dates every fixture commits with, as `testgit.isolate` fixes them.
     try testgit.setDate(&map, testgit.fixture_date);
