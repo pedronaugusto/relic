@@ -436,3 +436,20 @@ test "a lock taken by no one in particular is listed so that a client reads it, 
     try testing.expect(std.mem.find(u8, given, "status 4") == null);
     try testing.expect(std.mem.find(u8, given, "\nlock ") == null);
 }
+
+test "the locks of a repository a group shares are the group's to read and to change" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    // Exactly these bits, whatever umask the suite runs under.
+    try open.init(gpa, io, "[core]\n\tsharedRepository = 0660\n");
+    defer open.deinit(gpa, io);
+    const taken = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", "path=a.bin" }, &.{"quit"} });
+    defer gpa.free(taken);
+    try testing.expect(std.mem.find(u8, taken, "status 201\n") != null);
+    const directory = try open.tmp.dir.statFile(io, "repo.git/lfs", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o770), directory.permissions.toMode() & 0o777);
+    const list = try open.tmp.dir.statFile(io, "repo.git/lfs/locks.json", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o660), list.permissions.toMode() & 0o777);
+}

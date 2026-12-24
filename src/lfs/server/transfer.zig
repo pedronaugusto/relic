@@ -29,6 +29,7 @@ const Io = std.Io;
 const aegis = @import("aegis");
 
 const core = @import("relic_core");
+const fs = core.fs.engine;
 const pkt_line = core.codec.pkt_line;
 const http_backend = core.http_backend;
 const decimal = core.text.decimal;
@@ -156,6 +157,9 @@ pub const Session = struct {
     /// The repository's git directory, where its locks are kept: all of the
     /// repository a session reads. Lent for the session.
     git_dir: aegis.own.Unowned(Io.Dir),
+    /// The permissions `core.sharedRepository` asks for what is made there:
+    /// the repository's `sharedPermissions`.
+    shared: fs.Shared,
     repository: []const u8,
     operation: Operation,
     options: Options,
@@ -356,7 +360,7 @@ pub const Session = struct {
     fn lock(s: *Session, arena: Allocator, req: Request, user: Who) Error!void {
         // Kept as JSON keeps it, so the lock is found by the same path again.
         const path = try go_text.replaced(arena, req.arg("path") orelse return s.status(400, &.{}, &.{"no path"}));
-        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get());
+        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get(), s.shared);
         defer table.deinit();
         for (table.list) |l| if (go_text.same(l.path, path)) {
             return s.status(409, try lockArgs(arena, l), &.{"already locked"});
@@ -396,7 +400,7 @@ pub const Session = struct {
     }
 
     fn unlock(s: *Session, arena: Allocator, req: Request, id: []const u8, user: Who) Error!void {
-        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get());
+        var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get(), s.shared);
         defer table.deinit();
         const at = for (table.list, 0..) |l, i| {
             if (std.mem.eql(u8, l.id, id)) break i;
@@ -449,7 +453,7 @@ pub fn serve(gpa: Allocator, io: Io, connection: Connection, options: Options) (
     const repository = std.mem.trim(u8, connection.path, "/");
     var remote = (try http_backend.openServed(gpa, io, connection.root, repository, true)) orelse return false;
     defer remote.deinit(io);
-    var session: Session = .{ .gpa = gpa, .io = io, .git_dir = .of(remote.repo.gitDirectory()), .repository = repository, .operation = connection.operation, .options = options, .in = connection.in, .out = connection.out };
+    var session: Session = .{ .gpa = gpa, .io = io, .git_dir = .of(remote.repo.gitDirectory()), .shared = remote.repo.sharedPermissions(), .repository = repository, .operation = connection.operation, .options = options, .in = connection.in, .out = connection.out };
     try session.greet();
     while (true) {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);

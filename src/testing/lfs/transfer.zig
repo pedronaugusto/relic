@@ -78,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
         .gpa = gpa,
         .io = io,
         .git_dir = .of(git_dir),
+        .shared = .umask,
         .repository = relative,
         .operation = Transfer.Operation.named(options.operation) orelse return error.Usage,
         .options = .{

@@ -505,7 +505,7 @@ const Call = struct {
             error.MalformedResponse => return message(c.io, c.response, .unprocessable_entity, "Unprocessable Entity"),
         };
         if (asked.path.len == 0) return message(c.io, c.response, .unprocessable_entity, "A lock needs a path");
-        var table = try lock_store.Table.take(c.b.gpa, c.arena, c.io, c.remote.repo.gitDirectory());
+        var table = try c.takeLocks();
         defer table.deinit();
         for (table.list) |l| if (std.mem.eql(u8, l.path, asked.path)) {
             return c.lockAnswer(.conflict, l, "lock already created");
@@ -566,7 +566,7 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.MalformedResponse => return message(c.io, c.response, .unprocessable_entity, "Unprocessable Entity"),
         };
-        var table = try lock_store.Table.take(c.b.gpa, c.arena, c.io, c.remote.repo.gitDirectory());
+        var table = try c.takeLocks();
         defer table.deinit();
         const at = for (table.list, 0..) |l, i| {
             if (std.mem.eql(u8, l.id, id)) break i;
@@ -578,6 +578,12 @@ const Call = struct {
         }
         try table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] }));
         return c.lockAnswer(.ok, held, null);
+    }
+
+    /// The repository's locks, held to be changed.
+    fn takeLocks(c: *Call) lock_store.Error!*lock_store.Table {
+        const repo = &c.remote.repo;
+        return lock_store.Table.take(c.b.gpa, c.arena, c.io, repo.gitDirectory(), repo.sharedPermissions());
     }
 
     fn lockAnswer(c: *Call, status: std.http.Status, l: ?locks.Lock, text: ?[]const u8) ErrorNamespace.Error!void {

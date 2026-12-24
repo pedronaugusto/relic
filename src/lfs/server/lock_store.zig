@@ -40,15 +40,18 @@ pub const Table = struct {
     buffer: [4096]u8,
     list: []const locks.Lock,
 
-    /// Take the locks of the repository at `git_dir`, read into `arena`.
-    /// The table is `arena`'s, and its file `gpa`'s until `deinit`.
-    pub fn take(gpa: Allocator, arena: Allocator, io: Io, git_dir: Io.Dir) Error!*Table {
+    /// Take the locks of the repository at `git_dir`, read into `arena`,
+    /// what is made for them given the permissions `shared` asks, so that
+    /// everyone who shares the repository can take one. The table is
+    /// `arena`'s, and its file `gpa`'s until `deinit`.
+    pub fn take(gpa: Allocator, arena: Allocator, io: Io, git_dir: Io.Dir, shared: fs.Shared) Error!*Table {
         const t = try arena.create(Table);
-        try git_dir.createDirPath(io, dir_name);
+        try fs.makeDirs(io, git_dir, dir_name, shared);
         t.* = .{ .io = io, .file = undefined, .buffer = undefined, .list = &.{} };
         t.file = try fs.LockFile.open(gpa, io, git_dir, .{ .sub_path = name, .buffer = &t.buffer }, .{
             .on_contention = .{ .wait = aegis.units.Duration(.second, u32).fromRaw(10).toIoDuration() },
             .sync = .per_file,
+            .shared = shared,
         });
         errdefer t.file.deinit(io);
         t.list = try read(arena, io, git_dir);
