@@ -3290,3 +3290,50 @@ fn heldCreateFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, opti
     if (in_held_task) try l.base.sleep(.fromMilliseconds(100), .awake);
     return l.base.vtable.dirCreateFile(l.base.userdata, dir, sub_path, options);
 }
+
+test "a checkout that cannot convert a file of the tree is refused before anything is touched" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "z.txt working-tree-encoding=SHIFT-JIS\n", "z.txt filter=must\n" }) |decides| for ([_]bool{ false, true }) |force| {
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try git.writeFile(io, "a.txt", "old\n");
+        try git.writeFile(io, "gone.txt", "gone\n");
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+        try git.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+        try git.exec(io, &.{ "rm", "-q", "gone.txt" });
+        try git.writeFile(io, "a.txt", "new\n");
+        try git.writeFile(io, ".gitattributes", decides);
+        try git.exec(io, &.{ "add", "-A" });
+        const blob = blob: {
+            try git.writeFile(io, "z", "z\n");
+            const name = try git.line(io, &.{ "hash-object", "-w", "z" });
+            errdefer gpa.free(name);
+            try git.dir.deleteFile(io, "z");
+            break :blob name;
+        };
+        defer gpa.free(blob);
+        const entry = try gpa.print("100644,{s},z.txt", .{blob});
+        defer gpa.free(entry);
+        try git.exec(io, &.{ "update-index", "--add", "--cacheinfo", entry });
+        try git.exec(io, &.{ "commit", "-q", "-m", "topic" });
+        const topic = try treeNamed(gpa, io, &git, "topic");
+        try git.exec(io, &.{ "checkout", "-q", "-f", "main" });
+        try git.setConfig(io, "filter.must.required", "true");
+
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        var refusal: worktree.Refusal = .{};
+        try expect.failure(error.UnsupportedAttribute, worktree.checkout(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase(), .tree = topic }, .{ .rules = state.rules(), .force = force, .refusal = &refusal, .programs = null }));
+        try std.testing.expectEqualStrings("z.txt", refusal.path());
+        const status = try git.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(status);
+        try std.testing.expectEqualStrings("", status);
+        try std.testing.expect(index.find("gone.txt") != null);
+    };
+}

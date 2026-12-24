@@ -2539,13 +2539,6 @@ pub fn checkout(
     defer if (options.rules.attrs) |attrs| attrs.restore(attrs_before.?);
     if (options.rules.attrs) |attrs| try addTreeAttributes(arena, io, db, attrs, &wanted);
 
-    try replaced.remove(io, wt);
-    var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
-
-    // Write what the tree has, in path order.
-    if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
-    try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
-
     var changes: IndexChanges = .{ .gpa = gpa, .index = index, .rules = options.rules };
     defer changes.deinit();
     const writing: CheckoutWrite = .{
@@ -2561,6 +2554,14 @@ pub fn checkout(
         .options = options,
         .outcome = &outcome,
     };
+    try writing.verifyConversions(paths);
+
+    try replaced.remove(io, wt);
+    var removed_dirs = try removeUnwanted(arena, io, wt, index, &wanted, options.rules, &outcome);
+
+    // Write what the tree has, in path order.
+    if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
+    try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
     try changes.settle(writing.run(paths));
     outcome.native_fallbacks = conv.fallbackCount();
 
@@ -2819,6 +2820,29 @@ const CheckoutWrite = struct {
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
     options: CheckoutOptions,
     outcome: *CheckoutOutcome,
+
+    /// Refuse a file of `paths` that no conversion can be made for
+    /// (`convert.Session.verifyToWorktree`), before anything is removed or
+    /// written.
+    fn verifyConversions(c: *const CheckoutWrite, paths: []const safe_path.Checked) Error!void {
+        const attrs = c.options.rules.attrs orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        for (paths) |checked| {
+            try c.io.checkCancel();
+            const path = checked.bytes;
+            const want = c.wanted.get(path).?;
+            if (want.mode != .file and want.mode != .exec) continue;
+            _ = scratch.reset(.retain_capacity);
+            const applied = try attrs.lookup(scratch.allocator(), path, .file);
+            // Most files have no attribute, and none of theirs is asked about.
+            if (applied.items.len == 0 or try c.unchanged(path, want)) continue;
+            c.conv.verifyToWorktree(path, applied) catch |err| {
+                if (c.options.refusal) |r| r.set(null, path);
+                return err;
+            };
+        }
+    }
 
     /// Write `paths`, sorted, and then what a filter hands over late.
     fn run(c: *const CheckoutWrite, paths: []const safe_path.Checked) Error!void {
