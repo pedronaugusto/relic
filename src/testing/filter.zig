@@ -12,7 +12,10 @@
 //! - `--error=<path>`: answer `status=error` for that path.
 //! - `--abort`: answer `status=abort` to every clean.
 //! - `--garbage`: answer the first request with bytes that are not a
-//!   pkt-line.
+//!   pkt-line, and go.
+//! - `--flood`: answer the first request with more of them than any pipe
+//!   holds.
+//! - `--stray`: write `debug:ok`, in no pkt-line, before the first answer.
 //! - `--no-smudge`: claim only the clean capability.
 //! - `--log=<dir>`: write one file into the directory on the way out, named
 //!   at random, holding a line per request, so a test can count how many
@@ -31,6 +34,8 @@ const Mode = struct {
     error_path: ?[]const u8 = null,
     abort: bool = false,
     garbage: bool = false,
+    flood: bool = false,
+    stray: bool = false,
     smudge: bool = true,
     log_dir: ?[]const u8 = null,
 };
@@ -44,6 +49,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--delay")) mode.delay = true;
         if (std.mem.eql(u8, arg, "--abort")) mode.abort = true;
         if (std.mem.eql(u8, arg, "--garbage")) mode.garbage = true;
+        if (std.mem.eql(u8, arg, "--flood")) mode.flood = true;
+        if (std.mem.eql(u8, arg, "--stray")) mode.stray = true;
         if (std.mem.eql(u8, arg, "--no-smudge")) mode.smudge = false;
         if (std.mem.startsWith(u8, arg, "--error=")) mode.error_path = arg["--error=".len..];
         if (std.mem.startsWith(u8, arg, "--log=")) mode.log_dir = arg["--log=".len..];
@@ -111,6 +118,11 @@ pub fn main(init: std.process.Init) !void {
             try w.flush();
             return;
         }
+        if (mode.flood and first) {
+            try w.splatByteAll('x', 1 << 20);
+            try w.flush();
+        }
+        if (mode.stray and first) try w.writeAll("debug:ok");
         first = false;
         if (mode.error_path) |bad| if (std.mem.eql(u8, bad, path)) {
             try status(w, "error");

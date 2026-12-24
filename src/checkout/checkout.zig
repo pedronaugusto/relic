@@ -284,7 +284,8 @@ pub const AddOptions = struct {
     /// Skip files that cannot be read or hashed and keep staging the rest,
     /// as `git add --ignore-errors` does. `error_report` records each path
     /// and error; `AddOutcome.skipped_errors` counts them. Without this,
-    /// the first such error stops the walk. `ignoreErrorsConfigured` is
+    /// the first such error stops the walk; a filter process that breaks
+    /// the protocol stops it all the same. `ignoreErrorsConfigured` is
     /// what `git add` takes when its command line does not say.
     ignore_errors: bool = false,
     /// Where files skipped under `ignore_errors` are reported.
@@ -967,8 +968,14 @@ const Walker = struct {
 
     fn skipFile(w: *Walker, path: []const u8, err: Error) Error!void {
         // Cancellation and allocation failure stop the operation even when
-        // individual files may be passed over.
-        if (!w.options.ignore_errors or err == error.Canceled or err == error.OutOfMemory) return err;
+        // individual files may be passed over, and so does a filter process
+        // that does not speak the protocol, which is no one file's failure
+        // and which git dies on.
+        if (!w.options.ignore_errors) return err;
+        switch (err) {
+            error.Canceled, error.OutOfMemory, error.FilterReply, error.FilterCapability => return err,
+            else => {},
+        }
         if (w.options.error_report) |report| try report.record(path, err);
         w.outcome.skipped_errors += 1;
     }

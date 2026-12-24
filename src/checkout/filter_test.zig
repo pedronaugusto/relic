@@ -448,6 +448,23 @@ test "a process filter that does not speak pkt-line is a named error, as it is f
     try expect.failure(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A" }));
     try expect.failure(error.FilterReply, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env } }));
 
+    // One still writing what is no answer is stopped, not waited for, and
+    // one that let a text slip before a good answer is not asked again,
+    // where it would answer for the file before. No file's error, neither
+    // is passed over.
+    for ([_][]const u8{ "--flood", "--stray" }) |arg| {
+        const command = try helperCommand(gpa, arg);
+        defer gpa.free(command);
+        for ([_]*testgit.Repo{ &twin.ours, &twin.theirs }) |r| {
+            try r.setConfig(io, "filter.rot.process", command);
+            for ([_][]const u8{ "b.r", "c.r" }) |path| try r.writeFile(io, path, path);
+        }
+        try expect.failure(error.GitFailed, twin.theirs.exec(io, &.{ "add", "-A", "--ignore-errors" }));
+        for ([_]bool{ false, true }) |ignore_errors| {
+            try expect.failure(error.FilterReply, relicAdd(gpa, io, twin.ours.dir, .{ .programs = .{ .environ = &env }, .ignore_errors = ignore_errors }));
+        }
+    }
+
     // A filter that will not start is passed over, which is what git does
     // when the greeting never comes.
     const silent = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "silent");

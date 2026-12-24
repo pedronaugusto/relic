@@ -550,6 +550,18 @@ pub const Session = struct {
         return null;
     }
 
+    /// An exchange with `p` that failed. Where in an answer it stopped is
+    /// not known: what is left of it would be read as the next file's, and a
+    /// process still writing it is never done. So `p` is stopped, whatever
+    /// the failure. What the operation cannot go on from is returned.
+    fn exchangeFailed(s: *Session, p: *filter.Process, err: filter.ProtocolError) ErrorNamespace.Error!void {
+        s.dropProcess(p);
+        return switch (err) {
+            error.OutOfMemory, error.Canceled, error.FilterReply, error.FilterCapability => |e| e,
+            error.FilterGone, error.FilterPathTooLong, error.FilterHandshake => {},
+        };
+    }
+
     /// Stop a process that broke the protocol. The next file that needs the
     /// command starts it again, as git does.
     fn dropProcess(s: *Session, p: *filter.Process) void {
@@ -603,19 +615,10 @@ pub const Session = struct {
             .blob = if (meta.blob) |oid| oid.hex(&blob_hex) else null,
             .treeish = if (meta.treeish) |oid| oid.hex(&tree_hex) else null,
             .can_delay = can_delay,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => {
-                s.dropProcess(p);
-                return error.Canceled;
-            },
-            error.FilterReply => return error.FilterReply,
-            error.FilterCapability => return error.FilterCapability,
-            error.FilterGone, error.FilterPathTooLong, error.FilterHandshake => {
-                s.dropProcess(p);
-                _ = try s.passOver(path, driver, .broken, "");
-                return .passed_over;
-            },
+        }) catch |err| {
+            try s.exchangeFailed(p, err);
+            _ = try s.passOver(path, driver, .broken, "");
+            return .passed_over;
         };
         switch (reply) {
             .content => |out| return .{ .content = out },
@@ -701,18 +704,10 @@ pub const Session = struct {
                 s.giveUp(command);
                 continue;
             };
-            const listed = p.protocol.listAvailable(a) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => {
-                    s.dropProcess(p);
-                    return error.Canceled;
-                },
-                error.FilterReply => return error.FilterReply,
-                else => {
-                    s.dropProcess(p);
-                    s.giveUp(command);
-                    continue;
-                },
+            const listed = p.protocol.listAvailable(a) catch |err| {
+                try s.exchangeFailed(p, err);
+                s.giveUp(command);
+                continue;
             };
             if (!listed.ok) {
                 s.giveUp(command);
@@ -764,19 +759,10 @@ pub const Session = struct {
             .path = d.path,
             .content = "",
             .blob = d.blob,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => {
-                s.dropProcess(p);
-                return error.Canceled;
-            },
-            error.FilterReply => return error.FilterReply,
-            error.FilterCapability => return error.FilterCapability,
-            else => {
-                s.dropProcess(p);
-                _ = try s.passOver(d.path, d.driver, .broken, "");
-                return .{ .path = d.path, .content = .{ .bytes = "" } };
-            },
+        }) catch |err| {
+            try s.exchangeFailed(p, err);
+            _ = try s.passOver(d.path, d.driver, .broken, "");
+            return .{ .path = d.path, .content = .{ .bytes = "" } };
         };
         switch (reply) {
             .content => |out| return .{ .path = d.path, .content = .{ .bytes = out } },

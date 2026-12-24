@@ -33,6 +33,8 @@ pub const Run = struct {
     /// A native provider for `filter=<driver>` (relic_lfs's, for one): with
     /// none, only the configured programs.
     native_provider: ?*const native.Provider = null,
+    /// `git add --ignore-errors`.
+    ignore_errors: bool = false,
 };
 
 /// Stage the working tree with relic, as `git add -A` does, write the index
@@ -51,6 +53,7 @@ pub fn relicAdd(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, run: Run) !Oid {
         .rules = rules,
         .programs = run.programs,
         .filter_report = run.report,
+        .ignore_errors = run.ignore_errors,
     });
     const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
     try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
