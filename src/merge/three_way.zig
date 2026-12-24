@@ -684,6 +684,11 @@ pub const LeftOut = struct {
         l.* = undefined;
     }
 
+    /// This for `worktree.checkout`, borrowing the patterns.
+    pub fn forCheckout(l: *const LeftOut) ?worktree.LeftOut {
+        return if (l.enabled) .{ .patterns = if (l.patterns) |*p| p else null } else null;
+    }
+
     /// Whether the patterns leave `path` out.
     pub fn names(l: *const LeftOut, path: []const u8) bool {
         const patterns = if (l.patterns) |*p| p else return false;
@@ -696,12 +701,7 @@ pub const LeftOut = struct {
 /// submodule's. A file that is there, which the check found as the index
 /// has it, changes with the index, as git changes it. An abort puts back
 /// what a merge changed by the same rule.
-pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry) Error!bool {
-    if (!entry.skip_worktree) return false;
-    if (entry.mode == .gitlink) return true;
-    if (!try worktree.realLeadingPath(io, wt, entry.path)) return true;
-    return try fs.statAt(io, wt, entry.path) == null;
-}
+pub const staysOut = worktree.staysOut;
 
 /// What `writeChanged` writes with.
 const Writer = struct {

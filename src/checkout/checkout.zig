@@ -2439,6 +2439,13 @@ pub const Refusal = struct {
     }
 };
 
+/// What a sparse checkout leaves out of the working tree.
+pub const LeftOut = struct {
+    /// `info/sparse-checkout`'s, for the paths the index does not have yet;
+    /// the caller's. With none each of them is written.
+    patterns: ?*const sparse.Patterns,
+};
+
 /// How `checkout` behaves.
 pub const CheckoutOptions = struct {
     /// Durable mode syncs selected file bytes, then all affected directories,
@@ -2458,6 +2465,11 @@ pub const CheckoutOptions = struct {
     remove_empty_directories: bool = true,
     /// Where to write the path and the rule when a tree entry is refused.
     refusal: ?*Refusal = null,
+    /// `core.sparseCheckout`: an entry marked `skip-worktree` with no file
+    /// on the disk changes in the index alone and keeps its mark, and a new
+    /// path the patterns leave out joins the index so marked. Read by
+    /// `checkout`; `null` writes every path of the tree.
+    left_out: ?LeftOut = null,
     /// The permission to run the smudge filters `rules.filters` names.
     programs: ?program.Programs,
     /// Where filters passed over, and LFS files left as pointers, are
@@ -2498,8 +2510,8 @@ pub fn checkout(
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
 
-    // Every path of the tree is written, so a sparse index is made full
-    // first, which is what this leaves behind anyway.
+    // Every path of the tree gets an entry of its own, so a sparse index is
+    // made full first, which is what this leaves behind anyway.
     try sparse_index.expand(gpa, io, index, db, null);
     var wanted = try flatten(arena, io, db, tree_oid);
 
@@ -2513,10 +2525,18 @@ pub fn checkout(
     });
     defer conv.deinit(io);
 
-    const paths = try refuseUnsafeTree(arena, &wanted, options);
+    const every_path = try refuseUnsafeTree(arena, &wanted, options);
     // Unique: a tree holds a path once.
-    std.mem.sortUnstable(safe_path.Checked, paths, {}, safe_path.Checked.lessThan);
-    const updates = try checkoutUpdates(arena, index, &wanted);
+    std.mem.sortUnstable(safe_path.Checked, every_path, {}, safe_path.Checked.lessThan);
+    var updates = try checkoutUpdates(arena, index, &wanted);
+    // What a sparse checkout leaves out is no part of what follows: only
+    // its entries change, once the files are written.
+    var staying: std.ArrayList(index_mod.Entry) = .empty;
+    const paths = if (options.left_out) |left_out|
+        try takeLeftOut(arena, io, wt, .{ .index = index, .wanted = &wanted, .left_out = left_out }, every_path, &staying)
+    else
+        every_path;
+    for (staying.items) |entry| _ = updates.swapRemove(entry.path);
     const inputs_checked: VerifyInputs = .{ .index = index, .updates = &updates, .db = db };
     var replaced: Replaced = .init(arena);
     if (options.force) {
@@ -2563,6 +2583,7 @@ pub fn checkout(
     if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
     try removeEmptiedDirectories(io, wt, index, paths, &wanted, options.force);
     try changes.settle(writing.run(paths));
+    try index.addMany(staying.items);
     outcome.native_fallbacks = conv.fallbackCount();
 
     if (options.remove_empty_directories) {
@@ -2572,10 +2593,47 @@ pub fn checkout(
         }
     }
 
-    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .removed = &removed_dirs });
+    if (options.durability == .durable) try syncCheckout(arena, io, wt, .{ .wanted = &wanted, .updates = if (options.force) null else &updates, .staying = staying.items, .removed = &removed_dirs });
 
     try index.recordTree(tree_oid);
     return outcome;
+}
+
+const LeavingOut = struct { index: *const Index, wanted: *const std.StringHashMapUnmanaged(TreeEntry), left_out: LeftOut };
+
+/// Move the paths a sparse checkout leaves out of the working tree from
+/// `paths`, which come back without them, to `staying`, as the entries they
+/// are to have.
+fn takeLeftOut(
+    arena: Allocator,
+    io: Io,
+    wt: Io.Dir,
+    inputs: LeavingOut,
+    paths: []safe_path.Checked,
+    staying: *std.ArrayList(index_mod.Entry),
+) Error![]safe_path.Checked {
+    var kept: usize = 0;
+    for (paths) |checked| {
+        const path = checked.bytes;
+        const want = inputs.wanted.get(path).?;
+        var entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode, .skip_worktree = true };
+        const out = if (inputs.index.find(path)) |old| out: {
+            if (old.oid.eql(want.oid) and old.mode == want.mode) entry = old.*;
+            entry.path = path;
+            break :out try staysOut(io, wt, old.*);
+        } else if (inputs.left_out.patterns) |patterns|
+            // A conflicted path has files on the disk, and is written.
+            unmergedEntry(inputs.index, path) == null and !patterns.includes(path, .file)
+        else
+            false;
+        if (out) {
+            try staying.append(arena, entry);
+        } else {
+            paths[kept] = checked;
+            kept += 1;
+        }
+    }
+    return paths[0..kept];
 }
 
 /// Every path out of the tree is checked before it becomes a filesystem
@@ -3077,6 +3135,16 @@ pub fn realLeadingPath(io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
     return leading.real(io, wt, parent);
 }
 
+/// Whether `entry` is marked `skip-worktree` and a clean change to it
+/// leaves the working tree alone: it has no file there, or it is a
+/// submodule's.
+pub fn staysOut(io: Io, wt: Io.Dir, entry: index_mod.Entry) Self.Error!bool {
+    if (!entry.skip_worktree) return false;
+    if (entry.mode == .gitlink) return true;
+    if (!try realLeadingPath(io, wt, entry.path)) return true;
+    return try fs.statAt(io, wt, entry.path) == null;
+}
+
 /// Make the directories above `path` for a write that replaces whatever is
 /// at it, refusing a symbolic link among them.
 fn makeLeadingDirs(io: Io, wt: Io.Dir, path: safe_path.Checked, hide: fs.HideDotFiles) Error!void {
@@ -3109,10 +3177,11 @@ fn writeLink(io: Io, wt: Io.Dir, path: safe_path.Checked, target: []const u8, sy
 /// What a checkout syncs: the tree's paths and the directories it took
 /// files out of. `updates` is what it changed; a path not there it left as
 /// it was, and may not be on the disk. `null` is a forced checkout, which
-/// leaves every path there.
+/// leaves every path there but `staying`, which a sparse one leaves out.
 const CheckedOut = struct {
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
     updates: ?*const std.array_hash_map.String(?TreeEntry),
+    staying: []const index_mod.Entry,
     removed: *const std.StringHashMapUnmanaged(safe_path.Checked),
 };
 
@@ -3122,10 +3191,12 @@ fn syncCheckout(arena: Allocator, io: Io, wt: Io.Dir, result: CheckedOut) Error!
     var dirs: std.StringHashMap(bool) = .init(arena);
     try dirs.put(".", true);
     var files: std.ArrayList(fs.Named) = .empty;
+    var out: std.StringHashMapUnmanaged(void) = .empty;
+    for (result.staying) |entry| try out.put(arena, entry.path, {});
     var paths = result.wanted.iterator();
     while (paths.next()) |entry| {
         const path = entry.key_ptr.*;
-        const written = if (result.updates) |updates| updates.contains(path) else true;
+        const written = if (result.updates) |updates| updates.contains(path) else !out.contains(path);
         const found = try fs.statAt(io, wt, path);
         if (found) |st| {
             if (st.kind == .file) try files.append(arena, .{ .dir = .of(wt), .sub_path = path });

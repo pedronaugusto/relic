@@ -61,6 +61,7 @@ const remote_mod = @import("../wire.zig").remote;
 const url_mod = @import("../wire.zig").url;
 const promisors = @import("../wire.zig").promisors;
 const three_way = @import("../merge/three_way.zig");
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 const branch_mod = @import("../commit/branch.zig");
 const merging = @import("../commit/merging.zig");
 const merge = @import("../merge/merge.zig");
@@ -2623,6 +2624,9 @@ fn checkoutCommit(
     var state = try sub.loadWorktree(io, .{ .filters = using.filters });
     defer state.deinit(io);
     const rules = state.rules();
+    var left_out: three_way.LeftOut = try .read(gpa, io, sub);
+    defer left_out.deinit();
+    _ = try sparse_checkout.unmarkPresent(io, sub, index);
 
     if (!force) {
         var current = try worktree.status(gpa, io, work, .{ .index = index, .db = sub.objectDatabase() }, .{
@@ -2651,6 +2655,7 @@ fn checkoutCommit(
         .obstructions = &obstructions,
         .refusal = &refusal,
         .force = force,
+        .left_out = left_out.forCheckout(),
         .programs = options.programs,
     }) catch |err| switch (err) {
         error.LocalChangesWouldBeOverwritten, error.UntrackedWouldBeOverwritten => return refuse(options.refusal, display, obstructions.first() orelse "", error.LocalModifications),
@@ -2980,9 +2985,13 @@ pub const Mover = struct {
             defer state.deinit(io);
             var rules = state.rules();
             rules.submodules = nested.submodules();
+            var left_out: three_way.LeftOut = try .read(m.gpa, io, sub);
+            defer left_out.deinit();
+            _ = try sparse_checkout.unmarkPresent(io, sub, index);
             _ = worktree.checkout(m.gpa, io, sub.workDirectory().?, .{ .index = index, .db = sub.objectDatabase(), .tree = new_tree }, .{
                 .rules = rules,
                 .force = true,
+                .left_out = left_out.forCheckout(),
                 .programs = m.options.programs,
             }) catch |err| return m.passOn(&nested, err);
         } else {

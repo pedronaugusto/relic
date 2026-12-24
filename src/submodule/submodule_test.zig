@@ -2312,3 +2312,43 @@ test "status, add and list take what the disk spells in another case for the ind
     try expectAddAgrees(gpa, io, &git);
     try expectPorcelainV2Agrees(gpa, io, &git, .{ .programs = null });
 }
+
+test "update keeps out of a submodule's working tree what its sparse checkout leaves out, forced or not, as git does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    try f.lib.writeFile(io, "l.txt", "changed\n");
+    try f.lib.writeFile(io, "more.txt", "new\n");
+    try f.lib.writeFile(io, "in/kept", "new\n");
+    try f.lib.exec(io, &.{ "add", "-A" });
+    try f.lib.exec(io, &.{ "commit", "-q", "-m", "more" });
+    try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
+    try f.super.exec(io, &.{ "commit", "-q", "-am", "lib moved" });
+    for ([_]bool{ false, true }) |force| {
+        var ours = try Clone.init(gpa, io, &f.super, true);
+        defer ours.deinit(io);
+        var theirs = try Clone.init(gpa, io, &f.super, true);
+        defer theirs.deinit(io);
+        for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
+            try g.exec(io, &.{ "checkout", "-q", "HEAD~1" });
+            try g.exec(io, &.{ "submodule", "update", "-q" });
+            try g.exec(io, &.{ "-C", "vendor/lib", "sparse-checkout", "set", "--no-cone", "/.gitmodules", "/deep/", "/in/" });
+            try g.exec(io, &.{ "checkout", "-q", "-" });
+        }
+        var repo = try ours.open(gpa, io);
+        defer repo.deinit(io);
+        _ = try submodule.update(gpa, io, &repo, .{ .hooks = null, .who = who, .force = force, .programs = null });
+        try theirs.git.exec(io, if (force) &.{ "submodule", "update", "-q", "--force" } else &.{ "submodule", "update", "-q" });
+        const listed = try ours.git.run(io, &.{ "-C", "vendor/lib", "ls-files", "-s", "-t" });
+        defer gpa.free(listed);
+        const wanted = try theirs.git.run(io, &.{ "-C", "vendor/lib", "ls-files", "-s", "-t" });
+        defer gpa.free(wanted);
+        try testing.expectEqualStrings(wanted, listed);
+        try testing.expect(std.mem.find(u8, listed, "S 100644") != null);
+        for ([_][]const u8{ "vendor/lib/l.txt", "vendor/lib/more.txt" }) |path| {
+            try expect.failure(error.FileNotFound, ours.git.dir.access(io, path, .{}));
+        }
+        try expectContent(gpa, io, ours.git.dir, "vendor/lib/in/kept", "new\n");
+    }
+}

@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
 - `worktree.sparse_checkout.unmarkPresent`: in a sparse checkout, the entries whose file is on the disk after all lose their `skip-worktree` mark, as git reads an index.
+- `worktree.engine.CheckoutOptions.left_out`: a checkout in a sparse checkout, which leaves the files out that `skip-worktree` and the patterns do. `merge.three_way.LeftOut.forCheckout` gives it for a repository.
 
 ### Changed
 
@@ -167,6 +168,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.status`, `worktree.addAll` and `worktree.list` take a file, directory or submodule the disk spells in another case than the index for the index's own under `core.ignoreCase`, as git does. It was untracked and the entry deleted, and adding everything renamed it.
 - `worktree.engine.checkout` refuses a tree with a file it cannot convert, one under a required filter that may not run or in a `working-tree-encoding` it does not have, before it changes anything, and names the file in `refusal`. It stopped there with other files already deleted and written.
 - A `worktree.engine.checkout` with `durability` `.durable`, and `worktree.snapshot.Store.restore` from a durable store, succeed where a file the checkout keeps as it is is not on the disk. They wrote everything and then returned `error.FileNotFound`.
+- `submodule.update`, and a forced move of a submodule under `--recurse-submodules`, keep what the submodule's own sparse checkout leaves out of its working tree out of it, as git does. They wrote those files and took their `skip-worktree` marks away.
 
 ## [0.31.1] - 2026-12-23
 
